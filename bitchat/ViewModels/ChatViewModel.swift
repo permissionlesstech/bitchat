@@ -1105,7 +1105,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         } else {
             // Keep selection aligned with the migrated conversation without
             // calling startChat/markAsRead while the app is inactive.
-            conversations.setSelectedPrivatePeer(newPeerID)
+            conversations.setSelectedPrivatePeer(newPeerID, notifySelection: false)
         }
     }
 

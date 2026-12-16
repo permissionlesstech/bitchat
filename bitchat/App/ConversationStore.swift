@@ -606,8 +606,8 @@ final class ConversationStore: ObservableObject {
 
     let changes = PassthroughSubject<ConversationChange, Never>()
     /// Emits whenever a private chat is explicitly opened or re-selected via
-    /// `setSelectedPrivatePeer(_:)`. Automatic `migrateConversation(from:to:)`
-    /// handoffs update `selectedPrivatePeerID` without emitting here so
+    /// `setSelectedPrivatePeer(_:notifySelection:)` with `notifySelection == true`.
+    /// Automatic migrations update `selectedPrivatePeerID` without emitting here so
     /// inactive unread conversations preserve their delivered notifications.
     let privatePeerSelections = PassthroughSubject<PeerID, Never>()
 
@@ -874,7 +874,7 @@ final class ConversationStore: ObservableObject {
 
     /// Opens a private chat (`nil` closes it, returning the selection to the
     /// active public channel's conversation).
-    func setSelectedPrivatePeer(_ peerID: PeerID?) {
+    func setSelectedPrivatePeer(_ peerID: PeerID?, notifySelection: Bool = true) {
         let previousPeer = selectedPrivatePeerID
         if previousPeer != peerID {
             activeSessionUnreadAnchor = nil
@@ -889,7 +889,7 @@ final class ConversationStore: ObservableObject {
             activeSessionUnreadAnchor = nil
         }
         refreshDerivedSelection()
-        if let peerID {
+        if notifySelection, let peerID {
             privatePeerSelections.send(peerID)
         }
     }

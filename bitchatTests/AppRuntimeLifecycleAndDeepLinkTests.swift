@@ -8,6 +8,7 @@
 
 import BitFoundation
 import Combine
+import CryptoKit
 import Foundation
 import Testing
 import Tor
@@ -2686,6 +2687,237 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             #expect(rotatedCleared.contains(NotificationService.directThreadID(for: rotatedFingerprint)))
             #expect(rotatedCleared.contains(NotificationServiceProcessor.genericPrivateThreadID))
             #expect(runtime.privateInboxModel.unreadPeerIDs.isEmpty)
+        }
+    }
+
+    @Test("inactive friend-invite URL open defers notification clear until foreground activation and drops when closed or superseded")
+    func inactiveFriendInviteOpenDefersNotificationClearUntilForeground() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let suiteName = "runtime-inactive-invite-clear-\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            defaults.removePersistentDomain(forName: suiteName)
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            defer { NostrPeerInteropStore.shared.resetForPanic() }
+
+            let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
+            let recipient = try #require(try idBridge.getCurrentNostrIdentity())
+
+            let aliceNoiseKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let aliceSigningKey = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+            let aliceNostr = try NostrIdentity.generate()
+            let aliceInvite = try #require(FriendInvite.makeSigned(
+                nickname: "alice",
+                noisePublicKey: aliceNoiseKey,
+                signingPublicKey: aliceSigningKey,
+                nostrIdentity: aliceNostr
+            ))
+            let aliceInviteURL = try #require(aliceInvite.deepLinkURL)
+            let aliceFullID = aliceInvite.stablePeerID
+            let aliceShortID = aliceFullID.toShort()
+            let aliceNostrPeer = PeerID(nostr_: aliceNostr.publicKeyHex)
+            let aliceFingerprint = aliceInvite.noiseFingerprint
+            defer { FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: aliceNoiseKey) }
+
+            let bobNostr = try NostrIdentity.generate()
+            let bobPeer = PeerID(nostr_: bobNostr.publicKeyHex)
+            let carolPeer = PeerID(str: "aa22bb44cc66dd88")
+
+            let clearedThreads = Box<[Set<String>]>([])
+            let pendingBurst = Box<[PushAuthenticatedHandoff]>([])
+            let isBackgrounded = Box<Bool>(true)
+            let now = Int(Date().timeIntervalSince1970)
+
+            var deps = makeDeps(
+                locationManager: makeLocationManager(),
+                clearedThreads: clearedThreads
+            )
+            deps.isApplicationBackgrounded = { isBackgrounded.withLock { $0 } }
+            deps.drainPushAuthenticatedHandoffs = { _, _ in
+                pendingBurst.withLock { items in
+                    let drained = items
+                    items.removeAll()
+                    return drained
+                }
+            }
+
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: idBridge,
+                dependencies: deps,
+                transport: MockTransport(),
+                userDefaults: defaults
+            )
+            let dmClears: () -> [Set<String>] = {
+                clearedThreads.withLock { $0 }.filter { $0 != [NotificationServiceProcessor.suppressedThreadID] }
+            }
+
+            // (a) Inactive invite URL queues clear; backgrounded start() drain neither clears nor drops it;
+            // foreground activation clears all aliases + verification + genericPrivateThreadID once.
+            runtime.chatViewModel.setAppActive(false)
+            runtime.handleOpenURL(aliceInviteURL)
+            #expect(runtime.conversations.selectedPrivatePeerID == aliceFullID)
+            #expect(runtime.privateInboxModel.unreadPeerIDs.isEmpty)
+            #expect(clearedThreads.withLock { $0 }.isEmpty)
+
+            runtime.conversations.append(
+                BitchatMessage(
+                    id: "rumor-alice-existing-1",
+                    sender: "alice",
+                    content: "already seen",
+                    timestamp: Date(timeIntervalSince1970: TimeInterval(now)),
+                    isRelay: false,
+                    isPrivate: true,
+                    recipientNickname: runtime.chatViewModel.nickname,
+                    senderPeerID: aliceFullID
+                ),
+                to: .directPeer(aliceFullID)
+            )
+            pendingBurst.withLock {
+                $0 = [
+                    PushAuthenticatedHandoff(
+                        id: "handoff-alice-duplicate-start",
+                        recipientPubkeyHex: recipient.publicKeyHex,
+                        senderPubkeyHex: aliceNostr.publicKeyHex,
+                        peerID: aliceFullID.id,
+                        rumorID: "rumor-alice-existing-1",
+                        rumorTimestamp: now,
+                        decryptedContent: "already seen",
+                        storedAt: now,
+                        isBitChatEmbedded: false
+                    )
+                ]
+            }
+            runtime.start()
+            #expect(clearedThreads.withLock { $0 }.isEmpty)
+
+            isBackgrounded.withLock { $0 = false }
+            runtime.handleDidBecomeActiveNotification()
+            let firstResumeClears = dmClears()
+            #expect(firstResumeClears.count == 1)
+            let aliceCleared = try #require(firstResumeClears.first)
+            #expect(aliceCleared.contains(NotificationService.directThreadID(for: aliceFullID.id)))
+            #expect(aliceCleared.contains(NotificationService.directThreadID(for: aliceShortID.id)))
+            #expect(aliceCleared.contains(NotificationService.directThreadID(for: aliceNostrPeer.id)))
+            #expect(aliceCleared.contains(NotificationService.directThreadID(for: aliceFingerprint)))
+            #expect(aliceCleared.contains(NotificationService.verificationThreadID(for: aliceFullID)))
+            #expect(aliceCleared.contains(NotificationService.verificationThreadID(for: aliceShortID)))
+            #expect(aliceCleared.contains(NotificationService.verificationThreadID(for: aliceNostrPeer)))
+            #expect(aliceCleared.contains(NotificationServiceProcessor.genericPrivateThreadID))
+
+            // Repeat foreground activation must not double-clear.
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.handleDidBecomeActiveNotification()
+            #expect(dmClears().isEmpty)
+
+            // (b) Inactive invite URL + pending Bob push handoff: foreground activation clears Alice's
+            // aliases while preserving genericPrivateThreadID for Bob.
+            runtime.chatViewModel.endPrivateChat()
+            runtime.chatViewModel.setAppActive(false)
+            clearedThreads.withLock { $0.removeAll() }
+            pendingBurst.withLock {
+                $0 = [
+                    PushAuthenticatedHandoff(
+                        id: "handoff-bob-pending",
+                        recipientPubkeyHex: recipient.publicKeyHex,
+                        senderPubkeyHex: bobNostr.publicKeyHex,
+                        peerID: bobPeer.id,
+                        rumorID: "rumor-bob-pending-1",
+                        rumorTimestamp: now + 1,
+                        decryptedContent: "unread from bob",
+                        storedAt: now + 1,
+                        isBitChatEmbedded: false
+                    )
+                ]
+            }
+
+            runtime.handleOpenURL(aliceInviteURL)
+            #expect(clearedThreads.withLock { $0 }.isEmpty)
+
+            runtime.handleDidBecomeActiveNotification()
+            let bobPendingClears = dmClears()
+            #expect(bobPendingClears.count == 1)
+            let alicePreservingGeneric = try #require(bobPendingClears.first)
+            #expect(alicePreservingGeneric.contains(NotificationService.directThreadID(for: aliceFullID.id)))
+            #expect(alicePreservingGeneric.contains(NotificationService.directThreadID(for: aliceShortID.id)))
+            #expect(alicePreservingGeneric.contains(NotificationService.directThreadID(for: aliceNostrPeer.id)))
+            #expect(alicePreservingGeneric.contains(NotificationService.directThreadID(for: aliceFingerprint)))
+            #expect(alicePreservingGeneric.contains(NotificationService.verificationThreadID(for: aliceFullID)))
+            #expect(!alicePreservingGeneric.contains(NotificationServiceProcessor.genericPrivateThreadID))
+            #expect(runtime.privateInboxModel.unreadPeerIDs == [bobPeer])
+            runtime.conversations.markRead(.directPeer(bobPeer))
+
+            // (c) Inactive invite URL followed by closing via geohash deep link must NOT wipe Alice on foreground.
+            runtime.chatViewModel.setAppActive(false)
+            runtime.handleOpenURL(aliceInviteURL)
+            #expect(runtime.conversations.selectedPrivatePeerID == aliceFullID)
+            runtime.handleOpenURL(URL(string: "bitchat://geohash/u4pru")!)
+            #expect(runtime.conversations.selectedPrivatePeerID == nil)
+
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.handleDidBecomeActiveNotification()
+            #expect(dmClears().isEmpty)
+
+            // Inactive invite URL followed by switching directly to another peer clears only the new peer.
+            runtime.chatViewModel.setAppActive(false)
+            runtime.handleOpenURL(aliceInviteURL)
+            runtime.chatViewModel.startPrivateChat(with: carolPeer)
+            #expect(runtime.conversations.selectedPrivatePeerID == carolPeer)
+
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.handleDidBecomeActiveNotification()
+            let switchedClears = dmClears()
+            #expect(switchedClears.count == 1)
+            let carolCleared = try #require(switchedClears.first)
+            #expect(carolCleared.contains(NotificationService.directThreadID(for: carolPeer.id)))
+            #expect(!carolCleared.contains(NotificationService.directThreadID(for: aliceFullID.id)))
+            #expect(!carolCleared.contains(NotificationService.directThreadID(for: aliceShortID.id)))
+            #expect(!carolCleared.contains(NotificationService.directThreadID(for: aliceNostrPeer.id)))
+
+            // (d) Local privateChat notification tap while inactive drains pending APNs handoffs first
+            // so genericPrivateThreadID is preserved for Bob's queued alert.
+            runtime.chatViewModel.endPrivateChat()
+            runtime.chatViewModel.setAppActive(false)
+            pendingBurst.withLock {
+                $0 = [
+                    PushAuthenticatedHandoff(
+                        id: "handoff-bob-local-tap",
+                        recipientPubkeyHex: recipient.publicKeyHex,
+                        senderPubkeyHex: bobNostr.publicKeyHex,
+                        peerID: bobPeer.id,
+                        rumorID: "rumor-bob-local-tap-1",
+                        rumorTimestamp: now + 2,
+                        decryptedContent: "bob waiting on apns",
+                        storedAt: now + 2,
+                        isBitChatEmbedded: false
+                    )
+                ]
+            }
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.handleNotificationResponse(
+                identifier: "private-local-alice",
+                userInfo: ["peerID": aliceFullID.id],
+                isRemote: false
+            )
+            let localTapClears = dmClears()
+            #expect(localTapClears.count == 1)
+            let localTapCleared = try #require(localTapClears.first)
+            #expect(localTapCleared.contains(NotificationService.directThreadID(for: aliceFullID.id)))
+            #expect(!localTapCleared.contains(NotificationServiceProcessor.genericPrivateThreadID))
+            #expect(runtime.privateInboxModel.unreadPeerIDs == [bobPeer])
+            runtime.conversations.markRead(.directPeer(bobPeer))
+
+            // (e) Local privateChat notification tap rejected by startPrivateChat (self peer)
+            // neither selects that peer nor clears delivered notifications or genericPrivateThreadID.
+            runtime.chatViewModel.endPrivateChat()
+            runtime.chatViewModel.setAppActive(true)
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.handleNotificationResponse(
+                identifier: "private-local-self",
+                userInfo: ["peerID": runtime.chatViewModel.myPeerID.id],
+                isRemote: false
+            )
+            #expect(runtime.conversations.selectedPrivatePeerID == nil)
+            #expect(dmClears().isEmpty)
         }
     }
 }

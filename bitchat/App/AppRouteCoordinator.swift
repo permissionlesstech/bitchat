@@ -40,11 +40,12 @@ final class AppRouteCoordinator {
     private func observeSelections() {
         conversations.privatePeerSelections
             .sink { [weak self] peerID in
-                guard let self, self.chatViewModel.isAppActive else { return }
-                if self.selectionNotificationClearSuppressionDepth > 0 {
+                guard let self else { return }
+                if !self.chatViewModel.isAppActive || self.selectionNotificationClearSuppressionDepth > 0 {
                     self.deferredSelectionClearPeerID = peerID
                     return
                 }
+                self.deferredSelectionClearPeerID = nil
                 self.clearDeliveredNotifications(forPrivatePeer: peerID)
             }
             .store(in: &cancellables)
@@ -115,14 +116,23 @@ final class AppRouteCoordinator {
             chatViewModel.sendMeshWave()
         case .privateChat(let peerID):
             showChats()
+            var openedPeerID: PeerID?
             withSuppressedSelectionNotificationClear {
                 chatViewModel.startPrivateChat(with: peerID)
+                if isSameConversation(peerID, as: conversations.selectedPrivatePeerID) {
+                    openedPeerID = conversations.selectedPrivatePeerID
+                }
+                drainPendingPushAuthenticatedHandoffs(activeIdentity: nil, explicitOpenPeerID: openedPeerID)
             }
-            if selectionNotificationClearSuppressionDepth == 0 {
-                deferredSelectionClearPeerID = nil
+            if let openedPeerID {
+                if selectionNotificationClearSuppressionDepth == 0 {
+                    deferredSelectionClearPeerID = nil
+                }
+                conversations.requestPrivateLanding()
+                clearDeliveredNotifications(forPrivatePeer: openedPeerID)
+            } else {
+                flushDeferredSelectionClearIfNeeded()
             }
-            conversations.requestPrivateLanding()
-            clearDeliveredNotifications(forPrivatePeer: peerID)
         case .push(let handoffID):
             showChats()
             openPush(handoffID: handoffID)
@@ -156,6 +166,21 @@ final class AppRouteCoordinator {
         body()
     }
 
+    @discardableResult
+    private func flushDeferredSelectionClearIfNeeded() -> Bool {
+        guard selectionNotificationClearSuppressionDepth == 0,
+              chatViewModel.isAppActive,
+              let deferredPeerID = deferredSelectionClearPeerID else {
+            return false
+        }
+        deferredSelectionClearPeerID = nil
+        guard isSameConversation(deferredPeerID, as: conversations.selectedPrivatePeerID) else {
+            return false
+        }
+        clearDeliveredNotifications(forPrivatePeer: deferredPeerID)
+        return true
+    }
+
     private func openPush(handoffID: String?) {
         guard let identity = try? chatViewModel.idBridge.getCurrentNostrIdentity() else { return }
         var openedPeerID: PeerID?
@@ -177,14 +202,16 @@ final class AppRouteCoordinator {
                     markAsRead: false
                 ) ?? targetPeerID
                 chatViewModel.startPrivateChat(with: resolvedPeerID)
-                let nonEmptyEmbeddedID = handoff.embeddedMessageID.flatMap { $0.isEmpty ? nil : $0 }
-                let nonEmptyRumorID = handoff.rumorID.flatMap { $0.isEmpty ? nil : $0 }
-                if let msgID = nonEmptyEmbeddedID ?? nonEmptyRumorID,
-                   !chatViewModel.hasHandledRead(msgID, in: resolvedPeerID) {
-                    conversations.recordSessionUnreadAnchor(msgID, for: .directPeer(resolvedPeerID))
+                if isSameConversation(resolvedPeerID, as: conversations.selectedPrivatePeerID) {
+                    let nonEmptyEmbeddedID = handoff.embeddedMessageID.flatMap { $0.isEmpty ? nil : $0 }
+                    let nonEmptyRumorID = handoff.rumorID.flatMap { $0.isEmpty ? nil : $0 }
+                    if let msgID = nonEmptyEmbeddedID ?? nonEmptyRumorID,
+                       !chatViewModel.hasHandledRead(msgID, in: resolvedPeerID) {
+                        conversations.recordSessionUnreadAnchor(msgID, for: .directPeer(resolvedPeerID))
+                    }
+                    chatViewModel.markPrivateChatRead(resolvedPeerID)
+                    openedPeerID = resolvedPeerID
                 }
-                chatViewModel.markPrivateChatRead(resolvedPeerID)
-                openedPeerID = resolvedPeerID
             }
 
             // Bring in the rest of the burst before landing on the opened thread.
@@ -196,10 +223,8 @@ final class AppRouteCoordinator {
             }
             conversations.requestPrivateLanding()
             clearDeliveredNotifications(forPrivatePeer: openedPeerID)
-        } else if selectionNotificationClearSuppressionDepth == 0,
-                  let deferredPeerID = deferredSelectionClearPeerID {
-            deferredSelectionClearPeerID = nil
-            clearDeliveredNotifications(forPrivatePeer: deferredPeerID)
+        } else {
+            flushDeferredSelectionClearIfNeeded()
         }
     }
 
@@ -214,15 +239,12 @@ final class AppRouteCoordinator {
             drainPendingPushAuthenticatedHandoffs(activeIdentity: nil, explicitOpenPeerID: nil)
         }
 
-        if selectionNotificationClearSuppressionDepth == 0 {
-            if let deferredPeerID = deferredSelectionClearPeerID {
-                deferredSelectionClearPeerID = nil
-                clearDeliveredNotifications(forPrivatePeer: deferredPeerID)
-            } else if hadUnreadActivePeer,
-                      chatViewModel.isAppActive,
-                      let currentSelectedPeer = conversations.selectedPrivatePeerID ?? activePeerBeforeActivation {
-                clearDeliveredNotifications(forPrivatePeer: currentSelectedPeer)
-            }
+        if !flushDeferredSelectionClearIfNeeded(),
+           selectionNotificationClearSuppressionDepth == 0,
+           hadUnreadActivePeer,
+           chatViewModel.isAppActive,
+           let currentSelectedPeer = conversations.selectedPrivatePeerID ?? activePeerBeforeActivation {
+            clearDeliveredNotifications(forPrivatePeer: currentSelectedPeer)
         }
     }
 
@@ -460,19 +482,16 @@ final class AppRouteCoordinator {
             if explicitOpenPeerID == nil,
                landedOpenPeer,
                chatViewModel.isAppActive,
-               deferredSelectionClearPeerID == nil,
-               let targetPeerID = conversations.selectedPrivatePeerID ?? openPeerID {
+               let targetPeerID = conversations.selectedPrivatePeerID ?? openPeerID,
+               deferredSelectionClearPeerID.map({ !isSameConversation($0, as: targetPeerID) }) ?? true {
                 deferredSelectionClearPeerID = targetPeerID
             }
         }
         if landedOpenPeer {
             conversations.requestPrivateLanding()
         }
-        if explicitOpenPeerID == nil,
-           selectionNotificationClearSuppressionDepth == 0,
-           let deferredPeerID = deferredSelectionClearPeerID {
-            deferredSelectionClearPeerID = nil
-            clearDeliveredNotifications(forPrivatePeer: deferredPeerID)
+        if explicitOpenPeerID == nil {
+            flushDeferredSelectionClearIfNeeded()
         }
     }
 

@@ -272,7 +272,11 @@ final class AppRuntime {
         dependencies.startNetworkActivation()
         syncInitialTorStatusIfNeeded()
         dependencies.startGeohashPresence()
-        routes.drainPendingHandoffs()
+        if chatViewModel.isAppActive {
+            routes.activateForegroundSelectionAndDrainPendingHandoffs()
+        } else {
+            routes.drainPendingHandoffs()
+        }
         routes.checkForSharedContent()
         dependencies.performMediaMaintenance()
         let refreshPush = dependencies.refreshPushRegistrationIfNeeded
