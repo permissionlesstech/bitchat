@@ -1551,7 +1551,7 @@ enum NotificationServiceProcessor {
                 guard let len = readUInt32(), len >= 0, offset + len <= total else { return nil }
                 let slice = UnsafeBufferPointer(rebasing: bytes[offset..<(offset + len)])
                 offset += len
-                return String(decoding: slice, as: UTF8.self)
+                return String(bytes: slice, encoding: .utf8)
             }
             func readMap() -> [String: String]? {
                 guard let count = readUInt32(), count <= 100_000 else { return nil }

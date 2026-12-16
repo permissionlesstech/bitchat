@@ -203,6 +203,7 @@ final class BLELinkStateStore {
         )
     }
 
+    #if os(iOS)
     func beginBackgroundPendingConnect(to peripheral: CBPeripheral, armedAt: Date?) {
         setPeripheralState(
             BLEPeripheralLinkState(
@@ -218,6 +219,7 @@ final class BLELinkStateStore {
             for: peripheral.identifier.uuidString
         )
     }
+    #endif
 
     func markConnected(_ peripheral: CBPeripheral, at now: Date = Date()) {
         let peripheralID = peripheral.identifier.uuidString

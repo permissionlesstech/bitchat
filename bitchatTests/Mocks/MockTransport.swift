@@ -50,8 +50,10 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
     private(set) var sentCourierMessages: [(content: String, messageID: String, recipientNoiseKey: Data, couriers: [PeerID])] = []
     private(set) var startServicesCallCount = 0
     private(set) var stopServicesCallCount = 0
+    #if os(iOS)
     private(set) var prepareForSystemTerminationCallCount = 0
     private(set) var backgroundRestorationLaunches: [(centrals: [String], peripherals: [String])] = []
+    #endif
     private(set) var backgroundMeshHealthRefreshCallCount = 0
     var lastAllPeersDisconnectedAt: Date?
     var lastCompletedEmptyInterval: MeshEmptyInterval?
@@ -394,8 +396,10 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
         sentVerifyResponses.removeAll()
         startServicesCallCount = 0
         stopServicesCallCount = 0
+        #if os(iOS)
         prepareForSystemTerminationCallCount = 0
         backgroundRestorationLaunches.removeAll()
+        #endif
         backgroundMeshHealthRefreshCallCount = 0
         emergencyDisconnectCallCount = 0
         broadcastAnnounceCallCount = 0
@@ -414,6 +418,7 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
         }
     }
 
+    #if os(iOS)
     func prepareForSystemTerminationPreservingRestoration() {
         prepareForSystemTerminationCallCount += 1
     }
@@ -424,6 +429,7 @@ final class MockTransport: Transport, PrivateMediaDeletionPersisting,
     ) {
         backgroundRestorationLaunches.append((centralIdentifiers, peripheralIdentifiers))
     }
+    #endif
 
     func performBackgroundMeshHealthRefresh() {
         backgroundMeshHealthRefreshCallCount += 1

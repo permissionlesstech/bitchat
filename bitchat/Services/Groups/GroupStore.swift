@@ -462,22 +462,6 @@ final class GroupStore: ObservableObject {
         return group
     }
 
-    /// Restores a group from an identity backup. A backup can be older than this
-    /// device's group state, so a group already held at a newer epoch keeps its
-    /// epoch, key and roster: the older ones may be retired. When the launch load
-    /// is still pending or failed (for example on a locked device), the roster is
-    /// loaded from disk first, so the check sees the stored epoch.
-    @discardableResult
-    func restoreFromBackup(_ group: BitchatGroup, key: Data) -> Bool {
-        if (isInitialLoadPending || loadUnavailable) && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
-            loadFromDisk()
-        }
-        if let current = self.group(withID: group.groupID), current.epoch > group.epoch {
-            return false
-        }
-        return upsert(group, key: key)
-    }
-
     /// Batch-restores groups from an identity recovery backup, persisting the
     /// sealed group envelope once instead of once per group.
     func restoreFromBackupBatch(_ items: [(group: BitchatGroup, key: Data)]) {

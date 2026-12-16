@@ -232,8 +232,7 @@ final class NostrProcessedEventStore: @unchecked Sendable {
         var ids: [String] = []
         var known = Set<String>()
         var rawLines = 0
-        if !data.isEmpty {
-            let text = String(decoding: data, as: UTF8.self)
+        if !data.isEmpty, let text = String(bytes: data, encoding: .utf8) {
             for rawLine in text.split(separator: "\n", omittingEmptySubsequences: true) {
                 rawLines += 1
                 let line = rawLine.last == "\r" ? rawLine.dropLast() : rawLine

@@ -39,6 +39,7 @@ protocol MeshBackgroundLifecycleControlling: AnyObject {
     /// wake that missed the disconnect still sees how long the mesh was empty.
     var lastCompletedEmptyInterval: MeshEmptyInterval? { get }
 
+    #if os(iOS)
     /// Prepares for OS termination on iOS without cancelling CoreBluetooth
     /// scans, advertising, or pending connections so state restoration can
     /// relaunch the app on the next peer encounter.
@@ -50,6 +51,7 @@ protocol MeshBackgroundLifecycleControlling: AnyObject {
         centralIdentifiers: [String],
         peripheralIdentifiers: [String]
     )
+    #endif
 
     /// Heals background BLE discovery during periodic `BGAppRefreshTask` wakes
     /// (prunes expired pending connects, adopts OS-connected peripherals,

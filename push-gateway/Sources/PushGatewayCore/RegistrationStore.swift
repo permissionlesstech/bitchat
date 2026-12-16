@@ -2310,23 +2310,100 @@ public final class RegistrationStore: @unchecked Sendable {
         }
     }
 
-    private func replayWALLocked(from walURL: URL, at current: Date) -> (records: Int, bytes: Int) {
-        guard FileManager.default.fileExists(atPath: walURL.path),
-              let data = try? Data(contentsOf: walURL),
-              !data.isEmpty else {
-            return (0, 0)
+    private static func truncateWAL(at walURL: URL, toBytes length: Int) -> Bool {
+        guard length >= 0 else { return false }
+        #if canImport(Darwin) || canImport(Glibc)
+        let fd = walURL.path.withCString { pathPtr in
+            open(pathPtr, O_WRONLY)
+        }
+        guard fd >= 0 else {
+            let err = errno
+            logError("failed opening WAL file for truncation (errno=\(err))")
+            return false
+        }
+        var fdClosed = false
+        defer {
+            if !fdClosed {
+                _ = close(fd)
+            }
+        }
+        while ftruncate(fd, off_t(length)) < 0 {
+            let err = errno
+            if err == EINTR { continue }
+            logError("ftruncate failed on WAL file (errno=\(err))")
+            return false
+        }
+        while fsync(fd) < 0 {
+            let err = errno
+            if err == EINTR { continue }
+            if err == EINVAL || err == EOPNOTSUPP || err == EROFS {
+                break
+            }
+            logError("fsync failed after WAL truncation (errno=\(err))")
+            return false
+        }
+        let closeRC = close(fd)
+        fdClosed = true
+        guard closeRC == 0 else {
+            let err = errno
+            logError("close failed after WAL truncation (errno=\(err))")
+            return false
+        }
+        return true
+        #else
+        do {
+            let handle = try FileHandle(forUpdating: walURL)
+            defer { try? handle.close() }
+            try handle.truncate(atOffset: UInt64(length))
+            return true
+        } catch {
+            let nsErr = error as NSError
+            logError("failed truncating WAL file (domain=\(nsErr.domain), code=\(nsErr.code))")
+            return false
+        }
+        #endif
+    }
+
+    private func replayWALLocked(
+        from walURL: URL,
+        at current: Date
+    ) -> (records: Int, bytes: Int, needsFullSnapshot: Bool) {
+        guard FileManager.default.fileExists(atPath: walURL.path) else {
+            return (0, 0, false)
+        }
+        let data: Data
+        do {
+            data = try Data(contentsOf: walURL)
+        } catch {
+            let nsErr = error as NSError
+            Self.logError("failed reading WAL file (domain=\(nsErr.domain), code=\(nsErr.code))")
+            return (0, 0, true)
+        }
+        guard !data.isEmpty else {
+            return (0, 0, false)
         }
         let decoder = JSONDecoder()
         var replayed = 0
         let newline: UInt8 = 0x0A
         var lineStart = data.startIndex
+        var validEndOffset = data.startIndex
+        var hadCorruptTail = false
+        var hadUnterminatedLine = false
         while lineStart < data.endIndex {
             let lineEnd = data[lineStart...].firstIndex(of: newline) ?? data.endIndex
+            let hasNewline = lineEnd < data.endIndex
+            let nextLineStart = hasNewline ? data.index(after: lineEnd) : data.endIndex
             let slice = data[lineStart..<lineEnd]
-            lineStart = lineEnd < data.endIndex ? data.index(after: lineEnd) : data.endIndex
-            guard !slice.isEmpty else { continue }
+            lineStart = nextLineStart
+            guard !slice.isEmpty else {
+                if hasNewline {
+                    validEndOffset = nextLineStart
+                }
+                continue
+            }
             guard let record = try? decoder.decode(WALRecord.self, from: Data(slice)) else {
                 // Stop cleanly at any partial/corrupt trailing line from an unclean crash.
+                hadCorruptTail = true
                 break
             }
             switch record {
@@ -2359,8 +2436,27 @@ public final class RegistrationStore: @unchecked Sendable {
                 }
             }
             replayed += 1
+            if hasNewline {
+                validEndOffset = nextLineStart
+            } else {
+                hadUnterminatedLine = true
+            }
         }
-        return (replayed, data.count)
+        if hadCorruptTail {
+            let validByteCount = data.distance(from: data.startIndex, to: validEndOffset)
+            if Self.truncateWAL(at: walURL, toBytes: validByteCount) {
+                Self.logError("truncated corrupt WAL tail from \(data.count) to \(validByteCount) bytes")
+                return (replayed, validByteCount, false)
+            }
+            // Fall back to forcing a full snapshot compaction before allowing any WAL appends.
+            return (replayed, data.count, true)
+        }
+        if hadUnterminatedLine {
+            // The final valid record lacked a trailing newline; compact via full snapshot
+            // before accepting append-only writes so the next record cannot concatenate onto it.
+            return (replayed, data.count, true)
+        }
+        return (replayed, data.count, false)
     }
 
     private func load() {
@@ -2411,6 +2507,10 @@ public final class RegistrationStore: @unchecked Sendable {
                         let replayed = replayWALLocked(from: walURL, at: current)
                         walRecordsSinceSnapshot = replayed.records
                         walBytesSinceSnapshot = replayed.bytes
+                        if replayed.needsFullSnapshot {
+                            markNeedsFullSnapshotLocked()
+                            persistLocked()
+                        }
                     }
                     pubkeySetGeneration &+= 1
                     devicesStateGeneration &+= 1
@@ -2438,6 +2538,10 @@ public final class RegistrationStore: @unchecked Sendable {
                         let replayed = replayWALLocked(from: walURL, at: current)
                         walRecordsSinceSnapshot = replayed.records
                         walBytesSinceSnapshot = replayed.bytes
+                        if replayed.needsFullSnapshot {
+                            markNeedsFullSnapshotLocked()
+                            persistLocked()
+                        }
                     }
                     pubkeySetGeneration &+= 1
                     devicesStateGeneration &+= 1
@@ -2456,6 +2560,10 @@ public final class RegistrationStore: @unchecked Sendable {
                 let replayed = replayWALLocked(from: walURL, at: current)
                 walRecordsSinceSnapshot = replayed.records
                 walBytesSinceSnapshot = replayed.bytes
+                if replayed.needsFullSnapshot {
+                    markNeedsFullSnapshotLocked()
+                    persistLocked()
+                }
                 if replayed.records > 0 {
                     pubkeySetGeneration &+= 1
                     devicesStateGeneration &+= 1

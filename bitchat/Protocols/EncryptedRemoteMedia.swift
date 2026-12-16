@@ -222,8 +222,10 @@ enum EncryptedRemoteMedia {
             let lastByte = utf8[utf8.index(before: tail)]
             if lastByte == 0x5D { // ']'
                 let payloadEnd = utf8.index(before: tail)
-                guard payloadEnd > cursor else { return nil }
-                let payload = String(decoding: utf8[cursor..<payloadEnd], as: UTF8.self)
+                guard payloadEnd > cursor,
+                      let payload = String(bytes: utf8[cursor..<payloadEnd], encoding: .utf8) else {
+                    return nil
+                }
                 return decodeValidatedDescriptor(fromPayload: payload)
             }
             // Rare non-ASCII trailing whitespace fallback.

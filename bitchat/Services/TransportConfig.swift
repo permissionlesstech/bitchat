@@ -312,11 +312,12 @@ enum TransportConfig {
     // BLE operational delays
     static let bleInitialAnnounceDelaySeconds: TimeInterval = 0.6
     static let bleConnectTimeoutSeconds: TimeInterval = 8.0
-    static let bleRestartScanDelaySeconds: TimeInterval = 0.1
     static let blePostSubscribeAnnounceDelaySeconds: TimeInterval = 0.05
     static let blePostSubscribeFallbackAnnounceDelaySeconds: TimeInterval = 0.25
     static let blePostAnnounceDelaySeconds: TimeInterval = 0.4
+    #if os(iOS)
     static let bleBackgroundPostSubscribePeripheralAnnounceDelaySeconds: TimeInterval = 0.05
+    #endif
     static let bleForceAnnounceMinIntervalSeconds: TimeInterval = 0.15
 
     // BCH-01-004: Rate-limiting for subscription-triggered announces
@@ -388,8 +389,10 @@ enum TransportConfig {
     /// Bounded iOS `beginBackgroundTask` lease held during background BLE wakes
     /// so connect -> GATT -> announce -> local notification finish before suspension.
     static let bleBackgroundWakeLeaseSeconds: TimeInterval = 12.0
+    #if os(iOS)
     /// Short `beginBackgroundTask` lease protecting `didEnterBackground` radio prep.
     static let bleBackgroundPrepLeaseSeconds: TimeInterval = 5.0
+    #endif
     /// Brief settle window during offline `BGAppRefreshTask` wakes so a freshly
     /// restarted background scan can complete an immediate peer handshake.
     static let bleBackgroundRefreshSettleSeconds: TimeInterval = 2.5

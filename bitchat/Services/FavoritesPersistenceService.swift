@@ -68,7 +68,6 @@ final class FavoritesPersistenceService: ObservableObject {
     /// recovered Nostr key and nickname.
     let deferredRelationshipCleared = PassthroughSubject<FavoriteRelationship, Never>()
     private var noiseKeyByNostrKey: [String: Data] = [:] // npub and lowercase hex -> Noise pubkey
-    private var nostrPubkeyHexByNoiseKey: [Data: String] = [:] // Noise pubkey -> lowercased 64-hex Nostr pubkey
     private var favoriteByFingerprint: [String: (noiseKey: Data, relationship: FavoriteRelationship)] = [:]
     private var favoriteByShortPeerID: [PeerID: FavoriteRelationship] = [:]
     private let jsonEncoder = JSONEncoder()
@@ -178,17 +177,9 @@ final class FavoritesPersistenceService: ObservableObject {
         favoriteByFingerprint[fingerprint]
     }
 
-    /// O(1) cached lookup of the normalized 64-hex Nostr pubkey for a favorite's Noise key,
-    /// avoiding repeated Bech32 decoding on every push sync or peer refresh.
-    func nostrPubkeyHex(forNoiseKey noiseKey: Data) -> String? {
-        nostrPubkeyHexByNoiseKey[noiseKey]
-    }
-
     private func rebuildNostrKeyIndex() {
         var index: [String: Data] = [:]
         index.reserveCapacity(favorites.count * 2)
-        var hexByNoiseKey: [Data: String] = [:]
-        hexByNoiseKey.reserveCapacity(favorites.count)
         var byFingerprint: [String: (noiseKey: Data, relationship: FavoriteRelationship)] = [:]
         byFingerprint.reserveCapacity(favorites.count)
         var byShortPeerID: [PeerID: FavoriteRelationship] = [:]
@@ -214,7 +205,6 @@ final class FavoritesPersistenceService: ObservableObject {
             index[storedKey] = noiseKey
             index[storedKey.lowercased()] = noiseKey
             if let hex = Self.nostrPubkeyHex(from: storedKey) {
-                hexByNoiseKey[noiseKey] = hex
                 index[hex] = noiseKey
                 if let npub = Self.normalizeNostrNpub(storedKey) {
                     index[npub] = noiseKey
@@ -222,7 +212,6 @@ final class FavoritesPersistenceService: ObservableObject {
             }
         }
         noiseKeyByNostrKey = index
-        nostrPubkeyHexByNoiseKey = hexByNoiseKey
         favoriteByFingerprint = byFingerprint
         favoriteByShortPeerID = byShortPeerID
     }

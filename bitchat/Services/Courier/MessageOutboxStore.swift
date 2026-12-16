@@ -223,6 +223,7 @@ final class MessageOutboxStore: @unchecked Sendable {
         #endif
     }
 
+    #if os(iOS)
     private var shouldPersistToDisk: Bool {
         fileStore.fileURL != nil && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
     }
@@ -233,6 +234,7 @@ final class MessageOutboxStore: @unchecked Sendable {
             retryDeferredLoad()
         }
     }
+    #endif
 
     func handlePrivacyModeChanged() {
         lock.lock()

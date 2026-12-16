@@ -52,6 +52,15 @@ enum GroupCrypto {
     private struct VerifiedBindingKey: Hashable, Sendable {
         let senderSigningKey: Data
         let binding: SignedNostrBinding
+
+        static func == (lhs: VerifiedBindingKey, rhs: VerifiedBindingKey) -> Bool {
+            lhs.senderSigningKey == rhs.senderSigningKey && lhs.binding == rhs.binding
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(senderSigningKey)
+            hasher.combine(binding)
+        }
     }
 
     private struct VerifiedBindingCacheState {

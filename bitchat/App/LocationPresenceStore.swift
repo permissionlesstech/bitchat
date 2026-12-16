@@ -44,10 +44,6 @@ final class LocationPresenceStore: ObservableObject {
         normalizedSuffixedCounts[normalizedTokenLower] != nil
     }
 
-    func normalizedNickname(forLowercasedPubkey pubkey: String) -> String? {
-        normalizedNicknameByPubkey[pubkey]
-    }
-
     func setCurrentGeohash(_ geohash: String?) {
         let normalized = geohash?.lowercased()
         guard currentGeohash != normalized else { return }

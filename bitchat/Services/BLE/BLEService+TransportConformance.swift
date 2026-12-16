@@ -241,6 +241,7 @@ extension BLEService {
         peerRegistry.lastCompletedEmptyInterval
     }
 
+    #if os(iOS)
     /// Prepares for OS background termination on iOS WITHOUT cancelling
     /// CoreBluetooth scans, advertising, or pending connections so iOS
     /// preserves state restoration and relaunches the app when peers appear.
@@ -271,6 +272,7 @@ extension BLEService {
         initializeBluetoothManagersIfNeeded()
         extendBackgroundWakeIfNeeded(reason: "launch-restore")
     }
+    #endif
 
     func performBackgroundMeshHealthRefresh() {
         guard !isPanicSuspended else { return }

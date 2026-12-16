@@ -9,7 +9,6 @@ struct BLEMaintenancePolicyTests {
         let plan = BLEMaintenancePolicy.plan(
             cycle: 1,
             connectedCount: 0,
-            peerRegistryIsEmpty: true,
             elapsedSinceLastAnnounce: TransportConfig.bleAnnounceIntervalSeconds,
             hasRecentTraffic: false
         )
@@ -26,7 +25,6 @@ struct BLEMaintenancePolicyTests {
         let beforeTarget = BLEMaintenancePolicy.plan(
             cycle: 2,
             connectedCount: 2,
-            peerRegistryIsEmpty: false,
             elapsedSinceLastAnnounce: TransportConfig.bleConnectedAnnounceBaseSecondsSparse - 0.1,
             hasRecentTraffic: false,
             connectedAnnounceJitterOffset: 0
@@ -34,7 +32,6 @@ struct BLEMaintenancePolicyTests {
         let atTarget = BLEMaintenancePolicy.plan(
             cycle: 2,
             connectedCount: 2,
-            peerRegistryIsEmpty: false,
             elapsedSinceLastAnnounce: TransportConfig.bleConnectedAnnounceBaseSecondsSparse,
             hasRecentTraffic: false,
             connectedAnnounceJitterOffset: 0
@@ -50,7 +47,6 @@ struct BLEMaintenancePolicyTests {
         let beforeTarget = BLEMaintenancePolicy.plan(
             cycle: 3,
             connectedCount: TransportConfig.bleHighDegreeThreshold,
-            peerRegistryIsEmpty: false,
             elapsedSinceLastAnnounce: TransportConfig.bleConnectedAnnounceBaseSecondsDense - 0.1,
             hasRecentTraffic: false,
             connectedAnnounceJitterOffset: 0
@@ -58,7 +54,6 @@ struct BLEMaintenancePolicyTests {
         let atTarget = BLEMaintenancePolicy.plan(
             cycle: 3,
             connectedCount: TransportConfig.bleHighDegreeThreshold,
-            peerRegistryIsEmpty: false,
             elapsedSinceLastAnnounce: TransportConfig.bleConnectedAnnounceBaseSecondsDense,
             hasRecentTraffic: false,
             connectedAnnounceJitterOffset: 0
@@ -74,7 +69,6 @@ struct BLEMaintenancePolicyTests {
         let plan = BLEMaintenancePolicy.plan(
             cycle: 4,
             connectedCount: 2,
-            peerRegistryIsEmpty: false,
             elapsedSinceLastAnnounce: 10.0,
             hasRecentTraffic: true,
             connectedAnnounceJitterOffset: TransportConfig.bleConnectedAnnounceJitterSparse
@@ -89,7 +83,6 @@ struct BLEMaintenancePolicyTests {
         let cleanupAndFlush = BLEMaintenancePolicy.plan(
             cycle: 3,
             connectedCount: 1,
-            peerRegistryIsEmpty: false,
             elapsedSinceLastAnnounce: 0,
             hasRecentTraffic: false,
             connectedAnnounceJitterOffset: 0
@@ -97,7 +90,6 @@ struct BLEMaintenancePolicyTests {
         let reset = BLEMaintenancePolicy.plan(
             cycle: 6,
             connectedCount: 1,
-            peerRegistryIsEmpty: false,
             elapsedSinceLastAnnounce: 0,
             hasRecentTraffic: false,
             connectedAnnounceJitterOffset: 0

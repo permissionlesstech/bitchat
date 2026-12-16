@@ -281,21 +281,6 @@ final class NostrTransport: Transport, @unchecked Sendable {
             }
         }
 
-        /// Enqueues a burst of ack closures on `laneKey` in a single serial queue hop.
-        func enqueueBatch(
-            lane laneKey: String = directLane,
-            evictable: Bool = true,
-            items: [@Sendable () -> Void]
-        ) {
-            guard !items.isEmpty else { return }
-            queue.async {
-                for send in items {
-                    self.enqueueLocked(laneKey: laneKey, evictable: evictable, send: send)
-                }
-                self.processNext(laneKey)
-            }
-        }
-
         /// Must be called on `queue`. Mutates `lanes[laneKey]` in place via
         /// subscript `_modify` to avoid O(N) CoW cloning of `pending`.
         private func enqueueLocked(laneKey: String, evictable: Bool, send: @escaping @Sendable () -> Void) {

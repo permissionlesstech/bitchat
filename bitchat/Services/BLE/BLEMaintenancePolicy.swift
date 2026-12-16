@@ -12,7 +12,6 @@ enum BLEMaintenancePolicy {
     static func plan(
         cycle: Int,
         connectedCount: Int,
-        peerRegistryIsEmpty: Bool,
         elapsedSinceLastAnnounce: TimeInterval,
         hasRecentTraffic: Bool,
         connectedAnnounceJitterOffset: TimeInterval? = nil,

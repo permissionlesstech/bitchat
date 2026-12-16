@@ -14,10 +14,6 @@ import AppKit
 #endif
 
 struct PaymentChipView: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.openURL) private var openURL
-    @ThemedPalette private var palette
-
     enum PaymentType {
         case cashu(String)
         case lightning(String)
@@ -169,7 +165,9 @@ struct PaymentChipView: View {
 /// so Cashu wallet syncs/swaps never invalidate Lightning chips in message history.
 private struct LightningPaymentChipBody: View {
     @Environment(\.colorScheme) private var colorScheme
+    #if os(iOS)
     @Environment(\.openURL) private var openURL
+    #endif
     @ThemedPalette private var palette
 
     let paymentType: PaymentChipView.PaymentType

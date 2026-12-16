@@ -19,7 +19,6 @@ extension BLEService {
         let plan = BLEMaintenancePolicy.plan(
             cycle: maintenanceCounter,
             connectedCount: connectedCount,
-            peerRegistryIsEmpty: hasNoPeers,
             elapsedSinceLastAnnounce: elapsed,
             hasRecentTraffic: recentSeen
         )

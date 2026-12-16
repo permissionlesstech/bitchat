@@ -740,4 +740,87 @@ struct RelayWatcherPerfStabilityTests {
         #expect(!compactedText.contains(wPK2))
         #expect(!compactedText.contains(wTok2))
     }
+
+    @Test("G7: Corrupt or unterminated WAL tail is repaired before accepting further appends")
+    func g7TruncatedWALRepairBeforeFurtherAppends() async throws {
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-g7-wal-repair-\(UUID().uuidString)", isDirectory: true)
+        let persistURL = tempDir.appendingPathComponent("registrations.json")
+        let walURL = tempDir.appendingPathComponent("registrations.json.wal")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pk1 = String(format: "1%063x", 1)
+        let tok1 = String(format: "a%063x", 1)
+        let pk2 = String(format: "2%063x", 2)
+        let tok2 = String(format: "b%063x", 2)
+        let pk3 = String(format: "3%063x", 3)
+        let tok3 = String(format: "c%063x", 3)
+
+        // 1. Seed base snapshot + 1 valid WAL record.
+        let store1 = RegistrationStore(persistenceURL: persistURL, persistDebounceInterval: 0.02, now: { baseDate })
+        _ = store1.register(pubkeyHex: pk1, device: makeDevice(tok1, updatedAt: baseDate), now: baseDate)
+        store1.flush()
+        _ = store1.register(pubkeyHex: pk2, device: makeDevice(tok2, updatedAt: baseDate.addingTimeInterval(1)), now: baseDate.addingTimeInterval(1))
+        store1.markDelivered(eventID: "wal-valid-1", deviceToken: tok2, now: baseDate.addingTimeInterval(1))
+        try await waitUntil(timeout: 2.0) { store1.diskWriteCount >= 2 }
+        let validWALSize = try Data(contentsOf: walURL).count
+        #expect(validWALSize > 0)
+
+        // 2. Simulate a crash mid-write leaving a partial corrupt trailing WAL record.
+        let corruptTail = Data(#"{"upsertDevice":{"pubkey":"deadbeef"#.utf8)
+        let handle = try FileHandle(forWritingTo: walURL)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: corruptTail)
+        try handle.close()
+        #expect(try Data(contentsOf: walURL).count == validWALSize + corruptTail.count)
+
+        // 3. Reloading truncates the WAL back to the last valid record boundary before accepting appends.
+        let recovered = RegistrationStore(
+            persistenceURL: persistURL,
+            persistDebounceInterval: 0.02,
+            now: { baseDate.addingTimeInterval(2) }
+        )
+        #expect(recovered.pubkeyCount == 2)
+        #expect(recovered.hasDelivered(eventID: "wal-valid-1", deviceToken: tok2, now: baseDate.addingTimeInterval(2)))
+        #expect(try Data(contentsOf: walURL).count == validWALSize)
+
+        // 4. Subsequent append-only writes after recovery survive another unclean restart (no flush()).
+        _ = recovered.register(
+            pubkeyHex: pk3,
+            device: makeDevice(tok3, updatedAt: baseDate.addingTimeInterval(3)),
+            now: baseDate.addingTimeInterval(3)
+        )
+        recovered.markDelivered(eventID: "wal-post-repair", deviceToken: tok3, now: baseDate.addingTimeInterval(3))
+        try await waitUntil(timeout: 2.0) { recovered.diskWriteCount >= 1 }
+        #expect(FileManager.default.fileExists(atPath: walURL.path))
+
+        let reloadedAfterAppend = RegistrationStore(
+            persistenceURL: persistURL,
+            now: { baseDate.addingTimeInterval(4) }
+        )
+        #expect(reloadedAfterAppend.pubkeyCount == 3)
+        #expect(reloadedAfterAppend.hasDelivered(eventID: "wal-valid-1", deviceToken: tok2, now: baseDate.addingTimeInterval(4)))
+        #expect(reloadedAfterAppend.hasDelivered(eventID: "wal-post-repair", deviceToken: tok3, now: baseDate.addingTimeInterval(4)))
+
+        // 5. A valid final WAL line lacking its trailing newline forces full snapshot compaction before appends.
+        var walBytes = try Data(contentsOf: walURL)
+        if walBytes.last == 0x0A {
+            walBytes.removeLast()
+            try walBytes.write(to: walURL)
+        }
+        let unterminatedRecovered = RegistrationStore(
+            persistenceURL: persistURL,
+            persistDebounceInterval: 0.02,
+            now: { baseDate.addingTimeInterval(5) }
+        )
+        try await waitUntil(timeout: 2.0) { unterminatedRecovered.diskWriteCount >= 1 }
+        #expect(!FileManager.default.fileExists(atPath: walURL.path))
+        let afterCompactReload = RegistrationStore(
+            persistenceURL: persistURL,
+            now: { baseDate.addingTimeInterval(6) }
+        )
+        #expect(afterCompactReload.pubkeyCount == 3)
+        #expect(afterCompactReload.hasDelivered(eventID: "wal-post-repair", deviceToken: tok3, now: baseDate.addingTimeInterval(6)))
+    }
 }
