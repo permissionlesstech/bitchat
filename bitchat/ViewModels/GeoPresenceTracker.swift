@@ -116,9 +116,10 @@ final class GeoPresenceTracker {
         }()
         if isSelf { return }
 
-        // The open channel is usually one of the sampled cells, and its own
-        // subscription already records its senders; recording this copy too
-        // ran the participant bookkeeping twice for every event there.
+        // Sampling leaves out the open channel's geohash
+        // (`GeohashSubscriptionManager.reconcileGeohashSampling`), so this is a
+        // guard: the open channel's own subscription records its senders, and
+        // counting a sampled copy too would run the bookkeeping twice.
         let isOpenChannel: Bool = {
             if case .location(let channel) = context.activeChannel {
                 return channel.geohash.lowercased() == gh.lowercased()
