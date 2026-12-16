@@ -180,6 +180,33 @@ struct ChatMessageFormatterTests {
         #expect(unknownColor == Color(peerSeed: "totallyunknownpeer", isDark: false))
     }
 
+    /// The message list drops a tap on a link with no scheme, so a link typed
+    /// as `www.example.com` must carry `https://` to open.
+    @Test func linksWithoutSchemeOpenOverHTTPSInBothFormats() async {
+        let viewModel = makeViewModel()
+        await TestHelpers.waitForMainQueueTurn()
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        let message = BitchatMessage(
+            id: "fmt-link-scheme-1",
+            sender: "alice",
+            content: "see www.example.com and http://example.org",
+            timestamp: Date(),
+            isRelay: false,
+            senderPeerID: PeerID(str: "0123456789abcdef")
+        )
+
+        let body = formatter.formatMessageBody(message, colorScheme: .dark)
+        let text = formatter.formatMessageAsText(message, colorScheme: .dark)
+        for formatted in [body, text] {
+            // The text format also links the sender name (`bitchat://user/…`).
+            let links = formatted.runs
+                .compactMap { $0[AttributeScopes.FoundationAttributes.LinkAttribute.self] }
+                .filter { $0.scheme != "bitchat" }
+            #expect(links.map(\.absoluteString) == ["https://www.example.com", "http://example.org"])
+            #expect(links.allSatisfy(MessageListExternalURLPolicy.isAllowed))
+        }
+    }
+
     // MARK: - Helpers
 
     private func makeViewModel() -> ChatViewModel {
