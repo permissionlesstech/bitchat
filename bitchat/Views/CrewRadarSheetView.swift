@@ -31,6 +31,7 @@ struct CrewRadarSheetView: View {
     @State private var showInviteCopied = false
     @State private var statusBanner: String?
     @State private var pendingPinBroadcast = false
+    @State private var pinRequestCount = 0
     @State private var showSOSConfirmation = false
     @State private var pendingSOSLabel = ""
 
@@ -141,10 +142,11 @@ struct CrewRadarSheetView: View {
             onSendLocationBeacon(beacon)
             statusBanner = String(localized: "crew.radar.pin_sent", defaultValue: "Encrypted pin sent to crew", comment: "Confirmation after broadcasting an encrypted location pin")
         }
-        .task(id: pendingPinBroadcast) {
+        .task(id: pinRequestCount) {
             // Stop waiting for a fix after a bounded time. Otherwise the
             // "Acquiring" banner stays forever, and a fix that comes much
-            // later still sends a pin the user asked for long ago.
+            // later still sends a pin the user asked for long ago. Each
+            // pin request starts a new wait, so a retry gets its full time.
             guard pendingPinBroadcast else { return }
             let waitingBanner = statusBanner
             try? await Task.sleep(nanoseconds: UInt64(Self.pinFixWaitSeconds * 1_000_000_000))
@@ -534,6 +536,7 @@ struct CrewRadarSheetView: View {
         if !radarStore.isSharingLocation(for: group.groupID) {
             radarStore.setLocationSharing(true, for: group.groupID)
         }
+        pinRequestCount += 1
         locationManager.setCrewCoordinateCaptureEnabled(true)
         locationManager.enableLocationChannels()
         locationManager.beginLiveRefresh(owner: "crewRadar")
