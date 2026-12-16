@@ -929,6 +929,243 @@ struct UnifiedPeerServiceTests {
             #expect(service.getPeer(by: fullID) != nil)
         }
     }
+
+    @Test @MainActor
+    func verifiedGroupNostrBinding_enforcesNostrBlockInUnifiedPeerServiceAndAssociatesOnMeshBlock() throws {
+        let keychain = MockKeychain()
+        let storageSuite = "unified-group-binding-\(UUID().uuidString)"
+        let storage = UserDefaults(suiteName: storageSuite) ?? .standard
+        storage.removePersistentDomain(forName: storageSuite)
+        defer { storage.removePersistentDomain(forName: storageSuite) }
+
+        let transport = MockTransport()
+        let identityManager = SecureIdentityStateManager(keychain)
+        let vm = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: identityManager,
+            transport: transport,
+            locationManager: LocationChannelManager(storage: storage),
+            userDefaults: storage,
+            panicMediaWipe: {}
+        )
+        let myFP = vm.myNoiseFingerprint()
+
+        // Peer favorited on BLE (no favorite npub) whose Nostr pubkey is proven via a shared group's SignedNostrBinding.
+        let peerNoiseKey = TestHelpers.generateRandomData(length: 32)
+        let peerSigningKey = TestHelpers.generateRandomData(length: 32)
+        let peerFP = peerNoiseKey.sha256Fingerprint()
+        let peerShort = PeerID(publicKey: peerNoiseKey)
+        let peerFull = PeerID(hexData: peerNoiseKey)
+        let peerNostr = try NostrIdentity.generate()
+        identityManager.upsertCryptographicIdentity(
+            fingerprint: peerFP,
+            noisePublicKey: peerNoiseKey,
+            signingPublicKey: peerSigningKey,
+            claimedNickname: "GroupBoundFav"
+        )
+        #expect(FavoritesPersistenceService.shared.addFavorite(
+            peerNoisePublicKey: peerNoiseKey,
+            peerNickname: "GroupBoundFav"
+        ))
+        defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: peerNoiseKey) }
+
+        let groupID = Data(repeating: 0x6C, count: 16)
+        let group = BitchatGroup(
+            groupID: groupID,
+            name: "GroupBlockTest",
+            epoch: 1,
+            members: [
+                GroupMember(fingerprint: myFP, signingKey: TestHelpers.generateRandomData(length: 32), nickname: "Me"),
+                GroupMember(fingerprint: peerFP, signingKey: peerSigningKey, nickname: "GroupBoundFav")
+            ],
+            creatorFingerprint: myFP
+        )
+        #expect(vm.groupStore.upsert(group, key: Data(repeating: 0xCC, count: BitchatGroup.keyLength)))
+        #expect(vm.groupStore.recordVerifiedMemberNostrPubkey(
+            groupID: groupID,
+            memberFingerprint: peerFP,
+            signingKey: peerSigningKey,
+            nostrPubkeyHex: peerNostr.publicKeyHex
+        ))
+
+        // 1. Nostr-blocking the group-proven pubkey hides the offline BLE favorite from UnifiedPeerService.favorites
+        // and strips contact retention (50s > 45s unverified retention) on nearby BLE snapshots.
+        identityManager.setNostrBlocked(peerNostr.publicKeyHex, isBlocked: true)
+        vm.unifiedPeerService.refreshPeers()
+        #expect(!vm.unifiedPeerService.favorites.contains(where: { $0.noisePublicKey == peerNoiseKey }))
+
+        let anchorConnectedKey = TestHelpers.generateRandomData(length: 32)
+        let now = Date()
+        let snapshots = [
+            TransportPeerSnapshot(
+                peerID: PeerID(publicKey: anchorConnectedKey),
+                nickname: "ConnectedAnchor",
+                isConnected: true,
+                noisePublicKey: anchorConnectedKey,
+                lastSeen: now
+            ),
+            TransportPeerSnapshot(
+                peerID: peerShort,
+                nickname: "GroupBoundFav",
+                isConnected: false,
+                noisePublicKey: peerNoiseKey,
+                lastSeen: now.addingTimeInterval(-50)
+            )
+        ]
+        transport.updatePeerSnapshots(snapshots)
+        vm.unifiedPeerService.didUpdatePeerSnapshots(snapshots)
+        #expect(!vm.unifiedPeerService.peers.contains(where: { $0.peerID == peerShort }))
+
+        // 2. Mesh-blocking via UnifiedPeerService.setBlocked also associates/clears the verified group Nostr key.
+        identityManager.setNostrBlocked(peerNostr.publicKeyHex, isBlocked: false)
+        #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: peerNostr.publicKeyHex))
+        #expect(vm.unifiedPeerService.setBlocked(peerFull, blocked: true) == peerFP)
+        #expect(identityManager.isNostrBlocked(pubkeyHexLowercased: peerNostr.publicKeyHex))
+        #expect(vm.unifiedPeerService.setBlocked(peerFull, blocked: false) == peerFP)
+        #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: peerNostr.publicKeyHex))
+
+        // 3. ChatGroupContext favorite branches exclude Nostr-blocked and fingerprint-blocked favorites.
+        let favNoiseKey = TestHelpers.generateRandomData(length: 32)
+        let favFP = favNoiseKey.sha256Fingerprint()
+        let favNostr = try NostrIdentity.generate()
+        #expect(FavoritesPersistenceService.shared.establishMutualFavorite(
+            peerNoisePublicKey: favNoiseKey,
+            peerNostrPublicKey: favNostr.npub,
+            peerNickname: "BlockedInviteFav"
+        ))
+        defer {
+            FavoritesPersistenceService.shared.updatePeerFavoritedUs(peerNoisePublicKey: favNoiseKey, favorited: false)
+            FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: favNoiseKey)
+        }
+        #expect(vm.nostrReachablePeerID(forFingerprint: favFP) == PeerID(hexData: favNoiseKey))
+        #expect(vm.nostrPubkeyHex(forFingerprint: favFP) == favNostr.publicKeyHex.lowercased())
+
+        identityManager.setNostrBlocked(favNostr.publicKeyHex, isBlocked: true)
+        #expect(vm.nostrReachablePeerID(forFingerprint: favFP) == nil)
+        #expect(vm.nostrPubkeyHex(forFingerprint: favFP) == nil)
+
+        identityManager.setNostrBlocked(favNostr.publicKeyHex, isBlocked: false)
+        identityManager.setBlocked(favFP, isBlocked: true)
+        #expect(vm.nostrReachablePeerID(forFingerprint: favFP) == nil)
+        #expect(vm.nostrPubkeyHex(forFingerprint: favFP) == nil)
+    }
+
+    @Test @MainActor
+    func verifiedGroupNostrBinding_prefiltersUnrelatedContactsAndBuildsSingleSnapshotPerRefresh() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let keychain = MockKeychain()
+            let storageSuite = "unified-group-binding-perf-\(UUID().uuidString)"
+            let storage = UserDefaults(suiteName: storageSuite) ?? .standard
+            storage.removePersistentDomain(forName: storageSuite)
+            defer { storage.removePersistentDomain(forName: storageSuite) }
+
+            let transport = MockTransport()
+            let identityManager = TestIdentityManager()
+            let vm = ChatViewModel(
+                keychain: keychain,
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                identityManager: identityManager,
+                transport: transport,
+                locationManager: LocationChannelManager(storage: storage),
+                userDefaults: storage,
+                panicMediaWipe: {}
+            )
+            let myFP = vm.myNoiseFingerprint()
+
+            // Build a group with 16 verified SignedNostrBinding members.
+            var members: [GroupMember] = [
+                GroupMember(fingerprint: myFP, signingKey: TestHelpers.generateRandomData(length: 32), nickname: "Me")
+            ]
+            var groupMemberRecords: [(noiseKey: Data, signingKey: Data, fp: String, nostrHex: String)] = []
+            for idx in 0..<16 {
+                let noiseKey = TestHelpers.generateRandomData(length: 32)
+                let signingKey = TestHelpers.generateRandomData(length: 32)
+                let fp = noiseKey.sha256Fingerprint()
+                let nostr = try NostrIdentity.generate()
+                identityManager.upsertCryptographicIdentity(
+                    fingerprint: fp,
+                    noisePublicKey: noiseKey,
+                    signingPublicKey: signingKey,
+                    claimedNickname: "Member\(idx)"
+                )
+                members.append(GroupMember(fingerprint: fp, signingKey: signingKey, nickname: "Member\(idx)"))
+                groupMemberRecords.append((noiseKey, signingKey, fp, nostr.publicKeyHex))
+            }
+
+            let groupID = Data(repeating: 0x6D, count: 16)
+            let group = BitchatGroup(
+                groupID: groupID,
+                name: "LargeBindingGroup",
+                epoch: 1,
+                members: members,
+                creatorFingerprint: myFP
+            )
+            #expect(vm.groupStore.upsert(group, key: Data(repeating: 0xCD, count: BitchatGroup.keyLength)))
+            for record in groupMemberRecords {
+                #expect(vm.groupStore.recordVerifiedMemberNostrPubkey(
+                    groupID: groupID,
+                    memberFingerprint: record.fp,
+                    signingKey: record.signingKey,
+                    nostrPubkeyHex: record.nostrHex
+                ))
+            }
+
+            // Populate 25 unrelated offline contacts with full 64-hex Noise-key PeerIDs via NostrPeerRouteStore,
+            // plus 1 route for group member 0 (with a distinct route pubkey so blocking member 0's group pubkey
+            // must come from the verified group binding).
+            var unrelatedNoiseKeys: [Data] = []
+            for idx in 0..<25 {
+                let noiseKey = TestHelpers.generateRandomData(length: 32)
+                let nostr = try NostrIdentity.generate()
+                #expect(vm.nostrPeerRouteStore.upsert(
+                    noisePublicKey: noiseKey,
+                    nostrPubkey: nostr.publicKeyHex,
+                    nickname: "Unrelated\(idx)"
+                ))
+                unrelatedNoiseKeys.append(noiseKey)
+            }
+            let member0RouteNostr = try NostrIdentity.generate()
+            #expect(vm.nostrPeerRouteStore.upsert(
+                noisePublicKey: groupMemberRecords[0].noiseKey,
+                nostrPubkey: member0RouteNostr.publicKeyHex,
+                nickname: "Member0Route"
+            ))
+
+            // 1. Direct point lookup for an unrelated full Noise-key PeerID prefilters before verification
+            // (both with and without resolvedFingerprint), performing zero identity prefix lookups.
+            let sampleUnrelatedKey = unrelatedNoiseKeys[0]
+            let sampleUnrelatedFullID = PeerID(hexData: sampleUnrelatedKey)
+            let sampleUnrelatedFP = sampleUnrelatedKey.sha256Fingerprint()
+            identityManager.resetLookupCounts()
+            #expect(vm.verifiedGroupMemberNostrPubkeys(for: sampleUnrelatedFullID, resolvedFingerprint: sampleUnrelatedFP).isEmpty)
+            #expect(vm.verifiedGroupMemberNostrPubkeys(for: sampleUnrelatedFullID).isEmpty)
+            #expect(identityManager.cryptoPrefixLookupCount == 0)
+
+            // Matching member still resolves its verified group Nostr pubkey with a single lookup.
+            let member0FullID = PeerID(hexData: groupMemberRecords[0].noiseKey)
+            #expect(
+                vm.verifiedGroupMemberNostrPubkeys(for: member0FullID, resolvedFingerprint: groupMemberRecords[0].fp)
+                    == [groupMemberRecords[0].nostrHex.lowercased()]
+            )
+            #expect(identityManager.cryptoPrefixLookupCount == 1)
+
+            // 2. Empty Nostr blocklist: refreshPeers() skips group binding verification entirely.
+            identityManager.resetLookupCounts()
+            vm.unifiedPeerService.refreshPeers()
+            #expect(identityManager.cryptoPrefixLookupCount == 0)
+            #expect(vm.unifiedPeerService.peers.contains(where: { $0.peerID == member0FullID }))
+
+            // 3. Non-empty Nostr blocklist: refreshPeers() builds one snapshot (16 verified member lookups total,
+            // not 26 * 16 = 416) and hides the contact whose group-proven Nostr pubkey is blocked.
+            identityManager.setNostrBlocked(groupMemberRecords[0].nostrHex, isBlocked: true)
+            identityManager.resetLookupCounts()
+            vm.unifiedPeerService.refreshPeers()
+            #expect(identityManager.cryptoPrefixLookupCount == groupMemberRecords.count)
+            #expect(!vm.unifiedPeerService.peers.contains(where: { $0.peerID == member0FullID }))
+            #expect(vm.unifiedPeerService.peers.contains(where: { $0.peerID == sampleUnrelatedFullID }))
+        }
+    }
 }
 
 private final class TestIdentityManager: SecureIdentityStateManagerProtocol {
@@ -938,6 +1175,11 @@ private final class TestIdentityManager: SecureIdentityStateManagerProtocol {
     private var blockedNostr: Set<String> = []
     private var blockedNostrByFingerprint: [String: Set<String>] = [:]
     private var verified: Set<String> = []
+    private(set) var cryptoPrefixLookupCount = 0
+
+    func resetLookupCounts() {
+        cryptoPrefixLookupCount = 0
+    }
 
     func forceSave() {}
 
@@ -960,6 +1202,7 @@ private final class TestIdentityManager: SecureIdentityStateManagerProtocol {
     }
 
     func getCryptoIdentitiesByPeerIDPrefix(_ peerID: PeerID) -> [CryptographicIdentity] {
+        cryptoPrefixLookupCount += 1
         guard peerID.isShort else { return [] }
         return cryptoIdentities.values.filter { String($0.fingerprint.prefix(16)) == peerID.id }
     }

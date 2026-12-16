@@ -298,7 +298,8 @@ extension ChatViewModel {
         syncDirectNostrRoutes()
     }
 
-    /// Returns a 1:1 Nostr route for `member` in `group` ONLY when:
+    /// Returns the cryptographically verified `(pubkeyHex, noisePublicKey)` pair
+    /// for `member` in `group` ONLY when:
     /// 1. `member` cryptographically proved ownership of `pubkeyHex` via a bidirectional
     ///    Ed25519 + BIP-340 Schnorr `SignedNostrBinding` in `groupStore` (never an
     ///    unverified third-party `GroupStatePayload.memberRouting` assertion), and
@@ -307,15 +308,13 @@ extension ChatViewModel {
     ///    group creator cannot pair a victim's Noise fingerprint with a fake signing key), and
     /// 3. `pubkeyHex` is not already bound to a different Noise static key in
     ///    `FavoritesPersistenceService` or `nostrPeerRouteStore`.
-    func verifiedGroupMemberDirectNostrRoute(
+    func verifiedGroupMemberNostrBinding(
         for member: GroupMember,
-        in group: BitchatGroup
+        in group: BitchatGroup,
+        myFingerprint: String? = nil
     ) -> (pubkeyHex: String, noisePublicKey: Data)? {
-        let myFingerprint = myNoiseFingerprint()
-        guard member.fingerprint != myFingerprint,
-              !identityManager.isBlocked(fingerprint: member.fingerprint),
-              let pubkeyHex = groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member),
-              !identityManager.isNostrBlocked(pubkeyHexLowercased: pubkeyHex) else {
+        guard let pubkeyHex = groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member),
+              member.fingerprint != (myFingerprint ?? myNoiseFingerprint()) else {
             return nil
         }
         let shortID = PeerID(str: String(member.fingerprint.prefix(16)))
@@ -333,6 +332,116 @@ extension ChatViewModel {
             return nil
         }
         return (pubkeyHex, identity.publicKey)
+    }
+
+    func verifiedGroupMemberDirectNostrRoute(
+        for member: GroupMember,
+        in group: BitchatGroup
+    ) -> (pubkeyHex: String, noisePublicKey: Data)? {
+        guard !identityManager.isBlocked(fingerprint: member.fingerprint),
+              let verified = verifiedGroupMemberNostrBinding(for: member, in: group),
+              !identityManager.isNostrBlocked(pubkeyHexLowercased: verified.pubkeyHex) else {
+            return nil
+        }
+        return verified
+    }
+
+    /// Builds a single per-refresh lookup table of verified group-member Nostr
+    /// bindings so `UnifiedPeerService.updatePeers()` performs O(1) contact checks.
+    func verifiedGroupMemberNostrBindingSnapshot() -> UnifiedPeerService.VerifiedNostrBindingSnapshot {
+        let groups = groupStore.groups
+        guard !groups.isEmpty else { return .empty }
+        var byFingerprint: [String: [String]] = [:]
+        var byShortPeerID: [PeerID: [String]] = [:]
+        var cachedMyFingerprint: String?
+        for group in groups {
+            for member in group.members {
+                guard groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member) != nil else {
+                    continue
+                }
+                let localFP = cachedMyFingerprint ?? {
+                    let fp = myNoiseFingerprint()
+                    cachedMyFingerprint = fp
+                    return fp
+                }()
+                guard let verified = verifiedGroupMemberNostrBinding(
+                    for: member,
+                    in: group,
+                    myFingerprint: localFP
+                ) else {
+                    continue
+                }
+                if !(byFingerprint[member.fingerprint]?.contains(verified.pubkeyHex) ?? false) {
+                    byFingerprint[member.fingerprint, default: []].append(verified.pubkeyHex)
+                }
+                if member.fingerprint.count >= 16 {
+                    let shortID = PeerID(str: String(member.fingerprint.prefix(16)))
+                    if !(byShortPeerID[shortID]?.contains(verified.pubkeyHex) ?? false) {
+                        byShortPeerID[shortID, default: []].append(verified.pubkeyHex)
+                    }
+                }
+            }
+        }
+        guard !byFingerprint.isEmpty else { return .empty }
+        return UnifiedPeerService.VerifiedNostrBindingSnapshot(
+            byFingerprint: byFingerprint,
+            byShortPeerID: byShortPeerID
+        )
+    }
+
+    /// Cryptographically proven Nostr pubkeys (`SignedNostrBinding`) for `peerID`
+    /// across shared groups, retained even when a key is Nostr-blocked so BLE
+    /// favorite controls and toggles still enforce the Nostr blocklist after
+    /// `computedDirectNostrRoutes()` removes the active DM route.
+    func verifiedGroupMemberNostrPubkeys(
+        for peerID: PeerID,
+        resolvedFingerprint: String? = nil
+    ) -> [String] {
+        let targetNoiseKey: Data? = (peerID.prefix == .empty || peerID.prefix == .noise) && peerID.isNoiseKeyHex
+            ? peerID.noiseKey.flatMap {
+                $0.count == FavoritesPersistenceService.expectedNoiseKeyLength ? $0 : nil
+            }
+            : nil
+        let effectiveFingerprint = resolvedFingerprint
+            ?? targetNoiseKey.map { unifiedPeerService.cachedFingerprint(forNoiseKey: $0) }
+        let targetShortID: PeerID? = (effectiveFingerprint == nil && (peerID.prefix == .empty || peerID.prefix == .noise))
+            ? peerID.toShort()
+            : nil
+        guard effectiveFingerprint != nil || targetShortID != nil else { return [] }
+
+        var result: [String] = []
+        var cachedMyFingerprint: String?
+        for group in groupStore.groups {
+            for member in group.members {
+                if let effectiveFingerprint {
+                    guard member.fingerprint == effectiveFingerprint else { continue }
+                } else if let targetShortID {
+                    guard String(member.fingerprint.prefix(16)) == targetShortID.id else { continue }
+                }
+                guard groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member) != nil else {
+                    continue
+                }
+                let localFP = cachedMyFingerprint ?? {
+                    let fp = myNoiseFingerprint()
+                    cachedMyFingerprint = fp
+                    return fp
+                }()
+                guard let verified = verifiedGroupMemberNostrBinding(
+                    for: member,
+                    in: group,
+                    myFingerprint: localFP
+                ) else {
+                    continue
+                }
+                if let targetNoiseKey, verified.noisePublicKey != targetNoiseKey {
+                    continue
+                }
+                if !result.contains(verified.pubkeyHex) {
+                    result.append(verified.pubkeyHex)
+                }
+            }
+        }
+        return result
     }
 
     /// Computes supplemental 1:1 Nostr DM routes from verified per-peer sources only.
