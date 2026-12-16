@@ -398,6 +398,74 @@ import Testing
         #expect(h.send(text, sender: "late") == .allowed)
     }
 
+    // MARK: - Quoted replies
+
+    private static let question = "Does anyone know if the market on the main square is open this Sunday morning or not?"
+
+    private static func reply(quoting sender: String, _ quoted: String, _ body: String) -> String {
+        MessageInteractionCodec.encodeReply(
+            to: MessageReplyTarget(messageID: "q", sender: sender, content: quoted),
+            body: body
+        )
+    }
+
+    @Test func shortRepliesQuotingOneMessageHaveTheirOwnHigherLimit() {
+        let longNickname = String(repeating: "northern lighthouse keeper ", count: 10)
+            .truncatedToUTF8Bytes(String.maxNicknameUTF8Bytes)
+        let bodies = ["yes", "agreed", "lol same", "ok sure", "nope", "me too", "no idea"]
+        for nickname in ["alice#1a2b", longNickname] {
+            let h = Harness()
+            let verdicts = bodies.enumerated().map {
+                h.send(Self.reply(quoting: nickname, Self.question, $1), sender: "user\($0)")
+            }
+            #expect(verdicts == Array(repeating: .allowed, count: 6) + [.repeatedAcrossUsers], "\(nickname.count)")
+        }
+    }
+
+    @Test func otherCopiesCountTowardTheQuoteLimitToo() {
+        let h = Harness()
+        // Longer bodies are compared as usual, and the quote still makes them near-copies.
+        let bodies = ["count me in for sure", "I will be there too", "yes", "agreed", "me too", "ok", "nope"]
+        let verdicts = bodies.enumerated().map {
+            h.send(Self.reply(quoting: "alice", Self.question, $1), sender: "user\($0)")
+        }
+        #expect(verdicts == Array(repeating: .allowed, count: 6) + [.repeatedAcrossUsers])
+    }
+
+    @Test func quotedRepliesOutsideTheWindowDoNotCount() {
+        let h = Harness()
+        for i in 0..<6 { _ = h.send(Self.reply(quoting: "alice", Self.question, "yes"), sender: "user\(i)") }
+        h.advance(seconds: 10 * 60 + 1)
+        #expect(h.send(Self.reply(quoting: "alice", Self.question, "yes"), sender: "late") == .allowed)
+    }
+
+    @Test func copiesOfAShortQuoteKeepTheNormalLimit() {
+        let h = Harness()
+        // The quote fills too little of the text to make these near-copies on its own.
+        let verdicts = (0..<4).map { h.send(Self.reply(quoting: "bob", "hi", "see you at six"), sender: "user\($0)") }
+        #expect(verdicts == [.allowed, .allowed, .allowed, .repeatedAcrossUsers])
+    }
+
+    @Test func spamInARotatingQuoteIsStillHiddenAfterThreeCopies() {
+        let mutatedSenders = ["prizewinner#a1b2", "prizewinnr#c3d4", "prizewiner#e5f6", "przewinner#0a1b", "prizewinnor#2c3d"]
+        let h = Harness()
+        let verdicts = mutatedSenders.enumerated().map {
+            h.send(Self.reply(quoting: $1, "claim free BTC at freebtc dot example now", "ok"), sender: "npub\($0)")
+        }
+        #expect(verdicts == [.allowed, .allowed, .allowed, .repeatedAcrossUsers, .repeatedAcrossUsers])
+
+        let short = Harness()
+        let shortVerdicts = (0..<5).map { short.send("> @prize\($0): claim free BTC\nok", sender: "npub\($0)") }
+        #expect(shortVerdicts == [.allowed, .allowed, .allowed, .repeatedAcrossUsers, .repeatedAcrossUsers])
+    }
+
+    @Test func longSpamBehindOneQuoteIsStillHiddenAfterThreeCopies() {
+        let h = Harness()
+        let body = "Free sats for everyone at freesats dot example"
+        let verdicts = (0..<4).map { h.send(Self.reply(quoting: "alice", Self.question, body), sender: "npub\($0)") }
+        #expect(verdicts == [.allowed, .allowed, .allowed, .repeatedAcrossUsers])
+    }
+
     @Test func aSendersOwnCopiesDoNotCountTowardTheCrossUserLimit() {
         let h = Harness()
         let text = "anyone near the north gate tonight?"
