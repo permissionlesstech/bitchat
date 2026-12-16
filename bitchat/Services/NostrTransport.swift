@@ -20,6 +20,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
         let sendEventImmediately: @MainActor (NostrEvent, @escaping @MainActor (Bool) -> Void) -> Void
         private let customSendEventIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext) -> Void)?
         private let customSendEventImmediatelyIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext, @escaping @MainActor (Bool) -> Void) -> Void)?
+        let cancelDeferredGeohashSends: @MainActor () -> Void
         let geohashForIdentity: @MainActor (NostrIdentity) -> String?
         /// Emits whether a relay that carries private messages is up
         /// (fail-closed behind Tor). A connected geohash/custom relay alone
@@ -46,6 +47,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
             peerInteropStore: NostrPeerInteropStore = .shared,
             sendEventIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext) -> Void)? = nil,
             sendEventImmediatelyIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext, @escaping @MainActor (Bool) -> Void) -> Void)? = nil,
+            cancelDeferredGeohashSends: (@MainActor () -> Void)? = nil,
             geohashForIdentity: (@MainActor (NostrIdentity) -> String?)? = nil
         ) {
             self.notificationCenter = notificationCenter
@@ -61,6 +63,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
             }
             self.customSendEventIsolated = sendEventIsolated
             self.customSendEventImmediatelyIsolated = sendEventImmediatelyIsolated
+            self.cancelDeferredGeohashSends = cancelDeferredGeohashSends ?? {}
             self.geohashForIdentity = geohashForIdentity ?? { _ in nil }
             self.relayConnectivity = relayConnectivity
             // Default pacer drives its throttle through the same injected
@@ -93,6 +96,24 @@ final class NostrTransport: Transport, @unchecked Sendable {
         }
 
         @MainActor
+        func isGeohashIdentitySendStillValid(
+            _ identity: NostrIdentity,
+            expectedGeohashGeneration: UInt64
+        ) -> Bool {
+            if ackPacer.currentGeohashGeneration() == expectedGeohashGeneration {
+                return true
+            }
+            // Device-seed rotation invalidates derived geohash personas while
+            // keeping inbound account-DM ACKs signed by the unchanged account key.
+            guard geohashForIdentity(identity) == nil,
+                  !identity.publicKeyHex.isEmpty,
+                  let current = try? currentIdentity() else {
+                return false
+            }
+            return identity.publicKeyHex.lowercased() == current.publicKeyHex.lowercased()
+        }
+
+        @MainActor
         static func live(idBridge: NostrIdentityBridge) -> Dependencies {
             Dependencies(
                 notificationCenter: .default,
@@ -115,6 +136,9 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 },
                 sendEventImmediatelyIsolated: { event, context, completion in
                     NostrRelayManager.shared.sendEventImmediately(event, isolationContext: context, completion: completion)
+                },
+                cancelDeferredGeohashSends: {
+                    NostrRelayManager.shared.cancelDeferredGeohashSends()
                 },
                 geohashForIdentity: { identity in
                     let pubHex = identity.publicKeyHex.lowercased()
@@ -222,6 +246,15 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 return identity.publicKeyHex.lowercased()
             }
         }
+
+        var capturedSenderPubkeyHex: String? {
+            switch self {
+            case .readDirect, .deliveredDirect:
+                return nil
+            case .deliveredGeohash(_, _, let identity), .readGeohash(_, _, let identity):
+                return identity.publicKeyHex.lowercased()
+            }
+        }
     }
 
     /// Ack pacing shared across transport instances. Geohash acks are sent
@@ -245,6 +278,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
         private struct PendingAck {
             let send: () -> Void
             let evictable: Bool
+            let senderPubkeyHex: String?
         }
 
         private struct Lane {
@@ -259,6 +293,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
         private let queue = DispatchQueue(label: "chat.bitchat.nostr-ack-pacer")
         private var lanes: [String: Lane] = [:]
         private var generation: UInt64 = 0
+        private var geohashGeneration: UInt64 = 0
         private let interval: TimeInterval = TransportConfig.nostrReadAckInterval
         private let scheduleAfter: Scheduler
 
@@ -271,7 +306,12 @@ final class NostrTransport: Transport, @unchecked Sendable {
         /// At the cap, the oldest evictable ack in the lane is dropped. With
         /// none queued, a new evictable ack is dropped, and READs wait up to a
         /// higher limit.
-        func enqueue(lane laneKey: String = directLane, evictable: Bool = true, _ send: @escaping @Sendable () -> Void) {
+        func enqueue(
+            lane laneKey: String = directLane,
+            evictable: Bool = true,
+            senderPubkeyHex: String? = nil,
+            _ send: @escaping @Sendable () -> Void
+        ) {
             queue.async {
                 var lane = self.lanes[laneKey] ?? Lane()
                 let waiting = lane.pending.count - lane.pendingHead
@@ -284,7 +324,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
                         return
                     }
                 }
-                lane.pending.append(PendingAck(send: send, evictable: evictable))
+                lane.pending.append(PendingAck(send: send, evictable: evictable, senderPubkeyHex: senderPubkeyHex))
                 self.lanes[laneKey] = lane
                 self.processNext(laneKey)
             }
@@ -296,13 +336,52 @@ final class NostrTransport: Transport, @unchecked Sendable {
             queue.sync { generation }
         }
 
+        /// Returns the current geohash-persona generation so in-flight geohash
+        /// ACKs and DMs reject retired device-seed identities before publishing.
+        func currentGeohashGeneration() -> UInt64 {
+            queue.sync { geohashGeneration }
+        }
+
         /// Synchronously drops all queued ACK closures (which may capture
         /// pre-panic Nostr identities and peer IDs) and fences any in-flight
         /// pacing timer callback.
         func resetForPanic() {
             queue.sync {
                 self.generation &+= 1
+                self.geohashGeneration &+= 1
                 self.lanes.removeAll(keepingCapacity: false)
+            }
+        }
+
+        /// Synchronously drops queued ACKs captured for retired seed-derived
+        /// geohash identities and fences in-flight geohash wraps, while
+        /// preserving direct account ACKs, unattributed closures, and inbound
+        /// account-DM ACKs signed by `preservingAccountPubkeyHex`.
+        func resetGeohashAcks(preservingAccountPubkeyHex: String? = nil) {
+            let preserved = preservingAccountPubkeyHex?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            queue.sync {
+                self.geohashGeneration &+= 1
+                for laneKey in Array(self.lanes.keys) {
+                    guard var lane = self.lanes[laneKey] else { continue }
+                    if lane.pendingHead < lane.pending.count {
+                        let keptTail = lane.pending[lane.pendingHead...].filter { item in
+                            guard let senderHex = item.senderPubkeyHex else { return true }
+                            return senderHex == preserved
+                        }
+                        lane.pending = Array(keptTail)
+                        lane.pendingHead = 0
+                    } else {
+                        lane.pending.removeAll(keepingCapacity: true)
+                        lane.pendingHead = 0
+                    }
+                    if !lane.isSending && lane.pending.isEmpty {
+                        self.lanes.removeValue(forKey: laneKey)
+                    } else {
+                        self.lanes[laneKey] = lane
+                    }
+                }
             }
         }
 
@@ -651,9 +730,23 @@ final class NostrTransport: Transport, @unchecked Sendable {
     /// until their ack leaves the queue.
     private func enqueueAck(_ ack: QueuedAck) {
         let generation = dependencies.ackPacer.currentGeneration()
-        dependencies.ackPacer.enqueue(lane: ack.paceLane, evictable: ack.isEvictable) {
-            self.sendAckItem(ack, generation: generation)
+        let geohashGeneration = dependencies.ackPacer.currentGeohashGeneration()
+        dependencies.ackPacer.enqueue(
+            lane: ack.paceLane,
+            evictable: ack.isEvictable,
+            senderPubkeyHex: ack.capturedSenderPubkeyHex
+        ) {
+            self.sendAckItem(ack, generation: generation, geohashGeneration: geohashGeneration)
         }
+    }
+
+    func resetGeohashAcks(preservingAccountPubkeyHex: String? = nil) {
+        dependencies.ackPacer.resetGeohashAcks(preservingAccountPubkeyHex: preservingAccountPubkeyHex)
+    }
+
+    @MainActor
+    func cancelDeferredGeohashSends() {
+        dependencies.cancelDeferredGeohashSends()
     }
 
     /// Returns the active Nostr sender public key (lowercased hex), used to bind
@@ -954,9 +1047,11 @@ extension NostrTransport {
 
     func sendPrivateMessageGeohash(content: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, messageID: String) {
         let generation = dependencies.ackPacer.currentGeneration()
+        let geohashGeneration = dependencies.ackPacer.currentGeohashGeneration()
         Task { @MainActor [weak self] in
             guard let self else { return }
-            guard dependencies.ackPacer.currentGeneration() == generation else { return }
+            guard dependencies.ackPacer.currentGeneration() == generation,
+                  dependencies.isGeohashIdentitySendStillValid(identity, expectedGeohashGeneration: geohashGeneration) else { return }
             guard !recipientHex.isEmpty else { return }
             SecureLogger.debug("GeoDM: send PM mid=\(messageID.prefix(8))…", category: .nostr)
             guard let embedded = NostrEmbeddedBitChat.encodePMForNostrNoRecipient(content: content, messageID: messageID) else {
@@ -970,7 +1065,8 @@ extension NostrTransport {
                 senderIdentity: identity,
                 registerPending: true,
                 isolationContext: context,
-                expectedGeneration: generation
+                expectedGeneration: generation,
+                expectedGeohashGeneration: geohashGeneration
             )
         }
     }
@@ -985,9 +1081,11 @@ extension NostrTransport {
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         let generation = dependencies.ackPacer.currentGeneration()
+        let geohashGeneration = dependencies.ackPacer.currentGeohashGeneration()
         Task { @MainActor [weak self] in
             guard let self,
                   self.dependencies.ackPacer.currentGeneration() == generation,
+                  self.dependencies.isGeohashIdentitySendStillValid(identity, expectedGeohashGeneration: geohashGeneration),
                   !recipientHex.isEmpty else {
                 completion(false)
                 return
@@ -1006,6 +1104,7 @@ extension NostrTransport {
                 registerPending: true,
                 isolationContext: context,
                 expectedGeneration: generation,
+                expectedGeohashGeneration: geohashGeneration,
                 completion: completion
             )
         }
@@ -1037,6 +1136,7 @@ extension NostrTransport {
         registerPending: Bool = false,
         isolationContext: TorURLSession.IsolationContext = .nostrDM,
         expectedGeneration: UInt64? = nil,
+        expectedGeohashGeneration: UInt64? = nil,
         confirmedCompletion: (@MainActor @Sendable (Bool) -> Void)? = nil
     ) {
         let generation = expectedGeneration ?? dependencies.ackPacer.currentGeneration()
@@ -1059,6 +1159,14 @@ extension NostrTransport {
             }
             await MainActor.run {
                 guard dependencies.ackPacer.currentGeneration() == generation else {
+                    confirmedCompletion?(false)
+                    return
+                }
+                if let expectedGeohashGeneration,
+                   !dependencies.isGeohashIdentitySendStillValid(
+                       senderIdentity,
+                       expectedGeohashGeneration: expectedGeohashGeneration
+                   ) {
                     confirmedCompletion?(false)
                     return
                 }
@@ -1171,6 +1279,7 @@ extension NostrTransport {
         registerPending: Bool = false,
         isolationContext: TorURLSession.IsolationContext = .nostrDM,
         expectedGeneration: UInt64,
+        expectedGeohashGeneration: UInt64? = nil,
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         sendWrappedMessage(
@@ -1181,13 +1290,14 @@ extension NostrTransport {
             registerPending: registerPending,
             isolationContext: isolationContext,
             expectedGeneration: expectedGeneration,
+            expectedGeohashGeneration: expectedGeohashGeneration,
             confirmedCompletion: completion
         )
     }
 
 
     /// Sends a single ack item (invoked by the pacer, one per interval)
-    private func sendAckItem(_ item: QueuedAck, generation: UInt64) {
+    private func sendAckItem(_ item: QueuedAck, generation: UInt64, geohashGeneration: UInt64) {
         Task { @MainActor in
             // Reject ACKs that were already handed off to MainActor before a
             // panic wipe so they cannot sign or publish with pre-panic keys.
@@ -1218,16 +1328,34 @@ extension NostrTransport {
                 sendWrappedMessage(content: ack, recipientHex: recipientHex, senderIdentity: senderIdentity, registerPending: true, isolationContext: .nostrDM, expectedGeneration: generation)
 
             case .deliveredGeohash(let messageID, let recipientHex, let identity):
+                guard dependencies.isGeohashIdentitySendStillValid(identity, expectedGeohashGeneration: geohashGeneration) else { return }
                 SecureLogger.debug("GeoDM: send DELIVERED mid=\(messageID.prefix(8))…", category: .nostr)
                 guard let embedded = NostrEmbeddedBitChat.encodeAckForNostrNoRecipient(type: .delivered, messageID: messageID) else { return }
                 let context = geohashIsolationContext(for: identity)
-                sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: identity, registerPending: true, isolationContext: context, expectedGeneration: generation)
+                sendWrappedMessage(
+                    content: embedded,
+                    recipientHex: recipientHex,
+                    senderIdentity: identity,
+                    registerPending: true,
+                    isolationContext: context,
+                    expectedGeneration: generation,
+                    expectedGeohashGeneration: geohashGeneration
+                )
 
             case .readGeohash(let messageID, let recipientHex, let identity):
+                guard dependencies.isGeohashIdentitySendStillValid(identity, expectedGeohashGeneration: geohashGeneration) else { return }
                 SecureLogger.debug("GeoDM: send READ mid=\(messageID.prefix(8))…", category: .nostr)
                 guard let embedded = NostrEmbeddedBitChat.encodeAckForNostrNoRecipient(type: .readReceipt, messageID: messageID) else { return }
                 let context = geohashIsolationContext(for: identity)
-                sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: identity, registerPending: true, isolationContext: context, expectedGeneration: generation)
+                sendWrappedMessage(
+                    content: embedded,
+                    recipientHex: recipientHex,
+                    senderIdentity: identity,
+                    registerPending: true,
+                    isolationContext: context,
+                    expectedGeneration: generation,
+                    expectedGeohashGeneration: geohashGeneration
+                )
             }
         }
     }
