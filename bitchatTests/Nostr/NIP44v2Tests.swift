@@ -288,4 +288,37 @@ struct NIP44v2Tests {
         )
         #expect(decryptedUntagged.selfCopyPeerWireMode == nil)
     }
+
+    @Test func decryptDataMatchesDecryptAndRejectsInvalidUTF8() throws {
+        let convKey = Data(repeating: 0x42, count: 32)
+        let message = "NIP-44 streaming JSON test 🔐 café / path"
+        let payload = try NIP44v2.encrypt(plaintext: message, conversationKey: convKey)
+
+        let decryptedString = try NIP44v2.decrypt(payload: payload, conversationKey: convKey)
+        let decryptedData = try NIP44v2.decryptData(payload: payload, conversationKey: convKey)
+        #expect(decryptedData == Data(decryptedString.utf8))
+        #expect(decryptedString == message)
+
+        let validSamples: [Data] = [
+            Data(),
+            Data("plain ascii 123".utf8),
+            Data("café 🔐 日本語".utf8),
+            Data([0xEF, 0xBB, 0xBF, 0x41])
+        ]
+        for sample in validSamples {
+            #expect(NIP44v2.isValidUTF8(sample) == (String(data: sample, encoding: .utf8) != nil))
+        }
+
+        let invalidSamples: [Data] = [
+            Data([0x80]),                   // stray continuation byte
+            Data([0xC0, 0x80]),             // overlong encoding
+            Data([0xE2, 0x82]),             // truncated 3-byte sequence
+            Data([0xED, 0xA0, 0x80]),       // UTF-16 surrogate
+            Data([0xF4, 0x90, 0x80, 0x80]), // code point > U+10FFFF
+            Data([0x41, 0x42, 0xFF])        // ASCII prefix + invalid trailing byte
+        ]
+        for sample in invalidSamples {
+            #expect(NIP44v2.isValidUTF8(sample) == false)
+        }
+    }
 }
