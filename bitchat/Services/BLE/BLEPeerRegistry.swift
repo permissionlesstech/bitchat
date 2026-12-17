@@ -242,7 +242,7 @@ struct BLEPeerRegistry {
             setPeer(peer, for: peerID)
             return BLEPeerAnnounceUpdate(
                 isNewPeer: false,
-                wasDisconnected: false,
+                wasDisconnected: !existing.isConnected && isConnected,
                 previousNickname: existing.nickname,
                 ignoredStaleAnnounce: true
             )

@@ -119,6 +119,7 @@ final class MeshTopologyTracker {
             for (peer, _) in stale {
                 self.claims.removeValue(forKey: peer)
                 self.lastSeen.removeValue(forKey: peer)
+                self.claimAnnounceTimestamp.removeValue(forKey: peer)
             }
             self.observedVersions = self.observedVersions.filter { $0.value.seenAt >= deadline }
         }
