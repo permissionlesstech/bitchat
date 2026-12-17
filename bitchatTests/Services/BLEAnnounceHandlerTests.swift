@@ -606,6 +606,57 @@ struct BLEAnnounceHandlerTests {
         #expect(refusal.reason == .authenticatedKey)
     }
 
+    /// Copies that don't prove a nearby sender holds the refused key.
+    enum UnprovenRefusal: CaseIterable, CustomTestStringConvertible {
+        case unsigned
+        case invalidSignature
+        case relayed
+
+        var testDescription: String {
+            switch self {
+            case .unsigned: "unsigned"
+            case .invalidSignature: "bad signature"
+            case .relayed: "relayed (TTL 6)"
+            }
+        }
+    }
+
+    /// Review finding on #2434: the pin checks run before the signature
+    /// checks, so an unsigned fake, a badly signed one, or one relayed from
+    /// afar still reached the report, and one sender could warn every node
+    /// in reach. Each is still refused; none is reported.
+    @Test(arguments: UnprovenRefusal.allCases, [SigningKeyRefusalReason.pinnedKey, .authenticatedKey])
+    func unprovenRefusalsAreNotReported(_ copy: UnprovenRefusal, reason: SigningKeyRefusalReason) throws {
+        let now = Date(timeIntervalSince1970: 1_000)
+        let noiseKey = Data(repeating: 0x9D, count: 32)
+        let peerID = PeerID(publicKey: noiseKey)
+        let packet = try makeAnnouncePacket(
+            noisePublicKey: noiseKey,
+            peerID: peerID,
+            timestamp: timestamp(now),
+            signature: copy == .unsigned ? nil : Data(repeating: 0xEE, count: 64),
+            ttl: copy == .relayed ? TransportConfig.messageTTLDefault - 1 : TransportConfig.messageTTLDefault
+        )
+
+        let recorder = Recorder()
+        recorder.existingNoisePublicKey = noiseKey
+        switch reason {
+        case .pinnedKey:
+            recorder.existingSigningPublicKey = Data(repeating: 0x42, count: 32)
+        case .authenticatedKey:
+            recorder.authenticatedSigningPublicKey = Data(repeating: 0x42, count: 32)
+        }
+        recorder.signatureValid = copy != .invalidSignature
+        let handler = makeHandler(recorder: recorder, now: now)
+
+        handler.handle(packet, from: peerID)
+
+        #expect(recorder.refusedSigningKeys.isEmpty)
+        // Still refused: nothing is stored or persisted.
+        #expect(recorder.upsertCalls.isEmpty)
+        #expect(recorder.persistedIdentities.isEmpty)
+    }
+
     @Test
     func noiseKeyMismatchStaysLogOnly() throws {
         let now = Date(timeIntervalSince1970: 1_000)

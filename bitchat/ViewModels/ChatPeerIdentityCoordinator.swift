@@ -15,27 +15,20 @@ import Foundation
 /// its context members deliberately sit one level below those wrappers
 /// (`unifiedIsBlocked(_:)` vs `isPeerBlocked(_:)`, `unifiedFingerprint(for:)`
 /// vs `getFingerprint(for:)`, …) to avoid call cycles.
+///
+/// `privateMessages(for:)`, `appendPrivateMessage(_:to:)` and
+/// `markPrivateChatRead(_:)` come from `ChatDirectMessageStoreContext`.
 @MainActor
-protocol ChatPeerIdentityContext: AnyObject {
+protocol ChatPeerIdentityContext: ChatDirectMessageStoreContext {
     // MARK: Conversation state
     var privateChats: [PeerID: [BitchatMessage]] { get }
-    /// A single private chat's timeline. Witnessed by the store-direct
-    /// lookup on `ChatViewModel` (no `privateChats` dictionary build).
-    func privateMessages(for peerID: PeerID) -> [BitchatMessage]
     var unreadPrivateMessages: Set<PeerID> { get }
-    /// Clears the peer's unread flag (single-writer store intent).
-    func markPrivateChatRead(_ peerID: PeerID)
     /// Sets the peer's unread flag (shared requirement with the inbound DM
     /// paths; witness on `ChatViewModel`).
     func markPrivateChatUnread(_ peerID: PeerID)
     /// Moves all messages from `oldPeerID`'s chat into `newPeerID`'s chat
     /// (dedup by ID, order preserved, unread carried, old chat removed).
     func migratePrivateChat(from oldPeerID: PeerID, to newPeerID: PeerID)
-    /// Appends a private message via the single-writer store intent; returns
-    /// `false` when that chat already holds a message with the same ID
-    /// (shared requirement with `ChatLifecycleContext`).
-    @discardableResult
-    func appendPrivateMessage(_ message: BitchatMessage, to peerID: PeerID) -> Bool
     var selectedPrivateChatPeer: PeerID? { get set }
     var selectedPrivateChatFingerprint: String? { get set }
     var myPeerID: PeerID { get }
@@ -735,12 +728,21 @@ extension ChatPeerIdentityCoordinator {
     /// Prefix of a refused-key notice's ID. The rest is the refused key, so
     /// the store's per-chat ID index keeps it to one notice per offending key.
     static let refusedSigningKeyNoticeIDPrefix = "signing-key-refused-"
+    /// No new notice while the chat holds one stamped this recently.
+    static let refusedSigningKeyNoticeWindow: TimeInterval = 10 * 60
+    /// Most notices a chat ever holds.
+    static let refusedSigningKeyNoticeLimit = 3
 
     /// Warns in the contact's existing private chat that someone presented a
     /// different signing key for them and bitchat refused it. Nothing is
     /// migrated or trusted, and with no chat to warn in nothing is created.
-    /// No notice is added while the newest message already is one, so a
-    /// stream of freshly generated keys cannot flood the chat.
+    ///
+    /// Signing keys cost nothing to generate, so a stream of fresh keys must
+    /// not flood the chat. No notice is added while the chat holds one
+    /// stamped within `refusedSigningKeyNoticeWindow` by this device's clock,
+    /// and never more than `refusedSigningKeyNoticeLimit` in total. Neither
+    /// check reads the chat's time-sorted order: a message dated ahead of the
+    /// local clock sorts after every notice.
     @MainActor
     func warnOfRefusedSigningKey(
         for peerID: PeerID,
@@ -748,11 +750,18 @@ extension ChatPeerIdentityCoordinator {
         signingPublicKey: Data,
         reason: SigningKeyRefusalReason
     ) {
-        guard let chatID = existingPrivateChat(for: peerID, noisePublicKey: noisePublicKey) else {
+        guard let context,
+              let chatID = existingPrivateChat(for: peerID, noisePublicKey: noisePublicKey) else {
             return
         }
-        if let newest = context.privateMessages(for: chatID).last,
-           newest.id.hasPrefix(Self.refusedSigningKeyNoticeIDPrefix) {
+        let now = Date()
+        let notices = context.privateMessages(for: chatID).filter {
+            $0.id.hasPrefix(Self.refusedSigningKeyNoticeIDPrefix)
+        }
+        // A notice stamped ahead of `now` (the clock moved back) counts as
+        // recent, which errs toward silence.
+        guard notices.count < Self.refusedSigningKeyNoticeLimit,
+              !notices.contains(where: { now.timeIntervalSince($0.timestamp) < Self.refusedSigningKeyNoticeWindow }) else {
             return
         }
         // The name comes from what this device already knows. The refused
@@ -766,7 +775,7 @@ extension ChatPeerIdentityCoordinator {
                 locale: .current,
                 resolveNickname(for: peerID)
             ),
-            timestamp: Date(),
+            timestamp: now,
             isRelay: false,
             originalSender: nil,
             isPrivate: true,
@@ -787,13 +796,15 @@ extension ChatPeerIdentityCoordinator {
 private extension ChatPeerIdentityCoordinator {
     /// The chat already held with this contact: the open one if it is theirs,
     /// else the first with messages under their mesh ID, full Noise key, or
-    /// bridged Nostr key.
+    /// account Nostr alias (`accountNostrPeerID(for:)`, which also resolves
+    /// favorite-backed aliases with no route entry).
     @MainActor
     func existingPrivateChat(for peerID: PeerID, noisePublicKey: Data) -> PeerID? {
+        guard let context else { return nil }
         let noisePeerID = PeerID(hexData: noisePublicKey)
         var candidates = [peerID, noisePeerID]
-        if let nostrPublicKey = context.nostrRoute(forPeerID: noisePeerID)?.nostrPubkeyHex {
-            candidates.append(PeerID(nostr_: nostrPublicKey))
+        if let nostrPeerID = accountNostrPeerID(for: noisePeerID) {
+            candidates.append(nostrPeerID)
         }
         if let selected = context.selectedPrivateChatPeer, candidates.contains(selected) {
             return selected

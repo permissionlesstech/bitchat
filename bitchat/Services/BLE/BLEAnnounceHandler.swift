@@ -28,7 +28,8 @@ struct BLEAnnounceHandlerEnvironment {
     /// Verifies the packet signature against the announced signing key.
     let verifySignature: (_ packet: BitchatPacket, _ signingPublicKey: Data) -> Bool
     /// Reports an announce refused because its signing key contradicts the
-    /// one bound to this peer, so the chat can warn. A Noise-key mismatch is
+    /// one bound to this peer, so the chat can warn. Only a direct announce
+    /// validly signed by the refused key is reported. A Noise-key mismatch is
     /// not reported: it stays log-only.
     let reportRefusedSigningKey: (
         _ peerID: PeerID,
@@ -169,26 +170,37 @@ final class BLEAnnounceHandler {
         if case .reject(.keyMismatch) = trustDecision {
             SecureLogger.warning("⚠️ Announce key mismatch for \(peerID.id.prefix(8))… — keeping unverified", category: .security)
         }
+        let isDirectAnnounce = packet.ttl == env.messageTTL
+        // The pin checks run before the signature checks, so a refusal alone
+        // doesn't show anyone holds the refused key. Report only a direct
+        // announce validly signed by it: a nearby sender that holds the key.
+        // Unsigned, badly signed, and relayed copies are still refused, but
+        // reporting them would let one sender warn every node in reach.
+        let refusalIsProven = hasSignature && signatureValid && isDirectAnnounce
         if case .reject(.signingKeyMismatch) = trustDecision {
             SecureLogger.warning("🚨 Announce signing-key mismatch for \(peerID.id.prefix(8))… — refusing to replace pinned signing key (possible impersonation attempt)", category: .security)
-            env.reportRefusedSigningKey(
-                peerID,
-                announcement.noisePublicKey,
-                announcement.signingPublicKey,
-                .pinnedKey
-            )
+            if refusalIsProven {
+                env.reportRefusedSigningKey(
+                    peerID,
+                    announcement.noisePublicKey,
+                    announcement.signingPublicKey,
+                    .pinnedKey
+                )
+            }
         }
         if case .reject(.authenticatedSigningKeyMismatch) = trustDecision {
             SecureLogger.warning(
                 "⚠️ Announce signing-key replacement rejected for Noise-authenticated peer \(peerID.id.prefix(8))…",
                 category: .security
             )
-            env.reportRefusedSigningKey(
-                peerID,
-                announcement.noisePublicKey,
-                announcement.signingPublicKey,
-                .authenticatedKey
-            )
+            if refusalIsProven {
+                env.reportRefusedSigningKey(
+                    peerID,
+                    announcement.noisePublicKey,
+                    announcement.signingPublicKey,
+                    .authenticatedKey
+                )
+            }
         }
         var verifiedAnnounce = trustDecision.isVerified
 
@@ -196,7 +208,6 @@ final class BLEAnnounceHandler {
         var isReconnectedPeer = false
         var didChangeObservableState = false
         let directLinkState = env.linkState(peerID)
-        let isDirectAnnounce = packet.ttl == env.messageTTL
         // A "direct" announce arriving on a link that another peer already
         // owns is either a rotation heal or a replay with its TTL restored;
         // both are ambiguous, so only the rebind (which containment-checks
