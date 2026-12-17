@@ -214,6 +214,7 @@ extension ChatViewModel {
         }
         if blocked {
             nostrPeerRouteStore.removeRoute(forFingerprint: fingerprint)
+            groupCoordinator.leaveGroupsCreated(by: fingerprint)
         }
         syncDirectNostrRoutes()
         addCommandOutput(
