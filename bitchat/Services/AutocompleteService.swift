@@ -18,7 +18,7 @@ final class AutocompleteService {
     /// the peers, so callers skip assembling the peer list after a keystroke.
     /// Fast-rejects texts without `@` without allocating or bridging to NSString.
     static func mentionPrefix(in text: String, cursorPosition: Int) -> String? {
-        guard cursorPosition > 0, text.contains("@") else { return nil }
+        guard cursorPosition > 0, text.utf8.contains(UInt8(ascii: "@")) else { return nil }
         let textToPosition = cursorPosition >= text.count ? text : String(text.prefix(cursorPosition))
         let nsText = textToPosition as NSString
         let range = NSRange(location: 0, length: nsText.length)
@@ -30,7 +30,10 @@ final class AutocompleteService {
 
     /// Get autocomplete suggestions for current text
     func getSuggestions(for text: String, peers: [String], cursorPosition: Int) -> (suggestions: [String], range: NSRange?) {
-        let textToPosition = String(text.prefix(cursorPosition))
+        guard cursorPosition > 0, text.utf8.contains(UInt8(ascii: "@")) else {
+            return ([], nil)
+        }
+        let textToPosition = cursorPosition >= text.count ? text : String(text.prefix(cursorPosition))
 
         // Mentions only — slash-command suggestions are owned by
         // `CommandSuggestionsView` / the composer, not this service.
@@ -51,13 +54,13 @@ final class AutocompleteService {
 
     private func getMentionSuggestions(_ text: String, peers: [String]) -> ([String], NSRange)? {
         let nsText = text as NSString
-        let matches = Patterns.mentionAutocomplete.matches(
+        guard let match = Patterns.mentionAutocomplete.firstMatch(
             in: text,
             options: [],
             range: NSRange(location: 0, length: nsText.length)
-        )
-
-        guard let match = matches.last else { return nil }
+        ) else {
+            return nil
+        }
 
         let fullRange = match.range(at: 0)
         let captureRange = match.range(at: 1)
@@ -68,7 +71,7 @@ final class AutocompleteService {
         var top: [String] = []
         top.reserveCapacity(6)
         for peer in peers {
-            if !prefix.isEmpty && !peer.normalizedNickname.lowercased().hasPrefix(prefix) {
+            if !prefix.isEmpty && !peer.hasNormalizedLowercasedPrefix(prefix) {
                 continue
             }
             if top.count == 5, let last = top.last, peer >= last {

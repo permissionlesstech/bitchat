@@ -44,6 +44,62 @@ struct NicknameNormalizationTests {
     }
 
     @Test
+    func splitSuffixHandlesEdgeCasesEquivalently() {
+        let cases: [(input: String, expectedBase: String, expectedSuffix: String)] = [
+            ("", "", ""),
+            ("alice", "alice", ""),
+            ("@alice", "alice", ""),
+            ("#1234", "", "#1234"),
+            ("@#1234", "", "#1234"),
+            ("alice#1234", "alice", "#1234"),
+            ("alice#ABCD", "alice", "#ABCD"),
+            ("@alice#a1B2", "alice", "#a1B2"),
+            ("alice#123g", "alice#123g", ""),
+            ("alice#123", "alice#123", ""),
+            ("alice#12345", "alice#12345", ""),
+            ("alice#1#2345", "alice#1", "#2345"),
+            ("alice#1234\u{0301}", "alice#1234\u{0301}", ""),
+            ("alice#\u{0301}1234", "alice#\u{0301}1234", ""),
+            ("caf\u{00E9}#ab12", "caf\u{00E9}", "#ab12"),
+            ("cafe\u{0301}#ab12", "cafe\u{0301}", "#ab12"),
+            ("🔥#0f1e", "🔥", "#0f1e")
+        ]
+        for entry in cases {
+            let (base, suffix) = entry.input.splitSuffix()
+            #expect(base == entry.expectedBase, "base mismatch for \(entry.input.debugDescription)")
+            #expect(suffix == entry.expectedSuffix, "suffix mismatch for \(entry.input.debugDescription)")
+        }
+    }
+
+    @Test
+    func normalizedLowercasedPrefixMatchesFullNormalizationPath() {
+        let candidates = [
+            "",
+            "a",
+            "alice",
+            "ALICE",
+            "Alice#1A2B",
+            "al\u{0301}",
+            "AL\u{0301}",
+            "e\u{0301}mile",
+            "Émile",
+            "café",
+            "cafe\u{0301}",
+            "🔥fox"
+        ]
+        let prefixes = ["", "a", "al", "alice#", "é", "ém", "café", "🔥"]
+        for candidate in candidates {
+            for prefix in prefixes {
+                let expected = candidate.normalizedNickname.lowercased().hasPrefix(prefix)
+                #expect(
+                    candidate.hasNormalizedLowercasedPrefix(prefix) == expected,
+                    "Mismatch for candidate=\(candidate.debugDescription) prefix=\(prefix.debugDescription)"
+                )
+            }
+        }
+    }
+
+    @Test
     func utf8TruncationRespectsByteLimitAndGraphemeBoundaries() {
         let longASCII = String(repeating: "a", count: 300)
         let truncatedASCII = longASCII.truncatedToUTF8Bytes(String.maxNicknameUTF8Bytes)

@@ -419,7 +419,7 @@ private extension ChatComposerCoordinator {
             top.reserveCapacity(6)
             var seenTokens = Set<String>()
             for (pubkey, nick) in context.geoNicknames {
-                if !prefix.isEmpty && !nick.normalizedNickname.lowercased().hasPrefix(prefix) {
+                if !prefix.isEmpty && !nick.hasNormalizedLowercasedPrefix(prefix) {
                     continue
                 }
                 let token = "\(nick)#\(pubkey.suffix(4))"
