@@ -417,24 +417,41 @@ final class BridgeService: ObservableObject {
         // Own cell + neighbors: islands straddling a cell edge still meet.
         // Publishes go to the own cell only; symmetric because both sides
         // subscribe to each other's cell via the neighbor ring.
-        let cells = [cell] + Geohash.neighbors(of: cell)
-        subscribedCells = Set(cells)
-        openSubscription?(cells)
-        SecureLogger.info("🌉 Bridge: rendezvous open for cell \(cell)", category: .courier)
-        publishPresence()
+        if openRendezvousSubscription(for: cell) {
+            SecureLogger.info("🌉 Bridge: rendezvous open for cell \(cell)", category: .courier)
+            publishPresence()
+        }
         armPresenceTimerIfNeeded()
     }
 
-    /// Re-opens the rendezvous subscription when relays come back online after
-    /// an outage during which the original `openSubscription` call was dropped
-    /// by the network activation gate. Idempotent when already registered.
+    /// Re-opens the rendezvous subscription when relays come back online or
+    /// the geo relay directory loads after the initial `openSubscription` call
+    /// was skipped. Idempotent when already registered.
     func ensureSubscriptionOpen() {
         guard isEnabled, let cell = activeCell else { return }
         if isSubscriptionRegistered?() == true { return }
+        if openRendezvousSubscription(for: cell) {
+            SecureLogger.info("🌉 Bridge: restored rendezvous subscription for cell \(cell)", category: .courier)
+        }
+    }
+
+    @discardableResult
+    private func openRendezvousSubscription(for cell: String) -> Bool {
         let cells = [cell] + Geohash.neighbors(of: cell)
         subscribedCells = Set(cells)
         openSubscription?(cells)
-        SecureLogger.info("🌉 Bridge: restored rendezvous subscription for cell \(cell)", category: .courier)
+        guard isEnabled else {
+            subscribedCells = []
+            return false
+        }
+        guard activeCell == cell else {
+            return false
+        }
+        guard isSubscriptionRegistered?() ?? true else {
+            subscribedCells = []
+            return false
+        }
+        return true
     }
 
     /// The rendezvous cell: our own location when we have it, else the cell
@@ -511,7 +528,7 @@ final class BridgeService: ObservableObject {
     /// relay reconnect) can coincide, and same-second heartbeats are
     /// byte-identical events anyway.
     func publishPresence() {
-        guard isEnabled, let cell = activeCell, relaysConnected?() ?? false else { return }
+        guard isEnabled, let cell = activeCell, !subscribedCells.isEmpty, relaysConnected?() ?? false else { return }
         guard now().timeIntervalSince(lastPresenceAt) >= 30 else { return }
         lastPresenceAt = now()
         guard let identity = try? deriveIdentity?(cell),
@@ -535,7 +552,12 @@ final class BridgeService: ObservableObject {
             // taken from a bridge peer, so it must go once that peer is no
             // longer reachable. Without a cell this also asks for a fix,
             // which recovers a launch that raced the permission callback.
+            let previousCell = self.activeCell
             self.refreshRendezvous()
+            if self.activeCell == previousCell,
+               self.subscribedCells.isEmpty || self.isSubscriptionRegistered?() == false {
+                self.ensureSubscriptionOpen()
+            }
             // Location refresh: migrates cells on a moving device.
             if self.activeCell != nil {
                 self.requestLocationFix?()
