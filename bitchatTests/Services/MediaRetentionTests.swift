@@ -182,6 +182,335 @@ struct MediaRetentionTests {
         #expect(!FileManager.default.fileExists(atPath: privateFile.path))
     }
 
+    private final class QuotaFallbackFileManager: FileManager {
+        private let lock = NSLock()
+        private var directoryScanCount = 0
+
+        var contentsOfDirectoryCallCount: Int {
+            lock.withLock { directoryScanCount }
+        }
+
+        override func contentsOfDirectory(
+            at url: URL,
+            includingPropertiesForKeys keys: [URLResourceKey]?,
+            options mask: FileManager.DirectoryEnumerationOptions = []
+        ) throws -> [URL] {
+            lock.withLock { directoryScanCount += 1 }
+            return try super.contentsOfDirectory(
+                at: url,
+                includingPropertiesForKeys: keys,
+                options: mask
+            )
+        }
+    }
+
+    private func populateParityFixture(
+        in root: URL,
+        externalTarget: URL
+    ) throws -> (
+        filesDir: URL,
+        oldest: URL,
+        middle: URL,
+        newest: URL,
+        hidden: URL,
+        nestedFile: URL,
+        externalLink: URL,
+        danglingLink: URL
+    ) {
+        let store = BLEIncomingFileStore(baseDirectory: root)
+        let voiceDir = try store.incomingDirectory(subdirectory: "voicenotes/incoming")
+        let imagesDir = try store.incomingDirectory(subdirectory: "images/incoming")
+        let filesSubdir = try store.incomingDirectory(subdirectory: "files/incoming")
+        let filesDir = root.appendingPathComponent("files", isDirectory: true)
+
+        let oldest = voiceDir.appendingPathComponent("oldest.m4a")
+        try Data(repeating: 0x11, count: 10).write(to: oldest)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSince1970: 1_000)],
+            ofItemAtPath: oldest.path
+        )
+
+        let middle = imagesDir.appendingPathComponent("middle.jpg")
+        try Data(repeating: 0x22, count: 20).write(to: middle)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSince1970: 2_000)],
+            ofItemAtPath: middle.path
+        )
+
+        let newest = filesSubdir.appendingPathComponent("newest.bin")
+        try Data(repeating: 0x33, count: 20).write(to: newest)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSince1970: 3_000)],
+            ofItemAtPath: newest.path
+        )
+
+        let hidden = imagesDir.appendingPathComponent(".hidden.jpg")
+        try Data(repeating: 0x44, count: 200).write(to: hidden)
+
+        let nestedDir = imagesDir.appendingPathComponent("nested", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        let nestedFile = nestedDir.appendingPathComponent("inside.jpg")
+        try Data(repeating: 0x55, count: 200).write(to: nestedFile)
+
+        let externalLink = imagesDir.appendingPathComponent("external-link.jpg")
+        try FileManager.default.createSymbolicLink(at: externalLink, withDestinationURL: externalTarget)
+
+        let danglingLink = filesSubdir.appendingPathComponent("dangling-link.bin")
+        try FileManager.default.createSymbolicLink(
+            atPath: danglingLink.path,
+            withDestinationPath: root.appendingPathComponent("missing/external-target.bin").path
+        )
+
+        return (filesDir, oldest, middle, newest, hidden, nestedFile, externalLink, danglingLink)
+    }
+
+    @Test
+    func quotaFastPathAndFallbackShareParityAndIgnoreNonRegularFiles() throws {
+        let root = makeRoot()
+        let fallbackRoot = makeRoot()
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: fallbackRoot)
+        }
+
+        let externalTarget = root.appendingPathComponent("external-huge.bin")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data(repeating: 0xAA, count: 4096).write(to: externalTarget)
+
+        let fastFixture = try populateParityFixture(in: root, externalTarget: externalTarget)
+        #expect(BLEIncomingFileStore.incomingUsageBytesFast(base: fastFixture.filesDir) == 50)
+
+        let fastStore = BLEIncomingFileStore(baseDirectory: root, quotaBytes: 100)
+        fastStore.enforceQuota(reservingBytes: 50)
+        #expect(FileManager.default.fileExists(atPath: fastFixture.oldest.path))
+        #expect(FileManager.default.fileExists(atPath: fastFixture.middle.path))
+        #expect(FileManager.default.fileExists(atPath: fastFixture.newest.path))
+
+        fastStore.enforceQuota(reservingBytes: 51)
+        #expect(!FileManager.default.fileExists(atPath: fastFixture.oldest.path))
+        #expect(FileManager.default.fileExists(atPath: fastFixture.middle.path))
+        #expect(FileManager.default.fileExists(atPath: fastFixture.newest.path))
+        #expect(FileManager.default.fileExists(atPath: fastFixture.hidden.path))
+        #expect(FileManager.default.fileExists(atPath: fastFixture.nestedFile.path))
+        #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: fastFixture.externalLink.path)) != nil)
+        #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: fastFixture.danglingLink.path)) != nil)
+        #expect(FileManager.default.fileExists(atPath: externalTarget.path))
+
+        let fallbackFixture = try populateParityFixture(in: fallbackRoot, externalTarget: externalTarget)
+        let fallbackFileManager = QuotaFallbackFileManager()
+        let fallbackStore = BLEIncomingFileStore(
+            fileManager: fallbackFileManager,
+            baseDirectory: fallbackRoot,
+            quotaBytes: 100
+        )
+
+        fallbackStore.enforceQuota(reservingBytes: 50)
+        #expect(fallbackFileManager.contentsOfDirectoryCallCount > 0)
+        #expect(FileManager.default.fileExists(atPath: fallbackFixture.oldest.path))
+        #expect(FileManager.default.fileExists(atPath: fallbackFixture.middle.path))
+        #expect(FileManager.default.fileExists(atPath: fallbackFixture.newest.path))
+
+        fallbackStore.enforceQuota(reservingBytes: 51)
+        #expect(!FileManager.default.fileExists(atPath: fallbackFixture.oldest.path))
+        #expect(FileManager.default.fileExists(atPath: fallbackFixture.middle.path))
+        #expect(FileManager.default.fileExists(atPath: fallbackFixture.newest.path))
+        #expect(FileManager.default.fileExists(atPath: fallbackFixture.hidden.path))
+        #expect(FileManager.default.fileExists(atPath: fallbackFixture.nestedFile.path))
+        #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: fallbackFixture.externalLink.path)) != nil)
+        #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: fallbackFixture.danglingLink.path)) != nil)
+    }
+
+    @Test
+    func fastQuotaScanCrossesDirectoryReadBufferBoundary() throws {
+        let root = makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let externalTarget = root.appendingPathComponent("external-large.bin")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data(repeating: 0xEE, count: 4096).write(to: externalTarget)
+
+        let baseStore = BLEIncomingFileStore(baseDirectory: root)
+        let imagesDir = try baseStore.incomingDirectory(subdirectory: "images/incoming")
+        let filesDir = root.appendingPathComponent("files", isDirectory: true)
+        let fileCount = 250
+        let fileBytes = 32
+        let payload = Data(repeating: 0x77, count: fileBytes)
+
+        var createdURLs: [URL] = []
+        createdURLs.reserveCapacity(fileCount)
+        for idx in 0..<fileCount {
+            let fileURL = imagesDir.appendingPathComponent(String(format: "img_%03d_entry.jpg", idx))
+            try payload.write(to: fileURL)
+            try FileManager.default.setAttributes(
+                [.modificationDate: Date(timeIntervalSince1970: TimeInterval(1_000 + idx))],
+                ofItemAtPath: fileURL.path
+            )
+            createdURLs.append(fileURL)
+        }
+
+        try Data(repeating: 0x88, count: 512).write(to: imagesDir.appendingPathComponent(".hidden.jpg"))
+        let nestedDir = imagesDir.appendingPathComponent("subdir", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        try Data(repeating: 0x99, count: 512).write(to: nestedDir.appendingPathComponent("child.jpg"))
+        try FileManager.default.createSymbolicLink(
+            at: imagesDir.appendingPathComponent("link.jpg"),
+            withDestinationURL: externalTarget
+        )
+
+        let expectedUsage = Int64(fileCount * fileBytes)
+        #expect(BLEIncomingFileStore.incomingUsageBytesFast(base: filesDir) == expectedUsage)
+
+        let quotaStore = BLEIncomingFileStore(baseDirectory: root, quotaBytes: expectedUsage + 64)
+        quotaStore.enforceQuota(reservingBytes: 64)
+        #expect(createdURLs.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+
+        quotaStore.enforceQuota(reservingBytes: 128)
+        let remainingRegularCount = createdURLs.filter { FileManager.default.fileExists(atPath: $0.path) }.count
+        #expect(remainingRegularCount == fileCount - 2)
+    }
+
+    @Test
+    func fastQuotaScanFailsClosedOnErrorAndEnforceQuotaFallsBack() throws {
+        let root = makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = BLEIncomingFileStore(baseDirectory: root, quotaBytes: 60)
+        let voiceDir = try store.incomingDirectory(subdirectory: "voicenotes/incoming")
+        let filesDir = root.appendingPathComponent("files", isDirectory: true)
+
+        let payload = voiceDir.appendingPathComponent("voice.m4a")
+        try Data(repeating: 0x12, count: 50).write(to: payload)
+
+        // Replace `images/incoming` with a regular file so `opendir` fails with `ENOTDIR`.
+        let imagesParent = filesDir.appendingPathComponent("images", isDirectory: true)
+        try FileManager.default.createDirectory(at: imagesParent, withIntermediateDirectories: true)
+        try Data([0x01]).write(to: imagesParent.appendingPathComponent("incoming"))
+
+        #expect(BLEIncomingFileStore.incomingUsageBytesFast(base: filesDir) == nil)
+
+        store.enforceQuota(reservingBytes: 20)
+        #expect(!FileManager.default.fileExists(atPath: payload.path))
+    }
+
+    @Test
+    func enforceQuotaClampsNegativeReservingBytes() throws {
+        let root = makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = BLEIncomingFileStore(baseDirectory: root, quotaBytes: 20)
+        let dir = try store.incomingDirectory(subdirectory: "images/incoming")
+        let overCap = dir.appendingPathComponent("over.jpg")
+        try Data(repeating: 0x34, count: 32).write(to: overCap)
+
+        store.enforceQuota(reservingBytes: .min)
+        #expect(!FileManager.default.fileExists(atPath: overCap.path))
+    }
+
+    private func evaluateSyntheticDirent(
+        allocatedBytes: Int,
+        reclen: UInt16,
+        namlen: UInt16,
+        nameBytes: [UInt8]
+    ) throws -> (kind: String, name: String?) {
+        let nameOffset = try #require(MemoryLayout<dirent>.offset(of: \.d_name))
+        let reclenOffset = try #require(MemoryLayout<dirent>.offset(of: \.d_reclen))
+        let namlenOffset = try #require(MemoryLayout<dirent>.offset(of: \.d_namlen))
+
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: allocatedBytes, alignment: 8)
+        defer { buffer.deallocate() }
+        buffer.initializeMemory(as: UInt8.self, repeating: 0)
+
+        let base = try #require(buffer.baseAddress)
+        base.storeBytes(of: reclen, toByteOffset: reclenOffset, as: UInt16.self)
+        base.storeBytes(of: namlen, toByteOffset: namlenOffset, as: UInt16.self)
+        for (idx, byte) in nameBytes.enumerated() where nameOffset + idx < allocatedBytes {
+            base.storeBytes(of: byte, toByteOffset: nameOffset + idx, as: UInt8.self)
+        }
+
+        switch BLEIncomingFileStore.parseDirentEntry(UnsafeRawPointer(base)) {
+        case .name(let ptr):
+            return ("name", String(cString: ptr))
+        case .hidden:
+            return ("hidden", nil)
+        case .malformed:
+            return ("malformed", nil)
+        }
+    }
+
+    @Test
+    func parseDirentEntryValidatesBoundsAndNulTermination() throws {
+        let nameOffset = try #require(MemoryLayout<dirent>.offset(of: \.d_name))
+
+        let validBytes = Array("photo.jpg\0".utf8)
+        let exactSize = nameOffset + validBytes.count
+        let valid = try evaluateSyntheticDirent(
+            allocatedBytes: exactSize,
+            reclen: UInt16(exactSize),
+            namlen: UInt16(validBytes.count - 1),
+            nameBytes: validBytes
+        )
+        #expect(valid.kind == "name")
+        #expect(valid.name == "photo.jpg")
+
+        let hiddenBytes = Array(".hidden\0".utf8)
+        let hiddenSize = nameOffset + hiddenBytes.count
+        let hidden = try evaluateSyntheticDirent(
+            allocatedBytes: hiddenSize,
+            reclen: UInt16(hiddenSize),
+            namlen: UInt16(hiddenBytes.count - 1),
+            nameBytes: hiddenBytes
+        )
+        #expect(hidden.kind == "hidden")
+
+        let zeroNamlen = try evaluateSyntheticDirent(
+            allocatedBytes: nameOffset + 2,
+            reclen: UInt16(nameOffset + 2),
+            namlen: 0,
+            nameBytes: [0, 0]
+        )
+        #expect(zeroNamlen.kind == "malformed")
+
+        let oversizedNamlen = try evaluateSyntheticDirent(
+            allocatedBytes: MemoryLayout<dirent>.size,
+            reclen: UInt16(MemoryLayout<dirent>.size),
+            namlen: 1024,
+            nameBytes: []
+        )
+        #expect(oversizedNamlen.kind == "malformed")
+
+        let truncatedReclen = try evaluateSyntheticDirent(
+            allocatedBytes: exactSize,
+            reclen: UInt16(exactSize - 1),
+            namlen: UInt16(validBytes.count - 1),
+            nameBytes: validBytes
+        )
+        #expect(truncatedReclen.kind == "malformed")
+
+        let oversizedReclen = try evaluateSyntheticDirent(
+            allocatedBytes: exactSize,
+            reclen: UInt16(MemoryLayout<dirent>.size + 8),
+            namlen: UInt16(validBytes.count - 1),
+            nameBytes: validBytes
+        )
+        #expect(oversizedReclen.kind == "malformed")
+
+        let missingNul = try evaluateSyntheticDirent(
+            allocatedBytes: exactSize,
+            reclen: UInt16(exactSize),
+            namlen: UInt16(validBytes.count - 1),
+            nameBytes: Array("photo.jpg!".utf8)
+        )
+        #expect(missingNul.kind == "malformed")
+
+        let embeddedNul = try evaluateSyntheticDirent(
+            allocatedBytes: exactSize,
+            reclen: UInt16(exactSize),
+            namlen: UInt16(validBytes.count - 1),
+            nameBytes: Array("ph\0to.jpg\0".utf8)
+        )
+        #expect(embeddedNul.kind == "malformed")
+    }
+
     @Test
     func saveRecreatesDeletedFilesDirectoryAndFormatsFallbackTimestamp() throws {
         let root = makeRoot()
