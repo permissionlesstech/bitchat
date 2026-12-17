@@ -330,17 +330,6 @@ final class BLERadioController: @unchecked Sendable {
             return
         }
 
-        // If all central slots are occupied while a real live peripheral is
-        // advertising RIGHT NOW, preempt the oldest non-connected pending
-        // connect (speculative/restored) so zombie connects can never block
-        // live discovery at rest.
-        if existingState == nil,
-           isConnectable,
-           !scheduler.isInRedundantLinkCooldown(peripheralID: peripheralID, now: now),
-           linkStateStore.connectedOrConnectingPeripheralCount >= TransportConfig.bleMaxCentralLinks {
-            _ = evictOldestPendingConnectForLiveDiscovery(excluding: peripheralID, now: now)
-        }
-
         let candidate = BLEConnectionCandidate(
             peripheral: peripheral,
             peripheralID: peripheralID,
@@ -349,6 +338,23 @@ final class BLERadioController: @unchecked Sendable {
             isConnectable: isConnectable,
             discoveredAt: now
         )
+
+        // When all central slots are occupied, only preempt a speculative or
+        // restored background pending connect after confirming the incoming
+        // discovery passes every admission gate (RSSI, connect rate limit,
+        // existing-link state, and timeout/disconnect suppression) so freeing
+        // a slot actually results in an immediate connection. Active live
+        // connection attempts are never evicted here.
+        if linkStateStore.connectedOrConnectingPeripheralCount >= TransportConfig.bleMaxCentralLinks,
+           scheduler.canConnectImmediatelyIfSlotAvailable(
+               candidate,
+               existingState: existingState,
+               peripheralState: peripheral.state.connectionSchedulerState,
+               now: now,
+               isBackground: isBackground
+           ) {
+            _ = evictOldestPendingConnectForLiveDiscovery(excluding: peripheralID, now: now)
+        }
 
         switch scheduler.handleDiscovery(
             candidate,
@@ -752,10 +758,7 @@ final class BLERadioController: @unchecked Sendable {
 
         let maxAllowedForPending = TransportConfig.bleMaxCentralLinks - TransportConfig.bleBackgroundPendingConnectSlotReserve
         if linkStateStore.connectedOrConnectingPeripheralCount >= maxAllowedForPending {
-            if let victim = linkStateStore.oldestEvictablePendingConnect(
-                excluding: peripheralID,
-                backgroundPendingOnly: true
-            ) {
+            if let victim = linkStateStore.oldestEvictablePendingConnect(excluding: peripheralID) {
                 let victimID = victim.peripheral.identifier.uuidString
                 expectedCancelledConnects[victimID] = now
                 central.cancelPeripheralConnection(victim.peripheral)

@@ -167,6 +167,60 @@ final class BLEConnectionScheduler<Peripheral> {
         }
     }
 
+    /// Returns `true` only when `candidate` passes every discovery admission
+    /// gate (connectable, `.disconnected`, redundant-link cooldown, foreground
+    /// RSSI and connect rate limit, existing-link state, and timeout/disconnect
+    /// suppression) so preempting a speculative background pending connect will
+    /// actually yield an immediate `.connectNow`.
+    func canConnectImmediatelyIfSlotAvailable(
+        _ candidate: BLEConnectionCandidate<Peripheral>,
+        existingState: BLEExistingConnectionState?,
+        peripheralState: BLEPeripheralConnectionState,
+        now: Date,
+        isBackground: Bool = false
+    ) -> Bool {
+        guard candidate.isConnectable,
+              peripheralState == .disconnected else { return false }
+
+        if let cooldownUntil = redundantLinkCooldownUntil[candidate.peripheralID],
+           now < cooldownUntil {
+            return false
+        }
+
+        if !isBackground && candidate.rssi <= dynamicRSSIThreshold {
+            return false
+        }
+
+        if !isBackground && rateLimitRetryDelay(now: now) != nil {
+            return false
+        }
+
+        if let existingState {
+            if existingState.isConnected || existingState.isConnecting {
+                return false
+            }
+            if !isBackground,
+               let lastAttempt = existingState.lastConnectionAttempt,
+               now.timeIntervalSince(lastAttempt) < 2.0 {
+                return false
+            }
+        }
+
+        let timeoutWindow = isBackground
+            ? TransportConfig.bleDisconnectDiscoveryIgnoreSeconds
+            : TransportConfig.bleTimeoutDiscoveryIgnoreSeconds
+        if let lastTimeout = recentConnectTimeouts[candidate.peripheralID],
+           now.timeIntervalSince(lastTimeout) < timeoutWindow {
+            return false
+        }
+        if let lastDisconnect = recentDisconnects[candidate.peripheralID],
+           now.timeIntervalSince(lastDisconnect) < TransportConfig.bleDisconnectDiscoveryIgnoreSeconds {
+            return false
+        }
+
+        return true
+    }
+
     func enqueue(_ candidate: BLEConnectionCandidate<Peripheral>) {
         candidatesByID[candidate.peripheralID] = candidate
         if candidatesByID.count > candidateCap {
