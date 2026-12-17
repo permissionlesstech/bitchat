@@ -18,7 +18,47 @@ enum LinkCounter {
     )
 
     static func count(_ text: String) -> Int {
-        guard let link else { return 0 }
+        guard let link, text.utf8.count >= 4, mightContainLink(text) else { return 0 }
         return link.numberOfMatches(in: text, range: NSRange(text.startIndex..., in: text))
+    }
+
+    /// Every branch of `link` requires either `.` (hostnames, `www.`) or `://`
+    /// (`http://`, `https://`), so plain messages without either skip bridging
+    /// to `NSString` and running ICU regexes altogether.
+    private static func mightContainLink(_ text: String) -> Bool {
+        if let result = text.utf8.withContiguousStorageIfAvailable({ buf in
+            let count = buf.count
+            var i = 0
+            while i < count {
+                let b = buf[i]
+                if b == 0x2E { return true }
+                if b == 0x3A, i &+ 2 < count, buf[i &+ 1] == 0x2F, buf[i &+ 2] == 0x2F {
+                    return true
+                }
+                i &+= 1
+            }
+            return false
+        }) {
+            return result
+        }
+        var seenColon = false
+        var slashRun = 0
+        for b in text.utf8 {
+            if b == 0x2E { return true }
+            if seenColon {
+                if b == 0x2F {
+                    slashRun &+= 1
+                    if slashRun == 2 { return true }
+                    continue
+                }
+                seenColon = false
+                slashRun = 0
+            }
+            if b == 0x3A {
+                seenColon = true
+                slashRun = 0
+            }
+        }
+        return false
     }
 }
