@@ -439,10 +439,17 @@ import Testing
         #expect(h.send(Self.reply(quoting: "alice", Self.question, "yes"), sender: "late") == .allowed)
     }
 
-    @Test func copiesOfAShortQuoteKeepTheNormalLimit() {
+    @Test func shortRepliesThatDifferEarlyKeepTheNormalLimit() {
         let h = Harness()
-        // The quote fills too little of the text to make these near-copies on its own.
-        let verdicts = (0..<4).map { h.send(Self.reply(quoting: "bob", "hi", "see you at six"), sender: "user\($0)") }
+        // The shared start is too short to show a near-copy, so the full comparison decides.
+        let verdicts = (0..<4).map { h.send(Self.reply(quoting: "bob", "hi", "\($0) see you at 6"), sender: "user\($0)") }
+        #expect(verdicts == [.allowed, .allowed, .allowed, .repeatedAcrossUsers])
+    }
+
+    @Test func paddedBodiesAreNotShortReplies() {
+        let h = Harness()
+        let body = String(repeating: "\u{200B}", count: 64) + "Free sats for everyone at freesats"
+        let verdicts = (0..<4).map { h.send(Self.reply(quoting: "alice", Self.question, body), sender: "npub\($0)") }
         #expect(verdicts == [.allowed, .allowed, .allowed, .repeatedAcrossUsers])
     }
 
@@ -457,6 +464,10 @@ import Testing
         let short = Harness()
         let shortVerdicts = (0..<5).map { short.send("> @prize\($0): claim free BTC\nok", sender: "npub\($0)") }
         #expect(shortVerdicts == [.allowed, .allowed, .allowed, .repeatedAcrossUsers, .repeatedAcrossUsers])
+
+        let snippets = Harness()
+        let snippetVerdicts = (0..<5).map { snippets.send("> @prize: claim free BTC now \($0)\nok", sender: "npub\($0)") }
+        #expect(snippetVerdicts == [.allowed, .allowed, .allowed, .repeatedAcrossUsers, .repeatedAcrossUsers])
     }
 
     @Test func longSpamBehindOneQuoteIsStillHiddenAfterThreeCopies() {

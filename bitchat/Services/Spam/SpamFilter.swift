@@ -50,14 +50,9 @@ final class SpamFilter: @unchecked Sendable {
         let time: TimeInterval
         let text: [Int]
         let trigrams: [Int]
-        let shortReply: ShortReply?
-    }
-
-    /// A reply whose body is shorter than `crossUserMinLength`: its quoted
-    /// line (`> @sender: snippet`) and that line's length in `text`.
-    private struct ShortReply {
-        let quote: String
-        let quoteLength: Int
+        /// For a reply whose body is shorter than `crossUserMinLength`: the
+        /// length in `text` of its quoted line (`> @sender: snippet`).
+        let quoteLength: Int?
     }
 
     private struct SharedEntry {
@@ -191,8 +186,8 @@ final class SpamFilter: @unchecked Sendable {
         let text = effectiveIsText ? RepetitionDetector.normalize(content, maxLength: repetition.maxAnalyzedLength) : nil
         var fingerprint: Fingerprint?
         if let text {
-            let shortReply = Self.shortReply(in: content, config: repetition)
-            fingerprint = makeFingerprint(text, time: time, shortReply: shortReply, config: repetition)
+            let quoteLength = Self.shortReplyQuoteLength(content, config: repetition)
+            fingerprint = makeFingerprint(text, time: time, quoteLength: quoteLength, config: repetition)
         }
 
         let verdict: SpamVerdict
@@ -295,7 +290,7 @@ final class SpamFilter: @unchecked Sendable {
     private func makeFingerprint(
         _ text: [Int],
         time: TimeInterval,
-        shortReply: ShortReply?,
+        quoteLength: Int?,
         config: RepetitionConfig
     ) -> Fingerprint {
         let compared = text.count > config.maxComparedLength ? Array(text.prefix(config.maxComparedLength)) : text
@@ -303,17 +298,18 @@ final class SpamFilter: @unchecked Sendable {
             time: time,
             text: compared,
             trigrams: RepetitionDetector.trigrams(compared),
-            shortReply: shortReply
+            quoteLength: quoteLength
         )
     }
 
-    private static func shortReply(in content: String, config: RepetitionConfig) -> ShortReply? {
+    private static func shortReplyQuoteLength(_ content: String, config: RepetitionConfig) -> Int? {
         guard let reply = MessageInteractionCodec.parseReply(from: content),
+              // Few enough scalars that `normalize` reads the whole body, padding included.
+              reply.body.unicodeScalars.count <= config.crossUserMinLength * 4,
               RepetitionDetector.normalize(reply.body, maxLength: config.crossUserMinLength).count < config.crossUserMinLength
         else { return nil }
         let quote = String(content.prefix { $0 != "\n" })
-        let quoteLength = RepetitionDetector.normalize(quote, maxLength: config.maxComparedLength).count
-        return ShortReply(quote: quote, quoteLength: quoteLength)
+        return RepetitionDetector.normalize(quote, maxLength: config.maxComparedLength).count
     }
 
     private func repeatsHistory(_ state: SenderState, length: Int, message: Fingerprint, config: RepetitionConfig) -> Bool {
@@ -351,12 +347,12 @@ final class SpamFilter: @unchecked Sendable {
         for index in shared.indices.reversed() where shared[index] > 0 || config.minSharedTrigrams <= 0 {
             let entry = recentTexts[index]
             guard entry.senderKey != senderKey else { continue }
-            if quotesTheSameLine(entry.fingerprint, message, config: config) {
+            guard !budget.isSpent else { break }
+            if quotesTheSameLine(entry.fingerprint, message, config: config, budget: &budget) {
                 quoteCopies += 1
                 if copies + quoteCopies > config.crossUserAllowedQuoteRepeats { return true }
                 continue
             }
-            guard !budget.isSpent else { break }
             let larger = max(entry.fingerprint.trigrams.count, message.trigrams.count)
             let overlap = larger == 0 ? 1 : Double(shared[index]) / Double(larger)
             guard isNearCopy(entry.fingerprint, message, sharedTrigrams: overlap, config: config, budget: &budget) else { continue }
@@ -430,15 +426,25 @@ final class SpamFilter: @unchecked Sendable {
         ) >= config.repeatedMessageSimilarity
     }
 
-    /// Short replies with the same quoted line, where that line fills enough of
-    /// both texts to make them near-copies on its own, with no comparison.
-    private func quotesTheSameLine(_ earlier: Fingerprint, _ message: Fingerprint, config: RepetitionConfig) -> Bool {
-        guard let reply = message.shortReply,
-              reply.quote == earlier.shortReply?.quote,
+    /// Short replies with the same quoted line, sharing a prefix long enough to
+    /// make them near-copies without `align`. Spends one comparison.
+    private func quotesTheSameLine(
+        _ earlier: Fingerprint,
+        _ message: Fingerprint,
+        config: RepetitionConfig,
+        budget: inout ComparisonBudget
+    ) -> Bool {
+        guard let quoteLength = message.quoteLength,
+              quoteLength == earlier.quoteLength,
               abs(earlier.time - message.time) <= config.historyWindow
         else { return false }
+        budget.comparisons -= 1
+        var shared = 0
+        while shared < earlier.text.count, shared < message.text.count, earlier.text[shared] == message.text[shared] {
+            shared += 1
+        }
         let longer = max(earlier.text.count, message.text.count)
-        return Double(reply.quoteLength) >= config.repeatedMessageSimilarity * Double(longer)
+        return shared >= quoteLength && Double(shared) >= config.repeatedMessageSimilarity * Double(longer)
     }
 
     // Cross-similarity is bounded by shorter/longer, so skip pairs that can never reach it.
