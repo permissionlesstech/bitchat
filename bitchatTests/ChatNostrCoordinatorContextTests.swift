@@ -1011,6 +1011,33 @@ struct GeoPresenceTrackerTests {
         #expect(context.hapticMessageIDs.isEmpty)
     }
 
+    @Test @MainActor
+    func subscribeNostrEvent_preservesUntrimmedContentForSpamVerdictCache() async throws {
+        let context = MockChatNostrContext()
+        let tracker = GeoPresenceTracker(context: context)
+        let sender = try NostrIdentity.generate()
+
+        let paddedFlood = "hi" + String(repeating: "\n", count: 1_500)
+        let event = try NostrProtocol.createEphemeralGeohashEvent(
+            content: paddedFlood,
+            geohash: "u4pruyd",
+            senderIdentity: sender,
+            nickname: "alice"
+        )
+        tracker.subscribeNostrEvent(event, gh: "u4pruyd")
+
+        #expect(context.spamFilter.wasHidden(messageID: event.id))
+        let senderKey = SpamFilter.nostrSenderKey(pubkeyHex: event.pubkey)
+        #expect(
+            context.spamFilter.check(
+                senderKey: senderKey,
+                messageID: event.id,
+                content: paddedFlood,
+                timestamp: Date()
+            ) == .characterRate
+        )
+    }
+
 }
 
 private final class StubRelaySession: NostrRelaySessionProtocol {
