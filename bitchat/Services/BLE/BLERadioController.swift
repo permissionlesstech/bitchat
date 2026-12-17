@@ -17,6 +17,9 @@ protocol BLERadioControllerDelegate: AnyObject {
     /// A discovery entered the connection candidate queue; wake maintenance
     /// from idle cadence so the first weak peer is drained promptly.
     func radioDidQueueConnectionCandidate()
+    /// Adopts an OS-level already-connected peripheral that has no local
+    /// `linkStateStore` entry yet (e.g. discovered or retrieved post-restore).
+    func radioAdoptConnectedPeripheral(_ peripheral: CBPeripheral)
 }
 
 /// bleQueue-confined owner of the central-role radio policy: discovery
@@ -43,9 +46,19 @@ final class BLERadioController: @unchecked Sendable {
 
     // Connection budget & scheduling (central role)
     private var scheduler = BLEConnectionScheduler<CBPeripheral>()
-    // Recently seen peripherals retained for background wake-on-proximity
-    // connects
+    // Recently seen confirmed BitChat peripherals retained for background
+    // wake-on-proximity connects (never polluted with overflow-area collisions).
     private let recentPeripheralCache = BLERecentPeripheralCache<CBPeripheral>()
+    // Peripherals confirmed to advertise the BitChat GATT service in this
+    // process (bounded, bleQueue-confined).
+    private var verifiedBitChatPeripheralIDs: Set<String> = []
+    private static let maxVerifiedBitChatPeripheralIDs = 256
+    // Peripherals recently discovered (e.g. via Apple overflow-area bitmask
+    // hash collision) that exposed NO BitChat GATT service. Briefly suppressed
+    // so we don't repeatedly wake/connect/occupy slots on unrelated phones.
+    private var nonBitChatPeripheralIDs: [String: Date] = [:]
+    private static let nonBitChatSuppressionSeconds: TimeInterval = 10 * 60
+    private static let maxTrackedNonBitChatPeripheralIDs = 256
 
     // Adaptive scanning duty-cycle
     private var scanDutyTimer: DispatchSourceTimer?
@@ -55,12 +68,12 @@ final class BLERadioController: @unchecked Sendable {
     private var dutyActive: Bool = false
     private var lastScanAllowDuplicates: Bool?
     private var fragmentScanPauses = BLEFragmentScanPauseTracker<UUID, DispatchWorkItem>()
-    #if os(iOS)
-    // Stale restored pending connects explicitly cancelled on foreground return;
+    private var queueRetryWorkItem: DispatchWorkItem?
+    private var queueRetryDeadline: DispatchTime?
+    // Stale/preempted/expired pending connects explicitly cancelled by policy;
     // CoreBluetooth still delivers `didFailToConnect` ("Device is invalid") for
     // each one, so track them briefly to avoid false failure penalties/error logs.
     private var expectedCancelledConnects: [String: Date] = [:]
-    #endif
 
     init(
         queue: DispatchQueue,
@@ -115,10 +128,13 @@ final class BLERadioController: @unchecked Sendable {
         )
     }
 
-    #if os(iOS)
-    /// Stops any active scan and restarts it with current options on `bleQueue`.
+    /// Stops any active scan and restarts it synchronously with current options
+    /// on `bleQueue`. Avoiding an `asyncAfter` gap between `stopScan()` and
+    /// `scanForPeripherals(...)` ensures iOS can never suspend the app with
+    /// scanning stopped (which would also disable CoreBluetooth state restoration).
     func restartScanning() {
-        guard delegate?.radioIsPanicSuspended() == false,
+        guard !fragmentScanPauses.isPaused,
+              delegate?.radioIsPanicSuspended() == false,
               let central,
               central.state == .poweredOn else { return }
         if central.isScanning {
@@ -127,7 +143,6 @@ final class BLERadioController: @unchecked Sendable {
         lastScanAllowDuplicates = nil
         startScanning()
     }
-    #endif
 
     /// Ensures scanning is active with up-to-date options (e.g. if Low Power
     /// Mode toggled while a scan was already running).
@@ -279,9 +294,52 @@ final class BLERadioController: @unchecked Sendable {
         rssi: NSNumber
     ) {
         guard delegate?.radioIsPanicSuspended() == false, let central else { return }
+        let now = Date()
         let peripheralID = peripheral.identifier.uuidString
         let advertisedName = advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? (peripheralID.prefix(6) + "…")
         let isConnectable = (advertisementData[CBAdvertisementDataIsConnectable] as? NSNumber)?.boolValue ?? true
+        let isBackground = (delegate?.radioIsAppActive() ?? true) == false
+
+        // Skip peripherals recently confirmed to be non-BitChat overflow-area
+        // hash collisions so they can't churn connects or consume slots.
+        if isKnownNonBitChatPeripheral(peripheralID, now: now) {
+            return
+        }
+
+        // If this peripheral was already confirmed as BitChat, refresh its
+        // wake-on-proximity recency timestamp. Unverified discoveries wait
+        // until GATT service discovery confirms the BitChat service so
+        // overflow-area collisions never pollute the pending-connect cache.
+        if isConnectable && verifiedBitChatPeripheralIDs.contains(peripheralID) {
+            recentPeripheralCache.record(peripheral, peripheralID: peripheralID, at: now)
+        }
+
+        if isBackground {
+            // Reclaim any expired pending connects (past the 15-min RPA window)
+            // before evaluating admission.
+            pruneExpiredPendingConnects(now: now)
+        }
+
+        let existingState = linkStateStore.state(forPeripheralID: peripheralID).map(BLEExistingConnectionState.init)
+
+        // If CoreBluetooth reports this peripheral is already connected at the
+        // OS level yet we have no link entry (e.g. post-restore race), adopt it
+        // directly instead of cancelling a working link.
+        if existingState == nil && peripheral.state == .connected {
+            delegate?.radioAdoptConnectedPeripheral(peripheral)
+            return
+        }
+
+        // If all central slots are occupied while a real live peripheral is
+        // advertising RIGHT NOW, preempt the oldest non-connected pending
+        // connect (speculative/restored) so zombie connects can never block
+        // live discovery at rest.
+        if existingState == nil,
+           isConnectable,
+           !scheduler.isInRedundantLinkCooldown(peripheralID: peripheralID, now: now),
+           linkStateStore.connectedOrConnectingPeripheralCount >= TransportConfig.bleMaxCentralLinks {
+            _ = evictOldestPendingConnectForLiveDiscovery(excluding: peripheralID, now: now)
+        }
 
         let candidate = BLEConnectionCandidate(
             peripheral: peripheral,
@@ -289,19 +347,16 @@ final class BLERadioController: @unchecked Sendable {
             rssi: rssi.intValue,
             name: String(advertisedName),
             isConnectable: isConnectable,
-            discoveredAt: Date()
+            discoveredAt: now
         )
-        if isConnectable {
-            recentPeripheralCache.record(peripheral, peripheralID: peripheralID, at: candidate.discoveredAt)
-        }
-        let existingState = linkStateStore.state(forPeripheralID: peripheralID).map(BLEExistingConnectionState.init)
 
         switch scheduler.handleDiscovery(
             candidate,
             connectedOrConnectingCount: linkStateStore.connectedOrConnectingPeripheralCount,
             existingState: existingState,
             peripheralState: peripheral.state.connectionSchedulerState,
-            now: candidate.discoveredAt
+            now: now,
+            isBackground: isBackground
         ) {
         case .ignore:
             return
@@ -309,16 +364,61 @@ final class BLERadioController: @unchecked Sendable {
             delegate?.radioDidQueueConnectionCandidate()
             return
         case .scheduleRetry(let delay):
-            queue.asyncAfter(deadline: .now() + delay) { [weak self] in
-                self?.tryConnectFromQueue()
-            }
+            scheduleQueueConnectRetry(after: delay)
             return
         case .cancelStaleConnection:
+            expectedCancelledConnects[peripheralID] = now
             central.cancelPeripheralConnection(peripheral)
+            if isBackground {
+                // In background, CoreBluetooth won't re-deliver `didDiscover`
+                // for this RPA. Queue a quick reconnect after cancelling the
+                // stale CoreBluetooth `.connecting` handle so the encounter
+                // isn't lost.
+                scheduler.enqueue(candidate)
+                scheduleQueueConnectRetry(after: 0.2)
+            }
             return
         case .connectNow:
             beginCentralConnection(candidate, using: central, logPrefix: "📱 Connect")
         }
+    }
+
+    /// Initiates a central connection to a peripheral already connected at the
+    /// OS level (e.g. from `retrieveConnectedPeripherals` or iOS
+    /// `connectionEventDidOccur`). Must run on `bleQueue`.
+    func connectToSystemConnectedPeripheral(_ peripheral: CBPeripheral) {
+        guard delegate?.radioIsPanicSuspended() == false,
+              let central,
+              central.state == .poweredOn else { return }
+        let now = Date()
+        let peripheralID = peripheral.identifier.uuidString
+        guard !isKnownNonBitChatPeripheral(peripheralID, now: now),
+              !scheduler.isInRedundantLinkCooldown(peripheralID: peripheralID, now: now) else {
+            return
+        }
+        if let existing = linkStateStore.state(forPeripheralID: peripheralID),
+           existing.isConnected || existing.isConnecting {
+            return
+        }
+        if peripheral.state == .connected {
+            delegate?.radioAdoptConnectedPeripheral(peripheral)
+            return
+        }
+        pruneExpiredPendingConnects(now: now)
+        if linkStateStore.connectedOrConnectingPeripheralCount >= TransportConfig.bleMaxCentralLinks {
+            guard evictOldestPendingConnectForLiveDiscovery(excluding: peripheralID, now: now) else {
+                return
+            }
+        }
+        let candidate = BLEConnectionCandidate(
+            peripheral: peripheral,
+            peripheralID: peripheralID,
+            rssi: -50,
+            name: peripheral.name ?? (String(peripheralID.prefix(6)) + "…"),
+            isConnectable: true,
+            discoveredAt: now
+        )
+        beginCentralConnection(candidate, using: central, logPrefix: "🔗 System-connected")
     }
 
     func tryConnectFromQueue() {
@@ -339,10 +439,44 @@ final class BLERadioController: @unchecked Sendable {
         case .none:
             return
         case .retryAfter(let delay):
-            queue.asyncAfter(deadline: .now() + delay) { [weak self] in self?.tryConnectFromQueue() }
+            scheduleQueueConnectRetry(after: delay)
         case .connect(let candidate):
             beginCentralConnection(candidate, using: central, logPrefix: "⏩ Queue connect")
+            // If more slots and queued candidates remain after starting this
+            // connection, schedule a single shared retry for the next rate-limit
+            // window instead of waiting on redundant per-discovery timers.
+            if let retryDelay = scheduler.rateLimitRetryDelay(now: Date()),
+               linkStateStore.connectedOrConnectingPeripheralCount < TransportConfig.bleMaxCentralLinks,
+               scheduler.queuedCandidateCount > 0 {
+                scheduleQueueConnectRetry(after: retryDelay)
+            }
         }
+    }
+
+    private func scheduleQueueConnectRetry(after delay: TimeInterval) {
+        let clampedDelay = max(0, delay)
+        let target = DispatchTime.now() + clampedDelay
+        if queueRetryWorkItem != nil,
+           let existing = queueRetryDeadline,
+           existing <= target {
+            return
+        }
+        queueRetryWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.queueRetryWorkItem = nil
+            self.queueRetryDeadline = nil
+            self.tryConnectFromQueue()
+        }
+        queueRetryWorkItem = work
+        queueRetryDeadline = target
+        queue.asyncAfter(deadline: target, execute: work)
+    }
+
+    private func cancelScheduledQueueConnectRetry() {
+        queueRetryWorkItem?.cancel()
+        queueRetryWorkItem = nil
+        queueRetryDeadline = nil
     }
 
     private func beginCentralConnection(
@@ -373,12 +507,41 @@ final class BLERadioController: @unchecked Sendable {
             }
 
             if self.delegate?.radioIsAppActive() == false {
-                // Backgrounded: leave the connect pending. iOS never expires
-                // it — the controller completes it whenever the peer comes
-                // back into range, waking the app (state restoration
-                // relaunches us if we were terminated). Foreground return
-                // cancels stale pendings via cancelStalePendingConnects().
-                SecureLogger.info("🌙 Connect timeout deferred while backgrounded, left pending for wake-on-proximity: \(candidate.name)", category: .ble)
+                let now = Date()
+                if self.verifiedBitChatPeripheralIDs.contains(peripheralID) {
+                    // Verified BitChat peer in background: convert to a tracked
+                    // wake-on-proximity pending connect bounded by the RPA
+                    // rotation window and preemptible by any live discovery.
+                    self.linkStateStore.updatePeripheral(peripheralID) {
+                        $0.isBackgroundPendingConnect = true
+                        $0.pendingArmedAt = now
+                        $0.lastConnectionAttempt = nil
+                    }
+                    SecureLogger.info("🌙 Connect timeout deferred while backgrounded for verified peer, left pending (RPA-bounded): \(candidate.name)", category: .ble)
+                    return
+                }
+
+                // Unverified peripheral (could be a slow background peer OR an
+                // Apple overflow-area bitmask collision with a non-bitchat
+                // phone). Allow a longer background connect window before
+                // cancelling so slow locked peers can still finish connecting
+                // without letting ghosts pin central slots forever.
+                let remaining = max(
+                    0.5,
+                    TransportConfig.bleBackgroundUnverifiedConnectTimeoutSeconds - TransportConfig.bleConnectTimeoutSeconds
+                )
+                self.queue.asyncAfter(deadline: .now() + remaining) { [weak self] in
+                    guard let self,
+                          let current = self.linkStateStore.state(forPeripheralID: peripheralID),
+                          current.isConnecting && !current.isConnected,
+                          peripheral.state != .connected else { return }
+                    SecureLogger.debug("🌙 Background unverified connect timed out, freeing slot: \(candidate.name)", category: .ble)
+                    self.expectedCancelledConnects[peripheralID] = Date()
+                    central.cancelPeripheralConnection(peripheral)
+                    self.delegate?.radioTearDownPeripheralLink(peripheralID)
+                    self.scheduler.recordConnectionTimeout(peripheralID: peripheralID, at: Date())
+                    self.tryConnectFromQueue()
+                }
                 return
             }
 
@@ -414,68 +577,243 @@ final class BLERadioController: @unchecked Sendable {
         recentPeripheralCache.record(peripheral, peripheralID: peripheralID, at: date)
     }
 
+    func markVerifiedBitChatPeripheral(_ peripheral: CBPeripheral, at date: Date = Date()) {
+        let peripheralID = peripheral.identifier.uuidString
+        nonBitChatPeripheralIDs.removeValue(forKey: peripheralID)
+        if verifiedBitChatPeripheralIDs.count >= Self.maxVerifiedBitChatPeripheralIDs,
+           !verifiedBitChatPeripheralIDs.contains(peripheralID) {
+            verifiedBitChatPeripheralIDs.removeAll(keepingCapacity: true)
+        }
+        verifiedBitChatPeripheralIDs.insert(peripheralID)
+        recentPeripheralCache.record(peripheral, peripheralID: peripheralID, at: date)
+    }
+
+    func markNonBitChatPeripheral(peripheralID: String, at date: Date = Date()) {
+        verifiedBitChatPeripheralIDs.remove(peripheralID)
+        recentPeripheralCache.remove(peripheralID: peripheralID)
+        if nonBitChatPeripheralIDs.count >= Self.maxTrackedNonBitChatPeripheralIDs,
+           let oldestKey = nonBitChatPeripheralIDs.min(by: { $0.value < $1.value })?.key {
+            nonBitChatPeripheralIDs.removeValue(forKey: oldestKey)
+        }
+        nonBitChatPeripheralIDs[peripheralID] = date
+    }
+
+    func isVerifiedBitChatPeripheral(_ peripheralID: String) -> Bool {
+        verifiedBitChatPeripheralIDs.contains(peripheralID)
+    }
+
+    func isKnownNonBitChatPeripheral(_ peripheralID: String, now: Date = Date()) -> Bool {
+        guard let rejectedAt = nonBitChatPeripheralIDs[peripheralID] else { return false }
+        if now.timeIntervalSince(rejectedAt) >= Self.nonBitChatSuppressionSeconds {
+            nonBitChatPeripheralIDs.removeValue(forKey: peripheralID)
+            return false
+        }
+        return true
+    }
+
     func pruneConnectionTimeouts(before cutoff: Date) {
         scheduler.pruneConnectionTimeouts(before: cutoff)
+        let now = Date()
+        nonBitChatPeripheralIDs = nonBitChatPeripheralIDs.filter {
+            now.timeIntervalSince($0.value) < Self.nonBitChatSuppressionSeconds
+        }
+    }
+
+    /// Cancels background pending connects older than the BLE RPA rotation
+    /// window so dead rotated-away addresses cannot saturate central slots
+    /// while the device sits at rest. Must run on `bleQueue`.
+    @discardableResult
+    func pruneExpiredPendingConnects(now: Date = Date()) -> Int {
+        guard let central else { return 0 }
+        var pruned = 0
+        for state in linkStateStore.peripheralStates where state.isConnecting && !state.isConnected {
+            let peripheralID = state.peripheral.identifier.uuidString
+            let isExpired: Bool
+            if state.isBackgroundPendingConnect {
+                if let armedAt = state.pendingArmedAt {
+                    isExpired = now.timeIntervalSince(armedAt) > TransportConfig.bleBackgroundPendingConnectMaxAgeSeconds
+                } else {
+                    // Restored from a prior process: capped by reconcileRestoredPendingConnects
+                    // and always preemptible on live discovery.
+                    isExpired = false
+                }
+            } else if let startedAt = state.lastConnectionAttempt,
+                      delegate?.radioIsAppActive() == false {
+                isExpired = now.timeIntervalSince(startedAt) > TransportConfig.bleBackgroundUnverifiedConnectTimeoutSeconds
+            } else {
+                isExpired = false
+            }
+            guard isExpired else { continue }
+            expectedCancelledConnects[peripheralID] = now
+            central.cancelPeripheralConnection(state.peripheral)
+            delegate?.radioTearDownPeripheralLink(peripheralID)
+            pruned += 1
+        }
+        if pruned > 0 {
+            SecureLogger.info("🧹 Pruned \(pruned) expired background pending connect(s)", category: .ble)
+        }
+        return pruned
+    }
+
+    /// Cancels the oldest non-connected pending connect to immediately free a
+    /// central slot for a live discovered peripheral. Must run on `bleQueue`.
+    @discardableResult
+    func evictOldestPendingConnectForLiveDiscovery(
+        excluding peripheralID: String,
+        now: Date = Date()
+    ) -> Bool {
+        guard let central,
+              let victim = linkStateStore.oldestEvictablePendingConnect(excluding: peripheralID) else {
+            return false
+        }
+        let victimID = victim.peripheral.identifier.uuidString
+        expectedCancelledConnects[victimID] = now
+        central.cancelPeripheralConnection(victim.peripheral)
+        delegate?.radioTearDownPeripheralLink(victimID)
+        SecureLogger.info("⚡ Preempted stale pending connect \(victimID.prefix(8))… for live discovery \(peripheralID.prefix(8))…", category: .ble)
+        return true
+    }
+
+    /// Caps restored `.connecting` peripherals after a cold state-restoration
+    /// relaunch so live discovery always has free central slots immediately.
+    /// Must run on `bleQueue` once `central.state == .poweredOn`.
+    @discardableResult
+    func reconcileRestoredPendingConnects(now: Date = Date()) -> Int {
+        guard let central, central.state == .poweredOn else { return 0 }
+        let connectedCount = linkStateStore.connectedPeripheralCount
+        let maxAllowedPending = min(
+            TransportConfig.bleBackgroundMaxRestoredPendingConnects,
+            max(0, TransportConfig.bleMaxCentralLinks - TransportConfig.bleBackgroundPendingConnectSlotReserve - connectedCount)
+        )
+        let pending = linkStateStore.backgroundPendingConnectStates.sorted { lhs, rhs in
+            let lDate = lhs.pendingArmedAt ?? .distantPast
+            let rDate = rhs.pendingArmedAt ?? .distantPast
+            return lDate < rDate
+        }
+        let excess = pending.count - maxAllowedPending
+        guard excess > 0 else { return 0 }
+        var cancelled = 0
+        for victim in pending.prefix(excess) {
+            let victimID = victim.peripheral.identifier.uuidString
+            expectedCancelledConnects[victimID] = now
+            central.cancelPeripheralConnection(victim.peripheral)
+            delegate?.radioTearDownPeripheralLink(victimID)
+            cancelled += 1
+        }
+        if cancelled > 0 {
+            SecureLogger.info("♻️ Trimmed \(cancelled) excess restored pending connect(s) to preserve discovery slots", category: .ble)
+        }
+        return cancelled
     }
 
     /// Panic wipe: drop the candidate queue, backoff state, and RSSI
     /// adaptation with the identity they served.
     func reset() {
+        cancelScheduledQueueConnectRetry()
         cancelFragmentScanPauses()
         scheduler.reset()
-        #if os(iOS)
+        verifiedBitChatPeripheralIDs.removeAll()
+        nonBitChatPeripheralIDs.removeAll()
+        recentPeripheralCache.removeAll()
         expectedCancelledConnects.removeAll()
-        #endif
+    }
+
+    func consumeExpectedCancelledConnect(peripheralID: String, now: Date = Date()) -> Bool {
+        expectedCancelledConnects = expectedCancelledConnects.filter {
+            now.timeIntervalSince($0.value) < 10.0
+        }
+        return expectedCancelledConnects.removeValue(forKey: peripheralID) != nil
     }
 
     #if os(iOS)
     // MARK: - Background wake-on-proximity
 
-    /// Backgrounding hands the freed connection budget to iOS as pending
-    /// connects against recently seen peers: the controller completes one
-    /// whenever its peer comes into range, waking (or relaunching) the app.
-    /// A couple of central slots stay reserved for connects driven by live
-    /// background discovery — except on the disconnect re-arm path, which
-    /// may consume the slot the disconnect itself just freed (a dense mesh
-    /// with 4+ remaining links would otherwise compute a zero budget and
-    /// never re-arm the lost peer).
+    /// Arms a wake-on-proximity pending connect synchronously on `bleQueue` for
+    /// a single confirmed BitChat peripheral that just disconnected while
+    /// backgrounded. Always preserves `bleBackgroundPendingConnectSlotReserve`
+    /// free central slots for live discoveries by evicting an older speculative
+    /// pending connect if needed.
+    func armPendingBackgroundConnectImmediately(for peripheral: CBPeripheral, now: Date = Date()) {
+        guard delegate?.radioIsPanicSuspended() == false,
+              let central,
+              central.state == .poweredOn else { return }
+        let peripheralID = peripheral.identifier.uuidString
+        guard verifiedBitChatPeripheralIDs.contains(peripheralID),
+              !isKnownNonBitChatPeripheral(peripheralID, now: now),
+              !scheduler.isInRedundantLinkCooldown(peripheralID: peripheralID, now: now) else {
+            return
+        }
+        if let state = linkStateStore.state(forPeripheralID: peripheralID),
+           state.isConnected || state.isConnecting {
+            return
+        }
+
+        pruneExpiredPendingConnects(now: now)
+
+        let maxAllowedForPending = TransportConfig.bleMaxCentralLinks - TransportConfig.bleBackgroundPendingConnectSlotReserve
+        if linkStateStore.connectedOrConnectingPeripheralCount >= maxAllowedForPending {
+            if let victim = linkStateStore.oldestEvictablePendingConnect(
+                excluding: peripheralID,
+                backgroundPendingOnly: true
+            ) {
+                let victimID = victim.peripheral.identifier.uuidString
+                expectedCancelledConnects[victimID] = now
+                central.cancelPeripheralConnection(victim.peripheral)
+                delegate?.radioTearDownPeripheralLink(victimID)
+            } else {
+                // All non-reserve slots are held by live connected peers; keep
+                // the discovery reserve untouched so new passersby can connect.
+                return
+            }
+        }
+
+        linkStateStore.beginBackgroundPendingConnect(to: peripheral, armedAt: now)
+        peripheral.delegate = peripheralDelegate
+        central.connect(peripheral, options: nil)
+        SecureLogger.info("🌙 Armed immediate wake-on-proximity connect for \(peripheralID.prefix(8))…", category: .ble)
+    }
+
+    /// Backgrounding hands the spare connection budget (keeping `slotReserve`
+    /// free for live background discoveries) to iOS as pending connects against
+    /// recently seen confirmed BitChat peers. Must run on `bleQueue` when
+    /// called synchronously from background-prep; dispatches onto `queue` if
+    /// invoked externally.
     func armPendingBackgroundConnects(
-        slotReserve: Int = TransportConfig.bleBackgroundPendingConnectSlotReserve
+        slotReserve: Int = TransportConfig.bleBackgroundPendingConnectSlotReserve,
+        runSynchronouslyIfOnQueue: Bool = false
     ) {
-        queue.async { [weak self] in
+        let work: @Sendable () -> Void = { [weak self] in
             guard let self,
                   self.delegate?.radioIsPanicSuspended() == false,
                   let central = self.central,
                   central.state == .poweredOn else { return }
+            let now = Date()
+            self.pruneExpiredPendingConnects(now: now)
             let budget = TransportConfig.bleMaxCentralLinks
                 - slotReserve
                 - self.linkStateStore.connectedOrConnectingPeripheralCount
-            let now = Date()
             let targets = self.recentPeripheralCache.reconnectTargets(now: now, limit: budget) { peripheralID in
+                if !self.verifiedBitChatPeripheralIDs.contains(peripheralID) {
+                    return true
+                }
+                if self.scheduler.isInRedundantLinkCooldown(peripheralID: peripheralID, now: now) {
+                    return true
+                }
                 let state = self.linkStateStore.state(forPeripheralID: peripheralID)
                 return state?.isConnected == true || state?.isConnecting == true
             }
             guard !targets.isEmpty else { return }
             for target in targets {
-                // lastConnectionAttempt stays nil: an indefinite pending
-                // connect has no attempt clock, and nil marks it always-stale
-                // so cancelStalePendingConnects() reclaims it on foreground
-                // even after a quick background→foreground bounce.
-                self.linkStateStore.setPeripheralState(
-                    BLEPeripheralLinkState(
-                        peripheral: target.peripheral,
-                        characteristic: nil,
-                        isConnecting: true,
-                        isConnected: false,
-                        lastConnectionAttempt: nil,
-                        assembler: NotificationStreamAssembler()
-                    ),
-                    for: target.peripheralID
-                )
+                self.linkStateStore.beginBackgroundPendingConnect(to: target.peripheral, armedAt: now)
                 target.peripheral.delegate = self.peripheralDelegate
                 central.connect(target.peripheral, options: nil)
             }
             SecureLogger.info("🌙 Armed \(targets.count) pending background connect(s) for wake-on-proximity", category: .ble)
+        }
+        if runSynchronouslyIfOnQueue {
+            work()
+        } else {
+            queue.async(execute: work)
         }
     }
 
@@ -490,8 +828,14 @@ final class BLERadioController: @unchecked Sendable {
             let now = Date()
             var cancelled = 0
             for state in self.linkStateStore.peripheralStates where state.isConnecting && !state.isConnected {
-                let age = state.lastConnectionAttempt.map { now.timeIntervalSince($0) } ?? .infinity
-                guard age > TransportConfig.bleConnectTimeoutSeconds else { continue }
+                let isStale: Bool
+                if state.isBackgroundPendingConnect {
+                    isStale = true
+                } else {
+                    let age = state.lastConnectionAttempt.map { now.timeIntervalSince($0) } ?? .infinity
+                    isStale = age > TransportConfig.bleConnectTimeoutSeconds
+                }
+                guard isStale else { continue }
                 let peripheralID = state.peripheral.identifier.uuidString
                 self.expectedCancelledConnects[peripheralID] = now
                 central.cancelPeripheralConnection(state.peripheral)
@@ -503,13 +847,6 @@ final class BLERadioController: @unchecked Sendable {
                 self.tryConnectFromQueue()
             }
         }
-    }
-
-    func consumeExpectedCancelledConnect(peripheralID: String, now: Date = Date()) -> Bool {
-        expectedCancelledConnects = expectedCancelledConnects.filter {
-            now.timeIntervalSince($0.value) < 10.0
-        }
-        return expectedCancelledConnects.removeValue(forKey: peripheralID) != nil
     }
     #endif
 }
@@ -624,6 +961,14 @@ final class BLERecentPeripheralCache<Peripheral> {
         if let stalest = entries.min(by: { $0.value.lastSeen < $1.value.lastSeen }) {
             entries.removeValue(forKey: stalest.key)
         }
+    }
+
+    func remove(peripheralID: String) {
+        entries.removeValue(forKey: peripheralID)
+    }
+
+    func removeAll() {
+        entries.removeAll()
     }
 
     func reconnectTargets(

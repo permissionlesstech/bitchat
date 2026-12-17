@@ -526,16 +526,16 @@ final class ChatLiveVoiceCoordinator {
     /// Inbound DM burst packet (`NoisePayloadType.voiceFrame`).
     func handleVoiceFramePayload(from peerID: PeerID, payload: Data, timestamp: Date) {
         guard let context else { return }
-        handle(payload, from: peerID, scope: .directMessage, nickname: context.resolveNickname(for: peerID), timestamp: timestamp)
+        handle(payload, from: peerID, scope: .directMessage, resolveNickname: { context.resolveNickname(for: peerID) }, timestamp: timestamp)
     }
 
     /// Inbound public burst packet (`MessageType.voiceFrame`), already
     /// signature-verified by the transport, which resolved the nickname.
     func handlePublicVoiceFramePayload(from peerID: PeerID, nickname: String, payload: Data, timestamp: Date) {
-        handle(payload, from: peerID, scope: .publicMesh, nickname: nickname, timestamp: timestamp)
+        handle(payload, from: peerID, scope: .publicMesh, resolveNickname: { nickname }, timestamp: timestamp)
     }
 
-    private func handle(_ payload: Data, from peerID: PeerID, scope: VoiceBurstScope, nickname: String, timestamp: Date) {
+    private func handle(_ payload: Data, from peerID: PeerID, scope: VoiceBurstScope, resolveNickname: () -> String, timestamp: Date) {
         guard let context else { return }
         // Live voice off means classic-notes-only in both directions: no live
         // bubble, no partial file, no early notification — the finalized
@@ -586,6 +586,7 @@ final class ChatLiveVoiceCoordinator {
                 SecureLogger.debug("PTT: dropping burst from \(peerID.id.prefix(8))… — assembly cap reached", category: .voice)
                 return
             }
+            let nickname = resolveNickname()
             guard let assembly = makeAssembly(burstID: packet.burstID, peerID: peerID, scope: resolvedScope, nickname: nickname, timestamp: timestamp) else { return }
             assemblies[key] = assembly
             updatePublicTalkerIndicator()

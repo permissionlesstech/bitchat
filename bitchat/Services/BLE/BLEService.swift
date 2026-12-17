@@ -295,6 +295,20 @@ final class BLEService: NSObject, @unchecked Sendable {
 
     // Per-peripheral write backpressure (bleQueue-owned)
     var pendingPeripheralWrites = BLEOutboundWriteBuffer()
+    // Bounded GATT service-discovery retry attempts per peripheral UUID (bleQueue-owned)
+    static let maxServiceDiscoveryRetries = 3
+    var serviceDiscoveryRetryCounts: [String: Int] = [:]
+    // Central-role peripherals awaiting `didUpdateNotificationStateFor` before
+    // firing the fallback post-subscribe announce (bleQueue-owned).
+    var postSubscribeAnnouncePendingPeripherals: Set<String> = []
+    // CoreBluetooth restoration & advertising retry tracking (bleQueue-owned).
+    var centralRestoredFromState = false
+    var peripheralRestoredNeedsAdvertisingRestart = false
+    var peripheralAdvertisingRetryCount = 0
+    static let maxPeripheralAdvertisingRetries = 3
+    // Bounded iOS background task assertion keeping multi-hop background BLE
+    // handshakes and local notifications alive until completion.
+    let backgroundWakeCoordinator = BLEBackgroundWakeCoordinator()
     // Debounce duplicate disconnect notifies
     var disconnectNotifyDebouncer = BLEPeerEventDebouncer()
     // Track recently verified direct announce messageIDs → owner peerID so a
@@ -350,21 +364,34 @@ final class BLEService: NSObject, @unchecked Sendable {
     // Debounced publish to coalesce rapid changes
     let peerPublishCoalescerLock = NSLock()
     var peerPublishCoalescer = BLEPeerPublishCoalescer()
-    func requestPeerDataPublish() {
+    private var pendingPeerListEventPublish = false
+    func requestPeerDataPublish(includePeerListEvent: Bool = false) {
         peerPublishCoalescerLock.lock()
+        if includePeerListEvent {
+            pendingPeerListEventPublish = true
+        }
         let action = peerPublishCoalescer.requestPublish(now: Date())
+        let emitPeerListNow: Bool
+        if case .publishNow = action {
+            emitPeerListNow = pendingPeerListEventPublish
+            pendingPeerListEventPublish = false
+        } else {
+            emitPeerListNow = false
+        }
         peerPublishCoalescerLock.unlock()
 
         switch action {
         case .publishNow:
-            publishFullPeerData()
+            publishFullPeerData(includePeerListEvent: emitPeerListNow)
         case .schedule(let delay):
             engineScheduler.schedule(after: delay) { [weak self] in
                 guard let self = self else { return }
                 self.peerPublishCoalescerLock.lock()
                 self.peerPublishCoalescer.scheduledPublishFired(now: Date())
+                let emitPeerList = self.pendingPeerListEventPublish
+                self.pendingPeerListEventPublish = false
                 self.peerPublishCoalescerLock.unlock()
-                self.publishFullPeerData()
+                self.publishFullPeerData(includePeerListEvent: emitPeerList)
             }
         case .skip:
             break
@@ -495,6 +522,47 @@ final class BLEService: NSObject, @unchecked Sendable {
         return _isPanicSuspended
     }
 
+    func extendBackgroundWakeIfNeeded(
+        reason: String,
+        duration: TimeInterval = TransportConfig.bleBackgroundWakeLeaseSeconds
+    ) {
+        #if os(iOS)
+        guard !isAppActive, !isPanicSuspended else { return }
+        backgroundWakeCoordinator.extendWakeWindow(reason: reason, duration: duration)
+        #else
+        _ = reason
+        _ = duration
+        #endif
+    }
+
+    /// Ensures the BitChat GATT service is published and peripheral advertising
+    /// is running when Bluetooth is `.poweredOn`. Must run on `bleQueue`.
+    func ensurePeripheralAdvertisingIfPoweredOn() {
+        dispatchPrecondition(condition: .onQueue(bleQueue))
+        guard !isPanicSuspended,
+              let pm = peripheralManager,
+              pm.state == .poweredOn else { return }
+        if characteristic == nil {
+            pm.removeAllServices()
+            let newCharacteristic = CBMutableCharacteristic(
+                type: BLEService.characteristicUUID,
+                properties: BLEService.peripheralCharacteristicProperties,
+                value: nil,
+                permissions: BLEService.peripheralCharacteristicPermissions
+            )
+            characteristic = newCharacteristic
+            let service = CBMutableService(type: BLEService.serviceUUID, primary: true)
+            service.characteristics = [newCharacteristic]
+            peripheralRestoredNeedsAdvertisingRestart = false
+            pm.add(service)
+            return
+        }
+        if !pm.isAdvertising || peripheralRestoredNeedsAdvertisingRestart {
+            peripheralRestoredNeedsAdvertisingRestart = false
+            pm.startAdvertising(BLERadioController.advertisementData())
+        }
+    }
+
     func setPanicSuspended(_ suspended: Bool) {
         panicLifecycleLock.lock()
         if suspended {
@@ -583,6 +651,7 @@ final class BLEService: NSObject, @unchecked Sendable {
     // No advertising policy to set; we never include Local Name in adverts.
     
     deinit {
+        backgroundWakeCoordinator.endWakeWindow()
         maintenanceTimer?.cancel()
         radio.stopDutyCycle()
         centralManager?.stopScan()
@@ -595,8 +664,9 @@ final class BLEService: NSObject, @unchecked Sendable {
     /// or advertising while the full panic transaction is incomplete.
     func suspendForPanicReset() {
         setPanicSuspended(true)
+        backgroundWakeCoordinator.endWakeWindow()
         noisePacketHandler.resetForPanic()
-        gossipSyncManager?.stop()
+        gossipSyncManager?.stopAndWipeSynchronously()
         gossipSyncManager = nil
         // Stop the radio and drain CoreBluetooth's delegate queue first. A
         // callback may already have passed its initial suspension check; the
@@ -673,7 +743,7 @@ final class BLEService: NSObject, @unchecked Sendable {
         currentNickname: String,
         restartServices: Bool = true
     ) {
-        gossipSyncManager?.stop()
+        gossipSyncManager?.stopAndWipeSynchronously()
         gossipSyncManager = nil
         // Discard deferred pre-panic ciphertext and all engine-owned transfer/
         // routing state in one atomic engine slot behind any in-flight receives.

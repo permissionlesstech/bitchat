@@ -921,5 +921,11 @@ struct VerificationSheetView: View {
         .frame(maxWidth: .infinity)
         .background(boxColor)
         .cornerRadius(8)
+        .onAppear {
+            uwbService.setProximityVerifySheetPeer(peerID)
+        }
+        .onDisappear {
+            uwbService.clearProximityVerifySheetPeer(peerID)
+        }
     }
 }

@@ -67,6 +67,16 @@ protocol SecureIdentityStateManagerProtocol {
         signingPublicKey: Data,
         markPrivateMediaCapable: Bool
     )
+    /// Batch-records accepted vouches and binds unpinned signing keys inside one
+    /// barrier + one encrypted Keychain save instead of 2×N separate saves.
+    @discardableResult
+    func recordVouchesAndBindSigningKeys(
+        _ entries: [(voucheeFingerprint: String, signingKey: Data, timestamp: Date)],
+        voucherFingerprint: String,
+        now: Date
+    ) -> Int
+    /// Reads blocked and verified fingerprint sets under a single queue read.
+    func blockAndTrustSnapshot() -> (blockedFingerprints: Set<String>, verifiedFingerprints: Set<String>)
 }
 
 extension SecureIdentityStateManagerProtocol {
@@ -86,6 +96,38 @@ extension SecureIdentityStateManagerProtocol {
         if markPrivateMediaCapable {
             self.markPrivateMediaCapable(fingerprint: fingerprint)
         }
+    }
+
+    @discardableResult
+    func recordVouchesAndBindSigningKeys(
+        _ entries: [(voucheeFingerprint: String, signingKey: Data, timestamp: Date)],
+        voucherFingerprint: String,
+        now: Date
+    ) -> Int {
+        var accepted = 0
+        for entry in entries {
+            if let existingAuthKey = authenticatedSigningPublicKey(forFingerprint: entry.voucheeFingerprint),
+               existingAuthKey != entry.signingKey {
+                continue
+            }
+            if recordVouch(
+                voucheeFingerprint: entry.voucheeFingerprint,
+                voucherFingerprint: voucherFingerprint,
+                timestamp: entry.timestamp
+            ) {
+                if authenticatedSigningPublicKey(forFingerprint: entry.voucheeFingerprint) == nil {
+                    bindAuthenticatedSigningPublicKey(entry.signingKey, fingerprint: entry.voucheeFingerprint)
+                }
+                accepted += 1
+            }
+        }
+        return accepted
+    }
+
+    func blockAndTrustSnapshot() -> (blockedFingerprints: Set<String>, verifiedFingerprints: Set<String>) {
+        let blocked = Set(getBlockedSocialIdentities().map(\.fingerprint))
+        let verified = getVerifiedFingerprints()
+        return (blocked, verified)
     }
 }
 
@@ -582,6 +624,16 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
             return cache.socialIdentities[fingerprint]?.isBlocked ?? false
         }
     }
+
+    func blockAndTrustSnapshot() -> (blockedFingerprints: Set<String>, verifiedFingerprints: Set<String>) {
+        queue.sync {
+            var blocked = Set<String>()
+            for (fp, social) in cache.socialIdentities where social.isBlocked {
+                blocked.insert(fp)
+            }
+            return (blocked, cache.verifiedFingerprints)
+        }
+    }
     
     func setBlocked(_ fingerprint: String, isBlocked: Bool) {
         SecureLogger.info("User \(isBlocked ? "blocked" : "unblocked"): \(fingerprint)", category: .security)
@@ -882,6 +934,87 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
                 self.saveIdentityCache()
             }
             return true
+        }
+    }
+
+    @discardableResult
+    func recordVouchesAndBindSigningKeys(
+        _ entries: [(voucheeFingerprint: String, signingKey: Data, timestamp: Date)],
+        voucherFingerprint: String,
+        now: Date
+    ) -> Int {
+        guard !entries.isEmpty else { return 0 }
+        return queue.sync(flags: .barrier) {
+            guard self.cache.verifiedFingerprints.contains(voucherFingerprint) else { return 0 }
+            var accepted = 0
+            var dirty = false
+            var vouches = self.cache.vouchesByVouchee ?? [:]
+            var bindings = self.cache.authenticatedSigningKeysByFingerprint ?? [:]
+            var vouchesMutated = false
+            var bindingsMutated = false
+
+            for entry in entries {
+                let voucheeFingerprint = entry.voucheeFingerprint
+                guard voucheeFingerprint != voucherFingerprint,
+                      !self.cache.verifiedFingerprints.contains(voucheeFingerprint) else {
+                    continue
+                }
+                let age = now.timeIntervalSince(entry.timestamp)
+                guard age <= VouchAttestation.maxAge, age >= -VouchAttestation.maxClockSkew else {
+                    continue
+                }
+                if let existingAuthKey = bindings[voucheeFingerprint],
+                   existingAuthKey != entry.signingKey {
+                    SecureLogger.warning(
+                        "🪪 Rejecting vouch for \(voucheeFingerprint.prefix(8))… from \(voucherFingerprint.prefix(8))…: attested signing key conflicts with authenticated key",
+                        category: .security
+                    )
+                    continue
+                }
+
+                let previousRecords = vouches[voucheeFingerprint] ?? []
+                var records = previousRecords
+                if let index = records.firstIndex(where: { $0.voucherFingerprint == voucherFingerprint }) {
+                    let newest = max(records[index].timestamp, entry.timestamp)
+                    records[index] = VouchRecord(voucherFingerprint: voucherFingerprint, timestamp: newest)
+                } else {
+                    records.append(VouchRecord(voucherFingerprint: voucherFingerprint, timestamp: entry.timestamp))
+                }
+                records.sort { $0.timestamp > $1.timestamp }
+                let capped = Array(records.prefix(Self.maxVouchersPerVouchee))
+                guard capped.contains(where: { $0.voucherFingerprint == voucherFingerprint }) else {
+                    continue
+                }
+
+                if capped != previousRecords {
+                    vouches[voucheeFingerprint] = capped
+                    vouchesMutated = true
+                    dirty = true
+                }
+                if entry.signingKey.count == AuthenticatedPeerStatePacket.signingPublicKeyLength,
+                   !voucheeFingerprint.isEmpty,
+                   bindings[voucheeFingerprint] == nil {
+                    bindings[voucheeFingerprint] = entry.signingKey
+                    bindingsMutated = true
+                    if var cryptoIdentity = self.cache.cryptographicIdentities[voucheeFingerprint] {
+                        cryptoIdentity.signingPublicKey = entry.signingKey
+                        self.cache.cryptographicIdentities[voucheeFingerprint] = cryptoIdentity
+                    }
+                    dirty = true
+                }
+                accepted += 1
+            }
+
+            if vouchesMutated {
+                self.cache.vouchesByVouchee = vouches
+            }
+            if bindingsMutated {
+                self.cache.authenticatedSigningKeysByFingerprint = bindings
+            }
+            if dirty || (accepted > 0 && self.pendingSave) {
+                self.saveIdentityCache()
+            }
+            return accepted
         }
     }
 

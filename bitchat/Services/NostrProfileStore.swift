@@ -110,7 +110,10 @@ final class NostrProfileStore {
     @ObservationIgnored private let keychain: KeychainManagerProtocol
     @ObservationIgnored private nonisolated(unsafe) let dependencies: NostrProfileStoreDependencies
     @ObservationIgnored private var fetchOrder: [String] = []
+    @ObservationIgnored private var fetchOrderHead = 0
     @ObservationIgnored private var lastRequestedAt: [String: Date] = [:]
+    @ObservationIgnored private var lastRequestedOrder: [(pubkey: String, timestamp: Date)] = []
+    @ObservationIgnored private var lastRequestedOrderHead = 0
     @ObservationIgnored private var activeSubscriptionIDs: Set<String> = []
     @ObservationIgnored private var pendingRetryPubkeys: Set<String> = []
     @ObservationIgnored private nonisolated(unsafe) var connectivityCancellable: AnyCancellable?
@@ -257,9 +260,11 @@ final class NostrProfileStore {
                 continue
             }
             lastRequestedAt[hex] = now
+            lastRequestedOrder.append((pubkey: hex, timestamp: now))
             toFetch.append(hex)
             if toFetch.count >= 64 { break }
         }
+        trimLastRequestedIfNeeded(now: now)
         guard !toFetch.isEmpty else { return }
 
         let subID = "profiles-\(UUID().uuidString.prefix(8))"
@@ -322,22 +327,47 @@ final class NostrProfileStore {
     func ingestMetadataEvent(_ event: NostrEvent) {
         guard let metadata = NostrProtocol.parseMetadataEvent(event) else { return }
         let pubkey = event.pubkey.lowercased()
-        if let existing = profiles[pubkey], existing.createdAt >= event.created_at {
-            return
+        let isNew: Bool
+        if let existing = profiles[pubkey] {
+            guard existing.createdAt < event.created_at else { return }
+            isNew = false
+        } else {
+            isNew = true
         }
         profiles[pubkey] = CachedProfile(metadata: metadata, createdAt: event.created_at)
-        if !fetchOrder.contains(pubkey) {
+        if isNew {
             fetchOrder.append(pubkey)
-            if fetchOrder.count > Self.maxCachedProfiles {
-                let evicted = fetchOrder.removeFirst()
-                profiles.removeValue(forKey: evicted)
-                lastRequestedAt.removeValue(forKey: evicted)
+            while profiles.count > Self.maxCachedProfiles, fetchOrderHead < fetchOrder.count {
+                let evicted = fetchOrder[fetchOrderHead]
+                fetchOrderHead += 1
+                if profiles.removeValue(forKey: evicted) != nil {
+                    lastRequestedAt.removeValue(forKey: evicted)
+                }
+            }
+            if fetchOrderHead >= 64 && fetchOrderHead * 2 >= fetchOrder.count {
+                fetchOrder.removeFirst(fetchOrderHead)
+                fetchOrderHead = 0
             }
         }
-        // Keep `lastRequestedAt` bounded even for pubkeys that never returned a kind-0 profile.
-        if lastRequestedAt.count > Self.maxCachedProfiles * 2 {
-            let cutoff = dependencies.now().addingTimeInterval(-Self.fetchCooldownSeconds)
-            lastRequestedAt = lastRequestedAt.filter { $0.value >= cutoff }
+        trimLastRequestedIfNeeded(now: dependencies.now())
+    }
+
+    private func trimLastRequestedIfNeeded(now: Date) {
+        let cap = Self.maxCachedProfiles * 2
+        guard lastRequestedAt.count > cap else { return }
+        let cutoff = now.addingTimeInterval(-Self.fetchCooldownSeconds)
+        while lastRequestedAt.count > cap, lastRequestedOrderHead < lastRequestedOrder.count {
+            let entry = lastRequestedOrder[lastRequestedOrderHead]
+            lastRequestedOrderHead += 1
+            if let current = lastRequestedAt[entry.pubkey], current == entry.timestamp {
+                if current < cutoff || lastRequestedAt.count > cap {
+                    lastRequestedAt.removeValue(forKey: entry.pubkey)
+                }
+            }
+        }
+        if lastRequestedOrderHead >= 128 && lastRequestedOrderHead * 2 >= lastRequestedOrder.count {
+            lastRequestedOrder.removeFirst(lastRequestedOrderHead)
+            lastRequestedOrderHead = 0
         }
     }
 
@@ -354,7 +384,10 @@ final class NostrProfileStore {
         activeSubscriptionIDs.removeAll(keepingCapacity: false)
         profiles.removeAll(keepingCapacity: false)
         fetchOrder.removeAll(keepingCapacity: false)
+        fetchOrderHead = 0
         lastRequestedAt.removeAll(keepingCapacity: false)
+        lastRequestedOrder.removeAll(keepingCapacity: false)
+        lastRequestedOrderHead = 0
         let wasEnabled = ownProfile.isEnabled
         ownProfile = OwnPublicProfile()
         keychain.delete(key: Self.storageKey, service: Self.keychainService)

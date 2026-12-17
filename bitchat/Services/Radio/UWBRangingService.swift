@@ -328,7 +328,10 @@ final class UWBRangingService: ObservableObject {
     private let now: () -> Date
     private let userDefaults: UserDefaults
     private var sessions: [PeerID: PeerSessionMeta] = [:]
+    private var lastCrewRadarPublishByPeer: [PeerID: Date] = [:]
+    private static let crewRadarPublishMinInterval: TimeInterval = 0.10
     private var verificationProgress: VerificationProgress?
+    private var authorizedProximityVerifyPeer: PeerID?
 
     // MARK: - Wiring (closure-injected for zero-hardware testing)
 
@@ -342,6 +345,11 @@ final class UWBRangingService: ObservableObject {
     var hasEstablishedNoiseSession: (@MainActor (_ peerID: PeerID) -> Bool)?
     /// Checks whether the peer is blocked.
     var isPeerBlocked: (@MainActor (_ peerID: PeerID) -> Bool)?
+    /// Fail-closed authorization gate for inbound `.crewRadar` handshakes: verifies
+    /// the peer is a member of `groupID` and Crew Mode is enabled on that group.
+    var isPeerAuthorizedForCrewRanging: (@MainActor (_ peerID: PeerID, _ groupID: Data) -> Bool)?
+    /// Optional explicit authorization hook for inbound `.proximityVerify` handshakes.
+    var isPeerAuthorizedForProximityVerify: (@MainActor (_ peerID: PeerID) -> Bool)?
     /// Fired when `isEnabled` or capability advertisement state changes.
     var onAvailabilityChanged: (@MainActor (_ advertised: Bool) -> Void)?
     /// Fired when a peer's UWB ranging sample updates (feeds Crew Radar).
@@ -517,6 +525,7 @@ final class UWBRangingService: ObservableObject {
         backend.invalidateSession(for: shortPeer)
         activeSessionPeers.remove(shortPeer)
         activeSamples.removeValue(forKey: shortPeer)
+        lastCrewRadarPublishByPeer.removeValue(forKey: shortPeer)
         if verificationProgress?.peerID == shortPeer {
             verificationProgress = nil
             if case .readyToConfirm = verificationState {
@@ -544,12 +553,23 @@ final class UWBRangingService: ObservableObject {
         sessions.removeAll()
         activeSessionPeers.removeAll()
         activeSamples.removeAll()
+        lastCrewRadarPublishByPeer.removeAll()
         verificationProgress = nil
         verificationState = .idle
     }
 
     func handlePeerDisconnected(_ peerID: PeerID) {
         stopSession(for: peerID, notifyPeer: false)
+    }
+
+    func setProximityVerifySheetPeer(_ peerID: PeerID) {
+        authorizedProximityVerifyPeer = peerID.toShort()
+    }
+
+    func clearProximityVerifySheetPeer(_ peerID: PeerID) {
+        if authorizedProximityVerifyPeer == peerID.toShort() {
+            authorizedProximityVerifyPeer = nil
+        }
     }
 
     // MARK: - Inbound Noise Payload (0x23)
@@ -569,11 +589,27 @@ final class UWBRangingService: ObservableObject {
 
         guard shouldAdvertiseCapability else { return }
 
-        if payload.purpose == .proximityVerify {
+        switch payload.purpose {
+        case .crewRadar:
+            guard let groupID = payload.groupID,
+                  isPeerAuthorizedForCrewRanging?(shortPeer, groupID) == true else {
+                SecureLogger.warning("UWB: dropped unauthorized crewRadar handshake from \(shortPeer.id.prefix(8))…", category: .security)
+                return
+            }
+        case .proximityVerify:
             guard payload.challengeNonce != nil else {
                 SecureLogger.warning("UWB: dropped proximityVerify handshake missing challenge nonce from \(shortPeer.id.prefix(8))…", category: .security)
                 return
             }
+            let hasAuthorizedExistingSession = sessions[shortPeer] != nil
+            let hasExplicitUIAuthorization = authorizedProximityVerifyPeer == shortPeer
+                || (isPeerAuthorizedForProximityVerify?(shortPeer) ?? false)
+            guard hasAuthorizedExistingSession || hasExplicitUIAuthorization else {
+                SecureLogger.warning("UWB: dropped unsolicited proximityVerify handshake from \(shortPeer.id.prefix(8))…", category: .security)
+                return
+            }
+        case .stop:
+            return
         }
 
         if var existing = sessions[shortPeer] {
@@ -750,6 +786,7 @@ final class UWBRangingService: ObservableObject {
 
     func resetForPanic() {
         stopAllSessions(notifyPeers: false)
+        authorizedProximityVerifyPeer = nil
         TriBandRadioSettings.resetForPanic(in: userDefaults)
         isEnabled = false
         onAvailabilityChanged?(false)
@@ -820,11 +857,26 @@ final class UWBRangingService: ObservableObject {
             direction: direction,
             timestamp: timestamp
         )
-        activeSamples[peerID] = sample
-        onRangingSampleUpdated?(sample)
-
         if meta.purpose == .proximityVerify {
+            activeSamples[peerID] = sample
+            onRangingSampleUpdated?(sample)
             evaluateProximityVerificationSample(peerID: peerID, distanceMeters: distance, timestamp: timestamp)
+        } else {
+            // Throttle Crew Radar UI/store fan-out to ~10 Hz per peer (U1/U2
+            // delivers 30–60 Hz per active peer) while publishing the first
+            // measurement immediately.
+            let shouldPublish: Bool
+            if let lastPublished = lastCrewRadarPublishByPeer[peerID] {
+                let delta = timestamp.timeIntervalSince(lastPublished)
+                shouldPublish = delta >= Self.crewRadarPublishMinInterval || delta < 0
+            } else {
+                shouldPublish = true
+            }
+            if shouldPublish {
+                lastCrewRadarPublishByPeer[peerID] = timestamp
+                activeSamples[peerID] = sample
+                onRangingSampleUpdated?(sample)
+            }
         }
     }
 

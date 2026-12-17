@@ -132,7 +132,11 @@ extension NostrRelayManager {
 
     func subscriptionStateExists(id: String, requestState: SubscriptionRequestState) -> Bool {
         guard !requestState.relayURLs.isEmpty else { return true }
-        return requestState.relayURLs.allSatisfy { url in
+        let activeURLs = requestState.relayURLs.filter {
+            !isPermanentlyFailed(RelayPoolKey(url: $0, context: requestState.isolationContext))
+        }
+        guard !activeURLs.isEmpty else { return true }
+        return activeURLs.allSatisfy { url in
             let poolKey = RelayPoolKey(url: url, context: requestState.isolationContext)
             return pendingSubscriptions[poolKey]?[id]?.messageString == requestState.messageString ||
                 subscriptions[poolKey]?.contains(id) == true
@@ -219,12 +223,15 @@ extension NostrRelayManager {
             return
         }
 
-        if requestState.relayURLs.isEmpty {
+        let activeURLs = Set(requestState.relayURLs.filter {
+            !isPermanentlyFailed(RelayPoolKey(url: $0, context: requestState.isolationContext))
+        })
+        if activeURLs.isEmpty {
             parked.callback()
         } else {
             startEOSETracking(
                 id: id,
-                relayURLs: requestState.relayURLs,
+                relayURLs: activeURLs,
                 allowsEOSEGrace: parked.allowsEOSEGrace,
                 keepsTargetsUntilFirstSend: true,
                 callback: parked.callback
@@ -270,7 +277,7 @@ extension NostrRelayManager {
         let session = dependencies.makeSessionForContext?(poolKey.context) ?? dependencies.makeSession()
         let task = session.webSocketTask(with: url)
 
-        connections[poolKey] = task
+        storeConnection(task, for: poolKey)
         idleTeardownTokens.removeValue(forKey: poolKey)
         task.resume()
 
@@ -594,6 +601,12 @@ extension NostrRelayManager {
         }
     }
 
+    func deliverVerifiedInboundEvents(_ batch: [(subId: String, event: NostrEvent)], from poolKey: RelayPoolKey) {
+        for item in batch {
+            deliverVerifiedInboundEvent(subscriptionID: item.subId, event: item.event, from: poolKey)
+        }
+    }
+
     func deliverVerifiedInboundEvent(subscriptionID subId: String, event: NostrEvent, from poolKey: RelayPoolKey) {
         if let expectedContext = subscriptionRequestState[subId]?.isolationContext,
            expectedContext != poolKey.context {
@@ -785,7 +798,7 @@ extension NostrRelayManager {
         connection: NostrRelayConnectionProtocol? = nil
     ) {
         if let connection, connections[poolKey] !== connection { return }
-        let removedConnection = connections.removeValue(forKey: poolKey)
+        let removedConnection = removeConnection(for: poolKey)
         removedConnection?.cancel(with: .goingAway, reason: nil)
         syncActiveGeohashContexts()
         idleTeardownTokens.removeValue(forKey: poolKey)
@@ -998,9 +1011,8 @@ extension NostrRelayManager {
                 resolveConfirmedSend(eventID: eventID, poolKey: poolKey, accepted: false)
             }
 
-            if let connection = connections[poolKey] {
+            if let connection = removeConnection(for: poolKey) {
                 connection.cancel(with: .goingAway, reason: nil)
-                connections.removeValue(forKey: poolKey)
                 teardownRelayInboundPipeline(for: poolKey)
             }
         }

@@ -328,10 +328,10 @@ final class SystemPTTChannelManager: ObservableObject {
         let previousUUID = activeChannel?.channelUUID ?? joinedChannelUUID
         cacheChannelName(descriptorName, for: info.channelUUID)
         pendingJoinActivation = onActivated.map { (channelUUID: info.channelUUID, action: $0) }
-        // Pre-configure exclusive `.playAndRecord` while still in the foreground
-        // (without activating) so iOS PushToTalk can activate the session cleanly
-        // when Talk is pressed from the Lock Screen.
-        AudioSessionCoordinator.shared.prepareForExternalActivation(.capture)
+        // Pre-configure exclusive `.playAndRecord` off the main thread while still
+        // in the foreground (without activating) so iOS PushToTalk can activate the
+        // session cleanly when Talk is pressed from the Lock Screen.
+        AudioSessionCoordinator.shared.schedulePrepareForExternalActivation(.capture)
         status = .connecting
         ensureChannelManager { [weak self] result in
             guard let self, self.joinGeneration == generation else { return }

@@ -540,11 +540,16 @@ final class WiFiBulkTransferService: ObservableObject {
         static let offerTimeoutSeconds: TimeInterval = 2.5
         /// Overall transfer deadline per burst.
         static let transferTimeoutSeconds: TimeInterval = 30.0
+        /// Receiver cap matching `BitchatFilePacket.decode`'s framed file ceiling so an
+        /// attacker cannot force 16 MiB buffering before `BitchatFilePacket` rejects >1 MiB.
+        static let maxInboundPayloadBytes: Int = FileTransferLimits.maxFramedFileBytes
+        /// Total aggregate inbound payload budget across concurrent transfers.
+        static let maxTotalInboundBytes: Int = 4 * 1024 * 1024
     }
 
     private struct OutboundPendingTransfer {
         let peerID: PeerID
-        let byteCount: Int
+        var byteCount: Int
         let startedAt: Date
         let transportKind: WiFiBulkTransportKind
         let onFallbackToBLE: @MainActor () -> Void
@@ -556,6 +561,7 @@ final class WiFiBulkTransferService: ObservableObject {
 
     private struct InboundPendingTransfer {
         let peerID: PeerID
+        let expectedBytes: Int
         let receiveTask: Task<Void, Never>
         let timeoutTask: Task<Void, Never>
     }
@@ -579,6 +585,9 @@ final class WiFiBulkTransferService: ObservableObject {
     var sendOfferPayload: (@MainActor (_ payload: Data, _ peerID: PeerID) -> Void)?
     var sendAcceptPayload: (@MainActor (_ payload: Data, _ peerID: PeerID) -> Void)?
     var isPeerBlocked: (@MainActor (_ peerID: PeerID) -> Bool)?
+    /// Fail-closed authorization gate: only verified or mutual-favorite peers may
+    /// auto-trigger outbound P2P Wi-Fi/mDNS connections on an inbound offer.
+    var isPeerAuthorizedForAutoAccept: (@MainActor (_ peerID: PeerID) -> Bool)?
     var peerSupportsWiFiBulk: (@MainActor (_ peerID: PeerID) -> Bool)?
     var hasEstablishedNoiseSession: (@MainActor (_ peerID: PeerID) -> Bool)?
     var onAvailabilityChanged: (@MainActor (_ advertised: Bool) -> Void)?
@@ -666,31 +675,26 @@ final class WiFiBulkTransferService: ObservableObject {
               !(isPeerBlocked?(shortPeer) ?? false),
               activeTransferCount < Limits.maxConcurrentTransfers,
               outboundTransfers[transferID] == nil,
-              let encodedFile = filePacket.encode(),
-              encodedFile.count >= Limits.bulkThresholdBytes,
-              encodedFile.count <= Int(WiFiBulkOfferPayload.maxBulkPayloadBytes) else {
+              filePacket.canEncode,
+              filePacket.content.count <= Int(WiFiBulkOfferPayload.maxBulkPayloadBytes) else {
+            return false
+        }
+
+        // Fast preflight lower bound before offloading encoding & AEAD sealing
+        // off `@MainActor`: TLV overhead is bounded (typically <300 bytes), so
+        // tiny payloads well below the bulk threshold exit synchronously.
+        if filePacket.content.count + (filePacket.fileName?.utf8.count ?? 0) + (filePacket.mimeType?.utf8.count ?? 0) + 64 < Limits.bulkThresholdBytes {
             return false
         }
 
         let transferKey = Self.randomBytes(count: WiFiBulkOfferPayload.transferKeyBytes)
         let serviceToken = "bc-" + Self.randomBytes(count: 8).hexEncodedString()
-        let digest = Data(SHA256.hash(data: encodedFile))
-
-        guard let sealedStream = try? WiFiBulkFrameCrypto.sealStream(
-            payload: encodedFile,
-            transferKey: transferKey,
-            transferID: transferID,
-            payloadSHA256: digest
-        ) else {
-            return false
-        }
-
         let kind = backend.preferredTransportKind
         let startedAt = now()
 
         outboundTransfers[transferID] = OutboundPendingTransfer(
             peerID: shortPeer,
-            byteCount: encodedFile.count,
+            byteCount: filePacket.content.count,
             startedAt: startedAt,
             transportKind: kind,
             onFallbackToBLE: onFallbackToBLE,
@@ -718,6 +722,37 @@ final class WiFiBulkTransferService: ObservableObject {
                   self.outboundTransfers[transferID] != nil else {
                 return
             }
+            let prepared: (encodedCount: Int, digest: Data, sealedStream: Data)? = await Task.detached(priority: .userInitiated) {
+                guard let encodedFile = filePacket.encode(),
+                      encodedFile.count >= Limits.bulkThresholdBytes,
+                      encodedFile.count <= Int(WiFiBulkOfferPayload.maxBulkPayloadBytes) else {
+                    return nil
+                }
+                let digest = Data(SHA256.hash(data: encodedFile))
+                guard let sealedStream = try? WiFiBulkFrameCrypto.sealStream(
+                    payload: encodedFile,
+                    transferKey: transferKey,
+                    transferID: transferID,
+                    payloadSHA256: digest
+                ) else {
+                    return nil
+                }
+                return (encodedFile.count, digest, sealedStream)
+            }.value
+
+            guard !Task.isCancelled,
+                  self.shouldAdvertiseCapability,
+                  self.outboundTransfers[transferID] != nil else {
+                return
+            }
+            guard let prepared else {
+                self.failOutboundToBLE(transferID: transferID)
+                return
+            }
+            self.outboundTransfers[transferID]?.byteCount = prepared.encodedCount
+            let encodedCount = prepared.encodedCount
+            let digest = prepared.digest
+            let sealedStream = prepared.sealedStream
             do {
                 let port = try await self.backend.startSenderListener(
                     transferID: transferID,
@@ -750,7 +785,7 @@ final class WiFiBulkTransferService: ObservableObject {
                     serviceToken: serviceToken,
                     port: port,
                     transportKind: kind,
-                    payloadSize: UInt32(encodedFile.count),
+                    payloadSize: UInt32(encodedCount),
                     payloadSHA256: digest,
                     transferKey: transferKey,
                     filenameHint: filePacket.fileName
@@ -793,8 +828,28 @@ final class WiFiBulkTransferService: ObservableObject {
             return
         }
 
+        guard isPeerAuthorizedForAutoAccept?(shortPeer) == true else {
+            SecureLogger.warning("WiFiBulk: declined unsolicited offer from unauthorized peer \(shortPeer.id.prefix(8))…", category: .security)
+            sendDecline(transferID: offer.transferID, reason: .rejectedByPolicy, to: shortPeer)
+            return
+        }
+
+        guard Self.isValidServiceToken(offer.serviceToken) else {
+            SecureLogger.warning("WiFiBulk: dropped offer with invalid service token from \(shortPeer.id.prefix(8))…", category: .security)
+            sendDecline(transferID: offer.transferID, reason: .rejectedByPolicy, to: shortPeer)
+            return
+        }
+
+        guard Int(offer.payloadSize) <= Limits.maxInboundPayloadBytes else {
+            SecureLogger.warning("WiFiBulk: declined oversized offer (\(offer.payloadSize) B) from \(shortPeer.id.prefix(8))…", category: .security)
+            sendDecline(transferID: offer.transferID, reason: .payloadTooLarge, to: shortPeer)
+            return
+        }
+
+        let activeInboundBytes = inboundTransfers.values.reduce(0) { $0 + $1.expectedBytes }
         guard activeTransferCount < Limits.maxConcurrentTransfers,
-              inboundTransfers[offer.transferID] == nil else {
+              inboundTransfers[offer.transferID] == nil,
+              activeInboundBytes + Int(offer.payloadSize) <= Limits.maxTotalInboundBytes else {
             sendDecline(transferID: offer.transferID, reason: .busy, to: shortPeer)
             return
         }
@@ -847,26 +902,37 @@ final class WiFiBulkTransferService: ObservableObject {
                     return
                 }
 
-                let plaintext = try WiFiBulkFrameCrypto.openStream(
-                    encryptedStream,
-                    transferKey: offer.transferKey,
-                    transferID: transferID,
-                    expectedSHA256: offer.payloadSHA256,
-                    expectedSize: Int(offer.payloadSize)
-                )
-                guard let filePacket = BitchatFilePacket.decode(plaintext) else {
+                let opened: (plaintextCount: Int, filePacket: BitchatFilePacket)? = try await Task.detached(priority: .userInitiated) {
+                    let plaintext = try WiFiBulkFrameCrypto.openStream(
+                        encryptedStream,
+                        transferKey: offer.transferKey,
+                        transferID: transferID,
+                        expectedSHA256: offer.payloadSHA256,
+                        expectedSize: Int(offer.payloadSize)
+                    )
+                    guard let filePacket = BitchatFilePacket.decode(plaintext) else {
+                        return nil
+                    }
+                    return (plaintext.count, filePacket)
+                }.value
+                guard !Task.isCancelled,
+                      self.shouldAdvertiseCapability,
+                      self.inboundTransfers[transferID] != nil else {
+                    return
+                }
+                guard let opened else {
                     SecureLogger.warning("WiFiBulk: invalid BitchatFilePacket after AEAD verification", category: .security)
                     return
                 }
                 let elapsed = max(0.001, self.now().timeIntervalSince(startedAt))
                 self.lastTransferStats = WiFiBulkTransferStats(
-                    byteCount: plaintext.count,
+                    byteCount: opened.plaintextCount,
                     durationSeconds: elapsed,
                     transportKind: selectedKind,
                     direction: .received
                 )
                 self.completedBurstCount += 1
-                self.onReceivedPrivateFile?(filePacket, shortPeer, transferID)
+                self.onReceivedPrivateFile?(opened.filePacket, shortPeer, transferID)
             } catch {
                 SecureLogger.debug("WiFiBulk: receive failed for \(transferID.prefix(8))…: \(error)", category: .ble)
             }
@@ -880,10 +946,22 @@ final class WiFiBulkTransferService: ObservableObject {
         }
         inboundTransfers[transferID] = InboundPendingTransfer(
             peerID: shortPeer,
+            expectedBytes: Int(offer.payloadSize),
             receiveTask: receiveTask,
             timeoutTask: timeoutTask
         )
         refreshActiveCount()
+    }
+
+    private static func isValidServiceToken(_ token: String) -> Bool {
+        guard token.hasPrefix("bc-") else { return false }
+        let suffix = token.dropFirst(3)
+        guard !suffix.isEmpty, suffix.count <= 48 else { return false }
+        return suffix.unicodeScalars.allSatisfy { scalar in
+            (scalar.value >= 0x30 && scalar.value <= 0x39)
+                || (scalar.value >= 0x61 && scalar.value <= 0x7A)
+                || scalar.value == 0x2D
+        }
     }
 
     func handleInboundAcceptPayload(_ rawData: Data, from peerID: PeerID) {

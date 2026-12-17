@@ -148,6 +148,7 @@ final class NoiseSessionManager: @unchecked Sendable {
     private let recentInitiatorCompletionGracePeriod: TimeInterval
     private let ordinaryReconnectRollbackCooldown: TimeInterval
     private let managerQueue = DispatchQueue(label: "chat.bitchat.noise.manager", attributes: .concurrent)
+    private let callbackQueue = DispatchQueue(label: "chat.bitchat.noise.callbacks")
 
     // Callbacks
     var onSessionEstablished: ((PeerID, Curve25519.KeyAgreement.PublicKey, UUID) -> Void)?
@@ -313,7 +314,9 @@ final class NoiseSessionManager: @unchecked Sendable {
                 slot.cancelOrdinaryResponderTimeout()
                 slot.cancelSuppressedInitiationRecovery()
                 slot.recentOrdinaryInitiatorCompletion = nil
-                slot.quarantineRollbackCooldownUntil = nil
+                if let until = slot.quarantineRollbackCooldownUntil, until <= Date() {
+                    slot.quarantineRollbackCooldownUntil = nil
+                }
                 slot.session = next
                 slot.generation = UUID()
                 slot.ordinaryInitiationID = attemptID
@@ -500,7 +503,9 @@ final class NoiseSessionManager: @unchecked Sendable {
                 slot.cancelSuppressedInitiationRecovery()
                 slot.cancelDelayedHandshakeRecovery()
                 slot.recentOrdinaryInitiatorCompletion = nil
-                slot.quarantineRollbackCooldownUntil = nil
+                if let until = slot.quarantineRollbackCooldownUntil, until <= Date() {
+                    slot.quarantineRollbackCooldownUntil = nil
+                }
                 slot.session = next
                 slot.generation = UUID()
                 slot.ordinaryInitiationID = attemptID
@@ -753,7 +758,9 @@ final class NoiseSessionManager: @unchecked Sendable {
                         slot.ordinaryInitiationID = nil
                         slot.cancelOrdinaryInitiatorTimeout()
                         slot.cancelOrdinaryResponderTimeout()
-                        slot.quarantineRollbackCooldownUntil = nil
+                        if let until = slot.quarantineRollbackCooldownUntil, until <= Date() {
+                            slot.quarantineRollbackCooldownUntil = nil
+                        }
                         slot.recentOrdinaryInitiatorCompletion =
                             session.role == .initiator ? Date() : nil
                         slot.cancelSuppressedInitiationRecovery()
@@ -980,7 +987,7 @@ final class NoiseSessionManager: @unchecked Sendable {
                 // resume: the timed-out counterpart may hold replacement keys
                 // that already discarded the restored generation's, so queue
                 // drains under it would be silently undecryptable.
-                DispatchQueue.global().async { [weak self] in
+                self.callbackQueue.async { [weak self] in
                     self?.onSessionRestored?(
                         peerID,
                         restored.generation,
@@ -1157,7 +1164,7 @@ final class NoiseSessionManager: @unchecked Sendable {
                 slot.handshakeRecoveryCallbackID = nil
             }
             let handler = self.onHandshakeRecoveryRequired
-            DispatchQueue.global().async {
+            self.callbackQueue.async {
                 handler?(request)
             }
         }

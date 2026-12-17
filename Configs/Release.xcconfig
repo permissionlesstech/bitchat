@@ -12,4 +12,5 @@ CODE_SIGN_STYLE = Automatic
 PRODUCT_BUNDLE_IDENTIFIER = chat.bitchat
 APP_GROUP_ID = group.chat.bitchat
 PUSH_KEYCHAIN_GROUP = chat.bitchat.push
+SHARE_KEYCHAIN_GROUP = chat.bitchat.share
 ENABLE_HARDENED_RUNTIME[sdk=macosx*] = YES

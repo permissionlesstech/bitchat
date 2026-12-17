@@ -440,12 +440,11 @@ struct PushExtensionsMediaFixTests {
             .deletingLastPathComponent() // bitchatTests
             .deletingLastPathComponent() // repo root
 
-        let plistPaths = [
+        let pushKeychainPlists = [
             "bitchat/Info.plist",
-            "bitchatNotificationServiceExtension/Info.plist",
-            "bitchatShareExtension/Info.plist"
+            "bitchatNotificationServiceExtension/Info.plist"
         ]
-        for relative in plistPaths {
+        for relative in pushKeychainPlists {
             let url = repoRoot.appendingPathComponent(relative)
             let data = try Data(contentsOf: url)
             let plist = try #require(
@@ -456,6 +455,25 @@ struct PushExtensionsMediaFixTests {
             #expect(plist["DevelopmentTeamID"] as? String == "$(DEVELOPMENT_TEAM)", "\(relative) must expose $(DEVELOPMENT_TEAM)")
             #expect(plist["PushKeychainGroup"] as? String == "$(PUSH_KEYCHAIN_GROUP)", "\(relative) must expose $(PUSH_KEYCHAIN_GROUP)")
         }
+
+        // Share Extension must use a dedicated ShareKeychainGroup isolated from PushKeychainGroup
+        // so it never gains access to the user's Nostr private key stored for NSE.
+        let shareInfoData = try Data(contentsOf: repoRoot.appendingPathComponent("bitchatShareExtension/Info.plist"))
+        let shareInfo = try #require(
+            PropertyListSerialization.propertyList(from: shareInfoData, format: nil) as? [String: Any]
+        )
+        #expect(shareInfo["AppIdentifierPrefix"] == nil)
+        #expect(shareInfo["DevelopmentTeamID"] as? String == "$(DEVELOPMENT_TEAM)")
+        #expect(shareInfo["ShareKeychainGroup"] as? String == "$(SHARE_KEYCHAIN_GROUP)")
+        #expect(shareInfo["PushKeychainGroup"] == nil, "bitchatShareExtension must not reference PushKeychainGroup")
+
+        let shareEntitlementsData = try Data(contentsOf: repoRoot.appendingPathComponent("bitchatShareExtension/bitchatShareExtension.entitlements"))
+        let shareEntitlements = try #require(
+            PropertyListSerialization.propertyList(from: shareEntitlementsData, format: nil) as? [String: Any]
+        )
+        let shareGroups = shareEntitlements["keychain-access-groups"] as? [String] ?? []
+        #expect(shareGroups == ["$(AppIdentifierPrefix)$(SHARE_KEYCHAIN_GROUP)"])
+        #expect(!shareGroups.contains("$(AppIdentifierPrefix)$(PUSH_KEYCHAIN_GROUP)"))
 
         let nseInfoData = try Data(contentsOf: repoRoot.appendingPathComponent("bitchatNotificationServiceExtension/Info.plist"))
         let nseInfo = try #require(

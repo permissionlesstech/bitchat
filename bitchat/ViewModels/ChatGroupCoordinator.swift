@@ -655,8 +655,10 @@ private extension ChatGroupCoordinator {
             // so an older epoch here is a stale (or misbehaving) creator
             // device. That includes a stale removal, which must not undo a
             // later re-invite.
-            guard state.epoch >= existing.epoch else {
-                SecureLogger.warning("Dropping stale group state (epoch \(state.epoch) < \(existing.epoch))", category: .security)
+            guard state.epoch >= existing.epoch,
+                  state.epoch <= BitchatGroup.maxEpoch,
+                  state.epoch - existing.epoch <= BitchatGroup.maxEpochStep else {
+                SecureLogger.warning("Dropping out-of-range group state (epoch \(state.epoch), current \(existing.epoch))", category: .security)
                 return
             }
             // Concurrent co-admin rotations at the same epoch generate distinct
@@ -698,7 +700,12 @@ private extension ChatGroupCoordinator {
             preserving: existing?.members ?? [],
             forGroupID: state.groupID
         )
-        guard context.groupStore.upsert(sanitizedGroup, key: state.key) else {
+        let isUnsolicitedInvite = isNewMembership && senderFingerprint != myFingerprint
+        guard context.groupStore.upsert(
+            sanitizedGroup,
+            key: state.key,
+            isUnsolicitedInvite: isUnsolicitedInvite
+        ) else {
             SecureLogger.error("Failed to store group state for \(trimmedName)", category: .session)
             return
         }
