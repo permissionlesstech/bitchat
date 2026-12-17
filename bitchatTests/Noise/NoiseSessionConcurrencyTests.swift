@@ -138,12 +138,27 @@ struct NoiseSessionConcurrencyTests {
         #expect(try responder.handleIncomingHandshake(from: initiatorPeerID, message: msg3) == nil)
     }
 
-    private func exerciseConcurrentReads(
+    private func runConcurrently(
+        iterations: Int,
+        _ body: @escaping @Sendable (Int) -> Void
+    ) async {
+        // Keep `concurrentPerform` off Swift Concurrency's cooperative pool
+        // so blocking manager sync calls cannot starve 3-core CI runners.
+        let driver = DispatchQueue(label: "chat.bitchat.tests.noise-concurrency-driver")
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            driver.async {
+                DispatchQueue.concurrentPerform(iterations: iterations, execute: body)
+                continuation.resume()
+            }
+        }
+    }
+
+    private func exerciseReads(
         on manager: NoiseSessionManager,
         peers: [PeerID],
-        iterations: Int = 24
+        iterations: Int
     ) {
-        DispatchQueue.concurrentPerform(iterations: iterations) { index in
+        for index in 0..<iterations {
             let peerID = peers[index % peers.count]
             _ = manager.getSession(for: peerID)
             _ = manager.isAwaitingResponderHandshakeCompletion(for: peerID)
@@ -159,7 +174,17 @@ struct NoiseSessionConcurrencyTests {
         }
     }
 
-    @Test func timerPathsAreBarrierSafeUnderConcurrentManagerAccess() async throws {
+    private func exerciseConcurrentReads(
+        on manager: NoiseSessionManager,
+        peers: [PeerID],
+        iterations: Int = 24
+    ) async {
+        await runConcurrently(iterations: iterations) { index in
+            exerciseReads(on: manager, peers: [peers[index % peers.count]], iterations: 1)
+        }
+    }
+
+    @Test func timerPathsAreThreadSafeUnderConcurrentManagerAccess() async throws {
         // 1. Ordinary initiator timeout + recovery callback racing with concurrent readers/writers.
         let initRecorder = ManagerCallbackRecorder()
         let (stableInitiator, stablePeerID, _) = makeManager()
@@ -180,19 +205,19 @@ struct NoiseSessionConcurrencyTests {
         )
 
         let peers = [stablePeerID] + (0..<6).map { _ in makeManager().peerID }
-        DispatchQueue.concurrentPerform(iterations: 20) { index in
+        await runConcurrently(iterations: 20) { index in
             let target = peers[1 + (index % (peers.count - 1))]
             if let attempt = try? timedInitiator.initiateHandshakeIfAbsent(
                 with: target, notifyOnTimeout: true, authorize: {}
             ), index.isMultiple(of: 2) {
                 _ = timedInitiator.claimHandshakeInitiation(attempt, for: target)
             }
-            exerciseConcurrentReads(on: timedInitiator, peers: peers, iterations: 4)
+            exerciseReads(on: timedInitiator, peers: peers, iterations: 4)
             if index.isMultiple(of: 5) { timedInitiator.removeSession(for: target) }
         }
         let finalPeer = makeManager().peerID
         _ = try timedInitiator.initiateHandshakeIfAbsent(with: finalPeer, notifyOnTimeout: true, authorize: {})
-        exerciseConcurrentReads(on: timedInitiator, peers: peers + [finalPeer], iterations: 12)
+        await exerciseConcurrentReads(on: timedInitiator, peers: peers + [finalPeer], iterations: 12)
         #expect(await TestHelpers.waitUntil({ initRecorder.recoveryCount >= 1 }, timeout: TestConstants.settleTimeout))
         #expect(initRecorder.overlapCount == 0)
         withExtendedLifetime(timedInitiator) {}
@@ -221,10 +246,10 @@ struct NoiseSessionConcurrencyTests {
             remoteMsg1s.append((remotePeerID, try makeManager().manager.initiateHandshake(with: responderPeerID)))
         }
         let incomingMsg1s = remoteMsg1s
-        DispatchQueue.concurrentPerform(iterations: incomingMsg1s.count) { index in
+        await runConcurrently(iterations: incomingMsg1s.count) { index in
             _ = try? responderManager.handleIncomingHandshake(from: incomingMsg1s[index].0, message: incomingMsg1s[index].1)
         }
-        exerciseConcurrentReads(on: responderManager, peers: incomingMsg1s.map(\.0), iterations: 24)
+        await exerciseConcurrentReads(on: responderManager, peers: incomingMsg1s.map(\.0), iterations: 24)
         #expect(await TestHelpers.waitUntil(
             { respRecorder.restoredCount >= 1 && respRecorder.recoveryCount >= 1 },
             timeout: TestConstants.settleTimeout
@@ -257,7 +282,7 @@ struct NoiseSessionConcurrencyTests {
             )
             if try graceLower.handleIncomingHandshake(from: higher.peerID, message: crossedMsg1) == nil {
                 retainedGrace = (graceLower, higher.peerID)
-                exerciseConcurrentReads(on: graceLower, peers: [higher.peerID], iterations: 12)
+                await exerciseConcurrentReads(on: graceLower, peers: [higher.peerID], iterations: 12)
                 break
             }
         }
@@ -267,7 +292,7 @@ struct NoiseSessionConcurrencyTests {
         #expect(activeGrace.manager.getSession(for: activeGrace.higherPeerID)?.isEstablished() == true)
     }
 
-    @Test func cancelledAndRearmedTimersLeaveNoStaleStateUnderRaces() throws {
+    @Test func cancelledAndRearmedTimersLeaveNoStaleStateUnderRaces() async throws {
         let (manager, managerPeerID, _) = makeManager(
             // test-timing-ok: stresses cancel and rearm races against real DispatchQueue.asyncAfter timers.
             ordinaryHandshakeTimeout: 0.005,
@@ -277,7 +302,7 @@ struct NoiseSessionConcurrencyTests {
         let peers = (0..<10).map { _ in makeManager().peerID }
         let remoteMsg1 = try makeManager().manager.initiateHandshake(with: managerPeerID)
 
-        DispatchQueue.concurrentPerform(iterations: 30) { index in
+        await runConcurrently(iterations: 30) { index in
             let peerID = peers[index % peers.count]
             if let attempt = try? manager.initiateHandshakeIfAbsent(with: peerID, notifyOnTimeout: true, authorize: {}) {
                 _ = manager.claimHandshakeInitiation(attempt, for: peerID)
@@ -296,7 +321,7 @@ struct NoiseSessionConcurrencyTests {
         }
     }
 
-    @Test func debugTimeoutHooksFireSynchronouslyUnderBarrier() async throws {
+    @Test func debugTimeoutHooksFireSynchronously() async throws {
         let recorder = ManagerCallbackRecorder()
         let first = makeManager()
         let second = makeManager()
@@ -394,7 +419,7 @@ struct NoiseSessionConcurrencyTests {
 
         let (raceManager, _, _) = makeManager()
         let testPeerID = makeManager().peerID
-        DispatchQueue.concurrentPerform(iterations: 20) { index in
+        await runConcurrently(iterations: 20) { index in
             if index.isMultiple(of: 2) {
                 raceManager.onSessionEstablished = { _, _, _ in }
                 raceManager.onSessionRestored = { _, _, _ in }
