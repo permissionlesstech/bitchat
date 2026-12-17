@@ -881,7 +881,7 @@ struct ChatPeerIdentityCoordinatorRefusedSigningKeyTests {
                 id: ChatPeerIdentityCoordinator.refusedSigningKeyNoticeIDPrefix + "old",
                 sender: "system",
                 timestamp: Date().addingTimeInterval(-window - 60)
-            ),
+            )
         ]
 
         refuse(coordinator, key: 0x99)
