@@ -50,8 +50,8 @@ final class SpamFilter: @unchecked Sendable {
         let time: TimeInterval
         let text: [Int]
         let trigrams: [Int]
-        /// For a reply whose body is shorter than `crossUserMinLength`: the
-        /// length in `text` of its quoted line (`> @sender: snippet`).
+        /// For a reply whose body is shorter than `crossUserMinLength` and whose
+        /// quoted line (`> @sender: snippet`) fits in `text`: that line's length.
         let quoteLength: Int?
     }
 
@@ -309,7 +309,9 @@ final class SpamFilter: @unchecked Sendable {
               RepetitionDetector.normalize(reply.body, maxLength: config.crossUserMinLength).count < config.crossUserMinLength
         else { return nil }
         let quote = String(content.prefix { $0 != "\n" })
-        return RepetitionDetector.normalize(quote, maxLength: config.maxComparedLength).count
+        let quoteLength = RepetitionDetector.normalize(quote, maxLength: config.maxComparedLength).count
+        // A line cut at the compared length could hide a different ending.
+        return quoteLength < config.maxComparedLength ? quoteLength : nil
     }
 
     private func repeatsHistory(_ state: SenderState, length: Int, message: Fingerprint, config: RepetitionConfig) -> Bool {
@@ -348,7 +350,7 @@ final class SpamFilter: @unchecked Sendable {
             let entry = recentTexts[index]
             guard entry.senderKey != senderKey else { continue }
             guard !budget.isSpent else { break }
-            if quotesTheSameLine(entry.fingerprint, message, config: config, budget: &budget) {
+            if quotesTheSameLine(entry.fingerprint, message, config: config) {
                 quoteCopies += 1
                 if copies + quoteCopies > config.crossUserAllowedQuoteRepeats { return true }
                 continue
@@ -427,18 +429,13 @@ final class SpamFilter: @unchecked Sendable {
     }
 
     /// Short replies with the same quoted line, sharing a prefix long enough to
-    /// make them near-copies without `align`. Spends one comparison.
-    private func quotesTheSameLine(
-        _ earlier: Fingerprint,
-        _ message: Fingerprint,
-        config: RepetitionConfig,
-        budget: inout ComparisonBudget
-    ) -> Bool {
+    /// make them near-copies without `align`. One pass over `text` at most, so
+    /// it spends no budget, and unrelated replies cannot use the budget up.
+    private func quotesTheSameLine(_ earlier: Fingerprint, _ message: Fingerprint, config: RepetitionConfig) -> Bool {
         guard let quoteLength = message.quoteLength,
               quoteLength == earlier.quoteLength,
               abs(earlier.time - message.time) <= config.historyWindow
         else { return false }
-        budget.comparisons -= 1
         var shared = 0
         while shared < earlier.text.count, shared < message.text.count, earlier.text[shared] == message.text[shared] {
             shared += 1

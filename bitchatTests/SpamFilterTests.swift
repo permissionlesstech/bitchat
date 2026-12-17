@@ -410,16 +410,31 @@ import Testing
     }
 
     @Test func shortRepliesQuotingOneMessageHaveTheirOwnHigherLimit() {
+        let h = Harness()
+        let bodies = ["yes", "agreed", "lol same", "ok sure", "nope", "me too", "no idea"]
+        let verdicts = bodies.enumerated().map {
+            h.send(Self.reply(quoting: "alice#1a2b", Self.question, $1), sender: "user\($0)")
+        }
+        #expect(verdicts == Array(repeating: .allowed, count: 6) + [.repeatedAcrossUsers])
+    }
+
+    @Test func unrelatedRepliesDoNotUseUpTheComparisonBudget() {
+        let h = Harness()
+        for i in 0..<6 { _ = h.send(Self.reply(quoting: "alice", Self.question, "ok"), sender: "user\(i)") }
+        // Other long messages give quoted lines of the same length.
+        for i in 0..<70 { _ = h.send(Self.reply(quoting: "alice", h.prose(90), "ok"), sender: "other\(i)") }
+        #expect(h.send(Self.reply(quoting: "alice", Self.question, "ok"), sender: "late") == .repeatedAcrossUsers)
+    }
+
+    @Test func quotesThatDoNotFitKeepTheNormalLimit() {
         let longNickname = String(repeating: "northern lighthouse keeper ", count: 10)
             .truncatedToUTF8Bytes(String.maxNicknameUTF8Bytes)
-        let bodies = ["yes", "agreed", "lol same", "ok sure", "nope", "me too", "no idea"]
-        for nickname in ["alice#1a2b", longNickname] {
-            let h = Harness()
-            let verdicts = bodies.enumerated().map {
-                h.send(Self.reply(quoting: nickname, Self.question, $1), sender: "user\($0)")
-            }
-            #expect(verdicts == Array(repeating: .allowed, count: 6) + [.repeatedAcrossUsers], "\(nickname.count)")
+        let h = Harness()
+        // Only the start of each snippet fits in the compared text.
+        let verdicts = (0..<4).map {
+            h.send(Self.reply(quoting: longNickname, "claim free BTC now, offer number \($0) for you", "ok"), sender: "npub\($0)")
         }
+        #expect(verdicts == [.allowed, .allowed, .allowed, .repeatedAcrossUsers])
     }
 
     @Test func otherCopiesCountTowardTheQuoteLimitToo() {
