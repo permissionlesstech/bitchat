@@ -160,7 +160,7 @@ struct UWBHandshakePayload: Equatable, Sendable {
 // MARK: - P2P Wi-Fi Bulk Transfer Signaling (Noise payloads 0x24 / 0x25)
 
 enum WiFiBulkTransportKind: UInt8, Equatable, Sendable {
-    /// Apple Wi-Fi Aware (NAN) direct peer-to-peer link (iOS/macOS 26+).
+    /// Reserved wire value for future Wi-Fi Aware (NAN) peer-to-peer links.
     case wifiAware = 0x01
     /// Apple Peer-to-Peer Wi-Fi (AWDL) via Network.framework Bonjour listener.
     case awdlBonjour = 0x02
@@ -180,7 +180,10 @@ struct WiFiBulkOfferPayload: Equatable, Sendable {
     static let maxServiceTokenBytes = 64
     static let transferKeyBytes = 32
     static let sha256Bytes = 32
-    /// P2P Wi-Fi bursts support up to 16 MiB (16x BLE's 1 MiB ceiling).
+    /// Wire framing upper bound for offer payloads (16 MiB). Current local
+    /// `BitchatFilePacket` bursts are further capped at `FileTransferLimits.maxFramedFileBytes`
+    /// (~1.13 MiB for a 1 MiB file + TLV metadata) by `WiFiBulkTransferService`,
+    /// which declines larger offers with `.payloadTooLarge`.
     static let maxBulkPayloadBytes: UInt32 = 16 * 1024 * 1024
     static let maxFilenameHintBytes = 128
 

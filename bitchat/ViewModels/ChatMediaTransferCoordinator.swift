@@ -632,7 +632,7 @@ final class ChatMediaTransferCoordinator {
                 activeTransferID: transferId
             )
             // Band 2: opportunistically upgrade private media >= 16 KiB to
-            // authenticated P2P Wi-Fi (`WiFiAware` / AWDL) when the peer
+            // authenticated P2P Wi-Fi (AWDL / Bonjour) when the peer
             // advertises `.wifiBulk`, transparently falling back to BLE on
             // decline, timeout, or link error.
             let wifiBulk = WiFiBulkTransferService.shared

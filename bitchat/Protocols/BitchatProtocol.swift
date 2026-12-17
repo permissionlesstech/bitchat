@@ -97,7 +97,7 @@ enum NoisePayloadType: UInt8 {
     // Tri-Band Radio signaling (authenticated inside an established Noise XX session):
     // UWB NearbyInteraction discovery token + proximity-verify challenge exchange.
     case uwbHandshake = 0x23
-    // P2P Wi-Fi bulk transfer offer (ephemeral Bonjour/Wi-Fi Aware rendezvous + ChaChaPoly key).
+    // P2P Wi-Fi bulk transfer offer (ephemeral AWDL/Bonjour rendezvous + ChaChaPoly key).
     case wifiBulkOffer = 0x24
     // P2P Wi-Fi bulk transfer accept/decline response.
     case wifiBulkAccept = 0x25
