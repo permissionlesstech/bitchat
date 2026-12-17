@@ -3974,7 +3974,11 @@ struct PushGatewayTests {
         )
         let lines = flyToml.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
         #expect(lines.contains(#"CLUSTER_SYNC_INTERVAL_SECONDS = "60""#))
-        #expect(lines.contains(#"swap_size_mb = 256"#))
+        // TOML gives a key to the last table header above it, so a top-level
+        // key must come before the first header.
+        let swapIndex = try #require(lines.firstIndex(of: #"swap_size_mb = 256"#))
+        let firstHeaderIndex = try #require(lines.firstIndex { $0.hasPrefix("[") })
+        #expect(swapIndex < firstHeaderIndex)
         #expect(lines.contains(#"memory = "512mb""#))
     }
 
