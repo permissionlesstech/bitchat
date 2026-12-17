@@ -162,7 +162,8 @@ struct BoundedCacheTests {
         cache.set("a", value: 1, now: Date(timeIntervalSinceReferenceDate: 1000))
         cache.set("b", value: 2, now: Date(timeIntervalSinceReferenceDate: 1008))
         cache.set("c", value: 3, now: Date(timeIntervalSinceReferenceDate: 1003))
-        #expect(cache.remove("a") == 1)
+        let removed = cache.remove("a")
+        #expect(removed == 1)
 
         let now = Date(timeIntervalSinceReferenceDate: 1014)
         cache.pruneExpired(now: now)
@@ -172,9 +173,12 @@ struct BoundedCacheTests {
 
     @Test func fullCacheDropsTheExpiredEntryInsteadOfTheFreshHead() {
         var cache = BoundedCache<String, Int>(capacity: 2, ttl: 10)
-        #expect(!cache.containsOrInsert("fresh", value: 1, nowSeconds: 1000))
-        #expect(cache.containsOrInsert("fresh", value: 1, nowSeconds: 1000))
-        #expect(!cache.containsOrInsert("stale", value: 2, nowSeconds: 990))
+        let freshInsert = cache.containsOrInsert("fresh", value: 1, nowSeconds: 1000)
+        let freshDuplicate = cache.containsOrInsert("fresh", value: 1, nowSeconds: 1000)
+        let staleInsert = cache.containsOrInsert("stale", value: 2, nowSeconds: 990)
+        #expect(!freshInsert)
+        #expect(freshDuplicate)
+        #expect(!staleInsert)
 
         let inserted = cache.containsOrInsert("next", value: 3, nowSeconds: 1001)
         #expect(!inserted)
