@@ -15,11 +15,10 @@ import BitLogger
 import CryptoKit
 import Foundation
 import os
-import Security
 
 @MainActor
 final class GroupOutboxStore {
-    struct Entry: Codable, Equatable {
+    struct Entry: Codable, Equatable, Sendable {
         let groupID: Data
         let messageID: String
         /// Already ChaCha20-Poly1305 sealed group message envelope (`MessageType.groupMessage`).
@@ -448,26 +447,14 @@ final class GroupOutboxStore {
         if let cachedKey {
             return cachedKey
         }
-        switch keychain.getIdentityKeyWithResult(forKey: Self.encryptionKeychainKey) {
-        case .success(let keyData) where keyData.count == 32:
-            let key = SymmetricKey(data: keyData)
+        switch KeychainSymmetricKey.loadOrCreate(from: keychain, forKey: Self.encryptionKeychainKey) {
+        case .available(let key):
             cachedKey = key
             return key
-        case .itemNotFound, .success:
-            var bytes = Data(count: 32)
-            let status = bytes.withUnsafeMutableBytes { buf -> OSStatus in
-                guard let base = buf.baseAddress else { return errSecParam }
-                return SecRandomCopyBytes(kSecRandomDefault, 32, base)
-            }
-            guard status == errSecSuccess,
-                  case .success = keychain.saveIdentityKeyWithResult(bytes, forKey: Self.encryptionKeychainKey) else {
-                return nil
-            }
-            let key = SymmetricKey(data: bytes)
-            cachedKey = key
-            return key
-        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+        case .unavailable:
             loadUnavailable = true
+            return nil
+        case .missing, .invalidLength:
             return nil
         }
     }
@@ -475,12 +462,13 @@ final class GroupOutboxStore {
     private func loadFromDisk() {
         lifecycleGeneration &+= 1
         isInitialLoadPending = false
-        AppSupportFileStore.drainPendingWrites()
-        guard let fileURL = fileStore.fileURL else {
+        guard fileStore.fileURL != nil else {
+            AppSupportFileStore.drainPendingWrites()
             loadUnavailable = false
             return
         }
         guard shouldPersistToDisk else {
+            AppSupportFileStore.drainPendingWrites()
             loadUnavailable = false
             cachedKey = nil
             lastPersistenceEnabled = false
@@ -488,45 +476,26 @@ final class GroupOutboxStore {
             fileStore.removeIgnoringErrors()
             return
         }
-        let sealedData: Data
-        do {
-            sealedData = try Data(contentsOf: fileURL)
-        } catch where AppSupportFileStore.isMissingFileError(error) {
-            loadUnavailable = false
-            return
-        } catch {
-            loadUnavailable = true
-            SecureLogger.warning("⚠️ Group outbox disk read unavailable at launch; deferring writes", category: .security)
-            return
-        }
-        switch keychain.getIdentityKeyWithResult(forKey: Self.encryptionKeychainKey) {
-        case .success(let keyData) where keyData.count == 32:
-            let key = SymmetricKey(data: keyData)
+        switch fileStore.readSealedJSON([Entry].self, keychain: keychain, keyName: Self.encryptionKeychainKey) {
+        case .loaded(let decoded, let key):
             cachedKey = key
-            do {
-                let box = try ChaChaPoly.SealedBox(combined: sealedData)
-                let plaintext = try ChaChaPoly.open(box, using: key)
-                let decoded = try JSONDecoder().decode([Entry].self, from: plaintext)
-                loadUnavailable = false
-                if entries.isEmpty {
-                    entries = decoded
-                } else {
-                    // Merge without dropping in-session enqueues.
-                    let existingKeys = Set(entries.map { "\($0.groupID.hexEncodedString()):\($0.messageID)" })
-                    let merged = decoded.filter { !existingKeys.contains("\($0.groupID.hexEncodedString()):\($0.messageID)") } + entries
-                    entries = Array(merged.suffix(Self.maxTotalMessages))
-                }
-            } catch {
-                loadUnavailable = false
-                SecureLogger.warning("⚠️ Failed to open persisted group outbox; starting clean: \(error)", category: .security)
-                fileStore.removeIgnoringErrors()
-            }
-        case .itemNotFound, .success:
             loadUnavailable = false
+            _ = mergeLoadedEntries(decoded)
+        case .empty:
+            loadUnavailable = false
+        case .corrupt(let error):
+            loadUnavailable = false
+            if let error {
+                SecureLogger.warning("⚠️ Failed to open persisted group outbox; starting clean: \(error)", category: .security)
+            }
             fileStore.removeIgnoringErrors()
-        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+        case .unavailable(let error):
             loadUnavailable = true
-            SecureLogger.warning("⚠️ Group outbox key unavailable at launch; deferring writes", category: .security)
+            if error != nil {
+                SecureLogger.warning("⚠️ Group outbox disk read unavailable at launch; deferring writes", category: .security)
+            } else {
+                SecureLogger.warning("⚠️ Group outbox key unavailable at launch; deferring writes", category: .security)
+            }
         }
     }
 
@@ -544,41 +513,12 @@ final class GroupOutboxStore {
         }
         let generation = lifecycleGeneration
         isInitialLoadPending = true
-        let keychainRef = keychain
         let store = fileStore
-        fileStore.readRawAsync { [weak self] result in
-            enum Outcome {
-                case loaded([Entry], SymmetricKey)
-                case empty
-                case corrupt
-                case unavailable
-            }
-            let outcome: Outcome = {
-                switch result {
-                case .success(nil):
-                    return .empty
-                case .success(let sealedData?):
-                    switch keychainRef.getIdentityKeyWithResult(forKey: Self.encryptionKeychainKey) {
-                    case .success(let keyData) where keyData.count == 32:
-                        let key = SymmetricKey(data: keyData)
-                        do {
-                            let box = try ChaChaPoly.SealedBox(combined: sealedData)
-                            let plaintext = try ChaChaPoly.open(box, using: key)
-                            let decoded = try JSONDecoder().decode([Entry].self, from: plaintext)
-                            return .loaded(decoded, key)
-                        } catch {
-                            return .corrupt
-                        }
-                    case .itemNotFound, .success:
-                        return .corrupt
-                    case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
-                        return .unavailable
-                    }
-                case .failure(let error):
-                    return AppSupportFileStore.isMissingFileError(error) ? .empty : .unavailable
-                }
-            }()
-
+        fileStore.readSealedJSONAsync(
+            [Entry].self,
+            keychain: keychain,
+            keyName: Self.encryptionKeychainKey
+        ) { [weak self] outcome in
             Task { @MainActor [weak self] in
                 guard let self, self.lifecycleGeneration == generation else { return }
                 self.isInitialLoadPending = false
@@ -595,15 +535,7 @@ final class GroupOutboxStore {
                 case .loaded(let decoded, let key):
                     self.cachedKey = key
                     self.loadUnavailable = false
-                    let filtered = removedGroups.isEmpty ? decoded : decoded.filter { !removedGroups.contains($0.groupID) }
-                    if self.entries.isEmpty {
-                        self.entries = filtered
-                    } else {
-                        let existingKeys = Set(self.entries.map { "\($0.groupID.hexEncodedString()):\($0.messageID)" })
-                        let merged = filtered.filter { !existingKeys.contains("\($0.groupID.hexEncodedString()):\($0.messageID)") } + self.entries
-                        self.entries = Array(merged.suffix(Self.maxTotalMessages))
-                    }
-                    restoredPersistedEntries = !filtered.isEmpty && !self.entries.isEmpty
+                    restoredPersistedEntries = self.mergeLoadedEntries(decoded, excluding: removedGroups)
                 case .empty:
                     self.loadUnavailable = false
                     restoredPersistedEntries = false
@@ -625,6 +557,19 @@ final class GroupOutboxStore {
                 }
             }
         }
+    }
+
+    private func mergeLoadedEntries(_ decoded: [Entry], excluding removedGroupIDs: Set<Data> = []) -> Bool {
+        let filtered = removedGroupIDs.isEmpty ? decoded : decoded.filter { !removedGroupIDs.contains($0.groupID) }
+        if entries.isEmpty {
+            entries = filtered
+        } else {
+            // Merge without dropping in-session enqueues.
+            let existingKeys = Set(entries.map { "\($0.groupID.hexEncodedString()):\($0.messageID)" })
+            let merged = filtered.filter { !existingKeys.contains("\($0.groupID.hexEncodedString()):\($0.messageID)") } + entries
+            entries = Array(merged.suffix(Self.maxTotalMessages))
+        }
+        return !filtered.isEmpty && !entries.isEmpty
     }
 
     private let writeGate = OSAllocatedUnfairLock<UInt64>(initialState: 0)
@@ -661,9 +606,7 @@ final class GroupOutboxStore {
         AppSupportFileStore.performOffMain {
             guard gate.withLock({ $0 == expectedWrite }) else { return }
             do {
-                let plaintext = try JSONEncoder().encode(snapshot)
-                guard gate.withLock({ $0 == expectedWrite }) else { return }
-                let sealed = try ChaChaPoly.seal(plaintext, using: key).combined
+                let sealed = try AppSupportFileStore.sealJSON(snapshot, using: key)
                 guard gate.withLock({ $0 == expectedWrite }) else { return }
                 try store.writeRaw(sealed)
             } catch {

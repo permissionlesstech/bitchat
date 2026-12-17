@@ -1328,29 +1328,25 @@ extension CashuWalletStore {
     }
 
     func loadFromDisk() {
-        let readResult: KeychainReadResult
-        if let existingKey = encryptionKey {
-            readResult = .success(existingKey.withUnsafeBytes { Data($0) })
-        } else {
-            readResult = keychain.getIdentityKeyWithResult(forKey: Self.keyAccount)
-        }
-        switch readResult {
-        case .success(let keyData) where keyData.count == 32:
-            encryptionKey = SymmetricKey(data: keyData)
-        case .itemNotFound:
-            // Lazy key creation on first write
-            encryptionKey = nil
-            loadUnavailable = false
-            canRetryProtectedLoad = false
-            return
-        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
-            loadUnavailable = true
-            canRetryProtectedLoad = true
-            return
-        default:
-            loadUnavailable = true
-            canRetryProtectedLoad = false
-            return
+        if encryptionKey == nil {
+            switch KeychainSymmetricKey.read(from: keychain, forKey: Self.keyAccount) {
+            case .available(let key):
+                encryptionKey = key
+            case .missing:
+                // Lazy key creation on first write
+                encryptionKey = nil
+                loadUnavailable = false
+                canRetryProtectedLoad = false
+                return
+            case .unavailable:
+                loadUnavailable = true
+                canRetryProtectedLoad = true
+                return
+            case .invalidLength:
+                loadUnavailable = true
+                canRetryProtectedLoad = false
+                return
+            }
         }
 
         guard let key = encryptionKey,
@@ -1381,9 +1377,7 @@ extension CashuWalletStore {
             return
         }
         do {
-            let box = try ChaChaPoly.SealedBox(combined: sealedData)
-            let plaintext = try ChaChaPoly.open(box, using: key)
-            let rawSnapshot = try JSONDecoder().decode(Snapshot.self, from: plaintext)
+            let rawSnapshot = try AppSupportFileStore.openSealedJSON(Snapshot.self, from: sealedData, using: key)
             let snapshot = Self.normalizeLoadedSnapshot(rawSnapshot)
             self.proofs = snapshot.proofs
             self.cachedKeysets = snapshot.cachedKeysets
@@ -1402,10 +1396,8 @@ extension CashuWalletStore {
 
     func ensureEncryptionKey() -> SymmetricKey? {
         if let encryptionKey { return encryptionKey }
-        guard !loadUnavailable else { return nil }
-        let key = SymmetricKey(size: .bits256)
-        let keyData = key.withUnsafeBytes { Data($0) }
-        guard keychain.saveIdentityKey(keyData, forKey: Self.keyAccount) else {
+        guard !loadUnavailable,
+              let key = KeychainSymmetricKey.createAndSave(in: keychain, forKey: Self.keyAccount) else {
             return nil
         }
         self.encryptionKey = key
@@ -1424,9 +1416,8 @@ extension CashuWalletStore {
             claimedInputProofIDs: claimedInputProofIDs
         )
         do {
-            let plaintext = try JSONEncoder().encode(snapshot)
-            let sealed = try ChaChaPoly.seal(plaintext, using: key)
-            try fileStore.writeRaw(sealed.combined)
+            let sealed = try AppSupportFileStore.sealJSON(snapshot, using: key)
+            try fileStore.writeRaw(sealed)
             return true
         } catch {
             SecureLogger.error("CashuWalletStore: failed to persist encrypted wallet: \(error)", category: .session)

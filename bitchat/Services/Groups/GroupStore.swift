@@ -829,21 +829,14 @@ final class GroupStore: ObservableObject {
         if let cachedEncryptionKey {
             return cachedEncryptionKey
         }
-        switch keychain.getIdentityKeyWithResult(forKey: Self.encryptionKeychainKey) {
-        case .success(let keyData) where keyData.count == 32:
-            let key = SymmetricKey(data: keyData)
+        switch KeychainSymmetricKey.loadOrCreate(from: keychain, forKey: Self.encryptionKeychainKey) {
+        case .available(let key):
             cachedEncryptionKey = key
             return key
-        case .itemNotFound, .success:
-            guard let bytes = Self.randomBytes(32),
-                  case .success = keychain.saveIdentityKeyWithResult(bytes, forKey: Self.encryptionKeychainKey) else {
-                return nil
-            }
-            let key = SymmetricKey(data: bytes)
-            cachedEncryptionKey = key
-            return key
-        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+        case .unavailable:
             loadUnavailable = true
+            return nil
+        case .missing, .invalidLength:
             return nil
         }
     }
@@ -1059,9 +1052,8 @@ final class GroupStore: ObservableObject {
         }
 
         if rawData.starts(with: Self.sealedMagic) {
-            switch keychain.getIdentityKeyWithResult(forKey: Self.encryptionKeychainKey) {
-            case .success(let keyData) where keyData.count == 32:
-                let symKey = SymmetricKey(data: keyData)
+            switch KeychainSymmetricKey.read(from: keychain, forKey: Self.encryptionKeychainKey) {
+            case .available(let symKey):
                 cachedEncryptionKey = symKey
                 do {
                     let envelope = try Self.openSealedEnvelope(rawData, using: symKey)
@@ -1070,12 +1062,12 @@ final class GroupStore: ObservableObject {
                     loadUnavailable = true
                     SecureLogger.warning("⚠️ Group store sealed envelope corrupt or unreadable; deferring writes: \(error)", category: .security)
                 }
-            case .itemNotFound, .success:
+            case .missing, .invalidLength:
                 // Keychain was wiped while the sealed metadata file remained; drop orphaned metadata.
                 loadUnavailable = false
                 removedGroupIDsWhileUnavailable.removeAll()
                 Self.secureDeleteFile(at: fileURL)
-            case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+            case .unavailable:
                 loadUnavailable = true
                 SecureLogger.warning("⚠️ Group store encryption key unavailable at launch; deferring writes", category: .security)
             }
@@ -1139,9 +1131,8 @@ final class GroupStore: ObservableObject {
                     let loadedSymKey: SymmetricKey?
                     let migrated: Bool
                     if rawData.starts(with: Self.sealedMagic) {
-                        switch keychainRef.getIdentityKeyWithResult(forKey: Self.encryptionKeychainKey) {
-                        case .success(let keyData) where keyData.count == 32:
-                            let symKey = SymmetricKey(data: keyData)
+                        switch KeychainSymmetricKey.read(from: keychainRef, forKey: Self.encryptionKeychainKey) {
+                        case .available(let symKey):
                             do {
                                 envelope = try Self.openSealedEnvelope(rawData, using: symKey)
                                 loadedSymKey = symKey
@@ -1149,9 +1140,9 @@ final class GroupStore: ObservableObject {
                             } catch {
                                 return .readFailure(error)
                             }
-                        case .itemNotFound, .success:
+                        case .missing, .invalidLength:
                             return .orphanedKeychainWiped
-                        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+                        case .unavailable:
                             return .keyReadUnavailable
                         }
                     } else {
