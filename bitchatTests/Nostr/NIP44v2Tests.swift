@@ -288,4 +288,111 @@ struct NIP44v2Tests {
         )
         #expect(decryptedUntagged.selfCopyPeerWireMode == nil)
     }
+
+    @Test func decryptUTF8DataMatchesDecryptAcrossPaddingBoundaries() throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let convKey = try NIP44v2.conversationKey(
+            privateKey: sender.privateKey,
+            peerXOnlyPublicKey: recipient.publicKey
+        )
+
+        let payloads = [
+            "a",
+            String(repeating: "x", count: 32),
+            String(repeating: "y", count: 33),
+            String(repeating: "z", count: 64),
+            String(repeating: "m", count: 256),
+            String(repeating: "n", count: 257),
+            String(repeating: "🔒", count: 300),
+            String(repeating: "long-nip44-block-", count: 250)
+        ]
+
+        for body in payloads {
+            let encrypted = try NIP44v2.encrypt(plaintext: body, conversationKey: convKey)
+            let decryptedText = try NIP44v2.decrypt(payload: encrypted, conversationKey: convKey)
+            let decryptedData = try NIP44v2.decryptUTF8Data(payload: encrypted, conversationKey: convKey)
+            #expect(decryptedText == body)
+            #expect(decryptedData == Data(body.utf8))
+        }
+    }
+
+    @Test func decryptRejectsMalformedPayloadsAndInvalidUTF8() throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let convKey = try NIP44v2.conversationKey(
+            privateKey: sender.privateKey,
+            peerXOnlyPublicKey: recipient.publicKey
+        )
+
+        #expect(throws: NIP44v2.Error.invalidPayload) {
+            _ = try NIP44v2.decrypt(payload: "#legacy-prefix", conversationKey: convKey)
+        }
+        #expect(throws: NIP44v2.Error.invalidPayload) {
+            _ = try NIP44v2.decrypt(payload: "short", conversationKey: convKey)
+        }
+
+        // Valid ASCII/UTF-8 checks
+        let validBytes = Array("hello 🌐".utf8)
+        #expect(validBytes.withUnsafeBufferPointer { NIP44v2.isValidUTF8($0) })
+
+        let illFormedCases: [[UInt8]] = [
+            [0x80],                   // stray continuation byte
+            [0xC0, 0xAF],             // overlong '/'
+            [0xED, 0xA0, 0x80],       // UTF-16 high surrogate
+            [0xE2, 0x82],             // truncated 3-byte sequence
+            [0xF4, 0x90, 0x80, 0x80]  // > U+10FFFF
+        ]
+        for bytes in illFormedCases {
+            let isValid = bytes.withUnsafeBufferPointer { NIP44v2.isValidUTF8($0) }
+            #expect(!isValid)
+        }
+    }
+
+    @Test func nip17LargeMultiBlockRoundTrip() throws {
+        let alice = try NostrIdentity.generate()
+        let bob = try NostrIdentity.generate()
+        let largeBody = String(repeating: "Multi-block NIP-17 payload with unicode ✨ ", count: 120)
+
+        let giftWrap = try NostrProtocol.createNIP17PrivateMessage(
+            content: largeBody,
+            recipientPubkey: bob.publicKeyHex,
+            senderIdentity: alice,
+            extraRumorTags: [["subject", "perf"], ["q", String(repeating: "a", count: 64)]]
+        )
+        let decrypted = try NostrProtocol.decryptPrivateMessageDetailed(
+            giftWrap: giftWrap,
+            recipientIdentity: bob
+        )
+        #expect(decrypted.content == largeBody)
+        #expect(decrypted.senderPubkey == alice.publicKeyHex)
+        #expect(decrypted.format == .nip44v2)
+        #expect(decrypted.rumorTags.contains(where: { $0 == ["subject", "perf"] }))
+    }
+
+    @Test func nostrEventDirectInitializerEnforcesTagLimits() throws {
+        let tooManyTags = Array(
+            repeating: ["g", "u4pruyd"],
+            count: TransportConfig.nostrMaxEventTags + 1
+        )
+        #expect(throws: NostrError.invalidEvent) {
+            _ = try NostrEvent(
+                pubkey: String(repeating: "1", count: 64),
+                createdAtTimestamp: 1_700_000_000,
+                kind: NostrProtocol.EventKind.dm.rawValue,
+                tags: tooManyTags,
+                content: "hello"
+            )
+        }
+
+        let valid = try NostrEvent(
+            pubkey: String(repeating: "1", count: 64),
+            createdAtTimestamp: 1_700_000_000,
+            kind: NostrProtocol.EventKind.dm.rawValue,
+            tags: [["p", String(repeating: "2", count: 64)]],
+            content: "hello"
+        )
+        #expect(valid.kind == NostrProtocol.EventKind.dm.rawValue)
+        #expect(valid.tags.count == 1)
+    }
 }

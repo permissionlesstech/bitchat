@@ -67,68 +67,36 @@ enum NIP44v2 {
         return prk.withUnsafeBytes { Data($0) }
     }
 
-    /// Expands a 32-byte conversation key and 32-byte nonce into
-    /// `(chachaKey: 32B, chachaNonce: 12B, hmacKey: 32B)` per RFC 5869 HKDF-Expand.
-    static func messageKeys(
+    /// Expands a 32-byte conversation key and 32-byte nonce via RFC 5869 HKDF-Expand
+    /// into `(chachaKey: 32B, chachaNonce: 12B, hmacKey: 32B)` without allocating intermediate
+    /// key-schedule buffers.
+    private static func withMessageKeys<Info: DataProtocol, R>(
         conversationKey: Data,
-        nonce: Data
-    ) throws -> (chachaKey: Data, chachaNonce: Data, hmacKey: Data) {
+        nonce: Info,
+        _ body: (
+            _ chachaKey: UnsafeRawBufferPointer,
+            _ chachaNonce: UnsafeRawBufferPointer,
+            _ hmacKey: UnsafeRawBufferPointer
+        ) throws -> R
+    ) throws -> R {
         guard conversationKey.count == 32 else { throw Error.invalidKeyLength }
         guard nonce.count == 32 else { throw Error.invalidNonceLength }
 
-        var bytes = hkdfExpandSHA256(prk: conversationKey, info: nonce, outputByteCount: 76)
-        defer {
-            let count = bytes.count
-            bytes.withUnsafeMutableBytes { raw in
-                if let base = raw.baseAddress { _ = memset_s(base, count, 0, count) }
-            }
-        }
-        return (
-            chachaKey: Data(bytes[0..<32]),
-            chachaNonce: Data(bytes[32..<44]),
-            hmacKey: Data(bytes[44..<76])
+        let expanded = HKDF<SHA256>.expand(
+            pseudoRandomKey: SymmetricKey(data: conversationKey),
+            info: nonce,
+            outputByteCount: 76
         )
-    }
-
-    /// RFC 5869 HKDF-Expand using HMAC-SHA256.
-    static func hkdfExpandSHA256(prk: Data, info: Data, outputByteCount: Int) -> Data {
-        let key = SymmetricKey(data: prk)
-        let hashLen = 32
-        let n = (outputByteCount + hashLen - 1) / hashLen
-        precondition(n <= 255)
-        var okm = Data(capacity: n * hashLen)
-        var previous = Data()
-        defer {
-            let prevCount = previous.count
-            if prevCount > 0 {
-                previous.withUnsafeMutableBytes { raw in
-                    if let base = raw.baseAddress { _ = memset_s(base, prevCount, 0, prevCount) }
-                }
+        return try expanded.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress, raw.count == 76 else {
+                throw Error.invalidPayload
             }
+            return try body(
+                UnsafeRawBufferPointer(start: base, count: 32),
+                UnsafeRawBufferPointer(start: base + 32, count: 12),
+                UnsafeRawBufferPointer(start: base + 44, count: 32)
+            )
         }
-        for counter in 1...n {
-            var hmac = HMAC<SHA256>(key: key)
-            if !previous.isEmpty {
-                hmac.update(data: previous)
-            }
-            hmac.update(data: info)
-            hmac.update(data: Data([UInt8(counter)]))
-            let nextBlock = Data(hmac.finalize())
-            if !previous.isEmpty {
-                let prevCount = previous.count
-                previous.withUnsafeMutableBytes { raw in
-                    if let base = raw.baseAddress { _ = memset_s(base, prevCount, 0, prevCount) }
-                }
-            }
-            previous = nextBlock
-            okm.append(previous)
-        }
-        let result = Data(okm.prefix(outputByteCount))
-        let okmCount = okm.count
-        okm.withUnsafeMutableBytes { raw in
-            if let base = raw.baseAddress { _ = memset_s(base, okmCount, 0, okmCount) }
-        }
-        return result
     }
 
     // MARK: - Padding (NIP-44 exact formula)
@@ -145,38 +113,6 @@ enum NIP44v2 {
         return chunk * (((unpaddedLength - 1) / chunk) + 1)
     }
 
-    static func pad(_ plaintext: Data) throws -> Data {
-        let len = plaintext.count
-        let paddedLen = try calcPaddedLength(len)
-        var out = Data(capacity: 2 + paddedLen)
-        out.append(UInt8((len >> 8) & 0xFF))
-        out.append(UInt8(len & 0xFF))
-        out.append(plaintext)
-        if paddedLen > len {
-            out.append(Data(count: paddedLen - len))
-        }
-        return out
-    }
-
-    static func unpad(_ padded: Data) throws -> Data {
-        guard padded.count >= 2 + 32 else {
-            throw Error.invalidPadding
-        }
-        let unpaddedLen = (Int(padded[0]) << 8) | Int(padded[1])
-        guard unpaddedLen >= minPlaintextSize, unpaddedLen <= maxPlaintextSize else {
-            throw Error.invalidPadding
-        }
-        let expectedPaddedLen = try calcPaddedLength(unpaddedLen)
-        guard padded.count == 2 + expectedPaddedLen else {
-            throw Error.invalidPadding
-        }
-        // Verify trailing padding bytes are zero.
-        for i in (2 + unpaddedLen)..<padded.count where padded[i] != 0 {
-            throw Error.invalidPadding
-        }
-        return Data(padded[2..<(2 + unpaddedLen)])
-    }
-
     // MARK: - Encrypt & Decrypt
 
     static func encrypt(
@@ -184,43 +120,101 @@ enum NIP44v2 {
         conversationKey: Data,
         nonce providedNonce: Data? = nil
     ) throws -> String {
-        let plaintextData = Data(plaintext.utf8)
-        guard plaintextData.count >= minPlaintextSize,
-              plaintextData.count <= maxPlaintextSize else {
-            throw Error.invalidPlaintextLength
+        guard conversationKey.count == 32 else {
+            throw Error.invalidKeyLength
+        }
+        if let providedNonce, providedNonce.count != 32 {
+            throw Error.invalidNonceLength
         }
 
-        let nonce: Data
+        let plaintextLen = plaintext.utf8.count
+        let paddedLen = try calcPaddedLength(plaintextLen)
+        let ciphertextLen = 2 + paddedLen
+        let macOffset = 33 + ciphertextLen
+        let totalLen = macOffset + 32
+
+        // Stage version, nonce, length-prefixed padded plaintext, ciphertext, and MAC
+        // in one zero-initialized wire buffer (`Data(count:)` zeros padding bytes).
+        var payload = Data(count: totalLen)
+        defer { wipe(&payload) }
+
+        var nonceTuple = (UInt64(0), UInt64(0), UInt64(0), UInt64(0))
         if let providedNonce {
-            guard providedNonce.count == 32 else { throw Error.invalidNonceLength }
-            nonce = providedNonce
+            providedNonce.withUnsafeBytes { raw in
+                guard let src = raw.baseAddress else { return }
+                withUnsafeMutableBytes(of: &nonceTuple) { dst in
+                    dst.copyMemory(from: UnsafeRawBufferPointer(start: src, count: 32))
+                }
+            }
         } else {
-            var randomNonce = Data(count: 32)
-            let status = randomNonce.withUnsafeMutableBytes { ptr in
-                SecRandomCopyBytes(kSecRandomDefault, 32, ptr.baseAddress!)
+            let status = withUnsafeMutableBytes(of: &nonceTuple) { raw in
+                SecRandomCopyBytes(kSecRandomDefault, 32, raw.baseAddress!)
             }
             guard status == errSecSuccess else {
                 throw Error.randomGenerationFailed
             }
-            nonce = randomNonce
         }
 
-        var keys = try messageKeys(conversationKey: conversationKey, nonce: nonce)
-        var padded = try pad(plaintextData)
-        defer {
-            wipe(&keys.chachaKey)
-            wipe(&keys.chachaNonce)
-            wipe(&keys.hmacKey)
-            wipe(&padded)
-        }
-        let ciphertext = chacha20XOR(data: padded, key: keys.chachaKey, nonce: keys.chachaNonce, initialCounter: 0)
-        let mac = hmacAAD(key: keys.hmacKey, message: ciphertext, aad: nonce)
+        payload.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            base[0] = version
+            withUnsafeBytes(of: &nonceTuple) { nonceRaw in
+                if let nonceSrc = nonceRaw.baseAddress {
+                    UnsafeMutableRawPointer(base + 1).copyMemory(from: nonceSrc, byteCount: 32)
+                }
+            }
+            base[33] = UInt8((plaintextLen >> 8) & 0xFF)
+            base[34] = UInt8(plaintextLen & 0xFF)
 
-        var payload = Data(capacity: 1 + 32 + ciphertext.count + 32)
-        payload.append(version)
-        payload.append(nonce)
-        payload.append(ciphertext)
-        payload.append(mac)
+            let ptDst = base + 35
+            let copied = plaintext.utf8.withContiguousStorageIfAvailable { utf8 -> Bool in
+                if let src = utf8.baseAddress, utf8.count == plaintextLen {
+                    ptDst.update(from: src, count: plaintextLen)
+                    return true
+                }
+                return false
+            } ?? false
+            if !copied {
+                var idx = 0
+                for byte in plaintext.utf8 {
+                    ptDst[idx] = byte
+                    idx &+= 1
+                }
+            }
+        }
+
+        try withUnsafeBytes(of: &nonceTuple) { nonceBuf in
+            try withMessageKeys(conversationKey: conversationKey, nonce: nonceBuf) { chachaKey, chachaNonce, hmacKey in
+                payload.withUnsafeMutableBytes { raw in
+                    guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                    chacha20XORInPlace(
+                        bytes: base + 33,
+                        count: ciphertextLen,
+                        key: chachaKey,
+                        nonce: chachaNonce,
+                        initialCounter: 0
+                    )
+                }
+
+                var hmac = HMAC<SHA256>(key: SymmetricKey(data: hmacKey))
+                hmac.update(data: nonceBuf)
+                payload.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        hmac.update(data: UnsafeRawBufferPointer(start: base + 33, count: ciphertextLen))
+                    }
+                }
+                let mac = hmac.finalize()
+                payload.withUnsafeMutableBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    mac.withUnsafeBytes { macRaw in
+                        if let macSrc = macRaw.baseAddress {
+                            (base + macOffset).copyMemory(from: macSrc, byteCount: 32)
+                        }
+                    }
+                }
+            }
+        }
+
         return payload.base64EncodedString()
     }
 
@@ -228,6 +222,33 @@ enum NIP44v2 {
         payload: String,
         conversationKey: Data
     ) throws -> String {
+        try decryptUnpaddedUTF8(payload: payload, conversationKey: conversationKey) { buf in
+            guard let text = String(bytes: buf, encoding: .utf8) else {
+                throw Error.invalidUTF8
+            }
+            return text
+        }
+    }
+
+    /// Decrypts a NIP-44 v2 payload directly into validated UTF-8 bytes without
+    /// allocating an intermediate `String` (used when decoding JSON inner events).
+    static func decryptUTF8Data(
+        payload: String,
+        conversationKey: Data
+    ) throws -> Data {
+        try decryptUnpaddedUTF8(payload: payload, conversationKey: conversationKey) { buf in
+            guard isValidUTF8(buf) else {
+                throw Error.invalidUTF8
+            }
+            return Data(buf)
+        }
+    }
+
+    private static func decryptUnpaddedUTF8<R>(
+        payload: String,
+        conversationKey: Data,
+        transform: (UnsafeBufferPointer<UInt8>) throws -> R
+    ) throws -> R {
         guard !payload.isEmpty, payload.utf8.first != UInt8(ascii: "#") else {
             throw Error.invalidPayload
         }
@@ -235,42 +256,100 @@ enum NIP44v2 {
               payload.utf8.count <= maxBase64Length else {
             throw Error.invalidPayload
         }
-        guard let decoded = Data(base64Encoded: payload),
+        guard var decoded = Data(base64Encoded: payload),
               decoded.count >= minPayloadLength,
               decoded.count <= maxPayloadLength else {
             throw Error.invalidPayload
         }
+        defer { wipe(&decoded) }
 
         let payloadVersion = decoded[0]
         guard payloadVersion == version else {
             throw Error.unsupportedVersion(payloadVersion)
         }
 
-        let nonce = Data(decoded[1..<33])
-        let ciphertext = Data(decoded[33..<(decoded.count - 32)])
-        let providedMAC = Data(decoded[(decoded.count - 32)...])
+        let ciphertextEnd = decoded.count - 32
+        let ciphertextLen = ciphertextEnd - 33
 
-        var keys = try messageKeys(conversationKey: conversationKey, nonce: nonce)
-        var padded = Data()
-        var unpadded = Data()
-        defer {
-            wipe(&keys.chachaKey)
-            wipe(&keys.chachaNonce)
-            wipe(&keys.hmacKey)
-            wipe(&padded)
-            wipe(&unpadded)
-        }
-        let expectedMAC = hmacAAD(key: keys.hmacKey, message: ciphertext, aad: nonce)
-        guard constantTimeEqual(providedMAC, expectedMAC) else {
-            throw Error.invalidMAC
+        var nonceTuple = (UInt64(0), UInt64(0), UInt64(0), UInt64(0))
+        decoded.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            withUnsafeMutableBytes(of: &nonceTuple) { dst in
+                dst.copyMemory(from: UnsafeRawBufferPointer(start: base + 1, count: 32))
+            }
         }
 
-        padded = chacha20XOR(data: ciphertext, key: keys.chachaKey, nonce: keys.chachaNonce, initialCounter: 0)
-        unpadded = try unpad(padded)
-        guard let text = String(data: unpadded, encoding: .utf8) else {
-            throw Error.invalidUTF8
+        try withUnsafeBytes(of: &nonceTuple) { nonceBuf in
+            try withMessageKeys(conversationKey: conversationKey, nonce: nonceBuf) { chachaKey, chachaNonce, hmacKey in
+                var hmac = HMAC<SHA256>(key: SymmetricKey(data: hmacKey))
+                hmac.update(data: nonceBuf)
+                decoded.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        hmac.update(data: UnsafeRawBufferPointer(start: base + 33, count: ciphertextLen))
+                    }
+                }
+                let expectedMAC = hmac.finalize()
+                let macMatches = expectedMAC.withUnsafeBytes { expectedRaw in
+                    decoded.withUnsafeBytes { decodedRaw in
+                        guard let expectedBase = expectedRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                              let decodedBase = decodedRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                            return false
+                        }
+                        return constantTimeEqual(expectedBase, decodedBase + ciphertextEnd, count: 32)
+                    }
+                }
+                guard macMatches else {
+                    throw Error.invalidMAC
+                }
+
+                decoded.withUnsafeMutableBytes { raw in
+                    guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                    chacha20XORInPlace(
+                        bytes: base + 33,
+                        count: ciphertextLen,
+                        key: chachaKey,
+                        nonce: chachaNonce,
+                        initialCounter: 0
+                    )
+                }
+            }
         }
-        return text
+
+        let unpaddedLen = (Int(decoded[33]) << 8) | Int(decoded[34])
+        guard unpaddedLen >= minPlaintextSize, unpaddedLen <= maxPlaintextSize else {
+            throw Error.invalidPadding
+        }
+        let expectedPaddedLen = try calcPaddedLength(unpaddedLen)
+        guard ciphertextLen == 2 + expectedPaddedLen else {
+            throw Error.invalidPadding
+        }
+
+        let plaintextStart = 35
+        let plaintextEnd = plaintextStart + unpaddedLen
+        return try decoded.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                throw Error.invalidPadding
+            }
+            for i in plaintextEnd..<ciphertextEnd where base[i] != 0 {
+                throw Error.invalidPadding
+            }
+            return try transform(UnsafeBufferPointer(start: base + plaintextStart, count: unpaddedLen))
+        }
+    }
+
+    static func isValidUTF8(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+        var decoder = UTF8()
+        var iterator = bytes.makeIterator()
+        while true {
+            switch decoder.decode(&iterator) {
+            case .scalarValue:
+                continue
+            case .emptyInput:
+                return true
+            case .error:
+                return false
+            }
+        }
     }
 
     private static func wipe(_ data: inout Data) {
@@ -298,35 +377,33 @@ enum NIP44v2 {
         return first == UInt8(ascii: "A") && (second >= UInt8(ascii: "g") && second <= UInt8(ascii: "v"))
     }
 
-    // MARK: - Internals: HMAC-SHA256 & RFC 8439 ChaCha20
+    // MARK: - Internals: Constant-time MAC compare & RFC 8439 ChaCha20
 
-    private static func hmacAAD(key: Data, message: Data, aad: Data) -> Data {
-        var hmac = HMAC<SHA256>(key: SymmetricKey(data: key))
-        hmac.update(data: aad)
-        hmac.update(data: message)
-        return Data(hmac.finalize())
-    }
-
-    private static func constantTimeEqual(_ lhs: Data, _ rhs: Data) -> Bool {
-        guard lhs.count == rhs.count else { return false }
+    private static func constantTimeEqual(
+        _ lhs: UnsafePointer<UInt8>,
+        _ rhs: UnsafePointer<UInt8>,
+        count: Int
+    ) -> Bool {
         var diff: UInt8 = 0
-        for (a, b) in zip(lhs, rhs) {
-            diff |= a ^ b
+        var i = 0
+        while i < count {
+            diff |= lhs[i] ^ rhs[i]
+            i &+= 1
         }
         return diff == 0
     }
 
-    /// Raw RFC 8439 ChaCha20 stream cipher (32-byte key, 12-byte nonce, 32-bit LE block counter).
+    /// Raw RFC 8439 ChaCha20 stream cipher XORed in place (32-byte key, 12-byte nonce, 32-bit LE block counter).
     /// Vectorized with 4 stack `SIMD4<UInt32>` rows — zero heap allocations per 64-byte block.
-    static func chacha20XOR(
-        data: Data,
-        key: Data,
-        nonce: Data,
+    private static func chacha20XORInPlace(
+        bytes: UnsafeMutablePointer<UInt8>,
+        count total: Int,
+        key: UnsafeRawBufferPointer,
+        nonce: UnsafeRawBufferPointer,
         initialCounter: UInt32 = 0
-    ) -> Data {
+    ) {
         precondition(key.count == 32 && nonce.count == 12)
-        let total = data.count
-        guard total > 0 else { return Data() }
+        guard total > 0 else { return }
 
         let init0 = SIMD4<UInt32>(0x61707865, 0x3320646e, 0x79622d32, 0x6b206574)
         let init1 = SIMD4<UInt32>(
@@ -345,86 +422,82 @@ enum NIP44v2 {
         let n1 = loadLEWord(nonce, at: 4)
         let n2 = loadLEWord(nonce, at: 8)
 
-        var out = Data(count: total)
+        let rawPtr = UnsafeMutableRawPointer(bytes)
         var counter = initialCounter
+        var offset = 0
 
-        data.withUnsafeBytes { inBuf in
-            out.withUnsafeMutableBytes { outBuf in
-                guard let inBase = inBuf.baseAddress, let outBase = outBuf.baseAddress else { return }
-                var offset = 0
+        while offset < total {
+            let init3 = SIMD4<UInt32>(counter, n0, n1, n2)
+            var r0 = init0
+            var r1 = init1
+            var r2 = init2
+            var r3 = init3
 
-                while offset < total {
-                    let init3 = SIMD4<UInt32>(counter, n0, n1, n2)
-                    var r0 = init0
-                    var r1 = init1
-                    var r2 = init2
-                    var r3 = init3
+            for _ in 0..<10 {
+                // Column round
+                r0 &+= r1; r3 ^= r0; r3 = (r3 &<< 16) | (r3 &>> 16)
+                r2 &+= r3; r1 ^= r2; r1 = (r1 &<< 12) | (r1 &>> 20)
+                r0 &+= r1; r3 ^= r0; r3 = (r3 &<< 8)  | (r3 &>> 24)
+                r2 &+= r3; r1 ^= r2; r1 = (r1 &<< 7)  | (r1 &>> 25)
 
-                    for _ in 0..<10 {
-                        // Column round
-                        r0 &+= r1; r3 ^= r0; r3 = (r3 &<< 16) | (r3 &>> 16)
-                        r2 &+= r3; r1 ^= r2; r1 = (r1 &<< 12) | (r1 &>> 20)
-                        r0 &+= r1; r3 ^= r0; r3 = (r3 &<< 8)  | (r3 &>> 24)
-                        r2 &+= r3; r1 ^= r2; r1 = (r1 &<< 7)  | (r1 &>> 25)
+                // Align diagonals
+                r1 = SIMD4<UInt32>(r1[1], r1[2], r1[3], r1[0])
+                r2 = SIMD4<UInt32>(r2[2], r2[3], r2[0], r2[1])
+                r3 = SIMD4<UInt32>(r3[3], r3[0], r3[1], r3[2])
 
-                        // Align diagonals
-                        r1 = SIMD4<UInt32>(r1[1], r1[2], r1[3], r1[0])
-                        r2 = SIMD4<UInt32>(r2[2], r2[3], r2[0], r2[1])
-                        r3 = SIMD4<UInt32>(r3[3], r3[0], r3[1], r3[2])
+                // Diagonal round
+                r0 &+= r1; r3 ^= r0; r3 = (r3 &<< 16) | (r3 &>> 16)
+                r2 &+= r3; r1 ^= r2; r1 = (r1 &<< 12) | (r1 &>> 20)
+                r0 &+= r1; r3 ^= r0; r3 = (r3 &<< 8)  | (r3 &>> 24)
+                r2 &+= r3; r1 ^= r2; r1 = (r1 &<< 7)  | (r1 &>> 25)
 
-                        // Diagonal round
-                        r0 &+= r1; r3 ^= r0; r3 = (r3 &<< 16) | (r3 &>> 16)
-                        r2 &+= r3; r1 ^= r2; r1 = (r1 &<< 12) | (r1 &>> 20)
-                        r0 &+= r1; r3 ^= r0; r3 = (r3 &<< 8)  | (r3 &>> 24)
-                        r2 &+= r3; r1 ^= r2; r1 = (r1 &<< 7)  | (r1 &>> 25)
-
-                        // Restore column alignment
-                        r1 = SIMD4<UInt32>(r1[3], r1[0], r1[1], r1[2])
-                        r2 = SIMD4<UInt32>(r2[2], r2[3], r2[0], r2[1])
-                        r3 = SIMD4<UInt32>(r3[1], r3[2], r3[3], r3[0])
-                    }
-
-                    r0 &+= init0
-                    r1 &+= init1
-                    r2 &+= init2
-                    r3 &+= init3
-
-                    var block = (
-                        r0[0].littleEndian, r0[1].littleEndian, r0[2].littleEndian, r0[3].littleEndian,
-                        r1[0].littleEndian, r1[1].littleEndian, r1[2].littleEndian, r1[3].littleEndian,
-                        r2[0].littleEndian, r2[1].littleEndian, r2[2].littleEndian, r2[3].littleEndian,
-                        r3[0].littleEndian, r3[1].littleEndian, r3[2].littleEndian, r3[3].littleEndian
-                    )
-
-                    let blockLen = min(64, total - offset)
-                    withUnsafeBytes(of: &block) { ksBuf in
-                        guard let ksBase = ksBuf.baseAddress else { return }
-                        var i = 0
-                        while i + 8 <= blockLen {
-                            let v = inBase.loadUnaligned(fromByteOffset: offset + i, as: UInt64.self)
-                                ^ ksBase.loadUnaligned(fromByteOffset: i, as: UInt64.self)
-                            outBase.storeBytes(of: v, toByteOffset: offset + i, as: UInt64.self)
-                            i += 8
-                        }
-                        while i < blockLen {
-                            let b = inBase.load(fromByteOffset: offset + i, as: UInt8.self)
-                                ^ ksBase.load(fromByteOffset: i, as: UInt8.self)
-                            outBase.storeBytes(of: b, toByteOffset: offset + i, as: UInt8.self)
-                            i += 1
-                        }
-                    }
-
-                    offset += blockLen
-                    counter &+= 1
-                }
+                // Restore column alignment
+                r1 = SIMD4<UInt32>(r1[3], r1[0], r1[1], r1[2])
+                r2 = SIMD4<UInt32>(r2[2], r2[3], r2[0], r2[1])
+                r3 = SIMD4<UInt32>(r3[1], r3[2], r3[3], r3[0])
             }
+
+            r0 &+= init0
+            r1 &+= init1
+            r2 &+= init2
+            r3 &+= init3
+
+            var block = (
+                (UInt64(r0[0]) | (UInt64(r0[1]) << 32)).littleEndian,
+                (UInt64(r0[2]) | (UInt64(r0[3]) << 32)).littleEndian,
+                (UInt64(r1[0]) | (UInt64(r1[1]) << 32)).littleEndian,
+                (UInt64(r1[2]) | (UInt64(r1[3]) << 32)).littleEndian,
+                (UInt64(r2[0]) | (UInt64(r2[1]) << 32)).littleEndian,
+                (UInt64(r2[2]) | (UInt64(r2[3]) << 32)).littleEndian,
+                (UInt64(r3[0]) | (UInt64(r3[1]) << 32)).littleEndian,
+                (UInt64(r3[2]) | (UInt64(r3[3]) << 32)).littleEndian
+            )
+
+            let blockLen = min(64, total - offset)
+            withUnsafeMutableBytes(of: &block) { ksBuf in
+                guard let ksBase = ksBuf.baseAddress else { return }
+                let ksBytes = ksBase.assumingMemoryBound(to: UInt8.self)
+                var i = 0
+                while i + 8 <= blockLen {
+                    let xored = rawPtr.loadUnaligned(fromByteOffset: offset + i, as: UInt64.self)
+                        ^ ksBase.load(fromByteOffset: i, as: UInt64.self)
+                    ksBase.storeBytes(of: xored, toByteOffset: i, as: UInt64.self)
+                    i += 8
+                }
+                while i < blockLen {
+                    ksBytes[i] ^= bytes[offset + i]
+                    i += 1
+                }
+                rawPtr.advanced(by: offset).copyMemory(from: ksBase, byteCount: blockLen)
+            }
+
+            offset += blockLen
+            counter &+= 1
         }
-        return out
     }
 
-    private static func loadLEWord(_ data: Data, at offset: Int) -> UInt32 {
-        data.withUnsafeBytes { raw in
-            UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
-        }
+    @inline(__always)
+    private static func loadLEWord(_ buffer: UnsafeRawBufferPointer, at offset: Int) -> UInt32 {
+        UInt32(littleEndian: buffer.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
     }
 }
