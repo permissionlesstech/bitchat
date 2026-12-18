@@ -341,8 +341,36 @@ extension BLEService {
             },
             processReassembledPacket: { [weak self] packet, peerID in
                 self?.handleReceivedPacket(packet, from: peerID)
+            },
+            isValidSyncResponder: { [weak self] peerID in
+                self?.requestSyncManager.isValidResponse(from: peerID, isRSR: true) ?? false
+            },
+            isAcceptedPrevalidatedRSRPayload: { [weak self] packet, validationPeerID in
+                self?.isAcceptedPrevalidatedRSRPayload(packet, from: validationPeerID) ?? false
             }
         )
+    }
+
+    private func isAcceptedPrevalidatedRSRPayload(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
+        switch BLEIngressPacketGuard.validatePayload(
+            packet,
+            from: peerID,
+            isValidSyncResponse: { _ in true }
+        ) {
+        case .success:
+            if packet.isRSR {
+                logValidRSR(from: peerID)
+            }
+            return true
+        case .failure(.invalidRSR(let peerID)):
+            SecureLogger.warning("Invalid or unsolicited RSR packet from \(peerID.id.prefix(8))… - rejecting", category: .security)
+            return false
+        case .failure(.timestampSkew(let peerID, let skewMs, let maxSkewMs)):
+            SecureLogger.warning("Packet timestamp skewed by \(skewMs)ms (max \(maxSkewMs)ms) from \(peerID.id.prefix(8))…", category: .security)
+            return false
+        case .failure(.selfLoopback), .failure(.directSenderMismatch), .failure(.foreignRequestSync):
+            return false
+        }
     }
     
 }

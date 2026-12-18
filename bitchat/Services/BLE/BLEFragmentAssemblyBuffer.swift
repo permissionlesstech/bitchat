@@ -16,6 +16,8 @@ struct BLEFragmentHeader: Equatable {
     let isRSR: Bool
     let rsrResponder: PeerID?
     let rsrResponders: [PeerID]
+    let rsrResponderAuthorized: Bool
+    let prevalidatedRSRResponders: [PeerID: Date]
 
     var idLogString: String {
         String(format: "%016llx", key.id)
@@ -35,7 +37,9 @@ struct BLEFragmentHeader: Equatable {
         isBroadcastFragment: Bool,
         isRSR: Bool = false,
         rsrResponder: PeerID? = nil,
-        rsrResponders: [PeerID]? = nil
+        rsrResponders: [PeerID]? = nil,
+        rsrResponderAuthorized: Bool = false,
+        prevalidatedRSRResponders: [PeerID: Date] = [:]
     ) {
         self.key = key
         self.index = index
@@ -52,13 +56,21 @@ struct BLEFragmentHeader: Equatable {
                 self.rsrResponder = rsrResponder
                 self.rsrResponders = rsrResponder.map { [$0] } ?? []
             }
+            self.rsrResponderAuthorized = self.rsrResponder != nil && rsrResponderAuthorized
+            self.prevalidatedRSRResponders = prevalidatedRSRResponders
         } else {
             self.rsrResponder = nil
             self.rsrResponders = []
+            self.rsrResponderAuthorized = false
+            self.prevalidatedRSRResponders = [:]
         }
     }
 
-    init?(packet: BitchatPacket, rsrResponder: PeerID? = nil) {
+    init?(
+        packet: BitchatPacket,
+        rsrResponder: PeerID? = nil,
+        rsrResponderAuthorized: Bool = false
+    ) {
         // Minimum header: 8 bytes ID + 2 index + 2 total + 1 type.
         guard let originalType = Self.originalType(in: packet.payload) else { return nil }
 
@@ -102,6 +114,8 @@ struct BLEFragmentHeader: Equatable {
         let boundResponder = packet.isRSR ? rsrResponder : nil
         self.rsrResponder = boundResponder
         self.rsrResponders = boundResponder.map { [$0] } ?? []
+        self.rsrResponderAuthorized = boundResponder != nil && rsrResponderAuthorized
+        self.prevalidatedRSRResponders = [:]
     }
 }
 
@@ -121,6 +135,7 @@ struct BLEFragmentAssemblyBuffer {
         let data: Data
         var isRSR: Bool
         var rsrResponder: PeerID?
+        var rsrPrevalidatedAt: Date?
     }
 
     private struct Assembly {
@@ -226,11 +241,23 @@ struct BLEFragmentAssemblyBuffer {
             let canUpgradeRSR = header.isRSR && (
                 !existingChunk.isRSR
                     || (existingChunk.rsrResponder == nil && header.rsrResponder != nil)
+                    || (
+                        existingChunk.rsrPrevalidatedAt == nil
+                            && header.rsrResponderAuthorized
+                            && existingChunk.rsrResponder == header.rsrResponder
+                    )
             )
             if canUpgradeRSR, existingChunk.data == header.fragmentData {
                 existingChunk.isRSR = true
                 if let responder = header.rsrResponder {
-                    existingChunk.rsrResponder = responder
+                    if existingChunk.rsrResponder == nil {
+                        existingChunk.rsrResponder = responder
+                    }
+                    if existingChunk.rsrPrevalidatedAt == nil,
+                       existingChunk.rsrResponder == responder,
+                       header.rsrResponderAuthorized {
+                        existingChunk.rsrPrevalidatedAt = now
+                    }
                 }
                 assembly.chunks[header.index] = existingChunk
             }
@@ -253,7 +280,8 @@ struct BLEFragmentAssemblyBuffer {
         assembly.chunks[header.index] = Chunk(
             data: header.fragmentData,
             isRSR: header.isRSR,
-            rsrResponder: header.rsrResponder
+            rsrResponder: header.rsrResponder,
+            rsrPrevalidatedAt: (header.isRSR && header.rsrResponder != nil && header.rsrResponderAuthorized) ? now : nil
         )
         assembly.totalBytes = projectedSize
 
@@ -280,6 +308,8 @@ struct BLEFragmentAssemblyBuffer {
         var allChunksBoundRSR = true
         var boundRSRResponders: [PeerID] = []
         var seenBoundResponders: Set<PeerID> = []
+        var earliestPrevalidatedByResponder: [PeerID: Date] = [:]
+        var unprevalidatedResponders: Set<PeerID> = []
         for index in 0..<assembly.total {
             guard let chunk = assembly.chunks[index] else {
                 storeIncomplete(
@@ -299,12 +329,27 @@ struct BLEFragmentAssemblyBuffer {
                 if seenBoundResponders.insert(responder).inserted {
                     boundRSRResponders.append(responder)
                 }
+                if let prevalidatedAt = chunk.rsrPrevalidatedAt {
+                    if let existingEarliest = earliestPrevalidatedByResponder[responder] {
+                        if prevalidatedAt < existingEarliest {
+                            earliestPrevalidatedByResponder[responder] = prevalidatedAt
+                        }
+                    } else {
+                        earliestPrevalidatedByResponder[responder] = prevalidatedAt
+                    }
+                } else {
+                    unprevalidatedResponders.insert(responder)
+                }
             } else {
                 allChunksBoundRSR = false
             }
         }
+        for responder in unprevalidatedResponders {
+            earliestPrevalidatedByResponder.removeValue(forKey: responder)
+        }
 
         let completedResponders = (allChunksRSR && allChunksBoundRSR) ? boundRSRResponders : []
+        let completedPrevalidated = (allChunksRSR && allChunksBoundRSR) ? earliestPrevalidatedByResponder : [:]
         let completedHeader = BLEFragmentHeader(
             key: header.key,
             index: header.index,
@@ -314,7 +359,8 @@ struct BLEFragmentAssemblyBuffer {
             isBroadcastFragment: header.isBroadcastFragment,
             isRSR: allChunksRSR,
             rsrResponder: completedResponders.first,
-            rsrResponders: completedResponders
+            rsrResponders: completedResponders,
+            prevalidatedRSRResponders: completedPrevalidated
         )
 
         return .complete(header: completedHeader, reassembledData: reassembled, started: started)
@@ -363,7 +409,7 @@ struct BLEFragmentAssemblyBuffer {
         var candidates: [(key: BLEFragmentKey, lastFragmentAt: Date)] = []
         for (key, assembly) in assembliesByKey {
             guard assembly.isBroadcast,
-                  assembly.originalType != MessageType.requestSync.rawValue,
+                  SyncTypeFlags.isGossipServedPayloadType(assembly.originalType),
                   assembly.receivedCount < assembly.total,
                   now.timeIntervalSince(assembly.lastFragmentAt) >= stalledAfter else { continue }
             if let lastRequest = assembly.lastResyncRequestAt,
