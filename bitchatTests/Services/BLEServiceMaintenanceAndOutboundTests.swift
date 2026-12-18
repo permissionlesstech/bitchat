@@ -137,7 +137,7 @@ struct BLEServiceMaintenanceAndOutboundTests {
                 packet: packet,
                 recipient: PeerID(str: "1100ffeeddccbbaa"),
                 messageID: "expired-directed-1",
-                enqueuedAt: Date().addingTimeInterval(-(TransportConfig.bleDirectedSpoolWindowSeconds + 30)),
+                enqueuedAt: ContinuousClock.now.advanced(by: .seconds(-(TransportConfig.bleDirectedSpoolWindowSeconds + 30))),
                 ingressPeerID: nil
             )
             ble.selfBroadcastTracker.record(
@@ -153,7 +153,7 @@ struct BLEServiceMaintenanceAndOutboundTests {
         await ble._test_drainAllPipelines()
 
         let remainingDirected = ble.onEngine {
-            ble.pendingDirectedRelays.drainUnexpired(now: Date(), window: TransportConfig.bleDirectedSpoolWindowSeconds).count
+            ble.pendingDirectedRelays.drainUnexpired(now: ContinuousClock.now, window: TransportConfig.bleDirectedSpoolWindowSeconds).count
         }
         #expect(remainingDirected == 0)
     }
@@ -183,7 +183,7 @@ struct BLEServiceMaintenanceAndOutboundTests {
                 packet: packet,
                 recipient: recipient,
                 messageID: "spool-live-1",
-                enqueuedAt: Date(),
+                enqueuedAt: ContinuousClock.now,
                 ingressPeerID: nil
             )
         }
@@ -202,7 +202,7 @@ struct BLEServiceMaintenanceAndOutboundTests {
                 packet: packet,
                 recipient: recipient,
                 messageID: "spool-panic-1",
-                enqueuedAt: Date(),
+                enqueuedAt: ContinuousClock.now,
                 ingressPeerID: nil
             )
         }
