@@ -603,11 +603,6 @@ private struct MessageListContentView: View {
                     .padding(.bottom, bottomContentInset)
             }
         }
-        .onOpenURL { url in
-            if url.scheme == "bitchat", url.host == "geohash" {
-                handleOpenURL(url)
-            }
-        }
         .onTapGesture(count: 3) {
             if actionsTargetThisList {
                 showClearConfirmation = true
@@ -934,10 +929,10 @@ private extension MessageListContentView {
     }
 
     func handleOpenURL(_ url: URL) {
-        guard url.scheme == "bitchat" else { return }
+        guard url.scheme?.lowercased() == "bitchat" else { return }
         guard let models = appEnvironmentModels.require("MessageListContentView.handleOpenURL") else { return }
         guard !models.appChromeModel.panicWipeBlocked else { return }
-        switch url.host {
+        switch url.host?.lowercased() {
         case "user":
             let id = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             let peerID = PeerID(str: id.removingPercentEncoding ?? id)
@@ -954,9 +949,7 @@ private extension MessageListContentView {
             }
 
         case "geohash":
-            let gh = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
-            guard Geohash.isValidGeohash(gh) else { return }
-            models.locationChannelsModel.openLocationChannel(for: gh)
+            models.openInAppGeohashURL(url)
 
         default:
             return

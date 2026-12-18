@@ -35,8 +35,11 @@ final class AppChromeModel {
     /// a modal overlay (such as the Walkie-Talkie sheet) before presenting a target.
     private(set) var dismissWalkieTalkieToken: UInt = 0
     /// Monotonic token incremented when a geohash notification/deep link needs
-    /// to ensure an already-open Place room switches from Feed back to Chat.
+    /// to enter a Place room and ensure it switches from Feed back to Chat.
     private(set) var requestPlaceChatModeToken: UInt = 0
+    /// One-shot Place channel requested by a geohash deep link or in-app link
+    /// (consumed by ContentView so re-opening the active geohash still enters the room).
+    private(set) var requestedPlaceChannel: GeohashChannel?
     /// Lowercased geohash of the Places Chat currently visible on screen
     /// (`selectedTab == .places`, chat mode, and no DM sheet covering it); `nil`
     /// whenever another root tab, Place Feed, Places list, or DM is visible.
@@ -145,8 +148,14 @@ final class AppChromeModel {
         dismissWalkieTalkieToken &+= 1
     }
 
-    func requestPlaceChatMode() {
+    func requestPlaceChatMode(for channel: GeohashChannel) {
+        requestedPlaceChannel = channel
         requestPlaceChatModeToken &+= 1
+    }
+
+    func consumeRequestedPlaceChannel() -> GeohashChannel? {
+        defer { requestedPlaceChannel = nil }
+        return requestedPlaceChannel
     }
 
     /// Builds the mesh topology map model from the transport's gossiped
@@ -215,6 +224,8 @@ final class AppChromeModel {
         isAppInfoPresented = false
         isNoticesSheetPresented = false
         showingFingerprintFor = nil
+        requestedRootTab = nil
+        requestedPlaceChannel = nil
 
         for preparation in panicPreparations.values {
             preparation()
