@@ -82,6 +82,7 @@ protocol WiFiBulkLinkBackend: AnyObject, Sendable {
         serviceToken: String,
         receiverAuth: Data,
         maxEncryptedBytes: Int,
+        onConnected: @escaping @Sendable () -> Void,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> Data
 
@@ -299,6 +300,7 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
         serviceToken: String,
         receiverAuth: Data,
         maxEncryptedBytes: Int,
+        onConnected: @escaping @Sendable () -> Void,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> Data {
         try Task.checkCancellation()
@@ -361,13 +363,14 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
             connection.stateUpdateHandler = { [weak self] state in
                 switch state {
                 case .ready:
-                    // Send our 32-byte key-authenticated proof before receiving ciphertext.
+                    // Send our 32-byte key-authenticated proof before confirming readiness or receiving ciphertext.
                     connection.send(content: receiverAuth, completion: .contentProcessed { [weak self] sendError in
                         if let sendError {
                             self?.cancel(transferID: transferID)
                             box.finish(.failure(sendError), continuation: continuation)
                             return
                         }
+                        onConnected()
                         receiveNext()
                     })
                 case .failed(let error):
@@ -557,6 +560,7 @@ final class WiFiBulkTransferService: ObservableObject {
         let expectedBytes: Int
         let receiveTask: Task<Void, Never>
         let timeoutTask: Task<Void, Never>
+        var didSendAccept: Bool
     }
 
     @Published private(set) var isEnabled: Bool
@@ -804,8 +808,8 @@ final class WiFiBulkTransferService: ObservableObject {
                 }
 
                 self.outboundTransfers[transferID]?.startupTask = nil
-                self.sendOfferPayload?(offer.encode(), shortPeer)
                 self.armOfferTimeout(for: transferID)
+                self.sendOfferPayload?(offer.encode(), shortPeer)
             } catch {
                 self.backend.cancel(transferID: transferID)
                 guard !Task.isCancelled, self.outboundTransfers[transferID] != nil else {
@@ -867,15 +871,6 @@ final class WiFiBulkTransferService: ObservableObject {
         }
 
         let selectedKind = backend.preferredTransportKind
-        guard let accept = WiFiBulkAcceptPayload(
-            transferID: offer.transferID,
-            accepted: true,
-            selectedTransportKind: selectedKind
-        ) else {
-            return
-        }
-        sendAcceptPayload?(accept.encode(), shortPeer)
-
         let startedAt = now()
         // Allow framing overhead (+64 KiB + 16B tag per 32 KiB chunk).
         let maxEncrypted = Int(offer.payloadSize) + ((Int(offer.payloadSize) / WiFiBulkFrameCrypto.defaultChunkSize) + 2) * 64 + 4096
@@ -906,6 +901,15 @@ final class WiFiBulkTransferService: ObservableObject {
                     serviceToken: offer.serviceToken,
                     receiverAuth: receiverAuth,
                     maxEncryptedBytes: maxEncrypted,
+                    onConnected: { [weak self] in
+                        Task { @MainActor [weak self] in
+                            self?.emitPendingAcceptIfNeeded(
+                                for: transferID,
+                                to: shortPeer,
+                                selectedKind: selectedKind
+                            )
+                        }
+                    },
                     onProgress: { _ in }
                 )
                 guard !Task.isCancelled,
@@ -915,6 +919,12 @@ final class WiFiBulkTransferService: ObservableObject {
                     self.backend.cancel(transferID: transferID)
                     return
                 }
+
+                self.emitPendingAcceptIfNeeded(
+                    for: transferID,
+                    to: shortPeer,
+                    selectedKind: selectedKind
+                )
 
                 let opened: (plaintextCount: Int, filePacket: BitchatFilePacket)? = try await Task.detached(priority: .userInitiated) {
                     let plaintext = try WiFiBulkFrameCrypto.openStream(
@@ -931,11 +941,13 @@ final class WiFiBulkTransferService: ObservableObject {
                 }.value
                 guard !Task.isCancelled,
                       self.shouldAdvertiseCapability,
+                      !(self.isPeerBlocked?(shortPeer) ?? false),
                       self.inboundTransfers[transferID] != nil else {
                     return
                 }
                 guard let opened else {
                     SecureLogger.warning("WiFiBulk: invalid BitchatFilePacket after AEAD verification", category: .security)
+                    self.sendDecline(transferID: transferID, reason: .payloadTooLarge, to: shortPeer)
                     return
                 }
                 let elapsed = max(0.001, self.now().timeIntervalSince(startedAt))
@@ -949,6 +961,12 @@ final class WiFiBulkTransferService: ObservableObject {
                 self.onReceivedPrivateFile?(opened.filePacket, shortPeer, transferID)
             } catch {
                 SecureLogger.debug("WiFiBulk: receive failed for \(transferID.prefix(8))…: \(error)", category: .ble)
+                guard !Task.isCancelled,
+                      self.shouldAdvertiseCapability,
+                      self.inboundTransfers[transferID] != nil else {
+                    return
+                }
+                self.sendDecline(transferID: transferID, reason: .transportUnavailable, to: shortPeer)
             }
         }
         let deadlineNs = UInt64(max(0.05, transferTimeoutSeconds) * 1_000_000_000)
@@ -962,7 +980,8 @@ final class WiFiBulkTransferService: ObservableObject {
             peerID: shortPeer,
             expectedBytes: Int(offer.payloadSize),
             receiveTask: receiveTask,
-            timeoutTask: timeoutTask
+            timeoutTask: timeoutTask,
+            didSendAccept: false
         )
         refreshActiveCount()
     }
@@ -988,6 +1007,10 @@ final class WiFiBulkTransferService: ObservableObject {
               var pending = outboundTransfers[accept.transferID],
               pending.peerID == shortPeer else {
             return
+        }
+
+        if accept.accepted {
+            guard pending.startupTask == nil, !pending.accepted else { return }
         }
 
         pending.timeoutTask?.cancel()
@@ -1089,7 +1112,7 @@ final class WiFiBulkTransferService: ObservableObject {
     }
 
     private func armOfferTimeout(for transferID: String) {
-        guard var pending = outboundTransfers[transferID] else { return }
+        guard var pending = outboundTransfers[transferID], !pending.accepted else { return }
         let timeoutNs = UInt64(max(0.05, offerTimeoutSeconds) * 1_000_000_000)
         pending.timeoutTask?.cancel()
         pending.timeoutTask = Task { @MainActor [weak self] in
@@ -1173,6 +1196,26 @@ final class WiFiBulkTransferService: ObservableObject {
                 }
             }
         }
+    }
+
+    private func emitPendingAcceptIfNeeded(
+        for transferID: String,
+        to peerID: PeerID,
+        selectedKind: WiFiBulkTransportKind
+    ) {
+        guard shouldAdvertiseCapability,
+              var entry = inboundTransfers[transferID],
+              !entry.didSendAccept,
+              let accept = WiFiBulkAcceptPayload(
+                  transferID: transferID,
+                  accepted: true,
+                  selectedTransportKind: selectedKind
+              ) else {
+            return
+        }
+        entry.didSendAccept = true
+        inboundTransfers[transferID] = entry
+        sendAcceptPayload?(accept.encode(), peerID)
     }
 
     private func sendDecline(transferID: String, reason: WiFiBulkDeclineReason, to peerID: PeerID) {
