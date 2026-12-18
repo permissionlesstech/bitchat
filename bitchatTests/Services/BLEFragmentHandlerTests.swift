@@ -926,7 +926,9 @@ struct BLEFragmentHandlerTests {
 
     private final class SyncReplyRig {
         static let nowMs: UInt64 = 1_800_000_000_000
-        static var now: Date { Date(timeIntervalSince1970: TimeInterval(nowMs) / 1000) }
+        /// Local receive instant for the assembly buffer. Not tied to `nowMs`:
+        /// the buffer stamps arrival on a monotonic clock, not packet time.
+        static let receivedAt = ContinuousClock.now
 
         let requestSyncManager = RequestSyncManager(now: { TimeInterval(SyncReplyRig.nowMs) / 1000 })
         var buffer = BLEFragmentAssemblyBuffer()
@@ -946,7 +948,7 @@ struct BLEFragmentHandlerTests {
                 rig.buffer.append(
                     header,
                     maxInFlightAssemblies: TransportConfig.bleMaxInFlightAssemblies,
-                    now: SyncReplyRig.now
+                    now: SyncReplyRig.receivedAt
                 )
             },
             isAcceptedIngressPayload: { packet, peer in

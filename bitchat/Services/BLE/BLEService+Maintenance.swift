@@ -167,12 +167,16 @@ extension BLEService {
         messageQueue.async { [weak self] in
             guard let self else { return }
             if !self.fragmentAssemblyBuffer.isEmpty {
-                let fragmentCutoff = now.addingTimeInterval(-TransportConfig.bleFragmentLifetimeSeconds)
-                self.fragmentAssemblyBuffer.removeExpired(before: fragmentCutoff)
+                // Sampled here, on the engine queue that owns the buffer.
+                let fragmentNow = ContinuousClock.now
+                self.fragmentAssemblyBuffer.removeExpired(
+                    idleFor: TransportConfig.bleFragmentLifetimeSeconds,
+                    now: fragmentNow
+                )
                 let stalledFragmentIDs = self.fragmentAssemblyBuffer.stalledBroadcastFragmentIDs(
                     stalledAfter: TransportConfig.bleFragmentResyncStallSeconds,
                     retryAfter: TransportConfig.bleFragmentResyncRetrySeconds,
-                    now: now
+                    now: fragmentNow
                 )
                 if !stalledFragmentIDs.isEmpty {
                     // GossipSyncManager serializes on its own internal queue.

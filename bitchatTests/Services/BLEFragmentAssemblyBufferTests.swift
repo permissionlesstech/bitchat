@@ -3,6 +3,13 @@ import Foundation
 import Testing
 @testable import bitchat
 
+/// Fixed origin for the fake timeline, so tests name offsets, not clock reads.
+private let fragmentTestEpoch = ContinuousClock.now
+
+private func instant(_ seconds: Int) -> ContinuousClock.Instant {
+    fragmentTestEpoch.advanced(by: .seconds(seconds))
+}
+
 struct BLEFragmentAssemblyBufferTests {
     @Test
     func appendCompletesOutOfOrderFragments() throws {
@@ -64,8 +71,8 @@ struct BLEFragmentAssemblyBufferTests {
         let newFirst = try #require(BLEFragmentHeader(packet: newFragments[0]))
         let newSecond = try #require(BLEFragmentHeader(packet: newFragments[1]))
 
-        _ = buffer.append(oldFirst, maxInFlightAssemblies: 1, now: Date(timeIntervalSince1970: 1))
-        _ = buffer.append(newFirst, maxInFlightAssemblies: 1, now: Date(timeIntervalSince1970: 2))
+        _ = buffer.append(oldFirst, maxInFlightAssemblies: 1, now: instant(1))
+        _ = buffer.append(newFirst, maxInFlightAssemblies: 1, now: instant(2))
 
         if case let .stored(_, started) = buffer.append(oldSecond, maxInFlightAssemblies: 1) {
             #expect(started)
@@ -311,8 +318,8 @@ struct BLEFragmentAssemblyBufferTests {
         let first = try #require(BLEFragmentHeader(packet: fragments[0]))
         let second = try #require(BLEFragmentHeader(packet: fragments[1]))
 
-        _ = buffer.append(first, maxInFlightAssemblies: 8, now: Date(timeIntervalSince1970: 1))
-        #expect(buffer.removeExpired(before: Date(timeIntervalSince1970: 2)) == 1)
+        _ = buffer.append(first, maxInFlightAssemblies: 8, now: instant(1))
+        #expect(buffer.removeExpired(idleFor: 30, now: instant(32)) == 1)
 
         if case let .stored(_, started) = buffer.append(second, maxInFlightAssemblies: 8) {
             #expect(started)
@@ -340,10 +347,10 @@ struct BLEFragmentAssemblyBufferTests {
             fragmentData: Data([0x02])
         )))
 
-        _ = buffer.append(first, maxInFlightAssemblies: 8, now: Date(timeIntervalSince1970: 0))
-        _ = buffer.append(second, maxInFlightAssemblies: 8, now: Date(timeIntervalSince1970: 40))
-        #expect(buffer.removeExpired(before: Date(timeIntervalSince1970: 30)) == 0)
-        #expect(buffer.removeExpired(before: Date(timeIntervalSince1970: 41)) == 1)
+        _ = buffer.append(first, maxInFlightAssemblies: 8, now: instant(0))
+        _ = buffer.append(second, maxInFlightAssemblies: 8, now: instant(40))
+        #expect(buffer.removeExpired(idleFor: 30, now: instant(60)) == 0)
+        #expect(buffer.removeExpired(idleFor: 30, now: instant(71)) == 1)
     }
 
     @Test
@@ -354,23 +361,23 @@ struct BLEFragmentAssemblyBufferTests {
         let fragments = try makeFragments(for: packet, chunkSize: 128, fragmentID: fragmentID)
         let first = try #require(BLEFragmentHeader(packet: fragments[0]))
 
-        let t0 = Date(timeIntervalSince1970: 100)
+        let t0 = instant(100)
         _ = buffer.append(first, maxInFlightAssemblies: 8, now: t0)
 
         // Not yet stalled.
-        let early = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 10, now: t0.addingTimeInterval(4))
+        let early = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 10, now: t0.advanced(by: .seconds(4)))
         #expect(early.isEmpty)
 
         // Stalled: reported once, big-endian stream ID.
-        let stalled = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 10, now: t0.addingTimeInterval(6))
+        let stalled = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 10, now: t0.advanced(by: .seconds(6)))
         #expect(stalled == [fragmentID])
 
         // Within the retry window: not re-reported.
-        let repeated = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 10, now: t0.addingTimeInterval(8))
+        let repeated = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 10, now: t0.advanced(by: .seconds(8)))
         #expect(repeated.isEmpty)
 
         // After the retry window it is requested again.
-        let retried = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 10, now: t0.addingTimeInterval(17))
+        let retried = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 10, now: t0.advanced(by: .seconds(17)))
         #expect(retried == [fragmentID])
     }
 
@@ -383,23 +390,23 @@ struct BLEFragmentAssemblyBufferTests {
         let headers = try fragments.map { try #require(BLEFragmentHeader(packet: $0)) }
         #expect(headers.count >= 3)
 
-        let t0 = Date(timeIntervalSince1970: 100)
+        let t0 = instant(100)
         _ = buffer.append(headers[0], maxInFlightAssemblies: 8, now: t0)
         // A fragment arriving at t0+4 resets the stall clock.
-        _ = buffer.append(headers[1], maxInFlightAssemblies: 8, now: t0.addingTimeInterval(4))
-        let afterProgress = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 10, now: t0.addingTimeInterval(6))
+        _ = buffer.append(headers[1], maxInFlightAssemblies: 8, now: t0.advanced(by: .seconds(4)))
+        let afterProgress = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 10, now: t0.advanced(by: .seconds(6)))
         #expect(afterProgress.isEmpty)
 
         // Completion removes the assembly entirely.
         var result: BLEFragmentAssemblyBuffer.AppendResult?
         for header in headers.dropFirst(2) {
-            result = buffer.append(header, maxInFlightAssemblies: 8, now: t0.addingTimeInterval(5))
+            result = buffer.append(header, maxInFlightAssemblies: 8, now: t0.advanced(by: .seconds(5)))
         }
         guard case .complete = result else {
             Issue.record("Expected assembly to complete")
             return
         }
-        let afterCompletion = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 10, now: t0.addingTimeInterval(60))
+        let afterCompletion = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 10, now: t0.advanced(by: .seconds(60)))
         #expect(afterCompletion.isEmpty)
     }
 
@@ -411,15 +418,15 @@ struct BLEFragmentAssemblyBufferTests {
         let fragments = try makeFragments(for: packet, chunkSize: 128, fragmentID: fragmentID)
         let first = try #require(BLEFragmentHeader(packet: fragments[0]))
 
-        let t0 = Date(timeIntervalSince1970: 100)
+        let t0 = instant(100)
         _ = buffer.append(first, maxInFlightAssemblies: 8, now: t0)
 
         // Relay duplicates of the same index arrive every few seconds; they
         // bring no new data, so they must not keep the stream "fresh".
-        _ = buffer.append(first, maxInFlightAssemblies: 8, now: t0.addingTimeInterval(3))
-        _ = buffer.append(first, maxInFlightAssemblies: 8, now: t0.addingTimeInterval(5))
+        _ = buffer.append(first, maxInFlightAssemblies: 8, now: t0.advanced(by: .seconds(3)))
+        _ = buffer.append(first, maxInFlightAssemblies: 8, now: t0.advanced(by: .seconds(5)))
 
-        let stalled = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 10, now: t0.addingTimeInterval(6))
+        let stalled = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 10, now: t0.advanced(by: .seconds(6)))
         #expect(stalled == [fragmentID])
     }
 
@@ -428,7 +435,7 @@ struct BLEFragmentAssemblyBufferTests {
         var buffer = BLEFragmentAssemblyBuffer()
         let cap = RequestSyncPacket.maxFragmentIdFilterCount
         let streamCount = cap + 10
-        let t0 = Date(timeIntervalSince1970: 100)
+        let t0 = instant(100)
 
         // Incomplete broadcast assemblies with staggered last-fragment times
         // (stream 0 is the oldest stall).
@@ -443,21 +450,21 @@ struct BLEFragmentAssemblyBufferTests {
                 originalType: MessageType.message.rawValue,
                 fragmentData: Data([0x01])
             )))
-            _ = buffer.append(header, maxInFlightAssemblies: streamCount, now: t0.addingTimeInterval(Double(i)))
+            _ = buffer.append(header, maxInFlightAssemblies: streamCount, now: t0.advanced(by: .seconds(i)))
         }
 
         // All streams are stalled; only the cap's worth (oldest first) is
         // requested and rate-limited, the overflow stays eligible.
-        let firstPassAt = t0.addingTimeInterval(Double(streamCount) + 5)
+        let firstPassAt = t0.advanced(by: .seconds(streamCount + 5))
         let firstPass = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 60, now: firstPassAt)
         #expect(firstPass == Array(ids.prefix(cap)))
 
         // Next pass picks up exactly the overflow streams.
-        let secondPass = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 60, now: firstPassAt.addingTimeInterval(1))
+        let secondPass = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 60, now: firstPassAt.advanced(by: .seconds(1)))
         #expect(secondPass == Array(ids.suffix(streamCount - cap)))
 
         // Nothing left until a retry window lapses.
-        let thirdPass = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 60, now: firstPassAt.addingTimeInterval(2))
+        let thirdPass = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 60, now: firstPassAt.advanced(by: .seconds(2)))
         #expect(thirdPass.isEmpty)
     }
 
@@ -474,9 +481,9 @@ struct BLEFragmentAssemblyBufferTests {
         )
         let header = try #require(BLEFragmentHeader(packet: fragment))
 
-        let t0 = Date(timeIntervalSince1970: 100)
+        let t0 = instant(100)
         _ = buffer.append(header, maxInFlightAssemblies: 8, now: t0)
-        let stalled = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 10, now: t0.addingTimeInterval(60))
+        let stalled = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 10, now: t0.advanced(by: .seconds(60)))
         #expect(stalled.isEmpty)
     }
 
@@ -492,9 +499,9 @@ struct BLEFragmentAssemblyBufferTests {
         )
         let header = try #require(BLEFragmentHeader(packet: fragment))
 
-        let t0 = Date(timeIntervalSince1970: 100)
+        let t0 = instant(100)
         _ = buffer.append(header, maxInFlightAssemblies: 8, now: t0)
-        let stalled = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 10, now: t0.addingTimeInterval(60))
+        let stalled = buffer.stalledBroadcastFragmentIDs(stalledAfter: 5, retryAfter: 10, now: t0.advanced(by: .seconds(60)))
         #expect(stalled.isEmpty)
     }
 
