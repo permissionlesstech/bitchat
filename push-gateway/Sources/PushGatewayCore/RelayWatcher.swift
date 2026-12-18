@@ -109,11 +109,15 @@ public final class RelayWatcher: @unchecked Sendable {
     /// Bounded per-relay ingress byte budget preventing bursty near-128 KiB WebSocket
     /// frames from accumulating unboundedly in the per-relay serial queue.
     internal final class RelayIngressBudget: @unchecked Sendable {
+        private static let dropReportIntervalSeconds: TimeInterval = 60
+
         private let lock = NSLock()
         private let maxQueuedBytes: Int
         private let controlReserveBytes: Int
         private var queuedBytes = 0
         private var droppedFrames = 0
+        private var reportedDrops = 0
+        private var lastDropReportAt: Date?
 
         init(maxQueuedBytes: Int, controlReserveBytes: Int = 64 * 1024) {
             self.maxQueuedBytes = max(1, maxQueuedBytes)
@@ -140,7 +144,21 @@ public final class RelayWatcher: @unchecked Sendable {
             }
         }
 
-        var currentQueuedBytes: Int { lock.withLock { queuedBytes } }
+        /// Returns the drops since the last report, or `nil` when no report is due.
+        /// The limit keeps a burst from writing one log line per frame.
+        func takeDropReport(now: Date) -> Int? {
+            lock.withLock {
+                guard droppedFrames > reportedDrops else { return nil }
+                if let last = lastDropReportAt, now.timeIntervalSince(last) < Self.dropReportIntervalSeconds {
+                    return nil
+                }
+                let count = droppedFrames - reportedDrops
+                reportedDrops = droppedFrames
+                lastDropReportAt = now
+                return count
+            }
+        }
+
         var totalDroppedFrames: Int { lock.withLock { droppedFrames } }
     }
 
@@ -725,6 +743,9 @@ public final class RelayWatcher: @unchecked Sendable {
         guard byteCount <= maxInboundFrameBytes else { return false }
         let isControl = Self.isSmallControlFrame(text, utf8Count: byteCount)
         guard budget.tryReserve(byteCount: byteCount, isControlFrame: isControl) else {
+            if let dropped = budget.takeDropReport(now: clock()) {
+                Self.logWarning("inbound budget full for \(Self.relayHostLabel(relayKey)) (dropped_frames=\(dropped))")
+            }
             return false
         }
         queue.async { [weak self] in

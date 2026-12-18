@@ -596,6 +596,59 @@ struct RelayWatcherPerfStabilityTests {
         #expect(budget.tryReserve(byteCount: 256, isControlFrame: false))
     }
 
+    @Test("RelayIngressBudget reports dropped frames at most once per 60 seconds")
+    func relayIngressBudgetLimitsDropReports() {
+        let start = Date(timeIntervalSince1970: 1_750_000_000)
+        let budget = RelayWatcher.RelayIngressBudget(maxQueuedBytes: 1024, controlReserveBytes: 0)
+        #expect(budget.tryReserve(byteCount: 1024))
+        #expect(budget.takeDropReport(now: start) == nil)
+
+        #expect(!budget.tryReserve(byteCount: 600))
+        #expect(budget.takeDropReport(now: start) == 1)
+
+        // A dropped control frame also counts.
+        #expect(!budget.tryReserve(byteCount: 32, isControlFrame: true))
+        #expect(budget.takeDropReport(now: start.addingTimeInterval(10)) == nil)
+        #expect(!budget.tryReserve(byteCount: 600))
+        #expect(budget.takeDropReport(now: start.addingTimeInterval(59.9)) == nil)
+        #expect(budget.takeDropReport(now: start.addingTimeInterval(60)) == 2)
+
+        // A new interval starts at the last report.
+        #expect(!budget.tryReserve(byteCount: 600))
+        #expect(budget.takeDropReport(now: start.addingTimeInterval(119)) == nil)
+        #expect(budget.takeDropReport(now: start.addingTimeInterval(120)) == 1)
+        // No new drop, so no report.
+        #expect(budget.takeDropReport(now: start.addingTimeInterval(200)) == nil)
+        #expect(budget.totalDroppedFrames == 4)
+    }
+
+    @Test("RelayWatcher reports the first dropped frame at once and counts later drops")
+    func relayWatcherReportsDroppedFrames() throws {
+        let start = Date(timeIntervalSince1970: 1_750_000_000)
+        let watcher = RelayWatcher(
+            relayURLs: [],
+            store: RegistrationStore(now: { start }),
+            apns: try makeTestAPNS(),
+            now: { start }
+        )
+        let budget = RelayWatcher.RelayIngressBudget(maxQueuedBytes: 1024)
+        let queue = DispatchQueue(label: "chat.bitchat.push-gateway.test.blocked-relay-in")
+        // The blocked queue keeps the first frame in the budget.
+        queue.suspend()
+        defer { queue.resume() }
+
+        let frame = #"["EVENT","gw-sub-0",""# + String(repeating: "x", count: 577) + #""]"#
+        #expect(frame.utf8.count == 600)
+        let accepted = (0..<3).map { _ in
+            watcher.enqueueInboundFrame(frame, fromRelay: "wss://busy.example", queue: queue, budget: budget)
+        }
+        #expect(accepted == [true, false, false])
+        #expect(budget.totalDroppedFrames == 2)
+        // The watcher logged the first drop at `start`, so only the second drop is left.
+        #expect(budget.takeDropReport(now: start.addingTimeInterval(10)) == nil)
+        #expect(budget.takeDropReport(now: start.addingTimeInterval(61)) == 1)
+    }
+
     @Test("G7: snapshotPage binary search, incremental chunk refresh, and append-only WAL compaction")
     func g7SnapshotPagePaginationIncrementalChunksAndWAL() async throws {
         let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
