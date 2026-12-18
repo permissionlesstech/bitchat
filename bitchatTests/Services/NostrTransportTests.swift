@@ -1667,7 +1667,7 @@ struct NostrTransportTests {
                 favoriteStatusForNoiseKey: { _ in nil },
                 favoriteStatusForPeerID: { _ in nil },
                 currentIdentity: { accountIdentity },
-                registerPendingGiftWrap: { NostrRelayManager.registerPendingGiftWrap(id: $0) },
+                registerPendingGiftWrap: { relayManager.registerPendingGiftWrap(id: $0) },
                 sendEvent: { relayManager.sendEvent($0, isolationContext: .nostrDM) },
                 scheduleAfter: { _, action in action() },
                 relayConnectivity: { relayManager.$isDMRelayConnected.eraseToAnyPublisher() },

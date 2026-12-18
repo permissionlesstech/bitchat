@@ -26,19 +26,20 @@ struct RelayPoolKey: Hashable, Sendable {
 @MainActor
 final class NostrRelayManager: ObservableObject {
     static let shared = NostrRelayManager()
-    // Track gift-wraps (kind 1059) we initiated so we can log OK acks at info.
+    // Track gift-wraps (kind 1059) initiated on this manager so OK acks log at
+    // appropriate severity without leaking state across isolated instances.
     // Bounded FIFO so relays that never ack cannot grow this set unboundedly
     // across long sessions.
-    static let pendingGiftWrapTracker = NostrPendingGiftWrapTracker(capacity: 512)
-    static var pendingGiftWrapIDs: Set<String> { pendingGiftWrapTracker.ids }
-    static var pendingGiftWrapOrder: [String] { pendingGiftWrapTracker.order }
-    static func registerPendingGiftWrap(id: String) {
+    private let pendingGiftWrapTracker = NostrPendingGiftWrapTracker(capacity: 512)
+    var pendingGiftWrapIDs: Set<String> { pendingGiftWrapTracker.ids }
+    var pendingGiftWrapOrder: [String] { pendingGiftWrapTracker.order }
+    func registerPendingGiftWrap(id: String) {
         pendingGiftWrapTracker.register(id: id)
     }
-    static func removePendingGiftWrap(id: String) -> Bool {
+    func removePendingGiftWrap(id: String) -> Bool {
         pendingGiftWrapTracker.remove(id: id)
     }
-    static func clearPendingGiftWraps() {
+    func clearPendingGiftWraps() {
         pendingGiftWrapTracker.clear()
     }
 
@@ -834,7 +835,7 @@ final class NostrRelayManager: ObservableObject {
         inboundEventLogCount = 0
         geohashByDerivedPubkeyHex.removeAll()
         derivedPubkeyInsertionOrder.removeAll()
-        Self.clearPendingGiftWraps()
+        clearPendingGiftWraps()
         confirmedSends.removeAll()
 
         messageQueue.removeAll()

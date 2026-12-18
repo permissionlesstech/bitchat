@@ -484,8 +484,8 @@ final class NetworkActivationServiceTests: XCTestCase {
         XCTAssertTrue(context.relayManager.confirmedSends.isEmpty)
         XCTAssertEqual(context.relayManager.debugMessageHandlerCount, 0)
         XCTAssertEqual(context.relayManager.debugSubscriptionRequestCount, 0)
-        XCTAssertFalse(context.session.connections.isEmpty)
-        XCTAssertTrue(context.session.connections.allSatisfy { $0.cancelCallCount >= 1 })
+        XCTAssertFalse(context.session.allConnections.isEmpty)
+        XCTAssertTrue(context.session.allConnections.allSatisfy { $0.cancelCallCount >= 1 })
 
         // Pre-wipe EOSE fallback and confirmed-send timeout timers must remain fenced.
         context.scheduler.runAll()
@@ -544,7 +544,7 @@ final class NetworkActivationServiceTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 20_000_000)
 
         XCTAssertEqual(eoseCount, 0)
-        XCTAssertTrue(context.session.connections.isEmpty)
+        XCTAssertTrue(context.session.allConnections.isEmpty)
     }
 
     private func makeServiceWithRealRelayManager(
@@ -562,9 +562,12 @@ final class NetworkActivationServiceTests: XCTestCase {
         let proxyController = MockNetworkActivationProxyController()
         let reachability = MockNetworkActivationReachability()
         let notificationCenter = NotificationCenter()
-        let session = PanicStopMockRelaySession()
-        let scheduler = PanicStopMockRelayScheduler()
-        let torWaiter = PanicStopMockTorWaiter(isReady: torIsReady)
+        let session = MockRelaySessionFactory()
+        let scheduler = MockRelayScheduler()
+        let torWaiter = MockTorWaiter(isReady: torIsReady)
+        torController.onShutdownCompletely = {
+            torWaiter.resolve(false)
+        }
 
         weak var weakService: NetworkActivationService?
         let relayManager = NostrRelayManager(
@@ -580,8 +583,8 @@ final class NetworkActivationServiceTests: XCTestCase {
                 torIsForeground: { true },
                 awaitTorReady: torWaiter.await(completion:),
                 makeSession: { session },
-                scheduleAfter: { _, action in
-                    scheduler.schedule(action)
+                scheduleAfter: { delay, action in
+                    scheduler.schedule(delay: delay, action: action)
                 },
                 now: { Date(timeIntervalSince1970: 1_700_000_000) },
                 jitterUnit: { 0.5 },
@@ -732,6 +735,7 @@ private final class MockNetworkActivationTorController: NetworkActivationTorCont
     private(set) var autoStartAllowedValues: [Bool] = []
     private(set) var startIfNeededCallCount = 0
     private(set) var shutdownCompletelyCallCount = 0
+    var onShutdownCompletely: (() -> Void)?
 
     func setAutoStartAllowed(_ allowed: Bool) {
         autoStartAllowedValues.append(allowed)
@@ -743,6 +747,7 @@ private final class MockNetworkActivationTorController: NetworkActivationTorCont
 
     func shutdownCompletely() {
         shutdownCompletelyCallCount += 1
+        onShutdownCompletely?()
     }
 }
 
@@ -789,101 +794,8 @@ private final class MockNetworkActivationProxyController: NetworkActivationProxy
 private struct RealRelayActivationTestContext {
     let service: NetworkActivationService
     let relayManager: NostrRelayManager
-    let session: PanicStopMockRelaySession
-    let scheduler: PanicStopMockRelayScheduler
-    let torWaiter: PanicStopMockTorWaiter
+    let session: MockRelaySessionFactory
+    let scheduler: MockRelayScheduler
+    let torWaiter: MockTorWaiter
     let cleanup: () -> Void
-}
-
-private final class PanicStopMockRelaySession: NostrRelaySessionProtocol, @unchecked Sendable {
-    private let lock = NSLock()
-    private var _connections: [PanicStopMockRelayConnection] = []
-
-    var connections: [PanicStopMockRelayConnection] {
-        lock.withLock { _connections }
-    }
-
-    func webSocketTask(with _: URL) -> NostrRelayConnectionProtocol {
-        let connection = PanicStopMockRelayConnection()
-        lock.withLock { _connections.append(connection) }
-        return connection
-    }
-}
-
-private final class PanicStopMockRelayConnection: NostrRelayConnectionProtocol, @unchecked Sendable {
-    private let lock = NSLock()
-    private var _cancelCallCount = 0
-
-    var cancelCallCount: Int {
-        lock.withLock { _cancelCallCount }
-    }
-
-    func resume() {}
-
-    func cancel(with _: URLSessionWebSocketTask.CloseCode, reason _: Data?) {
-        lock.withLock { _cancelCallCount += 1 }
-    }
-
-    func send(
-        _: URLSessionWebSocketTask.Message,
-        completionHandler: @escaping @Sendable (Error?) -> Void
-    ) {
-        completionHandler(nil)
-    }
-
-    func receive(
-        completionHandler _: @escaping @Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void
-    ) {}
-
-    func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void) {
-        pongReceiveHandler(nil)
-    }
-}
-
-private final class PanicStopMockRelayScheduler: @unchecked Sendable {
-    private let lock = NSLock()
-    private var actions: [@Sendable () -> Void] = []
-
-    func schedule(_ action: @escaping @Sendable () -> Void) {
-        lock.withLock { actions.append(action) }
-    }
-
-    func runAll() {
-        let pending: [@Sendable () -> Void] = lock.withLock {
-            let copy = actions
-            actions.removeAll()
-            return copy
-        }
-        pending.forEach { $0() }
-    }
-}
-
-private final class PanicStopMockTorWaiter: @unchecked Sendable {
-    private let lock = NSLock()
-    private var completions: [@MainActor @Sendable (Bool) -> Void] = []
-    private var _isReady: Bool
-
-    var isReady: Bool {
-        get { lock.withLock { _isReady } }
-        set { lock.withLock { _isReady = newValue } }
-    }
-
-    init(isReady: Bool) {
-        self._isReady = isReady
-    }
-
-    func await(completion: @escaping @MainActor @Sendable (Bool) -> Void) {
-        lock.withLock { completions.append(completion) }
-    }
-
-    @MainActor
-    func resolve(_ ready: Bool) {
-        let pending: [@MainActor @Sendable (Bool) -> Void] = lock.withLock {
-            _isReady = ready
-            let copy = completions
-            completions.removeAll()
-            return copy
-        }
-        pending.forEach { $0(ready) }
-    }
 }
