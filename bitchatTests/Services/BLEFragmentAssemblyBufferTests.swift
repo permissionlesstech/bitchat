@@ -81,6 +81,97 @@ struct BLEFragmentAssemblyBufferTests {
     }
 
     @Test
+    func evictionPrefersStalledAssemblyOverOlderActiveTransfer() throws {
+        let activeID = Data(repeating: 0x31, count: 8)
+        let stalledID = Data(repeating: 0x32, count: 8)
+        let newcomerID = Data(repeating: 0x33, count: 8)
+
+        // Count-cap pressure: active transfer started at t=0 and progressed at
+        // t=35; stalled stream started later at t=20 and never progressed.
+        var countBuffer = BLEFragmentAssemblyBuffer()
+        _ = countBuffer.append(
+            try makeFragmentHeader(fragmentID: activeID, index: 0, total: 3, originalType: MessageType.fileTransfer.rawValue, fragmentData: Data([0x01])),
+            maxInFlightAssemblies: 2,
+            now: Date(timeIntervalSince1970: 0)
+        )
+        _ = countBuffer.append(
+            try makeFragmentHeader(fragmentID: stalledID, index: 0, total: 2, fragmentData: Data([0xAA])),
+            maxInFlightAssemblies: 2,
+            now: Date(timeIntervalSince1970: 20)
+        )
+        _ = countBuffer.append(
+            try makeFragmentHeader(fragmentID: activeID, index: 1, total: 3, originalType: MessageType.fileTransfer.rawValue, fragmentData: Data([0x02])),
+            maxInFlightAssemblies: 2,
+            now: Date(timeIntervalSince1970: 35)
+        )
+        _ = countBuffer.append(
+            try makeFragmentHeader(fragmentID: newcomerID, index: 0, total: 2, fragmentData: Data([0xBB])),
+            maxInFlightAssemblies: 2,
+            now: Date(timeIntervalSince1970: 36)
+        )
+
+        if case let .complete(_, data, started) = countBuffer.append(
+            try makeFragmentHeader(fragmentID: activeID, index: 2, total: 3, originalType: MessageType.fileTransfer.rawValue, fragmentData: Data([0x03])),
+            maxInFlightAssemblies: 2,
+            now: Date(timeIntervalSince1970: 37)
+        ) {
+            #expect(!started)
+            #expect(data == Data([0x01, 0x02, 0x03]))
+        } else {
+            Issue.record("Expected active transfer to outlive younger stalled assembly under count cap")
+        }
+        if case let .stored(_, started) = countBuffer.append(
+            try makeFragmentHeader(fragmentID: stalledID, index: 1, total: 2, fragmentData: Data([0xAC])),
+            maxInFlightAssemblies: 2,
+            now: Date(timeIntervalSince1970: 38)
+        ) {
+            #expect(started)
+        } else {
+            Issue.record("Expected stalled assembly to have been evicted")
+        }
+
+        // Byte-cap pressure: same ordering protects the active transfer when
+        // `maxTotalBufferedBytes` evicts.
+        var byteBuffer = BLEFragmentAssemblyBuffer()
+        _ = byteBuffer.append(
+            try makeFragmentHeader(fragmentID: activeID, index: 0, total: 3, originalType: MessageType.fileTransfer.rawValue, fragmentData: Data(repeating: 0x01, count: 16)),
+            maxInFlightAssemblies: 8,
+            maxTotalBufferedBytes: 64,
+            now: Date(timeIntervalSince1970: 0)
+        )
+        _ = byteBuffer.append(
+            try makeFragmentHeader(fragmentID: stalledID, index: 0, total: 2, fragmentData: Data(repeating: 0xAA, count: 16)),
+            maxInFlightAssemblies: 8,
+            maxTotalBufferedBytes: 64,
+            now: Date(timeIntervalSince1970: 20)
+        )
+        _ = byteBuffer.append(
+            try makeFragmentHeader(fragmentID: activeID, index: 1, total: 3, originalType: MessageType.fileTransfer.rawValue, fragmentData: Data(repeating: 0x02, count: 16)),
+            maxInFlightAssemblies: 8,
+            maxTotalBufferedBytes: 64,
+            now: Date(timeIntervalSince1970: 35)
+        )
+        _ = byteBuffer.append(
+            try makeFragmentHeader(fragmentID: newcomerID, index: 0, total: 2, fragmentData: Data(repeating: 0xBB, count: 24)),
+            maxInFlightAssemblies: 8,
+            maxTotalBufferedBytes: 64,
+            now: Date(timeIntervalSince1970: 36)
+        )
+
+        if case let .complete(_, data, started) = byteBuffer.append(
+            try makeFragmentHeader(fragmentID: activeID, index: 2, total: 3, originalType: MessageType.fileTransfer.rawValue, fragmentData: Data(repeating: 0x03, count: 16)),
+            maxInFlightAssemblies: 8,
+            maxTotalBufferedBytes: 64,
+            now: Date(timeIntervalSince1970: 37)
+        ) {
+            #expect(!started)
+            #expect(data.count == 48)
+        } else {
+            Issue.record("Expected active transfer to outlive younger stalled assembly under byte cap")
+        }
+    }
+
+    @Test
     func oversizedFirstFragmentDoesNotEvictAnotherAssembly() throws {
         var buffer = BLEFragmentAssemblyBuffer()
         let keptID = Data(repeating: 0x21, count: 8)
@@ -90,7 +181,7 @@ struct BLEFragmentAssemblyBufferTests {
         let oversized = try makeFragmentHeader(
             fragmentID: Data(repeating: 0x22, count: 8),
             index: 0,
-            total: 1,
+            total: 2,
             fragmentData: Data(repeating: 0x02, count: limit + 1)
         )
         guard case .oversized = buffer.append(oversized, maxInFlightAssemblies: 1) else {
@@ -325,25 +416,68 @@ struct BLEFragmentAssemblyBufferTests {
     func removeExpiredKeepsAnAssemblyThatIsStillReceivingFragments() throws {
         var buffer = BLEFragmentAssemblyBuffer()
         let fragmentID = Data(repeating: 0x16, count: 8)
-        let first = try #require(BLEFragmentHeader(packet: makeFragmentPacket(
+        let first = try makeFragmentHeader(
             fragmentID: fragmentID,
             index: 0,
             total: 3,
             originalType: MessageType.fileTransfer.rawValue,
             fragmentData: Data([0x01])
-        )))
-        let second = try #require(BLEFragmentHeader(packet: makeFragmentPacket(
+        )
+        let second = try makeFragmentHeader(
             fragmentID: fragmentID,
             index: 1,
             total: 3,
             originalType: MessageType.fileTransfer.rawValue,
             fragmentData: Data([0x02])
-        )))
+        )
 
         _ = buffer.append(first, maxInFlightAssemblies: 8, now: Date(timeIntervalSince1970: 0))
         _ = buffer.append(second, maxInFlightAssemblies: 8, now: Date(timeIntervalSince1970: 40))
         #expect(buffer.removeExpired(before: Date(timeIntervalSince1970: 30)) == 0)
         #expect(buffer.removeExpired(before: Date(timeIntervalSince1970: 41)) == 1)
+    }
+
+    @Test
+    func removeExpiredDropsTrickledAssemblyPastMaxLifetime() throws {
+        var buffer = BLEFragmentAssemblyBuffer()
+        let fragmentID = Data(repeating: 0x17, count: 8)
+
+        _ = buffer.append(
+            try makeFragmentHeader(fragmentID: fragmentID, index: 0, total: 100, originalType: MessageType.fileTransfer.rawValue, fragmentData: Data([0x01, 0x02])),
+            maxInFlightAssemblies: 8,
+            now: Date(timeIntervalSince1970: 0)
+        )
+        _ = buffer.append(
+            try makeFragmentHeader(fragmentID: fragmentID, index: 1, total: 100, originalType: MessageType.fileTransfer.rawValue, fragmentData: Data([0x03, 0x04])),
+            maxInFlightAssemblies: 8,
+            now: Date(timeIntervalSince1970: 295)
+        )
+
+        // Within both the 30s idle window and 300s max-lifetime window at t=300.
+        #expect(buffer.removeExpired(
+            before: Date(timeIntervalSince1970: 270),
+            startedBefore: Date(timeIntervalSince1970: 0)
+        ) == 0)
+        #expect(buffer.totalBufferedBytes == 4)
+
+        // Another trickled chunk at t=305 refreshes `lastFragmentAt`, yet once
+        // `startedBefore` advances past `timestamp` (0 < 6) the assembly expires.
+        _ = buffer.append(
+            try makeFragmentHeader(fragmentID: fragmentID, index: 2, total: 100, originalType: MessageType.fileTransfer.rawValue, fragmentData: Data([0x05])),
+            maxInFlightAssemblies: 8,
+            now: Date(timeIntervalSince1970: 305)
+        )
+        #expect(buffer.removeExpired(
+            before: Date(timeIntervalSince1970: 280),
+            startedBefore: Date(timeIntervalSince1970: 6)
+        ) == 1)
+        #expect(buffer.isEmpty)
+        #expect(buffer.totalBufferedBytes == 0)
+        #expect(buffer.stalledBroadcastFragmentIDs(
+            stalledAfter: 5,
+            retryAfter: 10,
+            now: Date(timeIntervalSince1970: 320)
+        ).isEmpty)
     }
 
     @Test
