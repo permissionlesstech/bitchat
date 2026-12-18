@@ -59,9 +59,9 @@ struct QuickJoinRegionsTests {
             ("id_ID", "Asia/Jakarta", "ID", "qq"),
             ("id_ID", "Asia/Makassar", "ID", "qx"),
             ("id_ID", "Asia/Jayapura", "ID", "rp"),
-            // China keeps nationwide Asia/Shanghai on default "wx" while refining Urumqi
+            // China keeps one cell, "wx", for every timezone
             ("zh_CN", "Asia/Shanghai", "CN", "wx"),
-            ("zh_CN", "Asia/Urumqi", "CN", "tz"),
+            ("zh_CN", "Asia/Urumqi", "CN", "wx"),
             // Island/western timezone splits
             ("es_ES", "Europe/Madrid", "ES", "ez"),
             ("es_ES", "Atlantic/Canary", "ES", "es"),
