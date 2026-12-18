@@ -33,7 +33,7 @@ protocol ChatOutgoingContext: ChatIdentityContext {
 
     // MARK: Outbound routing
     func sendMeshMessage(_ content: String, mentions: [String], messageID: String, timestamp: Date)
-    func sendGeohash(context: ChatViewModel.GeoOutgoingContext)
+    func sendGeohash(context: ChatViewModel.GeoOutgoingContext) -> Bool
     /// Ships the bridged (rendezvous) copy of a just-sent public mesh
     /// message; no-op when the bridge is off or the send is nearby-only.
     /// Takes the origin coordinates (sender + wire timestamp) — the bridge
@@ -174,6 +174,18 @@ private extension ChatOutgoingCoordinator {
             return false
         }
 
+        guard context.sendGeohash(context: (
+            channel: channel,
+            event: event,
+            identity: identity,
+            teleported: teleported
+        )) else {
+            context.addSystemMessage(
+                String(localized: "system.location.send_failed", comment: "System message when a location channel send fails")
+            )
+            return false
+        }
+
         let displaySender = context.nickname + "#" + String(identity.publicKeyHex.suffix(4))
         let senderPeerID = PeerID(nostr: identity.publicKeyHex)
         let message = BitchatMessage(
@@ -189,13 +201,6 @@ private extension ChatOutgoingCoordinator {
         context.appendPublicMessage(message, to: ConversationID(channelID: .location(channel)))
         let contentKey = context.normalizedContentKey(message.content)
         context.recordContentKey(contentKey, timestamp: message.timestamp)
-
-        context.sendGeohash(context: (
-            channel: channel,
-            event: event,
-            identity: identity,
-            teleported: teleported
-        ))
         return true
     }
 

@@ -623,6 +623,7 @@ struct HistoryUnreadAndCommandFixTests {
     @Test("M12: Async /pay <amount> snapshots origin public channel so switching to another channel or DM mid-split never misroutes token")
     func asyncPayAmountSnapshotsOriginChannelAcrossChatSwitches() async throws {
         let (vm, transport, _, _, historyURL, defaults, suiteName) = makeIsolatedEnvironment()
+        let gateway = RecordingGeohashGateway(for: vm)
         defer {
             try? FileManager.default.removeItem(at: historyURL.deletingLastPathComponent())
             defaults.removePersistentDomain(forName: suiteName)
@@ -672,6 +673,10 @@ struct HistoryUnreadAndCommandFixTests {
         }, timeout: TestConstants.settleTimeout))
 
         // Must NOT have leaked into the newly opened private DM or the newly selected geohash channel!
+        #expect(gateway.uplinks.map(\.geohash) == [originGeo.geohash])
+        let outbound = try #require(gateway.uplinks.first?.event)
+        #expect(outbound.tags.contains(["g", originGeo.geohash]))
+        #expect(outbound.content == mintedToken)
         #expect(vm.conversations.conversationsByID[.directPeer(privatePeer)]?.messages.contains(where: { $0.content == mintedToken }) != true)
         #expect(vm.conversations.conversationsByID[otherConvID]?.messages.contains(where: { $0.content == mintedToken }) != true)
         #expect(transport.sentPrivateMessages.isEmpty)

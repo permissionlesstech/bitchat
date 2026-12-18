@@ -77,7 +77,7 @@ protocol CommandContextProvider: AnyObject {
     func clearCurrentPublicTimeline()
     /// Empties the peer's chat (single-writer store intent for `/clear`).
     func clearPrivateChat(_ peerID: PeerID)
-    func sendPublicRaw(_ content: String)
+    func sendPublicRaw(_ content: String) -> Bool
     /// Sends a normal public message (with local echo) to the active channel.
     func sendPublicMessage(_ content: String)
     /// Sends a normal public message (with local echo) to a specific captured channel.
@@ -383,7 +383,9 @@ final class CommandProcessor {
 
         let emoteContent = "* \(emoji) \(myNickname) \(action) \(nickname)\(suffix) *"
         // In public chat: send to active public channel (mesh or geohash)
-        contextProvider?.sendPublicRaw(emoteContent)
+        guard contextProvider?.sendPublicRaw(emoteContent) == true else {
+            return .error(message: String(localized: "system.location.send_failed", comment: "System message when a location channel send fails"))
+        }
         let publicEcho = "\(emoji) \(myNickname) \(action) \(nickname)\(suffix)"
         contextProvider?.addPublicSystemMessage(publicEcho)
 
@@ -897,6 +899,18 @@ extension ChatViewModel {
                     nickname: nickname,
                     teleported: teleported
                 )
+                guard sendGeohash(context: (
+                    channel: geoChannel,
+                    event: event,
+                    identity: identity,
+                    teleported: teleported
+                )) else {
+                    addPublicSystemMessage(
+                        String(localized: "system.location.send_failed", comment: "System message when a location channel send fails"),
+                        to: .location(geoChannel)
+                    )
+                    return
+                }
                 let displaySender = nickname + "#" + String(identity.publicKeyHex.suffix(4))
                 let senderPeerID = PeerID(nostr: identity.publicKeyHex)
                 let message = BitchatMessage(
@@ -911,12 +925,6 @@ extension ChatViewModel {
                 appendPublicMessage(message, to: ConversationID(channelID: .location(geoChannel)))
                 let contentKey = normalizedContentKey(message.content)
                 recordContentKey(contentKey, timestamp: message.timestamp)
-                sendGeohash(context: (
-                    channel: geoChannel,
-                    event: event,
-                    identity: identity,
-                    teleported: teleported
-                ))
             } catch {
                 SecureLogger.error("❌ Failed to prepare geohash message: \(error)", category: .session)
                 addPublicSystemMessage(

@@ -161,7 +161,7 @@ struct PlaceFeedManagerTests {
             relayLookup: { _, _ in ["wss://relay.one"] },
             subscribe: { _, _, _, onEvent, _ in handler = onEvent },
             unsubscribe: { _ in },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in try NostrIdentity.generate() },
             now: { now }
         )
@@ -217,7 +217,10 @@ struct PlaceFeedManagerTests {
             relayLookup: { _, _ in ["wss://relay.one"] },
             subscribe: { _, _, _, onEvent, _ in handler = onEvent },
             unsubscribe: { _ in },
-            sendEvent: { event, _ in sentEvents.append(event) },
+            sendEvent: { event, _ in
+                sentEvents.append(event)
+                return .submitted
+            },
             deriveIdentity: { _ in me },
             now: { now }
         )
@@ -299,7 +302,10 @@ struct PlaceFeedManagerTests {
             relayLookup: { _, _ in ["wss://relay.one"] },
             subscribe: { _, _, _, onEvent, _ in handler = onEvent },
             unsubscribe: { _ in },
-            sendEvent: { event, _ in sentEvents.append(event) },
+            sendEvent: { event, _ in
+                sentEvents.append(event)
+                return .submitted
+            },
             deriveIdentity: { _ in me },
             now: { now }
         )
@@ -353,7 +359,10 @@ struct PlaceFeedManagerTests {
             relayLookup: { _, _ in ["wss://relay.one"] },
             subscribe: { _, _, _, onEvent, _ in handler = onEvent },
             unsubscribe: { _ in },
-            sendEvent: { event, _ in sentEvents.append(event) },
+            sendEvent: { event, _ in
+                sentEvents.append(event)
+                return .submitted
+            },
             deriveIdentity: { _ in me },
             now: { currentNow }
         )
@@ -476,7 +485,7 @@ struct PlaceFeedManagerTests {
             relayLookup: { _, _ in ["wss://relay.one"] },
             subscribe: { _, _, _, _, onEOSE in onEOSE?() },
             unsubscribe: { _ in },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in try NostrIdentity.generate() },
             now: { now }
         )

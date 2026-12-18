@@ -229,6 +229,28 @@ struct CommandProcessorTests {
     }
 
     @MainActor
+    @Test func publicActionDoesNotEchoWhenNoGeoRouteAcceptsIt() async {
+        let context = MockCommandContextProvider(nickname: "me")
+        context.nicknameToPeerID["bob"] = PeerID(str: "abcd1234abcd1234")
+        context.acceptsPublicRaw = false
+        let processor = CommandProcessor(
+            contextProvider: context,
+            meshService: MockTransport(),
+            identityManager: MockIdentityManager(MockKeychain())
+        )
+        let channel = GeohashChannel(level: .city, geohash: "u4pru")
+        let result = await withSelectedChannel(.location(channel), context: context) {
+            processor.process("/hug @bob")
+        }
+        guard case .error = result else {
+            Issue.record("Expected a visible send failure")
+            return
+        }
+        #expect(context.sentPublicRawMessages.count == 1)
+        #expect(context.publicSystemMessages.isEmpty)
+    }
+
+    @MainActor
     @Test func blockWithoutArgsListsMeshAndGeohashBlocks() async {
         let identityManager = MockIdentityManager(MockKeychain())
         let context = MockCommandContextProvider()
@@ -1634,8 +1656,10 @@ private final class MockCommandContextProvider: CommandContextProvider {
         privateChats[peerID] = []
     }
 
-    func sendPublicRaw(_ content: String) {
+    var acceptsPublicRaw = true
+    func sendPublicRaw(_ content: String) -> Bool {
         sentPublicRawMessages.append(content)
+        return acceptsPublicRaw
     }
 
     private(set) var sentPublicMessages: [String] = []

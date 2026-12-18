@@ -382,7 +382,10 @@ private final class BridgeFixture {
             relayLookup: { _, _ in ["wss://relay.one"] },
             subscribe: { _, _, _, handler, _ in log.handler = handler },
             unsubscribe: { _ in },
-            sendEvent: { event, _ in log.sent.append(event) },
+            sendEvent: { event, _ in
+                log.sent.append(event)
+                return .submitted
+            },
             deriveIdentity: { _ in identity },
             now: { baseDate.addingTimeInterval(120) }
         )

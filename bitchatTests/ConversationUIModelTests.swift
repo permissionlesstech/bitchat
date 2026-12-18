@@ -488,6 +488,7 @@ struct ConversationUIModelTests {
     @Test @MainActor
     func myGeochatPublicSendIsMine() async throws {
         let (viewModel, _) = makeChatViewModel(nickname: "alice")
+        let gateway = RecordingGeohashGateway(for: viewModel)
         let uiModel = makeUIModel(for: viewModel)
         #expect(await Self.switchAndSettle(to: Self.locationChannel, in: viewModel, uiModel: uiModel))
         let myHex = try Self.myGeoHex(viewModel)
@@ -500,6 +501,8 @@ struct ConversationUIModelTests {
             timeout: TestConstants.settleTimeout
         ))
         let sent = try #require(Self.publicRow("hello geohash", in: Self.locationChannel, of: viewModel))
+        #expect(gateway.uplinks.map(\.geohash) == [Self.geohash])
+        #expect(gateway.uplinks.first?.event.pubkey == myHex)
         #expect(sent.senderPeerID == PeerID(nostr: myHex))
         #expect(uiModel.isSentByCurrentUser(sent))
     }

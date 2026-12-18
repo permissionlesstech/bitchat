@@ -395,10 +395,10 @@ final class NostrRelayManagerTests: XCTestCase {
                 )
             },
             unsubscribe: { context.manager.unsubscribe(id: $0) },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in try NostrIdentity.generate() },
             now: { context.clock.now },
-            anyRelayConnected: { context.manager.isAnyRelayConnected(among: $0) }
+            anyRelayConnected: { context.manager.isAnyRelayConnected(among: $0, isolationContext: .nostrGeo($1)) }
         )
 
         let notesManager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
@@ -416,6 +416,19 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(notesManager.initialLoadComplete)
         XCTAssertEqual(notesManager.state, .connecting)
         XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 0)
+    }
+
+    func test_sendEvent_reportsLocalAdmissionForFilteredAndOfflineTargets() throws {
+        let manager = makeContext(permission: .denied, userTorEnabled: true, torEnforced: true, torIsReady: false).manager
+        let event = try makeSignedEvent(content: "queued")
+        let targets = ["wss://geo-offline.example"]
+        XCTAssertEqual(manager.sendEvent(event, to: []), .rejected)
+        XCTAssertEqual(manager.sendEvent(event, to: ["invalid"]), .rejected)
+        XCTAssertEqual(manager.sendEvent(event, to: targets, requiresLocationAuthorization: true), .rejected)
+        XCTAssertEqual(manager.sendEvent(event, to: targets, queueIfDisconnected: false), .rejected)
+        XCTAssertEqual(manager.debugPendingMessageQueueCount, 0)
+        XCTAssertEqual(manager.sendEvent(event, to: targets), .queued)
+        XCTAssertEqual(manager.debugPendingMessageQueueCount, 1)
     }
 
     func test_sendEvent_survivesFailedTorWaitAndSendsWhenTorRecovers() async throws {

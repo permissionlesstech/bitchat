@@ -14,7 +14,7 @@ struct LocationNotesManagerTests {
                 subscribeCalled = true
             },
             unsubscribe: { _ in },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in try NostrIdentity.generate() },
             now: { Date() }
         )
@@ -38,7 +38,7 @@ struct LocationNotesManagerTests {
                 subscribeCount += 1
             },
             unsubscribe: { _ in },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in try NostrIdentity.generate() },
             now: { Date() },
             relayDirectoryUpdates: directorySubject.eraseToAnyPublisher()
@@ -69,7 +69,10 @@ struct LocationNotesManagerTests {
             relayLookup: { _, _ in [] },
             subscribe: { _, _, _, _, _ in },
             unsubscribe: { _ in },
-            sendEvent: { _, _ in sendCalled = true },
+            sendEvent: { _, _ in
+                sendCalled = true
+                return .submitted
+            },
             deriveIdentity: { _ in try NostrIdentity.generate() },
             now: { Date() }
         )
@@ -96,7 +99,7 @@ struct LocationNotesManagerTests {
                 storedEOSE = eose
             },
             unsubscribe: { _ in },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in throw TestError.shouldNotDerive },
             now: { Date() }
         )
@@ -134,7 +137,7 @@ struct LocationNotesManagerTests {
             unsubscribe: { id in
                 unsubscribedIDs.append(id)
             },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in try NostrIdentity.generate() },
             now: { Date() }
         )
@@ -159,6 +162,7 @@ struct LocationNotesManagerTests {
             unsubscribe: { _ in },
             sendEvent: { event, _ in
                 sentEvents.append(event)
+                return .submitted
             },
             deriveIdentity: { _ in identity },
             now: { Date(timeIntervalSince1970: 123_456) }
@@ -180,7 +184,7 @@ struct LocationNotesManagerTests {
             relayLookup: { _, _ in ["wss://relay.one"] },
             subscribe: { _, _, _, _, _ in },
             unsubscribe: { _ in },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in throw TestError.shouldNotDerive },
             now: { Date() }
         )
@@ -205,7 +209,7 @@ struct LocationNotesManagerTests {
                 storedHandler = handler
             },
             unsubscribe: { _ in },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in throw TestError.shouldNotDerive },
             now: { now }
         )
@@ -246,7 +250,7 @@ struct LocationNotesManagerTests {
                 storedHandler = handler
             },
             unsubscribe: { _ in },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in throw TestError.shouldNotDerive },
             now: { currentNow }
         )
@@ -360,7 +364,7 @@ struct LocationNotesManagerTests {
                 storedHandler = handler
             },
             unsubscribe: { _ in },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in throw TestError.shouldNotDerive },
             now: { currentNow }
         )
@@ -416,7 +420,7 @@ struct LocationNotesManagerTests {
                 storedHandler = handler
             },
             unsubscribe: { _ in },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in throw TestError.shouldNotDerive },
             now: { currentNow }
         )
@@ -446,11 +450,11 @@ struct LocationNotesManagerTests {
             relayLookup: { _, _ in ["wss://relay.one"] },
             subscribe: { _, _, _, _, eose in storedEOSE = eose },
             unsubscribe: { _ in },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in throw TestError.shouldNotDerive },
             now: { Date() }
         )
-        deps.anyRelayConnected = { _ in false }
+        deps.anyRelayConnected = { _, _ in false }
 
         let manager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
         storedEOSE?()
@@ -466,11 +470,11 @@ struct LocationNotesManagerTests {
             relayLookup: { _, _ in ["wss://relay.one"] },
             subscribe: { _, _, _, _, eose in storedEOSE = eose },
             unsubscribe: { _ in },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in throw TestError.shouldNotDerive },
             now: { Date() }
         )
-        deps.anyRelayConnected = { _ in true }
+        deps.anyRelayConnected = { _, _ in true }
 
         let manager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
         storedEOSE?()
@@ -490,11 +494,11 @@ struct LocationNotesManagerTests {
                 storedEOSE = eose
             },
             unsubscribe: { _ in },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in throw TestError.shouldNotDerive },
             now: { Date() }
         )
-        deps.anyRelayConnected = { _ in relayUp }
+        deps.anyRelayConnected = { _, _ in relayUp }
 
         let manager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
         #expect(subscribeCount == 1)
@@ -524,11 +528,11 @@ struct LocationNotesManagerTests {
                 storedEOSE = eose
             },
             unsubscribe: { _ in },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in throw TestError.shouldNotDerive },
             now: { Date() }
         )
-        deps.anyRelayConnected = { _ in false }
+        deps.anyRelayConnected = { _, _ in false }
         deps.networkBecameAvailable = { networkAvailable.eraseToAnyPublisher() }
 
         let manager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
@@ -549,7 +553,7 @@ struct LocationNotesManagerTests {
             relayLookup: { _, _ in ["wss://relay.one"] },
             subscribe: { _, _, _, handler, _ in storedHandler = handler },
             unsubscribe: { _ in },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in throw TestError.shouldNotDerive },
             now: { now }
         )
@@ -600,7 +604,7 @@ struct LocationNotesManagerTests {
             relayLookup: { _, _ in ["wss://relay.one"] },
             subscribe: { _, _, _, handler, _ in storedHandler = handler },
             unsubscribe: { _ in },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in throw TestError.shouldNotDerive },
             now: { now }
         )
@@ -654,7 +658,10 @@ struct LocationNotesManagerTests {
             relayLookup: { _, _ in ["wss://relay.one"] },
             subscribe: { _, _, _, handler, _ in storedHandler = handler },
             unsubscribe: { _ in },
-            sendEvent: { event, _ in sentEvents.append(event) },
+            sendEvent: { event, _ in
+                sentEvents.append(event)
+                return .submitted
+            },
             deriveIdentity: { _ in try NostrIdentity.generate() },
             now: { Date(timeIntervalSince1970: 1_700_000_000) }
         )
@@ -693,11 +700,11 @@ struct LocationNotesManagerTests {
                 if let eose { eoses.append(eose) }
             },
             unsubscribe: { _ in },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in throw TestError.shouldNotDerive },
             now: { Date(timeIntervalSince1970: 1_700_000_000) }
         )
-        deps.anyRelayConnected = { _ in false }
+        deps.anyRelayConnected = { _, _ in false }
 
         let manager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
         manager.refresh()
@@ -729,7 +736,10 @@ struct LocationNotesManagerTests {
             relayLookup: { _, _ in ["wss://relay.one"] },
             subscribe: { _, _, _, _, _ in },
             unsubscribe: { _ in },
-            sendEvent: { _, _ in sendCalled = true },
+            sendEvent: { _, _ in
+                sendCalled = true
+                return .submitted
+            },
             deriveIdentity: { _ in try NostrIdentity.generate() },
             now: { Date(timeIntervalSince1970: 1_700_000_000) }
         )
@@ -750,7 +760,7 @@ struct LocationNotesManagerTests {
             relayLookup: { _, _ in ["wss://relay.one"] },
             subscribe: { _, _, _, _, _ in subscribeCount += 1 },
             unsubscribe: { _ in unsubscribeCount += 1 },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in throw TestError.shouldNotDerive },
             now: { Date(timeIntervalSince1970: 1_700_000_000) }
         )
@@ -785,7 +795,7 @@ struct LocationNotesManagerTests {
             relayLookup: { _, _ in ["wss://relay.one"] },
             subscribe: { _, _, _, _, _ in subscribeCount += 1 },
             unsubscribe: { _ in unsubscribeCount += 1 },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in throw TestError.shouldNotDerive },
             now: { Date(timeIntervalSince1970: 1_700_000_000) }
         )
@@ -813,7 +823,7 @@ struct LocationNotesManagerTests {
             relayLookup: { _, _ in ["wss://relay.one"] },
             subscribe: { _, _, _, handler, _ in storedHandler = handler },
             unsubscribe: { _ in },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in throw TestError.shouldNotDerive },
             now: { Date(timeIntervalSince1970: 1_700_000_000) }
         )
@@ -848,7 +858,7 @@ struct LocationNotesManagerTests {
             relayLookup: { _, _ in ["wss://relay.one"] },
             subscribe: { _, _, _, handler, _ in storedHandler = handler },
             unsubscribe: { _ in },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in throw TestError.shouldNotDerive },
             now: { now }
         )
@@ -893,7 +903,10 @@ struct LocationNotesManagerTests {
             relayLookup: { _, _ in ["wss://relay.one"] },
             subscribe: { _, _, _, handler, _ in storedHandler = handler },
             unsubscribe: { _ in },
-            sendEvent: { event, _ in sentEvents.append(event) },
+            sendEvent: { event, _ in
+                sentEvents.append(event)
+                return .submitted
+            },
             deriveIdentity: { _ in ownIdentity },
             now: { now }
         )
@@ -990,7 +1003,7 @@ struct LocationNotesManagerTests {
             relayLookup: { _, _ in ["wss://relay.one"] },
             subscribe: { _, _, _, handler, _ in storedHandler = handler },
             unsubscribe: { _ in },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in ownIdentity },
             now: { now }
         )
@@ -1060,7 +1073,7 @@ struct LocationNotesManagerTests {
             relayLookup: { _, _ in ["wss://relay.geo"] },
             subscribe: { _, _, _, _, _ in subscribeCount += 1 },
             unsubscribe: { _ in unsubscribeCount += 1 },
-            sendEvent: { _, _ in },
+            sendEvent: { _, _ in .submitted },
             deriveIdentity: { _ in throw TestError.shouldNotDerive },
             now: { Date() }
         )

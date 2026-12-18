@@ -31,7 +31,7 @@ extension ChatViewModel {
     }
 
     @MainActor
-    func sendGeohash(context: GeoOutgoingContext) {
+    func sendGeohash(context: GeoOutgoingContext) -> Bool {
         nostrCoordinator.subscriptions.sendGeohash(context: context)
     }
 

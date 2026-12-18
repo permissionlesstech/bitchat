@@ -360,8 +360,9 @@ final class GatewayService: ObservableObject {
 
     // MARK: - Uplink (sender role: mesh-only peer with no relays)
 
-    /// Hands a locally signed event to a mesh gateway peer when we have no
-    /// working relay connection. Returns true when the event was sent.
+    /// The sender checks the exact relay URLs and geohash isolation context
+    /// before calling. A working DM socket or a different channel's connection
+    /// must not suppress this handoff. Returns true on local mesh admission.
     ///
     /// v1 is deliberately fire-and-forget: no gateway ack. A gateway can
     /// still drop the event (a v1.8.x gateway carries only kind 20000). When
@@ -376,7 +377,6 @@ final class GatewayService: ObservableObject {
     /// `GeohashSubscriptionManager.sendGeohash`); received carrier events
     /// never reach this path, and the mesh-carried guard below backstops it.
     func uplinkViaMesh(event: NostrEvent, geohash: String, mirrorToDefaultRelays: Bool = false) -> Bool {
-        if relaysConnected?() ?? true { return false }
         guard !relayEngine.meshBroadcastEventIDs.contains(event.id),
               !relayEngine.publishedEventIDs.contains(event.id) else {
             return false

@@ -514,23 +514,18 @@ struct GatewayServiceTests {
 
     // MARK: - Mesh-only sender uplink
 
-    @Test("uplinks via a mesh gateway only when relays are down and a gateway exists")
+    @Test("a mesh gateway handoff needs an available peer and accepts unrelated live relays")
     func uplinkViaMeshConditions() throws {
         let fixture = Fixture(enabled: false)
         let gatewayPeer = PeerID(str: "8877665544332211")
         let event = try makeEvent()
 
-        // Relays working: no mesh uplink.
+        // A live relay in another pool cannot deliver this event.
         fixture.relaysConnected = true
-        fixture.gatewayPeers = [gatewayPeer]
-        #expect(!fixture.service.uplinkViaMesh(event: event, geohash: Self.geohash))
-
-        // Relays down, no gateway around: no mesh uplink.
-        fixture.relaysConnected = false
         fixture.gatewayPeers = []
         #expect(!fixture.service.uplinkViaMesh(event: event, geohash: Self.geohash))
 
-        // Relays down and a gateway peer advertised: uplink goes out.
+        // Only the caller knows the target pool. Honor its fallback request.
         fixture.gatewayPeers = [gatewayPeer]
         #expect(fixture.service.uplinkViaMesh(event: event, geohash: Self.geohash))
         #expect(fixture.uplinkSends.count == 1)

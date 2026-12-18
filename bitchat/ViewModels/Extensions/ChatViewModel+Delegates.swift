@@ -505,7 +505,7 @@ extension ChatViewModel {
     // Send a public message without adding a local user echo.
     // Used for emotes where we want a local system-style confirmation instead.
     @MainActor
-    func sendPublicRaw(_ content: String) {
+    func sendPublicRaw(_ content: String) -> Bool {
         publicConversationCoordinator.sendPublicRaw(content)
     }
 
