@@ -336,8 +336,15 @@ extension BLEService {
                     self.fragmentAssemblyBuffer.append(header, maxInFlightAssemblies: self.maxInFlightAssemblies)
                 }
             },
-            isAcceptedIngressPayload: { [weak self] packet, validationPeerID in
-                self?.isAcceptedIngressPayload(packet, from: validationPeerID) ?? false
+            isAcceptedIngressPayload: { [weak self] packet, validationPeerID, assemblyStartedAt in
+                guard let self else { return false }
+                let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+                let validationNowMs = BLEFragmentHandler.effectiveValidationNowMs(
+                    for: packet,
+                    assemblyStartedAt: assemblyStartedAt,
+                    nowMs: nowMs
+                )
+                return self.isAcceptedIngressPayload(packet, from: validationPeerID, nowMs: validationNowMs)
             },
             processReassembledPacket: { [weak self] packet, peerID in
                 self?.handleReceivedPacket(
@@ -345,6 +352,9 @@ extension BLEService {
                     from: peerID,
                     isReassembledFromFragments: true
                 )
+            },
+            purgeCorruptedBroadcastStream: { [weak self] key in
+                self?.gossipSyncManager?.removeFragments(forKey: key)
             }
         )
     }
