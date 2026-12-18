@@ -184,6 +184,20 @@ final class GeohashSubscriptionManager {
         self.dependencies = dependencies
     }
 
+    /// Drops all session geohash/sampling state and in-flight NIP-17 relay-list
+    /// publication state on panic wipe so dropped relay completions cannot leave
+    /// post-wipe publishing wedged or resurrect pre-wipe sampled geohashes.
+    @MainActor
+    func resetForPanic() {
+        dmRelayListInputsObserver?.cancel()
+        dmRelayListInputsObserver = nil
+        dmRelayListPublisher.resetForPanic()
+        gatewayNoticeGeohashes.removeAll()
+        replayingGeoSubscriptionID = nil
+        desiredSamplingGeohashes.removeAll()
+        presence.clearGeoSamplingEventDedup()
+    }
+
     @MainActor
     private func relayManager(for context: any GeohashSubscriptionContext) -> NostrRelayManager {
         context.nostrRelayManager ?? dependencies.defaultRelayManager()
@@ -800,6 +814,11 @@ final class DMRelayListPublisher {
         resetGeneration &+= 1
         digestInFlight = nil
         defaults.removeObject(forKey: Self.digestKey)
+    }
+
+    @MainActor
+    func resetForPanic() {
+        reset()
     }
 
     /// `send` reports whether at least one relay accepted the event (NIP-01 `OK`).

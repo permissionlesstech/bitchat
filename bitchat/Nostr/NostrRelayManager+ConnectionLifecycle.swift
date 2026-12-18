@@ -549,12 +549,15 @@ extension NostrRelayManager {
             subscriptions[poolKey, default: []].insert(id)
             pendingSubscriptions[poolKey]?.removeValue(forKey: id)
             markEOSESubscribed(id: id, poolKey: poolKey)
+            let sendGeneration = connectionGeneration
             connection.send(.string(messageString)) { [weak self, weak connection] error in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
+                Task { @MainActor [weak self, weak connection] in
+                    guard let self,
+                          self.connectionGeneration == sendGeneration,
+                          let connection,
+                          self.connections[poolKey] === connection else { return }
                     if let error = error {
                         SecureLogger.error("❌ Failed to send pending subscription to \(poolKey.pipelineKey): \(error)", category: .nostr)
-                        guard let connection, self.connections[poolKey] === connection else { return }
                         self.subscriptions[poolKey]?.remove(id)
                         if self.subscriptionRequestState[id]?.isolationContext == poolKey.context {
                             self.queuePendingSubscription(id: id, messageString: messageString, for: poolKey)
@@ -569,8 +572,7 @@ extension NostrRelayManager {
                                 self.eoseTrackers[id] = tracker
                             }
                         }
-                    } else if let connection, self.connections[poolKey] === connection,
-                              self.subscriptionRequestState[id]?.isolationContext == poolKey.context {
+                    } else if self.subscriptionRequestState[id]?.isolationContext == poolKey.context {
                         self.eoseTrackers[id]?.hasSentREQ = true
                     }
                 }
@@ -601,13 +603,27 @@ extension NostrRelayManager {
         }
     }
 
-    func deliverVerifiedInboundEvents(_ batch: [(subId: String, event: NostrEvent)], from poolKey: RelayPoolKey) {
+    func deliverVerifiedInboundEvents(
+        _ batch: [(subId: String, event: NostrEvent, expectedResetEpoch: UInt64)],
+        from poolKey: RelayPoolKey
+    ) {
         for item in batch {
-            deliverVerifiedInboundEvent(subscriptionID: item.subId, event: item.event, from: poolKey)
+            deliverVerifiedInboundEvent(
+                subscriptionID: item.subId,
+                event: item.event,
+                from: poolKey,
+                expectedResetEpoch: item.expectedResetEpoch
+            )
         }
     }
 
-    func deliverVerifiedInboundEvent(subscriptionID subId: String, event: NostrEvent, from poolKey: RelayPoolKey) {
+    func deliverVerifiedInboundEvent(
+        subscriptionID subId: String,
+        event: NostrEvent,
+        from poolKey: RelayPoolKey,
+        expectedResetEpoch: UInt64
+    ) {
+        guard inboundRouter.currentResetEpoch() == expectedResetEpoch else { return }
         if let expectedContext = subscriptionRequestState[subId]?.isolationContext,
            expectedContext != poolKey.context {
             SecureLogger.warning(
@@ -629,7 +645,12 @@ extension NostrRelayManager {
         }
     }
 
-    func handleParsedMessage(_ parsed: ParsedInbound, from poolKey: RelayPoolKey) {
+    func handleParsedMessage(
+        _ parsed: ParsedInbound,
+        from poolKey: RelayPoolKey,
+        expectedResetEpoch: UInt64
+    ) {
+        guard inboundRouter.currentResetEpoch() == expectedResetEpoch else { return }
         switch parsed {
         case .event:
             assertionFailure("inbound EVENT bypassed the verified pipeline")
@@ -695,14 +716,19 @@ extension NostrRelayManager {
     ) {
         SecureLogger.debug("📤 Send kind=\(event.kind) id=\(event.id.prefix(16))… relay=\(poolKey.pipelineKey)", category: .nostr)
 
-        connection.send(.string(encodedMessage)) { [weak self] error in
-            Task { @MainActor [weak self] in
+        let sendGeneration = connectionGeneration
+        connection.send(.string(encodedMessage)) { [weak self, weak connection] error in
+            Task { @MainActor [weak self, weak connection] in
+                guard let self,
+                      self.connectionGeneration == sendGeneration,
+                      let connection,
+                      self.connections[poolKey] === connection else { return }
                 if let error = error {
                     SecureLogger.error("❌ Failed to send event to \(poolKey.pipelineKey): \(error)", category: .nostr)
                     completion?(false)
                 } else {
-                    if let index = self?.relayIndexByKey[poolKey] {
-                        self?.relayStates[index].messagesSent += 1
+                    if let index = self.relayIndexByKey[poolKey] {
+                        self.relayStates[index].messagesSent += 1
                     }
                     completion?(true)
                 }

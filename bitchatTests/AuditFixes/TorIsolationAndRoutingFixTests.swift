@@ -1036,6 +1036,44 @@ struct TorIsolationAndRoutingFixTests {
         #expect(torSession.activeGeohashContextCount == 0)
         #expect(torSession.cachedGeohashSessionCount == 0)
     }
+
+    @Test("GeohashSubscriptionManager.resetForPanic clears desired sampling geohashes and in-flight DM relay list state")
+    @MainActor
+    func geohashSubscriptionManagerResetForPanicClearsSamplingAndRelayListState() throws {
+        let sharedRelay = "wss://relay.primal.net"
+        let harness = ContextAwareRelayHarness(customRelays: [])
+        let geoContext = MinimalGeohashContext(relayManager: harness.manager)
+        let sampledIdentity = try NostrIdentity.generate()
+        geoContext.identitiesByGeohash["u4pruy"] = sampledIdentity
+        let presence = GeoPresenceTracker(context: geoContext)
+        let inbound = NostrInboundPipeline(context: geoContext, presence: presence)
+        let subscriptionManager = GeohashSubscriptionManager(
+            context: geoContext,
+            inbound: inbound,
+            presence: presence,
+            dependencies: GeohashSubscriptionDependencies(
+                defaultRelayManager: { harness.manager },
+                closestRelays: { _, _ in [sharedRelay] },
+                isTorReady: { true },
+                isForeground: { true },
+                rebroadcastRelayEvent: { _, _, _ in },
+                uplinkViaMesh: { _, _ in false }
+            )
+        )
+
+        subscriptionManager.beginGeohashSampling(for: ["u4pruy"])
+        #expect(Set(geoContext.geoSamplingSubs.values) == ["u4pruy"])
+
+        // Simulate panic wipe clearing context sampling subs and resetting relay + subscription managers.
+        _ = geoContext.clearGeoSamplingSubs()
+        harness.manager.resetForPanicWipe()
+        subscriptionManager.resetForPanic()
+
+        // Post-wipe channel reconciliation must not resurrect pre-wipe sampled geohashes.
+        subscriptionManager.switchLocationChannel(to: .mesh)
+        #expect(geoContext.geoSamplingSubs.isEmpty)
+        #expect(!harness.manager.debugActivePoolContexts(for: sharedRelay).contains(.nostrGeo("u4pruy")))
+    }
 }
 
 // MARK: - Test Doubles & Harnesses
