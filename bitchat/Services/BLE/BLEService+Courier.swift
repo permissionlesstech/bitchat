@@ -190,7 +190,37 @@ extension BLEService {
         do {
             let typedPayload: Data
             let senderStaticKey: Data
+            var consumedPrekey = false
+            var isBlockedSender: Bool?
             if let prekeyID = envelope.prekeyID {
+                let opened = try noiseService.openPrekeyPayload(
+                    envelope.ciphertext,
+                    prekeyID: prekeyID,
+                    shouldConsume: { [identityManager] senderKey in
+                        let blocked = identityManager.isBlocked(fingerprint: senderKey.sha256Fingerprint())
+                        isBlockedSender = blocked
+                        return !blocked
+                    }
+                )
+                (typedPayload, senderStaticKey, consumedPrekey) = (
+                    opened.payload,
+                    opened.senderStaticKey,
+                    opened.consumedPrekey
+                )
+            } else {
+                (typedPayload, senderStaticKey) = try noiseService.openCourierPayload(envelope.ciphertext)
+            }
+            // Couriered mail arrives while the sender is absent, so the UI's
+            // block check can't resolve their fingerprint from a live session.
+            // Gate here, where the full static key is in hand, before prekey
+            // replenishment/broadcasts or inner-message dedup state changes.
+            let senderIsBlocked = isBlockedSender
+                ?? identityManager.isBlocked(fingerprint: senderStaticKey.sha256Fingerprint())
+            guard !senderIsBlocked else {
+                SecureLogger.debug("🚫 Dropping courier envelope from blocked sender", category: .security)
+                return true
+            }
+            if consumedPrekey {
                 // Envelope v2: sealed to one of our one-time prekeys. Opening
                 // consumes the prekey (48h redelivery grace), which shrinks our
                 // published bundle under a strictly newer generatedAt. Re-gossip
@@ -198,14 +228,8 @@ extension BLEService {
                 // consumed ID before the grace lapses; force the broadcast when
                 // the batch also topped back up (low-water), otherwise let the
                 // rebroadcast throttle coalesce bursts.
-                let opened = try noiseService.openPrekeyPayload(envelope.ciphertext, prekeyID: prekeyID)
-                (typedPayload, senderStaticKey) = (opened.payload, opened.senderStaticKey)
-                if opened.consumedPrekey {
-                    let replenished = noiseService.replenishPrekeysIfNeeded()
-                    sendPrekeyBundle(force: replenished)
-                }
-            } else {
-                (typedPayload, senderStaticKey) = try noiseService.openCourierPayload(envelope.ciphertext)
+                let replenished = noiseService.replenishPrekeysIfNeeded()
+                sendPrekeyBundle(force: replenished)
             }
             guard let typeRaw = typedPayload.first,
                   let payloadType = NoisePayloadType(rawValue: typeRaw),
@@ -228,13 +252,6 @@ extension BLEService {
             }
             guard firstOpen else {
                 SecureLogger.debug("📦 Dropping duplicate courier envelope for message \(innerMessageID.prefix(8))…", category: .courier)
-                return true
-            }
-            // Couriered mail arrives while the sender is absent, so the UI's
-            // block check can't resolve their fingerprint from a live session.
-            // Gate here, where the full static key is in hand.
-            guard !identityManager.isBlocked(fingerprint: senderStaticKey.sha256Fingerprint()) else {
-                SecureLogger.debug("🚫 Dropping courier envelope from blocked sender", category: .security)
                 return true
             }
             // A present sender resolves to their live mesh thread via the

@@ -424,14 +424,20 @@ final class NoiseEncryptionService: @unchecked Sendable {
         return try handshake.writeMessage(payload: payload)
     }
 
-    /// Decrypt an envelope sealed to one of our one-time prekeys. On success
+    /// Decrypt an envelope sealed to one of our one-time prekeys. When
+    /// `shouldConsume` returns true for the sender's authenticated static key,
     /// the prekey is marked consumed (its private key survives a 48h grace
     /// window for spray-and-wait redeliveries, then is deleted for good).
     /// Returns the payload, the sender's authenticated static key (same
     /// contract as `openCourierPayload`), and whether this open actually
-    /// retired the prekey — false for a redelivery of already-consumed mail —
-    /// so the caller can re-gossip the shrunken bundle only when it changed.
-    func openPrekeyPayload(_ envelopeCiphertext: Data, prekeyID: UInt32) throws -> (payload: Data, senderStaticKey: Data, consumedPrekey: Bool) {
+    /// retired the prekey — false for a redelivery of already-consumed mail
+    /// or when consumption is skipped — so the caller can re-gossip the
+    /// shrunken bundle only when it changed.
+    func openPrekeyPayload(
+        _ envelopeCiphertext: Data,
+        prekeyID: UInt32,
+        shouldConsume: (Data) -> Bool = { _ in true }
+    ) throws -> (payload: Data, senderStaticKey: Data, consumedPrekey: Bool) {
         guard let prekeyPrivate = localPrekeys.privateKey(for: prekeyID) else {
             throw NoiseEncryptionError.unknownPrekey
         }
@@ -446,8 +452,11 @@ final class NoiseEncryptionService: @unchecked Sendable {
         guard let senderKey = handshake.getRemoteStaticPublicKey() else {
             throw NoiseError.missingKeys
         }
-        let consumedPrekey = localPrekeys.markConsumed(prekeyID)
-        return (payload: payload, senderStaticKey: senderKey.rawRepresentation, consumedPrekey: consumedPrekey)
+        let senderStaticKey = senderKey.rawRepresentation
+        let consumedPrekey = shouldConsume(senderStaticKey)
+            ? localPrekeys.markConsumed(prekeyID)
+            : false
+        return (payload: payload, senderStaticKey: senderStaticKey, consumedPrekey: consumedPrekey)
     }
 
     /// Current signed prekey bundle for gossip, minting the initial batch on
