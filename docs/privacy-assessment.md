@@ -46,7 +46,7 @@ Ingress validates announce structure, sender binding, signatures, payload sizes,
 - Physical couriers store opaque Noise-sealed envelopes, not plaintext. Deposits have trust-tier quotas, per-depositor caps, a global cap, and at most a 24-hour lifetime.
 - Spray-and-wait copies are bounded and progress cannot be replenished by replaying a deposit.
 - Delivery status advances only after real transport admission or explicit relay acceptance; late failure cannot downgrade a delivered/read message.
-- In Stealth Mode, or when local history is turned off, the queued-message outboxes for 1:1 messages (`MessageOutboxStore`: `outbox.sealed`, `outbox-pages/`) and private groups (`GroupOutboxStore`: `group_outbox.sealed`) are kept in RAM only, and their saved files and keychain keys are scrubbed. A message still queued when the app closes is dropped with the in-memory timeline and is not sent later.
+- In Stealth Mode, or when local history is turned off, the queued-message outboxes for 1:1 messages (`MessageOutboxStore`: `outbox.sealed`, `outbox-pages/`) and private groups (`GroupOutboxStore`: `group_outbox.sealed`) are kept in RAM only, and their saved files and keychain keys are scrubbed. After the app closes, this device does not restore or retry a message that was still queued. A copy already handed to a courier or accepted by a relay can still be delivered.
 - Panic wipe deletes the outbox, courier mail, keys, dedup state, and active transport state.
 
 Residual risk: private-message metadata such as timing, radio adjacency, ciphertext size, rotating recipient tags, and relay connections remains observable. A compromised recipient device can disclose plaintext.
