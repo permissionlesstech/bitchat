@@ -298,6 +298,59 @@ extension ChatViewModel {
         syncDirectNostrRoutes()
     }
 
+    /// True when any verified identity association for `(noiseKey, fingerprint)` —
+    /// Noise fingerprint block, stored favorite Nostr key, learned mutual-DM route,
+    /// or cryptographically proven shared-group binding — is currently blocked.
+    func isNoiseContactBlockedForNostr(noiseKey: Data?, fingerprint: String?) -> Bool {
+        let validNoiseKey = noiseKey.flatMap {
+            $0.count == FavoritesPersistenceService.expectedNoiseKeyLength ? $0 : nil
+        }
+        let resolvedFingerprint = fingerprint ?? validNoiseKey?.sha256Fingerprint()
+        if let resolvedFingerprint, identityManager.isBlocked(fingerprint: resolvedFingerprint) {
+            return true
+        }
+        let favorite = (validNoiseKey.flatMap { FavoritesPersistenceService.shared.getFavoriteStatus(for: $0) })
+            ?? (resolvedFingerprint.flatMap { FavoritesPersistenceService.shared.favorite(forFingerprint: $0)?.relationship })
+        if let favHex = FavoritesPersistenceService.nostrPubkeyHex(from: favorite?.peerNostrPublicKey),
+           identityManager.isNostrBlocked(pubkeyHexLowercased: favHex) {
+            return true
+        }
+        let route = (validNoiseKey.flatMap { nostrPeerRouteStore.routes[$0] })
+            ?? (resolvedFingerprint.flatMap { nostrPeerRouteStore.route(forFingerprint: $0) })
+        if let routeHex = FavoritesPersistenceService.nostrPubkeyHex(from: route?.nostrPubkeyHex),
+           identityManager.isNostrBlocked(pubkeyHexLowercased: routeHex) {
+            return true
+        }
+        if let resolvedFingerprint,
+           !identityManager.getBlockedNostrPubkeys().isEmpty,
+           resolvedFingerprint != myNoiseFingerprint() {
+            for group in groupStore.groups {
+                for member in group.members where member.fingerprint == resolvedFingerprint {
+                    guard let pubkeyHex = groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member),
+                          identityManager.isNostrBlocked(pubkeyHexLowercased: pubkeyHex) else {
+                        continue
+                    }
+                    let shortID = PeerID(str: String(member.fingerprint.prefix(16)))
+                    guard let identity = identityManager.getCryptoIdentitiesByPeerIDPrefix(shortID)
+                        .first(where: { $0.fingerprint == member.fingerprint }),
+                          identity.signingPublicKey == member.signingKey else {
+                        continue
+                    }
+                    if let favoriteOwner = FavoritesPersistenceService.shared.noisePublicKey(forNostrPubkey: pubkeyHex),
+                       favoriteOwner != identity.publicKey {
+                        continue
+                    }
+                    if let routeOwner = nostrPeerRouteStore.noisePublicKey(forNostrPubkey: pubkeyHex),
+                       routeOwner != identity.publicKey {
+                        continue
+                    }
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     /// Returns a 1:1 Nostr route for `member` in `group` ONLY when:
     /// 1. `member` cryptographically proved ownership of `pubkeyHex` via a bidirectional
     ///    Ed25519 + BIP-340 Schnorr `SignedNostrBinding` in `groupStore` (never an
@@ -321,7 +374,8 @@ extension ChatViewModel {
         let shortID = PeerID(str: String(member.fingerprint.prefix(16)))
         guard let identity = identityManager.getCryptoIdentitiesByPeerIDPrefix(shortID)
             .first(where: { $0.fingerprint == member.fingerprint }),
-              identity.signingPublicKey == member.signingKey else {
+              identity.signingPublicKey == member.signingKey,
+              !isNoiseContactBlockedForNostr(noiseKey: identity.publicKey, fingerprint: member.fingerprint) else {
             return nil
         }
         if let favoriteOwner = FavoritesPersistenceService.shared.noisePublicKey(forNostrPubkey: pubkeyHex),
@@ -342,7 +396,7 @@ extension ChatViewModel {
         // 1. Learned mutual-DM Nostr routes (cryptographically bound over Noise).
         for (noiseKey, route) in nostrPeerRouteStore.routes {
             let fingerprint = noiseKey.sha256Fingerprint()
-            guard !identityManager.isBlocked(fingerprint: fingerprint),
+            guard !isNoiseContactBlockedForNostr(noiseKey: noiseKey, fingerprint: fingerprint),
                   !identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) else { continue }
             routes[PeerID(hexData: noiseKey)] = route.nostrPubkeyHex
             routes[PeerID(publicKey: noiseKey)] = route.nostrPubkeyHex
@@ -380,12 +434,81 @@ extension ChatViewModel {
                   !identityManager.isNostrBlocked(pubkeyHexLowercased: pubkeyHex) else {
                 continue
             }
+            let linkedNoiseKey = accountDMNoiseKey(for: peerID)
+                ?? FavoritesPersistenceService.shared.noisePublicKey(forNostrPubkey: pubkeyHex)
+                ?? nostrPeerRouteStore.noisePublicKey(forNostrPubkey: pubkeyHex)
+            if let linkedNoiseKey,
+               isNoiseContactBlockedForNostr(noiseKey: linkedNoiseKey, fingerprint: nil) {
+                continue
+            }
             if routes[peerID] == nil {
                 routes[peerID] = pubkeyHex
             }
         }
 
         return routes
+    }
+
+    private func blockedSupplementalNostrPeerIDs() -> Set<PeerID> {
+        var blocked = Set<PeerID>()
+        let hasNostrBlocks = !identityManager.getBlockedNostrPubkeys().isEmpty
+
+        for (noiseKey, route) in nostrPeerRouteStore.routes {
+            let fingerprint = noiseKey.sha256Fingerprint()
+            if (hasNostrBlocks && identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex))
+                || isNoiseContactBlockedForNostr(noiseKey: noiseKey, fingerprint: fingerprint) {
+                blocked.insert(PeerID(hexData: noiseKey))
+                blocked.insert(PeerID(publicKey: noiseKey))
+            }
+        }
+
+        if hasNostrBlocks {
+            let myFP = myNoiseFingerprint()
+            for group in groupStore.groups {
+                for member in group.members where member.fingerprint != myFP {
+                    guard let pubkeyHex = groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member),
+                          identityManager.isNostrBlocked(pubkeyHexLowercased: pubkeyHex) else {
+                        continue
+                    }
+                    let shortID = PeerID(str: String(member.fingerprint.prefix(16)))
+                    guard let identity = identityManager.getCryptoIdentitiesByPeerIDPrefix(shortID)
+                        .first(where: { $0.fingerprint == member.fingerprint }),
+                          identity.signingPublicKey == member.signingKey else {
+                        continue
+                    }
+                    if let favoriteOwner = FavoritesPersistenceService.shared.noisePublicKey(forNostrPubkey: pubkeyHex),
+                       favoriteOwner != identity.publicKey {
+                        continue
+                    }
+                    if let routeOwner = nostrPeerRouteStore.noisePublicKey(forNostrPubkey: pubkeyHex),
+                       routeOwner != identity.publicKey {
+                        continue
+                    }
+                    blocked.insert(PeerID(hexData: identity.publicKey))
+                    blocked.insert(PeerID(publicKey: identity.publicKey))
+                }
+            }
+        }
+
+        for (peerID, rawPubkey) in nostrKeyMapping where peerID.isGeoDM && geoDMGeohashByPeerID[peerID] == nil {
+            guard let pubkeyHex = FavoritesPersistenceService.nostrPubkeyHex(from: rawPubkey),
+                  NostrPeerInteropStore.shared.accountDMMode(for: peerID, mappedPubkey: pubkeyHex, geohash: nil) != nil else {
+                continue
+            }
+            if identityManager.isNostrBlocked(pubkeyHexLowercased: pubkeyHex) {
+                blocked.insert(peerID)
+                continue
+            }
+            let linkedNoiseKey = accountDMNoiseKey(for: peerID)
+                ?? FavoritesPersistenceService.shared.noisePublicKey(forNostrPubkey: pubkeyHex)
+                ?? nostrPeerRouteStore.noisePublicKey(forNostrPubkey: pubkeyHex)
+            if let linkedNoiseKey,
+               isNoiseContactBlockedForNostr(noiseKey: linkedNoiseKey, fingerprint: nil) {
+                blocked.insert(peerID)
+            }
+        }
+
+        return blocked
     }
 
     /// True when at least one verified 1:1 Nostr route exists OR the user belongs
@@ -404,7 +527,7 @@ extension ChatViewModel {
                 return true
             }
             let creatorFP = group.creatorFingerprint
-            guard !identityManager.isBlocked(fingerprint: creatorFP) else { return false }
+            guard !isNoiseContactBlockedForNostr(noiseKey: nil, fingerprint: creatorFP) else { return false }
             if let fav = FavoritesPersistenceService.shared.favorite(forFingerprint: creatorFP),
                fav.relationship.isFavorite {
                 return true
@@ -422,7 +545,11 @@ extension ChatViewModel {
     /// activation alive when authorized hybrid Nostr activity exists.
     func syncDirectNostrRoutes() {
         let routes = computedDirectNostrRoutes()
-        if let addedRoutes = messageRouter.nostrTransport?.updateAdditionalNostrRoutes(routes) {
+        let blockedPeerIDs = blockedSupplementalNostrPeerIDs()
+        if let addedRoutes = messageRouter.nostrTransport?.updateAdditionalNostrRoutes(
+            routes,
+            blockedPeerIDs: blockedPeerIDs
+        ) {
             for peerID in addedRoutes {
                 messageRouter.flushOutbox(for: peerID)
             }
@@ -454,10 +581,32 @@ extension ChatViewModel {
     /// True when `peerID` has a known 1:1 Nostr route via mutual favorite,
     /// mutual-DM Noise exchange, or member-proven shared encrypted group binding.
     func hasDirectNostrRoute(for peerID: PeerID, precomputedGroupShortIDs: Set<String>? = nil) -> Bool {
+        guard !isPeerBlocked(peerID) else { return false }
+        let matchedFavorite = peerID.noiseKey.flatMap { FavoritesPersistenceService.shared.getFavoriteStatus(for: $0) }
+            ?? (peerID.prefix == .empty && peerID.isShort ? FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: peerID) : nil)
+        if let matchedFavorite,
+           isNoiseContactBlockedForNostr(noiseKey: matchedFavorite.peerNoisePublicKey, fingerprint: nil) {
+            return false
+        }
+        if let route = nostrPeerRouteStore.route(forPeerID: peerID),
+           isNoiseContactBlockedForNostr(noiseKey: route.peerNoisePublicKey, fingerprint: nil) {
+            return false
+        }
+        if peerID.isGeoDM {
+            if let mapped = fullNostrHex(forSenderPeerID: peerID),
+               let hex = FavoritesPersistenceService.nostrPubkeyHex(from: mapped),
+               identityManager.isNostrBlocked(pubkeyHexLowercased: hex) {
+                return false
+            }
+            if let accountKey = accountDMNoiseKey(for: peerID),
+               isNoiseContactBlockedForNostr(noiseKey: accountKey, fingerprint: nil) {
+                return false
+            }
+        }
         if let nostr = messageRouter.nostrTransport, nostr.isPeerReachable(peerID) {
             return true
         }
-        if nostrPeerRouteStore.nostrPubkeyHex(forPeerID: peerID) != nil {
+        if nostrPeerRouteStore.route(forPeerID: peerID) != nil {
             return true
         }
         let short = peerID.toShort()

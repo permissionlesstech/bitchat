@@ -31,6 +31,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
         /// serialize behind each other; `live` passes the process-wide one.
         let ackPacer: AckPacer
         let peerInteropStore: NostrPeerInteropStore
+        let isFingerprintBlocked: @MainActor (String) -> Bool
+        let isNostrPubkeyBlocked: @MainActor (String) -> Bool
 
         init(
             notificationCenter: NotificationCenter,
@@ -47,7 +49,9 @@ final class NostrTransport: Transport, @unchecked Sendable {
             peerInteropStore: NostrPeerInteropStore = .shared,
             sendEventIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext) -> Void)? = nil,
             sendEventImmediatelyIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext, @escaping @MainActor (Bool) -> Void) -> Void)? = nil,
-            geohashForIdentity: (@MainActor (NostrIdentity) -> String?)? = nil
+            geohashForIdentity: (@MainActor (NostrIdentity) -> String?)? = nil,
+            isFingerprintBlocked: (@MainActor (String) -> Bool)? = nil,
+            isNostrPubkeyBlocked: (@MainActor (String) -> Bool)? = nil
         ) {
             self.notificationCenter = notificationCenter
             self.loadFavorites = loadFavorites
@@ -69,6 +73,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
             // control of the ack cadence.
             self.ackPacer = ackPacer ?? AckPacer(scheduleAfter: scheduleAfter)
             self.peerInteropStore = peerInteropStore
+            self.isFingerprintBlocked = isFingerprintBlocked ?? { _ in false }
+            self.isNostrPubkeyBlocked = isNostrPubkeyBlocked ?? { _ in false }
         }
 
         @MainActor
@@ -94,7 +100,10 @@ final class NostrTransport: Transport, @unchecked Sendable {
         }
 
         @MainActor
-        static func live(idBridge: NostrIdentityBridge) -> Dependencies {
+        static func live(
+            idBridge: NostrIdentityBridge,
+            identityManager: SecureIdentityStateManagerProtocol? = nil
+        ) -> Dependencies {
             Dependencies(
                 notificationCenter: .default,
                 loadFavorites: { FavoritesPersistenceService.shared.favorites },
@@ -134,6 +143,12 @@ final class NostrTransport: Transport, @unchecked Sendable {
                         }
                     }
                     return nil
+                },
+                isFingerprintBlocked: { fingerprint in
+                    identityManager?.isBlocked(fingerprint: fingerprint) ?? false
+                },
+                isNostrPubkeyBlocked: { pubkeyHex in
+                    identityManager?.isNostrBlocked(pubkeyHexLowercased: pubkeyHex) ?? false
                 }
             )
         }
@@ -389,6 +404,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
     static let sharedAckPacer = AckPacer()
     private let dependencies: Dependencies
     private var favoriteStatusObserver: NSObjectProtocol?
+    private var blockedUsersObserver: NSObjectProtocol?
 
     // Reachability Cache (thread-safe)
     /// Peers eligible for normal Nostr DM/ack routing: mutual favorites with a
@@ -403,6 +419,12 @@ final class NostrTransport: Transport, @unchecked Sendable {
     /// relationships) so `[FAVORITED]`/`[UNFAVORITED]` notifications can be
     /// resolved synchronously before a removal deletes the relationship.
     private var favoriteNotificationNpubs: [PeerID: String] = [:]
+    /// Favorite peer IDs (64-hex and 16-hex short) suppressed by a Noise
+    /// fingerprint block or Nostr pubkey block so supplemental routes never
+    /// reroute around a blocked favorite.
+    private var blockedFavoritePeerIDs: Set<PeerID> = []
+    /// Peer IDs suppressed by a Nostr block on a verified supplemental route.
+    private var suppressedReachablePeerIDs: Set<PeerID> = []
     // Mirror of the relay manager's connection state, cached here because
     // canDeliverPromptly is called synchronously off the main actor.
     private var relaysConnected = false
@@ -424,9 +446,10 @@ final class NostrTransport: Transport, @unchecked Sendable {
     init(
         keychain _: KeychainManagerProtocol,
         idBridge: NostrIdentityBridge,
+        identityManager: SecureIdentityStateManagerProtocol? = nil,
         dependencies: Dependencies? = nil
     ) {
-        self.dependencies = dependencies ?? .live(idBridge: idBridge)
+        self.dependencies = dependencies ?? .live(idBridge: idBridge, identityManager: identityManager)
         
         setupObservers()
         
@@ -454,11 +477,21 @@ final class NostrTransport: Transport, @unchecked Sendable {
         if let favoriteStatusObserver {
             dependencies.notificationCenter.removeObserver(favoriteStatusObserver)
         }
+        if let blockedUsersObserver {
+            dependencies.notificationCenter.removeObserver(blockedUsersObserver)
+        }
     }
 
     private func setupObservers() {
         favoriteStatusObserver = dependencies.notificationCenter.addObserver(
             forName: .favoriteStatusChanged,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.refreshReachablePeers()
+        }
+        blockedUsersObserver = dependencies.notificationCenter.addObserver(
+            forName: SecureIdentityStateManager.blockedUsersDidChangeNotification,
             object: nil,
             queue: nil
         ) { [weak self] _ in
@@ -484,17 +517,23 @@ final class NostrTransport: Transport, @unchecked Sendable {
         var reachableSet = Set<PeerID>()
         var reachableShortSet = Set<PeerID>()
         var notificationNpubs: [PeerID: String] = [:]
+        var blockedFavorites = Set<PeerID>()
 
         for relationship in favorites.values {
+            let fullID = PeerID(hexData: relationship.peerNoisePublicKey)
+            let shortID = PeerID(publicKey: relationship.peerNoisePublicKey)
+            if isRelationshipBlocked(relationship) {
+                blockedFavorites.insert(fullID)
+                blockedFavorites.insert(shortID)
+                continue
+            }
             guard let npub = FavoritesPersistenceService.normalizeNostrNpub(relationship.peerNostrPublicKey) else {
                 continue
             }
-            let fullID = PeerID(hexData: relationship.peerNoisePublicKey)
-            let shortID = PeerID(publicKey: relationship.peerNoisePublicKey)
             notificationNpubs[fullID] = npub
             notificationNpubs[shortID] = npub
 
-            // Normal Nostr DM reachability requires a mutual favorite.
+            // Normal Nostr DM reachability requires an unblocked mutual favorite.
             if relationship.isMutual {
                 reachableSet.insert(fullID)
                 reachableSet.insert(shortID)
@@ -506,6 +545,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
             self.reachablePeers = reachableSet
             self.reachableShortPeers = reachableShortSet
             self.favoriteNotificationNpubs = notificationNpubs
+            self.blockedFavoritePeerIDs = blockedFavorites
         }
     }
 
@@ -514,7 +554,10 @@ final class NostrTransport: Transport, @unchecked Sendable {
     /// or 64-char hex and are normalized before storage.
     @MainActor
     @discardableResult
-    func updateAdditionalNostrRoutes(_ routes: [PeerID: String]) -> Set<PeerID> {
+    func updateAdditionalNostrRoutes(
+        _ routes: [PeerID: String],
+        blockedPeerIDs: Set<PeerID> = []
+    ) -> Set<PeerID> {
         var normalized: [PeerID: String] = [:]
         normalized.reserveCapacity(routes.count * 2)
         for (peerID, rawKey) in routes {
@@ -530,6 +573,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 self.additionalReachableNpubs[peerID] == npub ? nil : peerID.toShort()
             }
             self.additionalReachableNpubs = normalized
+            self.suppressedReachablePeerIDs = blockedPeerIDs
             return Set(changed)
         }
     }
@@ -546,12 +590,26 @@ final class NostrTransport: Transport, @unchecked Sendable {
     func stopServices() {}
     func emergencyDisconnectAll() {}
 
+    private static func containsPeer(_ peerID: PeerID, short: PeerID, in set: Set<PeerID>) -> Bool {
+        if set.contains(peerID) {
+            return true
+        }
+        if peerID.isNoiseKeyHex, let noiseKey = peerID.noiseKey {
+            return set.contains(PeerID(hexData: noiseKey))
+        }
+        return set.contains(short)
+    }
+
     func isPeerReachable(_ peerID: PeerID) -> Bool {
         // Callers address peers by either the short 16-hex ID or the full
         // 64-hex noise key (offline favorites), so compare in short form.
         let short = peerID.toShort()
         return queue.sync {
-            reachablePeers.contains(peerID)
+            if Self.containsPeer(peerID, short: short, in: blockedFavoritePeerIDs)
+                || Self.containsPeer(peerID, short: short, in: suppressedReachablePeerIDs) {
+                return false
+            }
+            return reachablePeers.contains(peerID)
                 || reachableShortPeers.contains(short)
                 || additionalReachableNpubs[peerID] != nil
                 || additionalReachableNpubs[short] != nil
@@ -561,6 +619,10 @@ final class NostrTransport: Transport, @unchecked Sendable {
     private func cachedFavoriteNotificationNpub(for peerID: PeerID) -> String? {
         let short = peerID.toShort()
         return queue.sync {
+            if Self.containsPeer(peerID, short: short, in: blockedFavoritePeerIDs)
+                || Self.containsPeer(peerID, short: short, in: suppressedReachablePeerIDs) {
+                return nil
+            }
             let favoriteNpub = favoriteNotificationNpubs[peerID] ?? favoriteNotificationNpubs[short]
             let isMutualFavorite = reachablePeers.contains(peerID) || reachableShortPeers.contains(short)
             if isMutualFavorite, let favoriteNpub {
@@ -1279,14 +1341,49 @@ extension NostrTransport {
     }
 
     @MainActor
+    private func isRelationshipBlocked(_ relationship: FavoritesPersistenceService.FavoriteRelationship) -> Bool {
+        if relationship.peerNoisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength,
+           dependencies.isFingerprintBlocked(relationship.peerNoisePublicKey.sha256Fingerprint()) {
+            return true
+        }
+        if let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: relationship.peerNostrPublicKey),
+           dependencies.isNostrPubkeyBlocked(nostrHex) {
+            return true
+        }
+        return false
+    }
+
+    @MainActor
     func resolveRecipientNpub(for peerID: PeerID) -> String? {
-        let favorite = peerID.noiseKey.flatMap(dependencies.favoriteStatusForNoiseKey)
+        if (peerID.prefix == .empty || peerID.prefix == .noise),
+           peerID.isNoiseKeyHex,
+           let noiseKey = peerID.noiseKey,
+           noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength,
+           dependencies.isFingerprintBlocked(noiseKey.sha256Fingerprint()) {
+            return nil
+        }
+        let rawFavorite = peerID.noiseKey.flatMap(dependencies.favoriteStatusForNoiseKey)
             ?? (peerID.prefix == .empty && peerID.isShort ? dependencies.favoriteStatusForPeerID(peerID) : nil)
-        let favoriteNpub = FavoritesPersistenceService.normalizeNostrNpub(favorite?.peerNostrPublicKey)
-        if favorite?.isMutual == true, let favoriteNpub { return favoriteNpub }
+        if let rawFavorite, isRelationshipBlocked(rawFavorite) {
+            return nil
+        }
         let short = peerID.toShort()
-        let additionalNpub = queue.sync {
-            additionalReachableNpubs[peerID] ?? additionalReachableNpubs[short]
+        let (isSuppressed, rawAdditionalNpub) = queue.sync { () -> (Bool, String?) in
+            let suppressed = Self.containsPeer(peerID, short: short, in: blockedFavoritePeerIDs)
+                || Self.containsPeer(peerID, short: short, in: suppressedReachablePeerIDs)
+            return (suppressed, additionalReachableNpubs[peerID] ?? additionalReachableNpubs[short])
+        }
+        if isSuppressed {
+            return nil
+        }
+        let favoriteNpub = FavoritesPersistenceService.normalizeNostrNpub(rawFavorite?.peerNostrPublicKey)
+        if rawFavorite?.isMutual == true, let favoriteNpub { return favoriteNpub }
+        let additionalNpub = rawAdditionalNpub.flatMap { candidate -> String? in
+            if let hex = FavoritesPersistenceService.nostrPubkeyHex(from: candidate),
+               dependencies.isNostrPubkeyBlocked(hex) {
+                return nil
+            }
+            return candidate
         }
         // A one-sided favorite can receive relationship controls, but it
         // cannot redirect an authorized DM away from its signed route.
