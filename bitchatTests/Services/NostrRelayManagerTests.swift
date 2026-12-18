@@ -268,7 +268,7 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertEqual(eoseCount, 1)
     }
 
-    func test_disconnect_unblocksTorParkedEOSECallbacksWithoutDoubleFire() async {
+    func test_disconnect_keepsTorParkedEOSEAndRearmsFallbackWithoutDoubleFire() async {
         let relayURL = "wss://tor-eose-disconnect.example"
         let context = makeContext(permission: .denied, userTorEnabled: true, torEnforced: true, torIsReady: false)
         var eoseCount = 0
@@ -285,43 +285,58 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertEqual(eoseCount, 0)
 
         context.manager.disconnect()
-        XCTAssertEqual(eoseCount, 1)
+        XCTAssertEqual(eoseCount, 0)
+        XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 1)
+        XCTAssertEqual(context.scheduler.scheduled.count, 2)
+
+        // The pre-disconnect fallback belongs to the old connection generation.
+        context.scheduler.runNext()
+        await Task.yield()
+        await drainMainQueue()
+        XCTAssertEqual(eoseCount, 0)
+
+        // The re-armed fallback fires once when no reconnect follows.
+        context.scheduler.runNext()
+        let fired = await waitUntil { eoseCount == 1 }
+        XCTAssertTrue(fired)
         XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 0)
 
-        // Running the invalidated fallback timer and resolving Tor must not double-fire.
-        context.scheduler.runNext()
+        // A late Tor-ready must not fire it again.
         context.torWaiter.resolve(true)
         await drainMainQueue()
         try? await Task.sleep(nanoseconds: 20_000_000)
         XCTAssertEqual(eoseCount, 1)
     }
 
-    func test_resetAllConnections_whileTorBootstrapping_unblocksParkedEOSEAndReplaysSubscription() async throws {
+    /// A reset while Tor starts (foreground return, network recovery) must not
+    /// end the initial load early: the replayed REQ's stored events arrive
+    /// before EOSE, as geochat's history-replay marking expects.
+    func test_resetAllConnections_whileTorBootstrapping_firesParkedEOSEAfterReplayedHistory() async throws {
         let relayURL = "wss://tor-eose-reset.example"
         let context = makeContext(permission: .denied, userTorEnabled: true, torEnforced: true, torIsReady: false)
         var eoseCount = 0
+        var eventsBeforeEOSE: [String] = []
+        var eventsAfterEOSE: [String] = []
 
         context.manager.subscribe(
             filter: makeFilter(),
             id: "tor-parked-reset",
             relayUrls: [relayURL],
-            handler: { _ in },
+            handler: { event in
+                if eoseCount == 0 {
+                    eventsBeforeEOSE.append(event.id)
+                } else {
+                    eventsAfterEOSE.append(event.id)
+                }
+            },
             onEOSE: { eoseCount += 1 }
         )
         XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 1)
-        XCTAssertEqual(eoseCount, 0)
 
         context.manager.resetAllConnections()
-        XCTAssertEqual(eoseCount, 1)
-        XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 0)
+        XCTAssertEqual(eoseCount, 0)
+        XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 1)
 
-        // Pre-reset fallback timer is dead after connectionGeneration bumped.
-        context.scheduler.runNext()
-        await drainMainQueue()
-        XCTAssertEqual(eoseCount, 1)
-
-        // When Tor later finishes bootstrapping, the durable subscription still replays
-        // without double-firing the already-unblocked EOSE callback.
         context.torWaiter.resolve(true)
         let replayed = await waitUntil {
             context.sessionFactory.latestConnection(for: relayURL)?
@@ -329,10 +344,27 @@ final class NostrRelayManagerTests: XCTestCase {
         }
         XCTAssertTrue(replayed)
 
-        try context.sessionFactory.latestConnection(for: relayURL)?.emitEOSE(subscriptionID: "tor-parked-reset")
+        let stored = try makeSignedEvent(content: "stored before EOSE")
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+        try connection.emitEventMessage(subscriptionID: "tor-parked-reset", event: stored)
+        let delivered = await waitUntil { eventsBeforeEOSE.contains(stored.id) }
+        XCTAssertTrue(delivered)
+        XCTAssertEqual(eoseCount, 0)
+
+        try connection.emitEOSE(subscriptionID: "tor-parked-reset")
+        let settled = await waitUntil { eoseCount == 1 }
+        XCTAssertTrue(settled)
+
+        // No EOSE fallback from either connection generation fires it again.
+        let fallbackDelay = TransportConfig.nostrSubscriptionEOSEFallbackSeconds
+        while context.scheduler.scheduled.contains(where: { $0.delay == fallbackDelay }) {
+            context.scheduler.runFirst(matchingDelay: fallbackDelay)
+        }
+        await Task.yield()
         await drainMainQueue()
         try? await Task.sleep(nanoseconds: 20_000_000)
         XCTAssertEqual(eoseCount, 1)
+        XCTAssertTrue(eventsAfterEOSE.isEmpty)
     }
 
     func test_dropRelayPools_withPruneIntent_unblocksParkedEOSEWhenSubscriptionRelaysEmpty() async {
@@ -379,7 +411,7 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 0)
     }
 
-    func test_locationNotesManager_unblocksLoadingStateWhenNostrRelayManagerDisconnectsDuringTorBootstrap() async {
+    func test_locationNotesManager_leavesLoadingStateAfterFallbackWhenNostrRelayManagerDisconnectsDuringTorBootstrap() async {
         let relayURL = "wss://tor-notes-disconnect.example"
         let context = makeContext(permission: .denied, userTorEnabled: true, torEnforced: true, torIsReady: false)
         let deps = LocationNotesDependencies(
@@ -409,11 +441,15 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 1)
 
         context.manager.disconnect()
-        context.scheduler.runNext()
-        await drainMainQueue()
-        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 1)
+        XCTAssertFalse(notesManager.initialLoadComplete)
 
-        XCTAssertTrue(notesManager.initialLoadComplete)
+        // The old generation's fallback does nothing; the re-armed one ends the load.
+        context.scheduler.runNext()
+        context.scheduler.runNext()
+        let loaded = await waitUntil { notesManager.initialLoadComplete }
+
+        XCTAssertTrue(loaded)
         XCTAssertEqual(notesManager.state, .connecting)
         XCTAssertEqual(context.manager.debugPendingEOSECallbackCount, 0)
     }
