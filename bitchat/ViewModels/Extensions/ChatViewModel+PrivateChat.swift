@@ -268,11 +268,8 @@ extension ChatViewModel {
     @MainActor
     func enqueueMediaMessage(content: String, targetPeer: PeerID?) -> BitchatMessage {
         let message = mediaTransferCoordinator.enqueueMediaMessage(content: content, targetPeer: targetPeer)
-        if let targetPeer,
-           !targetPeer.isGroup,
-           !targetPeer.isGeoDM,
-           meshService.isPeerConnected(targetPeer) || meshService.isPeerReachable(targetPeer) {
-            privateConversationCoordinator.exchangeNostrRouteIfEligible(with: targetPeer)
+        if let targetPeer {
+            privateConversationCoordinator.maybeExchangeNostrRouteOverNoise(with: targetPeer)
         }
         return message
     }

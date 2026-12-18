@@ -269,6 +269,16 @@ extension ChatViewModel {
         historyPersistTask?.cancel()
         historyPersistTask = nil
         encryptedHistoryStore.clearPersistedHistory()
+        if isStealthMode {
+            (meshService as? MeshGroupMessaging)?.discardPendingNostrRouteExchanges()
+            privateConversationCoordinator.resetNostrRouteExchangesForStealth(
+                learnedRouteNoiseKeys: Array(nostrPeerRouteStore.routes.keys)
+            )
+            nostrPeerRouteStore.wipe()
+            syncDirectNostrRoutes()
+        } else {
+            nostrPeerRouteStore.clearPersistedData()
+        }
         BlossomMediaService.clearEncryptedRemoteMediaCache()
         PublicChatModel.clearPersistedLastViewedMeshTimestamp(in: userDefaults)
         if !TestEnvironment.isRunningTests {

@@ -544,6 +544,11 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     // Persisted next to `sentReadReceipts` in the sealed history snapshot.
     private(set) var withheldReadReceipts: Set<String> = []
 
+    /// Whether Stealth Mode is currently active for this app's privacy posture.
+    var isStealthMode: Bool {
+        PrivacyModeSettings.currentMode(in: userDefaults) == .stealth
+    }
+
     // Handled reads in `nostr_` threads, kept per thread (see
     // `ScopedReadReceipt`). Persisted next to `sentReadReceipts` in the
     // sealed history snapshot.
@@ -1221,7 +1226,10 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         )
         self.nostrPeerRouteStore = NostrPeerRouteStore(
             keychain: keychain,
-            persistsToDisk: !TestEnvironment.isRunningTests
+            persistsToDisk: !TestEnvironment.isRunningTests,
+            persistenceEnabledProvider: { [userDefaults] in
+                PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults)
+            }
         )
         self.encryptedHistoryStore = encryptedHistoryStore ?? EncryptedHistoryStore(
             keychain: keychain,

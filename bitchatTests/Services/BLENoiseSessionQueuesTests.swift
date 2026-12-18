@@ -4,6 +4,17 @@ import Testing
 @testable import bitchat
 
 struct BLENoiseSessionQueuesTests {
+
+    @Test func enteringStealthDiscardsOnlyQueuedNostrRouteExchanges() {
+        let peer = PeerID(str: "1234567890abcdef")
+        var queue = BLENoiseSessionQueues()
+        let route = Data([NoisePayloadType.nostrRouteExchange.rawValue, 0x11])
+        let receipt = Data([NoisePayloadType.readReceipt.rawValue, 0x22])
+        _ = queue.appendTypedPayload(route, for: peer)
+        _ = queue.appendTypedPayload(receipt, for: peer)
+        queue.discardNostrRouteExchanges()
+        #expect(queue.takeTypedPayloads(for: peer).map(\.payload) == [receipt])
+    }
     @Test
     func privateMessagesDrainInPeerOrderAndClearOnlyThatPeer() {
         let firstPeer = PeerID(str: "aaaaaaaaaaaaaaaa")
