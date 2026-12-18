@@ -37,6 +37,7 @@ struct ContentPresentationModifier: ViewModifier {
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.scenePhase) private var scenePhase
     @State private var pendingRootOpenConversationPeerID: PeerID? = nil
+    @State private var activeChildModalIDs: Set<UUID> = []
 
     @Binding var sheets: ContentSheetState
     @Binding var selectedTab: AppRootTab
@@ -59,6 +60,7 @@ struct ContentPresentationModifier: ViewModifier {
         PeopleSheetPresentationPolicy.shouldPresentPeopleSheet(
             isSplitLayout: isSplitLayout,
             showWalkieTalkieSheet: sheets.showWalkieTalkie,
+            isRootImagePreviewPresented: sheets.isImagePreviewPresented,
             showSidebar: sheets.showSidebar,
             selectedPrivatePeerID: selectedPrivatePeerID
         )
@@ -78,6 +80,7 @@ struct ContentPresentationModifier: ViewModifier {
         ContentRootModalPresentationState(
             appChromeModel: appChromeModel,
             isPeopleSheetPresented: isPeopleSheetPresented,
+            isSenderProfilePresented: !activeChildModalIDs.isEmpty,
             isImagePreviewPresented: sheets.isImagePreviewPresented,
             isVoiceAlertPresented: includingVoiceAlert && voiceRecordingVM.showAlert,
             isMediaPickerPresented: sheets.mediaPickerMode != nil,
@@ -230,6 +233,16 @@ struct ContentPresentationModifier: ViewModifier {
     func body(content: Content) -> some View {
         @Bindable var chrome = appChromeModel
         content
+            .environment(\.reportChildModalPresentation, ChildModalPresentationAction { id, presented in
+                if presented {
+                    activeChildModalIDs.insert(id)
+                } else {
+                    activeChildModalIDs.remove(id)
+                }
+            })
+            .onChange(of: appChromeModel.panicResetToken) { _, _ in
+                pendingRootOpenConversationPeerID = nil
+            }
             .sheet(isPresented: peopleSheetBinding) {
                 if let models = appEnvironmentModels.require("ContentView.peopleSheet") {
                     ContentPeopleSheetView(

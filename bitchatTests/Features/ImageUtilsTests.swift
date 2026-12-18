@@ -584,6 +584,48 @@ struct ImageUtilsTests {
         #expect(stableID != nil)
     }
 
+    @Test
+    func imageDownsampler_multiTierLookupPicksBestCachedVariantAndPurgesMissingFiles() throws {
+        let dir = makeTemporaryDirectoryURL("image-multitier-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let cache = ImageDownsampler.DownsampledCache()
+        let fileURL = try writeSourcePNG(size: CGSize(width: 1_200, height: 900), to: dir)
+
+        let priorityOrder = [
+            ImageDownsampler.fullScreenMaxPixelSize,
+            ImageDownsampler.inlineMaxPixelSize,
+            ImageDownsampler.contactThumbnailMaxPixelSize
+        ]
+        #expect(cache.cachedImage(for: fileURL, maxPixelSizes: priorityOrder) == nil)
+
+        // Contact-detail Shared Media warms only the 200px thumbnail tier.
+        let contactThumb = try #require(
+            cache.loadDownsampledImage(from: fileURL, maxPixelSize: ImageDownsampler.contactThumbnailMaxPixelSize)
+        )
+        let seededFromThumb = try #require(cache.cachedImage(for: fileURL, maxPixelSizes: priorityOrder))
+        #expect(seededFromThumb.image === contactThumb)
+        #expect(seededFromThumb.maxPixelSize == ImageDownsampler.contactThumbnailMaxPixelSize)
+
+        // Once full-screen decodes, the higher-resolution entry wins in one lookup.
+        let fullRes = try #require(
+            cache.loadDownsampledImage(from: fileURL, maxPixelSize: ImageDownsampler.fullScreenMaxPixelSize)
+        )
+        let upgraded = try #require(cache.cachedImage(for: fileURL, maxPixelSizes: priorityOrder))
+        #expect(upgraded.image === fullRes)
+        #expect(upgraded.maxPixelSize == ImageDownsampler.fullScreenMaxPixelSize)
+
+        try FileManager.default.removeItem(at: fileURL)
+        #expect(cache.cachedImage(for: fileURL, maxPixelSizes: priorityOrder) == nil)
+        #expect(cache._test_trackedKeyCount == 0)
+
+        // Reload failure must clear any lower-res seed and mark loadFailed so
+        // Share/Save cannot remain enabled on a deleted file.
+        let failedReload = ImagePreviewView.resolvedReloadState(decodedFullScreenImage: nil)
+        #expect(failedReload.image == nil)
+        #expect(failedReload.loadFailed)
+    }
+
     #if os(iOS)
     @Test
     func processUIImage_usesUTCTimestampInOutgoingFilename() throws {
