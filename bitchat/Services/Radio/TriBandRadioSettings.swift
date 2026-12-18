@@ -4,7 +4,7 @@
 //
 // Persistent opt-in preferences for the Tri-Band Radio Fabric:
 // - Band 1: Ultra Wideband (`NearbyInteraction`) precision ranging & point-to-verify
-// - Band 2: P2P Wi-Fi (`WiFiAware` / AWDL) opportunistic bulk media bursts
+// - Band 2: P2P Wi-Fi (AWDL / Bonjour) opportunistic bulk media bursts
 // - Band 3: BLE-attached LoRa bridge (Meshtastic / RNode KISS) long-range relay
 //
 // Privacy invariants:

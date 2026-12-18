@@ -1031,6 +1031,51 @@ struct SimulatedMeshTests {
         #expect(hubRelayCount(type: type, payload: Data("junk".utf8)) == 0)
     }
 
+    @Test
+    func unvalidatedAnnounceV2IsNotRelayed() {
+        let mesh = SimulatedMesh()
+        let alice = mesh.addNode(nickname: "alice")
+        let bob = mesh.addNode(nickname: "bob")
+        _ = mesh.addNode(nickname: "carol")
+        mesh.connect(0, 1)
+        mesh.connect(1, 2)
+
+        mesh.announceAll()
+        mesh.advanceTime(by: 2)
+        #expect(bob.service.getConnectedPeers().count == 2)
+
+        let timestampMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let unsignedAnnounceV2 = BitchatPacket(
+            type: MessageType.announceV2.rawValue,
+            senderID: Data(hexString: alice.service.myPeerID.id) ?? Data(),
+            recipientID: nil,
+            timestamp: timestampMs,
+            payload: Data("unvalidated-announce-v2".utf8),
+            signature: nil,
+            ttl: TransportConfig.messageTTLDefault
+        )
+        let signedAnnounceV2 = alice.service.signPacketForBroadcast(BitchatPacket(
+            type: MessageType.announceV2.rawValue,
+            senderID: Data(hexString: alice.service.myPeerID.id) ?? Data(),
+            recipientID: nil,
+            timestamp: timestampMs + 1,
+            payload: Data("signed-announce-v2".utf8),
+            signature: nil,
+            ttl: TransportConfig.messageTTLDefault
+        ))
+
+        let link = BLEIngressLinkID.central(mesh.linkUUID(from: 0, at: 1))
+        bob.service._test_ingestFrame(unsignedAnnounceV2, link: link)
+        bob.service._test_ingestFrame(signedAnnounceV2, link: link)
+        mesh.pump()
+        mesh.advanceTime(by: 2)
+
+        let relayedAnnounceV2 = mesh.emittedPackets(from: 1).filter {
+            $0.type == MessageType.announceV2.rawValue
+        }
+        #expect(relayedAnnounceV2.isEmpty)
+    }
+
     /// The hub has three peers. It gets one broadcast from alice, then the
     /// same packet from carol. Returns how often the hub relayed it.
     private func hubRelayCount(type: UInt8, payload: Data) -> Int {

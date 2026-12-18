@@ -6,7 +6,7 @@ bitchat's core Bluetooth LE mesh remains the universal low-power discovery, Nois
 |---|---|---|---|---|---|
 | **Core** | Bluetooth LE Mesh | ~10–100 m | ~20–50 KB/s | Discovery, Noise XX sessions, multi-hop flood/source-routing, PTT, Android interop | Always on |
 | **Band 1** | Ultra Wideband (`NearbyInteraction`) | ~0.05–30 m | Control impulses | Indoor zero-GPS centimeter **Crew Radar** & speed-of-light **Point-to-Verify** | `.uwbRanging` (`1 << 11`) |
-| **Band 2** | P2P Wi-Fi (`WiFiAware` / AWDL) | ~10–80 m | ~50–300 Mbps | Opportunistic AEAD high-speed local media bursts (`>= 16 KiB`, up to `16 MiB`) with automatic BLE fallback | `.wifiBulk` (`1 << 1`) |
+| **Band 2** | P2P Wi-Fi (AWDL / Bonjour) | ~10–80 m | ~50–300 Mbps | Opportunistic AEAD high-speed local media bursts (`>= 16 KiB`, up to `1 MiB` `BitchatFilePacket` ceiling) with automatic BLE fallback | `.wifiBulk` (`1 << 1`) |
 | **Band 3** | BLE-Attached LoRa (Meshtastic / RNode KISS) | ~2–40 km | ~0.3–10 kbps | City-scale off-grid bridging for Group SOS/Crew pins, Noise-sealed Courier mail, and compact messages/notices | `.loraBridge` (`1 << 12`) |
 
 ---
@@ -28,7 +28,8 @@ bitchat's core Bluetooth LE mesh remains the universal low-power discovery, Nois
 
 - **Authenticated Negotiation (`0x24 wifiBulkOffer` / `0x25 wifiBulkAccept`)**:
   - For `.encrypted` private media `>= 16 KiB` sent to a Noise-authenticated peer advertising `.wifiBulk`, the sender generates a fresh 256-bit ephemeral `ChaChaPoly` transfer key and single-use random 128-bit Bonjour token (`bc-<16 hex>`), computes the plaintext SHA-256 digest, starts an ephemeral `NWListener` (`includePeerToPeer = true`, `_bitchat-bulk._tcp`), and sends `WiFiBulkOfferPayload` inside Noise.
-  - On iOS/macOS 26+, hardware Wi-Fi Aware capability is probed via `WACapabilities.supportedFeatures`.
+  - `LiveNetworkWiFiBulkBackend` currently runs over `Network.framework` Bonjour (`includePeerToPeer = true`, AWDL/LAN) and advertises `.awdlBonjour` (`isWiFiAwareSupported == false`); `WiFiBulkTransportKind.wifiAware` (`0x01`) is reserved on the wire for future Wi-Fi Aware (NAN) support.
+  - Although the offer wire framing permits up to `16 MiB`, `WiFiBulkTransferService` caps local bursts at `FileTransferLimits.maxFramedFileBytes` (`~1.13 MiB` framed / `1 MiB` file payload) and `4 MiB` aggregate across concurrent inbound transfers, declining larger offers with `.payloadTooLarge` before allocating receive buffers.
 - **Per-Chunk AEAD Framing & Receiver Proof (`WiFiBulkFrameCrypto`)**:
   - Connecting receivers first send a 32-byte constant-time-verified `HMAC-SHA256` proof bound to `(transferKey, transferID, serviceToken)` before the sender consumes its single-use listener or streams ciphertext, defeating LAN connection-hijacking DoS.
   - Streams 32 KiB chunks encrypted with `ChaCha20-Poly1305` under the Noise-negotiated `transferKey`, deterministic monotonic chunk-index nonces, and AAD bound to `("bitchat-wifi-bulk-v1" || transferID || payloadSHA256 || chunkIndex || flags)`.

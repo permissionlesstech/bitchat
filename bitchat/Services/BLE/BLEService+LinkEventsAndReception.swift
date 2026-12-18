@@ -1078,8 +1078,9 @@ extension BLEService {
             // consuming presence from it needs the replacement identity binding
             // and the peer-list policy for unverified presence, both of which are
             // still open questions in docs/PEER-ID-ROTATION.md. Accepting it now
-            // would add unauthenticated entries to the peer list.
-            break
+            // would add unauthenticated entries to the peer list, and falling
+            // through would blindly relay unvalidated payloads across the mesh.
+            return
 
         case .message:
             guard handleMessage(packet, from: senderID) else { return }

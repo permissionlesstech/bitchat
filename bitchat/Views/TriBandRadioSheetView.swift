@@ -6,7 +6,7 @@
 // off-grid radio layers:
 // - Core BLE Mesh (~30–100 m control plane & cross-platform interop)
 // - Band 1: Ultra Wideband (`NearbyInteraction`) centimeter precision
-// - Band 2: P2P Wi-Fi (`WiFiAware` / AWDL) high-speed AEAD local media burst
+// - Band 2: P2P Wi-Fi (AWDL / Bonjour) high-speed AEAD local media burst
 // - Band 3: BLE-attached LoRa bridge (Meshtastic / RNode KISS, 10–40 km)
 //
 // This is free and unencumbered software released into the public domain.

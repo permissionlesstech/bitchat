@@ -1128,6 +1128,105 @@ struct WiFiBulkTransferServiceTests {
         #expect(senderSucceeded)
         #expect(receivedFile?.content == imageBytes)
     }
+
+    @Test func liveNetworkBackendReportsAWDLRatherThanWiFiAware() {
+        let defaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        let backend = LiveNetworkWiFiBulkBackend()
+        let service = WiFiBulkTransferService(backend: backend, userDefaults: defaults)
+        let coordinator = TriBandRadioCoordinator(
+            uwbService: UWBRangingService(backend: MockUWBBackend(), userDefaults: defaults),
+            wifiBulkService: service,
+            loraBridgeService: LoRaBridgeService(backend: MockLoRaBackend(), userDefaults: defaults)
+        )
+
+        #expect(!backend.isWiFiAwareSupported)
+        #expect(backend.preferredTransportKind == .awdlBonjour)
+        #expect(!service.isWiFiAwareSupported)
+        let summary = TriBandRadioSheetView.activeBandsSummary(for: coordinator)
+        #expect(summary.contains("P2P Wi-Fi"))
+        #expect(!summary.contains("Wi-Fi Aware"))
+    }
+
+    @Test func oversizedOfferIsDeclinedWithPayloadTooLargeAndAggregateInboundBudgetIsEnforced() {
+        let defaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        let backend = LoopbackWiFiBulkBackend()
+        backend.stallReceiveForever = true
+        let receiver = WiFiBulkTransferService(
+            backend: backend,
+            userDefaults: defaults,
+            transferTimeoutSeconds: 30.0
+        )
+        defer { receiver.resetForPanic() }
+
+        var replies: [WiFiBulkAcceptPayload] = []
+        receiver.sendAcceptPayload = { raw, _ in
+            if let decoded = WiFiBulkAcceptPayload.decode(raw) {
+                replies.append(decoded)
+            }
+        }
+
+        let alice = PeerID(str: "1111111111111111")
+        let key = Data(repeating: 0x11, count: 32)
+        let digest = Data(repeating: 0x22, count: 32)
+
+        // 1. Offer larger than `FileTransferLimits.maxFramedFileBytes` (e.g. 2 MiB)
+        // must be declined immediately with `.payloadTooLarge` and allocate no slot.
+        let oversizedOffer = WiFiBulkOfferPayload(
+            transferID: "oversized-2mb",
+            serviceToken: "bc-0102030405060708",
+            transportKind: .awdlBonjour,
+            payloadSize: UInt32(WiFiBulkTransferService.Limits.maxInboundPayloadBytes + 1),
+            payloadSHA256: digest,
+            transferKey: key
+        )!.encode()
+        receiver.handleInboundOfferPayload(oversizedOffer, from: alice)
+        #expect(receiver.activeTransferCount == 0)
+        #expect(replies.last?.accepted == false)
+        #expect(replies.last?.declineReason == .payloadTooLarge)
+
+        // 2. Sender preflight rejects payloads exceeding `FileTransferLimits.maxPayloadBytes`.
+        receiver.peerSupportsWiFiBulk = { _ in true }
+        receiver.hasEstablishedNoiseSession = { _ in true }
+        let tooLargePacket = BitchatFilePacket(
+            fileName: "huge.bin",
+            fileSize: UInt64(FileTransferLimits.maxPayloadBytes + 1),
+            mimeType: "application/octet-stream",
+            content: Data(repeating: 0x55, count: FileTransferLimits.maxPayloadBytes + 1)
+        )
+        #expect(!receiver.shouldAttemptBulkUpgrade(for: tooLargePacket, to: alice))
+
+        // 3. Aggregate inbound budget (4 MiB) rejects a 4th ~1.1 MiB offer with `.busy`
+        // even though `maxConcurrentTransfers == 4`.
+        let nearCapBytes = UInt32(1_100_000) // 3 * 1.1M = 3.3M <= 4 MiB; 4th = 4.4M > 4 MiB
+        for i in 0..<3 {
+            let offer = WiFiBulkOfferPayload(
+                transferID: "budget-\(i)",
+                serviceToken: "bc-100000000000000\(i)",
+                transportKind: .awdlBonjour,
+                payloadSize: nearCapBytes,
+                payloadSHA256: digest,
+                transferKey: key
+            )!.encode()
+            receiver.handleInboundOfferPayload(offer, from: alice)
+            #expect(replies.last?.accepted == true)
+        }
+        #expect(receiver.activeTransferCount == 3)
+
+        let fourthOffer = WiFiBulkOfferPayload(
+            transferID: "budget-overflow",
+            serviceToken: "bc-1000000000000009",
+            transportKind: .awdlBonjour,
+            payloadSize: nearCapBytes,
+            payloadSHA256: digest,
+            transferKey: key
+        )!.encode()
+        receiver.handleInboundOfferPayload(fourthOffer, from: alice)
+        #expect(receiver.activeTransferCount == 3)
+        #expect(replies.last?.accepted == false)
+        #expect(replies.last?.declineReason == .busy)
+    }
 }
 
 // MARK: - Band 3: LoRa Bridge Tests
