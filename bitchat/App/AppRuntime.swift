@@ -668,6 +668,7 @@ final class AppRuntime {
                 }
             }
             chatViewModel.setAppActive(false)
+            conversations.clearSessionUnreadAnchor()
             dependencies.setTorAppForeground(false)
             dependencies.torGoDormantOnBackground()
             chatViewModel.handleTorDidStop()

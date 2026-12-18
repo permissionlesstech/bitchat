@@ -310,7 +310,7 @@ final class AppRouteCoordinator {
             )
         } else {
             let rumorID = handoff.rumorID.flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
-            chatViewModel.ingestPushDecryptedStandardNIP17Message(
+            return chatViewModel.ingestPushDecryptedStandardNIP17Message(
                 messageID: rumorID,
                 content: content,
                 senderPubkeyHex: senderHex,
@@ -319,7 +319,6 @@ final class AppRouteCoordinator {
                 timestamp: createdAt,
                 markAsRead: markAsRead
             )
-            return targetPeerID
         }
     }
 

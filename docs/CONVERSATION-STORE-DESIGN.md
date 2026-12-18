@@ -108,9 +108,11 @@ while a timer-batched `PublicMessagePipeline` mutates `messages` ~80 ms later
 
 - **`Conversation` is a reference-type `ObservableObject`**, one instance per
   `ConversationID` (`.mesh` / `.geohash` / `.direct`), with `@Published private(set)`
-  `messages` and unread state. Each conversation maintains its message-ID index
-  **incrementally** (insert on append, never rebuilt from scratch) and owns its cap
-  policy: `TransportConfig.meshTimelineCap` / `geoTimelineCap` / `privateChatCap`
+  `messages`, `isUnread`, and `firstUnreadMessageID` (the earliest unread message
+  in the timeline, advanced across removals and cap head-trims, and cleared when
+  read). Each conversation maintains its message-ID index **incrementally**
+  (insert on append, never rebuilt from scratch) and owns its cap policy:
+  `TransportConfig.meshTimelineCap` / `geoTimelineCap` / `privateChatCap`
   (`TransportConfig.swift:17-19`) fold into the store; `PublicTimelineStore`'s trim logic
   and `PrivateChatManager`'s cap disappear.
 - **Publishing granularity is per conversation.** Views observe ONE `Conversation`
@@ -126,7 +128,12 @@ while a timer-batched `PublicMessagePipeline` mutates `messages` ~80 ms later
   - `append(_:to:)` — incremental, dedup via the ID index
   - `upsertByID(_:in:)` — replace-or-append (media progress, edits)
   - `setDeliveryStatus(_:for:in:)` — keyed by message ID, no positional index
-  - `markRead(_:)` / `markUnread(_:)`
+  - `markRead(_:)` / `markUnread(_:firstUnreadMessageID:)` — `setSelectedPrivatePeer`
+    and `markRead` snapshot the selected direct conversation's `firstUnreadMessageID`
+    into `activeSessionUnreadAnchor` (refined via `recordSessionUnreadAnchor`, advanced
+    across message removals/trims, and cleared on reply, peer change, backgrounding, or
+    a new read→unread arrival); `requestPrivateLanding()` bumps `privateLandingRequestToken`
+    when an already-mounted private chat needs to re-land.
   - `migrateConversation(from:to:)` — the ephemeral↔stable peer-ID handoff that today
     is hand-rolled dictionary surgery in three places
   - `clear(_:)`
