@@ -20,6 +20,9 @@ struct MessageOutboxPages {
     }
 
     private static let pageSize = 12
+    // Allow one extra page inline while peers average fewer than two DMs.
+    // Keep an existing page layout until the queue fits in one page again.
+    private static let sparseInlineLimit = 2 * pageSize
     private var committed: [PeerID: [Page]] = [:]
     private var needsIndexRepair = false
     private let directory: URL?
@@ -95,7 +98,9 @@ struct MessageOutboxPages {
         writeData: (Data, URL, Data.WritingOptions) throws -> Void
     ) throws {
         let encoder = JSONEncoder()
-        if snapshot.values.reduce(0, { $0 + $1.count }) <= Self.pageSize {
+        let total = snapshot.values.reduce(0) { $0 + $1.count }
+        let keepInline = committed.isEmpty && total <= Self.sparseInlineLimit && total < 2 * snapshot.count
+        if total <= Self.pageSize || keepInline {
             let inline = Dictionary(uniqueKeysWithValues: snapshot.map { ($0.key.id, $0.value) })
             let sealed = try ChaChaPoly.seal(encoder.encode(inline), using: key).combined
             try root.writeRaw(sealed, write: writeData)
