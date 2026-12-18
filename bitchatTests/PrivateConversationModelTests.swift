@@ -42,7 +42,7 @@ struct PrivateConversationModelTests {
         )
     }
 
-    private func makeModel() -> (PrivateConversationModel, ChatViewModel, ConversationStore, PeerIdentityStore, MockTransport) {
+    private func makeModel(locationModelObserver: ((LocationChannelsModel) -> Void)? = nil) -> (PrivateConversationModel, ChatViewModel, ConversationStore, PeerIdentityStore, MockTransport) {
         let keychain = MockKeychain()
         let conversations = ConversationStore()
         let peerIdentityStore = PeerIdentityStore()
@@ -69,6 +69,7 @@ struct PrivateConversationModelTests {
             locationChannelsModel: locationModel,
             peerIdentityStore: peerIdentityStore
         )
+        locationModelObserver?(locationModel)
         return (model, vm, conversations, peerIdentityStore, transport)
     }
 
@@ -115,6 +116,32 @@ struct PrivateConversationModelTests {
         #expect(meshSummary.hasDirectConversation)
         #expect(meshSummary.displayName == "MeshCarol")
         #expect(meshSummary.mentionName == "MeshCarol")
+    }
+
+    @Test("Contact follows use the GeoDM binding or the originating public timeline, not the current tab",
+          arguments: [ChannelID.mesh, .location(GeohashChannel(level: .city, geohash: "u4pru"))])
+    func contactFollowSource(selectedChannel: ChannelID) async throws {
+        var observedLocationModel: LocationChannelsModel?
+        let (model, vm, _, _, _) = makeModel { observedLocationModel = $0 }
+        let locationModel = try #require(observedLocationModel)
+        locationModel.select(selectedChannel)
+        let didSelect = await TestHelpers.waitUntil(
+            { locationModel.selectedChannel == selectedChannel }, timeout: TestConstants.longTimeout
+        )
+        try #require(didSelect)
+        let hex = try NostrIdentity.generate().publicKeyHex
+        let dm = PeerID(nostr_: hex)
+        let sender = PeerID(nostr: hex)
+        vm.registerNostrKeyMapping(hex, for: sender)
+        vm.registerNostrKeyMapping(hex, for: dm)
+        #expect(model.contactProfileSummary(for: dm).geoChannelGeohash == nil)
+
+        vm.registerGeoDMGeohash("9q8yy", for: dm)
+        #expect(model.contactProfileSummary(for: dm).geoChannelGeohash == "9q8yy")
+        #expect(model.contactProfileSummary(for: sender, conversationPeerID: dm).geoChannelGeohash == "9q8yy")
+
+        let origin = ChannelID.location(GeohashChannel(level: .city, geohash: "dr5ru"))
+        #expect(model.contactProfileSummary(for: sender, sourcePublicChannel: origin).geoChannelGeohash == "dr5ru")
     }
 
     @Test("selectedHeaderState updates for mesh DM, GeoDM, and group conversations, and toggleBlock toggles geo block state")
