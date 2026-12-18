@@ -899,6 +899,7 @@ public final class RegistrationStore: @unchecked Sendable {
 
             for (rawPubkey, devices) in remote.devicesByPubkey {
                 let pubkey = rawPubkey.lowercased()
+                guard Self.isHexPubkey(pubkey) else { continue }
                 if !didCapacityPrune && devicesByPubkey[pubkey] == nil && devicesByPubkey.count >= replicationMaxPubkeys {
                     didCapacityPrune = true
                     let capPrune = pruneLockedDetailed(at: current, persistIfChanged: false)
@@ -1899,6 +1900,12 @@ public final class RegistrationStore: @unchecked Sendable {
         }
     }
 
+    /// A relay rejects a whole `#p` filter when one value is not hex, so a peer
+    /// or an older store file must not add such a key.
+    private static func isHexPubkey(_ key: String) -> Bool {
+        NIP98Verifier.isStrictLowercaseHex(key.lowercased(), expectedLength: 64)
+    }
+
     /// Storage key of a removed registration. It holds no pubkey and no token.
     public static func tombstoneKey(pubkeyHex: String, token: String) -> String {
         digest("tombstone", pubkeyHex.lowercased(), token.lowercased())
@@ -2599,7 +2606,7 @@ public final class RegistrationStore: @unchecked Sendable {
             }
             if let decodedSnapshot = try? JSONDecoder().decode(RegistrationSnapshot.self, from: data) {
                 lock.withLock {
-                    devicesByPubkey = decodedSnapshot.devicesByPubkey
+                    devicesByPubkey = decodedSnapshot.devicesByPubkey.filter { Self.isHexPubkey($0.key) }
                     for (storedKey, deletedAt) in decodedSnapshot.tombstones {
                         guard let pairKey = Self.tombstoneDigest(fromStoredKey: storedKey) else { continue }
                         tombstones[pairKey] = max(deletedAt, tombstones[pairKey] ?? deletedAt)
@@ -2617,8 +2624,9 @@ public final class RegistrationStore: @unchecked Sendable {
                     }
                     hasBaseSnapshotOnDisk = true
                     needsFullSnapshot = false
-                    // Rewrite a file from an older version, which holds plain-text keys.
-                    if verifiedTombstones != Set(decodedSnapshot.tombstones.keys)
+                    // Rewrite a file from an older version: plain-text keys, or a pubkey that is not hex.
+                    if devicesByPubkey.count != decodedSnapshot.devicesByPubkey.count
+                        || verifiedTombstones != Set(decodedSnapshot.tombstones.keys)
                         || Set(seenEventTimestamps.keys) != Set(decodedSnapshot.seenEventIDs.keys) {
                         markNeedsFullSnapshotLocked()
                         persistLocked()
@@ -2648,7 +2656,7 @@ public final class RegistrationStore: @unchecked Sendable {
             } else if let legacy = try? JSONDecoder().decode([String: [DeviceRegistration]].self, from: data) {
                 // Backwards-compatible migration from pre-cluster single-region volumes.
                 lock.withLock {
-                    devicesByPubkey = legacy
+                    devicesByPubkey = legacy.filter { Self.isHexPubkey($0.key) }
                     tombstones = [:]
                     verifiedTombstones = []
                     rebuildTombstoneHeapsLocked()
