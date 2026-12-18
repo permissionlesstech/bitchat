@@ -9,10 +9,10 @@ struct BLEIngressLinkRegistryTests {
         var registry = BLEIngressLinkRegistry()
         let packet = makePacket(sender: PeerID(str: "1122334455667788"), timestamp: 1)
         let peer = PeerID(str: "1122334455667788")
-        let now = Date()
+        let now = ContinuousClock.now
 
         let firstRecord = registry.recordIfNew(packet, link: .central("central-a"), peerID: peer, now: now, lifetime: 3.0)
-        let duplicateRecord = registry.recordIfNew(packet, link: .peripheral("peripheral-b"), peerID: peer, now: now.addingTimeInterval(1.0), lifetime: 3.0)
+        let duplicateRecord = registry.recordIfNew(packet, link: .peripheral("peripheral-b"), peerID: peer, now: now.advanced(by: .seconds(1)), lifetime: 3.0)
 
         #expect(firstRecord)
         #expect(!duplicateRecord)
@@ -25,10 +25,10 @@ struct BLEIngressLinkRegistryTests {
         var registry = BLEIngressLinkRegistry()
         let packet = makePacket(sender: PeerID(str: "1122334455667788"), timestamp: 1)
         let peer = PeerID(str: "1122334455667788")
-        let now = Date()
+        let now = ContinuousClock.now
 
         let firstRecord = registry.recordIfNew(packet, link: .central("central-a"), peerID: peer, now: now, lifetime: 3.0)
-        let expiredRecord = registry.recordIfNew(packet, link: .peripheral("peripheral-b"), peerID: peer, now: now.addingTimeInterval(4.0), lifetime: 3.0)
+        let expiredRecord = registry.recordIfNew(packet, link: .peripheral("peripheral-b"), peerID: peer, now: now.advanced(by: .seconds(4)), lifetime: 3.0)
 
         #expect(firstRecord)
         #expect(expiredRecord)
@@ -41,11 +41,11 @@ struct BLEIngressLinkRegistryTests {
         var registry = BLEIngressLinkRegistry()
         let packet = makePacket(sender: PeerID(str: "1122334455667788"), timestamp: 1)
         let peer = PeerID(str: "1122334455667788")
-        let now = Date()
+        let now = ContinuousClock.now
 
         let firstRecord = registry.recordIfNew(packet, link: .central("central-a"), peerID: peer, now: now, lifetime: 3.0)
         #expect(firstRecord)
-        registry.prune(before: now.addingTimeInterval(4.0))
+        registry.prune(now: now.advanced(by: .seconds(4)), lifetime: 3.0)
 
         #expect(registry.isEmpty)
         #expect(registry.link(for: packet) == nil)
@@ -211,10 +211,10 @@ struct BLEIngressLinkRegistryTests {
         let packet = makePacket(sender: PeerID(str: "1122334455667788"), timestamp: 42)
         let firstPeer = PeerID(str: "1122334455667788")
         let secondPeer = PeerID(str: "8899aabbccddeeff")
-        let now = Date()
+        let now = ContinuousClock.now
 
         let first = registry.recordIfNew(packet, link: .central("c1"), peerID: firstPeer, now: now, lifetime: 3.0)
-        let second = registry.recordIfNew(packet, link: .peripheral("p2"), peerID: secondPeer, now: now.addingTimeInterval(0.5), lifetime: 3.0)
+        let second = registry.recordIfNew(packet, link: .peripheral("p2"), peerID: secondPeer, now: now.advanced(by: .milliseconds(500)), lifetime: 3.0)
         #expect(first)
         #expect(!second)
 
@@ -223,9 +223,67 @@ struct BLEIngressLinkRegistryTests {
         #expect(registry.allLinks(for: packet) == Set([.central("c1"), .peripheral("p2")]))
         #expect(registry.allPeerIDs(for: packet) == Set([firstPeer, secondPeer]))
 
-        registry.prune(before: now.addingTimeInterval(4.0))
+        registry.prune(now: now.advanced(by: .seconds(4)), lifetime: 3.0)
         #expect(registry.allLinks(for: packet).isEmpty)
         #expect(registry.allPeerIDs(for: packet).isEmpty)
+    }
+
+    @Test
+    func recordIfNewClampsBackwardClockStepsAndSupportsInfiniteLifetime() {
+        var registry = BLEIngressLinkRegistry()
+        let peer = PeerID(str: "1122334455667788")
+        let packetA = makePacket(sender: peer, timestamp: 10)
+        let packetB = makePacket(sender: peer, timestamp: 11)
+        let t0 = ContinuousClock.now
+
+        let insertedA = registry.recordIfNew(packetA, link: .central("c1"), peerID: peer, now: t0.advanced(by: .seconds(10)), lifetime: 3.0)
+        // Synthetic backward clock input clamps `packetB` to `t0 + 10s` rather than `t0 + 5s`,
+        // so `packetB` remains inside its 3s window at `t0 + 13s`.
+        let insertedB = registry.recordIfNew(packetB, link: .central("c1"), peerID: peer, now: t0.advanced(by: .seconds(5)), lifetime: 3.0)
+        let duplicateAtBoundary = registry.recordIfNew(packetB, link: .peripheral("p2"), peerID: peer, now: t0.advanced(by: .seconds(13)), lifetime: 3.0)
+        let expiredAfterWindow = registry.recordIfNew(packetB, link: .peripheral("p2"), peerID: peer, now: t0.advanced(by: .seconds(14)), lifetime: 3.0)
+        let infiniteDuplicate = registry.recordIfNew(packetB, link: .central("c1"), peerID: peer, now: t0.advanced(by: .seconds(1_000)), lifetime: .infinity)
+
+        #expect(insertedA)
+        #expect(insertedB)
+        #expect(!duplicateAtBoundary)
+        #expect(expiredAfterWindow)
+        #expect(!infiniteDuplicate)
+    }
+
+    @Test
+    func verifiedDirectAnnounceCacheHonorsMonotonicTTLAndPrunesStorage() {
+        let t0 = ContinuousClock.now
+        let peerA = PeerID(str: "1122334455667788")
+        let peerB = PeerID(str: "8899aabbccddeeff")
+        var owners = BLEVerifiedDirectAnnounceCache(capacity: 2, ttl: 60, origin: t0)
+
+        owners.record(messageID: "msg-a", owner: peerA, now: t0.advanced(by: .seconds(10)))
+        let liveAtBoundary = owners.owner(for: "msg-a", now: t0.advanced(by: .seconds(70)))
+        let expiredPastBoundary = owners.owner(for: "msg-a", now: t0.advanced(by: .milliseconds(70_001)))
+        // Once observed expired, a synthetic backward read cannot resurrect the entry.
+        let afterBackwardRead = owners.owner(for: "msg-a", now: t0.advanced(by: .seconds(50)))
+        #expect(liveAtBoundary == peerA)
+        #expect(expiredPastBoundary == nil)
+        #expect(afterBackwardRead == nil)
+        #expect(owners.countForTesting == 1)
+
+        owners.pruneExpired(now: t0.advanced(by: .seconds(71)))
+        #expect(owners.countForTesting == 0)
+
+        // Synthetic backward clock input clamps `"msg-a"` to `t0 + 100s` (not `t0 + 80s`),
+        // keeping `"msg-a"` live at `t0 + 160s` and expiring it at `t0 + 161s`.
+        owners.record(messageID: "msg-b", owner: peerB, now: t0.advanced(by: .seconds(100)))
+        owners.record(messageID: "msg-a", owner: peerA, now: t0.advanced(by: .seconds(80)))
+        let clampedLiveA = owners.owner(for: "msg-a", now: t0.advanced(by: .seconds(160)))
+        let liveB = owners.owner(for: "msg-b", now: t0.advanced(by: .seconds(160)))
+        let clampedExpiredA = owners.owner(for: "msg-a", now: t0.advanced(by: .seconds(161)))
+        #expect(clampedLiveA == peerA)
+        #expect(liveB == peerB)
+        #expect(clampedExpiredA == nil)
+
+        owners.removeAll()
+        #expect(owners.countForTesting == 0)
     }
 }
 

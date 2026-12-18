@@ -25,7 +25,7 @@ extension BLEService {
         // and consolidate duplicate same-role connections onto that link.
         if result.isDirectAnnounce {
             let messageID = BLEIngressLinkRegistry.messageID(for: packet)
-            verifiedDirectAnnounceOwners.set(messageID, value: result.peerID, now: Date())
+            verifiedDirectAnnounceOwners.record(messageID: messageID, owner: result.peerID)
             rebindLinkAfterVerifiedDirectAnnounce(packet, to: result.peerID)
             retireRedundantPeripheralLinks(packet, to: result.peerID)
         }
