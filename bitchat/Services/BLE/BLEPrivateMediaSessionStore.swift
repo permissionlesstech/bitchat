@@ -59,6 +59,11 @@ final class BLEPrivateMediaSessionStore: @unchecked Sendable {
     private struct PeerSessionState {
         var sessionGeneration: UUID?
         var authenticatedState: BLEAuthenticatedPeerStateObservation?
+        var presence: RotatingPresence?
+        var observedPresence = false
+        var offer: (epoch: UInt32, link: BLEIngressLinkID)?
+        var retryOffer: (epoch: UInt32, link: BLEIngressLinkID)?
+        var sentEpoch: UInt32?
         var proofTimeoutMarker: BLEPrivateMediaProofTimeoutMarker?
         var proofWatchdog: BLEPrivateMediaProofWatchdog?
         var pendingPolicyResolution: BLEPendingPrivateMediaPolicyResolution?
@@ -174,6 +179,115 @@ final class BLEPrivateMediaSessionStore: @unchecked Sendable {
         }
     }
 
+    // MARK: Ephemeral direct presence (shares the exact proof lifecycle)
+
+    enum PresenceInstallation: Equatable {
+        case ignored
+        case installed(shouldSendHint: Bool)
+    }
+
+    /// Install the peer's signed alias independently of our own radio admission.
+    /// Duplicate echoes never reset observation or trigger an immediate retry.
+    func installPresence(
+        _ offer: RotatingPresence, for peer: PeerID, generation: UUID
+    ) -> PresenceInstallation {
+        lock.withLock {
+            guard var state = peers[peer], state.sessionGeneration == generation,
+                  state.authenticatedState?.sessionGeneration == generation else { return .ignored }
+            let epoch = UInt32(offer.outgoing.timestamp / 3_600_000)
+            if let previous = state.presence {
+                guard previous.epoch <= offer.epoch else { return .ignored }
+                if previous.epoch == offer.epoch,
+                   previous.outgoing.timestamp / 3_600_000 >= UInt64(epoch) { return .ignored }
+            }
+            if state.presence?.epoch != offer.epoch { state.observedPresence = false }
+            state.presence = offer
+            // A fast peer may roll over before us. Updating its binding must
+            // neither suppress our next offer nor resend our old alias.
+            peers[peer] = state
+            return .installed(shouldSendHint: state.sentEpoch.map { epoch > $0 } ?? true)
+        }
+    }
+
+    enum PresenceObservation: String {
+        case accepted = "hint-accepted"
+        case noBinding = "hint-no-binding"
+        case duplicate = "hint-duplicate"
+        case invalid = "hint-invalid"
+    }
+
+    func observePresence(
+        _ packet: BitchatPacket, for peer: PeerID, generation: UUID, at date: Date
+    ) -> PresenceObservation {
+        lock.withLock {
+            guard let state = peers[peer], state.sessionGeneration == generation,
+                  let presence = state.presence else { return .noBinding }
+            guard !state.observedPresence else { return .duplicate }
+            guard presence.matches(packet, at: date) else { return .invalid }
+            peers[peer]?.observedPresence = true
+            return .accepted
+        }
+    }
+
+    func notePresenceOffer(
+        for peer: PeerID, generation: UUID, epoch: UInt32, link: BLEIngressLinkID, accepted: Bool
+    ) {
+        lock.withLock {
+            guard let state = peers[peer], state.sessionGeneration == generation else { return }
+            if let last = state.offer, last.epoch > epoch { return }
+            if accepted {
+                peers[peer]?.offer = (epoch, link)
+                peers[peer]?.retryOffer = nil
+            } else if state.offer?.epoch != epoch {
+                peers[peer]?.retryOffer = (epoch, link)
+            }
+        }
+    }
+
+    func presenceOfferLink(for peer: PeerID, generation: UUID, epoch: UInt32) -> BLEIngressLinkID? {
+        lock.withLock {
+            guard let state = peers[peer], state.sessionGeneration == generation,
+                  let offer = state.offer, offer.epoch == epoch else { return nil }
+            return offer.link
+        }
+    }
+
+    /// Commit only a successful hint on the exact link that accepted this epoch's proof.
+    func notePresenceSent(for peer: PeerID, generation: UUID, epoch: UInt32, link: BLEIngressLinkID) {
+        lock.withLock {
+            guard let state = peers[peer], state.sessionGeneration == generation, state.presence != nil,
+                  state.offer?.epoch == epoch, state.offer?.link == link else { return }
+            peers[peer]?.sentEpoch = epoch
+        }
+    }
+
+    /// A first offer may be blocked before either side has advertised support.
+    /// Retry the failed direct write, never a successful one to a legacy peer.
+    func failedInitialOffers(epoch: UInt32) -> [(PeerID, UUID, BLEIngressLinkID)] {
+        lock.withLock {
+            peers.compactMap { peer, state in
+                guard !state.outboundConvergenceDeferred, state.presence == nil,
+                      let generation = state.sessionGeneration,
+                      let retry = state.retryOffer, retry.epoch <= epoch else { return nil }
+                return (peer, generation, retry.link)
+            }
+        }
+    }
+
+    /// This read never consumes an offer. A temporarily unavailable link
+    /// can still participate on a later tick of the same epoch.
+    func presenceRefreshesDue(epoch: UInt32) -> [(PeerID, UUID, RotatingPresence)] {
+        lock.withLock {
+            peers.compactMap { peer, state in
+                guard !state.outboundConvergenceDeferred, let generation = state.sessionGeneration,
+                      let presence = state.presence else { return nil }
+                if let last = state.sentEpoch, last >= epoch { return nil }
+                if let offer = state.offer, offer.epoch > epoch { return nil }
+                return (peer, generation, presence)
+            }
+        }
+    }
+
     // MARK: Generation transitions
 
     /// Installs a freshly authenticated generation: rotates the proof
@@ -193,6 +307,11 @@ final class BLEPrivateMediaSessionStore: @unchecked Sendable {
             let watchdogNonce = UUID()
             state.sessionGeneration = generation
             state.authenticatedState = nil
+            state.presence = nil
+            state.observedPresence = false
+            state.offer = nil
+            state.retryOffer = nil
+            state.sentEpoch = nil
             state.proofTimeoutMarker = nil
             state.proofWatchdog = BLEPrivateMediaProofWatchdog(
                 fingerprint: fingerprint,
@@ -498,6 +617,11 @@ final class BLEPrivateMediaSessionStore: @unchecked Sendable {
             guard var state = peers[peerID] else { return nil }
             state.sessionGeneration = nil
             state.authenticatedState = nil
+            state.presence = nil
+            state.observedPresence = false
+            state.offer = nil
+            state.retryOffer = nil
+            state.sentEpoch = nil
             state.proofTimeoutMarker = nil
             state.proofWatchdog = nil
             state.stateSendProgress = nil

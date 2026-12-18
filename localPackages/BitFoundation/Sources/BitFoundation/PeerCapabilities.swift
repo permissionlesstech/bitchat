@@ -47,6 +47,9 @@ public struct PeerCapabilities: OptionSet, Equatable, Hashable, Sendable {
     /// capable of long-range off-grid packet relay across separated BLE meshes.
     public static let loraBridge = PeerCapabilities(rawValue: 1 << 12)
 
+    /// Only in negotiated direct v2 presence. Never advertised by v1.
+    public static let peerIDRotation = PeerCapabilities(rawValue: 1 << 14)
+
     /// Minimal little-endian byte encoding; always at least one byte so an
     /// empty set is distinguishable from an absent TLV.
     public func encoded() -> Data {

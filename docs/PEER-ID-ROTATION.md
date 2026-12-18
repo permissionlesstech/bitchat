@@ -1,8 +1,6 @@
 # Peer ID Rotation Specification
 
-**Status:** Draft for cross-platform review. The derivations and the wire format **are implemented and tested**; nothing is wired into the shipping mesh.
-**Audience:** bitchat iOS and bitchat Android maintainers.
-**Requires agreement before going further.** This changes the wire protocol, so neither platform can ship it alone.
+The [direct BLE trial](DIRECT-ROTATING-PRESENCE.md) defines the implemented subset, including activation, signed session offers, the recognition policy and shared vectors. It defaults to off. This document describes the broader privacy proposal for Apple and Android maintainers. A public rollout still requires agreement.
 
 **Where the code is:**
 
@@ -13,13 +11,7 @@
 | Executable test vectors | `localPackages/BitFoundation/Tests/BitFoundationTests/PeerIDRotationTests.swift` |
 | Wire-format tests | `localPackages/BitFoundation/Tests/BitFoundationTests/AnnounceV2PacketTests.swift` |
 
-The code is deliberately an **opinionated working base, not a finished feature**. Every number and context string in it is a concrete proposal you can disagree with by changing one function and watching a test vector move. What is *not* implemented is the part that carries risk: nothing emits a v2 announce, and `BLEService` parses the type and explicitly ignores it, because consuming it needs both the replacement identity binding (§4.5) and a decision on how unverified presence appears in the peer list (O4).
-
-Three policy decisions were forced by the compiler when the new message type was added, and are worth reviewing as part of this:
-
-- **Not gossip-synced** (`SyncTypeFlags`). Syncing presence would defeat the purpose: a device never in radio range could collect tag blocks, turning a local beacon into a network-wide one.
-- **Not padded** (`BLEOutboundPacketPolicy`). At ~75 bytes the smallest bucket would triple the airtime of the most frequent packet in the protocol. The format is already near-constant width; making the capability and geohash fields fixed-width would be cheaper than padding. Open for argument.
-- **Parsed but ignored** on receive (`BLEService`), as above.
+The trial uses the existing authenticated identity as the only routing and UI identity. It sends a separate best-effort hint over an authenticated BLE link. It retains legacy discovery and its privacy limitations.
 
 ---
 
@@ -232,21 +224,14 @@ Mitigation for review: treat a v2 announce as *unverified presence* only, and do
 
 ## 5. Compatibility and rollout
 
-The repo already has the two mechanisms this needs, both proven in production.
+Use the [direct BLE trial](DIRECT-ROTATING-PRESENCE.md) for interoperability testing. This replaces the earlier plan to signal readiness on v1 and alternate broadcasts. Advertising bit 14 publicly would let a parser-only implementation appear ready. Sending both formats lets observers link the rotating alias to a permanent identity.
 
-**Capability bit.** `PeerCapabilities` is a `UInt64` `OptionSet` with minimal little-endian wire encoding, at least one byte, so "no TLV" and "empty set" stay distinguishable. Crucially `BLEPeerRegistry.capabilitiesWereExplicitlyAdvertised(for:)` distinguishes *old client that sent no TLV* from *new client with the bit off*. Add `peerIDRotation` at the next free bit — **bit 14** at the time of writing: bit 10 is burned and MUST NOT be reused, bit 11 is claimed by the Nostr double-ratchet work (#1107), bit 12 by courier spray receipts (#1438), and bit 13 is reserved for stickers (#1544). Re-check the claim table in `PeerCapabilities.swift` before assigning; whichever platform implements first pins the number in a shared test vector.
-
-**Observed-version gating.** `MeshTopologyTracker.recordObservedVersion(_:for:)` records the highest protocol version seen from each node, and `computeRoute(…, requiringVersion:)` refuses paths through nodes not observed at that version. `docs/SOURCE_ROUTING.md` records this as the shipped pattern for a compatible rollout. The same shape applies here.
-
-**Phased plan.**
-
-| Phase | Behaviour |
+| Stage | Behaviour |
 |---|---|
-| 1 | Both platforms ship the ability to **parse** v2 announces and advertise the capability, while still sending v1. Purely additive; a v2 announce from a test build is understood rather than dropped. |
-| 2 | Send v1 **and** v2 announces, alternating. New clients prefer v2 and ignore the v1 from a peer they have recognised via v2; old clients see only the v1. Costs airtime, buys a no-flag-day transition. |
-| 3 | Once telemetry-free judgement says adoption is sufficient, a setting (default on) suppresses v1 announces. A device that suppresses v1 becomes invisible to old clients — that is the intended cost of unlinkability, and it must be stated in the UI, not buried. |
-
-During phases 2–3 a device runs **both** a stable v1 ID and a rotating v2 ID. They must never appear as two peers; a peer recognised by both paths has to collapse to one entry. The repo has the beginnings of this in `MessageRouter.peerIDAliases` and `ChatPeerIdentityCoordinator.migrateChatState`, but they were built for panic-reset rotation, not steady-state rotation.
+| 1 | Pin both cross-platform codecs and verify the signed binding and direct frame vectors. |
+| 2 | Validate offers and consume direct hints in the live Noise generation. Ignore unbound presence. |
+| 3 | Enable emission in coordinated builds, only after a valid authenticated offer. Check mixed versions and hourly rollover on physical devices. |
+| Later | Review private bootstrap, stranger discovery, favourite recognition, routing and durable identity migration before suppressing v1. |
 
 ## 6. Impact inventory
 
@@ -318,7 +303,7 @@ symmetric-tag flaw.
 
 Also asserted, and worth reproducing on Android because they are the properties rather than the numbers: both sides of a real X25519 pair derive the identical tag from opposite key halves; consecutive epochs produce unrelated IDs; the ±1 epoch window matches across a boundary but two epochs out does not; the tag block is always 64 bytes regardless of how many tags it carries; a match is found regardless of slot position; and the binding message is fixed-width so a short input cannot shift a later field into an earlier field's position.
 
-Still to be written jointly: a full `announceV2` packet as a hex blob, and the §4.5 signature over a fixed key. Whichever platform writes a vector, the other MUST reproduce it from this document rather than from the first platform's code.
+The [shared acceptance vector](DIRECT-ROTATING-PRESENCE.md#shared-acceptance-vector) includes the complete wire frame and signature. The two clients verify it independently.
 
 ## 8. Open questions for review
 

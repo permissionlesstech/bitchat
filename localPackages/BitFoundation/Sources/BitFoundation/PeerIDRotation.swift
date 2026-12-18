@@ -9,10 +9,6 @@
 import Foundation
 private import CryptoKit
 
-// periphery:ignore - intentionally unreferenced by production code. These are
-// the reviewable primitives for a protocol change that cannot ship until both
-// platforms agree on it; wiring them into the transport is the next step, not
-// this one. Delete this annotation when the mesh starts using them.
 /// Derivations for rotating peer IDs and pairwise recognition tags.
 ///
 /// See `docs/PEER-ID-ROTATION.md` for the design, the threat model, and the
@@ -81,6 +77,7 @@ public enum PeerIDRotation {
     /// each other for no reason a person could understand.
     public static func candidateEpochs(around date: Date) -> [UInt32] {
         let current = epoch(at: date)
+        if current == .max { return [current - 1, current] }
         return current == 0 ? [0, 1] : [current - 1, current, current + 1]
     }
 
@@ -188,10 +185,9 @@ public enum PeerIDRotation {
         tags: [Data],
         randomBytes: (Int) -> Data = Self.secureRandomBytes
     ) -> Data {
-        var slots = tags.prefix(tagSlots).map { $0.prefix(idLength) }
+        let slots = tags.prefix(tagSlots).map { $0.prefix(idLength) }
         // Order must carry no information, so shuffle rather than appending
         // real tags at the front.
-        slots.shuffle()
         var block = Data()
         for slot in slots {
             block.append(slot)
@@ -203,7 +199,10 @@ public enum PeerIDRotation {
         if padding > 0 {
             block.append(randomBytes(padding))
         }
-        return block
+        // Shuffle padding with real tags, including the common single-tag case.
+        guard var shuffled = Self.tags(fromBlock: block) else { return block }
+        shuffled.shuffle()
+        return shuffled.reduce(into: Data()) { $0.append($1) }
     }
 
     /// Splits a received block back into candidate tags.
@@ -217,6 +216,8 @@ public enum PeerIDRotation {
         }
     }
 
+    // periphery:ignore - BitFoundationTests exercise this wider discovery window.
+    // Authenticated direct hints must match the single signed epoch.
     /// Whether any slot in `block` holds the tag we expect a specific peer to
     /// have put there, for an announce carrying `peerID`.
     ///
@@ -304,7 +305,7 @@ public enum PeerIDRotation {
 
     /// Length-independent comparison, so a match cannot be found byte by byte
     /// through timing.
-    private static func constantTimeEquals(_ lhs: Data, _ rhs: Data) -> Bool {
+    static func constantTimeEquals(_ lhs: Data, _ rhs: Data) -> Bool {
         guard lhs.count == rhs.count else { return false }
         var difference: UInt8 = 0
         for (left, right) in zip(lhs, rhs) {

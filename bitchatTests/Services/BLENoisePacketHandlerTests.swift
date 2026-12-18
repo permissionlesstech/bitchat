@@ -81,7 +81,7 @@ struct BLENoisePacketHandlerTests {
                 recorder.clearedSessions.append(peerID)
                 recorder.events.append("clearSession")
             },
-            handleAuthenticatedPeerState: { peerID, payload, generation in
+            handleAuthenticatedPeerState: { peerID, payload, generation, _ in
                 recorder.authenticatedPeerStates.append((peerID, payload, generation))
             },
             deliverNoisePayload: { peerID, type, payload, timestamp in
@@ -150,7 +150,7 @@ struct BLENoisePacketHandlerTests {
                     recorder.clearedSessions.append(peerID)
                     service.clearSession(for: peerID)
                 },
-                handleAuthenticatedPeerState: { peerID, payload, generation in
+                handleAuthenticatedPeerState: { peerID, payload, generation, _ in
                     recorder.authenticatedPeerStates.append(
                         (peerID, payload, generation)
                     )

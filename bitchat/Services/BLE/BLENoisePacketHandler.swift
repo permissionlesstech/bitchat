@@ -6,6 +6,9 @@ import Foundation
 struct BLENoiseHandshakeHandlingResult {
     let processed: Bool
     let didEstablishAuthenticatedSession: Bool
+    /// Nil on a responder completion. An initiator must distinguish a
+    /// successful exact-link message 3 write from a legacy routed fallback.
+    var finalResponseSentDirectly: Bool? = nil
 }
 
 struct BLENoiseDecryptionResult {
@@ -40,6 +43,8 @@ struct BLENoisePacketHandlerEnvironment {
     let initiateHandshake: (PeerID) -> Void
     /// Broadcasts a packet on the mesh (caller is already on the message queue).
     let broadcastPacket: (BitchatPacket) -> Void
+    /// Called only for the final response of an authenticated XX initiator.
+    var sendFinalHandshakeOnIngress: ((BitchatPacket, PeerID, BitchatPacket) -> Bool)? = nil
     /// Updates the registry last-seen timestamp for the peer (async barrier write).
     let updatePeerLastSeen: (PeerID) -> Void
     /// Decrypts an encrypted payload from the peer (crypto).
@@ -51,7 +56,8 @@ struct BLENoisePacketHandlerEnvironment {
     let handleAuthenticatedPeerState: (
         _ peerID: PeerID,
         _ payload: Data,
-        _ sessionGeneration: UUID
+        _ sessionGeneration: UUID,
+        _ packet: BitchatPacket
     ) -> Void
     /// Delivers `.noisePayloadReceived` to the UI as one main-actor hop.
     let deliverNoisePayload: (
@@ -114,6 +120,7 @@ final class BLENoisePacketHandler {
                     peerID,
                     packet.payload
                 )
+                var finalResponseSentDirectly: Bool?
                 if let response = result.response {
                     // Send response
                     let responsePacket = BitchatPacket(
@@ -125,8 +132,14 @@ final class BLENoisePacketHandler {
                         signature: nil,
                         ttl: env.messageTTL
                     )
-                    // We're on messageQueue from delegate callback
-                    env.broadcastPacket(responsePacket)
+                    if result.didEstablishAuthenticatedSession {
+                        finalResponseSentDirectly = env.sendFinalHandshakeOnIngress?(
+                            packet, peerID, responsePacket
+                        ) ?? false
+                    }
+                    if finalResponseSentDirectly != true {
+                        env.broadcastPacket(responsePacket)
+                    }
                 }
 
                 // The serialized authentication callback installs transport
@@ -134,7 +147,8 @@ final class BLENoisePacketHandler {
                 return BLENoiseHandshakeHandlingResult(
                     processed: true,
                     didEstablishAuthenticatedSession:
-                        result.didEstablishAuthenticatedSession
+                        result.didEstablishAuthenticatedSession,
+                    finalResponseSentDirectly: finalResponseSentDirectly
                 )
             } catch let managedFailure as NoiseManagedHandshakeFailure {
                 SecureLogger.error(
@@ -239,7 +253,8 @@ final class BLENoisePacketHandler {
                 env.handleAuthenticatedPeerState(
                     peerID,
                     Data(payloadData),
-                    decryption.sessionGeneration
+                    decryption.sessionGeneration,
+                    packet
                 )
                 return
             }

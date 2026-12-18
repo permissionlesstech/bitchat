@@ -309,10 +309,10 @@ extension BLEService {
         emitAuthenticatedPeerStatePacket(to: normalizedPeerID)
     }
 
-    private func sendAuthenticatedPeerStateEcho(to peerID: PeerID) {
+    private func sendAuthenticatedPeerStateEcho(to peerID: PeerID, directLink: BLEIngressLinkID?, at now: Date) {
         let normalizedPeerID = peerID.toShort()
         guard privateMediaSessions.markPeerStateEchoReply(for: normalizedPeerID) else { return }
-        emitAuthenticatedPeerStatePacket(to: normalizedPeerID)
+        emitAuthenticatedPeerStatePacket(to: normalizedPeerID, preferredLink: directLink, at: now)
     }
 
     func probeAuthenticatedPeerStateIfNeeded(
@@ -371,12 +371,84 @@ extension BLEService {
         }
     }
 
-    private func emitAuthenticatedPeerStatePacket(to normalizedPeerID: PeerID) {
+    func refreshRotatingPresence(at date: Date) {
+        guard rotatingPresenceEnabled, !isPanicSuspended else { return }
+        let epoch = PeerIDRotation.epoch(at: date)
+        for (peer, generation, link) in privateMediaSessions.failedInitialOffers(epoch: epoch) {
+            guard currentNoiseAuthenticatedLinks(to: peer).contains(link),
+                  noiseService.sessionGeneration(for: peer) == generation else { continue }
+            emitAuthenticatedPeerStatePacket(to: peer, preferredLink: link, at: date, presenceOnly: true)
+        }
+        for (peer, generation, previous) in privateMediaSessions.presenceRefreshesDue(epoch: epoch) {
+            guard hasCurrentNoiseAuthenticatedLink(to: peer),
+                  noiseService.sessionGeneration(for: peer) == generation else { continue }
+            // After a long suspend both peers may have stale remote aliases.
+            // Renew our proof first so neither side waits for the other.
+            let offered = privateMediaSessions.presenceOfferLink(for: peer, generation: generation, epoch: epoch)
+            if offered.map({ currentNoiseAuthenticatedLinks(to: peer).contains($0) }) != true {
+                emitAuthenticatedPeerStatePacket(to: peer, at: date, presenceOnly: true)
+            }
+            guard let refreshed = noiseService.refreshPresence(previous, at: date) else {
+                logPresence(epoch: epoch, outcome: "remote-binding-expired")
+                continue
+            }
+            sendRotatingPresence(refreshed, to: peer, generation: generation)
+        }
+    }
+
+    private func sendRotatingPresence(_ presence: RotatingPresence, to peer: PeerID, generation: UUID) {
+        let epoch = UInt32(presence.outgoing.timestamp / 3_600_000)
+        guard let link = privateMediaSessions.presenceOfferLink(for: peer, generation: generation, epoch: epoch)
+        else {
+            logPresence(epoch: epoch, outcome: "binding-pending")
+            return
+        }
+        guard sendPresenceFrame(presence.outgoing, to: peer, generation: generation, over: link) else {
+            logPresence(epoch: epoch, outcome: "hint-not-admitted")
+            return
+        }
+        privateMediaSessions.notePresenceSent(for: peer, generation: generation, epoch: epoch, link: link)
+        logPresence(epoch: epoch, outcome: "hint-sent")
+    }
+
+    private func emitAuthenticatedPeerStatePacket(
+        to normalizedPeerID: PeerID,
+        preferredLink: BLEIngressLinkID? = nil,
+        at now: Date = Date(),
+        presenceOnly: Bool = false
+    ) {
         let capabilities = localIdentityState.snapshot().advertisedCapabilities
-        let state = AuthenticatedPeerStatePacket(
-            capabilities: capabilities,
-            signingPublicKey: noiseService.getSigningPublicKeyData()
-        )
+        let signingKey = noiseService.getSigningPublicKeyData()
+        if rotatingPresenceEnabled, !isPanicSuspended,
+           let generation = privateMediaSessions.currentGeneration(for: normalizedPeerID),
+           noiseService.sessionGeneration(for: normalizedPeerID) == generation {
+            let links = currentNoiseAuthenticatedLinks(to: normalizedPeerID)
+            if let link = preferredLink.flatMap({ links.contains($0) ? $0 : nil }) ?? links.first,
+               let binding = noiseService.localRotationBinding(at: now) {
+                let proof = AuthenticatedPeerStatePacket(
+                    capabilities: capabilities, signingPublicKey: signingKey, rotationBinding: binding
+                )
+                let epoch = PeerIDRotation.epoch(at: now)
+                if let payload = BLENoisePayloadFactory.authenticatedPeerState(proof),
+                   var packet = try? makeEncryptedNoisePacket(payload, to: normalizedPeerID) {
+                    // The Noise envelope already authenticates this single-hop proof.
+                    // Keep it unpadded and unsigned so it fits a 182-byte ATT write.
+                    packet.ttl = 1
+                    let accepted = sendPresenceFrame(
+                        packet, to: normalizedPeerID, generation: generation, over: link
+                    )
+                    privateMediaSessions.notePresenceOffer(
+                        for: normalizedPeerID, generation: generation, epoch: epoch, link: link, accepted: accepted
+                    )
+                    logPresence(epoch: epoch, outcome: accepted ? "binding-sent" : "binding-not-admitted")
+                    if accepted { return }
+                }
+            }
+        }
+        // A failed optional extension must not block the legacy capability
+        // exchange. Rebuild from scratch so no binding ever enters the mesh.
+        guard !presenceOnly else { return }
+        let state = AuthenticatedPeerStatePacket(capabilities: capabilities, signingPublicKey: signingKey)
         guard let payload = BLENoisePayloadFactory.authenticatedPeerState(state) else {
             SecureLogger.error("Failed to encode authenticated peer state", category: .security)
             return
@@ -387,7 +459,9 @@ extension BLEService {
     func handleAuthenticatedPeerState(
         _ payload: Data,
         from peerID: PeerID,
-        sessionGeneration generation: UUID
+        sessionGeneration generation: UUID,
+        directLink: BLEIngressLinkID? = nil,
+        at now: Date = Date()
     ) {
         // Engine-only, like handleNoisePeerAuthenticated: the closure below
         // runs on the noise manager's queue while this engine slot stays
@@ -452,7 +526,27 @@ extension BLEService {
 
         // Bounded echo lets initiator/responder converge even when message 3,
         // the initial proof, or an earlier echo was dropped on BLE.
-        sendAuthenticatedPeerStateEcho(to: normalizedPeerID)
+        sendAuthenticatedPeerStateEcho(to: normalizedPeerID, directLink: directLink, at: now)
+        // Optional and independent of capability/receipt policy. Only a signed
+        // offer on the live generation permits one unsigned, direct hint.
+        if rotatingPresenceEnabled, let binding = state.rotationBinding {
+            if let directLink, currentNoiseAuthenticatedLinks(to: normalizedPeerID).contains(directLink),
+               let presence = noiseService.rotatingPresence(
+                   binding: binding, remoteStatic: publicKey, signingKey: state.signingPublicKey, at: now
+               ) {
+                let result = privateMediaSessions.installPresence(
+                    presence, for: normalizedPeerID, generation: generation
+                )
+                if case .installed(let shouldSendHint) = result {
+                    logPresence(epoch: presence.epoch, outcome: "binding-accepted")
+                    if shouldSendHint {
+                        sendRotatingPresence(presence, to: normalizedPeerID, generation: generation)
+                    }
+                }
+            } else {
+                logPresence(epoch: nil, outcome: "binding-rejected")
+            }
+        }
         // Purge any prekey bundle cached under a different/legacy signing key
         // and verify any pending bundle that arrived before Noise auth landed.
         prekeyBundleStore.invalidate(forNoiseKey: publicKey, unlessSignedBy: state.signingPublicKey)

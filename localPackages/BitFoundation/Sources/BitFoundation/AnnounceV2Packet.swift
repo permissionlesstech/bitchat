@@ -8,9 +8,6 @@
 
 import Foundation
 
-// periphery:ignore - intentionally unreferenced by production code; nothing
-// emits or consumes this type yet, and BLEService parses it only to ignore it.
-// Delete this annotation when the mesh starts using it.
 /// Identity-free presence announcement for rotating peer IDs.
 ///
 /// The v1 `AnnouncementPacket` broadcasts, in cleartext, every 4–30 seconds: the
@@ -29,17 +26,9 @@ import Foundation
 ///   flooding. Publishing a crowd's adjacency graph is not a reasonable price
 ///   for routing efficiency.
 ///
-/// **Unsigned, on purpose and not without cost.** There is no key to verify a
-/// signature against without disclosing one, so this asserts only "somebody is
-/// here, and here are some tags". An attacker can therefore emit noise — bounded
-/// by existing announce and connection rate limits — but cannot impersonate a
-/// specific peer, because forging a recognition tag needs one of the two private
-/// keys, and cannot send anything without completing a handshake. The intended
-/// posture is to treat a v2 announce as *unverified presence* and not surface it
-/// until a tag matches or a handshake completes. See open question O4 in
-/// `docs/PEER-ID-ROTATION.md`.
-///
-/// Not emitted or consumed by the shipping mesh yet.
+/// Unsigned hints never establish identity or liveness. The direct-link
+/// profile checks a signed Noise binding and a directional tag before
+/// recording an observation. See docs/PEER-ID-ROTATION.md.
 public struct AnnounceV2Packet: Equatable, Sendable {
     /// Rotation epoch this announce was built for. Carried explicitly so a
     /// receiver matches against a stated epoch instead of guessing.
@@ -113,12 +102,13 @@ public struct AnnounceV2Packet: Equatable, Sendable {
             case .entry(let rawType, let value):
                 switch TLVType(rawValue: rawType) {
                 case .epoch:
-                    guard let parsed: UInt32 = value.readBigEndian() else { return nil }
+                    guard epoch == nil, value.count == 4, let parsed: UInt32 = value.readBigEndian() else { return nil }
                     epoch = parsed
                 case .tagBlock:
-                    guard value.count == tagBlockLength else { return nil }
+                    guard tagBlock == nil, value.count == tagBlockLength else { return nil }
                     tagBlock = Data(value)
                 case .capabilities:
+                    guard capabilities == nil, (1...8).contains(value.count) else { return nil }
                     let bytes = Data(value)
                     let decoded = PeerCapabilities(encoded: bytes)
                     // Canonicality check, matching AuthenticatedPeerStatePacket: a
@@ -127,7 +117,8 @@ public struct AnnounceV2Packet: Equatable, Sendable {
                     guard decoded.encoded() == bytes else { return nil }
                     capabilities = decoded
                 case .bridgeGeohash:
-                    guard value.count <= 12, let text = String(data: value, encoding: .utf8) else { return nil }
+                    guard bridgeGeohash == nil, (1...12).contains(value.count),
+                          let text = String(data: value, encoding: .utf8) else { return nil }
                     bridgeGeohash = text
                 case nil:
                     // Unknown TLV: skip, for forward compatibility.

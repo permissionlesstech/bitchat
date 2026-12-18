@@ -300,6 +300,23 @@ final class NoiseEncryptionService: @unchecked Sendable {
         }
     }
 
+    func localRotationBinding(at date: Date) -> Data? {
+        try? RotatingPresence.binding(local: staticIdentityKey, signing: signingKey, at: date)
+    }
+
+    func refreshPresence(_ presence: RotatingPresence, at date: Date) -> RotatingPresence? {
+        presence.refreshed(local: staticIdentityKey, at: date)
+    }
+
+    func rotatingPresence(
+        binding: Data, remoteStatic: Data, signingKey: Data, at date: Date
+    ) -> RotatingPresence? {
+        RotatingPresence(
+            binding: binding, remoteStatic: remoteStatic, signingKey: signingKey,
+            local: staticIdentityKey, at: date
+        )
+    }
+
     private static func generateAndSaveKey<Key>(
         keychain: KeychainManagerProtocol,
         keyName: String,

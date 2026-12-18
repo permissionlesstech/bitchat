@@ -827,6 +827,8 @@ extension BLEService {
 
         // Reduced logging - only log errors, not every announce
         
+        refreshRotatingPresence(at: Date())
+
         // Create announce payload with both noise and signing public keys
         let noisePub = noiseService.getStaticPublicKeyData()  // For noise handshakes and peer identification
         let signingPub = noiseService.getSigningPublicKeyData()  // For signature verification

@@ -53,7 +53,7 @@ public enum MessageType: UInt8 {
     /// after `voiceFrame` have only ever been allocated forward. `0x2A`/`0x2B`
     /// are spoken for by the courier spray-ack work, hence `0x2C`.
     ///
-    /// Not emitted or consumed by the shipping mesh yet; see
+    /// Restricted to negotiated direct links in interoperability builds. See
     /// `docs/PEER-ID-ROTATION.md`.
     case announceV2 = 0x2C
 
