@@ -304,26 +304,47 @@ final class ChatPeerIdentityCoordinator {
     }
 
     /// Returns the authenticated aliases bound to `peerID` (unprefixed 64-hex
-    /// Noise key and non-GeoDM `nostr_<16hex>` account-DM alias) so unread badge
-    /// checks, conversation opening, and read-state clearing stay symmetric.
+    /// Noise key and bound account-DM `nostr_<16hex>` alias) so unread badge
+    /// checks, timeline merging, conversation opening, and read-state clearing
+    /// stay symmetric.
     @MainActor
     func peerUnreadAliases(for peerID: PeerID) -> (noiseKeyPeerID: PeerID?, nostrPeerID: PeerID?) {
         let aliases = resolvePeerAliases(for: peerID)
+        let authenticatedNostrPeerID: PeerID? = {
+            guard let context,
+                  let nostrPeerID = aliases.nostrPeerID,
+                  let noiseKey = aliases.noiseKey,
+                  context.accountDMNoiseKey(for: nostrPeerID) == noiseKey else {
+                return nil
+            }
+            return nostrPeerID
+        }()
+        if peerID.isGeoDM,
+           let resolvedNostr = aliases.nostrPeerID,
+           resolvedNostr != peerID {
+            return (nil, nil)
+        }
         return (
             noiseKeyPeerID: aliases.noiseKey.map { PeerID(hexData: $0) },
-            nostrPeerID: aliases.nostrPeerID
+            nostrPeerID: authenticatedNostrPeerID
         )
     }
 
     /// Returns the authenticated account-DM `nostr_<16hex>` alias bound to a
     /// mesh short ID or stable Noise-key peer ID, or `nil` for location GeoDMs,
     /// groups, or colliding Nostr key prefixes.
+    ///
+    /// Opening a chat folds this alias into the contact for good, so it uses
+    /// the same rule as `consolidateAccountConversationAliases`: the thread
+    /// must be an account DM (mapped key, recorded wire mode, no geohash) bound
+    /// to this contact's Noise key. A `/msg` thread to a location identity has
+    /// no recorded mode and stays on its own.
     @MainActor
     func accountNostrPeerID(for peerID: PeerID) -> PeerID? {
         guard isMeshOrNoisePeerID(peerID) else {
             return nil
         }
-        return resolvePeerAliases(for: peerID).nostrPeerID
+        return peerUnreadAliases(for: peerID).nostrPeerID
     }
 
     @MainActor

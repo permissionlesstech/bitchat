@@ -703,10 +703,13 @@ struct PeerListModelTests {
             #expect(model.meshRows.first(where: { $0.peerID == stableID })?.hasUnread == true)
             #expect(model.inboxRows.first(where: { $0.peerID == stableID })?.hasUnread == true)
 
-            // 3. Clear the BLE unread flag and mark a Nostr DM keyed by `PeerID(nostr_: hex)` unread.
-            //    The favorited peer's Bech32 `npub1...` must decode to match it.
+            // 3. Clear the BLE unread flag and mark an inbound account-DM Nostr thread
+            //    keyed by `PeerID(nostr_: hex)` unread. The favorited peer's Bech32
+            //    `npub1...` must decode to match it.
             let nostrDMKey = PeerID(nostr_: bobNostr.publicKeyHex)
             viewModel.markPrivateChatRead(shortID)
+            viewModel.registerNostrKeyMapping(bobNostr.publicKeyHex, for: nostrDMKey)
+            NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: bobNostr.publicKeyHex)
             _ = viewModel.conversations.append(
                 BitchatMessage(
                     id: "nostr-unread-npub",
@@ -736,8 +739,6 @@ struct PeerListModelTests {
             viewModel.markPrivateChatRead(nostrDMKey)
             viewModel.markPrivateChatUnread(shortID)
 
-            viewModel.registerNostrKeyMapping(bobNostr.publicKeyHex, for: nostrDMKey)
-            NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: bobNostr.publicKeyHex)
             #expect(viewModel.hasUnreadMessages(for: nostrDMKey))
             #expect(!viewModel.hasUnreadMessages(for: geoDMKey))
 
@@ -752,6 +753,8 @@ struct PeerListModelTests {
                 nostrPubkey: routeNostr.publicKeyHex,
                 nickname: "route-only"
             )
+            viewModel.registerNostrKeyMapping(routeNostr.publicKeyHex, for: routeNostrDM)
+            NostrPeerInteropStore.shared.recordMode(.bitchatNIP44v2, forPubkeyHex: routeNostr.publicKeyHex)
             viewModel.markPrivateChatUnread(routeStableID)
             #expect(viewModel.hasUnreadMessages(for: routeShortID))
             viewModel.markPrivateChatRead(routeStableID)
@@ -772,6 +775,8 @@ struct PeerListModelTests {
                 FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: inviteKey)
             }
 
+            // An inbound account DM records its wire mode, as the inbound pipeline does.
+            NostrPeerInteropStore.shared.recordMode(.bitchatNIP44v2, forPubkeyHex: inviteNostr.publicKeyHex)
             viewModel.registerNostrKeyMapping(inviteNostr.publicKeyHex, for: inviteNostrDM)
             _ = viewModel.conversations.append(
                 BitchatMessage(
