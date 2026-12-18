@@ -1346,7 +1346,8 @@ final class ChatPrivateConversationCoordinator {
         // Reject unsolicited BLE strangers so zero-interaction passersby cannot
         // plant persistent route state or trigger hybrid Nostr/Tor activation.
         guard hasSentDMMessage(to: peerID, peerNoiseKey: peerNoiseKey)
-                || context.favoriteRelationship(forNoiseKey: peerNoiseKey)?.isFavorite == true else {
+                || context.favoriteRelationship(forNoiseKey: peerNoiseKey)?.isFavorite == true
+                || context.hasStoredNostrPeerRoute(forNoiseKey: peerNoiseKey) else {
             return
         }
 

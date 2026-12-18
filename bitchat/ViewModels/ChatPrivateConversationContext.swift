@@ -152,6 +152,8 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     /// Pass `authenticatedOverNoise: true` only when the binding arrived over a
     /// Noise session for `noiseKey`; only then may it replace a different npub.
     func storeNostrPeerRoute(noiseKey: Data, nostrPubkey: String, nickname: String, authenticatedOverNoise: Bool)
+    /// True when this device already stores a verified Nostr route for `noiseKey`.
+    func hasStoredNostrPeerRoute(forNoiseKey noiseKey: Data) -> Bool
     /// True when this device stores a Nostr pubkey for `noiseKey` (favorite,
     /// Nostr route or verified group binding) that differs from `nostrPubkey`.
     func storedNostrPubkeyDiffers(forNoiseKey noiseKey: Data, from nostrPubkey: String) -> Bool
@@ -231,6 +233,7 @@ extension ChatPrivateConversationContext {
     func mySigningPublicKey() -> Data { Data() }
     func sendNostrRouteExchangePayload(_ payload: Data, to peerID: PeerID) {}
     func storeNostrPeerRoute(noiseKey: Data, nostrPubkey: String, nickname: String, authenticatedOverNoise: Bool) {}
+    func hasStoredNostrPeerRoute(forNoiseKey noiseKey: Data) -> Bool { false }
     func hybridSenderNickname(for peerID: PeerID, noiseKey: Data?) -> String? { nil }
     func hasDirectNostrRoute(for peerID: PeerID) -> Bool { false }
     func isDeletedPrivateMessage(
@@ -372,6 +375,10 @@ extension ChatViewModel: ChatPrivateConversationContext {
             }
             syncDirectNostrRoutes()
         }
+    }
+
+    func hasStoredNostrPeerRoute(forNoiseKey noiseKey: Data) -> Bool {
+        nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: noiseKey) != nil
     }
 
     func boundAccountNostrThreads(forNoiseKey noiseKey: Data) -> [PeerID] {

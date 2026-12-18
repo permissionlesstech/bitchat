@@ -260,6 +260,7 @@ struct NotificationPayload: Equatable, Sendable {
     var peerID: String?
     var isWakeup = false
     var handoffID: String?
+    var hasHandoffID = false
     var target: String?
     var deepLink: String?
     var isSilentControl = false
@@ -269,6 +270,7 @@ struct NotificationPayload: Equatable, Sendable {
         peerID: String? = nil,
         isWakeup: Bool = false,
         handoffID: String? = nil,
+        hasHandoffID: Bool? = nil,
         target: String? = nil,
         deepLink: String? = nil,
         isSilentControl: Bool = false,
@@ -277,6 +279,7 @@ struct NotificationPayload: Equatable, Sendable {
         self.peerID = peerID
         self.isWakeup = isWakeup
         self.handoffID = handoffID
+        self.hasHandoffID = hasHandoffID ?? (handoffID != nil)
         self.target = target
         self.deepLink = deepLink
         self.isSilentControl = isSilentControl
@@ -287,6 +290,7 @@ struct NotificationPayload: Equatable, Sendable {
         self.peerID = userInfo["peerID"] as? String
         self.isWakeup = (userInfo["bitchat_wakeup"] as? Bool) == true
         self.handoffID = userInfo["bitchat_handoff_id"] as? String
+        self.hasHandoffID = userInfo["bitchat_handoff_id"] != nil
         self.target = userInfo["target"] as? String
         self.deepLink = userInfo["deeplink"] as? String
         self.isSilentControl = (userInfo["bitchat_silent_control"] as? Bool) == true

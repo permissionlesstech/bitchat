@@ -289,7 +289,7 @@ struct ChatViewModelEncryptedHistoryTests {
             let remoteNostr = try NostrIdentity.generate()
             let accountPeerID = PeerID(nostr_: remoteNostr.publicKeyHex)
             defer {
-                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: noiseKey)
                 InboxPinnedChats.unpin(fingerprint)
                 InboxMutedChats.unmute(fingerprint)
                 InboxMutedChats.unmute(stablePeerID.id)
