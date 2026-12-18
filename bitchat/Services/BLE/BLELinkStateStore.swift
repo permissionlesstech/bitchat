@@ -118,33 +118,27 @@ final class BLELinkStateStore {
         }
     }
 
-    /// Picks the oldest non-connected pending connect that can be safely
-    /// cancelled to make room for a live discovery (or a fresher wake-on-proximity
-    /// target). Prefers speculative/restored background pending connects over
-    /// fresh live connect attempts, with restored (`pendingArmedAt == nil`)
-    /// entries treated as oldest.
+    /// Picks the oldest speculative/restored background pending connect that
+    /// can be safely cancelled to make room for an eligible live discovery or
+    /// fresher wake-on-proximity target. Never evicts an active live connect
+    /// attempt. Restored (`pendingArmedAt == nil`) entries sort oldest first.
     func oldestEvictablePendingConnect(
-        excluding excludedPeripheralID: String? = nil,
-        backgroundPendingOnly: Bool = false
+        excluding excludedPeripheralID: String? = nil
     ) -> BLEPeripheralLinkState? {
         assertOwned()
         let candidates = peripherals.values.filter { state in
-            guard state.isConnecting && !state.isConnected else { return false }
+            guard state.isConnecting && !state.isConnected && state.isBackgroundPendingConnect else {
+                return false
+            }
             if let excludedPeripheralID,
                state.peripheral.identifier.uuidString == excludedPeripheralID {
                 return false
             }
-            if backgroundPendingOnly {
-                return state.isBackgroundPendingConnect
-            }
             return true
         }
         return candidates.min { lhs, rhs in
-            if lhs.isBackgroundPendingConnect != rhs.isBackgroundPendingConnect {
-                return lhs.isBackgroundPendingConnect
-            }
-            let lhsDate = lhs.pendingArmedAt ?? lhs.lastConnectionAttempt ?? .distantPast
-            let rhsDate = rhs.pendingArmedAt ?? rhs.lastConnectionAttempt ?? .distantPast
+            let lhsDate = lhs.pendingArmedAt ?? .distantPast
+            let rhsDate = rhs.pendingArmedAt ?? .distantPast
             if lhsDate != rhsDate {
                 return lhsDate < rhsDate
             }

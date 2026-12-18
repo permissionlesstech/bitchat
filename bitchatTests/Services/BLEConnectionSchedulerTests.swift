@@ -352,6 +352,78 @@ struct BLEConnectionSchedulerTests {
         )
         #expect(duringCooldown == .ignore)
     }
+
+    @Test
+    func preemptionEligibilityEnforcesForegroundAdmissionGates() {
+        let scheduler = BLEConnectionScheduler<String>(
+            connectRateLimitInterval: 1.0,
+            dynamicRSSIThreshold: -80
+        )
+        let now = Date()
+
+        // Weak foreground advertisement that would only be queued must not preempt.
+        #expect(!scheduler.canConnectImmediatelyIfSlotAvailable(
+            makeCandidate(id: "weak-fg", rssi: -88, now: now),
+            existingState: nil,
+            peripheralState: .disconnected,
+            now: now,
+            isBackground: false
+        ))
+
+        // Strong foreground advertisement blocked by connect rate limit must not preempt.
+        scheduler.recordConnectionAttempt(at: now)
+        #expect(!scheduler.canConnectImmediatelyIfSlotAvailable(
+            makeCandidate(id: "rate-limited", rssi: -55, now: now.addingTimeInterval(0.2)),
+            existingState: nil,
+            peripheralState: .disconnected,
+            now: now.addingTimeInterval(0.2),
+            isBackground: false
+        ))
+
+        // Recently timed-out peripheral must not preempt in foreground or background.
+        let later = now.addingTimeInterval(2.0)
+        scheduler.recordConnectionTimeout(peripheralID: "timed-out", at: later)
+        #expect(!scheduler.canConnectImmediatelyIfSlotAvailable(
+            makeCandidate(id: "timed-out", rssi: -55, now: later.addingTimeInterval(1.0)),
+            existingState: nil,
+            peripheralState: .disconnected,
+            now: later.addingTimeInterval(1.0),
+            isBackground: false
+        ))
+        #expect(!scheduler.canConnectImmediatelyIfSlotAvailable(
+            makeCandidate(id: "timed-out", rssi: -55, now: later.addingTimeInterval(1.0)),
+            existingState: nil,
+            peripheralState: .disconnected,
+            now: later.addingTimeInterval(1.0),
+            isBackground: true
+        ))
+
+        // Recently disconnected peripheral in settle window must not preempt.
+        scheduler.recordDisconnectError(peripheralID: "recent-disc", at: later)
+        #expect(!scheduler.canConnectImmediatelyIfSlotAvailable(
+            makeCandidate(id: "recent-disc", rssi: -55, now: later.addingTimeInterval(1.0)),
+            existingState: nil,
+            peripheralState: .disconnected,
+            now: later.addingTimeInterval(1.0),
+            isBackground: false
+        ))
+
+        // Strong eligible foreground discovery and weak eligible background discovery may preempt.
+        #expect(scheduler.canConnectImmediatelyIfSlotAvailable(
+            makeCandidate(id: "eligible-fg", rssi: -60, now: later),
+            existingState: nil,
+            peripheralState: .disconnected,
+            now: later,
+            isBackground: false
+        ))
+        #expect(scheduler.canConnectImmediatelyIfSlotAvailable(
+            makeCandidate(id: "eligible-bg", rssi: -96, now: now.addingTimeInterval(0.1)),
+            existingState: nil,
+            peripheralState: .disconnected,
+            now: now.addingTimeInterval(0.1),
+            isBackground: true
+        ))
+    }
 }
 
 private func makeCandidate(id: String, rssi: Int, now: Date) -> BLEConnectionCandidate<String> {
