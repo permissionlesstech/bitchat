@@ -497,19 +497,60 @@ struct BLEIncomingFileStore: @unchecked Sendable {
         }
     }
 
-    /// Frees least-recently-modified incoming files until `reservingBytes`
-    /// fits under the quota. In-flight `voice_live_*` captures and files
-    /// awaiting UI delivery are never evicted but still count toward usage.
-    ///
-    /// Public arrivals (`isPrivate == false`) can never evict committed private
-    /// media received from contacts; private arrivals evict public files first
-    /// before touching older private files.
+    enum DirentEntry {
+        case name(UnsafePointer<CChar>)
+        case hidden
+        case malformed
+    }
+
+    private static func direntFieldSize<Value>(_ _: KeyPath<dirent, Value>) -> Int {
+        MemoryLayout<Value>.size
+    }
+
+    private static func direntFieldInt<T: BinaryInteger>(
+        in entryRaw: UnsafeRawPointer,
+        offset: Int,
+        keyPath _: KeyPath<dirent, T>
+    ) -> Int {
+        Int(entryRaw.loadUnaligned(fromByteOffset: offset, as: T.self))
+    }
+
+    /// Reads `d_name` from a variable-length `readdir` record using interior
+    /// pointer arithmetic so Swift never copies the fixed 1,024-byte `d_name`
+    /// tuple past the end of `dd_buf`.
+    static func parseDirentEntry(_ entryRaw: UnsafeRawPointer) -> DirentEntry {
+        guard let nameOffset = MemoryLayout<dirent>.offset(of: \.d_name),
+              let reclenOffset = MemoryLayout<dirent>.offset(of: \.d_reclen),
+              let namlenOffset = MemoryLayout<dirent>.offset(of: \.d_namlen) else {
+            return .malformed
+        }
+        let maxNameBytes = direntFieldSize(\dirent.d_name)
+        let reclen = direntFieldInt(in: entryRaw, offset: reclenOffset, keyPath: \.d_reclen)
+        let namlen = direntFieldInt(in: entryRaw, offset: namlenOffset, keyPath: \.d_namlen)
+        guard namlen > 0,
+              namlen < maxNameBytes,
+              reclen <= MemoryLayout<dirent>.size,
+              reclen >= nameOffset + namlen + 1 else {
+            return .malformed
+        }
+        let nameBytes = UnsafeRawBufferPointer(start: entryRaw + nameOffset, count: namlen + 1)
+        guard nameBytes[namlen] == 0,
+              !nameBytes.prefix(namlen).contains(0) else {
+            return .malformed
+        }
+        // Skip ".", "..", and hidden files (matches `.skipsHiddenFiles`).
+        if nameBytes[0] == 0x2E {
+            return .hidden
+        }
+        return .name((entryRaw + nameOffset).bindMemory(to: CChar.self, capacity: namlen + 1))
+    }
+
     /// Allocation-free POSIX directory scan that sums the live `st_size` of
     /// every non-hidden regular file across `incomingSubdirectories`. Avoids
     /// Foundation `URL` / `resourceValues` bridging overhead on the common
     /// under-cap path while remaining exact even under concurrent or in-place
     /// file writes (which do not update parent directory mtimes).
-    private static func incomingUsageBytesFast(base: URL) -> Int64? {
+    static func incomingUsageBytesFast(base: URL) -> Int64? {
         var total: Int64 = 0
         for subdirectory in incomingSubdirectories {
             let dirPath = base.appendingPathComponent(subdirectory, isDirectory: true).path
@@ -520,32 +561,51 @@ struct BLEIncomingFileStore: @unchecked Sendable {
             defer { closedir(dir) }
             let fd = dirfd(dir)
             guard fd >= 0 else { return nil }
-            while let entry = readdir(dir) {
-                // Skip ".", "..", and hidden files (matches `.skipsHiddenFiles`).
-                if entry.pointee.d_name.0 == 0x2E { continue }
-                var st = stat()
-                let rc: Int32 = withUnsafePointer(to: entry.pointee.d_name) { namePtr in
-                    namePtr.withMemoryRebound(
-                        to: CChar.self,
-                        capacity: MemoryLayout.size(ofValue: entry.pointee.d_name)
-                    ) { cstr in
-                        fstatat(fd, cstr, &st, 0)
-                    }
+            while true {
+                errno = 0
+                guard let entry = readdir(dir) else {
+                    if errno != 0 { return nil }
+                    break
                 }
-                guard rc == 0 else { continue }
+                let cstr: UnsafePointer<CChar>
+                switch parseDirentEntry(UnsafeRawPointer(entry)) {
+                case .name(let pointer):
+                    cstr = pointer
+                case .hidden:
+                    continue
+                case .malformed:
+                    return nil
+                }
+                var st = stat()
+                let rc = fstatat(fd, cstr, &st, AT_SYMLINK_NOFOLLOW)
+                if rc != 0 {
+                    if errno == ENOENT { continue }
+                    return nil
+                }
                 if (st.st_mode & S_IFMT) == S_IFREG {
-                    total += Int64(st.st_size)
+                    guard st.st_size >= 0 else { return nil }
+                    let (nextTotal, overflow) = total.addingReportingOverflow(Int64(st.st_size))
+                    if overflow { return nil }
+                    total = nextTotal
                 }
             }
         }
         return total
     }
 
+    /// Frees least-recently-modified incoming files until `reservingBytes`
+    /// fits under the quota. In-flight `voice_live_*` captures and files
+    /// awaiting UI delivery are never evicted but still count toward usage.
+    ///
+    /// Public arrivals (`isPrivate == false`) can never evict committed private
+    /// media received from contacts; private arrivals evict public files first
+    /// before touching older private files.
     func enforceQuota(reservingBytes: Int, isPrivate: Bool = false) {
         storageLock.lock.withLock {
             do {
                 let base = try filesDirectory()
-                let targetUsage = quotaBytes - Int64(reservingBytes)
+                let reservedBytes = Int64(max(0, reservingBytes))
+                let targetUsage = quotaBytes - reservedBytes
                 // Fast path: check live byte usage without Foundation URL/attribute
                 // allocations or receipt-ledger I/O when under quota. Skip when a
                 // custom `FileManager` subclass is injected (e.g. test doubles).
@@ -563,16 +623,18 @@ struct BLEIncomingFileStore: @unchecked Sendable {
                     guard fileManager.fileExists(atPath: dir.path),
                           let contents = try? fileManager.contentsOfDirectory(
                               at: dir,
-                              includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+                              includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
                               options: [.skipsHiddenFiles]
                           ) else { continue }
 
                     for fileURL in contents {
-                        guard let attrs = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+                        guard let attrs = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
+                              attrs.isRegularFile == true,
                               let size = attrs.fileSize,
                               let modified = attrs.contentModificationDate else { continue }
-                        let size64 = Int64(size)
-                        currentUsage += size64
+                        let size64 = max(0, Int64(size))
+                        let (nextUsage, usageOverflow) = currentUsage.addingReportingOverflow(size64)
+                        currentUsage = usageOverflow ? Int64.max : nextUsage
                         let relativePath = "\(subdirectory)/\(fileURL.lastPathComponent)"
                         rawFiles.append((url: fileURL, relativePath: relativePath, size: size64, modified: modified))
                     }
@@ -585,7 +647,8 @@ struct BLEIncomingFileStore: @unchecked Sendable {
                 // Fail closed (`ownedPaths == nil` => treat every file as private-owned)
                 // so public arrivals can never evict committed private media if unreadable.
                 let ownedPaths = privateMediaReceipts.ownedPayloadRelativePaths()
-                let needToFree = currentUsage - targetUsage
+                let (diff, diffOverflow) = currentUsage.subtractingReportingOverflow(targetUsage)
+                let needToFree = diffOverflow ? Int64.max : diff
                 let protectedPaths = pendingDeliveryTracker.pendingDeliveryPathsSnapshot()
 
                 var candidates: [(url: URL, size: Int64, modified: Date, isPrivateOwned: Bool)] = []
@@ -609,7 +672,8 @@ struct BLEIncomingFileStore: @unchecked Sendable {
                           !protectedPaths.contains(file.url.standardizedFileURL.path) else { continue }
                     do {
                         try fileManager.removeItem(at: file.url)
-                        freedSpace += file.size
+                        let (nextFreed, freedOverflow) = freedSpace.addingReportingOverflow(file.size)
+                        freedSpace = freedOverflow ? Int64.max : nextFreed
                         SecureLogger.debug("🗑️ BCH-01-002: Deleted old incoming file to free space: \(file.url.lastPathComponent)", category: .security)
                     } catch {
                         SecureLogger.warning("⚠️ Failed to delete old file for quota: \(error)", category: .security)
