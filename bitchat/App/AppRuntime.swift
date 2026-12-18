@@ -239,6 +239,9 @@ final class AppRuntime {
                 addCrewInviteFavorite: dependencies.addCrewInviteFavorite
             )
         )
+        appChromeModel.acceptCrewInvite = { [weak routes = self.routes] crewInvite in
+            routes?.acceptCrewInvite(crewInvite)
+        }
         bindRuntimeObservers()
         dependencies.attachNotificationDelegate(self)
         dependencies.registerNotificationCategories()
@@ -282,8 +285,8 @@ final class AppRuntime {
         #endif
     }
 
-    func handleOpenURL(_ url: URL) {
-        routes.handleOpenURL(url)
+    func handleOpenURL(_ url: URL, inviteSceneID: UUID? = nil) {
+        routes.handleOpenURL(url, inviteSceneID: inviteSceneID)
     }
 
     func handleNotificationResponse(
