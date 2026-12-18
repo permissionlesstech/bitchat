@@ -22,7 +22,9 @@ struct BLEServiceMaintenanceAndOutboundTests {
             keychain: keychain,
             idBridge: idBridge,
             identityManager: identityManager,
-            initializeBluetoothManagers: false
+            initializeBluetoothManagers: false,
+            noiseHandshakeTimeout: TestConstants.unlosableInterval,
+            noiseResponderHandshakeTimeout: TestConstants.unlosableInterval
         )
     }
 
@@ -130,9 +132,15 @@ struct BLEServiceMaintenanceAndOutboundTests {
             ttl: 3
         )
 
-        // Seed an ingress record and a stale directed relay, then run performCleanup.
-        _ = ble._test_recordIngressIfNew(packet: packet, linkID: "central-cleanup")
-        ble.onEngine {
+        // Seed expired ingress, directed-spool, and self-broadcast records, verify they are stored, then run performCleanup.
+        let seededCounts = ble.onEngine { () -> (ingressEmpty: Bool, directedCount: Int, selfCount: Int) in
+            _ = ble.ingressLinks.recordIfNew(
+                packet,
+                link: .central("central-cleanup"),
+                peerID: peer,
+                now: Date().addingTimeInterval(-(TransportConfig.bleIngressRecordLifetimeSeconds + 30)),
+                lifetime: TransportConfig.bleIngressRecordLifetimeSeconds
+            )
             _ = ble.pendingDirectedRelays.enqueue(
                 packet: packet,
                 recipient: PeerID(str: "1100ffeeddccbbaa"),
@@ -145,17 +153,23 @@ struct BLEServiceMaintenanceAndOutboundTests {
                 packet: packet,
                 sentAt: Date().addingTimeInterval(-(TransportConfig.messageDedupMaxAgeSeconds + 30))
             )
+            return (ble.ingressLinks.isEmpty, ble.pendingDirectedRelays.count, ble.selfBroadcastTracker.count)
         }
+        #expect(!seededCounts.ingressEmpty)
+        #expect(seededCounts.directedCount == 1)
+        #expect(seededCounts.selfCount == 1)
 
         ble.bleQueue.sync {
             ble.performCleanup()
         }
         await ble._test_drainAllPipelines()
 
-        let remainingDirected = ble.onEngine {
-            ble.pendingDirectedRelays.drainUnexpired(now: Date(), window: TransportConfig.bleDirectedSpoolWindowSeconds).count
+        let afterCleanup = ble.onEngine {
+            (ble.ingressLinks.isEmpty, ble.pendingDirectedRelays.isEmpty, ble.selfBroadcastTracker.isEmpty)
         }
-        #expect(remainingDirected == 0)
+        #expect(afterCleanup.0)
+        #expect(afterCleanup.1)
+        #expect(afterCleanup.2)
     }
 
     @Test("flushDirectedSpool replays unexpired directed packets and skips while panic-suspended")

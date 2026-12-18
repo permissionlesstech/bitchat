@@ -25,7 +25,9 @@ struct BLEServiceHandlersAndCourierTests {
             keychain: keychain,
             idBridge: idBridge,
             identityManager: identityManager,
-            initializeBluetoothManagers: false
+            initializeBluetoothManagers: false,
+            noiseHandshakeTimeout: TestConstants.unlosableInterval,
+            noiseResponderHandshakeTimeout: TestConstants.unlosableInterval
         )
         service.boardStore = BoardStore(persistsToDisk: false)
         service.courierStore = CourierStore(persistsToDisk: false)
@@ -169,12 +171,39 @@ struct BLEServiceHandlersAndCourierTests {
     }
 
     @Test("handleRequestSync enforces link-local TTL=0, peer Ed25519 signature, and payload decoding")
-    func requestSyncSecurityGates() {
+    func requestSyncSecurityGates() async throws {
+        final class SyncReplySpy: GossipSyncManager.Delegate, @unchecked Sendable {
+            private let lock = NSLock()
+            private var replies: [(peerID: PeerID, packet: BitchatPacket)] = []
+            var snapshot: [(peerID: PeerID, packet: BitchatPacket)] { lock.withLock { replies } }
+            func sendPacket(_ packet: BitchatPacket) {}
+            func sendPacket(to peerID: PeerID, packet: BitchatPacket) {
+                lock.withLock { replies.append((peerID, packet)) }
+            }
+            func signPacketForBroadcast(_ packet: BitchatPacket) -> BitchatPacket { packet }
+            func getConnectedPeers() -> [PeerID] { [] }
+            func hasSyncTargets() -> Bool { true }
+        }
+
         let receiver = makeService()
         let sender = makeService()
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let syncManager = try #require(receiver.gossipSyncManager)
+        let spy = SyncReplySpy()
+        syncManager.delegate = spy
 
-        let reqPayload = RequestSyncPacket(p: 10, m: 1024, data: Data([0x00, 0x01])).encode()
+        let storedMessage = BitchatPacket(
+            type: MessageType.message.rawValue,
+            senderID: receiver.myPeerIDData,
+            recipientID: nil,
+            timestamp: nowMs,
+            payload: Data("stored-public-msg".utf8),
+            signature: nil,
+            ttl: 3
+        )
+        syncManager.onPublicPacketSeen(storedMessage)
+
+        let reqPayload = RequestSyncPacket(p: 10, m: 1024, data: Data()).encode()
 
         // 1. Nonzero TTL -> rejected before signature check
         let nonZeroTTL = BitchatPacket(
@@ -214,7 +243,7 @@ struct BLEServiceHandlersAndCourierTests {
         }
 
         // 3. TTL=0 + valid signature + malformed payload -> safely rejected
-        if let signedMalformed = sender.signPacketForTest(BitchatPacket(
+        let signedMalformed = try #require(sender.noiseService.signPacket(BitchatPacket(
             type: MessageType.requestSync.rawValue,
             senderID: sender.myPeerIDData,
             recipientID: nil,
@@ -222,15 +251,22 @@ struct BLEServiceHandlersAndCourierTests {
             payload: Data([0xFF]),
             signature: nil,
             ttl: 0
-        )) {
-            receiver.handleRequestSync(signedMalformed, from: sender.myPeerID)
-        }
+        )))
+        receiver.handleRequestSync(signedMalformed, from: sender.myPeerID)
+        #expect(spy.snapshot.isEmpty)
 
-        // 4. TTL=0 + valid signature + valid RequestSyncPacket -> dispatched cleanly
-        if let signedValid = sender.signPacketForTest(unsignedSync) {
-            receiver.handleRequestSync(signedValid, from: sender.myPeerID)
-        }
-        #expect(receiver.peerRegistry.info(for: sender.myPeerID)?.signingPublicKey == sender.noiseService.getSigningPublicKeyData())
+        // 4. TTL=0 + valid signature + valid RequestSyncPacket -> replays missing stored packet as RSR
+        let signedValid = try #require(sender.noiseService.signPacket(unsignedSync))
+        receiver.handleRequestSync(signedValid, from: sender.myPeerID)
+        let replied = await TestHelpers.waitUntil(
+            { spy.snapshot.count == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(replied)
+        let reply = try #require(spy.snapshot.first)
+        #expect(reply.peerID == sender.myPeerID)
+        #expect(reply.packet.isRSR)
+        #expect(reply.packet.payload == storedMessage.payload)
     }
 
     @Test("handleGroupMessage enforces broadcast recipient, freshness window, and envelope framing")
@@ -393,7 +429,7 @@ struct BLEServiceHandlersAndCourierTests {
                 lastSeen: Date()
             ))
         }
-        let signedFrame = try #require(sender.signPacketForTest(unsignedFrame))
+        let signedFrame = try #require(sender.noiseService.signPacket(unsignedFrame))
         #expect(receiver.handleVoiceFrame(signedFrame, from: sender.myPeerID))
 
         let received = await TestHelpers.waitUntil(
@@ -467,7 +503,7 @@ struct BLEServiceHandlersAndCourierTests {
                 lastSeen: Date()
             ))
         }
-        let signedUplink = try #require(client.signPacketForTest(unsignedUplink))
+        let signedUplink = try #require(client.noiseService.signPacket(unsignedUplink))
         gateway.handleNostrCarrier(signedUplink, from: client.myPeerID)
 
         // 4. Broadcast junk is rejected, with a nil or an all-0xFF recipient.
@@ -700,11 +736,5 @@ struct BLEServiceHandlersAndCourierTests {
             ble.handleLinkEvent(.allPeripheralLinksEnded(peripheralIDs: ["periph-4"], retireProofsAndNotify: true))
         }
         await ble._test_drainAllPipelines()
-    }
-}
-
-private extension BLEService {
-    func signPacketForTest(_ packet: BitchatPacket) -> BitchatPacket? {
-        noiseService.signPacket(packet)
     }
 }

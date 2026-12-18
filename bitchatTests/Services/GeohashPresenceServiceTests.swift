@@ -232,9 +232,11 @@ final class GeohashPresenceServiceTests: XCTestCase {
         let scheduler = MockGeohashPresenceScheduler()
         var sleeperContinuation: CheckedContinuation<Void, Never>?
         var sendCount = 0
+        var clearCacheCount = 0
         let service = makeService(
             scheduler: scheduler,
             deriveIdentity: { _ in identity },
+            clearIdentityCache: { clearCacheCount += 1 },
             relaySender: { _, _ in sendCount += 1 },
             sleeper: { _ in
                 await withCheckedContinuation { continuation in
@@ -258,6 +260,7 @@ final class GeohashPresenceServiceTests: XCTestCase {
 
         XCTAssertEqual(sendCount, 0)
         XCTAssertEqual(scheduler.timers.first?.invalidateCallCount, 1)
+        XCTAssertEqual(clearCacheCount, 1)
     }
 
     func test_broadcastPresence_skipsSendWhenNoRelaysAreAvailable() async throws {
@@ -313,8 +316,39 @@ final class GeohashPresenceServiceTests: XCTestCase {
         XCTAssertEqual(scheduler.timers.count, 3)
     }
 
+    func test_locationPublisherAndTimersDrivePresenceHeartbeats() async {
+        let scheduler = MockGeohashPresenceScheduler()
+        let updates = PassthroughSubject<[GeohashChannel], Never>()
+        let channels = [GeohashChannel(level: .city, geohash: "9q8yy")]
+        var sendCount = 0
+        let service = makeService(
+            scheduler: scheduler,
+            locationSubject: updates,
+            availableChannels: channels,
+            relaySender: { _, _ in sendCount += 1 }
+        )
+        service.start()
+        defer { service.stopForPanic() }
+
+        updates.send(channels) // the initial publisher value is skipped
+        XCTAssertEqual(scheduler.intervals, [40])
+        updates.send(channels)
+        updates.send(channels)
+        XCTAssertEqual(scheduler.intervals, [40, 5])
+        XCTAssertTrue(scheduler.timers[0].isValid == false)
+        scheduler.timers.last?.fire()
+        let settleBroadcast = await waitUntil { sendCount == 1 }
+        XCTAssertTrue(settleBroadcast)
+        XCTAssertEqual(scheduler.intervals, [40, 5, 40])
+
+        scheduler.timers.last?.fire()
+        let scheduledBroadcast = await waitUntil { sendCount == 2 }
+        XCTAssertTrue(scheduledBroadcast)
+    }
+
     private func makeService(
         scheduler: MockGeohashPresenceScheduler,
+        locationSubject: PassthroughSubject<[GeohashChannel], Never> = .init(),
         availableChannels: [GeohashChannel] = [
             GeohashChannel(level: .city, geohash: "9q8yy")
         ],
@@ -322,6 +356,7 @@ final class GeohashPresenceServiceTests: XCTestCase {
         torIsReady: @escaping () -> Bool = { true },
         torIsForeground: @escaping () -> Bool = { true },
         deriveIdentity: @escaping (String) throws -> NostrIdentity = { _ in try NostrIdentity.generate() },
+        clearIdentityCache: @escaping () -> Void = {},
         relayLookup: @escaping (String, Int) -> [String] = { geohash, _ in ["wss://\(geohash).example"] },
         relaySender: @escaping (NostrEvent, [String]) -> Void = { _, _ in },
         sleeper: @escaping (UInt64) async -> Void = { _ in },
@@ -330,7 +365,6 @@ final class GeohashPresenceServiceTests: XCTestCase {
         burstMinDelay: TimeInterval = 0,
         burstMaxDelay: TimeInterval = 0
     ) -> GeohashPresenceService {
-        let locationSubject = PassthroughSubject<[GeohashChannel], Never>()
         let torReadySubject = PassthroughSubject<Void, Never>()
         return GeohashPresenceService(
             availableChannelsProvider: { availableChannels },
@@ -340,6 +374,7 @@ final class GeohashPresenceServiceTests: XCTestCase {
             torIsReady: torIsReady,
             torIsForeground: torIsForeground,
             deriveIdentity: deriveIdentity,
+            clearIdentityCache: clearIdentityCache,
             relayLookup: relayLookup,
             relaySender: relaySender,
             sleeper: sleeper,
@@ -385,6 +420,12 @@ private final class MockGeohashPresenceTimer: GeohashPresenceTimerProtocol {
 
     init(handler: @escaping () -> Void) {
         self.handler = handler
+    }
+
+    func fire() {
+        guard isValid else { return }
+        isValid = false
+        handler()
     }
 
     func invalidate() {
