@@ -1035,6 +1035,94 @@ struct SimulatedMeshTests {
         #expect(hubRelayCount(type: type, payload: Data("junk".utf8)) == 0)
     }
 
+    @Test
+    func reservedWeakLinkSlotBridgesDenseClusterToDistantSegmentInSimulation() async {
+        // Dense local cluster (6 close peers at -55...-65 dBm) plus 1 distant
+        // bridge peer (-89 dBm) reaching a remote node `carol` in a second segment.
+        // Without weak-link reservation (0 reserved slots), `hub` fills all 6
+        // central slots with close peers and never bridges to `carol`.
+        // With weak-link reservation (1 reserved slot), `hub` holds 5 close peers
+        // + `bridge`, delivering public messages across the gap to `carol`.
+        func runScenario(reservedWeakLinks: Int) async -> (connectedToBridge: Bool, carolReceivedCount: Int) {
+            let scheduler = BLEConnectionScheduler<Int>(
+                maxCentralLinks: 6,
+                reservedWeakLinks: reservedWeakLinks
+            )
+            let baseTime = Date(timeIntervalSince1970: 1_765_000_000)
+
+            // Node indices: 0 = hub, 1...6 = close cluster peers, 7 = distant bridge, 8 = remote carol
+            let discoveries: [(nodeIndex: Int, rssi: Int)] = [
+                (1, -55), (2, -57), (3, -59), (4, -61), (5, -63), (6, -65),
+                (7, -89)
+            ]
+
+            var connectedNodes: [(nodeIndex: Int, rssi: Int)] = []
+            for (step, entry) in discoveries.enumerated() {
+                let now = baseTime.addingTimeInterval(Double(step) * 1.0)
+                let weakCount = connectedNodes.filter {
+                    scheduler.isWeakLinkCandidate(rssi: $0.rssi)
+                }.count
+                let decision = scheduler.handleDiscovery(
+                    BLEConnectionCandidate(
+                        peripheral: entry.nodeIndex,
+                        peripheralID: "node-\(entry.nodeIndex)",
+                        rssi: entry.rssi,
+                        name: "node-\(entry.nodeIndex)",
+                        isConnectable: true,
+                        discoveredAt: now
+                    ),
+                    connectedOrConnectingCount: connectedNodes.count,
+                    weakLinkCount: weakCount,
+                    existingState: nil,
+                    peripheralState: .disconnected,
+                    now: now
+                )
+                if decision == .connectNow {
+                    connectedNodes.append(entry)
+                    scheduler.recordConnectionAttempt(at: now)
+                }
+            }
+
+            let mesh = SimulatedMesh()
+            let hub = mesh.addNode(nickname: "hub")
+            for i in 1...6 {
+                _ = mesh.addNode(nickname: "close-\(i)")
+            }
+            _ = mesh.addNode(nickname: "bridge")
+            let carol = mesh.addNode(nickname: "carol")
+
+            let capture = TransportEventCapture()
+            carol.service.eventDelegate = capture
+
+            // Wire the central connections chosen by the scheduler from `hub`,
+            // plus the far-side hop `bridge (7) <-> carol (8)`.
+            for entry in connectedNodes {
+                mesh.connect(0, entry.nodeIndex)
+            }
+            mesh.connect(7, 8)
+
+            mesh.announceAll()
+            mesh.advanceTime(by: 2)
+
+            let text = "bridge-test-\(reservedWeakLinks)"
+            hub.service.sendMessage(text, mentions: [])
+            mesh.pump()
+            mesh.advanceTime(by: 2)
+
+            let received = await capture.drainedPublicMessageCount(content: text)
+            let bridged = connectedNodes.contains { $0.nodeIndex == 7 }
+            return (bridged, received)
+        }
+
+        let withoutReserve = await runScenario(reservedWeakLinks: 0)
+        #expect(!withoutReserve.connectedToBridge)
+        #expect(withoutReserve.carolReceivedCount == 0)
+
+        let withReserve = await runScenario(reservedWeakLinks: 1)
+        #expect(withReserve.connectedToBridge)
+        #expect(withReserve.carolReceivedCount == 1)
+    }
+
     /// The hub has three peers. It gets one broadcast from alice, then the
     /// same packet from carol. Returns how often the hub relayed it.
     private func hubRelayCount(type: UInt8, payload: Data) -> Int {

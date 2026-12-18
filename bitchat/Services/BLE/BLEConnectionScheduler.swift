@@ -37,6 +37,9 @@ enum BLEConnectionQueueDecision<Peripheral> {
 
 final class BLEConnectionScheduler<Peripheral> {
     private let maxCentralLinks: Int
+    private let reservedWeakLinks: Int
+    private let weakLinkReserveRSSICeiling: Int
+    private let weakLinkReserveRSSIFloor: Int
     private let connectRateLimitInterval: TimeInterval
     private let candidateCap: Int
     private let weakLinkCooldownSeconds: TimeInterval
@@ -66,8 +69,19 @@ final class BLEConnectionScheduler<Peripheral> {
         candidatesByID.count
     }
 
+    private var strongLinkBudget: Int {
+        max(0, maxCentralLinks - reservedWeakLinks)
+    }
+
+    func isWeakLinkCandidate(rssi: Int) -> Bool {
+        rssi <= weakLinkReserveRSSICeiling && rssi >= weakLinkReserveRSSIFloor
+    }
+
     init(
         maxCentralLinks: Int = TransportConfig.bleMaxCentralLinks,
+        reservedWeakLinks: Int = TransportConfig.bleReservedWeakLinks,
+        weakLinkReserveRSSICeiling: Int = TransportConfig.bleWeakLinkReserveRSSICeiling,
+        weakLinkReserveRSSIFloor: Int = TransportConfig.bleWeakLinkReserveRSSIFloor,
         connectRateLimitInterval: TimeInterval = TransportConfig.bleConnectRateLimitInterval,
         candidateCap: Int = TransportConfig.bleConnectionCandidatesMax,
         weakLinkCooldownSeconds: TimeInterval = TransportConfig.bleWeakLinkCooldownSeconds,
@@ -75,6 +89,9 @@ final class BLEConnectionScheduler<Peripheral> {
         dynamicRSSIThreshold: Int = TransportConfig.bleDynamicRSSIThresholdDefault
     ) {
         self.maxCentralLinks = maxCentralLinks
+        self.reservedWeakLinks = min(max(0, reservedWeakLinks), max(0, maxCentralLinks - 1))
+        self.weakLinkReserveRSSICeiling = max(weakLinkReserveRSSICeiling, weakLinkReserveRSSIFloor)
+        self.weakLinkReserveRSSIFloor = min(weakLinkReserveRSSICeiling, weakLinkReserveRSSIFloor)
         self.connectRateLimitInterval = connectRateLimitInterval
         self.candidateCap = candidateCap
         self.weakLinkCooldownSeconds = weakLinkCooldownSeconds
@@ -86,6 +103,7 @@ final class BLEConnectionScheduler<Peripheral> {
     func handleDiscovery(
         _ candidate: BLEConnectionCandidate<Peripheral>,
         connectedOrConnectingCount: Int,
+        weakLinkCount: Int = 0,
         existingState: BLEExistingConnectionState?,
         peripheralState: BLEPeripheralConnectionState,
         now: Date,
@@ -98,17 +116,43 @@ final class BLEConnectionScheduler<Peripheral> {
             return .ignore
         }
 
+        if let existingState, existingState.isConnected || existingState.isConnecting {
+            return .ignore
+        }
+
+        let onlyReservedWeakSlotsRemain = areOnlyReservedWeakSlotsOpen(
+            connectedOrConnectingCount: connectedOrConnectingCount,
+            weakLinkCount: weakLinkCount
+        )
+        let isFringeCandidate = isWeakLinkCandidate(rssi: candidate.rssi)
+        // When all normal strong slots are full and only the reserved fringe
+        // slot remains, admit a non-cooled-down fringe peer directly even if
+        // `dynamicRSSIThreshold` has tightened to -85/-90 dBm.
+        let qualifiesForReservedWeakSlot = !isBackground
+            && onlyReservedWeakSlotsRemain
+            && isFringeCandidate
+            && weakLinkRetryDelay(for: candidate, now: now) == nil
+
         // In background, CoreBluetooth coalesces duplicates (`AllowDuplicates`
         // is ignored by iOS) and delivers `didDiscover` at most once per
         // peripheral RPA per scan session. Never park that single wake in a
         // maintenance queue over RSSI — maintenance timers are suspended while
         // at rest, so queuing would silently lose the encounter.
-        if !isBackground && candidate.rssi <= dynamicRSSIThreshold {
+        if !isBackground && !qualifiesForReservedWeakSlot && candidate.rssi <= dynamicRSSIThreshold {
             enqueue(candidate)
             return .queued
         }
 
         if connectedOrConnectingCount >= maxCentralLinks {
+            enqueue(candidate)
+            return .queued
+        }
+
+        // In foreground, keep `reservedWeakLinks` slot(s) open for fringe peers
+        // instead of letting a 6th close neighbor consume the final central slot.
+        // Background wakes stay unrestricted so single coalesced encounters are
+        // never dropped.
+        if !isBackground && onlyReservedWeakSlotsRemain && !isFringeCandidate {
             enqueue(candidate)
             return .queued
         }
@@ -169,11 +213,13 @@ final class BLEConnectionScheduler<Peripheral> {
 
     /// Returns `true` only when `candidate` passes every discovery admission
     /// gate (connectable, `.disconnected`, redundant-link cooldown, foreground
-    /// RSSI and connect rate limit, existing-link state, and timeout/disconnect
-    /// suppression) so preempting a speculative background pending connect will
-    /// actually yield an immediate `.connectNow`.
+    /// RSSI / weak-link reservation and connect rate limit, existing-link state,
+    /// and timeout/disconnect suppression) so preempting a speculative background
+    /// pending connect will actually yield an immediate `.connectNow`.
     func canConnectImmediatelyIfSlotAvailable(
         _ candidate: BLEConnectionCandidate<Peripheral>,
+        connectedOrConnectingCountAfterEviction: Int = 0,
+        weakLinkCountAfterEviction: Int = 0,
         existingState: BLEExistingConnectionState?,
         peripheralState: BLEPeripheralConnectionState,
         now: Date,
@@ -187,7 +233,25 @@ final class BLEConnectionScheduler<Peripheral> {
             return false
         }
 
-        if !isBackground && candidate.rssi <= dynamicRSSIThreshold {
+        let onlyReservedWeakSlotsRemain = areOnlyReservedWeakSlotsOpen(
+            connectedOrConnectingCount: connectedOrConnectingCountAfterEviction,
+            weakLinkCount: weakLinkCountAfterEviction
+        )
+        let isFringeCandidate = isWeakLinkCandidate(rssi: candidate.rssi)
+        let qualifiesForReservedWeakSlot = !isBackground
+            && onlyReservedWeakSlotsRemain
+            && isFringeCandidate
+            && weakLinkRetryDelay(for: candidate, now: now) == nil
+
+        if !isBackground && !qualifiesForReservedWeakSlot && candidate.rssi <= dynamicRSSIThreshold {
+            return false
+        }
+
+        if connectedOrConnectingCountAfterEviction >= maxCentralLinks {
+            return false
+        }
+
+        if !isBackground && onlyReservedWeakSlotsRemain && !isFringeCandidate {
             return false
         }
 
@@ -224,30 +288,82 @@ final class BLEConnectionScheduler<Peripheral> {
     func enqueue(_ candidate: BLEConnectionCandidate<Peripheral>) {
         candidatesByID[candidate.peripheralID] = candidate
         if candidatesByID.count > candidateCap {
-            // Evict the worst candidate (lowest RSSI, tie-breaking on newest discoveredAt).
-            if let worstKey = candidatesByID.min(by: { lhs, rhs in
-                if lhs.value.rssi != rhs.value.rssi { return lhs.value.rssi < rhs.value.rssi }
-                return lhs.value.discoveredAt > rhs.value.discoveredAt
-            })?.key {
+            // Protect a small slice of fringe/weak-link candidates so a dense
+            // crowd of strong peers cannot evict every distant bridge candidate.
+            let protectedWeakSlice = reservedWeakLinks > 0
+                ? min(candidateCap / 4, max(1, reservedWeakLinks * 8))
+                : 0
+            let evictionPool: [BLEConnectionCandidate<Peripheral>]
+            if protectedWeakSlice > 0 {
+                let weakCount = candidatesByID.values.reduce(0) { count, item in
+                    count + (isWeakLinkCandidate(rssi: item.rssi) ? 1 : 0)
+                }
+                if weakCount <= protectedWeakSlice {
+                    let nonWeak = candidatesByID.values.filter { !isWeakLinkCandidate(rssi: $0.rssi) }
+                    evictionPool = nonWeak.isEmpty ? Array(candidatesByID.values) : nonWeak
+                } else {
+                    evictionPool = Array(candidatesByID.values)
+                }
+            } else {
+                evictionPool = Array(candidatesByID.values)
+            }
+
+            // Evict the worst candidate in the pool (lowest RSSI, tie-breaking on newest discoveredAt).
+            if let worstKey = evictionPool.min(by: { lhs, rhs in
+                if lhs.rssi != rhs.rssi { return lhs.rssi < rhs.rssi }
+                return lhs.discoveredAt > rhs.discoveredAt
+            })?.peripheralID {
                 candidatesByID.removeValue(forKey: worstKey)
             }
         }
     }
 
+    func hasEligibleQueuedCandidate(
+        connectedOrConnectingCount: Int,
+        weakLinkCount: Int = 0,
+        isBackground: Bool = false
+    ) -> Bool {
+        guard connectedOrConnectingCount < maxCentralLinks, !candidatesByID.isEmpty else {
+            return false
+        }
+        if !isBackground,
+           areOnlyReservedWeakSlotsOpen(
+               connectedOrConnectingCount: connectedOrConnectingCount,
+               weakLinkCount: weakLinkCount
+           ) {
+            return candidatesByID.values.contains { isWeakLinkCandidate(rssi: $0.rssi) }
+        }
+        return true
+    }
+
     func nextCandidate(
         connectedOrConnectingCount: Int,
+        weakLinkCount: Int = 0,
         isAlreadyConnectingOrConnected: (String) -> Bool,
-        now: Date
+        now: Date,
+        isBackground: Bool = false
     ) -> BLEConnectionQueueDecision<Peripheral> {
         guard connectedOrConnectingCount < maxCentralLinks else { return .none }
         guard !candidatesByID.isEmpty else { return .none }
 
-        if let retryDelay = rateLimitRetryDelay(now: now) {
+        let onlyReservedWeakSlotsRemain = !isBackground && areOnlyReservedWeakSlotsOpen(
+            connectedOrConnectingCount: connectedOrConnectingCount,
+            weakLinkCount: weakLinkCount
+        )
+        let eligibleCandidates: [BLEConnectionCandidate<Peripheral>]
+        if onlyReservedWeakSlotsRemain {
+            eligibleCandidates = candidatesByID.values.filter { isWeakLinkCandidate(rssi: $0.rssi) }
+            guard !eligibleCandidates.isEmpty else { return .none }
+        } else {
+            eligibleCandidates = Array(candidatesByID.values)
+        }
+
+        if !isBackground, let retryDelay = rateLimitRetryDelay(now: now) {
             return .retryAfter(retryDelay)
         }
 
         // Sort once by descending score only when actually selecting a connection target.
-        let ordered = candidatesByID.values.sorted { score($0, now: now) > score($1, now: now) }
+        let ordered = eligibleCandidates.sorted { score($0, now: now) > score($1, now: now) }
 
         var earliestRetryDelay: TimeInterval?
         for candidate in ordered {
@@ -381,8 +497,14 @@ final class BLEConnectionScheduler<Peripheral> {
         return threshold
     }
 
-    var queuedCandidateCount: Int {
-        candidatesByID.count
+    private func areOnlyReservedWeakSlotsOpen(
+        connectedOrConnectingCount: Int,
+        weakLinkCount: Int
+    ) -> Bool {
+        guard reservedWeakLinks > 0 else { return false }
+        let clampedWeak = min(max(0, weakLinkCount), max(0, connectedOrConnectingCount))
+        let strongLinkCount = max(0, connectedOrConnectingCount - clampedWeak)
+        return clampedWeak < reservedWeakLinks && strongLinkCount >= strongLinkBudget
     }
 
     func rateLimitRetryDelay(now: Date) -> TimeInterval? {

@@ -79,6 +79,14 @@ enum TransportConfig {
     // BLE duty/announce/connect
     static let bleConnectRateLimitInterval: TimeInterval = 0.5
     static let bleMaxCentralLinks: Int = 6
+    /// Central link slot(s) reserved in foreground for fringe/weak-signal peers
+    /// so dense nearby clusters cannot fill all 6 slots and starve distant bridge links.
+    static let bleReservedWeakLinks: Int = 1
+    /// RSSI band (`floor...ceiling`) treated as a fringe/weak-link bridge candidate
+    /// eligible for the reserved weak-link slot. Stronger links compete for the
+    /// normal central budget; weaker links below `floor` wait for isolation.
+    static let bleWeakLinkReserveRSSICeiling: Int = -85
+    static let bleWeakLinkReserveRSSIFloor: Int = -95
     static let bleDutyOnDuration: TimeInterval = 5.0
     static let bleDutyOffDuration: TimeInterval = 10.0
     static let bleAnnounceMinInterval: TimeInterval = 1.0
