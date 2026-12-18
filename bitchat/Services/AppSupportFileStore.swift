@@ -7,7 +7,9 @@
 // This is free and unencumbered software released into the public domain.
 //
 
+import BitFoundation
 import BitLogger
+import CryptoKit
 import Foundation
 import os
 
@@ -284,5 +286,126 @@ struct AppSupportFileStore {
             return isMissingFileError(underlying)
         }
         return false
+    }
+
+    // MARK: - ChaChaPoly Sealed JSON Persistence
+
+    enum SealedReadOutcome<Value: Sendable>: Sendable {
+        case loaded(Value, key: SymmetricKey)
+        case empty
+        case corrupt(Error?)
+        case unavailable(Error?)
+    }
+
+    static func openSealedJSON<T: Decodable>(
+        _ type: T.Type,
+        from sealedData: Data,
+        using key: SymmetricKey,
+        wipePlaintext: Bool = false
+    ) throws -> T {
+        let box = try ChaChaPoly.SealedBox(combined: sealedData)
+        var plaintext = try ChaChaPoly.open(box, using: key)
+        defer {
+            if wipePlaintext {
+                KeychainSymmetricKey.wipe(&plaintext)
+            }
+        }
+        return try JSONDecoder().decode(type, from: plaintext)
+    }
+
+    static func sealJSON<T: Encodable>(
+        _ value: T,
+        using key: SymmetricKey,
+        wipePlaintext: Bool = false
+    ) throws -> Data {
+        var plaintext = try JSONEncoder().encode(value)
+        defer {
+            if wipePlaintext {
+                KeychainSymmetricKey.wipe(&plaintext)
+            }
+        }
+        return try ChaChaPoly.seal(plaintext, using: key).combined
+    }
+
+    func readSealedJSON<T: Decodable & Sendable>(
+        _ type: T.Type,
+        keychain: KeychainManagerProtocol,
+        keyName: String,
+        wipePlaintext: Bool = false,
+        readData: ((URL) throws -> Data)? = nil
+    ) -> SealedReadOutcome<T> {
+        Self.drainPendingWrites()
+        guard let fileURL else {
+            return .empty
+        }
+        let readResult: Result<Data?, Error>
+        do {
+            let bytes = try (readData?(fileURL) ?? Data(contentsOf: fileURL))
+            readResult = .success(bytes)
+        } catch where Self.isMissingFileError(error) {
+            readResult = .success(nil)
+        } catch {
+            readResult = .failure(error)
+        }
+        return Self.decodeSealedResult(
+            type,
+            readResult: readResult,
+            keychain: keychain,
+            keyName: keyName,
+            wipePlaintext: wipePlaintext
+        )
+    }
+
+    func readSealedJSONAsync<T: Decodable & Sendable>(
+        _ type: T.Type,
+        keychain: KeychainManagerProtocol,
+        keyName: String,
+        wipePlaintext: Bool = false,
+        completion: @escaping @Sendable (SealedReadOutcome<T>) -> Void
+    ) {
+        readRawAsync { result in
+            let outcome = Self.decodeSealedResult(
+                type,
+                readResult: result,
+                keychain: keychain,
+                keyName: keyName,
+                wipePlaintext: wipePlaintext
+            )
+            completion(outcome)
+        }
+    }
+
+    private static func decodeSealedResult<T: Decodable & Sendable>(
+        _ type: T.Type,
+        readResult: Result<Data?, Error>,
+        keychain: KeychainManagerProtocol,
+        keyName: String,
+        wipePlaintext: Bool
+    ) -> SealedReadOutcome<T> {
+        switch readResult {
+        case .success(nil):
+            return .empty
+        case .success(let sealedData?):
+            switch KeychainSymmetricKey.read(from: keychain, forKey: keyName) {
+            case .available(let key):
+                do {
+                    let decoded = try openSealedJSON(
+                        type,
+                        from: sealedData,
+                        using: key,
+                        wipePlaintext: wipePlaintext
+                    )
+                    return .loaded(decoded, key: key)
+                } catch {
+                    return .corrupt(error)
+                }
+            case .missing, .invalidLength:
+                return .corrupt(nil)
+            case .unavailable:
+                return .unavailable(nil)
+            }
+        case .failure(let error):
+            return isMissingFileError(error) ? .empty : .unavailable(error)
+        }
     }
 }

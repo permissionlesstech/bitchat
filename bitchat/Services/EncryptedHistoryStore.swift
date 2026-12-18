@@ -622,21 +622,23 @@ final class EncryptedHistoryStore: ObservableObject {
                     if let existingCachedKey {
                         resolvedKey = existingCachedKey
                     } else {
-                        switch keychainRef.getIdentityKeyWithResult(forKey: Self.encryptionKeyName) {
-                        case .success(let keyData) where keyData.count == 32:
-                            resolvedKey = SymmetricKey(data: keyData)
-                        case .success, .itemNotFound:
+                        switch KeychainSymmetricKey.read(from: keychainRef, forKey: Self.encryptionKeyName) {
+                        case .available(let key):
+                            resolvedKey = key
+                        case .missing, .invalidLength:
                             resolvedKey = nil
-                        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+                        case .unavailable:
                             return .keyUnavailable
                         }
                     }
                     guard let key = resolvedKey else { return .failed }
                     do {
-                        let sealedBox = try ChaChaPoly.SealedBox(combined: sealedBytes)
-                        var plaintext = try ChaChaPoly.open(sealedBox, using: key)
-                        defer { Self.wipe(&plaintext) }
-                        let decoded = try JSONDecoder().decode(Snapshot.self, from: plaintext)
+                        let decoded = try AppSupportFileStore.openSealedJSON(
+                            Snapshot.self,
+                            from: sealedBytes,
+                            using: key,
+                            wipePlaintext: true
+                        )
                         let (pruned, orphanedMedia) = Self.pruneSnapshotCollectingOrphanedMedia(decoded, now: now)
                         return .loaded(pruned, orphanedMedia, key)
                     } catch {
@@ -762,10 +764,12 @@ final class EncryptedHistoryStore: ObservableObject {
 
     private func decodeAndPrune(sealedBytes: Data, key: SymmetricKey, now: Date) -> Snapshot? {
         do {
-            let sealedBox = try ChaChaPoly.SealedBox(combined: sealedBytes)
-            var plaintext = try ChaChaPoly.open(sealedBox, using: key)
-            defer { Self.wipe(&plaintext) }
-            let decoded = try JSONDecoder().decode(Snapshot.self, from: plaintext)
+            let decoded = try AppSupportFileStore.openSealedJSON(
+                Snapshot.self,
+                from: sealedBytes,
+                using: key,
+                wipePlaintext: true
+            )
             let (pruned, orphanedMedia) = Self.pruneSnapshotCollectingOrphanedMedia(decoded, now: now)
             for descriptor in orphanedMedia {
                 BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
@@ -1389,7 +1393,7 @@ final class EncryptedHistoryStore: ObservableObject {
             guard shouldExecute() else { return }
             do {
                 var plaintext = try JSONEncoder().encode(snapshot)
-                defer { Self.wipe(&plaintext) }
+                defer { KeychainSymmetricKey.wipe(&plaintext) }
                 guard shouldExecute() else { return }
                 let sealed = try ChaChaPoly.seal(plaintext, using: key)
                 guard shouldExecute() else { return }
@@ -1417,14 +1421,13 @@ final class EncryptedHistoryStore: ObservableObject {
         if let cachedKey {
             return cachedKey
         }
-        switch keychain.getIdentityKeyWithResult(forKey: Self.encryptionKeyName) {
-        case .success(let data) where data.count == 32:
-            let key = SymmetricKey(data: data)
+        switch KeychainSymmetricKey.read(from: keychain, forKey: Self.encryptionKeyName) {
+        case .available(let key):
             cachedKey = key
             return key
-        case .success, .itemNotFound:
+        case .missing, .invalidLength:
             return nil
-        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+        case .unavailable:
             loadUnavailable = true
             SecureLogger.warning("Private history key unavailable; deferring load/save", category: .security)
             return nil
@@ -1435,34 +1438,17 @@ final class EncryptedHistoryStore: ObservableObject {
         if let cachedKey {
             return cachedKey
         }
-        switch keychain.getIdentityKeyWithResult(forKey: Self.encryptionKeyName) {
-        case .success(let data) where data.count == 32:
-            let key = SymmetricKey(data: data)
+        switch KeychainSymmetricKey.loadOrCreate(from: keychain, forKey: Self.encryptionKeyName) {
+        case .available(let key):
             cachedKey = key
             return key
-        case .success, .itemNotFound:
-            let newKey = SymmetricKey(size: .bits256)
-            var raw = newKey.withUnsafeBytes { Data($0) }
-            defer { Self.wipe(&raw) }
-            guard keychain.saveIdentityKey(raw, forKey: Self.encryptionKeyName) else {
-                SecureLogger.error("Failed to save private history key in keychain", category: .security)
-                return nil
-            }
-            cachedKey = newKey
-            return newKey
-        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+        case .missing, .invalidLength:
+            SecureLogger.error("Failed to save private history key in keychain", category: .security)
+            return nil
+        case .unavailable:
             loadUnavailable = true
             SecureLogger.warning("Private history key unavailable; skipping write", category: .security)
             return nil
         }
-    }
-
-    nonisolated private static func wipe(_ data: inout Data) {
-        data.withUnsafeMutableBytes { raw in
-            if let base = raw.baseAddress, raw.count > 0 {
-                _ = memset_s(base, raw.count, 0, raw.count)
-            }
-        }
-        data = Data()
     }
 }
