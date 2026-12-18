@@ -85,6 +85,16 @@ public enum APNSDeliveryResult: Equatable, Sendable {
     }
 }
 
+/// The ciphertext of a kind-1059 gift wrap, as a wake-up push carries it.
+public enum GiftWrapCiphertext: Equatable, Sendable {
+    /// The ciphertext itself. The push sends it inline as `gw.c` when the encoded
+    /// push fits `APNSClient.maxAPNSBodyBytes`, and sets `gw_oversized` when it does not.
+    case inline(String)
+    /// The ciphertext is known to be larger than a push can carry, and the caller
+    /// did not keep it. The push sets `gw_oversized` and has no `gw`.
+    case oversized
+}
+
 public enum APNSError: Error, Equatable, Sendable, LocalizedError {
     case invalidPEMKey
     case invalidDeviceToken
@@ -245,7 +255,7 @@ public final class APNSClient: @unchecked Sendable {
         silentOnly: Bool,
         eventID: String,
         giftWrapPubkey: String? = nil,
-        giftWrapCiphertext: String? = nil,
+        giftWrapCiphertext: GiftWrapCiphertext? = nil,
         now: Date = Date()
     ) async throws -> APNSDeliveryResult {
         let cleanToken = deviceToken.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -297,23 +307,25 @@ public final class APNSClient: @unchecked Sendable {
             "event_id": eventID
         ]
 
-        let hasCandidateGiftWrap: Bool
-        if let gwPub = giftWrapPubkey,
-           gwPub.count == 64,
-           let gwCipher = giftWrapCiphertext,
-           !gwCipher.isEmpty {
-            hasCandidateGiftWrap = true
-            // Fast pre-check: UTF-8 strings never shrink in JSON, so >4,000 raw UTF-8 bytes
-            // cannot fit inside APNs's 4 KiB envelope; anything <=4,000 bytes is serialized
-            // and verified against the exact post-JSON-escaping `maxAPNSBodyBytes` limit.
-            if gwCipher.utf8.count <= Self.maxAPNSBodyBytes {
-                payload["gw"] = [
-                    "p": gwPub.lowercased(),
-                    "c": gwCipher
-                ]
+        var hasCandidateGiftWrap = false
+        if let gwPub = giftWrapPubkey, gwPub.count == 64 {
+            switch giftWrapCiphertext {
+            case .inline(let gwCipher) where !gwCipher.isEmpty:
+                hasCandidateGiftWrap = true
+                // Fast pre-check: UTF-8 strings never shrink in JSON, so >4,000 raw UTF-8 bytes
+                // cannot fit inside APNs's 4 KiB envelope; anything <=4,000 bytes is serialized
+                // and verified against the exact post-JSON-escaping `maxAPNSBodyBytes` limit.
+                if gwCipher.utf8.count <= Self.maxAPNSBodyBytes {
+                    payload["gw"] = [
+                        "p": gwPub.lowercased(),
+                        "c": gwCipher
+                    ]
+                }
+            case .oversized:
+                hasCandidateGiftWrap = true
+            case .inline, .none:
+                break
             }
-        } else {
-            hasCandidateGiftWrap = false
         }
 
         func markGiftWrapOversizedPayload() {

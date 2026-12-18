@@ -389,7 +389,6 @@ public final class RelayWatcher: @unchecked Sendable {
     private var logicalChunkSlots: [ChunkSlot] = []
     private var nextChunkSlotID = 0
     private var logicalSlotSubIDs: [Int: String] = [:]
-    private static let oversizedCiphertextSentinel = String(repeating: "x", count: APNSClient.maxAPNSBodyBytes + 1)
     private let subscriptionIDPrefix = "gw-sub"
     private var subscriptionSequence: UInt64 = 0
     private var logicalActiveSubIDs: [String] = []
@@ -2081,10 +2080,10 @@ public final class RelayWatcher: @unchecked Sendable {
 
         let storeRef = self.store
         // Avoid retaining up to 128 KiB of ciphertext per in-flight APNs retry when it already
-        // exceeds APNSClient's 4 KiB envelope cap (APNSClient strips `gw` and sends `gw_oversized`).
-        let deliveryCiphertext = ciphertext.utf8.count > APNSClient.maxAPNSBodyBytes
-            ? Self.oversizedCiphertextSentinel
-            : ciphertext
+        // exceeds APNSClient's 4 KiB envelope cap (APNSClient sends `gw_oversized` instead of `gw`).
+        let deliveryCiphertext: GiftWrapCiphertext = ciphertext.utf8.count > APNSClient.maxAPNSBodyBytes
+            ? .oversized
+            : .inline(ciphertext)
         for (pubkey, devices) in deliveries {
             // Per-pubkey outbound push rate limit (checked post-signature so forged frames
             // cannot exhaust a legitimate recipient's push quota).
@@ -2140,7 +2139,7 @@ public final class RelayWatcher: @unchecked Sendable {
         initialDevice: DeviceRegistration,
         eventID: String,
         ephemeralPubkey: String,
-        ciphertext: String
+        ciphertext: GiftWrapCiphertext
     ) async {
         let totalAttempts = 1 + transientRetryDelays.count
         for attempt in 0..<totalAttempts {
@@ -2189,7 +2188,7 @@ public final class RelayWatcher: @unchecked Sendable {
         device: DeviceRegistration,
         eventID: String,
         ephemeralPubkey: String,
-        ciphertext: String
+        ciphertext: GiftWrapCiphertext
     ) async -> Bool {
         var claimSettled = false
         defer {
