@@ -496,7 +496,8 @@ struct GroupKeyRotationAndLinkingTests {
         #expect(requestsToAdmin() == 1)
         #expect(memberStore.group(withID: group.groupID)?.epoch == joined.epoch)
 
-        clockLock.withLock { $0 = $0.addingTimeInterval(GroupMessageInbox.keySyncRequestCooldownSeconds + 1) }
+        let cooldown = GroupMessageInbox.keySyncRequestCooldownSeconds
+        clockLock.withLock { $0 = $0.addingTimeInterval(cooldown + 1) }
         memberCoord.handleGroupMessagePayload(newerEpochEnvelope, timestamp: now())
         #expect(requestsToAdmin() == 2)
     }
