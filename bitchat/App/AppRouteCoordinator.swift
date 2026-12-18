@@ -66,13 +66,15 @@ final class AppRouteCoordinator {
         models.sharedContentImportModel.refresh(destination: destination)
     }
 
-    func handleOpenURL(_ url: URL) {
+    func handleOpenURL(_ url: URL, inviteSceneID: UUID? = nil) {
         if url.scheme == "bitchat", url.host == "share" {
             checkForSharedContent()
             return
         }
-        if let invite = FriendInvite.parse(url: url) {
-            _ = chatViewModel.acceptFriendInvite(invite)
+        if FriendInvite.parse(url: url) != nil {
+            // Show the invite in Add Friend; its Add button accepts it, the
+            // same step as for a pasted link.
+            models.appChromeModel.requestFriendInviteConfirmation(url.absoluteString, sceneID: inviteSceneID)
             return
         }
         if let crewInvite = CrewInvite.parse(url: url) {
