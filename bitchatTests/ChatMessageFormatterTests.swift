@@ -221,6 +221,64 @@ struct ChatMessageFormatterTests {
         }
     }
 
+    @Test func formatMessageBodyLinkifiesCapitalizedWwwURLs() throws {
+        let viewModel = makeViewModel()
+        viewModel.nickname = "alice"
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        let senderPeerID = PeerID(str: "0123456789abcdef")
+        let palette = AppTheme.liquidGlass.palette(for: .dark)
+
+        let linkCases: [(id: String, content: String, urlText: String)] = [
+            ("fmt-www-1", "Www.example.com", "Www.example.com"),
+            ("fmt-www-2", "WWW.EXAMPLE.COM", "WWW.EXAMPLE.COM"),
+            ("fmt-www-3", "Visit WwW.example.com/docs today", "WwW.example.com/docs")
+        ]
+
+        for testCase in linkCases {
+            let message = BitchatMessage(
+                id: testCase.id,
+                sender: "bob",
+                content: testCase.content,
+                timestamp: Date(),
+                isRelay: false,
+                senderPeerID: senderPeerID
+            )
+            let body = formatter.formatMessageBody(message, colorScheme: .dark, theme: .liquidGlass)
+            #expect(String(body.characters) == testCase.content)
+
+            let linkRuns = body.runs.filter { run in
+                run.attributes[AttributeScopes.FoundationAttributes.LinkAttribute.self] != nil
+            }
+            #expect(linkRuns.count == 1)
+            let linkRun = try #require(linkRuns.first)
+            #expect(String(body[linkRun.range].characters) == testCase.urlText)
+            let linkURL = try #require(linkRun.attributes[AttributeScopes.FoundationAttributes.LinkAttribute.self])
+            #expect(linkURL.absoluteString.lowercased().contains(testCase.urlText.lowercased()))
+            #expect(linkRun.attributes[AttributeScopes.SwiftUIAttributes.UnderlineStyleAttribute.self] == .single)
+            #expect(linkRun.attributes[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] == palette.accentBlue)
+
+            for run in body.runs where run.range != linkRun.range {
+                #expect(run.attributes[AttributeScopes.FoundationAttributes.LinkAttribute.self] == nil)
+                #expect(run.attributes[AttributeScopes.SwiftUIAttributes.UnderlineStyleAttribute.self] == nil)
+            }
+        }
+
+        let plainHTTP = BitchatMessage(
+            id: "fmt-www-plain",
+            sender: "bob",
+            content: "HTTP 404 on example.com",
+            timestamp: Date(),
+            isRelay: false,
+            senderPeerID: senderPeerID
+        )
+        let plainBody = formatter.formatMessageBody(plainHTTP, colorScheme: .dark, theme: .liquidGlass)
+        #expect(String(plainBody.characters) == plainHTTP.content)
+        #expect(plainBody.runs.allSatisfy {
+            $0.attributes[AttributeScopes.FoundationAttributes.LinkAttribute.self] == nil
+                && $0.attributes[AttributeScopes.SwiftUIAttributes.UnderlineStyleAttribute.self] == nil
+        })
+    }
+
     // MARK: - Helpers
 
     private func makeViewModel() -> ChatViewModel {
