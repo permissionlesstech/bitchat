@@ -111,12 +111,20 @@ enum TransportConfig {
     // Bounded per-relay inbound frame buffer. Each relay connection owns its
     // own serial verify pipeline; if a relay floods faster than its Schnorr
     // verification drains, the oldest buffered frames for THAT relay are
-    // dropped (bufferingNewest) so one relay cannot stall other relays.
+    // dropped so one relay cannot stall other relays.
     // Nostr inbound is already best-effort (relays are redundant and events
-    // replay), so dropping a flooding relay's backlog is safe. Together with
-    // nostrInboundMaxFrameBytes this caps buffered inbound bytes at
-    // cap × maxFrameBytes (128 MiB) per hostile relay — bounded, not zero.
+    // replay), so dropping a flooding relay's backlog is safe. The buffer has
+    // two bounds, and the one reached first sheds: this frame count, and
+    // nostrInboundPerRelayBufferBytes.
     static let nostrInboundPerRelayBufferCap: Int = 256
+    // Byte bound of the same buffer. A frame above nostrMaxInboundMessageBytes
+    // is dropped before it is buffered, so a hostile relay's worst-case
+    // buffered pile-up per connection is 4 MiB, not frame count × frame size
+    // (64 MiB at 256 frames of 256 KiB). The consumer can hold one more batch
+    // that it already took from the buffer. 4 MiB is 16 KiB per frame at the
+    // frame cap. Legitimate frames are a few KiB (see below), so the frame
+    // count is the bound that ordinary bursts reach first.
+    static let nostrInboundPerRelayBufferBytes: Int = 4 * 1024 * 1024
     // Hard per-frame byte bound, applied as URLSessionWebSocketTask
     // .maximumMessageSize (oversized frames fail the receive instead of
     // buffering). BitChat's legitimate Nostr traffic is small: geohash chat /
@@ -124,9 +132,9 @@ enum TransportConfig {
     // gift-wrapped DMs carrying text payloads or receipts are all a few KiB,
     // and most public relays reject events beyond ~64–256 KiB anyway. 512 KiB
     // leaves an order-of-magnitude margin over anything we produce or expect
-    // while halving the URLSession default (1 MiB), so a hostile relay's
-    // worst-case buffered pile-up per connection is
-    // nostrInboundPerRelayBufferCap × 512 KiB = 128 MiB instead of 256 MiB.
+    // while halving the URLSession default (1 MiB). A frame between
+    // nostrMaxInboundMessageBytes and this bound is received and then dropped
+    // before it is buffered.
     static let nostrInboundMaxFrameBytes: Int = 512 * 1024
 
     // Conversation store diagnostics (field observability)

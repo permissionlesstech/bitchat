@@ -87,11 +87,12 @@ private struct URLSessionAdapter: NostrRelaySessionProtocol {
 
     func webSocketTask(with url: URL) -> NostrRelayConnectionProtocol {
         let task = base.webSocketTask(with: url)
-        // Byte bound per inbound frame; without it the per-relay buffer cap
-        // (nostrInboundPerRelayBufferCap) bounds FRAMES but not BYTES, and a
-        // hostile relay could pile up cap × 1 MiB (URLSession default) per
-        // connection. See TransportConfig.nostrInboundMaxFrameBytes for the
-        // sizing rationale. Oversized frames fail the receive with an error.
+        // Byte bound per inbound frame, below the URLSession default of
+        // 1 MiB. The per-relay buffer has its own byte bound
+        // (nostrInboundPerRelayBufferBytes); this one bounds the single frame
+        // the socket holds before the router sees it. See
+        // TransportConfig.nostrInboundMaxFrameBytes for the sizing rationale.
+        // Oversized frames fail the receive with an error.
         task.maximumMessageSize = TransportConfig.nostrInboundMaxFrameBytes
         return URLSessionWebSocketTaskAdapter(base: task)
     }
