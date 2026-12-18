@@ -251,6 +251,25 @@ struct WireFormatVectorTests {
             #expect(nextHop.signingPreimagesForVerification().contains {
                 publicKey.isValidSignature(expectedSignature, for: $0)
             })
+
+            // Rebuilding from decoded fields without wirePayload re-runs local
+            // compression and must diverge from the foreign encoder's preimage.
+            let rebuilt = BitchatPacket(
+                type: decoded.type,
+                senderID: decoded.senderID,
+                recipientID: decoded.recipientID,
+                timestamp: decoded.timestamp,
+                payload: decoded.payload,
+                signature: decoded.signature,
+                ttl: decoded.ttl,
+                version: decoded.version,
+                route: decoded.route,
+                isRSR: decoded.isRSR
+            )
+            #expect(rebuilt.toBinaryDataForSigning() != expectedPreimage, "rebuilt must diverge \(entry.name)")
+            #expect(!rebuilt.signingPreimagesForVerification().contains {
+                publicKey.isValidSignature(expectedSignature, for: $0)
+            })
         }
     }
 
