@@ -2280,15 +2280,12 @@ struct NotificationServiceProcessorTests {
             data.append(version)
             data.append(MessageType.noiseEncrypted.rawValue)
             data.append(7)
-            var tsBE = UInt64(1_750_000_000_000).bigEndian
-            withUnsafeBytes(of: &tsBE) { data.append(contentsOf: $0) }
+            data.appendBigEndian(UInt64(1_750_000_000_000))
             data.append(flags)
             if version == 2 {
-                var lenBE = UInt32(compressedPayloadWithHeader.count).bigEndian
-                withUnsafeBytes(of: &lenBE) { data.append(contentsOf: $0) }
+                data.appendBigEndian(UInt32(compressedPayloadWithHeader.count))
             } else {
-                var lenBE = UInt16(compressedPayloadWithHeader.count).bigEndian
-                withUnsafeBytes(of: &lenBE) { data.append(contentsOf: $0) }
+                data.appendBigEndian(UInt16(compressedPayloadWithHeader.count))
             }
             data.append(Data(repeating: 0x11, count: 8))
             data.append(Data(repeating: 0x22, count: 8))
@@ -2363,8 +2360,7 @@ struct NotificationServiceProcessorTests {
             rawNoise.append(try #require(pm.encode()))
             let compressed = try #require(Self.zlibCompressForTest(rawNoise))
             var v2Payload = Data()
-            var origLenBE = UInt32(rawNoise.count).bigEndian
-            withUnsafeBytes(of: &origLenBE) { v2Payload.append(contentsOf: $0) }
+            v2Payload.appendBigEndian(UInt32(rawNoise.count))
             v2Payload.append(compressed)
 
             let embedded = makeRawCompressedEmbeddedPacket(
@@ -2424,8 +2420,7 @@ struct NotificationServiceProcessorTests {
         let bombRaw = Data(repeating: 0x00, count: 4_096)
         let bombCompressed = try #require(Self.zlibCompressForTest(bombRaw))
         var bombPayload = Data()
-        var bombLenBE = UInt32(4_096).bigEndian
-        withUnsafeBytes(of: &bombLenBE) { bombPayload.append(contentsOf: $0) }
+        bombPayload.appendBigEndian(UInt32(bombRaw.count))
         bombPayload.append(bombCompressed)
         let (bombContent, bombDecrypted) = try makeWrappedNotification(
             embeddedContent: makeRawCompressedEmbeddedPacket(version: 2, compressedPayloadWithHeader: bombPayload)
@@ -2449,22 +2444,20 @@ struct NotificationServiceProcessorTests {
         #expect(corruptContent.title == "Alice")
         #expect(corruptContent.body == NotificationServiceProcessor.fallbackBody)
 
-        // Under-declared compressed frame must reject truncation and fall back cleanly
-        let sampleDM = PrivateMessagePacket(
-            messageID: "under-declared-dm",
-            content: "Secret text that must not be silently truncated on under-declared length"
-        )
+        // The declared prefix must itself be a valid DM. Cutting through a TLV
+        // would give the same fallback even if the decoder accepted truncation.
+        let sampleDM = PrivateMessagePacket(messageID: "under-declared-dm", content: "Not a preview")
         var sampleNoise = Data([NoisePayloadType.privateMessage.rawValue])
         sampleNoise.append(try #require(sampleDM.encode()))
-        let sampleCompressed = try #require(Self.zlibCompressForTest(sampleNoise))
         var underDeclaredPayload = Data()
-        var underDeclaredLenBE = UInt16(sampleNoise.count - 12).bigEndian
-        withUnsafeBytes(of: &underDeclaredLenBE) { underDeclaredPayload.append(contentsOf: $0) }
-        underDeclaredPayload.append(sampleCompressed)
+        underDeclaredPayload.appendBigEndian(UInt16(sampleNoise.count))
+        sampleNoise.append(0x00)
+        underDeclaredPayload.append(try #require(Self.zlibCompressForTest(sampleNoise)))
         let (underContent, underDecrypted) = try makeWrappedNotification(
             embeddedContent: makeRawCompressedEmbeddedPacket(version: 1, compressedPayloadWithHeader: underDeclaredPayload)
         )
         #expect(underDecrypted?.isSilentControl == false)
+        #expect(underDecrypted?.embeddedMessageID == nil)
         #expect(underDecrypted?.fullContent == nil)
         #expect(underDecrypted?.previewText == nil)
         #expect(!NotificationServiceProcessor.shouldSuppressNotification(underContent))
@@ -2477,15 +2470,13 @@ struct NotificationServiceProcessorTests {
         let compressedSample = try #require(Self.zlibCompressForTest(sample))
 
         var v1Payload = Data([0xAA, 0xBB, 0xCC])
-        var v1LenBE = UInt16(sample.count).bigEndian
-        withUnsafeBytes(of: &v1LenBE) { v1Payload.append(contentsOf: $0) }
+        v1Payload.appendBigEndian(UInt16(sample.count))
         v1Payload.append(compressedSample)
         let v1Slice = v1Payload.dropFirst(3)
         #expect(NotificationServiceProcessor.decompressEmbeddedPayload(v1Slice, version: 1) == sample)
 
         var v2Payload = Data([0xDD, 0xEE])
-        var v2LenBE = UInt32(sample.count).bigEndian
-        withUnsafeBytes(of: &v2LenBE) { v2Payload.append(contentsOf: $0) }
+        v2Payload.appendBigEndian(UInt32(sample.count))
         v2Payload.append(compressedSample)
         let v2Slice = v2Payload.dropFirst(2)
         #expect(NotificationServiceProcessor.decompressEmbeddedPayload(v2Slice, version: 2) == sample)
@@ -2525,15 +2516,17 @@ struct NotificationServiceProcessorTests {
         #expect(maxCompressed.count * 32 >= maxSizedInput.count)
 
         var atCap = Data()
-        var capLenBE = UInt32(maxDecompressedBytes).bigEndian
-        withUnsafeBytes(of: &capLenBE) { atCap.append(contentsOf: $0) }
+        atCap.appendBigEndian(UInt32(maxDecompressedBytes))
         atCap.append(maxCompressed)
         #expect(NotificationServiceProcessor.decompressEmbeddedPayload(atCap, version: 2) == maxSizedInput)
 
+        // Keep the declared size accurate and the ratio in bounds to isolate the cap.
+        maxSizedInput.append(0x00)
+        let overCapCompressed = try #require(Self.zlibCompressForTest(maxSizedInput))
+        #expect(overCapCompressed.count * 32 >= maxSizedInput.count)
         var overCap = Data()
-        var overCapLenBE = UInt32(maxDecompressedBytes + 1).bigEndian
-        withUnsafeBytes(of: &overCapLenBE) { overCap.append(contentsOf: $0) }
-        overCap.append(maxCompressed)
+        overCap.appendBigEndian(UInt32(maxSizedInput.count))
+        overCap.append(overCapCompressed)
         #expect(NotificationServiceProcessor.decompressEmbeddedPayload(overCap, version: 2) == nil)
 
         // 5. Deflate ratio bomb (>32x) rejected before decompression
@@ -2541,27 +2534,18 @@ struct NotificationServiceProcessorTests {
         let compressedZeros = try #require(Self.zlibCompressForTest(bombZeros))
         #expect(compressedZeros.count * 32 < bombZeros.count)
         var ratioBombV2 = Data()
-        var bombLenBE = UInt32(bombZeros.count).bigEndian
-        withUnsafeBytes(of: &bombLenBE) { ratioBombV2.append(contentsOf: $0) }
+        ratioBombV2.appendBigEndian(UInt32(bombZeros.count))
         ratioBombV2.append(compressedZeros)
         #expect(NotificationServiceProcessor.decompressEmbeddedPayload(ratioBombV2, version: 2) == nil)
 
-        var overRatioBoundary = Data()
-        var overRatioLenBE = UInt16(compressedSample.count * 32 + 1).bigEndian
-        withUnsafeBytes(of: &overRatioLenBE) { overRatioBoundary.append(contentsOf: $0) }
-        overRatioBoundary.append(compressedSample)
-        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(overRatioBoundary, version: 1) == nil)
-
         // 6. Length mismatch: shorter actual output AND larger actual output (under-declared) than declared
         var overDeclared = Data()
-        var overDeclaredLenBE = UInt16(sample.count + 20).bigEndian
-        withUnsafeBytes(of: &overDeclaredLenBE) { overDeclared.append(contentsOf: $0) }
+        overDeclared.appendBigEndian(UInt16(sample.count + 20))
         overDeclared.append(compressedSample)
         #expect(NotificationServiceProcessor.decompressEmbeddedPayload(overDeclared, version: 1) == nil)
 
         var underDeclared = Data()
-        var underDeclaredLenBE = UInt16(sample.count - 20).bigEndian
-        withUnsafeBytes(of: &underDeclaredLenBE) { underDeclared.append(contentsOf: $0) }
+        underDeclared.appendBigEndian(UInt16(sample.count - 20))
         underDeclared.append(compressedSample)
         #expect(NotificationServiceProcessor.decompressEmbeddedPayload(underDeclared, version: 1) == nil)
 
@@ -2571,7 +2555,7 @@ struct NotificationServiceProcessorTests {
         #expect(NotificationServiceProcessor.decompressEmbeddedPayload(corrupt, version: 1) == nil)
 
         var truncatedStream = Data()
-        withUnsafeBytes(of: &v1LenBE) { truncatedStream.append(contentsOf: $0) }
+        truncatedStream.appendBigEndian(UInt16(sample.count))
         truncatedStream.append(compressedSample.dropLast(2))
         #expect(NotificationServiceProcessor.decompressEmbeddedPayload(truncatedStream, version: 1) == nil)
     }
