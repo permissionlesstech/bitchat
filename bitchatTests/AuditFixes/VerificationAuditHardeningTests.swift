@@ -380,7 +380,7 @@ struct VerificationAuditHardeningTests {
         PrivacyModeSettings.setMode(.stealth, in: defaults)
         store.save([peerID: [msg]])
         #expect(!FileManager.default.fileExists(atPath: fileURL.path))
-        if case .itemNotFound = keychain.loadWithResult(key: "messageOutboxKey", service: "chat.bitchat.outbox") {
+        if case .itemNotFound = keychain.loadWithResult(key: "outbox-encryption-key", service: "chat.bitchat.outbox") {
             // Expected: key deleted.
         } else {
             Issue.record("Expected outbox Keychain key to be deleted in Stealth mode")
