@@ -140,6 +140,16 @@ public final class PushGatewayRouter: @unchecked Sendable {
         let contentLength: Int?
     }
 
+    private struct RateBucket {
+        var timestamps: [Date]
+        var limitPerMinute: Int
+        var lastSeen: Date
+
+        var isSaturated: Bool {
+            timestamps.count >= limitPerMinute
+        }
+    }
+
     private let store: RegistrationStore
     private let apns: APNSClient
     private let allowedOrigins: Set<String>
@@ -160,7 +170,7 @@ public final class PushGatewayRouter: @unchecked Sendable {
     private let guardLock = NSLock()
     private var seenNIP98EventIDs: [String: Date] = [:]
     private var lastNIP98PruneAt: Date?
-    private var rateBuckets: [String: [Date]] = [:]
+    private var rateBuckets: [String: RateBucket] = [:]
     private var preAuthIPBuckets: [String: TokenBucket] = [:]
     private var preAuthGlobalBucket: TokenBucket?
     private var healthIPBuckets: [String: TokenBucket] = [:]
@@ -172,12 +182,13 @@ public final class PushGatewayRouter: @unchecked Sendable {
     private let preAuthGlobalCapacity: Double
     private let healthPerIPCapacity: Double
     private let healthGlobalCapacity: Double
+    private let maxRateBuckets: Int
     private static let healthCacheTTLSeconds: TimeInterval = 2.0
     private static let maxLegacySyncResponseBytes = 3_500_000
     private static let nip98ReplayTTLSeconds: TimeInterval = TimeInterval(NIP98Verifier.maxClockSkewSeconds * 2 + 60)
     private static let nip98PruneMinIntervalSeconds: TimeInterval = 30.0
     private static let maxSeenNIP98Events = 16_384
-    private static let maxRateBuckets = 8_192
+    public static let defaultMaxRateBuckets = 8_192
     private static let maxPreAuthIPBuckets = 16_384
 
     public static func defaultTrustFlyClientIP(
@@ -215,6 +226,7 @@ public final class PushGatewayRouter: @unchecked Sendable {
         preAuthGlobalRatePerMinute: Int = 1_200,
         healthPerIPRatePerMinute: Int? = nil,
         healthGlobalRatePerMinute: Int? = nil,
+        maxRateBuckets: Int = PushGatewayRouter.defaultMaxRateBuckets,
         onRegisterReplicated: (@Sendable (String, DeviceRegistration) -> Void)? = nil,
         onUnregisterReplicated: (@Sendable (String, String, Date) -> Void)? = nil
     ) {
@@ -242,6 +254,7 @@ public final class PushGatewayRouter: @unchecked Sendable {
         self.preAuthGlobalCapacity = Double(max(1, preAuthGlobalRatePerMinute))
         self.healthPerIPCapacity = Double(max(1, healthPerIPRatePerMinute ?? preAuthPerIPRatePerMinute))
         self.healthGlobalCapacity = Double(max(1, healthGlobalRatePerMinute ?? preAuthGlobalRatePerMinute))
+        self.maxRateBuckets = max(1, maxRateBuckets)
         self.onRegisterReplicated = onRegisterReplicated
         self.onUnregisterReplicated = onUnregisterReplicated
     }
@@ -442,36 +455,48 @@ public final class PushGatewayRouter: @unchecked Sendable {
         }
     }
 
-    private func allowRateLimited(bucketKey: String, limitPerMinute: Int, now: Date) -> Bool {
+    func allowRateLimited(bucketKey: String, limitPerMinute: Int, now: Date) -> Bool {
         guardLock.withLock {
             let cutoff = now.addingTimeInterval(-60)
-            var timestamps = (rateBuckets[bucketKey] ?? []).filter { $0 > cutoff }
+            let existing = rateBuckets[bucketKey]
+            var timestamps = (existing?.timestamps ?? []).filter { $0 > cutoff }
             guard timestamps.count < limitPerMinute else {
-                rateBuckets[bucketKey] = timestamps
+                rateBuckets[bucketKey] = RateBucket(
+                    timestamps: timestamps,
+                    limitPerMinute: limitPerMinute,
+                    lastSeen: now
+                )
                 return false
             }
             timestamps.append(now)
-            if rateBuckets[bucketKey] == nil && rateBuckets.count >= Self.maxRateBuckets {
-                var staleKeys: [String] = []
-                for (k, v) in rateBuckets where (v.last ?? .distantPast) <= cutoff {
-                    staleKeys.append(k)
+            if existing == nil && rateBuckets.count >= maxRateBuckets {
+                rateBuckets = rateBuckets.compactMapValues { bucket in
+                    let active = bucket.timestamps.filter { $0 > cutoff }
+                    guard !active.isEmpty else { return nil }
+                    return RateBucket(
+                        timestamps: active,
+                        limitPerMinute: bucket.limitPerMinute,
+                        lastSeen: bucket.lastSeen
+                    )
                 }
-                for k in staleKeys {
-                    rateBuckets.removeValue(forKey: k)
-                }
-                if rateBuckets.count >= Self.maxRateBuckets {
-                    // Evict only the oldest 25% of buckets so ephemeral-key flooding
-                    // cannot reset active rate limits for targeted pubkeys.
+                if rateBuckets.count >= maxRateBuckets {
+                    // Never reset an active quota just to admit a new key.
                     let evictCount = max(1, rateBuckets.count / 4)
-                    let oldest = rateBuckets
-                        .sorted { ($0.value.last ?? .distantPast) < ($1.value.last ?? .distantPast) }
+                    let victims = rateBuckets
+                        .filter { !$0.value.isSaturated }
+                        .sorted { $0.value.lastSeen < $1.value.lastSeen }
                         .prefix(evictCount)
-                    for (key, _) in oldest {
+                    guard !victims.isEmpty else { return false }
+                    for (key, _) in victims {
                         rateBuckets.removeValue(forKey: key)
                     }
                 }
             }
-            rateBuckets[bucketKey] = timestamps
+            rateBuckets[bucketKey] = RateBucket(
+                timestamps: timestamps,
+                limitPerMinute: limitPerMinute,
+                lastSeen: now
+            )
             return true
         }
     }
