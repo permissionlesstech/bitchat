@@ -401,13 +401,20 @@ final class PrivateConversationModel {
             }
         } ?? false
         if nostrIdentityChanged || hasNoiseOrSigningKeyChange() {
+            chatViewModel.abortActiveVoiceCaptures()
             chatViewModel.messageRouter.wipeOutbox()
+            chatViewModel.mediaTransferCoordinator.resetForPanic()
+            chatViewModel.liveVoiceCoordinator.resetForPanic()
+            chatViewModel.notificationService.clearAllNotificationsForPanic()
+            chatViewModel.cancelAllLegacyPrivateMediaConsents()
             chatViewModel.privateConversationCoordinator.resetForPanic()
             chatViewModel.groupCoordinator.resetForPanic()
             chatViewModel.nostrPeerRouteStore.wipe()
             chatViewModel.encryptedHistoryStore.wipe()
             chatViewModel.endPrivateChat()
             conversations.clearAll()
+            InboxPinnedChats.clear()
+            InboxMutedChats.clear()
             BridgeCourierService.shared.wipe()
             CrewRadarStore.shared.wipe()
             LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
