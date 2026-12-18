@@ -230,7 +230,7 @@ final class NostrRelayManager: ObservableObject {
         // A replaced attempt's unfinished writes can still fail locally. Track
         // their callbacks separately from relay OKs, which only carry an event ID.
         var pendingWriteTokensByPool: [RelayPoolKey: Set<UUID>]
-        let completion: (Bool) -> Void
+        var completion: ((Bool) -> Void)?
     }
     var confirmedSends: [String: ConfirmedSendState] = [:]
     var pendingSendDropCount = 0
@@ -780,7 +780,7 @@ final class NostrRelayManager: ObservableObject {
         for (_, tracker) in trackers {
             tracker.callback()
         }
-        let confirmed = confirmedSends.values.map(\.completion)
+        let confirmed = confirmedSends.values.compactMap(\.completion)
         confirmedSends.removeAll()
         confirmed.forEach { $0(false) }
         pendingTorConnectionKeys.removeAll()
@@ -1091,7 +1091,7 @@ final class NostrRelayManager: ObservableObject {
         let token = UUID()
         let eventID = event.id
         let replaced = confirmedSends.removeValue(forKey: eventID)
-        replaced?.completion(false)
+        replaced?.completion?(false)
 
         var pendingOKCountByPool: [RelayPoolKey: Int] = [:]
         var pendingWriteTokensByPool: [RelayPoolKey: Set<UUID>] = [:]
@@ -1144,10 +1144,27 @@ final class NostrRelayManager: ObservableObject {
             guard let encodedMessage = encodeEventMessage(state.event) else {
                 if state.awaitingPools.isEmpty && state.awaitingConnectPools.isEmpty {
                     confirmedSends.removeValue(forKey: eventID)
-                    state.completion(false)
+                    state.completion?(false)
                 } else {
                     confirmedSends[eventID] = state
                 }
+                continue
+            }
+            if state.completion == nil {
+                // Already accepted by another relay; perform best-effort fan-out
+                // to the newly connected relay without queueing in `messageQueue`
+                // or re-invoking the caller's completion.
+                if state.awaitingConnectPools.isEmpty {
+                    confirmedSends.removeValue(forKey: eventID)
+                } else {
+                    confirmedSends[eventID] = state
+                }
+                sendEncodedToRelay(
+                    event: state.event,
+                    encodedMessage: encodedMessage,
+                    connection: connection,
+                    poolKey: poolKey
+                )
                 continue
             }
             state.awaitingPools.insert(poolKey)
@@ -1187,8 +1204,18 @@ final class NostrRelayManager: ObservableObject {
         guard isAwaiting || isConnecting else { return }
 
         if accepted {
-            confirmedSends.removeValue(forKey: eventID)
-            state.completion(true)
+            let completion = state.completion
+            state.completion = nil
+            state.pendingOKCountByPool.removeAll()
+            state.pendingWriteTokensByPool.removeAll()
+            state.awaitingPools.removeAll()
+            state.awaitingConnectPools.remove(poolKey)
+            if state.awaitingConnectPools.isEmpty {
+                confirmedSends.removeValue(forKey: eventID)
+            } else {
+                confirmedSends[eventID] = state
+            }
+            completion?(true)
             return
         }
 
@@ -1210,7 +1237,7 @@ final class NostrRelayManager: ObservableObject {
         state.awaitingConnectPools.remove(poolKey)
         if state.awaitingPools.isEmpty && state.awaitingConnectPools.isEmpty {
             confirmedSends.removeValue(forKey: eventID)
-            state.completion(false)
+            state.completion?(false)
         } else {
             confirmedSends[eventID] = state
         }
@@ -1222,7 +1249,7 @@ final class NostrRelayManager: ObservableObject {
         for poolKey in state.awaitingPools {
             probeKeepaliveNowIfIdle(for: poolKey)
         }
-        state.completion(false)
+        state.completion?(false)
     }
 
     func enqueuePendingSend(

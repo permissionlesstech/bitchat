@@ -698,11 +698,15 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(rescued)
         XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 0)
 
-        // 2. When a connected relay confirms immediately while deadRelay never
-        // completes its handshake, the confirmed path still leaves messageQueue empty.
+        // 2. When a connected relay confirms immediately while another relay is
+        // still connecting and deadRelay never completes its handshake, the caller
+        // succeeds right away, messageQueue stays empty, and the slower relay
+        // still receives the event as soon as its handshake finishes.
+        let delayedRelay = "wss://confirmed-delayed.example"
+        context.sessionFactory.deferPingCompletionsByURL.insert(delayedRelay)
         let directEvent = try makeSignedEvent(content: "non-queueing confirmed send")
         var directResults: [Bool] = []
-        context.manager.sendEventImmediately(directEvent, to: [fastRelay, deadRelay]) {
+        context.manager.sendEventImmediately(directEvent, to: [fastRelay, delayedRelay, deadRelay]) {
             directResults.append($0)
         }
         try fastConnection.emitOK(
@@ -712,6 +716,16 @@ final class NostrRelayManagerTests: XCTestCase {
         )
         let directConfirmed = await waitUntil { directResults == [true] }
         XCTAssertTrue(directConfirmed)
+        XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 0)
+
+        let delayedConnection = try XCTUnwrap(context.sessionFactory.latestConnection(for: delayedRelay))
+        let completeDelayedPing = try XCTUnwrap(delayedConnection.popPendingPingHandler())
+        completeDelayedPing(nil)
+        let delayedSent = await waitUntil {
+            delayedConnection.sentStrings.contains(where: { $0.contains(directEvent.id) })
+        }
+        XCTAssertTrue(delayedSent)
+        XCTAssertEqual(directResults, [true])
         XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 0)
     }
 
