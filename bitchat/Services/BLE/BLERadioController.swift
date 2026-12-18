@@ -103,11 +103,16 @@ final class BLERadioController: @unchecked Sendable {
     // MARK: - Scanning
 
     private var desiredAllowDuplicates: Bool {
-        // Allow duplicates while active and below the central link budget for
+        // Allow duplicates while active and below the strong central budget for
         // fast discovery. Under Low Power Mode, in background, or once all
-        // central link slots are saturated, coalesced CoreBluetooth discoveries
-        // avoid waking the CPU on every nearby BLE advertising beacon.
-        let isSaturated = linkStateStore.connectedOrConnectingPeripheralCount >= TransportConfig.bleMaxCentralLinks
+        // strong slots (or all central slots) are filled, coalesced CoreBluetooth
+        // discoveries still report brand-new fringe peripherals once while
+        // avoiding repeated CPU wakeups from already-seen close peers.
+        let totalCount = linkStateStore.connectedOrConnectingPeripheralCount
+        let strongCount = max(0, totalCount - linkStateStore.weakLinkCount())
+        let isSaturated = totalCount >= TransportConfig.bleMaxCentralLinks
+            || (TransportConfig.bleReservedWeakLinks > 0
+                && strongCount >= TransportConfig.bleMaxCentralLinks - TransportConfig.bleReservedWeakLinks)
         return (delegate?.radioIsAppActive() ?? true)
             && !ProcessInfo.processInfo.isLowPowerModeEnabled
             && !isSaturated
@@ -321,6 +326,9 @@ final class BLERadioController: @unchecked Sendable {
         }
 
         let existingState = linkStateStore.state(forPeripheralID: peripheralID).map(BLEExistingConnectionState.init)
+        if existingState != nil {
+            linkStateStore.updateRSSI(rssi.intValue, forPeripheralID: peripheralID)
+        }
 
         // If CoreBluetooth reports this peripheral is already connected at the
         // OS level yet we have no link entry (e.g. post-restore race), adopt it
@@ -341,24 +349,33 @@ final class BLERadioController: @unchecked Sendable {
 
         // When all central slots are occupied, only preempt a speculative or
         // restored background pending connect after confirming the incoming
-        // discovery passes every admission gate (RSSI, connect rate limit,
-        // existing-link state, and timeout/disconnect suppression) so freeing
-        // a slot actually results in an immediate connection. Active live
-        // connection attempts are never evicted here.
-        if linkStateStore.connectedOrConnectingPeripheralCount >= TransportConfig.bleMaxCentralLinks,
-           scheduler.canConnectImmediatelyIfSlotAvailable(
-               candidate,
-               existingState: existingState,
-               peripheralState: peripheral.state.connectionSchedulerState,
-               now: now,
-               isBackground: isBackground
-           ) {
-            _ = evictOldestPendingConnectForLiveDiscovery(excluding: peripheralID, now: now)
+        // discovery passes every admission gate (including the post-eviction
+        // weak-link slot budget, RSSI, connect rate limit, existing-link state,
+        // and timeout/disconnect suppression) so freeing a slot actually results
+        // in an immediate connection. Active live connection attempts are never
+        // evicted here.
+        let currentTotalCount = linkStateStore.connectedOrConnectingPeripheralCount
+        if currentTotalCount >= TransportConfig.bleMaxCentralLinks,
+           let victim = linkStateStore.oldestEvictablePendingConnect(excluding: peripheralID) {
+            let currentWeakCount = linkStateStore.weakLinkCount()
+            let victimIsWeak = BLELinkStateStore.isWeakLinkRSSI(victim.lastRSSI)
+            if scheduler.canConnectImmediatelyIfSlotAvailable(
+                candidate,
+                connectedOrConnectingCountAfterEviction: max(0, currentTotalCount - 1),
+                weakLinkCountAfterEviction: max(0, currentWeakCount - (victimIsWeak ? 1 : 0)),
+                existingState: existingState,
+                peripheralState: peripheral.state.connectionSchedulerState,
+                now: now,
+                isBackground: isBackground
+            ) {
+                _ = evictOldestPendingConnectForLiveDiscovery(excluding: peripheralID, now: now)
+            }
         }
 
         switch scheduler.handleDiscovery(
             candidate,
             connectedOrConnectingCount: linkStateStore.connectedOrConnectingPeripheralCount,
+            weakLinkCount: linkStateStore.weakLinkCount(),
             existingState: existingState,
             peripheralState: peripheral.state.connectionSchedulerState,
             now: now,
@@ -432,13 +449,16 @@ final class BLERadioController: @unchecked Sendable {
               let central,
               central.state == .poweredOn else { return }
 
+        let isBackground = (delegate?.radioIsAppActive() ?? true) == false
         let decision = scheduler.nextCandidate(
             connectedOrConnectingCount: linkStateStore.connectedOrConnectingPeripheralCount,
+            weakLinkCount: linkStateStore.weakLinkCount(),
             isAlreadyConnectingOrConnected: { [linkStateStore] peripheralID in
                 let state = linkStateStore.state(forPeripheralID: peripheralID)
                 return state?.isConnected == true || state?.isConnecting == true
             },
-            now: Date()
+            now: Date(),
+            isBackground: isBackground
         )
 
         switch decision {
@@ -448,12 +468,15 @@ final class BLERadioController: @unchecked Sendable {
             scheduleQueueConnectRetry(after: delay)
         case .connect(let candidate):
             beginCentralConnection(candidate, using: central, logPrefix: "⏩ Queue connect")
-            // If more slots and queued candidates remain after starting this
-            // connection, schedule a single shared retry for the next rate-limit
-            // window instead of waiting on redundant per-discovery timers.
+            // If more slots and eligible queued candidates remain after starting
+            // this connection, schedule a single shared retry for the next
+            // rate-limit window instead of waiting on redundant per-discovery timers.
             if let retryDelay = scheduler.rateLimitRetryDelay(now: Date()),
-               linkStateStore.connectedOrConnectingPeripheralCount < TransportConfig.bleMaxCentralLinks,
-               scheduler.queuedCandidateCount > 0 {
+               scheduler.hasEligibleQueuedCandidate(
+                   connectedOrConnectingCount: linkStateStore.connectedOrConnectingPeripheralCount,
+                   weakLinkCount: linkStateStore.weakLinkCount(),
+                   isBackground: isBackground
+               ) {
                 scheduleQueueConnectRetry(after: retryDelay)
             }
         }
@@ -493,7 +516,7 @@ final class BLERadioController: @unchecked Sendable {
         guard delegate?.radioIsPanicSuspended() == false else { return }
         let peripheral = candidate.peripheral
         let peripheralID = candidate.peripheralID
-        linkStateStore.beginConnecting(to: peripheral, at: Date())
+        linkStateStore.beginConnecting(to: peripheral, at: Date(), rssi: candidate.rssi)
         peripheral.delegate = peripheralDelegate
         // No CBConnectPeripheralOptionNotifyOn* keys. Those options are what
         // makes iOS raise the lock-screen "accessory would like to open

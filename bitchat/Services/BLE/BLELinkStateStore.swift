@@ -22,6 +22,11 @@ struct BLEPeripheralLinkState {
     /// link lives on an old BLE address the peer no longer advertises,
     /// so it must never be kept over a freshly connected duplicate.
     var lastConnectedAt: Date? = nil
+    /// Most recently observed valid negative RSSI (dBm) for this peripheral
+    /// (ignoring CoreBluetooth's unavailable sentinel `127`). Used to distinguish
+    /// close/strong links from fringe bridge links when enforcing the reserved
+    /// weak-link central slot budget.
+    var lastRSSI: Int? = nil
     var assembler: NotificationStreamAssembler
 }
 
@@ -111,6 +116,38 @@ final class BLELinkStateStore {
         return count
     }
 
+    static func sanitizedRSSI(_ rssi: Int?) -> Int? {
+        guard let rssi, rssi < 0 else { return nil }
+        return rssi
+    }
+
+    static func isWeakLinkRSSI(
+        _ rssi: Int?,
+        rssiCeiling: Int = TransportConfig.bleWeakLinkReserveRSSICeiling,
+        rssiFloor: Int = TransportConfig.bleWeakLinkReserveRSSIFloor
+    ) -> Bool {
+        guard let valid = sanitizedRSSI(rssi) else { return false }
+        return valid <= rssiCeiling && valid >= rssiFloor
+    }
+
+    /// Number of connected or connecting central links whose most recent
+    /// observed RSSI sits inside the fringe/weak-link band. Links with unknown
+    /// RSSI (`nil`, e.g. restored before rediscovery) are conservatively counted
+    /// as non-weak so we do not falsely assume the reserved fringe slot is filled.
+    func weakLinkCount(
+        rssiCeiling: Int = TransportConfig.bleWeakLinkReserveRSSICeiling,
+        rssiFloor: Int = TransportConfig.bleWeakLinkReserveRSSIFloor
+    ) -> Int {
+        assertOwned()
+        var count = 0
+        for state in peripherals.values where state.isConnected || state.isConnecting {
+            if Self.isWeakLinkRSSI(state.lastRSSI, rssiCeiling: rssiCeiling, rssiFloor: rssiFloor) {
+                count += 1
+            }
+        }
+        return count
+    }
+
     var backgroundPendingConnectStates: [BLEPeripheralLinkState] {
         assertOwned()
         return peripherals.values.filter {
@@ -181,7 +218,7 @@ final class BLELinkStateStore {
         return body(&peripherals[peripheralID]!)
     }
 
-    func beginConnecting(to peripheral: CBPeripheral, at date: Date) {
+    func beginConnecting(to peripheral: CBPeripheral, at date: Date, rssi: Int? = nil) {
         setPeripheralState(
             BLEPeripheralLinkState(
                 peripheral: peripheral,
@@ -191,10 +228,18 @@ final class BLELinkStateStore {
                 lastConnectionAttempt: date,
                 isBackgroundPendingConnect: false,
                 pendingArmedAt: nil,
+                lastRSSI: Self.sanitizedRSSI(rssi),
                 assembler: NotificationStreamAssembler()
             ),
             for: peripheral.identifier.uuidString
         )
+    }
+
+    func updateRSSI(_ rssi: Int, forPeripheralID peripheralID: String) {
+        guard let validRSSI = Self.sanitizedRSSI(rssi) else { return }
+        updatePeripheral(peripheralID) {
+            $0.lastRSSI = validRSSI
+        }
     }
 
     #if os(iOS)
