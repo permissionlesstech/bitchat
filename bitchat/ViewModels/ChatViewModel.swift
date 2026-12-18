@@ -369,6 +369,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     var nostrRelayManager: NostrRelayManager?
     var geohashNostrTransportStorage: NostrTransport?
     let userDefaults: UserDefaults
+    /// Backing store for Walkie-Talkie live-voice policies and lifecycle cleanups.
+    var pttDefaults: UserDefaults = .standard
     let keychain: KeychainManagerProtocol
     let panicRecoveryOperations: PanicRecoveryOperations
     let panicNetworkLifecycle: PanicNetworkLifecycle

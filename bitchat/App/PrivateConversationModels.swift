@@ -256,7 +256,12 @@ final class PrivateConversationModel {
         self.locationChannelsModel = locationChannelsModel ?? LocationChannelsModel()
         self.peerIdentityStore = peerIdentityStore ?? chatViewModel.peerIdentityStore
         self.favoritesService = favoritesService ?? .shared
-        self.pttPreferences = pttPreferences ?? .shared
+        if let pttPreferences {
+            self.pttPreferences = pttPreferences
+            chatViewModel.pttDefaults = pttPreferences.defaults
+        } else {
+            self.pttPreferences = .shared
+        }
         self.pushWakeupService = pushWakeupService ?? .shared
         self.nostrIdentityBridge = nostrIdentityBridge ?? .shared
         self.nostrRelayManager = nostrRelayManager ?? .shared
@@ -648,6 +653,7 @@ final class PrivateConversationModel {
 
     func isMuted(for peerID: PeerID) -> Bool {
         _ = settingsRevision
+        _ = contactStatusRevision
         return chatViewModel.isConversationMuted(for: peerID)
     }
 
@@ -657,11 +663,14 @@ final class PrivateConversationModel {
     }
 
     func autoListenPolicyKey(for peerID: PeerID) -> String {
-        chatViewModel.autoListenPolicyKey(for: peerID)
+        _ = settingsRevision
+        _ = contactStatusRevision
+        return chatViewModel.autoListenPolicyKey(for: peerID)
     }
 
     func autoListenPolicy(for peerID: PeerID) -> PTTAutoListenPolicy {
         _ = settingsRevision
+        _ = contactStatusRevision
         return pttPreferences.chatAutoListenPolicy(
             for: chatViewModel.autoListenPolicyKey(for: peerID),
             fallbackKeys: chatViewModel.autoListenPolicyFallbackKeys(for: peerID)
