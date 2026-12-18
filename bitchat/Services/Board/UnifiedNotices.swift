@@ -38,6 +38,13 @@ struct NoticeItem: Identifiable, Equatable {
         return nil
     }
 
+    var boardAuthorSigningKeyHex: String? {
+        if case .board(let post) = source {
+            return post.authorSigningKey.hexEncodedString().lowercased()
+        }
+        return nil
+    }
+
     var authorSuffix: String? {
         switch source {
         case .nostr(let note):

@@ -154,6 +154,13 @@ struct MessageRowView: View, Equatable {
                     }
                 }
                 if showsUserActions {
+                    if privatePeer == nil {
+                        Button(
+                            String(localized: "content.actions.report", defaultValue: "Report & Hide", comment: "Action to report and hide objectionable content")
+                        ) {
+                            ContentModerationStore.shared.reportAndHideContent(id: message.id, reason: .abuse)
+                        }
+                    }
                     Button(String(localized: "content.actions.block"), role: .destructive) {
                         conversationUIModel.block(peerID: message.senderPeerID, displayName: message.sender)
                     }
