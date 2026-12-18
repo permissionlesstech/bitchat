@@ -444,6 +444,22 @@ struct ChatNostrCoordinatorContextTests {
         #expect(context.teleportedKeys == [stillHere.publicKeyHex.lowercased()])
     }
 
+    @Test @MainActor
+    func sampledReactionsDoNotCountAsChatOrNotify() throws {
+        let context = MockChatNostrContext()
+        let tracker = GeoPresenceTracker(context: context)
+        let gh = "s0s0s0s0"
+        let sender = try NostrIdentity.generate()
+        let reaction = try NostrProtocol.createEphemeralGeohashEvent(
+            content: "[react:12345678:🔥]", geohash: gh, senderIdentity: sender
+        )
+        tracker.subscribeNostrEvent(reaction, gh: gh)
+        #expect(GeohashChatActivityTracker.shared.messageCount(for: gh) == 0)
+        #expect(GeohashChatActivityTracker.shared.lastMessage(for: gh) == nil)
+        #expect(context.lastGeoNotificationAt[gh] == nil)
+        #expect(context.recordedSampledParticipants.map(\.geohash) == [gh])
+    }
+
     /// The open channel is usually also a sampled cell. Its own subscription
     /// records senders, so the sampled copy must not record them again
     /// (that ran the roster bookkeeping twice per event); other sampled
@@ -748,6 +764,13 @@ struct ChatNostrCoordinatorContextTests {
         let initialDmSub = try #require(context.geoDmSubscriptionID)
         #expect(relayManager.hasRegisteredSubscription(id: initialGeoSub))
         #expect(relayManager.hasRegisteredSubscription(id: initialDmSub))
+
+        let request = try #require(relayManager.subscriptionRequestState[initialGeoSub]?.messageString)
+        let req = try #require(JSONSerialization.jsonObject(with: Data(request.utf8)) as? [Any])
+        let filters = try #require(Array(req.dropFirst(2)) as? [[String: Any]])
+        #expect(filters.compactMap { $0["kinds"] as? [Int] } == [[20000, 20001], [7]])
+        #expect(filters.allSatisfy { $0["#g"] as? [String] == [channel.geohash] })
+        #expect(filters.allSatisfy { $0["#k"] == nil })
 
         // 2. ensureCurrentGeohashSubscribed is a no-op when both subs are already registered.
         coordinator.subscriptions.ensureCurrentGeohashSubscribed()

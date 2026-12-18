@@ -96,6 +96,10 @@ final class PublicMessagePipeline {
         bufferedIDCounts[messageID] != nil
     }
 
+    func pendingMessage(withID id: String, in conversation: ConversationID) -> BitchatMessage? {
+        buffer.first { $0.conversationID == conversation && $0.message.id == id }?.message
+    }
+
     func flushIfNeeded() {
         flushBuffer()
     }

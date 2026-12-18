@@ -34,6 +34,23 @@ public final class BitchatMessage: Codable {
     /// author for an internet rendezvous) rather than over local radio.
     public let isBridged: Bool
 
+    /// Live geohash chat only. Never archive the full signer or interaction graph.
+    /// Both are discarded with the target message, including on timeline eviction.
+    public let geohashAuthorPubkey: String?
+    public private(set) var geohashReactionActors: [String: Set<String>] = [:]
+    private var geohashReactionCount = 0
+
+    /// Unlike compact toggle packets, NIP-25 reactions are idempotent. Bound
+    /// both retained actors and the number of distinct chips on a single row.
+    @MainActor
+    public func addGeohashReaction(emoji: String, actor: String) -> Bool {
+        guard geohashAuthorPubkey != nil, geohashReactionCount < 256,
+              geohashReactionActors.count < 32 || geohashReactionActors[emoji] != nil,
+              geohashReactionActors[emoji, default: []].insert(actor).inserted else { return false }
+        geohashReactionCount += 1
+        return true
+    }
+
     // Cached formatted text (not included in Codable), bounded to prevent
     // unbounded growth across theme/color-scheme/nickname switches.
     private static let maxCachedFormattedTextEntries = 6
@@ -72,6 +89,7 @@ public final class BitchatMessage: Codable {
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        geohashAuthorPubkey = nil
         id = try container.decode(String.self, forKey: .id)
         sender = try container.decode(String.self, forKey: .sender)
         content = try container.decode(String.self, forKey: .content)
@@ -101,7 +119,8 @@ public final class BitchatMessage: Codable {
         senderPeerID: PeerID? = nil,
         mentions: [String]? = nil,
         deliveryStatus: DeliveryStatus? = nil,
-        isBridged: Bool = false
+        isBridged: Bool = false,
+        geohashAuthorPubkey: String? = nil
     ) {
         self.id = id ?? UUID().uuidString
         self.sender = sender
@@ -115,6 +134,7 @@ public final class BitchatMessage: Codable {
         self.mentions = mentions
         self.deliveryStatus = deliveryStatus ?? (isPrivate ? .sending : .notSentYet)
         self.isBridged = isBridged
+        self.geohashAuthorPubkey = geohashAuthorPubkey
     }
 }
 

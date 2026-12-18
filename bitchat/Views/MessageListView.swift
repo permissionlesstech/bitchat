@@ -468,7 +468,7 @@ private struct MessageListContentView: View {
                                         message: message,
                                         deliveryStatus: message.deliveryStatus,
                                         privatePeer: privatePeer,
-                                        reactions: reactionSummary.reactionsByMessageID[message.id] ?? [],
+                                        reactions: reactionSummary.reactions(for: message),
                                         isHighlighted: activeHighlightID == message.id,
                                         groupPosition: item.groupPosition,
                                         showSidebar: $showSidebar,

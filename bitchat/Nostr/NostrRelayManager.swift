@@ -1282,6 +1282,7 @@ final class NostrRelayManager: ObservableObject {
     /// relay: opt in only when EOSE just ends a spinner and the subscription stays open.
     func subscribe(
         filter: NostrFilter,
+        additionalFilters: [NostrFilter] = [],
         id: String = UUID().uuidString,
         relayUrls: [String]? = nil,
         isolationContext: TorURLSession.IsolationContext? = nil,
@@ -1294,7 +1295,8 @@ final class NostrRelayManager: ObservableObject {
             return
         }
         let now = dependencies.now()
-        let req = NostrRequest.subscribe(id: id, filters: [filter])
+        // All filters in a REQ share one relay set and isolation context.
+        let req = NostrRequest.subscribe(id: id, filters: [filter] + additionalFilters)
 
         do {
             let message = try encoder.encode(req)
