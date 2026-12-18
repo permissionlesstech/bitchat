@@ -308,7 +308,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "rendezvous-zelle: %1$@ · %2$#@people@"
+            "value": "Rendezvous-Zelle: %1$@ · %2$#@people@"
           },
           "substitutions": {
             "people": {
@@ -3849,7 +3849,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "verbürgt von %#@people@, die du verifiziert hast"
+            "value": "Verbürgt von %#@people@, die du verifiziert hast"
           },
           "substitutions": {
             "people": {
