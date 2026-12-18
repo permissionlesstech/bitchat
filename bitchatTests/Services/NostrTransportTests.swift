@@ -1026,7 +1026,7 @@ struct NostrTransportTests {
                 peerInteropStore: interopStore
             )
         )
-        transport.shouldPublishMultiDeviceSelfCopies = { false }
+        transport.shouldPublishMultiDeviceSelfCopies = { _ in false }
         transport.onPrivateMessageSendResult = { _, _, _ in
             resultsCount += 1
         }
