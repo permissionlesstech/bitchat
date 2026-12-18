@@ -8,8 +8,9 @@
 // - Band 3: BLE-attached LoRa bridge (Meshtastic / RNode KISS) long-range relay
 //
 // Privacy invariants:
-// - UWB and P2P Wi-Fi are hard-disabled while Stealth Mode is active so no
-//   additional RF ranging impulses or local Bonjour/NAN beacons are emitted.
+// - UWB, P2P Wi-Fi, and the LoRa bridge are hard-disabled while Stealth Mode is
+//   active so no additional RF ranging impulses, Bonjour beacons, or sub-GHz
+//   relay links are active or advertised.
 // - All preferences reset synchronously during panic wipe.
 //
 // This is free and unencumbered software released into the public domain.
@@ -65,8 +66,15 @@ enum TriBandRadioSettings {
 
     // MARK: - LoRa Long-Range Bridge (Band 3)
 
-    static func isLoRaBridgeEnabled(in defaults: UserDefaults = .standard) -> Bool {
+    /// Stored user preference (defaults to `false` until opted in).
+    static func storedLoRaBridgeEnabled(in defaults: UserDefaults = .standard) -> Bool {
         defaults.object(forKey: loraBridgeEnabledKey) as? Bool ?? false
+    }
+
+    /// Effective LoRa bridge state: always `false` in Stealth Mode.
+    static func isLoRaBridgeEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        guard PrivacyModeSettings.currentMode(in: defaults) != .stealth else { return false }
+        return storedLoRaBridgeEnabled(in: defaults)
     }
 
     static func setLoRaBridgeEnabled(_ enabled: Bool, in defaults: UserDefaults = .standard) {
