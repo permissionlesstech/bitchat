@@ -30,6 +30,28 @@ enum TransportConfig {
     /// permanent application history.
     static let privateMediaReceivedLedgerTTLSeconds: TimeInterval =
         7 * 24 * 60 * 60
+
+    // Opt-in hybrid post-quantum session upgrade. Ordinary traffic stays on
+    // the classical keys until both sides prove they hold the new ones, so
+    // every limit here only bounds effort; giving up never loses messages.
+    // A session gets one attempt. Its init (a fresh 1.2 KB X-Wing key each
+    // time, so only an answer to the newest init counts) is sent at most
+    // this many times; the wait before each retry doubles from the first
+    // interval (8, 16, then 32 s for the last answer), so answers up to
+    // 32 s late still complete. If none arrives, the session stays classical
+    // until its next handshake.
+    static let hybridRekeyFirstInitRetrySeconds: TimeInterval = 8
+    static let hybridRekeyMaxInitAttempts: Int = 3
+    // The initiator's confirmation is sent at most this many times. Any
+    // answer to any copy completes the switch.
+    static let hybridRekeyConfirmRetryIntervalSeconds: TimeInterval = 4
+    static let hybridRekeyMaxConfirmTransmissions: Int = 4
+
+    /// Wait after the `initsSent`-th init before retrying (or, after the
+    /// last one, giving up): 8, 16, then 32 s.
+    static func hybridRekeyInitWaitSeconds(afterInit initsSent: Int) -> TimeInterval {
+        hybridRekeyFirstInitRetrySeconds * TimeInterval(1 << max(0, initsSent - 1))
+    }
     static let bleFragmentRelayMinDelayMs: Int = 8          // Faster forwarding for media fragments
     static let bleFragmentRelayMaxDelayMs: Int = 25         // Upper jitter bound for fragment relays
     // Fragment relay TTL in sparse graphs; matches messageTTLDefault so media

@@ -8,6 +8,12 @@ import Foundation
 /// contract for one mesh-only feature surface, so app wiring depends on the
 /// feature it needs rather than on `BLEService` itself.
 
+/// The opt-in hybrid post-quantum upgrade of live Noise sessions.
+protocol MeshPostQuantumUpgrading: AnyObject {
+    /// Re-evaluates live sessions after the user toggles the preference.
+    func refreshHybridRekeyPreference()
+}
+
 /// Radio-state reporting for transports backed by a local radio.
 protocol BluetoothStateReporting: AnyObject {
     func getCurrentBluetoothState() -> CBManagerState

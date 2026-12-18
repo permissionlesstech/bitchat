@@ -316,6 +316,14 @@ extension BLEService {
                         timestamp: timestamp
                     ))
                 }
+            },
+            handleHybridRekeyControl: { [weak self] peerID, type, payload, generation in
+                self?.handleHybridRekeyControl(
+                    type,
+                    payload: payload,
+                    from: peerID,
+                    sessionGeneration: generation
+                )
             }
         )
     }

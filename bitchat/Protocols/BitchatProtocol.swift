@@ -101,6 +101,12 @@ enum NoisePayloadType: UInt8 {
     case wifiBulkOffer = 0x24
     // P2P Wi-Fi bulk transfer accept/decline response.
     case wifiBulkAccept = 0x25
+    // Opt-in hybrid post-quantum session upgrade (X-Wing / ML-KEM-768 +
+    // X25519) inside an established Noise XX session. Consumed by the
+    // transport only; see NoiseHybridRekey.swift.
+    case hybridRekeyInit = 0x26
+    case hybridRekeyResponse = 0x27
+    case hybridRekeyConfirm = 0x28
     // Verification (QR-based OOB binding)
     case verifyChallenge = 0x10     // Verification challenge
     case verifyResponse  = 0x11     // Verification response
@@ -114,6 +120,18 @@ enum NoisePayloadType: UInt8 {
 
     static func decoded(rawValue: UInt8) -> NoisePayloadType? {
         rawValue == prereleasePrivateFileRawValue ? .privateFile : Self(rawValue: rawValue)
+    }
+
+    /// Transport-internal control payloads for the hybrid post-quantum
+    /// session upgrade. They are bound to one Noise session and must never
+    /// reach UI, Nostr, or offline queues.
+    var isHybridRekeyControl: Bool {
+        switch self {
+        case .hybridRekeyInit, .hybridRekeyResponse, .hybridRekeyConfirm:
+            return true
+        default:
+            return false
+        }
     }
 
     static func isPrivateFile(rawValue: UInt8?) -> Bool {
@@ -135,6 +153,9 @@ enum NoisePayloadType: UInt8 {
         case .uwbHandshake: return "uwbHandshake"
         case .wifiBulkOffer: return "wifiBulkOffer"
         case .wifiBulkAccept: return "wifiBulkAccept"
+        case .hybridRekeyInit: return "hybridRekeyInit"
+        case .hybridRekeyResponse: return "hybridRekeyResponse"
+        case .hybridRekeyConfirm: return "hybridRekeyConfirm"
         case .verifyChallenge: return "verifyChallenge"
         case .verifyResponse: return "verifyResponse"
         case .vouch: return "vouch"
