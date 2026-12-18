@@ -8,9 +8,8 @@ import Foundation
 /// Follows the `ChatDeliveryContext` / `ChatMediaTransferContext` exemplar:
 /// the coordinator depends on the minimal context it actually uses instead of
 /// holding an `unowned` back-ref to the whole `ChatViewModel`. Held `weak` so
-/// owner teardown can never trap (see
-/// `ChatPeerIdentityCoordinatorContextTests`). Several members are flattened
-/// service accesses —
+/// owner teardown can never trap (see `ChatCoordinatorWeakContextTests`).
+/// Several members are flattened service accesses —
 /// this coordinator implements the `ChatViewModel`-level peer-identity API, so
 /// its context members deliberately sit one level below those wrappers
 /// (`unifiedIsBlocked(_:)` vs `isPeerBlocked(_:)`, `unifiedFingerprint(for:)`

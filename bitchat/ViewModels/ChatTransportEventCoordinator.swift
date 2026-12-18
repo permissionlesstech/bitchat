@@ -7,7 +7,7 @@ import Foundation
 /// Follows the `ChatDeliveryContext` / `ChatMediaTransferContext` exemplar:
 /// the coordinator depends on the minimal context it actually uses instead of
 /// holding an `unowned` back-ref to the whole `ChatViewModel`. Held `weak` so
-/// owner teardown can never trap (see `ChatTransportEventCoordinatorContextTests`).
+/// owner teardown can never trap (see `ChatCoordinatorWeakContextTests`).
 ///
 /// Give no member a default body: a missing `ChatViewModel` member must
 /// fail the build, not become a silent no-op.

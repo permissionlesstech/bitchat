@@ -21,10 +21,10 @@ struct NostrInboundDMKey: Hashable {
 /// Follows the `ChatDeliveryContext` / `ChatMediaTransferContext` exemplar:
 /// the coordinator depends on the minimal context it actually uses instead of
 /// holding an `unowned` back-ref to the whole `ChatViewModel`. Held `weak` so
-/// async relay callbacks can never trap on owner teardown (see
-/// `ChatPrivateConversationCoordinatorContextTests`). The surface is intentionally large — it
-/// documents the coordinator's real coupling to private-chat state, peer
-/// identity, and the routing/ack transports.
+/// owner teardown can never trap (see `ChatCoordinatorWeakContextTests`).
+/// The surface is intentionally large — it documents the coordinator's real
+/// coupling to private-chat state, peer identity, and the routing/ack
+/// transports.
 @MainActor
 protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageStoreContext, ChatAccountConversationMigrationContext {
     // MARK: Conversation state
