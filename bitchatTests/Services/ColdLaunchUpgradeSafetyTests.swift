@@ -120,7 +120,8 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
             keychain: keychain,
             persistsToDisk: true,
             fileURL: fileURL,
-            loadSynchronously: true
+            loadSynchronously: true,
+            persistenceEnabledProvider: { true }
         )
         XCTAssertTrue(seeder.upsert(noisePublicKey: key1, nostrPubkey: nostr1, nickname: "alice"))
         AppSupportFileStore.drainPendingWrites()
@@ -130,7 +131,8 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
             keychain: keychain,
             persistsToDisk: true,
             fileURL: fileURL,
-            loadSynchronously: false
+            loadSynchronously: false,
+            persistenceEnabledProvider: { true }
         )
         XCTAssertTrue(upgraded.upsert(noisePublicKey: key2, nostrPubkey: nostr2, nickname: "bob"))
         AppSupportFileStore.drainPendingWrites()
@@ -145,7 +147,8 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
             keychain: keychain,
             persistsToDisk: true,
             fileURL: fileURL,
-            loadSynchronously: true
+            loadSynchronously: true,
+            persistenceEnabledProvider: { true }
         )
         XCTAssertEqual(reloaded.nostrPubkeyHex(forNoiseKey: key1), nostr1)
         XCTAssertEqual(reloaded.nostrPubkeyHex(forNoiseKey: key2), nostr2)
@@ -155,7 +158,8 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
             keychain: keychain,
             persistsToDisk: true,
             fileURL: fileURL,
-            loadSynchronously: false
+            loadSynchronously: false,
+            persistenceEnabledProvider: { true }
         )
         wiped.wipe()
         try? await Task.sleep(nanoseconds: 50_000_000)
