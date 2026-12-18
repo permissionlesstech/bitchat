@@ -53,12 +53,6 @@ public extension KeychainManagerProtocol {
         }
         return .itemNotFound
     }
-
-    /// Fallback for implementations that cannot list their keys: deletes
-    /// nothing and returns false.
-    func deleteIdentityKeys(withPrefix prefix: String) -> Bool {
-        false
-    }
 }
 
 // MARK: - Keychain Error Types

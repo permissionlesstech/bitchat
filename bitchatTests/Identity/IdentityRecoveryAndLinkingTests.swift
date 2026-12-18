@@ -514,6 +514,7 @@ private final class SelectiveFailingKeychain: KeychainManagerProtocol {
         return wrapped.saveIdentityKeyWithResult(keyData, forKey: key)
     }
     func deleteIdentityKey(forKey key: String) -> Bool { wrapped.deleteIdentityKey(forKey: key) }
+    func deleteIdentityKeys(withPrefix prefix: String) -> Bool { wrapped.deleteIdentityKeys(withPrefix: prefix) }
     func deleteAllKeychainData() -> Bool { wrapped.deleteAllKeychainData() }
     func secureClear(_ data: inout Data) { wrapped.secureClear(&data) }
     func verifyIdentityKeyExists() -> Bool { wrapped.verifyIdentityKeyExists() }

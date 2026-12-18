@@ -737,9 +737,6 @@ final class GroupStore: ObservableObject {
         removedGroupIDsWhileUnavailable.removeAll()
         // Delete by prefix: groups with a pending or failed load are not in `groups`.
         scrubDurableKeys()
-        for group in groups {
-            _ = keychain.deleteIdentityKey(forKey: Self.keychainKey(for: group.groupID))
-        }
         cachedEncryptionKey = nil
         groups.removeAll()
         keyCache.removeAll()
@@ -863,9 +860,6 @@ final class GroupStore: ObservableObject {
             cachedEncryptionKey = nil
             // Delete by prefix: groups with a pending or failed load are not in `groups`.
             scrubDurableKeys()
-            for group in groups {
-                _ = keychain.deleteIdentityKey(forKey: Self.keychainKey(for: group.groupID))
-            }
             if let fileURL = fileStore.fileURL {
                 AppSupportFileStore.performOffMain {
                     Self.secureDeleteFile(at: fileURL)

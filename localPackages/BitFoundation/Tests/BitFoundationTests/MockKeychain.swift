@@ -32,6 +32,11 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
         return true
     }
 
+    func deleteIdentityKeys(withPrefix prefix: String) -> Bool {
+        storage = storage.filter { !$0.key.hasPrefix(prefix) }
+        return true
+    }
+
     func deleteAllKeychainData() -> Bool {
         storage.removeAll()
         serviceStorage.removeAll()
@@ -130,6 +135,11 @@ final class TrackingMockKeychain: KeychainManagerProtocol, @unchecked Sendable {
 
     func deleteIdentityKey(forKey key: String) -> Bool {
         storage.removeValue(forKey: key)
+        return true
+    }
+
+    func deleteIdentityKeys(withPrefix prefix: String) -> Bool {
+        storage = storage.filter { !$0.key.hasPrefix(prefix) }
         return true
     }
 

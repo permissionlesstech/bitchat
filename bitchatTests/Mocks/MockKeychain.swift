@@ -245,6 +245,13 @@ final class TrackingMockKeychain: KeychainManagerProtocol, @unchecked Sendable {
         }
     }
 
+    func deleteIdentityKeys(withPrefix prefix: String) -> Bool {
+        lock.withLock {
+            storage = storage.filter { !$0.key.hasPrefix(prefix) }
+            return true
+        }
+    }
+
     func deleteAllKeychainData() -> Bool {
         lock.withLock {
             storage.removeAll()

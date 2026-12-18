@@ -498,6 +498,31 @@ struct GroupStoreTests {
         #expect(keychain.getIdentityKey(forKey: "groupKey-\(group.groupID.hexEncodedString())") != nil)
     }
 
+    @Test func prefixDeleteConformanceScrubsLoadedAndUnloadedKeysAcrossTestDoubles() async throws {
+        let keychain = TrackingMockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+
+        let store = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        let live = try #require(store.createGroup(named: "live", creator: makeMember(seed: 0xC1)))
+        #expect(keychain.saveIdentityKey(Data(repeating: 0xAA, count: 32), forKey: "groupKey-unloaded"))
+        #expect(keychain.saveIdentityKey(Data([0x01]), forKey: "noiseStaticKey"))
+        AppSupportFileStore.drainPendingWrites()
+
+        PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: notificationCenter)
+        let deleted = await TestHelpers.waitUntil {
+            keychain.getIdentityKey(forKey: "groupKey-\(live.groupID.hexEncodedString())") == nil
+                && keychain.getIdentityKey(forKey: "groupKey-unloaded") == nil
+                && keychain.getIdentityKey(forKey: "groupStoreEncryptionKey") == nil
+        }
+        #expect(deleted)
+        #expect(keychain.getIdentityKey(forKey: "noiseStaticKey") == Data([0x01]))
+    }
+
     @Test func removeGroupDeletesItsKey() throws {
         let keychain = MockKeychain()
         let store = GroupStore(keychain: keychain, persistsToDisk: false)

@@ -255,6 +255,11 @@ private final class LockableKeychainMock: KeychainManagerProtocol, @unchecked Se
         backing.deleteIdentityKey(forKey: key)
     }
 
+    func deleteIdentityKeys(withPrefix prefix: String) -> Bool {
+        guard !isDeviceLocked else { return false }
+        return backing.deleteIdentityKeys(withPrefix: prefix)
+    }
+
     func deleteAllKeychainData() -> Bool {
         backing.deleteAllKeychainData()
     }
