@@ -11,9 +11,10 @@
 //   `PeerCapabilities.wifiBulk` (bit 1), sender and receiver negotiate a single-use
 //   random service token + ephemeral 256-bit ChaCha20-Poly1305 transfer key inside
 //   Noise (`wifiBulkOffer` 0x24 / `wifiBulkAccept` 0x25).
-// - Data streams directly over Apple Peer-to-Peer Wi-Fi (`Network.framework` with
-//   `includePeerToPeer = true`, preferring Wi-Fi Aware when supported on OS 26+),
-//   encrypted per-chunk with `WiFiBulkFrameCrypto` and verified against SHA-256.
+// - Data streams directly over Apple Peer-to-Peer Wi-Fi (`Network.framework`
+//   Bonjour `_bitchat-bulk._tcp` with `includePeerToPeer = true`, i.e., AWDL /
+//   local P2P Wi-Fi), encrypted per-chunk with `WiFiBulkFrameCrypto` and
+//   verified against SHA-256.
 // - Any decline, timeout (2.5s), or socket error transparently falls back to BLE
 //   encrypted fragmentation so transfers never stall.
 //
@@ -33,9 +34,6 @@ import CryptoKit
 import Foundation
 import Network
 import Security
-#if canImport(WiFiAware) && os(iOS)
-import WiFiAware
-#endif
 
 // MARK: - Telemetry & Errors
 
@@ -91,7 +89,7 @@ protocol WiFiBulkLinkBackend: AnyObject, Sendable {
     func cancelAll()
 }
 
-// MARK: - Live Network.framework P2P Wi-Fi (AWDL / Wi-Fi Aware) Backend
+// MARK: - Live Network.framework P2P Wi-Fi (AWDL / Bonjour) Backend
 
 final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable {
     static let bonjourServiceType = "_bitchat-bulk._tcp"
@@ -104,18 +102,12 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
     private static let maxPendingProbesPerTransfer = 4
     private static let receiverAuthTimeoutSeconds: TimeInterval = 3.0
 
-    var isWiFiAwareSupported: Bool {
-        #if canImport(WiFiAware) && os(iOS)
-        if #available(iOS 26.0, *) {
-            return !WACapabilities.supportedFeatures.isEmpty
-        }
-        #endif
-        return false
-    }
+    /// Streams over `Network.framework` Bonjour with `includePeerToPeer = true`
+    /// (AWDL / local peer-to-peer Wi-Fi). Reports `false` / `.awdlBonjour` until
+    /// native Wi-Fi Aware (NAN) publisher/subscriber sockets are implemented.
+    var isWiFiAwareSupported: Bool { false }
 
-    var preferredTransportKind: WiFiBulkTransportKind {
-        isWiFiAwareSupported ? .wifiAware : .awdlBonjour
-    }
+    var preferredTransportKind: WiFiBulkTransportKind { .awdlBonjour }
 
     private func makePeerToPeerParameters() -> NWParameters {
         let tcpOptions = NWProtocolTCP.Options()
@@ -540,10 +532,11 @@ final class WiFiBulkTransferService: ObservableObject {
         static let offerTimeoutSeconds: TimeInterval = 2.5
         /// Overall transfer deadline per burst.
         static let transferTimeoutSeconds: TimeInterval = 30.0
-        /// Receiver cap matching `BitchatFilePacket.decode`'s framed file ceiling so an
-        /// attacker cannot force 16 MiB buffering before `BitchatFilePacket` rejects >1 MiB.
+        /// Receiver/sender cap matching `BitchatFilePacket`'s framed ceiling
+        /// (~1.13 MiB for a 1 MiB file + TLV metadata) so an offer cannot force
+        /// multi-megabyte buffering before `BitchatFilePacket.decode` rejects > 1 MiB.
         static let maxInboundPayloadBytes: Int = FileTransferLimits.maxFramedFileBytes
-        /// Total aggregate inbound payload budget across concurrent transfers.
+        /// Aggregate inbound payload budget across concurrent transfers.
         static let maxTotalInboundBytes: Int = 4 * 1024 * 1024
     }
 
@@ -653,8 +646,9 @@ final class WiFiBulkTransferService: ObservableObject {
         guard hasEstablishedNoiseSession?(shortPeer) ?? false else { return false }
         guard activeTransferCount < Limits.maxConcurrentTransfers else { return false }
         let approxBytes = filePacket.content.count
-        return approxBytes >= Limits.bulkThresholdBytes
-            && approxBytes <= Int(WiFiBulkOfferPayload.maxBulkPayloadBytes)
+        return filePacket.canEncode
+            && approxBytes >= Limits.bulkThresholdBytes
+            && approxBytes <= FileTransferLimits.maxPayloadBytes
     }
 
     // MARK: - Outbound Transfer Initiation
@@ -676,7 +670,7 @@ final class WiFiBulkTransferService: ObservableObject {
               activeTransferCount < Limits.maxConcurrentTransfers,
               outboundTransfers[transferID] == nil,
               filePacket.canEncode,
-              filePacket.content.count <= Int(WiFiBulkOfferPayload.maxBulkPayloadBytes) else {
+              filePacket.content.count <= FileTransferLimits.maxPayloadBytes else {
             return false
         }
 
@@ -725,7 +719,7 @@ final class WiFiBulkTransferService: ObservableObject {
             let prepared: (encodedCount: Int, digest: Data, sealedStream: Data)? = await Task.detached(priority: .userInitiated) {
                 guard let encodedFile = filePacket.encode(),
                       encodedFile.count >= Limits.bulkThresholdBytes,
-                      encodedFile.count <= Int(WiFiBulkOfferPayload.maxBulkPayloadBytes) else {
+                      encodedFile.count <= Limits.maxInboundPayloadBytes else {
                     return nil
                 }
                 let digest = Data(SHA256.hash(data: encodedFile))
@@ -839,7 +833,6 @@ final class WiFiBulkTransferService: ObservableObject {
             sendDecline(transferID: offer.transferID, reason: .rejectedByPolicy, to: shortPeer)
             return
         }
-
         guard Int(offer.payloadSize) <= Limits.maxInboundPayloadBytes else {
             SecureLogger.warning("WiFiBulk: declined oversized offer (\(offer.payloadSize) B) from \(shortPeer.id.prefix(8))…", category: .security)
             sendDecline(transferID: offer.transferID, reason: .payloadTooLarge, to: shortPeer)
