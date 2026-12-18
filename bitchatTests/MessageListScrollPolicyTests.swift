@@ -77,6 +77,21 @@ struct MessageListScrollPolicyTests {
 
     // MARK: - Appended messages
 
+    private func appendSummary(since mark: Policy.TimelineMark, in messages: [BitchatMessage]) -> Policy.Appended {
+        let isOwn: (BitchatMessage) -> Bool = { $0.sender == "me" }
+        let summary = MessageReactionSummaryCache().summary(
+            contextKey: mark.contextKey,
+            messages: messages,
+            isCurrentUser: isOwn
+        )
+        return Policy.appended(
+            since: mark,
+            in: messages,
+            consumedControlMessageIDs: summary.consumedControlMessageIDs,
+            isSentByCurrentUser: isOwn
+        )
+    }
+
     @Test
     func appended_countsOnlyMessagesAfterTheMarkedNewest() {
         let mark = Policy.TimelineMark(contextKey: "mesh", messages: timeline(0..<6), windowCount: 300)
@@ -84,19 +99,19 @@ struct MessageListScrollPolicyTests {
         messages.append(message(9, sender: "system"))
         messages.append(message(10, content: "   "))
 
-        let appended = Policy.appended(since: mark, in: messages)
+        let appended = appendSummary(since: mark, in: messages)
 
         // m6, m7, m8, a system line and a whitespace-only message landed; the
         // pill counts only the three human messages.
-        #expect(appended == Policy.Appended(total: 5, rendered: 4, unseen: 3))
+        #expect(appended == Policy.Appended(total: 5, unseen: 3))
     }
 
     @Test
     func appended_countsEverythingWhenTheTimelineWasEmpty() {
         let mark = Policy.TimelineMark(contextKey: "mesh", messages: [], windowCount: 300)
 
-        #expect(Policy.appended(since: mark, in: timeline(0..<3)) == Policy.Appended(total: 3, rendered: 3, unseen: 3))
-        #expect(Policy.appended(since: mark, in: []) == Policy.Appended())
+        #expect(appendSummary(since: mark, in: timeline(0..<3)) == Policy.Appended(total: 3, unseen: 3))
+        #expect(appendSummary(since: mark, in: []) == Policy.Appended())
     }
 
     @Test
@@ -108,7 +123,7 @@ struct MessageListScrollPolicyTests {
         let afterThreeAppends = timeline(3..<13)
         #expect(afterThreeAppends.count == capped.count)
 
-        #expect(Policy.appended(since: mark, in: afterThreeAppends) == Policy.Appended(total: 3, rendered: 3, unseen: 3))
+        #expect(appendSummary(since: mark, in: afterThreeAppends) == Policy.Appended(total: 3, unseen: 3))
     }
 
     @Test
@@ -119,7 +134,7 @@ struct MessageListScrollPolicyTests {
 
         let withLate = inserting(late, before: 8, in: messages)
 
-        #expect(Policy.appended(since: mark, in: withLate) == Policy.Appended())
+        #expect(appendSummary(since: mark, in: withLate) == Policy.Appended())
     }
 
     @Test
@@ -129,11 +144,11 @@ struct MessageListScrollPolicyTests {
         // The newest seen message was removed (e.g. a block purge); two
         // newer ones landed since.
         let removedNewest = timeline(0..<9) + timeline(10..<12)
-        #expect(Policy.appended(since: mark, in: removedNewest) == Policy.Appended(total: 2, rendered: 2, unseen: 2))
+        #expect(appendSummary(since: mark, in: removedNewest) == Policy.Appended(total: 2, unseen: 2))
 
         // A burst larger than the cap evicted it: everything left is newer.
         let evictedNewest = timeline(20..<30)
-        #expect(Policy.appended(since: mark, in: evictedNewest) == Policy.Appended(total: 10, rendered: 10, unseen: 10))
+        #expect(appendSummary(since: mark, in: evictedNewest) == Policy.Appended(total: 10, unseen: 10))
     }
 
     // MARK: - Window growth
@@ -270,16 +285,13 @@ struct MessageListScrollPolicyTests {
     private func reaction(
         mark: Policy.TimelineMark?,
         _ messages: [BitchatMessage],
-        newestIsOwn: Bool = false,
-        appended: Int = 0,
         windowCount: Int = 10,
         isAtBottom: Bool
     ) -> Policy.TimelineReaction {
         Policy.reaction(
             mark: mark,
             messages: messages,
-            newestIsOwn: newestIsOwn,
-            appendedCount: appended,
+            appended: mark.map { appendSummary(since: $0, in: messages) } ?? Policy.Appended(),
             windowCount: windowCount,
             isAtBottom: isAtBottom
         )
@@ -290,7 +302,7 @@ struct MessageListScrollPolicyTests {
         // A channel or DM switch: whatever isAtBottom says (the old
         // timeline's rows report on their way out), the list lands.
         #expect(reaction(mark: nil, timeline(0..<10), isAtBottom: false) == .land)
-        #expect(reaction(mark: nil, timeline(0..<10), newestIsOwn: true, isAtBottom: true) == .land)
+        #expect(reaction(mark: nil, [message(0, sender: "me")], isAtBottom: true) == .land)
         // Even into an empty timeline.
         #expect(reaction(mark: nil, [], isAtBottom: false) == .land)
     }
@@ -301,7 +313,7 @@ struct MessageListScrollPolicyTests {
         let mark = Policy.TimelineMark(contextKey: "mesh", messages: messages, windowCount: 10)
 
         // Appended below the bottom.
-        #expect(reaction(mark: mark, messages + timeline(20..<22), appended: 2, isAtBottom: true) == .follow)
+        #expect(reaction(mark: mark, messages + timeline(20..<22), isAtBottom: true) == .follow)
         // A late message landing among the visible rows pushes the newest one
         // down: nothing was appended, but the bottom moved.
         let lateAmongVisibleRows = inserting(message(100, at: 18.5), before: 19, in: messages)
@@ -327,42 +339,42 @@ struct MessageListScrollPolicyTests {
         let messages = timeline(0..<10)
         let mark = Policy.TimelineMark(contextKey: "mesh", messages: messages, windowCount: 300)
 
-        #expect(reaction(mark: mark, messages + timeline(10..<13), appended: 3, isAtBottom: false) == .keepPosition)
+        #expect(reaction(mark: mark, messages + timeline(10..<13), isAtBottom: false) == .keepPosition)
         #expect(reaction(mark: mark, messages, isAtBottom: false) == .keepPosition)
     }
 
     @Test
     func reaction_followsTheReadersOwnNewMessageFromAnywhere() {
-        let messages = timeline(0..<10)
+        let messages = timeline(0..<9) + [message(9, sender: "me")]
         let mark = Policy.TimelineMark(contextKey: "mesh", messages: messages, windowCount: 300)
 
-        #expect(reaction(mark: mark, messages + [message(10)], newestIsOwn: true, appended: 1, isAtBottom: false) == .follow)
+        #expect(reaction(mark: mark, messages + [message(10, sender: "me")], isAtBottom: false) == .follow)
         // A message of mine that was already the newest (m9) does not pull a
         // scrolled-up reader down when late messages land above it.
         let lateAboveMine = inserting(message(100, at: 7.5), before: 8, in: messages)
-        #expect(reaction(mark: mark, lateAboveMine, newestIsOwn: true, isAtBottom: false) == .keepPosition)
+        #expect(reaction(mark: mark, lateAboveMine, isAtBottom: false) == .keepPosition)
     }
 
     @Test
     func reaction_followsOnlyAMessageOfMineThatLandedSinceTheMark() {
         // m8 is mine; m9 after it, the newest seen, is a bridge alias.
-        let messages = timeline(0..<10)
+        let messages = timeline(0..<8) + [message(8, sender: "me"), message(9)]
         let mark = Policy.TimelineMark(contextKey: "mesh", messages: messages, windowCount: 300)
 
         // The radio copy retracts the alias a batch before it lands itself:
         // m8 is the newest again, but nothing landed since the mark.
         let retracted = Array(messages.dropLast())
-        let appended = Policy.appended(since: mark, in: retracted)
+        let appended = appendSummary(since: mark, in: retracted)
         #expect(appended == Policy.Appended())
-        #expect(reaction(mark: mark, retracted, newestIsOwn: true, appended: appended.total, isAtBottom: false) == .keepPosition)
+        #expect(reaction(mark: mark, retracted, isAtBottom: false) == .keepPosition)
         // At the bottom the removal still moves the rows.
-        #expect(reaction(mark: mark, retracted, newestIsOwn: true, appended: appended.total, windowCount: 300, isAtBottom: true) == .follow)
+        #expect(reaction(mark: mark, retracted, windowCount: 300, isAtBottom: true) == .follow)
 
         // A message of mine landing in the same change is new.
-        let retractedWithMine = retracted + [message(10)]
-        let appendedWithMine = Policy.appended(since: mark, in: retractedWithMine)
-        #expect(appendedWithMine == Policy.Appended(total: 1, rendered: 1, unseen: 1))
-        #expect(reaction(mark: mark, retractedWithMine, newestIsOwn: true, appended: appendedWithMine.total, isAtBottom: false) == .follow)
+        let retractedWithMine = retracted + [message(10, sender: "me")]
+        let appendedWithMine = appendSummary(since: mark, in: retractedWithMine)
+        #expect(appendedWithMine == Policy.Appended(total: 1, unseen: 1, newestIsOwn: true))
+        #expect(reaction(mark: mark, retractedWithMine, isAtBottom: false) == .follow)
     }
 
     @Test
@@ -427,8 +439,8 @@ struct MessageListScrollPolicyTests {
     func reaction_landsWhenAnEmptyTimelineReceivesItsFirstMessages() {
         let emptyMark = Policy.TimelineMark(contextKey: "dm:alice", messages: [], windowCount: 150)
 
-        #expect(reaction(mark: emptyMark, timeline(0..<20), appended: 20, isAtBottom: true) == .land)
-        #expect(reaction(mark: emptyMark, timeline(0..<20), appended: 20, isAtBottom: false) == .land)
+        #expect(reaction(mark: emptyMark, timeline(0..<20), isAtBottom: true) == .land)
+        #expect(reaction(mark: emptyMark, timeline(0..<20), isAtBottom: false) == .land)
     }
 
     @Test
@@ -533,132 +545,46 @@ struct MessageListScrollPolicyTests {
     }
 
     @Test
-    func appended_excludesConsumedReactionControlsFromRenderedAndUnseenWhilePreservingTotal() {
+    func appended_countsControlsOnlyForTheRawWindow() {
         let initial = timeline(0..<6)
-        let mark = Policy.TimelineMark(contextKey: "mesh", messages: initial, windowCount: 10)
-        let remoteReaction = message(
-            6,
-            sender: "alice",
-            content: MessageInteractionCodec.encodeReaction(emoji: "👍", toMessageID: "m2")
-        )
-        let ownReaction = message(
-            7,
-            sender: "me",
-            content: MessageInteractionCodec.encodeReaction(emoji: "🔥", toMessageID: "m3")
-        )
-        let visibleMessage = message(8, sender: "bob", content: "hello")
-        let updated = initial + [remoteReaction, ownReaction, visibleMessage]
-        let consumed: Set<String> = [remoteReaction.id, ownReaction.id]
+        let mark = Policy.TimelineMark(contextKey: "mesh", messages: initial, windowCount: 6)
+        let control = MessageInteractionCodec.encodeReaction(emoji: "👍", toMessageID: "m2")
+        let controls = [message(6, content: control), message(7, sender: "me", content: control)]
 
-        #expect(!Policy.isUnseenEligible(remoteReaction, consumedControlMessageIDs: consumed))
-        #expect(!Policy.isUnseenEligible(ownReaction, consumedControlMessageIDs: consumed))
-        #expect(Policy.isUnseenEligible(visibleMessage, consumedControlMessageIDs: consumed))
-
-        let appended = Policy.appended(
-            since: mark,
-            in: updated,
-            consumedControlMessageIDs: consumed
-        )
-        #expect(appended == Policy.Appended(total: 3, rendered: 1, unseen: 1))
+        #expect(appendSummary(since: mark, in: initial + controls) == Policy.Appended(total: 2))
+        let withText = initial + controls + [message(8)]
+        #expect(appendSummary(since: mark, in: withText) == Policy.Appended(total: 3, unseen: 1))
     }
 
     @Test
-    func reaction_keepsScrolledUpReaderInPlaceForOwnAndRemoteReactionControls() {
-        // Case 1: newest rendered message before scrolling up was from another peer.
-        let remoteTailTimeline = timeline(0..<6)
-        let remoteTailMark = Policy.TimelineMark(contextKey: "mesh", messages: remoteTailTimeline, windowCount: 6)
-        let ownReaction = message(
-            6,
-            sender: "me",
-            content: MessageInteractionCodec.encodeReaction(emoji: "👍", toMessageID: "m1")
-        )
-        let withOwnReaction = remoteTailTimeline + [ownReaction]
-        let ownReactionConsumed: Set<String> = [ownReaction.id]
+    func reaction_ignoresOwnAndRemoteControlsEvenWhenMyRowWasAlreadyLast() {
+        let control = MessageInteractionCodec.encodeReaction(emoji: "👍", toMessageID: "m1")
+        for previousSender in ["alice", "me"] {
+            let initial = timeline(0..<5) + [message(5, sender: previousSender)]
+            let mark = Policy.TimelineMark(contextKey: "mesh", messages: initial, windowCount: 6)
+            for sender in ["alice", "me"] {
+                let updated = initial + [message(6, sender: sender, content: control)]
+                #expect(reaction(mark: mark, updated, isAtBottom: false) == .keepPosition)
+            }
+        }
+    }
 
-        let appendedOwnReaction = Policy.appended(
-            since: remoteTailMark,
-            in: withOwnReaction,
-            consumedControlMessageIDs: ownReactionConsumed
-        )
-        let newestAfterOwnReaction = Policy.newestRenderedMessage(
-            in: withOwnReaction,
-            consumedControlMessageIDs: ownReactionConsumed
-        )
-        #expect(appendedOwnReaction == Policy.Appended(total: 1, rendered: 0, unseen: 0))
-        #expect(newestAfterOwnReaction?.id == "m5")
-        #expect(
-            Policy.reaction(
-                mark: remoteTailMark,
-                messages: withOwnReaction,
-                newestIsOwn: newestAfterOwnReaction?.sender == "me",
-                appendedCount: appendedOwnReaction.total,
-                renderedAppendedCount: appendedOwnReaction.rendered,
-                windowCount: 6,
-                isAtBottom: false
-            ) == .keepPosition
-        )
+    @Test
+    func reaction_followsOnlyTheLastRenderedAppendInAMixedBatch() {
+        let initial = timeline(0..<6)
+        let mark = Policy.TimelineMark(contextKey: "mesh", messages: initial, windowCount: 6)
+        let control = MessageInteractionCodec.encodeReaction(emoji: "🔥", toMessageID: "m1")
+        let reply = message(6, sender: "me")
+        let withReaction = initial + [reply, message(7, content: control)]
+        #expect(appendSummary(since: mark, in: withReaction) == Policy.Appended(total: 2, unseen: 1, newestIsOwn: true))
+        #expect(reaction(mark: mark, withReaction, isAtBottom: false) == .follow)
+        #expect(reaction(mark: mark, initial + [reply, message(7, content: " ")], isAtBottom: false) == .follow)
 
-        // Case 2: newest rendered message before scrolling up was already my own.
-        // Appending an own or remote reaction must still keep position instead of
-        // yanking the reader back down to the older own message.
-        let ownTailTimeline = timeline(0..<5) + [message(5, sender: "me")]
-        let ownTailMark = Policy.TimelineMark(contextKey: "mesh", messages: ownTailTimeline, windowCount: 6)
-        let remoteReaction = message(
-            6,
-            sender: "alice",
-            content: MessageInteractionCodec.encodeReaction(emoji: "❤️", toMessageID: "m1")
-        )
-        let withRemoteReaction = ownTailTimeline + [remoteReaction]
-        let remoteReactionConsumed: Set<String> = [remoteReaction.id]
-
-        let appendedRemoteReaction = Policy.appended(
-            since: ownTailMark,
-            in: withRemoteReaction,
-            consumedControlMessageIDs: remoteReactionConsumed
-        )
-        let newestAfterRemoteReaction = Policy.newestRenderedMessage(
-            in: withRemoteReaction,
-            consumedControlMessageIDs: remoteReactionConsumed
-        )
-        #expect(appendedRemoteReaction == Policy.Appended(total: 1, rendered: 0, unseen: 0))
-        #expect(newestAfterRemoteReaction?.id == "m5")
-        #expect(
-            Policy.reaction(
-                mark: ownTailMark,
-                messages: withRemoteReaction,
-                newestIsOwn: newestAfterRemoteReaction?.sender == "me",
-                appendedCount: appendedRemoteReaction.total,
-                renderedAppendedCount: appendedRemoteReaction.rendered,
-                windowCount: 6,
-                isAtBottom: false
-            ) == .keepPosition
-        )
-
-        // Case 3: a new own rendered message alongside a reaction still follows.
-        let ownMessage = message(7, sender: "me", content: "replying")
-        let withOwnMessageAndReaction = ownTailTimeline + [ownMessage, remoteReaction]
-        let appendedWithOwnMessage = Policy.appended(
-            since: ownTailMark,
-            in: withOwnMessageAndReaction,
-            consumedControlMessageIDs: remoteReactionConsumed
-        )
-        let newestWithOwnMessage = Policy.newestRenderedMessage(
-            in: withOwnMessageAndReaction,
-            consumedControlMessageIDs: remoteReactionConsumed
-        )
-        #expect(appendedWithOwnMessage == Policy.Appended(total: 2, rendered: 1, unseen: 1))
-        #expect(newestWithOwnMessage?.id == ownMessage.id)
-        #expect(
-            Policy.reaction(
-                mark: ownTailMark,
-                messages: withOwnMessageAndReaction,
-                newestIsOwn: newestWithOwnMessage?.sender == "me",
-                appendedCount: appendedWithOwnMessage.total,
-                renderedAppendedCount: appendedWithOwnMessage.rendered,
-                windowCount: 6,
-                isAtBottom: false
-            ) == .follow
-        )
+        // A visible row after my reply wins, even if it is narration that the pill ignores.
+        #expect(reaction(mark: mark, initial + [reply, message(7)], isAtBottom: false) == .keepPosition)
+        #expect(reaction(mark: mark, initial + [reply, message(7, sender: "system")], isAtBottom: false) == .keepPosition)
+        let withMyReaction = initial + [message(6), message(7, sender: "me", content: control)]
+        #expect(reaction(mark: mark, withMyReaction, isAtBottom: false) == .keepPosition)
     }
 
     @Test
