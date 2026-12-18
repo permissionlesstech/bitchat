@@ -2159,9 +2159,9 @@ struct ChatPrivateConversationCoordinatorContextTests {
         var persistenceEnabled = false
         let ramOnly = NostrPeerRouteStore(
             keychain: keychain,
+            notificationCenter: privacyCenter,
             persistsToDisk: true,
             fileURL: fileURL,
-            notificationCenter: privacyCenter,
             persistenceEnabledProvider: { persistenceEnabled }
         )
         #expect(ramOnly.upsert(noisePublicKey: bobNoise, nostrPubkey: String(repeating: "bb", count: 32), nickname: "bob"))
@@ -2868,6 +2868,8 @@ struct ChatPrivateConversationCoordinatorContextTests {
         let carolPeer = PeerID(nostr_: carolHex)
 
         context.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pru"))
+        context.geohashesByGeoDM[bobPeer] = "u4pru"
+        context.geohashesByGeoDM[carolPeer] = "u4pru"
         context.nostrKeyMapping[bobPeer] = bobHex
         context.nostrKeyMapping[carolPeer] = carolHex
         context.nostrRelayConnected = false
@@ -2909,6 +2911,8 @@ struct ChatPrivateConversationCoordinatorContextTests {
         let carolPeer = PeerID(nostr_: carolHex)
 
         context.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pru"))
+        context.geohashesByGeoDM[bobPeer] = "u4pru"
+        context.geohashesByGeoDM[carolPeer] = "u4pru"
         context.nostrKeyMapping[bobPeer] = bobHex
         context.nostrKeyMapping[carolPeer] = carolHex
         context.nostrRelayConnected = false
@@ -2938,6 +2942,8 @@ struct ChatPrivateConversationCoordinatorContextTests {
         let carolPeer = PeerID(nostr_: carolHex)
 
         context.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pru"))
+        context.geohashesByGeoDM[bobPeer] = "u4pru"
+        context.geohashesByGeoDM[carolPeer] = "u4pru"
         context.nostrKeyMapping[bobPeer] = bobHex
         context.nostrKeyMapping[carolPeer] = carolHex
         context.nostrRelayConnected = true

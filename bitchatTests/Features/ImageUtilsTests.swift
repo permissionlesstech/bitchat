@@ -585,6 +585,7 @@ struct ImageUtilsTests {
     }
 
     @Test
+    @MainActor
     func imageDownsampler_multiTierLookupPicksBestCachedVariantAndPurgesMissingFiles() throws {
         let dir = makeTemporaryDirectoryURL("image-multitier-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }

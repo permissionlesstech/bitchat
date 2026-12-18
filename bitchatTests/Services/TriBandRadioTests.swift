@@ -2135,7 +2135,7 @@ struct TriBandRadioCoordinatorTests {
             isPeerBlocked: { _ in false },
             hasEstablishedNoiseSession: { _ in true },
             peerFingerprint: { _ in String(repeating: "b", count: 64) },
-            onPeerVerifiedByUWB: { _ in }
+            onPeerVerifiedByUWB: { _, _ in true }
         )
 
         lora.setEnabled(true)
@@ -2209,9 +2209,10 @@ struct TriBandRadioCoordinatorTests {
                 transport: transport,
                 localFingerprint: { String(repeating: "1", count: 64) },
                 isPeerBlocked: { _ in false },
+                isPeerAuthorizedForWiFiBulk: { _ in true },
                 hasEstablishedNoiseSession: { _ in true },
                 peerFingerprint: { _ in String(repeating: "2", count: 64) },
-                onPeerVerifiedByUWB: { _ in }
+                onPeerVerifiedByUWB: { _, _ in true }
             )
 
             uwb.setEnabled(true)

@@ -599,7 +599,7 @@ struct GroupStoreTests {
 
         keychain.simulatedIdentityDeleteFailure = true
         store.wipe()
-        #expect(store.restoreFromBackup(restored, key: restoredKey))
+        store.restoreFromBackupBatch([(group: restored, key: restoredKey)])
         #expect(store.groups.map(\.groupID) == [restored.groupID])
         #expect(keychain.getIdentityKey(forKey: oldKeyName) != nil)
         #expect(keychain.getIdentityKey(forKey: restoredKeyName) == nil)
