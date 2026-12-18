@@ -1734,27 +1734,37 @@ struct ViewSmokeTests {
         viewModel.conversations.mergeRestoredPrivateMessages(older, into: convID)
         viewModel.conversations.requestPrivateLanding()
 
-        // Lazy rows and the landing animation can settle on different frames.
-        // Observe the actual bottom offset instead of sampling one fixed frame.
-        let landedAtBottom = await TestHelpers.waitUntil {
-            host.view.layoutIfNeeded()
-            guard let scroll = findScrollView(in: host.view) else { return false }
-            let minY = -scroll.adjustedContentInset.top
-            let maxY = max(minY, scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom)
-            return maxY > minY + 100 && maxY - scroll.contentOffset.y <= 32
-        }
-
-
         guard let sv = findScrollView(in: host.view) else {
             Issue.record("Expected UIScrollView inside PrivateMessageListView")
             return
         }
 
-        let minY = -sv.adjustedContentInset.top
-        let maxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+        // The landing needs several layout passes. Between them the list is at
+        // the bottom of an estimated content size, or short of the real one. A
+        // loaded runner can still be between passes after a fixed delay, so
+        // wait until the list stays at the bottom for longer than the 380 ms
+        // landing pass.
+        var minY = -sv.adjustedContentInset.top
+        var maxY = minY
+        var arrived: ContinuousClock.Instant?
+        let settled = await TestHelpers.waitUntil {
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            minY = -sv.adjustedContentInset.top
+            maxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+            guard maxY > minY + 100, maxY - sv.contentOffset.y <= 32 else {
+                arrived = nil
+                return false
+            }
+            guard let start = arrived else {
+                arrived = .now
+                return false
+            }
+            return start.duration(to: .now) >= .milliseconds(400)
+        }
         #expect(maxY > minY + 100, "Expected 81 messages to overflow viewport (contentSize=\(sv.contentSize), bounds=\(sv.bounds))")
         #expect(
-            landedAtBottom,
+            settled,
             "Expected DM to land at bottom after async history restore (offsetY=\(sv.contentOffset.y), maxY=\(maxY), contentSize=\(sv.contentSize))"
         )
     }
@@ -1937,13 +1947,16 @@ struct ViewSmokeTests {
         }
 
         // Scroll to the top of the current 40-message window (`u-60`) without
-        // ever visiting the bottom; expansion must still trigger.
-        sv.setContentOffset(CGPoint(x: 0, y: -sv.adjustedContentInset.top), animated: false)
-        host.view.setNeedsLayout()
-        host.view.layoutIfNeeded()
-
+        // ever visiting the bottom; expansion must still trigger. The jump's
+        // 0.25 s scroll animation can still be in flight and move the list
+        // back to `u-75`, so hold the list at the top until the window expands.
         let expanded = await TestHelpers.waitUntil(
-            { (state.windowCount[peerID] ?? 40) > 40 },
+            {
+                sv.setContentOffset(CGPoint(x: 0, y: -sv.adjustedContentInset.top), animated: false)
+                host.view.setNeedsLayout()
+                host.view.layoutIfNeeded()
+                return (state.windowCount[peerID] ?? 40) > 40
+            },
             timeout: TestConstants.settleTimeout
         )
         #expect(
