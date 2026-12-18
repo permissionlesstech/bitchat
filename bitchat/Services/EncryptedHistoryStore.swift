@@ -382,9 +382,8 @@ final class EncryptedHistoryStore: ObservableObject {
         timers[peerID] ?? .off
     }
 
-    /// `true` when media of this chat must not go to disk: the chat is RAM-only,
-    /// or the timers are not loaded yet and every timer still reads `.off`.
-    func requiresMemoryOnlyMedia(for peerID: PeerID) -> Bool {
+    /// Unavailable timers are not evidence that the conversation permits persistence.
+    func requiresMemoryOnlyRetention(for peerID: PeerID) -> Bool {
         isLoadInFlight || loadUnavailable || timer(for: peerID).duration == 0
     }
 

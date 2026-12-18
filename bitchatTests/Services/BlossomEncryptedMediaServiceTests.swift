@@ -951,16 +951,16 @@ struct BlossomEncryptedMediaServiceTests {
         let loading = makeStore()
         await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
             loading.loadAsync { _ in done.resume() }
-            #expect(loading.requiresMemoryOnlyMedia(for: peer))
+            #expect(loading.requiresMemoryOnlyRetention(for: peer))
         }
-        #expect(!loading.requiresMemoryOnlyMedia(for: peer))
+        #expect(!loading.requiresMemoryOnlyRetention(for: peer))
 
         // The file cannot be read, for example while the device is locked.
         let locked = makeStore(readData: { _ in
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))
         })
         #expect(locked.load() == nil)
-        #expect(locked.requiresMemoryOnlyMedia(for: peer))
+        #expect(locked.requiresMemoryOnlyRetention(for: peer))
     }
 
     @Test("upgrade sweep runs again after a legacy file could not be deleted")

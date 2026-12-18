@@ -174,7 +174,7 @@ extension ChatViewModel: ChatGroupContext {
             message: message,
             groupPeerID: groupPeerID,
             isCatchUp: isCatchUp,
-            forceRedact: !allowsEncryptedMediaDiskCache(for: groupPeerID)
+            forceRedact: !allowsConversationPersistence(for: groupPeerID)
         )
     }
 
@@ -189,7 +189,7 @@ extension ChatViewModel: ChatGroupContext {
             groupName: groupName,
             notice: notice,
             groupPeerID: groupPeerID,
-            forceRedact: !allowsEncryptedMediaDiskCache(for: groupPeerID)
+            forceRedact: !allowsConversationPersistence(for: groupPeerID)
         )
     }
 

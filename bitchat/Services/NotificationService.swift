@@ -520,9 +520,9 @@ final class NotificationService: @unchecked Sendable {
         peerID: PeerID,
         threadKey: String? = nil,
         isCatchUp: Bool = false,
-        forceRedact: Bool = false
+        forceRedact: @autoclosure () -> Bool
     ) {
-        let shouldRedact = hidePreviews || forceRedact
+        let shouldRedact = hidePreviews || forceRedact()
         let title = shouldRedact
             ? Redacted.directMessageTitle
             : String(
@@ -562,9 +562,9 @@ final class NotificationService: @unchecked Sendable {
         message: String,
         groupPeerID: PeerID,
         isCatchUp: Bool = false,
-        forceRedact: Bool = false
+        forceRedact: @autoclosure () -> Bool
     ) {
-        let shouldRedact = hidePreviews || forceRedact
+        let shouldRedact = hidePreviews || forceRedact()
         let title = shouldRedact
             ? Redacted.groupMessageTitle
             : String(
@@ -599,9 +599,9 @@ final class NotificationService: @unchecked Sendable {
         groupName: String,
         notice: String,
         groupPeerID: PeerID,
-        forceRedact: Bool = false
+        forceRedact: @autoclosure () -> Bool
     ) {
-        let shouldRedact = hidePreviews || forceRedact
+        let shouldRedact = hidePreviews || forceRedact()
         let title = shouldRedact
             ? Redacted.groupInviteTitle
             : String(
