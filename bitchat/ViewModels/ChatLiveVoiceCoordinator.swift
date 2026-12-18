@@ -423,6 +423,7 @@ final class ChatLiveVoiceCoordinator {
     private let idleTimeoutSeconds: TimeInterval
     private let pinnedSystemPTTTargetProvider: @MainActor () -> VoiceNoteTarget?
     private let systemPTTSpeakerReporter: @MainActor (String?) -> Void
+    private let systemPTTChannelLeaver: @MainActor () -> Void
     private var systemPTTObservationCancellables: Set<AnyCancellable> = []
     private let ioQueue = DispatchQueue(label: "chat.bitchat.ptt.live-io", qos: .utility)
     private let quotaQueue = DispatchQueue(label: "chat.bitchat.ptt.quota", qos: .utility)
@@ -466,7 +467,8 @@ final class ChatLiveVoiceCoordinator {
         idleTimeoutSeconds: TimeInterval = TransportConfig.pttBurstEndTimeoutSeconds,
         pinnedSystemPTTTarget: (@MainActor () -> VoiceNoteTarget?)? = nil,
         reportSystemPTTRemoteSpeaker: (@MainActor (String?) -> Void)? = nil,
-        systemPTTTargetChanges: AnyPublisher<Void, Never>? = nil
+        systemPTTTargetChanges: AnyPublisher<Void, Never>? = nil,
+        leaveSystemPTTChannel: (@MainActor () -> Void)? = nil
     ) {
         self.context = context
         self.fileStore = fileStore
@@ -482,12 +484,15 @@ final class ChatLiveVoiceCoordinator {
         self.systemPTTSpeakerReporter = reportSystemPTTRemoteSpeaker ?? { nickname in
             SystemPTTChannelManager.shared.reportRemoteSpeaker(nickname)
         }
+        self.systemPTTChannelLeaver = leaveSystemPTTChannel ?? {
+            SystemPTTChannelManager.shared.leaveCurrentChannel(abortActiveCapture: true)
+        }
         let resolvedTargetChanges: AnyPublisher<Void, Never>?
         if let systemPTTTargetChanges {
             resolvedTargetChanges = systemPTTTargetChanges
         } else {
             #if os(iOS)
-            resolvedTargetChanges = (pinnedSystemPTTTarget == nil && reportSystemPTTRemoteSpeaker == nil)
+            resolvedTargetChanges = (pinnedSystemPTTTarget == nil && reportSystemPTTRemoteSpeaker == nil && leaveSystemPTTChannel == nil)
                 ? Self.systemPTTTargetChanges(for: .shared)
                 : nil
             #else
@@ -638,6 +643,7 @@ final class ChatLiveVoiceCoordinator {
         startupSweepTask = nil
         quotaQueue.sync {}
         ioQueue.sync {}
+        systemPTTChannelLeaver()
         updatePublicTalkerIndicator()
     }
 

@@ -152,62 +152,62 @@ struct PrivateConversationModelTests {
 
     @Test("selectedHeaderState updates for mesh DM, GeoDM, and group conversations, and toggleBlock toggles geo block state")
     func headerStateAndBlockToggle() async throws {
-        let (model, vm, _, _, _) = makeModel()
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (model, vm, _, _, _) = makeModel()
 
-        // Mesh DM header state.
-        let meshPeer = PeerID(str: "fedcba9876543210")
-        vm.selectedPrivateChatPeer = meshPeer
-        let meshUpdated = await TestHelpers.waitUntil(
-            { model.selectedHeaderState?.conversationPeerID == meshPeer },
-            timeout: TestConstants.longTimeout
-        )
-        #expect(meshUpdated)
-        let meshHeader = try #require(model.selectedHeaderState)
-        #expect(!meshHeader.isGroupConversation)
-
-        // Group header state + leaveGroup cleanup.
-        let creator = GroupMember(
-            fingerprint: Data(repeating: 0xAA, count: 32).hexEncodedString(),
-            signingKey: Data(repeating: 0xBB, count: 32),
-            nickname: "me"
-        )
-        let group = try #require(vm.groupStore.createGroup(named: "Ops", creator: creator))
-        #expect(model.group(for: group.peerID) == group)
-        vm.selectedPrivateChatPeer = group.peerID
-        let groupUpdated = await TestHelpers.waitUntil(
-            { model.selectedHeaderState?.conversationPeerID == group.peerID },
-            timeout: TestConstants.longTimeout
-        )
-        #expect(groupUpdated)
-        let groupHeader = try #require(model.selectedHeaderState)
-        #expect(groupHeader.isGroupConversation)
-        #expect(groupHeader.displayName.contains("Ops"))
-        _ = model.leaveGroup(peerID: group.peerID)
-        #expect(vm.groupStore.group(withID: group.groupID) == nil)
-
-        // GeoDM block toggle blocks & removes active mapping; when mapping is present, toggling again unblocks.
-        let geoIdentity = try NostrIdentity.generate()
-        let geoPeer = PeerID(nostr_: geoIdentity.publicKeyHex)
-        vm.registerNostrKeyMapping(geoIdentity.publicKeyHex, for: geoPeer)
-        #expect(!vm.isBlocked(geoIdentity.publicKeyHex))
-        model.toggleBlock(for: geoPeer, displayName: "Spammer")
-        #expect(vm.isBlocked(geoIdentity.publicKeyHex))
-        vm.registerNostrKeyMapping(geoIdentity.publicKeyHex, for: geoPeer)
-        model.toggleBlock(for: geoPeer, displayName: "Spammer")
-        #expect(!vm.isBlocked(geoIdentity.publicKeyHex))
-
-        // Mute toggle and disappearing timer update settingsRevision.
-        await SharedStateTestGate.shared.withExclusiveAccess {
+            // Mesh DM header state.
+            let meshPeer = PeerID(str: "fedcba9876543210")
             defer { InboxMutedChats.unmute(meshPeer.id) }
+            vm.selectedPrivateChatPeer = meshPeer
+            let meshUpdated = await TestHelpers.waitUntil(
+                { model.selectedHeaderState?.conversationPeerID == meshPeer },
+                timeout: TestConstants.longTimeout
+            )
+            #expect(meshUpdated)
+            let meshHeader = try #require(model.selectedHeaderState)
+            #expect(!meshHeader.isGroupConversation)
+
+            // Group header state + leaveGroup cleanup.
+            let creator = GroupMember(
+                fingerprint: Data(repeating: 0xAA, count: 32).hexEncodedString(),
+                signingKey: Data(repeating: 0xBB, count: 32),
+                nickname: "me"
+            )
+            let group = try #require(vm.groupStore.createGroup(named: "Ops", creator: creator))
+            #expect(model.group(for: group.peerID) == group)
+            vm.selectedPrivateChatPeer = group.peerID
+            let groupUpdated = await TestHelpers.waitUntil(
+                { model.selectedHeaderState?.conversationPeerID == group.peerID },
+                timeout: TestConstants.longTimeout
+            )
+            #expect(groupUpdated)
+            let groupHeader = try #require(model.selectedHeaderState)
+            #expect(groupHeader.isGroupConversation)
+            #expect(groupHeader.displayName.contains("Ops"))
+            _ = model.leaveGroup(peerID: group.peerID)
+            #expect(vm.groupStore.group(withID: group.groupID) == nil)
+
+            // GeoDM block toggle blocks & removes active mapping; when mapping is present, toggling again unblocks.
+            let geoIdentity = try NostrIdentity.generate()
+            let geoPeer = PeerID(nostr_: geoIdentity.publicKeyHex)
+            vm.registerNostrKeyMapping(geoIdentity.publicKeyHex, for: geoPeer)
+            #expect(!vm.isBlocked(geoIdentity.publicKeyHex))
+            model.toggleBlock(for: geoPeer, displayName: "Spammer")
+            #expect(vm.isBlocked(geoIdentity.publicKeyHex))
+            vm.registerNostrKeyMapping(geoIdentity.publicKeyHex, for: geoPeer)
+            model.toggleBlock(for: geoPeer, displayName: "Spammer")
+            #expect(!vm.isBlocked(geoIdentity.publicKeyHex))
+
+            // Mute toggle and disappearing timer update settingsRevision.
             let revBefore = model.settingsRevision
             model.toggleMute(for: meshPeer)
             #expect(model.settingsRevision > revBefore)
+            model.setDisappearingTimer(.hours24, for: meshPeer)
+            #expect(model.disappearingTimer(for: meshPeer) == .hours24)
+            model.clearHistory(for: meshPeer)
+            model.endConversation()
+            #expect(model.selectedPeerID == nil)
         }
-        model.setDisappearingTimer(.hours24, for: meshPeer)
-        #expect(model.disappearingTimer(for: meshPeer) == .hours24)
-        model.clearHistory(for: meshPeer)
-        model.endConversation()
-        #expect(model.selectedPeerID == nil)
     }
 
     @Test("reloadIdentityAfterRestore clears pre-restore outboxes and session caches on identity replacement")
@@ -1525,5 +1525,941 @@ struct PrivateConversationModelTests {
             #expect(restoreModel.autoListenPolicy(for: PeerID(hexData: routeKey)) == .automatic)
             #expect(UserDefaults.standard.dictionary(forKey: PTTSettings.chatAutoListenPoliciesKey) == nil)
         }
+    }
+
+    private func withIsolatedRestoreStandardPrefs(
+        _ body: () async throws -> Void
+    ) async throws {
+        let previousPins = InboxPinnedChats.pinnedKeys()
+        let previousMutes = InboxMutedChats.mutedKeys()
+        let previousPrivacyMode = UserDefaults.standard.object(forKey: PrivacyModeSettings.modeKey)
+        let previousPushEnabled = UserDefaults.standard.object(forKey: PushWakeupSettings.enabledKey)
+        UserDefaults.standard.set(PrivacyMode.everyday.rawValue, forKey: PrivacyModeSettings.modeKey)
+        UserDefaults.standard.set(true, forKey: PushWakeupSettings.enabledKey)
+        defer {
+            InboxPinnedChats.clear()
+            for key in previousPins {
+                _ = InboxPinnedChats.toggle(key)
+            }
+            InboxMutedChats.clear()
+            for key in previousMutes {
+                _ = InboxMutedChats.toggle(key)
+            }
+            if let previousPrivacyMode {
+                UserDefaults.standard.set(previousPrivacyMode, forKey: PrivacyModeSettings.modeKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: PrivacyModeSettings.modeKey)
+            }
+            if let previousPushEnabled {
+                UserDefaults.standard.set(previousPushEnabled, forKey: PushWakeupSettings.enabledKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: PushWakeupSettings.enabledKey)
+            }
+        }
+        try await body()
+    }
+
+    private func makeRestoreCrossPersonaHarness(
+        keychain: KeychainManagerProtocol = MockKeychain(),
+        transport: Transport? = nil,
+        failBlossomOnCancel: Bool = true
+    ) throws -> RestoreCrossPersonaHarness {
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let identityA = try NostrIdentity.generate()
+        _ = try idBridge.importNostrIdentity(identityA)
+
+        let conversations = ConversationStore()
+        let resolvedTransport = transport ?? MockTransport()
+        let suite = "priv-conv-cross-persona-\(UUID().uuidString)"
+        let storage = try #require(UserDefaults(suiteName: suite))
+        storage.removePersistentDomain(forName: suite)
+
+        let sentNostrEvents = RestoreValueBox<[NostrEvent]>([])
+        let nostrTransport = makeGeohashAckCaptureTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            onSend: { event in
+                sentNostrEvents.mutate { $0.append(event) }
+            }
+        )
+
+        let pendingClearCount = RestoreCounterBox()
+        let deliveredClearCount = RestoreCounterBox()
+        let postGen = NotificationPostGeneration()
+        let nearbyGen = NotificationPostGeneration()
+        var notifDeps = NotificationService.Dependencies.noop
+        notifDeps.removeAllPending = { pendingClearCount.increment() }
+        notifDeps.removeAllDelivered = { deliveredClearCount.increment() }
+        let notificationService = NotificationService(
+            isRunningTestsProvider: { false },
+            dependencies: notifDeps,
+            postGeneration: postGen,
+            nearbyGeneration: nearbyGen
+        )
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("priv-conv-cross-persona-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        let blossomCacheDir = tempRoot.appendingPathComponent("blossom-cache", isDirectory: true)
+        let liveVoiceDir = tempRoot.appendingPathComponent("live-voice", isDirectory: true)
+        let blossomSourceURL = tempRoot.appendingPathComponent("voice_blossom.m4a")
+        let bleSourceURL = tempRoot.appendingPathComponent("voice_0011223344556677.m4a")
+        try Data("remote-blossom-voice".utf8).write(to: blossomSourceURL, options: .atomic)
+        try Data("ble-reconnect-voice".utf8).write(to: bleSourceURL, options: .atomic)
+
+        let blossomHarness = RestoreBlossomUploadHarness(failOnCancel: failBlossomOnCancel)
+        let blossomService = blossomHarness.makeService(defaults: storage)
+
+        let remoteNoiseKey = TestHelpers.generateRandomData(length: 32)
+        let remoteDMNoisePeer = PeerID(hexData: remoteNoiseKey)
+        let remotePeerNostr = try NostrIdentity.generate()
+
+        let syncedPayloads = RestoreValueBox<[PushWakeupService.ExtensionBridgeSyncPayload]>([])
+        let pushService = PushWakeupService(
+            keychain: keychain,
+            defaults: .standard,
+            dependencies: .init(
+                isNetworkActivationAllowed: { false },
+                isTorEnabled: { false },
+                awaitTorReady: { false },
+                isStealthMode: { false },
+                performRequest: { req in
+                    (Data(), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                },
+                currentNostrIdentity: { try? idBridge.getCurrentNostrIdentity() },
+                requestSystemPushRegistration: {},
+                unregisterSystemPushRegistration: {},
+                favorites: { [:] },
+                blockedNostrPubkeys: { [] },
+                syncExtensionBridge: { payload in
+                    syncedPayloads.mutate { $0.append(payload) }
+                },
+                now: { Date() }
+            )
+        )
+        pushService.configureExtensionSyncProviders(
+            blockedNostrPubkeys: { [] },
+            isFingerprintBlocked: { _ in false },
+            nostrKeyMapping: { [remoteDMNoisePeer: remotePeerNostr.publicKeyHex] }
+        )
+
+        let identityManager = (resolvedTransport as? BLEService)?.identityManager ?? MockIdentityManager(keychain)
+        let vm = ChatViewModel(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: identityManager,
+            transport: resolvedTransport,
+            conversations: conversations,
+            locationManager: LocationChannelManager(storage: storage),
+            userDefaults: storage,
+            nostrTransport: nostrTransport,
+            nostrActivationAllowed: { true },
+            notificationService: notificationService,
+            panicMediaWipe: {},
+            panicNetworkLifecycle: .noop
+        )
+        vm.mediaTransferCoordinator = ChatMediaTransferCoordinator(
+            context: vm,
+            prepareVoiceNotePacket: { url in
+                let data = try Data(contentsOf: url)
+                return BitchatFilePacket(
+                    fileName: url.lastPathComponent,
+                    fileSize: UInt64(data.count),
+                    mimeType: "audio/mp4",
+                    content: data
+                )
+            },
+            blossomMediaService: blossomService,
+            transferIDFactory: { "\($0)-restore-xfer" }
+        )
+        let voiceStore = BLEIncomingFileStore(baseDirectory: liveVoiceDir)
+        vm.liveVoiceCoordinator = ChatLiveVoiceCoordinator(
+            context: vm,
+            fileStore: voiceStore,
+            blossomMediaService: blossomService,
+            sweepsOnInit: false
+        )
+        vm.liveVoiceCoordinator.liveVoiceEnabled = { true }
+        vm.liveVoiceCoordinator.makeBurstPlayer = { nil }
+
+        let model = PrivateConversationModel(
+            chatViewModel: vm,
+            conversations: conversations,
+            pushWakeupService: pushService,
+            nostrIdentityBridge: idBridge,
+            hasLinkedDevicesProvider: { false }
+        )
+
+        let harness = RestoreCrossPersonaHarness(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityA: identityA,
+            conversations: conversations,
+            storage: storage,
+            suiteName: suite,
+            pushService: pushService,
+            vm: vm,
+            model: model,
+            blossomHarness: blossomHarness,
+            blossomCacheDir: blossomCacheDir,
+            tempRoot: tempRoot,
+            blossomSourceURL: blossomSourceURL,
+            bleSourceURL: bleSourceURL,
+            voiceStore: voiceStore,
+            remoteNoiseKey: remoteNoiseKey,
+            remoteDMNoisePeer: remoteDMNoisePeer,
+            remotePeerNostr: remotePeerNostr,
+            sentNostrEvents: sentNostrEvents,
+            pendingClearCount: pendingClearCount,
+            deliveredClearCount: deliveredClearCount,
+            postGen: postGen,
+            nearbyGen: nearbyGen,
+            syncedPayloads: syncedPayloads
+        )
+        #if os(iOS)
+        let ptt = harness.pttManager
+        harness.vm.liveVoiceCoordinator = ChatLiveVoiceCoordinator(
+            context: harness.vm,
+            fileStore: voiceStore,
+            blossomMediaService: blossomService,
+            sweepsOnInit: false,
+            pinnedSystemPTTTarget: { ptt.activeChannel?.target },
+            reportSystemPTTRemoteSpeaker: { ptt.reportRemoteSpeaker($0) },
+            systemPTTTargetChanges: ChatLiveVoiceCoordinator.systemPTTTargetChanges(for: ptt),
+            leaveSystemPTTChannel: { ptt.leaveCurrentChannel(abortActiveCapture: true) }
+        )
+        harness.vm.liveVoiceCoordinator.liveVoiceEnabled = { true }
+        harness.vm.liveVoiceCoordinator.makeBurstPlayer = { nil }
+        #endif
+        return harness
+    }
+
+    private func seedCrossPersonaMediaVoiceAndPrefs(
+        in harness: RestoreCrossPersonaHarness,
+        blePeer: PeerID,
+        consentDecisions: RestoreValueBox<[Bool]>,
+        seedBLEReconnectRetry: Bool = true
+    ) async throws -> (
+        blossomTransferID: String,
+        bleTransferID: String?,
+        liveBubble: BitchatMessage,
+        liveCaptureURL: URL,
+        remoteFingerprint: String
+    ) {
+        let vm = harness.vm
+        let remoteFP = harness.remoteNoiseKey.sha256Fingerprint()
+
+        // 1. Seed in-flight Blossom upload for an offline Nostr-routed DM peer.
+        FavoritesPersistenceService.shared.establishMutualFavorite(
+            peerNoisePublicKey: harness.remoteNoiseKey,
+            peerNostrPublicKey: harness.remotePeerNostr.npub,
+            peerNickname: "RemoteBob"
+        )
+        vm.nostrPeerRouteStore.upsert(
+            noisePublicKey: harness.remoteNoiseKey,
+            nostrPubkey: harness.remotePeerNostr.publicKeyHex,
+            nickname: "RemoteBob"
+        )
+        vm.syncDirectNostrRoutes()
+        vm.selectedPrivateChatPeer = harness.remoteDMNoisePeer
+        vm.sendVoiceNote(at: harness.blossomSourceURL)
+        #expect(await TestHelpers.waitUntil(
+            { harness.blossomHarness.startedCount == 1 && vm.mediaTransferCoordinator.activeRemoteUploadCount == 1 },
+            timeout: TestConstants.longTimeout
+        ))
+        let blossomPlaceholderID = try #require(
+            vm.privateMessages(for: harness.remoteDMNoisePeer).last?.id
+        )
+        let blossomTransferID = try #require(
+            vm.mediaTransferCoordinator.messageIDToTransferId[blossomPlaceholderID]
+        )
+
+        // 2. Seed retained BLE reconnect retry record when using MockTransport.
+        var bleTransferID: String?
+        if seedBLEReconnectRetry {
+            let mockTransport = try #require(vm.meshService as? MockTransport)
+            mockTransport.privateMediaPolicies[blePeer] = .encrypted
+            mockTransport.privateMediaReceiptSessionGenerations[blePeer] = UUID()
+            mockTransport.connectedPeers.insert(blePeer)
+            vm.selectedPrivateChatPeer = blePeer
+            vm.sendVoiceNote(at: harness.bleSourceURL)
+            #expect(await TestHelpers.waitUntil(
+                {
+                    mockTransport.sentPrivateFiles.count == 1
+                        && vm.mediaTransferCoordinator.retainedReconnectRetryCount == 1
+                },
+                timeout: TestConstants.longTimeout
+            ))
+            let bleMessageID = try #require(vm.privateMessages(for: blePeer).last?.id)
+            let resolvedBLETransferID = try #require(
+                vm.mediaTransferCoordinator.messageIDToTransferId[bleMessageID]
+            )
+            bleTransferID = resolvedBLETransferID
+        }
+
+        // 3. Seed active live voice burst (and iOS System PTT channel when available).
+        let burstID = Data(repeating: 0xA7, count: VoiceBurstPacket.burstIDSize)
+        let startPacket = try #require(
+            VoiceBurstPacket(burstID: burstID, seq: 0, kind: .start(codec: .aacLC16kMono))
+        )
+        vm.handleVoiceFramePayload(from: blePeer, payload: startPacket.encode(), timestamp: Date())
+        #expect(vm.activeDirectVoiceTalker != nil)
+        let liveBubble = try #require(
+            vm.privateMessages(for: blePeer).first(where: { vm.liveVoiceCoordinator.isLiveVoiceMessage($0) })
+        )
+        let liveCaptureURL = try harness.voiceStore
+            .incomingDirectory(subdirectory: "voicenotes/incoming")
+            .appendingPathComponent("voice_live_\(burstID.hexEncodedString())_\(blePeer.id)_dm.aac")
+        #expect(FileManager.default.fileExists(atPath: liveCaptureURL.path))
+        #if os(iOS)
+        harness.pttManager.joinChannel(
+            SystemPTTChannelInfo(channelKey: "dm-\(blePeer.id)", displayName: "Alice", target: .privateChat(blePeer))
+        )
+        #expect(harness.pttManager.activeChannel != nil)
+        #endif
+
+        // 4. Seed pending legacy private media consents.
+        vm.enqueueLegacyPrivateMediaConsent(
+            for: blePeer,
+            transferId: "legacy-xfer-1",
+            messageID: "legacy-msg-1"
+        ) { approved in
+            consentDecisions.mutate { $0.append(approved) }
+        }
+        vm.enqueueLegacyPrivateMediaConsent(
+            for: blePeer,
+            transferId: "legacy-xfer-2",
+            messageID: "legacy-msg-2"
+        ) { approved in
+            consentDecisions.mutate { $0.append(approved) }
+        }
+        #expect(vm.legacyPrivateMediaConsentRequest != nil)
+        #expect(vm.pendingLegacyPrivateMediaConsents.count == 2)
+
+        // 5. Seed inbox pins and mutes.
+        _ = InboxPinnedChats.toggle(remoteFP)
+        _ = InboxMutedChats.toggle(remoteFP)
+        #expect(InboxPinnedChats.isPinned(remoteFP))
+        #expect(InboxMutedChats.isMuted(remoteFP))
+        #expect(harness.model.isMuted(for: harness.remoteDMNoisePeer))
+
+        return (blossomTransferID, bleTransferID, liveBubble, liveCaptureURL, remoteFP)
+    }
+
+    private func seedLockedRestoreVoiceCapture(
+        uiModel: ConversationUIModel,
+        target: VoiceNoteTarget
+    ) async -> (vm: VoiceRecordingViewModel, session: RestoreVoiceCaptureSession, handlerID: UUID) {
+        let session = RestoreVoiceCaptureSession()
+        let voiceVM = VoiceRecordingViewModel()
+        voiceVM.sessionProvider = { session }
+        let handlerID = UUID()
+        uiModel.setVoiceCapturePanicHandler({ [weak voiceVM] in voiceVM?.panicWipe() }, id: handlerID)
+
+        voiceVM.start(shouldShow: true, target: target, owner: "locked-mic")
+        #expect(await TestHelpers.waitUntil(
+            { if case .recording = voiceVM.state { return true }; return false },
+            timeout: TestConstants.longTimeout
+        ))
+        voiceVM.lockRecording(owner: "locked-mic")
+        #expect(voiceVM.isLockedRecording)
+        return (voiceVM, session, handlerID)
+    }
+
+    #if os(iOS) && canImport(PushToTalk)
+    private func seedSystemPTTRestoreCapture(
+        on pttManager: SystemPTTChannelManager,
+        uiModel: ConversationUIModel,
+        channel: SystemPTTChannelInfo,
+        endedCounter: RestoreCounterBox? = nil
+    ) async -> (vm: VoiceRecordingViewModel, session: RestoreVoiceCaptureSession) {
+        let session = RestoreVoiceCaptureSession()
+        let voiceVM = VoiceRecordingViewModel()
+        voiceVM.sessionProvider = { session }
+        ContentView.bindSystemPTTCallbacks(on: pttManager, voiceRecordingVM: voiceVM, uiModel: uiModel)
+        if let endedCounter {
+            let wiredEnded = pttManager.onSystemTransmitEnded
+            pttManager.onSystemTransmitEnded = {
+                endedCounter.increment()
+                wiredEnded?()
+            }
+        }
+        pttManager.handleTransmitBegan(channelUUID: channel.channelUUID)
+        pttManager.handleAudioSessionActivated()
+        #expect(await TestHelpers.waitUntil(
+            { if case .recording = voiceVM.state { return true }; return false },
+            timeout: TestConstants.longTimeout
+        ))
+        #expect(voiceVM.holdOwner == AnyHashable(ContentView.SystemPTTOwner.channel))
+        return (voiceVM, session)
+    }
+
+    private func resetSystemPTTRestoreCallbacks(on pttManager: SystemPTTChannelManager) {
+        pttManager.onSystemTransmitBegan = nil
+        pttManager.onSystemTransmitEnded = nil
+        pttManager.onSystemTransmitCanceled = nil
+        pttManager.leaveCurrentChannel(abortActiveCapture: true)
+    }
+    #endif
+
+    @Test("reloadIdentityAfterRestore resets media transfers, live voice, legacy consents, notifications, and inbox pins/mutes on identity replacement")
+    func reloadIdentityAfterRestoreClearsMediaVoiceConsentsNotificationsAndInboxPrefsOnIdentityChange() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            try await withIsolatedRestoreStandardPrefs {
+                let harness = try makeRestoreCrossPersonaHarness(failBlossomOnCancel: false)
+                let mutedNotificationCount = RestoreCounterBox()
+                let mutedObserver = NotificationCenter.default.addObserver(
+                    forName: InboxMutedChats.didChangeNotification,
+                    object: nil,
+                    queue: nil
+                ) { _ in
+                    mutedNotificationCount.increment()
+                }
+                defer {
+                    NotificationCenter.default.removeObserver(mutedObserver)
+                    harness.cleanup()
+                }
+
+                try await BlossomMediaCacheTestScope.$directoryOverride.withValue(harness.blossomCacheDir) {
+                    defer { BlossomMediaService.clearEncryptedRemoteMediaCache() }
+                    let blePeer = PeerID(str: "0102030405060708")
+                    let consentDecisions = RestoreValueBox<[Bool]>([])
+                    let seeded = try await seedCrossPersonaMediaVoiceAndPrefs(
+                        in: harness,
+                        blePeer: blePeer,
+                        consentDecisions: consentDecisions
+                    )
+
+                    let uiModel = ConversationUIModel(
+                        chatViewModel: harness.vm,
+                        privateConversationModel: harness.model,
+                        conversations: harness.conversations
+                    )
+                    let lockedCapture = await seedLockedRestoreVoiceCapture(
+                        uiModel: uiModel,
+                        target: .privateChat(harness.remoteDMNoisePeer)
+                    )
+                    defer { uiModel.setVoiceCapturePanicHandler(nil, id: lockedCapture.handlerID) }
+
+                    let finalizingURL = harness.tempRoot.appendingPathComponent("finalizing-persona-a.m4a")
+                    try Data("persona-a-voice-note".utf8).write(to: finalizingURL)
+                    let finalizingSession = RestoreVoiceCaptureSession(
+                        gateFinish: true,
+                        finishResultURL: finalizingURL
+                    )
+                    defer { finalizingSession.completeFinish() }
+                    let finalizingVM = VoiceRecordingViewModel()
+                    var captureNow = Date()
+                    finalizingVM.now = { captureNow }
+                    finalizingVM.sessionProvider = { finalizingSession }
+                    let finalizingHandlerID = UUID()
+                    uiModel.setVoiceCapturePanicHandler(
+                        { [weak finalizingVM] in finalizingVM?.panicWipe() },
+                        id: finalizingHandlerID
+                    )
+                    defer { uiModel.setVoiceCapturePanicHandler(nil, id: finalizingHandlerID) }
+
+                    finalizingVM.start(
+                        shouldShow: true,
+                        target: .privateChat(harness.remoteDMNoisePeer),
+                        owner: "finalizing-mic"
+                    )
+                    #expect(await TestHelpers.waitUntil(
+                        { if case .recording = finalizingVM.state { return true }; return false },
+                        timeout: TestConstants.longTimeout
+                    ))
+                    captureNow = captureNow.addingTimeInterval(2)
+                    finalizingVM.finish(owner: "finalizing-mic") { url, target in
+                        uiModel.sendVoiceNote(at: url, target: target)
+                    }
+                    #expect(await TestHelpers.waitUntil(
+                        { finalizingSession.finishStarted },
+                        timeout: TestConstants.longTimeout
+                    ))
+
+                    #if os(iOS) && canImport(PushToTalk)
+                    let pttChannel = try #require(harness.pttManager.activeChannel)
+                    let systemTransmitEndedCount = RestoreCounterBox()
+                    let pttCapture = await seedSystemPTTRestoreCapture(
+                        on: harness.pttManager,
+                        uiModel: uiModel,
+                        channel: pttChannel,
+                        endedCounter: systemTransmitEndedCount
+                    )
+                    defer { resetSystemPTTRestoreCallbacks(on: harness.pttManager) }
+                    #endif
+
+                    let postGenBefore = harness.postGen.current
+                    let nearbyGenBefore = harness.nearbyGen.current
+                    let settingsRevisionBefore = harness.model.settingsRevision
+                    let mutedCountBefore = mutedNotificationCount.value
+
+                    let identityB = try NostrIdentity.generate()
+                    _ = try harness.idBridge.importNostrIdentity(identityB)
+                    harness.model.reloadIdentityAfterRestore(previousNostrIdentity: harness.identityA)
+
+                    let mockTransport = try #require(harness.vm.meshService as? MockTransport)
+                    let bleTransferID = try #require(seeded.bleTransferID)
+                    #expect(lockedCapture.session.panicCancelCount == 1)
+                    #expect(lockedCapture.vm.state == .idle)
+                    #expect(!lockedCapture.vm.isLockedRecording)
+                    #expect(finalizingSession.panicCancelCount == 1)
+                    #expect(finalizingVM.state == .idle)
+                    #if os(iOS) && canImport(PushToTalk)
+                    #expect(systemTransmitEndedCount.value == 0)
+                    #expect(pttCapture.session.panicCancelCount == 1)
+                    #expect(!pttCapture.session.finishStarted)
+                    #expect(pttCapture.vm.state == .idle)
+                    #expect(pttCapture.vm.holdOwner == nil)
+                    #expect(!harness.pttManager.isSystemTransmitting)
+                    #endif
+
+                    finalizingSession.completeFinish()
+                    #expect(await TestHelpers.waitUntil(
+                        { finalizingSession.finishCompleted && !FileManager.default.fileExists(atPath: finalizingURL.path) },
+                        timeout: TestConstants.longTimeout
+                    ))
+                    await Task.yield()
+
+                    #expect(harness.vm.mediaTransferCoordinator.activeRemoteUploadCount == 0)
+                    #expect(harness.blossomHarness.cancelledCount == 1)
+                    #expect(harness.vm.mediaTransferCoordinator.retainedReconnectRetryCount == 0)
+                    #expect(harness.vm.mediaTransferCoordinator.transferIdToMessageIDs.isEmpty)
+                    #expect(harness.vm.mediaTransferCoordinator.messageIDToTransferId.isEmpty)
+                    #expect(mockTransport.cancelledTransfers.contains(seeded.blossomTransferID))
+                    #expect(mockTransport.cancelledTransfers.contains(bleTransferID))
+
+                    // Resuming the suspended Blossom upload or authenticating the BLE peer must not transmit under Persona B.
+                    harness.blossomHarness.resumeNext(urlString: "https://nostr.download/persona-a-secret.bin")
+                    await Task.yield()
+                    await Task.yield()
+                    #expect(harness.conversations.conversationsByID.isEmpty)
+                    #expect(mockTransport.sentPrivateMessages.isEmpty)
+                    #expect(harness.sentNostrEvents.get().isEmpty)
+
+                    harness.vm.mediaTransferCoordinator.peerDidAuthenticate(blePeer)
+                    await Task.yield()
+                    #expect(mockTransport.sentFileReceiptRetries.isEmpty)
+
+                    #expect(harness.vm.activeDirectVoiceTalker == nil)
+                    #expect(harness.vm.activePublicVoiceTalker == nil)
+                    #expect(!harness.vm.liveVoiceCoordinator.isLiveVoiceMessage(seeded.liveBubble))
+                    #expect(!FileManager.default.fileExists(atPath: seeded.liveCaptureURL.path))
+                    #if os(iOS)
+                    #expect(harness.pttManager.activeChannel == nil)
+                    #endif
+
+                    #expect(harness.vm.legacyPrivateMediaConsentRequest == nil)
+                    #expect(harness.vm.pendingLegacyPrivateMediaConsents.isEmpty)
+                    #expect(consentDecisions.get() == [false, false])
+
+                    #expect(harness.pendingClearCount.value == 1)
+                    #expect(harness.deliveredClearCount.value == 1)
+                    #expect(!harness.postGen.isCurrent(postGenBefore))
+                    #expect(!harness.nearbyGen.isCurrent(nearbyGenBefore))
+
+                    #expect(InboxPinnedChats.pinnedKeys().isEmpty)
+                    #expect(InboxMutedChats.mutedKeys().isEmpty)
+                    #expect(!harness.model.isMuted(for: harness.remoteDMNoisePeer))
+                    #expect(mutedNotificationCount.value > mutedCountBefore)
+                    #expect(harness.model.settingsRevision > settingsRevisionBefore)
+                    let synced = try #require(harness.syncedPayloads.get().last)
+                    #expect(synced.mutedPubkeys.isEmpty)
+                }
+            }
+        }
+    }
+
+    @Test("reloadIdentityAfterRestore preserves media transfers, live voice, legacy consents, notifications, and inbox pins/mutes on same-identity restore")
+    func reloadIdentityAfterRestorePreservesMediaVoiceConsentsNotificationsAndInboxPrefsOnSameIdentity() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            try await withIsolatedRestoreStandardPrefs {
+                let harness = try makeRestoreCrossPersonaHarness(failBlossomOnCancel: true)
+                defer { harness.cleanup() }
+
+                try await BlossomMediaCacheTestScope.$directoryOverride.withValue(harness.blossomCacheDir) {
+                    defer { BlossomMediaService.clearEncryptedRemoteMediaCache() }
+                    let blePeer = PeerID(str: "0102030405060708")
+                    let consentDecisions = RestoreValueBox<[Bool]>([])
+                    let seeded = try await seedCrossPersonaMediaVoiceAndPrefs(
+                        in: harness,
+                        blePeer: blePeer,
+                        consentDecisions: consentDecisions
+                    )
+
+                    let uiModel = ConversationUIModel(
+                        chatViewModel: harness.vm,
+                        privateConversationModel: harness.model,
+                        conversations: harness.conversations
+                    )
+                    let lockedCapture = await seedLockedRestoreVoiceCapture(
+                        uiModel: uiModel,
+                        target: .privateChat(harness.remoteDMNoisePeer)
+                    )
+                    defer { uiModel.setVoiceCapturePanicHandler(nil, id: lockedCapture.handlerID) }
+
+                    #if os(iOS) && canImport(PushToTalk)
+                    let pttChannel = try #require(harness.pttManager.activeChannel)
+                    let pttCapture = await seedSystemPTTRestoreCapture(
+                        on: harness.pttManager,
+                        uiModel: uiModel,
+                        channel: pttChannel
+                    )
+                    defer { resetSystemPTTRestoreCallbacks(on: harness.pttManager) }
+                    #endif
+
+                    let postGenBefore = harness.postGen.current
+                    let nearbyGenBefore = harness.nearbyGen.current
+
+                    // Same-identity re-import preserves all active capture and store states.
+                    _ = try harness.idBridge.importNostrIdentity(
+                        harness.identityA,
+                        deviceSeed: Data(repeating: 0x44, count: 32)
+                    )
+                    harness.model.reloadIdentityAfterRestore(previousNostrIdentity: harness.identityA)
+
+                    let mockTransport = try #require(harness.vm.meshService as? MockTransport)
+                    #expect(harness.vm.mediaTransferCoordinator.activeRemoteUploadCount == 1)
+                    #expect(harness.blossomHarness.cancelledCount == 0)
+                    #expect(harness.vm.mediaTransferCoordinator.retainedReconnectRetryCount == 1)
+                    #expect(mockTransport.cancelledTransfers.isEmpty)
+
+                    #expect(harness.vm.activeDirectVoiceTalker != nil)
+                    #expect(harness.vm.liveVoiceCoordinator.isLiveVoiceMessage(seeded.liveBubble))
+                    #expect(FileManager.default.fileExists(atPath: seeded.liveCaptureURL.path))
+                    #expect(lockedCapture.session.panicCancelCount == 0)
+                    #expect(lockedCapture.vm.isLockedRecording)
+                    #if os(iOS)
+                    #expect(harness.pttManager.activeChannel != nil)
+                    #endif
+                    #if os(iOS) && canImport(PushToTalk)
+                    #expect(pttCapture.session.panicCancelCount == 0)
+                    #expect(harness.pttManager.isSystemTransmitting)
+                    #expect(pttCapture.vm.holdOwner == AnyHashable(ContentView.SystemPTTOwner.channel))
+                    #endif
+
+                    #expect(harness.vm.legacyPrivateMediaConsentRequest != nil)
+                    #expect(harness.vm.pendingLegacyPrivateMediaConsents.count == 2)
+                    #expect(consentDecisions.get().isEmpty)
+
+                    #expect(harness.pendingClearCount.value == 0)
+                    #expect(harness.deliveredClearCount.value == 0)
+                    #expect(harness.postGen.isCurrent(postGenBefore))
+                    #expect(harness.nearbyGen.isCurrent(nearbyGenBefore))
+
+                    #expect(InboxPinnedChats.isPinned(seeded.remoteFingerprint))
+                    #expect(InboxMutedChats.isMuted(seeded.remoteFingerprint))
+                    #expect(harness.model.isMuted(for: harness.remoteDMNoisePeer))
+                    let synced = try #require(harness.syncedPayloads.get().last)
+                    #expect(synced.mutedPubkeys == [harness.remotePeerNostr.publicKeyHex.lowercased()])
+
+                    // Transient Keychain lock error when reading the restored identity must also preserve them.
+                    if let mockKeychain = harness.keychain as? MockKeychain {
+                        let uncachedBridge = NostrIdentityBridge(keychain: mockKeychain)
+                        let lockedModel = PrivateConversationModel(
+                            chatViewModel: harness.vm,
+                            conversations: harness.conversations,
+                            pushWakeupService: harness.pushService,
+                            nostrIdentityBridge: uncachedBridge,
+                            hasLinkedDevicesProvider: { false }
+                        )
+                        mockKeychain.simulatedGenericReadError = .deviceLocked
+                        defer { mockKeychain.simulatedGenericReadError = nil }
+                        lockedModel.reloadIdentityAfterRestore(previousNostrIdentity: harness.identityA)
+
+                        #expect(harness.vm.mediaTransferCoordinator.activeRemoteUploadCount == 1)
+                        #expect(harness.vm.mediaTransferCoordinator.retainedReconnectRetryCount == 1)
+                        #expect(harness.vm.liveVoiceCoordinator.isLiveVoiceMessage(seeded.liveBubble))
+                        #expect(harness.vm.legacyPrivateMediaConsentRequest != nil)
+                        #expect(harness.pendingClearCount.value == 0)
+                        #expect(InboxPinnedChats.isPinned(seeded.remoteFingerprint))
+                        #expect(InboxMutedChats.isMuted(seeded.remoteFingerprint))
+                        #expect(lockedCapture.session.panicCancelCount == 0)
+                        #expect(lockedCapture.vm.isLockedRecording)
+                        #if os(iOS) && canImport(PushToTalk)
+                        #expect(pttCapture.session.panicCancelCount == 0)
+                        #expect(harness.pttManager.isSystemTransmitting)
+                        #endif
+                    }
+
+                    // Resuming the suspended Blossom upload after same-identity reload completes normally.
+                    harness.blossomHarness.resumeNext(urlString: "https://nostr.download/same-identity-ok.bin")
+                    let uploaded = await TestHelpers.waitUntil(
+                        {
+                            harness.vm.mediaTransferCoordinator.activeRemoteUploadCount == 0
+                                && !harness.sentNostrEvents.get().isEmpty
+                        },
+                        timeout: TestConstants.longTimeout
+                    )
+                    #expect(uploaded)
+                    let messages = harness.vm.privateMessages(for: harness.remoteDMNoisePeer)
+                    #expect(messages.contains(where: { EncryptedRemoteMedia.parseMarker(from: $0.content) != nil }))
+                }
+            }
+        }
+    }
+
+    @Test("reloadIdentityAfterRestore clears media transfers, live voice, legacy consents, notifications, and inbox pins/mutes on Noise static key change")
+    func reloadIdentityAfterRestoreClearsMediaVoiceConsentsNotificationsAndInboxPrefsOnNoiseKeyChange() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            try await withIsolatedRestoreStandardPrefs {
+                let keychain = PreviewKeychainManager()
+                let idBridge = NostrIdentityBridge(keychain: keychain)
+                let identityManager = MockIdentityManager(keychain)
+                let ble = BLEService(
+                    keychain: keychain,
+                    idBridge: idBridge,
+                    identityManager: identityManager,
+                    initializeBluetoothManagers: false
+                )
+                ble.courierStore = CourierStore(persistsToDisk: false)
+                ble.prekeyBundleStore = PrekeyBundleStore(persistsToDisk: false)
+
+                let harness = try makeRestoreCrossPersonaHarness(
+                    keychain: keychain,
+                    transport: ble,
+                    failBlossomOnCancel: false
+                )
+                defer { harness.cleanup() }
+
+                try await BlossomMediaCacheTestScope.$directoryOverride.withValue(harness.blossomCacheDir) {
+                    defer { BlossomMediaService.clearEncryptedRemoteMediaCache() }
+                    let blePeer = PeerID(str: "0102030405060708")
+                    let consentDecisions = RestoreValueBox<[Bool]>([])
+                    let seeded = try await seedCrossPersonaMediaVoiceAndPrefs(
+                        in: harness,
+                        blePeer: blePeer,
+                        consentDecisions: consentDecisions,
+                        seedBLEReconnectRetry: false
+                    )
+
+                    let postGenBefore = harness.postGen.current
+                    let nearbyGenBefore = harness.nearbyGen.current
+                    let initialSigningKey = try #require(keychain.getIdentityKey(forKey: "ed25519SigningKey"))
+                    let noiseB = Curve25519.KeyAgreement.PrivateKey()
+
+                    let previous = try IdentityRecoveryKit.restore(
+                        payload: IdentityBackupPayload(
+                            nickname: "persona-b",
+                            noiseStaticPrivateKey: noiseB.rawRepresentation,
+                            ed25519SigningPrivateKey: initialSigningKey,
+                            nostrPrivateKey: harness.identityA.privateKey
+                        ),
+                        keychain: keychain,
+                        idBridge: idBridge,
+                        favorites: FavoritesPersistenceService(keychain: keychain),
+                        groupStore: harness.vm.groupStore
+                    )
+                    harness.model.reloadIdentityAfterRestore(previousNostrIdentity: previous)
+
+                    harness.blossomHarness.resumeNext(urlString: "https://nostr.download/noise-swap-cancelled.bin")
+                    await Task.yield()
+                    await Task.yield()
+
+                    #expect(harness.vm.mediaTransferCoordinator.activeRemoteUploadCount == 0)
+                    #expect(harness.blossomHarness.cancelledCount == 1)
+                    #expect(harness.vm.mediaTransferCoordinator.transferIdToMessageIDs.isEmpty)
+                    #expect(harness.vm.mediaTransferCoordinator.messageIDToTransferId.isEmpty)
+                    #expect(harness.sentNostrEvents.get().isEmpty)
+                    #expect(harness.vm.activeDirectVoiceTalker == nil)
+                    #expect(!harness.vm.liveVoiceCoordinator.isLiveVoiceMessage(seeded.liveBubble))
+                    #expect(!FileManager.default.fileExists(atPath: seeded.liveCaptureURL.path))
+                    #if os(iOS)
+                    #expect(harness.pttManager.activeChannel == nil)
+                    #endif
+                    #expect(harness.vm.legacyPrivateMediaConsentRequest == nil)
+                    #expect(consentDecisions.get() == [false, false])
+                    #expect(harness.pendingClearCount.value == 1)
+                    #expect(harness.deliveredClearCount.value == 1)
+                    #expect(!harness.postGen.isCurrent(postGenBefore))
+                    #expect(!harness.nearbyGen.isCurrent(nearbyGenBefore))
+                    #expect(InboxPinnedChats.pinnedKeys().isEmpty)
+                    #expect(InboxMutedChats.mutedKeys().isEmpty)
+                }
+            }
+        }
+    }
+}
+
+private struct RestoreCrossPersonaHarness {
+    let keychain: KeychainManagerProtocol
+    let idBridge: NostrIdentityBridge
+    let identityA: NostrIdentity
+    let conversations: ConversationStore
+    let storage: UserDefaults
+    let suiteName: String
+    let pushService: PushWakeupService
+    let vm: ChatViewModel
+    let model: PrivateConversationModel
+    let blossomHarness: RestoreBlossomUploadHarness
+    let blossomCacheDir: URL
+    let tempRoot: URL
+    let blossomSourceURL: URL
+    let bleSourceURL: URL
+    let voiceStore: BLEIncomingFileStore
+    let remoteNoiseKey: Data
+    let remoteDMNoisePeer: PeerID
+    let remotePeerNostr: NostrIdentity
+    let sentNostrEvents: RestoreValueBox<[NostrEvent]>
+    let pendingClearCount: RestoreCounterBox
+    let deliveredClearCount: RestoreCounterBox
+    let postGen: NotificationPostGeneration
+    let nearbyGen: NotificationPostGeneration
+    let syncedPayloads: RestoreValueBox<[PushWakeupService.ExtensionBridgeSyncPayload]>
+    #if os(iOS)
+    let pttManager = SystemPTTChannelManager(isRuntimeAvailable: { true })
+    #endif
+
+    @MainActor
+    func cleanup() {
+        FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: remoteNoiseKey)
+        vm.liveVoiceCoordinator.resetForPanic()
+        vm.mediaTransferCoordinator.resetForPanic()
+        storage.removePersistentDomain(forName: suiteName)
+        try? FileManager.default.removeItem(at: tempRoot)
+    }
+}
+
+private final class RestoreCounterBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    var value: Int {
+        lock.withLock { count }
+    }
+
+    func increment() {
+        lock.withLock { count += 1 }
+    }
+}
+
+private final class RestoreValueBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Value
+
+    init(_ initial: Value) {
+        self.storage = initial
+    }
+
+    func get() -> Value {
+        lock.withLock { storage }
+    }
+
+    func mutate(_ transform: (inout Value) -> Void) {
+        lock.withLock { transform(&storage) }
+    }
+}
+
+private final class RestoreBlossomUploadHarness: @unchecked Sendable {
+    typealias Continuation = CheckedContinuation<(Data, Int), Error>
+    private let lock = NSLock()
+    private let failOnCancel: Bool
+    private var entries: [(id: UUID, continuation: Continuation)] = []
+    private var started = 0
+    private var cancelled = 0
+
+    init(failOnCancel: Bool = true) {
+        self.failOnCancel = failOnCancel
+    }
+
+    var startedCount: Int {
+        lock.withLock { started }
+    }
+
+    var cancelledCount: Int {
+        lock.withLock { cancelled }
+    }
+
+    func performRequest() async throws -> (Data, Int) {
+        let id = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                started += 1
+                entries.append((id: id, continuation: continuation))
+                lock.unlock()
+            }
+        } onCancel: {
+            self.lock.lock()
+            self.cancelled += 1
+            if self.failOnCancel,
+               let index = self.entries.firstIndex(where: { $0.id == id }) {
+                let entry = self.entries.remove(at: index)
+                self.lock.unlock()
+                entry.continuation.resume(throwing: CancellationError())
+            } else {
+                self.lock.unlock()
+            }
+        }
+    }
+
+    func resumeNext(urlString: String) {
+        lock.lock()
+        guard !entries.isEmpty else {
+            lock.unlock()
+            return
+        }
+        let entry = entries.removeFirst()
+        lock.unlock()
+        let json = "{\"url\":\"\(urlString)\"}"
+        entry.continuation.resume(returning: (Data(json.utf8), 200))
+    }
+
+    @MainActor
+    func makeService(defaults: UserDefaults) -> BlossomMediaService {
+        BlossomMediaService(
+            defaults: defaults,
+            dependencies: BlossomMediaDependencies(
+                awaitTorReady: { true },
+                isNetworkActivationAllowed: { true },
+                performRequest: { _, _ in try await self.performRequest() },
+                now: { Date() }
+            )
+        )
+    }
+}
+
+@MainActor
+private final class RestoreVoiceCaptureSession: VoiceCaptureSession {
+    let isLive = false
+    private let gateFinish: Bool
+    private let finishResultURL: URL?
+    private var finishContinuation: CheckedContinuation<Void, Never>?
+    private var finishGateReleased = false
+    private(set) var finishStarted = false
+    private(set) var finishCompleted = false
+    private(set) var panicCancelCount = 0
+
+    init(gateFinish: Bool = false, finishResultURL: URL? = nil) {
+        self.gateFinish = gateFinish
+        self.finishResultURL = finishResultURL
+    }
+
+    func requestPermission() async -> Bool { true }
+
+    func start() async throws {}
+
+    func finish() async -> URL? {
+        finishStarted = true
+        if gateFinish, !finishGateReleased {
+            await withCheckedContinuation { continuation in
+                finishContinuation = continuation
+            }
+        }
+        finishCompleted = true
+        return finishResultURL
+    }
+
+    func cancel() async {}
+
+    func panicCancelSynchronously() {
+        panicCancelCount += 1
+    }
+
+    func completeFinish() {
+        finishGateReleased = true
+        let continuation = finishContinuation
+        finishContinuation = nil
+        continuation?.resume()
     }
 }

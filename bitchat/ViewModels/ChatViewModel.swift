@@ -350,6 +350,25 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         selectedPrivateChatFingerprint != nil
     }
 
+    @MainActor
+    private var voiceCapturePanicHandlers: [UUID: @MainActor () -> Void] = [:]
+
+    @MainActor
+    func setVoiceCapturePanicHandler(_ handler: (@MainActor () -> Void)?, id: UUID) {
+        if let handler {
+            voiceCapturePanicHandlers[id] = handler
+        } else {
+            voiceCapturePanicHandlers.removeValue(forKey: id)
+        }
+    }
+
+    @MainActor
+    func abortActiveVoiceCaptures() {
+        for handler in Array(voiceCapturePanicHandlers.values) {
+            handler()
+        }
+    }
+
     var peerIndex: [PeerID: BitchatPeer] = [:]
 
     // MARK: - Autocomplete Properties
