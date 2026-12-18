@@ -243,12 +243,10 @@ extension ChatViewModel {
         // Ed25519 + BIP-340 Schnorr `SignedNostrBinding` proved ownership of
         // `normalized` AND matches our authenticated `identityManager` signing key
         // for that member — never trust third-party `GroupStatePayload.memberRouting`.
-        for group in groupStore.groups {
-            for member in group.members {
-                if let verified = verifiedGroupMemberDirectNostrRoute(for: member, in: group),
-                   verified.pubkeyHex == normalized {
-                    return PeerID(hexData: verified.noisePublicKey)
-                }
+        for (group, member) in groupStore.verifiedMembers(forNostrPubkeyHex: normalized) {
+            if let verified = verifiedGroupMemberDirectNostrRoute(for: member, in: group),
+               verified.pubkeyHex == normalized {
+                return PeerID(hexData: verified.noisePublicKey)
             }
         }
         return nil
@@ -426,7 +424,7 @@ final class NostrInboundPipeline: @unchecked Sendable {
         // when the roster changes, so a tag on history too old to count must
         // not mark its absent author.
         if hasTeleportTag, !isSelf, countsAsPresence {
-            presence.scheduleMarkPeerTeleported(lowercasedPubkey, logged: true)
+            presence.markPeerTeleported(lowercasedPubkey)
         }
 
         if event.kind == NostrProtocol.EventKind.geohashPresence.rawValue {

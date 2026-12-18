@@ -176,8 +176,7 @@ struct BLEFragmentAssemblyBuffer {
     ) -> AppendResult {
         var started = false
         var assembly: Assembly
-        let existingAssembly = assembliesByKey.removeValue(forKey: header.key)
-        if let existing = existingAssembly {
+        if let existing = assembliesByKey.removeValue(forKey: header.key) {
             totalBufferedBytes = max(0, totalBufferedBytes - existing.totalBytes)
             guard header.total == existing.total,
                   header.originalType == existing.originalType,
@@ -192,7 +191,7 @@ struct BLEFragmentAssemblyBuffer {
                     expectedOriginalType: existing.originalType
                 )
             }
-            assembly = existing
+            assembly = consume existing
         } else {
             assembly = Assembly(
                 total: header.total,
@@ -209,14 +208,14 @@ struct BLEFragmentAssemblyBuffer {
         let limit = min(Self.assemblyLimit(for: assembly.originalType), maxTotalBufferedBytes)
 
         // True first-wins chunk storage: never overwrite already-received
-        // bytes, preserve `existingAssembly` if a duplicate frame exceeds the
+        // bytes, preserve the existing assembly if a duplicate frame exceeds the
         // type's frame limit, and only compare bytes when an RSR redelivery
         // can actually upgrade this chunk's RSR state.
         if var existingChunk = assembly.chunks[header.index] {
             if header.fragmentData.count > limit {
-                if let existing = existingAssembly {
-                    assembliesByKey[header.key] = existing
-                    totalBufferedBytes += existing.totalBytes
+                if !started {
+                    assembliesByKey[header.key] = assembly
+                    totalBufferedBytes += assembly.totalBytes
                 }
                 return .oversized(
                     header: header,
@@ -242,9 +241,9 @@ struct BLEFragmentAssemblyBuffer {
 
         let projectedSize = assembly.totalBytes + header.fragmentData.count
         guard projectedSize <= limit else {
-            if let existing = existingAssembly {
-                assembliesByKey[header.key] = existing
-                totalBufferedBytes += existing.totalBytes
+            if !started {
+                assembliesByKey[header.key] = assembly
+                totalBufferedBytes += assembly.totalBytes
             }
             return .oversized(header: header, projectedSize: projectedSize, limit: limit)
         }

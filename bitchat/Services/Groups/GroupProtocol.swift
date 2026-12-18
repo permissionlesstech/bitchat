@@ -451,6 +451,7 @@ struct GroupStatePayload: Equatable {
         }
 
         guard let groupID, let name, let key, let epoch,
+              epoch >= 1, epoch <= BitchatGroup.maxEpoch,
               rosterBlob != nil, var resolvedMembers = members, !resolvedMembers.isEmpty,
               let creatorFingerprint, let signature else { return nil }
         if let rawMemberRouting {

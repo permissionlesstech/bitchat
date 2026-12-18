@@ -32,8 +32,10 @@ struct ChatViewModelBootstrapperTests {
         viewModel.participantTracker.recordParticipant(pubkeyHex: author, seenAt: Date().addingTimeInterval(-600))
 
         // Someone else arrives, so the roster publishes and the prune runs.
-        viewModel.participantTracker.recordParticipant(pubkeyHex: String(repeating: "b", count: 64))
-        await drainMainQueue()
+        let newcomer = String(repeating: "b", count: 64)
+        viewModel.participantTracker.recordParticipant(pubkeyHex: newcomer)
+        await viewModel.participantTracker.pendingRefreshTask?.value
+        #expect(viewModel.participantTracker.visiblePeople.map(\.id) == [newcomer])
 
         #expect(viewModel.geoNicknames[author] == "troll")
     }
@@ -68,7 +70,7 @@ struct ChatViewModelBootstrapperTests {
             senderIdentity: sender
         )
         viewModel.nostrCoordinator.inbound.handleNostrEvent(live)
-        await drainMainQueue()
+        await viewModel.participantTracker.pendingRefreshTask?.value
 
         let key = sender.publicKeyHex.lowercased()
         #expect(viewModel.participantTracker.visiblePeople.map(\.id) == [key])
@@ -88,8 +90,57 @@ struct ChatViewModelBootstrapperTests {
         viewModel.locationManager.select(.location(channel))
         await drainMainQueue()
 
+        await viewModel.participantTracker.pendingRefreshTask?.value
         #expect(viewModel.locationManager.teleported)
         #expect(viewModel.teleportedGeo.contains(selfKey))
+    }
+
+    @Test func switchingChannelsPrunesOnlyDepartedTeleportBadges() async {
+        let viewModel = makeViewModel()
+        await TestHelpers.waitForMainQueueTurn()
+        let tracker = viewModel.participantTracker
+        let departing = String(repeating: "a", count: 64)
+        let arriving = String(repeating: "b", count: 64)
+        tracker.setActiveGeohash("u4pru")
+        tracker.recordParticipant(pubkeyHex: departing)
+        viewModel.nostrCoordinator.presence.markPeerTeleported(departing)
+        await tracker.pendingRefreshTask?.value
+        #expect(viewModel.teleportedGeo == [departing])
+
+        tracker.setActiveGeohash(nil)
+        #expect(viewModel.teleportedGeo.isEmpty)
+        tracker.setActiveGeohash("9q8yy")
+        tracker.recordParticipant(pubkeyHex: arriving)
+        viewModel.nostrCoordinator.presence.markPeerTeleported(arriving)
+        await tracker.pendingRefreshTask?.value
+        #expect(viewModel.teleportedGeo == [arriving])
+
+        tracker.removeParticipant(pubkeyHex: arriving)
+        #expect(viewModel.teleportedGeo.isEmpty)
+    }
+
+    @Test func switchingBeforeFirstRosterPublicationRetiresIncomingBadge() async throws {
+        let viewModel = makeViewModel()
+        await TestHelpers.waitForMainQueueTurn()
+        let tracker = viewModel.participantTracker
+        let geohash = "u4pru"
+        viewModel.currentGeohash = geohash
+        tracker.setActiveGeohash(geohash)
+        let sender = try NostrIdentity.generate()
+        let arrival = try NostrProtocol.createEphemeralGeohashEvent(
+            content: "",
+            geohash: geohash,
+            senderIdentity: sender,
+            teleported: true
+        )
+        viewModel.nostrCoordinator.inbound.handleNostrEvent(arrival)
+        let batch = try #require(tracker.pendingRefreshTask)
+        #expect(viewModel.teleportedGeo == [sender.publicKeyHex.lowercased()])
+        tracker.setActiveGeohash(nil)
+        await batch.value
+        #expect(batch.isCancelled)
+        #expect(viewModel.teleportedGeo.isEmpty)
+        #expect(tracker.visiblePeople.isEmpty)
     }
 
     /// A private location manager: the shared one is switched by other

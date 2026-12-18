@@ -46,6 +46,10 @@ struct GroupMember: Codable, Equatable {
 struct BitchatGroup: Codable, Equatable {
     static let maxMembers = 64
     static let maxGroups = 64
+    static let maxUnsolicitedGroupsPerCreator = 2
+    static let maxTotalUnsolicitedGroups = 8
+    static let maxEpoch: UInt32 = UInt32.max - 1
+    static let maxEpochStep: UInt32 = 1_024
     static let maxNameLength = 40
     static let maxNameUTF8Bytes = 160
     static let groupIDLength = 16

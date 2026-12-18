@@ -32,6 +32,7 @@ final class TriBandRadioCoordinator: ObservableObject {
     let uwbService: UWBRangingService
     let wifiBulkService: WiFiBulkTransferService
     let loraBridgeService: LoRaBridgeService
+    @Published private(set) var advertisedCapabilities: PeerCapabilities = []
 
     private weak var transport: (any MeshTriBandTransporting)?
     private nonisolated(unsafe) var privacyObserver: NSObjectProtocol?
@@ -48,17 +49,31 @@ final class TriBandRadioCoordinator: ObservableObject {
         self.wifiBulkService = wifiBulkService
         self.loraBridgeService = loraBridgeService
 
-        // Re-publish objectWillChange whenever any child radio service updates
-        // so SwiftUI views observing the coordinator stay live.
-        uwbService.objectWillChange
-            .sink { [weak self] _ in self?.objectWillChange.send() }
+        // Observe only coarse capability-affecting state transitions rather than
+        // forwarding every child objectWillChange (which fires at 60–360 Hz during
+        // UWB ranging and on every Wi-Fi transfer progress tick), so views like
+        // AppInfoView do not redraw continuously.
+        uwbService.$isEnabled
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] _ in self?.syncAdvertisedCapabilities() }
             .store(in: &cancellables)
-        wifiBulkService.objectWillChange
-            .sink { [weak self] _ in self?.objectWillChange.send() }
+        wifiBulkService.$isEnabled
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] _ in self?.syncAdvertisedCapabilities() }
             .store(in: &cancellables)
-        loraBridgeService.objectWillChange
-            .sink { [weak self] _ in self?.objectWillChange.send() }
+        loraBridgeService.$isEnabled
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] _ in self?.syncAdvertisedCapabilities() }
             .store(in: &cancellables)
+        loraBridgeService.$connectionState
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] _ in self?.syncAdvertisedCapabilities() }
+            .store(in: &cancellables)
+        syncAdvertisedCapabilities()
 
         privacyObserver = NotificationCenter.default.addObserver(
             forName: PrivacyModeSettings.didChangeNotification,
@@ -83,6 +98,8 @@ final class TriBandRadioCoordinator: ObservableObject {
         transport: any MeshTriBandTransporting,
         localFingerprint: @escaping @MainActor () -> String?,
         isPeerBlocked: @escaping @MainActor (PeerID) -> Bool,
+        isPeerAuthorizedForCrewRanging: @escaping @MainActor (PeerID, Data) -> Bool = { _, _ in false },
+        isPeerAuthorizedForWiFiBulk: @escaping @MainActor (PeerID) -> Bool = { _ in false },
         hasEstablishedNoiseSession: @escaping @MainActor (PeerID) -> Bool,
         peerFingerprint: @escaping @MainActor (PeerID) -> String?,
         onPeerVerifiedByUWB: @escaping @MainActor (PeerID) -> Void
@@ -99,6 +116,7 @@ final class TriBandRadioCoordinator: ObservableObject {
         uwbService.peerFingerprintProvider = peerFingerprint
         uwbService.hasEstablishedNoiseSession = hasEstablishedNoiseSession
         uwbService.isPeerBlocked = isPeerBlocked
+        uwbService.isPeerAuthorizedForCrewRanging = isPeerAuthorizedForCrewRanging
         uwbService.onAvailabilityChanged = { [weak self] _ in
             self?.syncAdvertisedCapabilities()
         }
@@ -118,6 +136,7 @@ final class TriBandRadioCoordinator: ObservableObject {
             transport?.sendWiFiBulkAccept(payload, to: peerID)
         }
         wifiBulkService.isPeerBlocked = isPeerBlocked
+        wifiBulkService.isPeerAuthorizedForAutoAccept = isPeerAuthorizedForWiFiBulk
         wifiBulkService.hasEstablishedNoiseSession = hasEstablishedNoiseSession
         wifiBulkService.peerSupportsWiFiBulk = { [weak transport] peerID in
             transport?.peerAdvertisesCapability(.wifiBulk, peerID: peerID) ?? false
@@ -135,9 +154,6 @@ final class TriBandRadioCoordinator: ObservableObject {
         }
         loraBridgeService.onAvailabilityChanged = { [weak self] _ in
             self?.syncAdvertisedCapabilities()
-        }
-        transport.onOutboundMeshPacketForBridge = { [weak self] packet in
-            self?.loraBridgeService.enqueueForLoRaBridge(packet)
         }
 
         refreshForPrivacyMode()
@@ -162,9 +178,23 @@ final class TriBandRadioCoordinator: ObservableObject {
         if loraBridgeService.shouldAdvertiseCapability {
             next.insert(.loraBridge)
         }
+        if advertisedCapabilities != next {
+            advertisedCapabilities = next
+        }
+        let loraActive = next.contains(.loraBridge)
         transport?.setLocalCapability(.uwbRanging, enabled: next.contains(.uwbRanging))
         transport?.setLocalCapability(.wifiBulk, enabled: next.contains(.wifiBulk))
-        transport?.setLocalCapability(.loraBridge, enabled: next.contains(.loraBridge))
+        transport?.setLocalCapability(.loraBridge, enabled: loraActive)
+        // Only install the outbound LoRa forwarding sink when the bridge is
+        // actually enabled and connected, avoiding unnecessary BLE encode +
+        // MainActor hop overhead on 100% of mesh packets when LoRa is idle.
+        if loraActive {
+            transport?.onOutboundMeshPacketForBridge = { [weak self] packet in
+                self?.loraBridgeService.enqueueForLoRaBridge(packet)
+            }
+        } else {
+            transport?.onOutboundMeshPacketForBridge = nil
+        }
     }
 
     func reachableCapabilityPeers() -> TriBandPeerCapabilitiesSummary {
@@ -248,5 +278,9 @@ final class TriBandRadioCoordinator: ObservableObject {
         transport?.setLocalCapability(.uwbRanging, enabled: false)
         transport?.setLocalCapability(.wifiBulk, enabled: false)
         transport?.setLocalCapability(.loraBridge, enabled: false)
+        transport?.onOutboundMeshPacketForBridge = nil
+        if !advertisedCapabilities.isEmpty {
+            advertisedCapabilities = []
+        }
     }
 }
