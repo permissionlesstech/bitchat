@@ -2099,18 +2099,37 @@ struct ChatPrivateConversationCoordinatorContextTests {
         let keychain = MockKeychain()
         let fileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("nostr-peer-routes-\(UUID().uuidString).sealed")
-        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let suiteName = "nostr-peer-routes-coord-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        let notificationCenter = NotificationCenter()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL)
+        }
 
         let aliceNoise = Data(repeating: 0x11, count: 32)
         let bobNoise = Data(repeating: 0x22, count: 32)
         let aliceNostrHex = String(repeating: "aa", count: 32)
 
-        let store = NostrPeerRouteStore(keychain: keychain, persistsToDisk: true, fileURL: fileURL)
+        let store = NostrPeerRouteStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter
+        )
         #expect(store.upsert(noisePublicKey: aliceNoise, nostrPubkey: aliceNostrHex, nickname: "alice"))
         // Another peer cannot claim Alice's Nostr pubkey.
         #expect(!store.upsert(noisePublicKey: bobNoise, nostrPubkey: aliceNostrHex, nickname: "bob"))
 
-        let reloaded = NostrPeerRouteStore(keychain: keychain, persistsToDisk: true, fileURL: fileURL)
+        let reloaded = NostrPeerRouteStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter
+        )
         #expect(reloaded.nostrPubkeyHex(forNoiseKey: aliceNoise) == aliceNostrHex)
         #expect(reloaded.noisePublicKey(forNostrPubkey: aliceNostrHex) == aliceNoise)
         #expect(reloaded.nickname(forNoiseKey: aliceNoise) == "alice")

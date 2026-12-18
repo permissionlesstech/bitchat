@@ -83,7 +83,14 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
     func test_nostrPeerRouteStore_asyncLoadPreservesDiskRoutesAndBlocksWipeResurrection() async {
         let keychain = MockKeychain()
         let dir = makeTempDir()
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let suiteName = "cold-launch-routes-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        let notificationCenter = NotificationCenter()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: dir)
+        }
         let fileURL = dir.appendingPathComponent("peer_routes.sealed")
 
         let key1 = Data(repeating: 0x11, count: 32)
@@ -95,6 +102,8 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
             keychain: keychain,
             persistsToDisk: true,
             fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
             loadSynchronously: true
         )
         XCTAssertTrue(seeder.upsert(noisePublicKey: key1, nostrPubkey: nostr1, nickname: "alice"))
@@ -105,6 +114,8 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
             keychain: keychain,
             persistsToDisk: true,
             fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
             loadSynchronously: false
         )
         XCTAssertTrue(upgraded.upsert(noisePublicKey: key2, nostrPubkey: nostr2, nickname: "bob"))
@@ -120,6 +131,8 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
             keychain: keychain,
             persistsToDisk: true,
             fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
             loadSynchronously: true
         )
         XCTAssertEqual(reloaded.nostrPubkeyHex(forNoiseKey: key1), nostr1)
@@ -130,6 +143,8 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
             keychain: keychain,
             persistsToDisk: true,
             fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
             loadSynchronously: false
         )
         wiped.wipe()

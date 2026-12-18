@@ -23,6 +23,7 @@ struct ChatViewModelEncryptedHistoryTests {
         historyURL: URL? = nil,
         readReceiptsDefaults: UserDefaults? = nil,
         encryptedHistoryStore: EncryptedHistoryStore? = nil,
+        nostrPeerRouteStore: NostrPeerRouteStore? = nil,
         identityManager: (any SecureIdentityStateManagerProtocol)? = nil,
         notificationService: NotificationService = .shared
     ) -> (ChatViewModel, MockKeychain, URL, UserDefaults, String) {
@@ -48,6 +49,7 @@ struct ChatViewModelEncryptedHistoryTests {
             userDefaults: defaults,
             readReceiptsDefaults: defaults,
             encryptedHistoryStore: historyStore,
+            nostrPeerRouteStore: nostrPeerRouteStore,
             notificationService: notificationService
         )
         return (vm, keychain, url, defaults, suiteName)
@@ -401,6 +403,46 @@ struct ChatViewModelEncryptedHistoryTests {
         }
         #expect(d2.object(forKey: "sentReadReceipts") == nil)
         #expect(!FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @Test("clearPersistedPrivateHistory wipes sealed Nostr peer routes and key while preserving RAM routes")
+    func clearPersistedPrivateHistoryWipesNostrPeerRouteStorage() async throws {
+        let keychain = MockKeychain()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cvm-routes-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let historyURL = tempDir.appendingPathComponent("history.enc")
+        let routesURL = tempDir.appendingPathComponent("peer_routes.sealed")
+        let suiteName = "cvm-routes-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let routeStore = NostrPeerRouteStore(
+            keychain: keychain,
+            fileURL: routesURL,
+            defaults: defaults,
+            notificationCenter: NotificationCenter()
+        )
+        let (vm, _, _, _, _) = makeViewModel(
+            keychain: keychain,
+            historyURL: historyURL,
+            readReceiptsDefaults: defaults,
+            nostrPeerRouteStore: routeStore
+        )
+
+        let aliceNoise = Data(repeating: 0x33, count: 32)
+        let aliceNostr = String(repeating: "cd", count: 32)
+        #expect(vm.nostrPeerRouteStore.upsert(noisePublicKey: aliceNoise, nostrPubkey: aliceNostr, nickname: "alice"))
+        AppSupportFileStore.drainPendingWrites()
+        #expect(FileManager.default.fileExists(atPath: routesURL.path))
+        #expect(keychain.getIdentityKey(forKey: "nostrPeerRoutesEncryptionKey") != nil)
+
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            vm.clearPersistedPrivateHistory()
+        }
+        #expect(!FileManager.default.fileExists(atPath: routesURL.path))
+        #expect(keychain.getIdentityKey(forKey: "nostrPeerRoutesEncryptionKey") == nil)
+        #expect(vm.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: aliceNoise) == aliceNostr)
     }
 
     @Test("Thread read records survive a save and restore, and only for a thread that is saved")
