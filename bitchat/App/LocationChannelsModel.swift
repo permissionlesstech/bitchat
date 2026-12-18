@@ -177,8 +177,9 @@ final class LocationChannelsModel {
             return nil
         }
         let channel = GeohashChannel(level: GeohashCoverage.level(forLength: normalized.count), geohash: normalized)
-        let isRegional = availableChannels.contains { $0.geohash == normalized }
-        markTeleported(for: normalized, !isRegional)
+        // Always mark: select(_:) clears the mark when the manager's own current
+        // fix covers the cell, while this mirror can lag the manager by a hop.
+        markTeleported(for: normalized, true)
         select(.location(channel))
         return channel
     }
