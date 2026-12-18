@@ -75,6 +75,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             torAwaitReady: { _ in true }
         )
         deps.torIsReady = { torIsReady }
+        deps.setTorAppForeground = { _ in }
         deps.notificationCenter = NotificationCenter()
         deps.shouldRequestNotificationsAtStart = { false }
         deps.registerNotificationCategories = {}
