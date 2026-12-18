@@ -68,6 +68,27 @@ struct BLENoiseSessionQueuesTests {
     }
 
     @Test
+    func evictionOnlyReturnsTheLatestHandoffForRetry() {
+        let peer = PeerID(str: "aaaaaaaaaaaaaaaa")
+        var queues = BLENoiseSessionQueues()
+        let previous = PrivateMessageHandoff()
+        let current = PrivateMessageHandoff(secure: true, retryEvicted: {})
+        queues.rateLimitedDrains[peer] = .init(generation: UUID())
+        for handoff in [previous, current] {
+            queues.appendPrivateMessage(content: "first", messageID: "m", for: peer, handoff: handoff)
+        }
+        #expect(current.state == .queued)
+        for index in 0..<PrivateMessageRetention.maxMessagesPerPeer {
+            queues.appendPrivateMessage(content: "other", messageID: String(index), for: peer)
+        }
+        #expect(previous.state == .queued)
+        #expect(current.state == .evicted)
+        #expect(queues.rateLimitedDrains[peer]?.retryEvicted != nil)
+        queues.removeAll()
+        #expect(queues.rateLimitedDrains.isEmpty)
+    }
+
+    @Test
     func preHandshakePrivateMessagesRespectCapacityAndIdleExpiry() {
         let peer = PeerID(str: "aaaaaaaaaaaaaaaa")
         let now = Date(timeIntervalSince1970: 1234)
@@ -215,6 +236,74 @@ struct BLEPendingDeliveryTests {
         #expect(pending().map(\.messageID) == ["m2"])
         router.wipeOutbox()
         #expect(pending().isEmpty)
+    }
+
+    @Test(arguments: [(false, 2), (true, 2), (false, PrivateMessageRetention.maxMessagesPerPeer)])
+    func authenticationRecoversOnlyEvictedDMsAcrossPeerAliases(indirect: Bool, overflow: Int) async throws {
+        let mesh = SimulatedMesh()
+        let node = mesh.addNode(nickname: "Sender")
+        let sender = node.service
+        let receiver = mesh.addNode(nickname: "Receiver").service
+        let short = receiver.myPeerID
+        let stable = PeerID(hexData: receiver.noiseStaticPublicKeyData())
+        try #require(stable != short && stable.toShort() == short)
+        let recorder = SendRecorder()
+        sender.eventDelegate = recorder
+        let router = MessageRouter(
+            transports: [sender],
+            courierDirectory: CourierDirectory(noiseKey: { _ in nil }, isTrustedCourier: { _ in false })
+        )
+
+        // Both outbox queues fit individually. BLE shares one limit across them.
+        let capacity = PrivateMessageRetention.maxMessagesPerPeer
+        let ids = (0..<(capacity + overflow)).map { "queued-\($0)" }
+        for (index, id) in ids.enumerated() {
+            let peer = index.isMultiple(of: 2) ? short : stable
+            router.sendPrivate("hello", to: peer, recipientNickname: "Receiver", messageID: id)
+        }
+        sender._test_seedConnectedPeer(short, nickname: "Receiver")
+        router.flushOutbox(for: short)
+        func pendingIDs() -> [String] {
+            sender.onEngine {
+                var snapshot = sender.pendingNoiseSessionQueues
+                return snapshot.takePrivateMessages(for: short).map(\.messageID)
+            }
+        }
+        let pending = pendingIDs()
+        try #require(pending.count == capacity)
+        let evicted = Set(ids).subtracting(pending)
+        try #require(evicted.count == overflow)
+        var expected = Set(ids)
+        if overflow < capacity {
+            let acknowledged = try #require(evicted.sorted().first)
+            try #require(router.markDelivered(acknowledged, for: [short, stable]))
+            expected.remove(acknowledged)
+        }
+
+        await Task.detached {
+            mesh.connect(0, 1)
+            mesh.announceAll()
+            mesh.settleUntil {
+                sender.canDeliverSecurely(to: short) && receiver.canDeliverSecurely(to: sender.myPeerID)
+            }
+        }.value
+        try #require(sender.canDeliverSecurely(to: short))
+        if indirect {
+            sender._test_seedConnectedPeer(PeerID(str: "aaaaaaaaaaaaaaaa"), nickname: "Relay")
+            sender.peerRegistry.mutate { $0.markDisconnected(short) }
+            try #require(!sender.isPeerConnected(short) && sender.isPeerReachable(short))
+        }
+        router.retrySecurePrivateMessagesAfterAuthentication(for: [short, stable])
+        // The engine scheduler is manual, while the Noise limiter uses a monotonic clock.
+        let drained = await TestHelpers.waitUntil({
+            node.scheduler.advance(by: NoiseSecurityConstants.messageRateLimitWindow)
+            return recorder.sentIDs.count >= expected.count
+        }, pollInterval: 0.1)
+        #expect(drained)
+        await sender._test_drainAllPipelines()
+        #expect(recorder.sentIDs.count == expected.count)
+        #expect(expected.subtracting(recorder.sentIDs).isEmpty)
+        #expect(pendingIDs().isEmpty)
     }
 
     @Test(arguments: [false, true])

@@ -57,9 +57,8 @@ protocol ChatVerificationContext: AnyObject {
     func hasEstablishedNoiseSession(with peerID: PeerID) -> Bool
     func triggerHandshake(with peerID: PeerID)
     func privateMediaPeerDidAuthenticate(_ peerID: PeerID)
-    /// Retries only private messages previously transmitted through a secure
-    /// session and still pending an ack. Both ephemeral and stable aliases
-    /// are supplied because either can own the outbox entry.
+    /// Retry offline mail, stale secure sends and evicted BLE handoffs.
+    /// Either the short ID or the stable alias can own the outbox entry.
     func retrySecurePrivateMessagesAfterAuthentication(for peerIDAliases: [PeerID])
     /// Re-runs the read-receipt scan if the user is actively viewing one of
     /// the newly authenticated peer's conversation aliases (recovering any

@@ -2,6 +2,7 @@ import BitFoundation
 import Foundation
 import Combine
 import CoreBluetooth
+import os
 
 /// Abstract transport interface used by ChatViewModel and services.
 /// BLEService implements this protocol; a future Nostr transport can too.
@@ -137,10 +138,35 @@ enum PrivateMessageRetention {
     static let lifetime: TimeInterval = 24 * 60 * 60
 }
 
+/// The BLE engine can queue or evict a send before the main actor observes
+/// authentication. Each handoff reports its own outcome, so a late eviction
+/// cannot revive a retired message or affect a replacement with the same ID.
+final class PrivateMessageHandoff: Sendable, Equatable {
+    enum State: Sendable {
+        case secure, queued, evicted
+    }
+
+    private let outcome: OSAllocatedUnfairLock<State>
+    let retryEvicted: (@MainActor @Sendable () -> Void)?
+
+    init(secure: Bool = false, retryEvicted: (@MainActor @Sendable () -> Void)? = nil) {
+        outcome = OSAllocatedUnfairLock(initialState: secure ? .secure : .queued)
+        self.retryEvicted = retryEvicted
+    }
+
+    var state: State { outcome.withLock { $0 } }
+    func markQueued() { outcome.withLock { $0 = .queued } }
+    func markEvicted() { outcome.withLock { $0 = .evicted } }
+
+    static func == (lhs: PrivateMessageHandoff, rhs: PrivateMessageHandoff) -> Bool { lhs === rhs }
+}
+
 /// A transport that keeps a second copy while establishing a session must
 /// honor the original deadline and allow the outbox to retire that copy.
 protocol PendingPrivateMessageTransport: Transport {
-    func sendPrivateMessage(_ content: String, to peerID: PeerID, messageID: String, expiresAt: Date)
+    func sendPrivateMessage(
+        _ content: String, to peerID: PeerID, messageID: String, expiresAt: Date, handoff: PrivateMessageHandoff?
+    )
     func cancelPendingPrivateMessage(_ messageID: String, for peerID: PeerID)
 }
 
