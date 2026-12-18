@@ -810,7 +810,7 @@ private extension ChatViewModelBootstrapper {
             .receive(on: DispatchQueue.main)
             .sink { [weak viewModel] allowed in
                 guard allowed, let viewModel else { return }
-                Self.flushNostrConnectivityRecovery(for: viewModel, includeRouterOutbox: false)
+                Self.flushNostrConnectivityRecovery(for: viewModel, includeRouterOutbox: true)
             }
             .store(in: &viewModel.cancellables)
         // Toggle changes re-evaluate the watch set.
