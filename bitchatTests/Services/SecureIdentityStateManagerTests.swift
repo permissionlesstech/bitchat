@@ -1,6 +1,7 @@
 import Foundation
 import XCTest
 import BitFoundation
+import os
 @testable import bitchat
 
 final class SecureIdentityStateManagerTests: XCTestCase {
@@ -723,6 +724,70 @@ final class SecureIdentityStateManagerTests: XCTestCase {
         XCTAssertFalse(afterUnblock.isBlocked(fingerprint: fingerprint))
         XCTAssertFalse(afterUnblock.isNostrBlocked(pubkeyHexLowercased: firstHex))
         XCTAssertFalse(afterUnblock.isNostrBlocked(pubkeyHexLowercased: secondHex))
+    }
+
+    /// Callers rely on the store to announce block changes; they no longer
+    /// diff the Nostr block list themselves.
+    func test_blockStateChanges_postBlockedUsersDidChangeOncePerChange() {
+        let manager = SecureIdentityStateManager(MockKeychain())
+        let fingerprint = String(repeating: "c1", count: 32)
+        let nostrHex = String(repeating: "d2", count: 32)
+        let posts = OSAllocatedUnfairLock(initialState: 0)
+        let token = NotificationCenter.default.addObserver(
+            forName: SecureIdentityStateManager.blockedUsersDidChangeNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            posts.withLock { $0 += 1 }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        manager.setBlocked(fingerprint, isBlocked: true)
+        XCTAssertEqual(posts.withLock { $0 }, 1)
+        manager.setBlocked(fingerprint, isBlocked: true)
+        XCTAssertEqual(posts.withLock { $0 }, 1, "a no-op block posts nothing")
+
+        manager.setAssociatedNostrBlock(forFingerprint: fingerprint, nostrPubkeyHex: nostrHex)
+        XCTAssertEqual(posts.withLock { $0 }, 2)
+
+        // One unblock clears the Noise block and the linked Nostr key: one post.
+        manager.setBlocked(fingerprint, isBlocked: false)
+        XCTAssertEqual(posts.withLock { $0 }, 3)
+        XCTAssertFalse(manager.isNostrBlocked(pubkeyHexLowercased: nostrHex))
+    }
+
+    func test_updateSocialIdentity_postsOnlyWhenBlockStateChanges() {
+        let manager = SecureIdentityStateManager(MockKeychain())
+        let posts = OSAllocatedUnfairLock(initialState: 0)
+        let token = NotificationCenter.default.addObserver(
+            forName: SecureIdentityStateManager.blockedUsersDidChangeNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            posts.withLock { $0 += 1 }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        var identity = SocialIdentity(
+            fingerprint: String(repeating: "c3", count: 32),
+            localPetname: nil,
+            claimedNickname: "carol",
+            trustLevel: .unknown,
+            isFavorite: false,
+            isBlocked: false,
+            notes: nil
+        )
+        manager.updateSocialIdentity(identity)
+        identity.localPetname = "c"
+        manager.updateSocialIdentity(identity)
+        XCTAssertEqual(posts.withLock { $0 }, 0)
+
+        identity.isBlocked = true
+        manager.updateSocialIdentity(identity)
+        XCTAssertEqual(posts.withLock { $0 }, 1)
+        identity.isBlocked = false
+        manager.updateSocialIdentity(identity)
+        XCTAssertEqual(posts.withLock { $0 }, 2)
     }
 
     private func waitUntil(
