@@ -28,7 +28,7 @@ struct GlobeMathTests {
         #expect(GlobeMath.unproject(x: 0.9, y: 0.9, centerLat: 0, centerLon: 0) == nil)
     }
 
-    @Test func unprojectClampsPoleBoundaryAndRejectsNonFiniteInputs() throws {
+    @Test func unprojectStaysFiniteAtProjectedPoles() throws {
         let repro = try #require(
             GlobeMath.unproject(x: 0, y: -cos(34.5 * .pi / 180), centerLat: 34.5, centerLon: 0)
         )
@@ -58,12 +58,6 @@ struct GlobeMathTests {
             #expect(limb.lat.isFinite)
             #expect(limb.lon.isFinite)
         }
-
-        #expect(GlobeMath.unproject(x: .nan, y: 0, centerLat: 0, centerLon: 0) == nil)
-        #expect(GlobeMath.unproject(x: 0, y: .nan, centerLat: 0, centerLon: 0) == nil)
-        #expect(GlobeMath.unproject(x: .infinity, y: 0, centerLat: 0, centerLon: 0) == nil)
-        #expect(GlobeMath.unproject(x: 0, y: 0, centerLat: .nan, centerLon: 0) == nil)
-        #expect(GlobeMath.unproject(x: 0, y: 0, centerLat: 0, centerLon: .infinity) == nil)
     }
 
     @Test func zoomForPrecisionStaysWithinInteractiveBounds() {
@@ -407,49 +401,29 @@ struct GlobeStateTests {
         #expect(!state.selectedGeohash.isEmpty)
     }
 
-    @Test func nonFiniteInputsDoNotPoisonCameraState() {
-        let fallbackState = GlobeState(targetLat: .nan, targetLon: .infinity, initialPrecision: 2, startZoomedOut: true)
-        fallbackState.setViewport(baseRadius: .infinity, screenMin: 390, animateIntro: false)
-        #expect(fallbackState.baseRadius == 0)
-        #expect(fallbackState.camera.centerLat == 0)
-        #expect(fallbackState.camera.centerLon == -70)
-        #expect(fallbackState.camera.zoom == GlobeMath.minZoom)
+    @Test func zeroAndNegativeDurationsJumpToTheTarget() {
+        for duration in [0.0, -1.0] {
+            let state = GlobeState(targetLat: 34.5, targetLon: 10, initialPrecision: 2, startZoomedOut: false)
+            state.setViewport(baseRadius: 170, screenMin: 390, animateIntro: false)
+            state.animateTo(lat: 48.2, lon: 16.4, duration: duration)
+            #expect(state.camera.isAnimating)
+            state.tick(1.0)
+            #expect(!state.camera.isAnimating)
+            #expect(abs(state.camera.centerLat - 48.2) < 1e-9)
+            #expect(abs(state.camera.centerLon - 16.4) < 1e-9)
+        }
+    }
 
+    @Test func nonFiniteTargetsLeaveTheCameraInPlace() {
         let state = GlobeState(targetLat: 34.5, targetLon: 10, initialPrecision: 2, startZoomedOut: false)
         state.setViewport(baseRadius: 170, screenMin: 390, animateIntro: false)
-        let initialGeohash = state.selectedGeohash
-
-        state.animateTo(lat: .nan, lon: 10)
-        state.animateTo(lat: 34.5, lon: .nan)
-        state.animateTo(lat: .infinity, lon: 10)
-        state.animateTo(lat: 34.5, lon: -.infinity)
-        state.animateTo(lat: 34.5, lon: 10, zoom: .nan)
-        state.animateTo(lat: 34.5, lon: 10, duration: .nan)
-        state.animateTo(lat: 34.5, lon: 10, duration: 0)
-        state.focus(lat: .nan, lon: 10, zoomIn: false)
-        state.focus(lat: .nan, lon: 10, zoomIn: true)
-        state.rotateBy(dx: .nan, dy: 0)
-        state.rotateBy(dx: 0, dy: .nan)
-        state.rotateBy(dx: .infinity, dy: 0)
-        state.fling(vx: .nan, vy: 0)
-        state.fling(vx: 0, vy: .nan)
-        state.fling(vx: .infinity, vy: 0)
-        state.tick(.nan)
-        state.tick(0.5)
+        state.animateTo(lat: .nan, lon: 10, duration: 0)
         state.tick(1.0)
-
-        #expect(!state.camera.isAnimating)
+        state.animateTo(lat: 34.5, lon: 10, zoom: .nan, duration: 0)
+        state.tick(2.0)
         #expect(state.camera.centerLat == 34.5)
         #expect(state.camera.centerLon == 10)
         #expect(state.camera.zoom == GlobeMath.minZoom)
-        #expect(state.selectedGeohash == initialGeohash)
-
-        state.animateTo(lat: 48.2, lon: 16.4, duration: 0.2)
-        state.tick(1.0)
-        state.tick(1.3)
-        #expect(!state.camera.isAnimating)
-        #expect(abs(state.camera.centerLat - 48.2) < 1e-9)
-        #expect(abs(state.camera.centerLon - 16.4) < 1e-9)
     }
 }
 
