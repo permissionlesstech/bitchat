@@ -828,7 +828,7 @@ private extension ChatViewModelBootstrapper {
     /// peers upgrade (or learn the offer was withdrawn) without waiting for
     /// their next handshake.
     func configurePostQuantum() {
-        guard let transport = viewModel.meshService as? MeshPostQuantumUpgrading else { return }
+        guard let viewModel, let transport = viewModel.meshService as? MeshPostQuantumUpgrading else { return }
         NotificationCenter.default.publisher(for: PostQuantumSettings.didChangeNotification)
             .sink { [weak transport] _ in
                 transport?.refreshHybridRekeyPreference()
