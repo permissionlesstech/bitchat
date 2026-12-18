@@ -1018,7 +1018,15 @@ final class WiFiBulkTransferService: ObservableObject {
         }
     }
 
-    // MARK: - Panic Wipe
+    // MARK: - Identity Replacement & Panic Wipe
+
+    /// Cancels in-flight P2P Wi-Fi transfers and ephemeral listeners bound to a
+    /// replaced local identity without altering the user's Wi-Fi preference.
+    func resetForIdentityChange() {
+        cancelAllTransfers(triggerFallbacks: false)
+        lastTransferStats = nil
+        completedBurstCount = 0
+    }
 
     func resetForPanic() {
         cancelAllTransfers(triggerFallbacks: false)

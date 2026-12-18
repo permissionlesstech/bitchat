@@ -1563,4 +1563,191 @@ struct TriBandRadioCoordinatorTests {
         #expect(!lora.isEnabled)
         #expect(verifiedPeers.isEmpty)
     }
+
+    @Test func stealthModeDisablesLoRaDisconnectsRadioClearsQueuesAndWithdrawsCapability() {
+        let defaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+
+        var now = Date(timeIntervalSince1970: 1_800_800_000)
+        let uwbBackend = MockUWBBackend()
+        let wifiBackend = LoopbackWiFiBulkBackend()
+        let loraBackend = MockLoRaBackend()
+
+        let uwb = UWBRangingService(backend: uwbBackend, now: { now }, userDefaults: defaults)
+        let wifi = WiFiBulkTransferService(backend: wifiBackend, now: { now }, userDefaults: defaults)
+        let lora = LoRaBridgeService(backend: loraBackend, now: { now }, userDefaults: defaults)
+        lora.scheduleDrain = { _, _ in }
+        let coordinator = TriBandRadioCoordinator(uwbService: uwb, wifiBulkService: wifi, loraBridgeService: lora)
+
+        let transport = MockTriBandTransport()
+        coordinator.configure(
+            transport: transport,
+            localFingerprint: { String(repeating: "a", count: 64) },
+            isPeerBlocked: { _ in false },
+            hasEstablishedNoiseSession: { _ in true },
+            peerFingerprint: { _ in String(repeating: "b", count: 64) },
+            onPeerVerifiedByUWB: { _ in }
+        )
+
+        lora.setEnabled(true)
+        lora.setRegionPreset(.longFast) // 6 frames/min budget
+        lora.connectToRadio(deviceID: "radio-stealth")
+        #expect(lora.shouldAdvertiseCapability)
+        #expect(transport.advertised.contains(.loraBridge))
+
+        // Fill the 6-frame/min budget and leave a 7th packet queued in RAM.
+        for i in 0..<7 {
+            let pkt = BitchatPacket(
+                type: MessageType.groupMessage.rawValue,
+                senderID: Data([1, 2, 3, 4, 5, 6, 7, 8]),
+                recipientID: nil,
+                timestamp: UInt64(1_800_800_000_000 + i),
+                payload: Data("crew-sos-\(i)".utf8),
+                signature: nil,
+                ttl: 5
+            )
+            #expect(lora.enqueueForLoRaBridge(pkt))
+        }
+        #expect(lora.pendingOutboundCount == 1)
+
+        // Enter Stealth Mode -> LoRa MUST disable, disconnect, clear queued traffic,
+        // and withdraw `.loraBridge` from BLE capability advertisements.
+        PrivacyModeSettings.setMode(.stealth, in: defaults)
+        coordinator.refreshForPrivacyMode()
+
+        #expect(!TriBandRadioSettings.isLoRaBridgeEnabled(in: defaults))
+        #expect(TriBandRadioSettings.storedLoRaBridgeEnabled(in: defaults))
+        #expect(!lora.isEnabled)
+        #expect(!lora.shouldAdvertiseCapability)
+        #expect(!transport.advertised.contains(.loraBridge))
+        #expect(loraBackend.didDisconnect)
+        #expect(lora.pendingOutboundCount == 0)
+
+        // Attempting to re-enable while in Stealth Mode stays suppressed.
+        lora.setEnabled(true)
+        #expect(!lora.isEnabled)
+        #expect(!transport.advertised.contains(.loraBridge))
+
+        // Returning to Everyday Mode restores the stored preference without re-connecting
+        // or transmitting pre-Stealth queued packets.
+        now = now.addingTimeInterval(120)
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        coordinator.refreshForPrivacyMode()
+        #expect(lora.isEnabled)
+        #expect(!lora.connectionState.isConnected)
+        #expect(!transport.advertised.contains(.loraBridge))
+        #expect(lora.pendingOutboundCount == 0)
+    }
+
+    @Test func reloadIdentityAfterRestoreTearsDownActiveTriBandSessionsWhilePreservingPreferences() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let defaults = makeIsolatedDefaults()
+            PrivacyModeSettings.setMode(.everyday, in: defaults)
+
+            let uwbBackend = MockUWBBackend()
+            let wifiBackend = LoopbackWiFiBulkBackend()
+            wifiBackend.stallReceiveForever = true
+            let loraBackend = MockLoRaBackend()
+
+            let uwb = UWBRangingService(backend: uwbBackend, userDefaults: defaults)
+            let wifi = WiFiBulkTransferService(backend: wifiBackend, userDefaults: defaults)
+            let lora = LoRaBridgeService(backend: loraBackend, userDefaults: defaults)
+            lora.scheduleDrain = { _, _ in }
+            let coordinator = TriBandRadioCoordinator(uwbService: uwb, wifiBulkService: wifi, loraBridgeService: lora)
+
+            let transport = MockTriBandTransport()
+            coordinator.configure(
+                transport: transport,
+                localFingerprint: { String(repeating: "1", count: 64) },
+                isPeerBlocked: { _ in false },
+                hasEstablishedNoiseSession: { _ in true },
+                peerFingerprint: { _ in String(repeating: "2", count: 64) },
+                onPeerVerifiedByUWB: { _ in }
+            )
+
+            uwb.setEnabled(true)
+            wifi.setEnabled(true)
+            lora.setEnabled(true)
+            lora.connectToRadio(deviceID: "radio-restore")
+
+            let peer = PeerID(str: "0102030405060708")
+            #expect(uwb.startCrewRanging(with: peer, groupID: Data(repeating: 0x05, count: 16)))
+            #expect(!uwb.activeSessionPeers.isEmpty)
+
+            // Start an in-flight inbound P2P Wi-Fi transfer and saturate LoRa + 1 queued frame.
+            let offer = try #require(WiFiBulkOfferPayload(
+                transferID: "restore-wifi-tx",
+                serviceToken: "bc-restore01020304",
+                transportKind: .awdlBonjour,
+                payloadSize: 32_768,
+                payloadSHA256: Data(repeating: 0xAA, count: 32),
+                transferKey: Data(repeating: 0xBB, count: 32)
+            ))
+            wifi.handleInboundOfferPayload(offer.encode(), from: peer)
+            #expect(wifi.activeTransferCount == 1)
+
+            for i in 0..<7 {
+                let pkt = BitchatPacket(
+                    type: MessageType.groupMessage.rawValue,
+                    senderID: Data([9, 9, 9, 9, 9, 9, 9, 9]),
+                    recipientID: nil,
+                    timestamp: UInt64(1_800_900_000_000 + i),
+                    payload: Data("old-persona-\(i)".utf8),
+                    signature: nil,
+                    ttl: 5
+                )
+                #expect(lora.enqueueForLoRaBridge(pkt))
+            }
+            #expect(lora.pendingOutboundCount == 1)
+            #expect(lora.packetsBridgedOutbound == 6)
+
+            // Wire PrivateConversationModel with this isolated TriBandRadioCoordinator and replace identity.
+            let keychain = MockKeychain()
+            let idBridge = NostrIdentityBridge(keychain: keychain)
+            let identityManager = MockIdentityManager(keychain)
+            let mockMesh = MockTransport()
+            let locationManager = LocationChannelManager(storage: defaults)
+
+            let identityA = try NostrIdentity.generate()
+            let identityB = try NostrIdentity.generate()
+            _ = try idBridge.importNostrIdentity(identityA)
+
+            let viewModel = ChatViewModel(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: identityManager,
+                transport: mockMesh,
+                locationManager: locationManager,
+                userDefaults: defaults,
+                panicNetworkLifecycle: .noop
+            )
+            let model = PrivateConversationModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                nostrIdentityBridge: idBridge,
+                triBandRadioCoordinator: coordinator,
+                hasLinkedDevicesProvider: { false }
+            )
+
+            // Re-importing the SAME identity leaves active Tri-Band sessions intact.
+            model.reloadIdentityAfterRestore(previousNostrIdentity: identityA)
+            #expect(!uwb.activeSessionPeers.isEmpty)
+            #expect(wifi.activeTransferCount == 1)
+            #expect(lora.pendingOutboundCount == 1)
+
+            // Replacing with a DIFFERENT identity clears active UWB/Wi-Fi sessions and queued LoRa traffic
+            // from the old persona while preserving the user's radio enablement preferences.
+            _ = try idBridge.importNostrIdentity(identityB)
+            model.reloadIdentityAfterRestore(previousNostrIdentity: identityA)
+
+            #expect(uwb.activeSessionPeers.isEmpty)
+            #expect(uwb.activeSamples.isEmpty)
+            #expect(wifi.activeTransferCount == 0)
+            #expect(lora.pendingOutboundCount == 0)
+            #expect(lora.packetsBridgedOutbound == 0)
+            #expect(uwb.isEnabled)
+            #expect(wifi.isEnabled)
+            #expect(lora.isEnabled)
+        }
+    }
 }

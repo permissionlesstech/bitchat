@@ -227,6 +227,7 @@ final class PrivateConversationModel {
     @ObservationIgnored private let networkActivationService: NetworkActivationService
     @ObservationIgnored private let linkingService: DeviceLinkingService
     @ObservationIgnored private let verificationService: VerificationService
+    @ObservationIgnored private let triBandRadioCoordinator: TriBandRadioCoordinator
     @ObservationIgnored private let notificationCenter: NotificationCenter
     @ObservationIgnored private let hasLinkedDevicesProvider: @MainActor () -> Bool
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
@@ -248,6 +249,7 @@ final class PrivateConversationModel {
         networkActivationService: NetworkActivationService? = nil,
         linkingService: DeviceLinkingService? = nil,
         verificationService: VerificationService? = nil,
+        triBandRadioCoordinator: TriBandRadioCoordinator? = nil,
         notificationCenter: NotificationCenter = .default,
         hasLinkedDevicesProvider: (@MainActor () -> Bool)? = nil
     ) {
@@ -264,6 +266,7 @@ final class PrivateConversationModel {
         let resolvedLinkingService = linkingService ?? .shared
         self.linkingService = resolvedLinkingService
         self.verificationService = verificationService ?? .shared
+        self.triBandRadioCoordinator = triBandRadioCoordinator ?? .shared
         self.notificationCenter = notificationCenter
         self.hasLinkedDevicesProvider = hasLinkedDevicesProvider ?? { resolvedLinkingService.hasLinkedDevices }
         let initialPeerID = conversations.selectedPrivatePeerID
@@ -410,6 +413,7 @@ final class PrivateConversationModel {
             conversations.clearAll()
             BridgeCourierService.shared.wipe()
             CrewRadarStore.shared.wipe()
+            triBandRadioCoordinator.resetForIdentityChange()
             LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
             chatViewModel.clearNostrKeyMappingsForPanic()
             NostrPeerInteropStore.shared.resetForPanic()

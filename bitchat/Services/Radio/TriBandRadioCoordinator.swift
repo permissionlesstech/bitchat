@@ -164,6 +164,7 @@ final class TriBandRadioCoordinator: ObservableObject {
     func refreshForPrivacyMode() {
         uwbService.refreshForPrivacyMode()
         wifiBulkService.refreshForPrivacyMode()
+        loraBridgeService.refreshForPrivacyMode()
         syncAdvertisedCapabilities()
     }
 
@@ -267,7 +268,17 @@ final class TriBandRadioCoordinator: ObservableObject {
         return true
     }
 
-    // MARK: - Panic Wipe
+    // MARK: - Identity Replacement & Panic Wipe
+
+    /// Tears down active UWB/Wi-Fi sessions and clears queued LoRa traffic from
+    /// a replaced identity while keeping user radio preferences intact.
+    func resetForIdentityChange() {
+        uwbService.resetForIdentityChange()
+        wifiBulkService.resetForIdentityChange()
+        loraBridgeService.resetForIdentityChange()
+        CrewRadarStore.shared.clearUWBSamples()
+        syncAdvertisedCapabilities()
+    }
 
     func resetForPanic() {
         uwbService.resetForPanic()
