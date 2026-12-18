@@ -643,7 +643,6 @@ final class ChatLiveVoiceCoordinator {
         startupSweepTask = nil
         quotaQueue.sync {}
         ioQueue.sync {}
-        systemPTTChannelLeaver()
         updatePublicTalkerIndicator()
     }
 
@@ -652,7 +651,7 @@ final class ChatLiveVoiceCoordinator {
     /// through an unlinked file after the wipe returns.
     func resetForPanic() {
         cancelActiveBurstsForMediaWipe()
-        SystemPTTChannelManager.shared.leaveCurrentChannel()
+        systemPTTChannelLeaver()
     }
 
     /// Called for every inbound private or group message: when it is the
