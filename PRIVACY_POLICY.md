@@ -29,8 +29,8 @@ bitchat is designed for private, account-free communication. This policy describ
    - The share extension can retain one item you choose to share in the app-group preferences for up to 24 hours. The app shows the destination and a preview for review; it does not send the item automatically. The item is cleared when you add it to the composer, cancel, panic-wipe, or it expires.
 
 3. **Private group state**
-   - Group names, rosters, co-admin lists, creator identity, Crew Mode flag, and key epoch are stored as protected files in Application Support.
-   - Current group keys are stored in the keychain. Group state remains until you leave or remove the group, panic-wipe the app, or remove the app.
+   - In Everyday Mode with local history enabled, group names, rosters, co-admin lists, creator identity, Crew Mode flag, verified member bindings, and key epoch are sealed with ChaCha20-Poly1305 in Application Support using a device-only keychain key, and per-group symmetric keys are stored in the keychain.
+   - In Stealth Mode or when local history is turned off, new and active private group state and group keys stay in RAM only: bitchat removes any saved group file and deletes previously saved keychain keys (`groupStoreEncryptionKey` and `groupKey-*`) as soon as the keychain allows deletion (if the keychain is locked or unavailable during launch or a mode switch, key deletion stays pending and is retried automatically when protected data becomes available or on a subsequent store write). Otherwise, durable group state remains until you leave or remove the group, panic-wipe the app, or remove the app.
 
 4. **Encrypted private chat history (Everyday Mode) and disappearing timers**
    - In **Everyday Mode** (the default for fresh 2.x installs), private direct-message and private-group timelines can be saved locally in an encrypted file (`private-chats.sealed`) sealed with ChaCha20-Poly1305 using a device-only key stored in the keychain. Public mesh and location-channel timelines are never written to this file.
@@ -39,9 +39,9 @@ bitchat is designed for private, account-free communication. This policy describ
    - Panic wipe deletes the encrypted history file and its key immediately.
 
 5. **Queued and carried private messages**
-   - An outgoing private message that has not been acknowledged may remain for up to 24 hours in a bounded, encrypted outbox. The outbox is sealed with ChaCha20-Poly1305 and its key is stored in the keychain.
+   - An outgoing private message that has not been acknowledged may remain for up to 24 hours in a bounded, encrypted outbox sealed with ChaCha20-Poly1305 using a keychain key. For private groups, the queued relay-delivery outbox stays in RAM only whenever Stealth Mode is active or local history is turned off, removing any saved group outbox file and deleting its previously saved keychain key (retrying automatically when protected data becomes available or on a later store write if keychain deletion is temporarily unavailable).
    - A device acting as a courier may store a bounded opaque end-to-end encrypted envelope for another user for up to 24 hours. The courier cannot read its message content.
-   - A panic wipe deletes both stores.
+   - A panic wipe deletes all outbox and courier stores.
 
 6. **Recent public mesh messages and notices**
    - Signed public mesh messages may be kept in a protected local gossip archive for up to 6 hours so they can cross mesh partitions and survive a relaunch.
@@ -145,7 +145,7 @@ You can add custom `wss://` relays yourself in settings. Added relays are stored
 bitchat offers two privacy postures that you can choose during setup or switch anytime in Settings:
 
 - **Everyday Mode** (default on fresh 2.x installs): Routes internet traffic (Nostr relays, Blossom media, Cashu mints, and push gateway registration) over **Tor by default**, stores encrypted private chat history on your device, allows opt-in Background Notifications and Offline Crew Mode, and sends private-message read receipts unless turned off in Settings. You can explicitly disable Tor in Connectivity settings if you prefer lower latency; while Tor is off, every relay, Blossom server, Cashu mint, or push gateway you connect to can see your IP address.
-- **Stealth Mode**: Enforces fail-closed Tor routing for all internet traffic, disables Background Notifications, Offline Crew Mode GPS sharing, Ultra Wideband ranging, and P2P Wi-Fi bursts, keeps chat timelines in RAM only, enforces hidden lock-screen previews and the app-switcher privacy cover, suppresses unsolicited nearby-peer lock-screen alerts, unpins any active Lock-Screen Push-to-Talk channel on activation and redacts Lock-Screen Push-to-Talk channel and speaker labels, disables outbound read receipts, requires tap-to-load for remote feed images and encrypted chat media, and arms the triple-tap panic wipe gesture on the header bar.
+- **Stealth Mode**: Enforces fail-closed Tor routing for all internet traffic, disables Background Notifications, Offline Crew Mode GPS sharing, Ultra Wideband ranging, and P2P Wi-Fi bursts, keeps chat timelines, private group rosters/keys, and queued group relay deliveries in RAM only, enforces hidden lock-screen previews and the app-switcher privacy cover, suppresses unsolicited nearby-peer lock-screen alerts, unpins any active Lock-Screen Push-to-Talk channel on activation and redacts Lock-Screen Push-to-Talk channel and speaker labels, disables outbound read receipts, requires tap-to-load for remote feed images and encrypted chat media, and arms the triple-tap panic wipe gesture on the header bar.
 - **Upgrades from 1.x**: Existing installs preserve their prior Tor setting and RAM-only history until you explicitly choose a mode.
 
 Tor routing can also be toggled independently in Everyday Mode's Connectivity settings at any time.
@@ -189,12 +189,12 @@ No cryptographic system can protect content after a recipient reads, copies, scr
 - **Encrypted private chat history (Everyday Mode, optional):** until cleared, expired by a per-chat disappearing timer (24 hours, 7 days, or RAM-only), disabled in Settings, switched to Stealth Mode, panic-wiped, or the app is removed.
 - **Push gateway registration (`bitchat-push.fly.dev`, opt-in):** until unregistered (disabling push, Stealth Mode, identity replacement, or panic wipe), rejected by Apple APNs (`410`/`Unregistered`), or **30 days of inactivity**, whichever comes first.
 - **Notification extension handoffs (App Group, opt-in):** ChaCha20-Poly1305 encrypted; retained until opened/consumed, 24 hours, local history disabled, push disabled, Stealth Mode, or panic wipe.
-- **Queued outgoing private messages:** until acknowledged, dropped by bounded policy, or 24 hours, whichever comes first.
+- **Queued outgoing private messages:** until acknowledged, dropped by bounded policy, or 24 hours, whichever comes first (for queued group relay deliveries, RAM-only in Stealth Mode or when local history is off, with any saved file removed and its keychain key scrubbed—or retried once the keychain becomes available).
 - **Opaque courier envelopes:** until handed off, evicted by bounded policy, or 24 hours, whichever comes first.
 - **Recent public mesh gossip:** up to 6 hours.
 - **Public board posts and tombstones:** until expiry, at most seven days.
 - **Media:** seven days, or sooner by quota eviction, panic wipe, or app removal.
-- **Groups, favorites, preferences, identity keys, linked-device records, Cashu wallet proofs, and bookmarks:** until removed by the feature, panic wipe, or app removal.
+- **Groups, favorites, preferences, identity keys, linked-device records, Cashu wallet proofs, and bookmarks:** until removed by the feature, panic wipe, or app removal (for private group state and group keys, also removed from disk and scrubbed from the keychain—retrying once the keychain becomes available if locked—when switching to Stealth Mode or turning local history off).
 - **Nostr relay, Blossom, and Cashu mint data:** according to the policies of the third-party services that receive it.
 
 ## Your Controls
