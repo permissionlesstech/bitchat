@@ -720,6 +720,8 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             activationSubject.send(true)
         }
         deps.rebuildTorURLSession = { events.withLock { $0.append("rebuildTorURLSession") } }
+        deps.connectNostrRelays = { events.withLock { $0.append("connectNostrRelays") } }
+        deps.recoverFailedNostrRelays = { events.withLock { $0.append("recoverFailedNostrRelays") } }
         deps.resetAllNostrConnections = { events.withLock { $0.append("resetAllNostrConnections") } }
         deps.torIsReady = { torReady.withLock { $0 } }
         deps.setTorAppForeground = { flag in
@@ -766,15 +768,19 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         runtime.handleDidBecomeActiveNotification()
         await releaseTor.open()
 
+        // Tor was not ready when the app became active, so the task only dials
+        // missing relays once Tor is ready and does not disconnect a second time.
         let reconnected = await TestHelpers.waitUntil(
-            { events.withLock { $0 }.contains("resetAllNostrConnections") },
+            { events.withLock { $0 }.contains("connectNostrRelays") },
             timeout: TestConstants.settleTimeout
         )
         #expect(reconnected)
         let recorded = events.withLock { $0 }
         #expect(recorded.contains("prefetchGeoRelays"))
         #expect(recorded.filter { $0 == "rebuildTorURLSession" }.count == 1)
-        #expect(recorded.filter { $0 == "resetAllNostrConnections" }.count == 1)
+        #expect(recorded.filter { $0 == "recoverFailedNostrRelays" }.count == 1)
+        #expect(recorded.filter { $0 == "connectNostrRelays" }.count == 1)
+        #expect(!recorded.contains("resetAllNostrConnections"))
         #expect(recorded.contains("torEnsureRunningOnForeground"))
     }
 
