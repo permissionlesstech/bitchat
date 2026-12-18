@@ -95,9 +95,15 @@ Panic wipe clears the persistent capability pins together with the rest of
 the encrypted identity cache.
 
 This migration path is mesh-Noise-only (BLE and compatible direct mesh links).
-Nostr private-media transport is unchanged and remains a follow-up. Nostr
-inbound paths explicitly ignore `0x21`; do not infer the mesh consent fallback
-or capability-pin semantics for Nostr delivery.
+Remote Nostr 1:1 DMs transport encrypted Blossom media descriptors
+(`[bitchat-media:v1:...]`) inside `bitchat1:` `noiseEncrypted` (`0x11`) payloads
+using `PrivateMessagePacket` TLV `0x02` (`extendedContent`, 2-byte big-endian
+UTF-8 length up to 16,000 bytes), whereas private groups carry the descriptor
+in group-content TLV `0x05` (16-bit big-endian length) inside sealed
+`groupMessage` (`0x25`) envelopes; mesh 1:1 links stay strictly on the 1-byte
+`0x01` limit (255 bytes) for `PrivateMessagePacket` and `0x20` for binary file
+frames. Nostr inbound paths explicitly ignore `0x21`; do not infer the mesh
+consent fallback or capability-pin semantics for Nostr delivery.
 
 ## Size interoperability
 
