@@ -1057,7 +1057,7 @@ struct HistoryUnreadAndCommandFixTests {
                 peerNostrPublicKey: peerNostr.npub,
                 peerNickname: uniqueNickname
             )
-            defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey) }
+            defer { FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: noiseKey) }
 
             vm.nostrPeerRouteStore.upsert(
                 noisePublicKey: noiseKey,

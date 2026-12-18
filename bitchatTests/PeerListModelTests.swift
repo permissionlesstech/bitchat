@@ -811,7 +811,7 @@ struct PeerListModelTests {
             let inviteNostr = try NostrIdentity.generate()
             let inviteNostrDM = PeerID(nostr_: inviteNostr.publicKeyHex)
             defer {
-                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: inviteKey)
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: inviteKey)
             }
 
             viewModel.registerNostrKeyMapping(inviteNostr.publicKeyHex, for: inviteNostrDM)

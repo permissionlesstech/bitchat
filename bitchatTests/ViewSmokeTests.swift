@@ -1438,7 +1438,8 @@ struct ViewSmokeTests {
 
     @Test("Scoped image preview host isolates nested modal boundaries, survives content disappearance, and resets on panic wipe")
     func imagePreviewHost_scopesToNearestBoundaryAndResetsOnPanicWipe() async throws {
-        let (viewModel, _, _) = makeSmokeViewModel()
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (viewModel, _, _) = makeSmokeViewModel()
         let models = makeSmokeFeatureModels(for: viewModel)
         let sampleURL = try makeTemporaryImageURL()
         defer { try? FileManager.default.removeItem(at: sampleURL) }
@@ -1548,6 +1549,7 @@ struct ViewSmokeTests {
         models.appChromeModel.panicClearAllData()
         let clearedByPanic = await TestHelpers.waitUntil { !probe.childPresented }
         #expect(clearedByPanic)
+        }
     }
 
     @Test("ImagePreviewExportPolicy rejects missing, directory, and non-file URLs and guards document exporter")

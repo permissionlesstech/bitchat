@@ -32,7 +32,7 @@ enum NotificationResponseRoute: Equatable {
     ) {
         if actionIdentifier == NotificationService.waveActionID {
             self = .wave
-        } else if payload.isWakeup || payload.handoffID != nil {
+        } else if payload.isWakeup || payload.hasHandoffID || payload.handoffID != nil {
             self = .push(handoffID: payload.handoffID)
         } else if (identifier.hasPrefix("private-") || identifier.hasPrefix("verify-")),
                   let peerID = PeerID(str: payload.peerID) {

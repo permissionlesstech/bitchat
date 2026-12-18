@@ -1323,36 +1323,38 @@ struct AppArchitectureTests {
 
     @Test("AppRuntime shows an opened friend invite link in Add Friend instead of accepting it")
     @MainActor
-    func appRuntimeOpenedFriendInviteWaitsForAddTap() throws {
-        let runtime = AppRuntime(
-            keychain: MockKeychain(),
-            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
-            sharedContentStore: nil
-        )
-        let noiseKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
-        let invite = try #require(FriendInvite.makeSigned(
-            nickname: "alice",
-            noisePublicKey: noiseKey,
-            signingPublicKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
-            nostrIdentity: try NostrIdentity.generate()
-        ))
-        defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey) }
-        let deepLink = try #require(invite.deepLinkURL)
+    func appRuntimeOpenedFriendInviteWaitsForAddTap() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                sharedContentStore: nil
+            )
+            let noiseKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let invite = try #require(FriendInvite.makeSigned(
+                nickname: "alice",
+                noisePublicKey: noiseKey,
+                signingPublicKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
+                nostrIdentity: try NostrIdentity.generate()
+            ))
+            defer { FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: noiseKey) }
+            let deepLink = try #require(invite.deepLinkURL)
 
-        for url in [deepLink, try #require(invite.universalURL)] {
-            let receivingScene = UUID()
-            runtime.handleOpenURL(url, inviteSceneID: receivingScene)
-            #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey) == nil)
-            #expect(runtime.chatViewModel.selectedPrivateChatPeer == nil)
-            #expect(runtime.appChromeModel.beginPendingFriendInviteConfirmation(sceneID: UUID(), isKeyWindow: true) == nil)
-            let confirmation = try #require(runtime.appChromeModel.beginPendingFriendInviteConfirmation(sceneID: receivingScene, isKeyWindow: false))
-            #expect(confirmation.link == url.absoluteString)
-            runtime.appChromeModel.endFriendInviteConfirmation(confirmation.id)
+            for url in [deepLink, try #require(invite.universalURL)] {
+                let receivingScene = UUID()
+                runtime.handleOpenURL(url, inviteSceneID: receivingScene)
+                #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey) == nil)
+                #expect(runtime.chatViewModel.selectedPrivateChatPeer == nil)
+                #expect(runtime.appChromeModel.beginPendingFriendInviteConfirmation(sceneID: UUID(), isKeyWindow: true) == nil)
+                let confirmation = try #require(runtime.appChromeModel.beginPendingFriendInviteConfirmation(sceneID: receivingScene, isKeyWindow: false))
+                #expect(confirmation.link == url.absoluteString)
+                runtime.appChromeModel.endFriendInviteConfirmation(confirmation.id)
+            }
+
+            // The Add button in the sheet is the step that accepts.
+            #expect(runtime.appChromeModel.acceptFriendInvite(from: deepLink.absoluteString) == .success(invite.stablePeerID))
+            #expect(FavoritesPersistenceService.shared.isMutualFavorite(noiseKey))
         }
-
-        // The Add button in the sheet is the step that accepts.
-        #expect(runtime.appChromeModel.acceptFriendInvite(from: deepLink.absoluteString) == .success(invite.stablePeerID))
-        #expect(FavoritesPersistenceService.shared.isMutualFavorite(noiseKey))
     }
 
     @Test("VerificationModel bridges selected conversation and fingerprint actions")

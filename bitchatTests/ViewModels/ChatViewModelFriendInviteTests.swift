@@ -73,7 +73,7 @@ struct ChatViewModelFriendInviteTests {
 
             // 2. Accepting a valid remote invite pins identity, records Nostr route & mapping, and opens DM.
             defer {
-                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: remoteNoiseKey)
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: remoteNoiseKey)
             }
             let acceptResult = vm.acceptFriendInvite(remoteInvite)
             guard case .success(let peerID) = acceptResult else {
@@ -119,8 +119,8 @@ struct ChatViewModelFriendInviteTests {
             ))
             let transport = MockTransport()
             defer {
-                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: remoteNoiseKey)
-                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: transport.noiseStaticPublicKeyData())
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: remoteNoiseKey)
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: transport.noiseStaticPublicKeyData())
             }
 
             var sentEvents = 0
