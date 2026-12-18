@@ -2270,11 +2270,151 @@ struct PushWakeupServiceTests {
         #expect(runtime.conversations.selectedPrivatePeerID == nil)
     }
 
+    @Test @MainActor func tappingStandardNIP17AndDrainedPushForBLEConnectedContactOpensConsolidatedShortThread() throws {
+        let sender = try NostrIdentity.generate()
+        let suiteName = "push-nip17-ble-short-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
+        let localIdentity = try #require(try idBridge.getCurrentNostrIdentity())
+        let now = Date()
+
+        defaults.set(false, forKey: NotificationServiceProcessor.hidePreviewsKey)
+        defaults.set(true, forKey: NotificationServiceProcessor.persistHistoryKey)
+
+        func sealStandardNIP17Push(text: String, at timestamp: Date) throws -> String {
+            let wrap = try NostrProtocol.createPrivateMessage(
+                content: text,
+                recipientPubkey: localIdentity.publicKeyHex,
+                senderIdentity: sender,
+                rumorCreatedAt: timestamp
+            )
+            let notifContent = UNMutableNotificationContent()
+            notifContent.userInfo = ["event_id": wrap.id, "gw": ["p": wrap.pubkey, "c": wrap.content]]
+            _ = try #require(
+                NotificationServiceProcessor.process(
+                    content: notifContent,
+                    sharedDefaults: defaults,
+                    recipientPrivateKey: localIdentity.privateKey,
+                    now: now
+                )
+            )
+            return try #require(notifContent.userInfo["bitchat_handoff_id"] as? String)
+        }
+
+        let handoff1 = try sealStandardNIP17Push(text: "Standard NIP-17 over push", at: now)
+        let handoff2 = try sealStandardNIP17Push(text: "Second message drained before tap", at: now.addingTimeInterval(2))
+
+        let noiseKey = Data(repeating: 0x7A, count: 32)
+        let stablePeerID = PeerID(hexData: noiseKey)
+        let shortPeerID = PeerID(publicKey: noiseKey)
+        let transport = MockTransport()
+        transport.connectedPeers = [shortPeerID]
+        transport.peerFingerprints[shortPeerID] = noiseKey.sha256Fingerprint()
+
+        let runtime = makeIsolatedPushRuntime(
+            defaults: defaults,
+            idBridge: idBridge,
+            now: now,
+            transport: transport
+        )
+        runtime.chatViewModel.nostrPeerRouteStore.upsert(
+            noisePublicKey: noiseKey,
+            nostrPubkey: sender.publicKeyHex,
+            nickname: "Alice"
+        )
+        runtime.chatViewModel.setAppActive(true)
+
+        // 1. Tapping standard NIP-17 push #1 consolidates to BLE-connected `shortPeerID` (16-hex),
+        //    selects `shortPeerID`, drains #2 into the same open thread, and leaves zero unread badges.
+        runtime.handleNotificationResponse(
+            identifier: UUID().uuidString,
+            userInfo: [
+                "bitchat_wakeup": true,
+                "bitchat_handoff_id": handoff1
+            ],
+            isRemote: true
+        )
+
+        #expect(runtime.conversations.selectedPrivatePeerID == shortPeerID)
+        #expect(runtime.chatViewModel.privateMessages(for: shortPeerID).map(\.content) == [
+            "Standard NIP-17 over push",
+            "Second message drained before tap"
+        ])
+        #expect(runtime.chatViewModel.privateMessages(for: stablePeerID).isEmpty)
+        #expect(!runtime.conversations.unreadConversations.contains(.directPeer(shortPeerID)))
+        #expect(!runtime.conversations.unreadConversations.contains(.directPeer(stablePeerID)))
+
+        // 2. Close chat, then tap the already-drained metadata-only banner #2 (`decryptedContent == nil`):
+        //    it must still resolve to `shortPeerID` rather than opening a split 64-hex `stablePeerID` thread.
+        runtime.chatViewModel.endPrivateChat()
+        #expect(runtime.conversations.selectedPrivatePeerID == nil)
+
+        runtime.handleNotificationResponse(
+            identifier: UUID().uuidString,
+            userInfo: [
+                "bitchat_wakeup": true,
+                "bitchat_handoff_id": handoff2
+            ],
+            isRemote: true
+        )
+        #expect(runtime.conversations.selectedPrivatePeerID == shortPeerID)
+        #expect(NostrPeerInteropStore.shared.mode(forPubkeyHex: sender.publicKeyHex) == .standardNIP17Plaintext)
+
+        // 3. Tapping a pre-#2448 legacy metadata-only handoff (`decryptedContent == nil`,
+        //    `isBitChatEmbedded == nil`) consolidates to the BLE-connected short thread
+        //    without overwriting an already learned BitChat wire mode.
+        let bitchatSender = try NostrIdentity.generate()
+        let bitchatNoiseKey = Data(repeating: 0x7B, count: 32)
+        let bitchatShortID = PeerID(publicKey: bitchatNoiseKey)
+        transport.connectedPeers.insert(bitchatShortID)
+        transport.peerFingerprints[bitchatShortID] = bitchatNoiseKey.sha256Fingerprint()
+        runtime.chatViewModel.nostrPeerRouteStore.upsert(
+            noisePublicKey: bitchatNoiseKey,
+            nostrPubkey: bitchatSender.publicKeyHex,
+            nickname: "Bob"
+        )
+        NostrPeerInteropStore.shared.recordMode(.bitchatNIP44v2, forPubkeyHex: bitchatSender.publicKeyHex)
+
+        let legacyMetadataHandoff = PushAuthenticatedHandoff(
+            id: "legacy-metadata-only-1",
+            recipientPubkeyHex: localIdentity.publicKeyHex,
+            senderPubkeyHex: bitchatSender.publicKeyHex,
+            peerID: nil,
+            rumorID: "legacy-rumor-1",
+            rumorTimestamp: Int(now.timeIntervalSince1970),
+            decryptedContent: nil,
+            storedAt: Int(now.timeIntervalSince1970)
+        )
+        let sealedLegacy = try #require(
+            PushNotificationExtensionBridge.sealAuthenticatedHandoffs(
+                [legacyMetadataHandoff],
+                nostrPrivateKey: localIdentity.privateKey
+            )
+        )
+        defaults.set(sealedLegacy, forKey: PushNotificationExtensionBridge.pendingHandoffsKey)
+        runtime.chatViewModel.endPrivateChat()
+
+        runtime.handleNotificationResponse(
+            identifier: UUID().uuidString,
+            userInfo: [
+                "bitchat_wakeup": true,
+                "bitchat_handoff_id": "legacy-metadata-only-1"
+            ],
+            isRemote: true
+        )
+        #expect(runtime.conversations.selectedPrivatePeerID == bitchatShortID)
+        #expect(NostrPeerInteropStore.shared.mode(forPubkeyHex: bitchatSender.publicKeyHex) == .bitchatNIP44v2)
+    }
+
     @MainActor
     private func makeIsolatedPushRuntime(
         defaults: UserDefaults,
         idBridge: NostrIdentityBridge,
-        now: Date? = nil
+        now: Date? = nil,
+        transport: Transport = MockTransport()
     ) -> AppRuntime {
         let locationManager = LocationChannelManager(storage: defaults)
         var deps = AppRuntimeDependencies(
@@ -2333,7 +2473,7 @@ struct PushWakeupServiceTests {
             keychain: MockKeychain(),
             idBridge: idBridge,
             dependencies: deps,
-            transport: MockTransport(),
+            transport: transport,
             userDefaults: defaults
         )
     }

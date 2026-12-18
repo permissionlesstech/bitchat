@@ -290,9 +290,18 @@ final class AppRouteCoordinator {
     ) -> PeerID? {
         guard handoff.isGroupMessage != true else { return nil }
         let senderHex = handoff.senderPubkeyHex.lowercased()
+        if let isBitChatEmbedded = handoff.isBitChatEmbedded {
+            let wireMode: NostrPeerWireMode = isBitChatEmbedded
+                ? ((handoff.isLegacyV2 ?? true) ? .bitchatLegacyV2 : .bitchatNIP44v2)
+                : .standardNIP17Plaintext
+            NostrPeerInteropStore.shared.recordMode(wireMode, forPubkeyHex: senderHex)
+        }
         chatViewModel.registerNostrKeyMapping(senderHex, for: targetPeerID)
         guard let content = handoff.decryptedContent, !content.isEmpty else {
-            return targetPeerID
+            return chatViewModel.privateConversationCoordinator.consolidateAccountConversationAliases(
+                for: targetPeerID,
+                accountPubkey: senderHex
+            )
         }
         let createdAt = handoff.rumorTimestamp.map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? Date()
         if handoff.isBitChatEmbedded == true {
@@ -310,7 +319,7 @@ final class AppRouteCoordinator {
             )
         } else {
             let rumorID = handoff.rumorID.flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
-            chatViewModel.ingestPushDecryptedStandardNIP17Message(
+            return chatViewModel.ingestPushDecryptedStandardNIP17Message(
                 messageID: rumorID,
                 content: content,
                 senderPubkeyHex: senderHex,
@@ -319,7 +328,6 @@ final class AppRouteCoordinator {
                 timestamp: createdAt,
                 markAsRead: markAsRead
             )
-            return targetPeerID
         }
     }
 
@@ -348,13 +356,16 @@ final class AppRouteCoordinator {
                 for: senderHex, fallback: PeerID(str: handoff.peerID)
             )
             let isViewingTarget = isSameConversation(targetPeerID, as: openPeerID)
-            _ = ingestPushAuthenticatedHandoff(
+            let resolvedPeerID = ingestPushAuthenticatedHandoff(
                 handoff,
                 currentIdentity: identity,
                 targetPeerID: targetPeerID,
                 markAsRead: isViewingTarget
-            )
-            if isViewingTarget {
+            ) ?? targetPeerID
+            if isViewingTarget || isSameConversation(resolvedPeerID, as: openPeerID) {
+                if !isViewingTarget {
+                    chatViewModel.markPrivateChatRead(resolvedPeerID)
+                }
                 landedOpenPeer = true
             }
         }
