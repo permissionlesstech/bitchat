@@ -234,10 +234,26 @@ enum NotificationServiceProcessor {
 
     /// Returns whether the Notification Service Extension is entitled to
     /// `com.apple.developer.usernotifications.filtering`.
-    /// Without that restricted entitlement, passing an empty `UNNotificationContent()`
-    /// causes iOS to reject the modification and display the original loud APNs alert.
+    /// Accepts either a plist Boolean (`true`/`false`) or an expanded Xcode build-setting
+    /// string (`YES`/`NO`, `true`/`false`, `1`/`0`), failing closed on unexpanded `$(...)`
+    /// placeholders. Without that restricted entitlement, passing an empty
+    /// `UNNotificationContent()` causes iOS to reject the modification and display the
+    /// original loud APNs alert.
     static func supportsNotificationFiltering(infoValue: Any?) -> Bool {
-        (infoValue as? Bool) == true
+        if let boolValue = infoValue as? Bool {
+            return boolValue
+        }
+        guard let raw = (infoValue as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              !raw.contains("$(") else {
+            return false
+        }
+        switch raw.lowercased() {
+        case "true", "yes", "1":
+            return true
+        default:
+            return false
+        }
     }
 
     /// Resolves the main app bundle ID from an extension's bundle identifier
