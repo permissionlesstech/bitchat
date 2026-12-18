@@ -2458,7 +2458,7 @@ struct NotificationServiceProcessorTests {
         }
     }
 
-    @Test func decryptGiftWrapComputesCanonicalRumorIDForMalformedOrForgedIDsAndSuppressesRewrapDuplicates() throws {
+    @Test func decryptGiftWrapEnforcesNIP17WireValidationParityAndSuppressesOmittedIDRewraps() throws {
         let sender = try NostrIdentity.generate()
         let recipient = try NostrIdentity.generate()
         let now = Date()
@@ -2477,9 +2477,8 @@ struct NotificationServiceProcessorTests {
             ]
         ).withComputedEventId()
 
-        let malformedWrap = try makeCustomNIP17GiftWrap(
+        let omittedWrap = try makeCustomNIP17GiftWrap(
             rumorDict: [
-                "id": "not-64-hex",
                 "pubkey": sender.publicKeyHex,
                 "created_at": nowUnix,
                 "kind": 14,
@@ -2489,9 +2488,21 @@ struct NotificationServiceProcessorTests {
             sender: sender,
             recipient: recipient
         )
-        let forgedWrap = try makeCustomNIP17GiftWrap(
+        let nullIDWrap = try makeCustomNIP17GiftWrap(
             rumorDict: [
-                "id": String(repeating: "f", count: 64),
+                "id": NSNull(),
+                "pubkey": sender.publicKeyHex,
+                "created_at": nowUnix,
+                "kind": 14,
+                "tags": tags,
+                "content": rawContent
+            ],
+            sender: sender,
+            recipient: recipient
+        )
+        let validIDWrap = try makeCustomNIP17GiftWrap(
+            rumorDict: [
+                "id": expectedCanonical.id,
                 "pubkey": sender.publicKeyHex,
                 "created_at": nowUnix,
                 "kind": 14,
@@ -2502,24 +2513,211 @@ struct NotificationServiceProcessorTests {
             recipient: recipient
         )
 
-        let malformedDecrypted = try #require(
+        for validWrap in [omittedWrap, nullIDWrap, validIDWrap] {
+            let pushDecrypted = try #require(
+                NotificationServiceProcessor.decryptGiftWrap(
+                    ephemeralPubkeyHex: validWrap.pubkey,
+                    ciphertext: validWrap.content,
+                    recipientPrivateKey: recipient.privateKey,
+                    now: now
+                )
+            )
+            let relayDecrypted = try NostrProtocol.decryptPrivateMessageDetailed(
+                giftWrap: validWrap,
+                recipientIdentity: recipient
+            )
+            #expect(pushDecrypted.rumorID == expectedCanonical.id)
+            #expect(relayDecrypted.rumorID == expectedCanonical.id)
+        }
+
+        // Non-empty mismatched/malformed/non-string rumor IDs, missing/invalid/oversized tags,
+        // and uppercase hex pubkeys must be rejected identically by both push and relay decoders.
+        var tooManyTags = tags
+        for idx in 0..<64 {
+            tooManyTags.append(["t", "\(idx)"])
+        }
+        let invalidRumorDicts: [[String: Any]] = [
+            [
+                "id": "not-64-hex",
+                "pubkey": sender.publicKeyHex,
+                "created_at": nowUnix,
+                "kind": 14,
+                "tags": tags,
+                "content": rawContent
+            ],
+            [
+                "id": String(repeating: "f", count: 64),
+                "pubkey": sender.publicKeyHex,
+                "created_at": nowUnix,
+                "kind": 14,
+                "tags": tags,
+                "content": rawContent
+            ],
+            [
+                "id": expectedCanonical.id.uppercased(),
+                "pubkey": sender.publicKeyHex,
+                "created_at": nowUnix,
+                "kind": 14,
+                "tags": tags,
+                "content": rawContent
+            ],
+            [
+                "id": 42,
+                "pubkey": sender.publicKeyHex,
+                "created_at": nowUnix,
+                "kind": 14,
+                "tags": tags,
+                "content": rawContent
+            ],
+            [
+                "pubkey": sender.publicKeyHex,
+                "created_at": nowUnix,
+                "kind": 14,
+                "content": rawContent
+            ],
+            [
+                "pubkey": sender.publicKeyHex,
+                "created_at": nowUnix,
+                "kind": 14,
+                "tags": "not-tag-matrix",
+                "content": rawContent
+            ],
+            [
+                "pubkey": sender.publicKeyHex,
+                "created_at": nowUnix,
+                "kind": 14,
+                "tags": tooManyTags,
+                "content": rawContent
+            ],
+            [
+                "pubkey": sender.publicKeyHex.uppercased(),
+                "created_at": nowUnix,
+                "kind": 14,
+                "tags": tags,
+                "content": rawContent
+            ]
+        ]
+
+        for invalidRumor in invalidRumorDicts {
+            let invalidWrap = try makeCustomNIP17GiftWrap(
+                rumorDict: invalidRumor,
+                sender: sender,
+                recipient: recipient
+            )
+            #expect(
+                NotificationServiceProcessor.decryptGiftWrap(
+                    ephemeralPubkeyHex: invalidWrap.pubkey,
+                    ciphertext: invalidWrap.content,
+                    recipientPrivateKey: recipient.privateKey,
+                    now: now
+                ) == nil
+            )
+            #expect(throws: NostrError.self) {
+                _ = try NostrProtocol.decryptPrivateMessageDetailed(
+                    giftWrap: invalidWrap,
+                    recipientIdentity: recipient
+                )
+            }
+        }
+
+        // Uppercase seal hex fields must also fail signature validation like NostrEvent.isValidSignature().
+        let rumorData = try JSONSerialization.data(
+            withJSONObject: [
+                "pubkey": sender.publicKeyHex,
+                "created_at": nowUnix,
+                "kind": 14,
+                "tags": tags,
+                "content": rawContent
+            ],
+            options: [.withoutEscapingSlashes]
+        )
+        let rumorJSON = try #require(String(data: rumorData, encoding: .utf8))
+        let senderKey = try sender.schnorrSigningKey()
+        let recipientPubData = try #require(Data(hexString: recipient.publicKeyHex))
+        let sealConvKey = try NIP44v2.conversationKey(
+            privateKey: senderKey.dataRepresentation,
+            peerXOnlyPublicKey: recipientPubData
+        )
+        let sealCiphertext = try NIP44v2.encrypt(plaintext: rumorJSON, conversationKey: sealConvKey)
+        let validSeal = try NostrEvent(
+            pubkey: sender.publicKeyHex,
+            createdAt: now,
+            kind: .seal,
+            tags: [],
+            content: sealCiphertext
+        ).sign(with: senderKey)
+        let uppercaseSealDict: [String: Any] = [
+            "id": validSeal.id.uppercased(),
+            "pubkey": validSeal.pubkey,
+            "created_at": validSeal.created_at,
+            "kind": validSeal.kind,
+            "tags": validSeal.tags,
+            "content": validSeal.content,
+            "sig": try #require(validSeal.sig)
+        ]
+        let uppercaseSealJSON = try #require(
+            String(data: JSONSerialization.data(withJSONObject: uppercaseSealDict, options: [.withoutEscapingSlashes]), encoding: .utf8)
+        )
+        let wrapKey = try NostrIdentity.generate().schnorrSigningKey()
+        let wrapConvKey = try NIP44v2.conversationKey(
+            privateKey: wrapKey.dataRepresentation,
+            peerXOnlyPublicKey: recipientPubData
+        )
+        let uppercaseSealWrap = try NostrEvent(
+            pubkey: wrapKey.xonlyPublicKey.hexEncodedString(),
+            createdAt: now,
+            kind: .giftWrap,
+            tags: [["p", recipient.publicKeyHex]],
+            content: try NIP44v2.encrypt(plaintext: uppercaseSealJSON, conversationKey: wrapConvKey)
+        ).sign(with: wrapKey)
+        #expect(
             NotificationServiceProcessor.decryptGiftWrap(
-                ephemeralPubkeyHex: malformedWrap.pubkey,
-                ciphertext: malformedWrap.content,
+                ephemeralPubkeyHex: uppercaseSealWrap.pubkey,
+                ciphertext: uppercaseSealWrap.content,
                 recipientPrivateKey: recipient.privateKey,
                 now: now
-            )
+            ) == nil
         )
-        let forgedDecrypted = try #require(
-            NotificationServiceProcessor.decryptGiftWrap(
-                ephemeralPubkeyHex: forgedWrap.pubkey,
-                ciphertext: forgedWrap.content,
-                recipientPrivateKey: recipient.privateKey,
-                now: now
+        #expect(throws: NostrError.self) {
+            _ = try NostrProtocol.decryptPrivateMessageDetailed(
+                giftWrap: uppercaseSealWrap,
+                recipientIdentity: recipient
             )
-        )
-        #expect(malformedDecrypted.rumorID == expectedCanonical.id)
-        #expect(forgedDecrypted.rumorID == expectedCanonical.id)
+        }
+
+        // Embedded bitchat1: private message with empty or omitted 0x00 messageID TLV must reject
+        // content extraction on push and return nil in PrivateMessagePacket.decode.
+        let emptyIDTLV = Data([0x00, 0x00, 0x01, 0x05]) + Data("hello".utf8)
+        let missingIDTLV = Data([0x01, 0x05]) + Data("hello".utf8)
+        for badTLV in [emptyIDTLV, missingIDTLV] {
+            #expect(PrivateMessagePacket.decode(from: badTLV) == nil)
+            let wire = try #require(BitchatPacket(
+                type: MessageType.noiseEncrypted.rawValue,
+                senderID: Data(repeating: 0x11, count: 8),
+                recipientID: nil,
+                timestamp: UInt64(now.timeIntervalSince1970 * 1000),
+                payload: Data([NoisePayloadType.privateMessage.rawValue]) + badTLV,
+                signature: nil,
+                ttl: 7,
+                version: 2
+            ).toBinaryData(padding: true))
+            let badEmbeddedWrap = try NostrProtocol.createPrivateMessage(
+                content: "bitchat1:" + Base64URLCoding.encode(wire),
+                recipientPubkey: recipient.publicKeyHex,
+                senderIdentity: sender,
+                rumorCreatedAt: now
+            )
+            let badEmbeddedDecrypted = try #require(
+                NotificationServiceProcessor.decryptGiftWrap(
+                    ephemeralPubkeyHex: badEmbeddedWrap.pubkey,
+                    ciphertext: badEmbeddedWrap.content,
+                    recipientPrivateKey: recipient.privateKey,
+                    now: now
+                )
+            )
+            #expect(badEmbeddedDecrypted.fullContent == nil)
+            #expect(badEmbeddedDecrypted.embeddedMessageID == nil)
+        }
 
         // Late push carrying a different outer gift-wrap ID is suppressed once main app records canonical rumorID.
         let suiteName = "nse-canonical-seen-\(UUID().uuidString)"
@@ -2535,10 +2733,23 @@ struct NotificationServiceProcessorTests {
         )
         PushNotificationExtensionBridge.recordSeenEventIDs([expectedCanonical.id], in: defaults)
 
+        let rewrappedOmitted = try makeCustomNIP17GiftWrap(
+            rumorDict: [
+                "pubkey": sender.publicKeyHex,
+                "created_at": nowUnix,
+                "kind": 14,
+                "tags": tags,
+                "content": rawContent
+            ],
+            sender: sender,
+            recipient: recipient
+        )
+        #expect(rewrappedOmitted.id != omittedWrap.id)
+
         let latePush = UNMutableNotificationContent()
         latePush.userInfo = [
-            "event_id": malformedWrap.id,
-            "gw": ["p": malformedWrap.pubkey, "c": malformedWrap.content]
+            "event_id": rewrappedOmitted.id,
+            "gw": ["p": rewrappedOmitted.pubkey, "c": rewrappedOmitted.content]
         ]
         _ = NotificationServiceProcessor.process(
             content: latePush,
