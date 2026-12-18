@@ -8,7 +8,6 @@
 
 import CoreBluetooth
 import SwiftUI
-import Tor
 
 /// Transient Tor bootstrap or recovery state surfaced as a subtle,
 /// self-dismissing banner on internet-dependent screens rather than
@@ -96,7 +95,8 @@ enum ConnectivityBannerAction: Equatable {
 /// panic wipes, or transient Tor reconnect progress.
 struct ConnectivityStatusBanner: View {
     let issue: ConnectivityIssue
-    var onRetryTor: () -> Void = { TorManager.shared.retryBootstrap() }
+    var onRetryTor: (() -> Void)? = nil
+    @Environment(AppChromeModel.self) private var appChromeModel: AppChromeModel?
     @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette
 
@@ -158,37 +158,32 @@ struct ConnectivityStatusBanner: View {
         }
     }
 
-    /// Bluetooth problems deep-link to where the fix actually lives —
-    /// powered-off goes to the radio controls, denied to the privacy
-    /// permission pane. A Tor stall lets the user retry bootstrap in place.
-    private var bannerAction: ConnectivityBannerAction {
-        ConnectivityBannerAction.resolve(for: issue)
-    }
-
     var body: some View {
+        let action = ConnectivityBannerAction.resolve(for: issue)
         Group {
-            switch bannerAction {
+            switch action {
             case .openSettings(let destination):
                 Button(action: { destination.open() }) {
-                    label
+                    label(isInteractive: true, showsRetry: false)
                 }
                 .buttonStyle(.plain)
             case .retryTor:
-                Button(action: onRetryTor) {
-                    label
+                Button(action: { (onRetryTor ?? { appChromeModel?.retryTor() })() }) {
+                    label(isInteractive: true, showsRetry: true)
                 }
                 .buttonStyle(.plain)
             case .none:
-                label
+                label(isInteractive: false, showsRetry: false)
             }
         }
     }
 
-    private var label: some View {
+    private func label(isInteractive: Bool, showsRetry: Bool) -> some View {
         HStack(alignment: issue.isTransient ? .center : .firstTextBaseline, spacing: 6) {
             if let iconName {
                 Image(systemName: iconName)
                     .bitchatFont(size: 11, weight: .semibold)
+                    .accessibilityHidden(true)
             } else {
                 ProgressView()
                     .controlSize(.mini)
@@ -199,11 +194,12 @@ struct ConnectivityStatusBanner: View {
             Text(message)
                 .bitchatFont(size: 11)
                 .fixedSize(horizontal: false, vertical: true)
-            if bannerAction == .retryTor {
+            if showsRetry {
                 Spacer(minLength: 6)
                 HStack(spacing: 3) {
                     Image(systemName: "arrow.clockwise")
                         .bitchatFont(size: 10, weight: .semibold)
+                        .accessibilityHidden(true)
                     Text(
                         String(
                             localized: "location_notes.action.retry",
@@ -220,6 +216,10 @@ struct ConnectivityStatusBanner: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
+        #if os(iOS)
+        .frame(minHeight: isInteractive ? 44 : nil)
+        #endif
+        .contentShape(Rectangle())
         .background {
             if issue.isTransient {
                 if theme.usesGlassChrome {

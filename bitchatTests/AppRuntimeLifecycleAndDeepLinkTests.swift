@@ -858,6 +858,61 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         #expect(runtime.publicChatModel.landingRequestToken == initialPublicToken + 2)
     }
 
+    @Test("Banner retryTor routes through AppRuntimeDependencies, reconnects relays on ready, and clears stale banner when gate is closed")
+    func appChromeRetryTorRoutesThroughRuntimeAndClearsStaleBlockedBanner() async throws {
+        let suiteName = "runtime-tor-retry-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let events = Box<[String]>([])
+        let activationAllowed = Box(true)
+        let activationSubject = PassthroughSubject<Bool, Never>()
+        let readyGate = WakeAsyncGate()
+
+        var deps = makeDeps(locationManager: makeLocationManager(), torEnforced: true, userTorEnabled: true, torAutoStartAllowed: true)
+        deps.activationAllowedPublisher = { activationSubject.eraseToAnyPublisher() }
+        deps.activationAllowed = { activationAllowed.withLock { $0 } }
+        deps.torRetryBootstrap = { events.withLock { $0.append("torRetryBootstrap") } }
+        deps.prefetchGeoRelays = { events.withLock { $0.append("prefetchGeoRelays") } }
+        deps.resetAllNostrConnections = { events.withLock { $0.append("resetAllNostrConnections") } }
+        deps.torAwaitReady = { _ in
+            await readyGate.wait()
+            return true
+        }
+
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps,
+            transport: MockTransport(),
+            userDefaults: defaults
+        )
+        events.withLock { $0.removeAll() }
+
+        // 1. Active gate: tapping Retry via AppChromeModel triggers injected retry + post-ready recovery.
+        runtime.chatViewModel.torBlocked = true
+        runtime.appChromeModel.retryTor()
+        #expect(events.withLock { $0 } == ["torRetryBootstrap"])
+
+        await readyGate.open()
+        let recovered = await TestHelpers.waitUntil({
+            let log = events.withLock { $0 }
+            return log.contains("prefetchGeoRelays") && log.contains("resetAllNostrConnections")
+        })
+        #expect(recovered)
+
+        // 2. Closing activation gate clears `torBlocked` and prevents dead-button retries.
+        runtime.chatViewModel.torBlocked = true
+        activationAllowed.withLock { $0 = false }
+        activationSubject.send(false)
+        let cleared = await TestHelpers.waitUntil({ !runtime.chatViewModel.torBlocked && !runtime.appChromeModel.torBlocked })
+        #expect(cleared)
+
+        let countBeforeClosedTap = events.withLock { $0.count }
+        runtime.appChromeModel.retryTor()
+        #expect(events.withLock { $0.count } == countBeforeClosedTap)
+    }
+
     #if os(macOS)
     @Test("handleMacDidBecomeActiveNotification prunes expired private messages before marking visible messages as read and guards on networkActivationAllowed")
     func macActivationPrunesExpiredPrivateMessagesBeforeMarkingRead() async {
