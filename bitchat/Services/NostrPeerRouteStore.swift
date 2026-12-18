@@ -42,8 +42,8 @@ final class NostrPeerRouteStore: ObservableObject {
     private var protectedDataChanges: AnyCancellable?
     private var retryAfterLoad = false
     private var cachedKey: SymmetricKey?
-    private var loadUnavailable = false
-    private var isInitialLoadPending = false
+    @Published private var loadUnavailable = false
+    @Published private var isInitialLoadPending = false
     private var needsPersistAfterLoad = false
     private var removedFingerprintsDuringLoad: Set<String> = []
     private var lifecycleGeneration: UInt64 = 0
