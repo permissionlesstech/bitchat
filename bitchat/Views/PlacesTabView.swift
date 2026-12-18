@@ -22,6 +22,63 @@ enum PlacesTabSplitPolicy {
     ) -> Bool {
         !((isSplitLayout || hasSplitLayout) && !hasActiveLocationChannel)
     }
+
+    static func directoryBannerIssues(
+        for mode: PlacesTabMode,
+        panicWipeBlocked: Bool,
+        torBlocked: Bool,
+        torTransientStatus: TorTransientStatus?
+    ) -> [ConnectivityIssue] {
+        _ = mode
+        var issues: [ConnectivityIssue] = []
+        if panicWipeBlocked {
+            issues.append(.panicWipeBlocked)
+        }
+        if let torIssue = ConnectivityIssue.resolveTorOnly(
+            torBlocked: torBlocked,
+            torTransientStatus: torTransientStatus
+        ) {
+            issues.append(torIssue)
+        }
+        return issues
+    }
+
+    static func directoryTopContentInset(
+        usesVerticalChromeRail: Bool,
+        usesGlassChrome: Bool,
+        measuredTopChromeHeight: CGFloat?,
+        fallbackTopInset: CGFloat
+    ) -> CGFloat {
+        guard !usesVerticalChromeRail, usesGlassChrome else { return 0 }
+        return measuredTopChromeHeight ?? fallbackTopInset
+    }
+}
+
+struct PlacesDirectoryBannersView: View {
+    let mode: PlacesTabMode
+    let panicWipeBlocked: Bool
+    let torBlocked: Bool
+    let torTransientStatus: TorTransientStatus?
+
+    var body: some View {
+        let issues = PlacesTabSplitPolicy.directoryBannerIssues(
+            for: mode,
+            panicWipeBlocked: panicWipeBlocked,
+            torBlocked: torBlocked,
+            torTransientStatus: torTransientStatus
+        )
+        let torIssue = issues.first { $0 != .panicWipeBlocked }
+        VStack(spacing: 0) {
+            if issues.contains(.panicWipeBlocked) {
+                ConnectivityStatusBanner(issue: .panicWipeBlocked)
+            }
+            if let torIssue {
+                ConnectivityStatusBanner(issue: torIssue)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds), value: torIssue)
+    }
 }
 
 struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
@@ -67,7 +124,17 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
     @State private var internalTabMode: PlacesTabMode = .explore
     @State private var internalShowPublicProfileSheet = false
     @State private var holdsLiveRefresh = false
+    @State private var measuredDirectoryTopChromeHeight: CGFloat?
     private let profileStore = NostrProfileStore.shared
+
+    private var directoryOverlayTopInset: CGFloat {
+        PlacesTabSplitPolicy.directoryTopContentInset(
+            usesVerticalChromeRail: usesVerticalChromeRail,
+            usesGlassChrome: theme.usesGlassChrome,
+            measuredTopChromeHeight: measuredDirectoryTopChromeHeight,
+            fallbackTopInset: floatingTopInset
+        )
+    }
 
     private var tabMode: PlacesTabMode {
         externalTabMode?.wrappedValue ?? internalTabMode
@@ -213,11 +280,18 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
             appChromeModel.requestPanicWipe()
         }
 
+        let banners = PlacesDirectoryBannersView(
+            mode: tabMode,
+            panicWipeBlocked: appChromeModel.panicWipeBlocked,
+            torBlocked: appChromeModel.torBlocked,
+            torTransientStatus: appChromeModel.torTransientStatus
+        )
+
         let scrollBody = Group {
             if tabMode == .feed {
                 HomeFeedView(
                     senderNickname: appChromeModel.nickname,
-                    topContentInset: usesVerticalChromeRail ? 0 : floatingTopInset,
+                    topContentInset: directoryOverlayTopInset,
                     usesOverlayChrome: !usesVerticalChromeRail && theme.usesGlassChrome,
                     onSelectPlace: { gh, title in
                         let level = GeohashCoverage.level(forLength: gh.count)
@@ -237,19 +311,7 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                 )
             } else {
                 ScrollView {
-                    let torIssue = ConnectivityIssue.resolveTorOnly(
-                        torBlocked: appChromeModel.torBlocked,
-                        torTransientStatus: appChromeModel.torTransientStatus
-                    )
                     VStack(alignment: .leading, spacing: 20) {
-                        if appChromeModel.panicWipeBlocked {
-                            ConnectivityStatusBanner(issue: .panicWipeBlocked)
-                        }
-                        if let torIssue {
-                            ConnectivityStatusBanner(issue: torIssue)
-                                .transition(.opacity)
-                        }
-
                         locationPermissionCard
                         nearbyPlacesSection
 
@@ -265,7 +327,6 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
 
                         teleportSection
                     }
-                    .animation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds), value: torIssue)
                     .padding(16)
                 }
                 .scrollDismissesKeyboard(.interactively)
@@ -276,22 +337,36 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
             if usesVerticalChromeRail {
                 VStack(spacing: 0) {
                     railTitleHeader
+                    banners
                     scrollBody
                         .hideTopScrollEdgeEffect()
                 }
             } else if theme.usesGlassChrome {
-                if tabMode == .feed {
-                    scrollBody
-                        .overlay(alignment: .top) { topBar }
-                } else {
-                    scrollBody
-                        .contentMargins(.top, floatingTopInset, for: .scrollContent)
-                        .contentMargins(.top, floatingTopInset, for: .scrollIndicators)
-                        .overlay(alignment: .top) { topBar }
+                Group {
+                    if tabMode == .feed {
+                        scrollBody
+                    } else {
+                        scrollBody
+                            .contentMargins(.top, directoryOverlayTopInset, for: .scrollContent)
+                            .contentMargins(.top, directoryOverlayTopInset, for: .scrollIndicators)
+                    }
+                }
+                .overlay(alignment: .top) {
+                    VStack(spacing: 0) {
+                        topBar
+                        banners
+                    }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                        let current = measuredDirectoryTopChromeHeight ?? floatingTopInset
+                        if abs(current - height) > 0.5 {
+                            measuredDirectoryTopChromeHeight = height
+                        }
+                    }
                 }
             } else {
                 VStack(spacing: 0) {
                     topBar
+                    banners
                     scrollBody
                 }
             }
