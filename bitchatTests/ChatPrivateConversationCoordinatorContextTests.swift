@@ -1896,6 +1896,31 @@ struct ChatPrivateConversationCoordinatorContextTests {
         #expect(context.privateChats[convKey]?.first?.sender == "bob")
     }
 
+    @Test(arguments: ["[FAVORITED] looks awesome", "[UNFAVORITED] is a label", "  [FAVORITED]ish\n"]) @MainActor
+    func favoriteMarkerProseStaysChatTextAcrossPushReplayAndMesh(_ body: String) throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let peer = PeerID(hexData: Data(repeating: 0xEE, count: 32))
+        let sender = String(repeating: "d", count: 64)
+        let now = Date()
+
+        let handoff = coordinator.ingestPushDecryptedBitChatMessage(
+            messageID: "prose", content: body, senderPubkey: sender, convKey: peer, messageTimestamp: now
+        )
+        #expect(handoff.didInsert)
+        coordinator.handlePrivateMessage(
+            try privateMessagePayload(id: "prose", content: body),
+            senderPubkey: sender, convKey: peer, id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: now
+        )
+        #expect(context.privateChats[peer]?.map(\.content) == [body])
+        #expect(context.geoDeliveryAcks.map(\.messageID) == ["prose"])
+
+        coordinator.handlePrivateMessage(makeIncomingMessage(id: "mesh-prose", content: body, senderPeerID: peer))
+        #expect(context.privateChats[peer]?.map(\.id) == ["prose", "mesh-prose"])
+        #expect(context.peerFavoritedUsUpdates.isEmpty)
+    }
+
     /// Over Nostr, [FAVORITED] markers arrive as embedded PMs on the convKey
     /// path; they must update the relationship, not render as chat text.
     @Test @MainActor
