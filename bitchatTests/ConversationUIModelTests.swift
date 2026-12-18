@@ -568,4 +568,52 @@ struct ConversationUIModelTests {
         #expect(uiModel.showsDeliveryStatus(for: ownMessage, status: .failed(reason: "failed")))
         #expect(!uiModel.showsDeliveryStatus(for: incomingMessage, status: .failed(reason: "failed")))
     }
+
+    @Test @MainActor
+    func canSendVoiceInCurrentContext_tracksActiveGroupMembershipAndGroupStoreUpdates() async throws {
+        let (viewModel, _) = makeChatViewModel(nickname: "alice")
+        let inactiveGroupPeer = PeerID(groupID: Data(repeating: 0x91, count: BitchatGroup.groupIDLength))
+
+        // Selecting an inactive group before creating ConversationUIModel initializes voice off.
+        viewModel.startPrivateChat(with: inactiveGroupPeer)
+        let uiModel = makeUIModel(for: viewModel)
+        #expect(!uiModel.canSendMediaInCurrentContext)
+        #expect(!uiModel.canSendVoiceInCurrentContext)
+
+        // Creating and selecting an active group enables voice PTT while keeping image transfer off.
+        let meMember = GroupMember(
+            fingerprint: viewModel.myNoiseFingerprint(),
+            signingKey: viewModel.mySigningPublicKey(),
+            nickname: viewModel.nickname
+        )
+        let activeGroup = try #require(viewModel.groupStore.createGroup(named: "VoiceCrew", creator: meMember))
+        let groupKey = try #require(viewModel.groupStore.key(forGroupID: activeGroup.groupID))
+        viewModel.startPrivateChat(with: activeGroup.peerID)
+
+        #expect(await TestHelpers.waitUntil(
+            { uiModel.canSendVoiceInCurrentContext && !uiModel.canSendMediaInCurrentContext },
+            timeout: TestConstants.settleTimeout
+        ))
+
+        // Removing the group from GroupStore while the thread remains selected disables voice PTT.
+        viewModel.groupStore.removeGroup(withID: activeGroup.groupID)
+        #expect(await TestHelpers.waitUntil(
+            { !uiModel.canSendVoiceInCurrentContext && !uiModel.canSendMediaInCurrentContext },
+            timeout: TestConstants.settleTimeout
+        ))
+
+        // Re-joining at a newer epoch restores active membership and re-enables voice PTT.
+        let rejoinedGroup = BitchatGroup(
+            groupID: activeGroup.groupID,
+            name: activeGroup.name,
+            epoch: activeGroup.epoch + 1,
+            members: activeGroup.members,
+            creatorFingerprint: activeGroup.creatorFingerprint
+        )
+        #expect(viewModel.groupStore.upsert(rejoinedGroup, key: groupKey))
+        #expect(await TestHelpers.waitUntil(
+            { uiModel.canSendVoiceInCurrentContext && !uiModel.canSendMediaInCurrentContext },
+            timeout: TestConstants.settleTimeout
+        ))
+    }
 }
