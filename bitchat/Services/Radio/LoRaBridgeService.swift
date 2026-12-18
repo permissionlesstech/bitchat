@@ -70,32 +70,46 @@ enum LoRaRelayPolicy {
     static let maxBridgedInboundTTL: UInt8 = 3
 
     /// Determines whether `packet` is eligible to cross a slow sub-GHz LoRa
-    /// link and assigns its queue priority. Returns `nil` for ineligible types
-    /// (voice, media, fragments, sync, announces, handshakes, pings).
+    /// link and assigns its queue priority. Checks TTL and packet type BEFORE
+    /// encoding/compressing so ineligible types (fragments, file transfers,
+    /// voice, announces, handshakes, pings, sync) never pay `BinaryProtocol.encode`.
     static func admissionPriority(for packet: BitchatPacket) -> LoRaTrafficPriority? {
-        guard packet.ttl > 0 else { return nil }
-        guard let rawBytes = packet.toBinaryData(padding: false),
-              !rawBytes.isEmpty,
-              rawBytes.count <= LoRaChunkFrame.maxEncodedPacketBytes else {
-            return nil
-        }
+        admittedPacket(for: packet)?.priority
+    }
 
+    /// Evaluates eligibility and returns both the assigned priority and the
+    /// unpadded wire encoding so callers avoid re-encoding the packet.
+    static func admittedPacket(for packet: BitchatPacket) -> (priority: LoRaTrafficPriority, rawBytes: Data)? {
+        guard packet.ttl > 0 else { return nil }
         guard let type = MessageType(rawValue: packet.type) else { return nil }
+        let priority: LoRaTrafficPriority
+        let maxEncodedBytes: Int
         switch type {
         case .groupMessage:
-            return rawBytes.count <= maxGroupPayloadBytes ? .critical : nil
+            priority = .critical
+            maxEncodedBytes = min(maxGroupPayloadBytes, LoRaChunkFrame.maxEncodedPacketBytes)
         case .courierEnvelope:
-            return rawBytes.count <= maxCourierPayloadBytes ? .high : nil
+            priority = .high
+            maxEncodedBytes = min(maxCourierPayloadBytes, LoRaChunkFrame.maxEncodedPacketBytes)
         case .noiseEncrypted:
             // Compact encrypted text/receipts only; reject padded media chunks.
-            return rawBytes.count <= maxCompactMessageBytes ? .high : nil
+            priority = .high
+            maxEncodedBytes = min(maxCompactMessageBytes, LoRaChunkFrame.maxEncodedPacketBytes)
         case .message, .boardPost:
-            return rawBytes.count <= maxCompactMessageBytes ? .normal : nil
+            priority = .normal
+            maxEncodedBytes = min(maxCompactMessageBytes, LoRaChunkFrame.maxEncodedPacketBytes)
         case .announce, .announceV2, .leave, .requestSync, .noiseHandshake,
              .fragment, .fileTransfer, .prekeyBundle, .ping, .pong,
              .nostrCarrier, .voiceFrame:
             return nil
         }
+
+        guard let rawBytes = packet.toBinaryData(padding: false),
+              !rawBytes.isEmpty,
+              rawBytes.count <= maxEncodedBytes else {
+            return nil
+        }
+        return (priority, rawBytes)
     }
 }
 
@@ -829,17 +843,20 @@ final class LoRaBridgeService: ObservableObject {
     @discardableResult
     func enqueueForLoRaBridge(_ packet: BitchatPacket) -> Bool {
         guard isEnabled, connectionState.isConnected else { return false }
-        guard let priority = LoRaRelayPolicy.admissionPriority(for: packet) else {
+        guard let admitted = LoRaRelayPolicy.admittedPacket(for: packet) else {
             return false
         }
-        guard let frames = LoRaFrameCodec.encodePacket(packet, preset: regionPreset),
-              let firstFrame = frames.first else {
-            return false
-        }
-
-        let packetID = firstFrame.packetID
+        let packetID = LoRaFrameCodec.stablePacketID(for: packet)
         // Loop prevention: never re-transmit a packet we already bridged in or out.
         guard !seenPacketIDSet.contains(packetID) else { return false }
+        guard let frames = LoRaFrameCodec.encodeRawPayload(
+            admitted.rawBytes,
+            maxAirFrameBytes: regionPreset.maxAirFrameBytes,
+            packetIDOverride: packetID
+        ), !frames.isEmpty else {
+            return false
+        }
+        let priority = admitted.priority
         recordSeenPacketID(packetID)
 
         let entry = OutboundQueueEntry(

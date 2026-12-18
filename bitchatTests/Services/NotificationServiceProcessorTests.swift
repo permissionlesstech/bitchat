@@ -765,18 +765,19 @@ struct NotificationServiceProcessorTests {
         defer { defaults.removePersistentDomain(forName: suiteName) }
         defaults.set(false, forKey: NotificationServiceProcessor.hidePreviewsKey)
 
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+
         // 1. Missing/undecryptable `gw` with hidePreviews == false must still replace forged threadIdentifier
         let forged = UNMutableNotificationContent()
         forged.title = "Spoofed"
         forged.body = "Phishing"
         forged.threadIdentifier = "private-victim-thread"
-        NotificationServiceProcessor.process(content: forged, sharedDefaults: defaults, recipientPrivateKey: nil)
+        NotificationServiceProcessor.process(content: forged, sharedDefaults: defaults, recipientPrivateKey: recipient.privateKey)
         #expect(forged.threadIdentifier == NotificationServiceProcessor.genericPrivateThreadID)
         #expect(forged.title == NotificationServiceProcessor.fallbackTitle)
 
         // 2. Valid authenticated >16 KiB DM from a blocked sender must still be silenced (not fall back to audible alert)
-        let sender = try NostrIdentity.generate()
-        let recipient = try NostrIdentity.generate()
         defaults.set([sender.publicKeyHex], forKey: NotificationServiceProcessor.blockedPubkeysKey)
 
         let oversizedText = String(repeating: "A", count: 20_000)

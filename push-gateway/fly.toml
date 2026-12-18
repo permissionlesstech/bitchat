@@ -29,7 +29,7 @@ primary_region = "sjc"
   PUSH_DATA_PATH = "/data/registrations.json"
   PUSH_TTL_DAYS = "30"
   PUBLIC_ORIGINS = "https://bitchat-push.fly.dev"
-  CLUSTER_SYNC_INTERVAL_SECONDS = "15"
+  CLUSTER_SYNC_INTERVAL_SECONDS = "60"
   # Enable only after `fly secrets set CLUSTER_SECRET=...`. Until then the
   # cluster secret still comes from the APNs .p8 key.
   # REQUIRE_EXPLICIT_CLUSTER_SECRET = "1"
@@ -53,6 +53,8 @@ primary_region = "sjc"
     method = "GET"
     path = "/health"
 
+swap_size_mb = 256
+
 [[vm]]
   size = "shared-cpu-1x"
-  memory = "256mb"
+  memory = "512mb"

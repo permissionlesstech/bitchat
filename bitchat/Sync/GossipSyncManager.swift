@@ -179,6 +179,7 @@ final class GossipSyncManager: @unchecked Sendable {
     // sender while the owner is away.
     private var latestPrekeyBundleByPeer: [PeerID: StoredEntry] = [:]
     private var archiveDirty = false
+    private var isStopped = false
 
     // Timer
     private var periodicTimer: DispatchSourceTimer?
@@ -227,8 +228,21 @@ final class GossipSyncManager: @unchecked Sendable {
         }
     }
 
+    deinit {
+        periodicTimer?.cancel()
+        periodicTimer = nil
+    }
+
     func start() {
-        stop()
+        queue.async { [weak self] in
+            self?.startLocked()
+        }
+    }
+
+    private func startLocked() {
+        periodicTimer?.cancel()
+        periodicTimer = nil
+        isStopped = false
         let timer = DispatchSource.makeTimerSource(queue: queue)
         let interval = max(0.1, config.maintenanceIntervalSeconds)
         // Generous leeway on long maintenance cadences lets the OS coalesce CPU wakeups.
@@ -242,12 +256,37 @@ final class GossipSyncManager: @unchecked Sendable {
     }
 
     func stop() {
-        periodicTimer?.cancel(); periodicTimer = nil
+        queue.async { [weak self] in
+            self?.stopLocked()
+        }
+    }
+
+    private func stopLocked() {
+        isStopped = true
+        periodicTimer?.cancel()
+        periodicTimer = nil
+    }
+
+    /// Synchronously stops periodic maintenance, drains in-flight sync-queue work,
+    /// clears retained gossip buffers, and wipes the persisted public-message archive
+    /// so no pending `persistNow()` or maintenance pass can recreate it after panic.
+    func stopAndWipeSynchronously() {
+        queue.sync {
+            stopLocked()
+            messages.remove { _ in true }
+            fragments.remove { _ in true }
+            fileTransfers.remove { _ in true }
+            groupMessages.remove { _ in true }
+            latestAnnouncementByPeer.removeAll()
+            latestPrekeyBundleByPeer.removeAll()
+            archiveDirty = false
+            archive?.wipe()
+        }
     }
 
     func scheduleInitialSyncToPeer(_ peerID: PeerID, delaySeconds: TimeInterval = 5.0) {
         queue.asyncAfter(deadline: .now() + delaySeconds) { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, !self.isStopped else { return }
 
             var coreTypes: SyncTypeFlags = .publicMessages
             if self.config.groupMessageCapacity > 0 {
@@ -378,7 +417,7 @@ final class GossipSyncManager: @unchecked Sendable {
     }
 
     private func _onPublicPacketSeen(_ packet: BitchatPacket) {
-        guard let messageType = MessageType(rawValue: packet.type) else { return }
+        guard !isStopped, let messageType = MessageType(rawValue: packet.type) else { return }
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
 
         if messageType == .announce {
@@ -675,7 +714,6 @@ final class GossipSyncManager: @unchecked Sendable {
         candidates.sort { $0.timestamp > $1.timestamp }
 
         let p = GCSFilter.deriveP(targetFpr: config.gcsTargetFpr)
-        let nMax = GCSFilter.estimateMaxElements(sizeBytes: config.gcsMaxBytes, p: p)
         let cap: Int
         if types == .fragment {
             cap = max(1, config.fragmentCapacity)
@@ -688,7 +726,24 @@ final class GossipSyncManager: @unchecked Sendable {
         } else {
             cap = max(1, config.seenCapacity)
         }
-        let takeN = min(candidates.count, min(nMax, cap))
+        var effectiveMaxBytes = config.gcsMaxBytes
+        var nMax = GCSFilter.estimateMaxElements(sizeBytes: effectiveMaxBytes, p: p)
+        // Fragments from one media packet all share `packet.timestamp`. If the
+        // GCS coverage boundary would split an equal-timestamp fragment stream,
+        // omitted fragments share `sinceTimestamp` and get re-sent every round
+        // even between synchronized peers. Expand the fragment filter budget
+        // within RequestSyncPacket's 1024-byte decoder cap so equal-timestamp
+        // streams stay intact.
+        if types.contains(.fragment),
+           nMax > 0,
+           candidates.count > nMax,
+           candidates[nMax - 1].timestamp == candidates[nMax].timestamp {
+            let targetCount = min(candidates.count, cap)
+            let neededBytes = (targetCount * (p + 2) + 7) / 8 + 16
+            effectiveMaxBytes = min(1024, max(effectiveMaxBytes, neededBytes))
+            nMax = GCSFilter.estimateMaxElements(sizeBytes: effectiveMaxBytes, p: p)
+        }
+        var takeN = min(candidates.count, min(nMax, cap))
         if takeN <= 0 {
             let req = RequestSyncPacket(p: p, m: 1, data: Data(), types: types, fragmentIdFilter: fragmentIdFilter)
             return req.encode()
@@ -698,7 +753,25 @@ final class GossipSyncManager: @unchecked Sendable {
         for i in 0..<takeN {
             hashes.append(candidates[i].hash64)
         }
-        let params = GCSFilter.buildFilter(precomputedHashes: hashes, maxBytes: config.gcsMaxBytes, targetFpr: config.gcsTargetFpr)
+        var params = GCSFilter.buildFilter(precomputedHashes: hashes, maxBytes: effectiveMaxBytes, targetFpr: config.gcsTargetFpr)
+        // If encoder tail-trimming landed on an equal-timestamp fragment split
+        // and we still have headroom below the 1024-byte wire cap, retry once
+        // with the full wire budget.
+        if types.contains(.fragment),
+           effectiveMaxBytes < 1024,
+           params.includedCount > 0,
+           params.includedCount < candidates.count,
+           candidates[params.includedCount - 1].timestamp == candidates[params.includedCount].timestamp {
+            effectiveMaxBytes = 1024
+            nMax = GCSFilter.estimateMaxElements(sizeBytes: effectiveMaxBytes, p: p)
+            takeN = min(candidates.count, min(nMax, cap))
+            hashes.removeAll(keepingCapacity: true)
+            hashes.reserveCapacity(takeN)
+            for i in 0..<takeN {
+                hashes.append(candidates[i].hash64)
+            }
+            params = GCSFilter.buildFilter(precomputedHashes: hashes, maxBytes: effectiveMaxBytes, targetFpr: config.gcsTargetFpr)
+        }
         // When the filter can't cover every candidate — either the store
         // exceeds `takeN` or the encoder trimmed the tail to fit the byte
         // budget — tell the responder how far back the filter actually
@@ -765,7 +838,7 @@ final class GossipSyncManager: @unchecked Sendable {
     /// Group packets that an older build archived are dropped and purged:
     /// they can hold Crew Radar coordinates, which must not outlive RAM.
     private func restoreArchivedMessages() {
-        guard let archive else { return }
+        guard !isStopped, let archive else { return }
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
         let publicCapacity = max(1, config.seenCapacity)
         var keptPublic: [(idHex: String, hash64: UInt64, packet: BitchatPacket)] = []
@@ -803,7 +876,7 @@ final class GossipSyncManager: @unchecked Sendable {
     }
 
     private func persistArchiveIfDirty() {
-        guard archiveDirty, let archive else { return }
+        guard !isStopped, archiveDirty, let archive else { return }
         archiveDirty = false
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
         let packets = messages.allPackets { isPacketFresh($0, nowMs: nowMs) }
@@ -833,6 +906,7 @@ final class GossipSyncManager: @unchecked Sendable {
     }
 
     private func performPeriodicMaintenance(now: Date = Date()) {
+        guard !isStopped else { return }
         let nowMs = UInt64(now.timeIntervalSince1970 * 1000)
         cleanupExpiredMessages(nowMs: nowMs)
         cleanupStaleAnnouncementsIfNeeded(now: now)
@@ -876,8 +950,23 @@ final class GossipSyncManager: @unchecked Sendable {
             entry.packet.timestamp < cutoff ? peerID : nil
         }
         guard !stalePeerIDs.isEmpty else { return }
+        var staleSenderData = Set<Data>()
+        var staleFallbackPeers = Set<PeerID>()
+        staleSenderData.reserveCapacity(stalePeerIDs.count)
         for peerKey in stalePeerIDs {
-            expireStalePresence(for: peerKey)
+            _ = latestAnnouncementByPeer.removeValue(forKey: peerKey)
+            if let routingData = peerKey.routingData {
+                staleSenderData.insert(routingData)
+            } else {
+                staleFallbackPeers.insert(peerKey)
+            }
+        }
+        fragments.remove { packet in
+            if staleSenderData.contains(packet.senderID) {
+                return true
+            }
+            guard !staleFallbackPeers.isEmpty else { return false }
+            return staleFallbackPeers.contains(PeerID(hexData: packet.senderID))
         }
     }
 

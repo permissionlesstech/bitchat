@@ -273,6 +273,27 @@ final class Conversation: ObservableObject, Identifiable {
         return .appended(trimmedMessageIDs: result.trimmedMessageIDs)
     }
 
+    /// Rewrites `senderPeerID` from `sourcePeerID` to `destinationPeerID` in
+    /// one pass (single `@Published` emission) during alias consolidation.
+    /// Returns the ID of the last rewritten message, or `nil` if none matched.
+    fileprivate func rewriteSenderPeerID(from sourcePeerID: PeerID, to destinationPeerID: PeerID) -> String? {
+        guard sourcePeerID != destinationPeerID else { return nil }
+        var rewrittenIndices: [Int] = []
+        for idx in messages.indices where messages[idx].senderPeerID == sourcePeerID {
+            rewrittenIndices.append(idx)
+        }
+        guard !rewrittenIndices.isEmpty else { return nil }
+        var updated = messages
+        var lastID: String?
+        for idx in rewrittenIndices {
+            let rewritten = updated[idx].withSenderPeerID(destinationPeerID)
+            updated[idx] = rewritten
+            lastID = rewritten.id
+        }
+        messages = updated
+        return lastID
+    }
+
     /// Applies a delivery status keyed by message ID, honoring the
     /// no-downgrade rule (the SOLE enforcement point — every delivery
     /// update flows through the store): equal statuses are skipped, and
@@ -655,6 +676,16 @@ final class ConversationStore: ObservableObject {
         case .updated:
             changes.send(.updated(id, messageID: message.id))
         }
+    }
+
+    /// Rewrites every message in `id` whose `senderPeerID == sourcePeerID` to
+    /// `destinationPeerID` in a single array mutation and single change event.
+    func rewriteSenderPeerID(from sourcePeerID: PeerID, to destinationPeerID: PeerID, in id: ConversationID) {
+        guard let conversation = conversationsByID[id],
+              let lastRewrittenID = conversation.rewriteSenderPeerID(from: sourcePeerID, to: destinationPeerID) else {
+            return
+        }
+        changes.send(.updated(id, messageID: lastRewrittenID))
     }
 
     /// Applies a delivery status keyed by message ID. Returns `false` when
@@ -1220,16 +1251,6 @@ extension ConversationStore {
         var messageIDs = Set<String>()
         for (id, conversation) in conversationsByID {
             guard case .direct(let handle) = id, !handle.routingPeerID.isGeoDM else { continue }
-            messageIDs.formUnion(conversation.messageIDs)
-        }
-        return messageIDs
-    }
-
-    /// All message IDs across every direct conversation (mesh, Noise-key, and `nostr_` threads).
-    func allDirectMessageIDs() -> Set<String> {
-        var messageIDs = Set<String>()
-        for (id, conversation) in conversationsByID {
-            guard case .direct = id else { continue }
             messageIDs.formUnion(conversation.messageIDs)
         }
         return messageIDs

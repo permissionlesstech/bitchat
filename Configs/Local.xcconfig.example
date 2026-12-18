@@ -7,3 +7,11 @@ PRODUCT_BUNDLE_IDENTIFIER = chat.bitchat.$(DEVELOPMENT_TEAM)
 // App and extensions must use an App Group and push Keychain group registered to your team.
 APP_GROUP_ID = group.chat.bitchat.$(DEVELOPMENT_TEAM)
 PUSH_KEYCHAIN_GROUP = chat.bitchat.$(DEVELOPMENT_TEAM).push
+SHARE_KEYCHAIN_GROUP = chat.bitchat.$(DEVELOPMENT_TEAM).share
+
+// com.apple.developer.usernotifications.filtering is an Apple-managed capability
+// granted specifically to chat.bitchat.NotificationServiceExtension. Local builds
+// use a non-filtering entitlements file and passive suppression fallback unless
+// your team has also been granted the capability.
+NSE_CODE_SIGN_ENTITLEMENTS = bitchatNotificationServiceExtension/bitchatNotificationServiceExtension-Local.entitlements
+NSE_NOTIFICATION_FILTERING_ENTITLED = NO
