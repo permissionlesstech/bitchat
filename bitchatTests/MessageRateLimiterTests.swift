@@ -96,7 +96,7 @@ struct MessageRateLimiterTests {
             _ = limiter.allow(
                 senderKey: "sender-\(index)",
                 contentKey: "content-\(index)",
-                now: now.advanced(by: .seconds(TimeInterval(index)))
+                now: now.advanced(by: .seconds(index))
             )
         }
 
@@ -104,6 +104,9 @@ struct MessageRateLimiterTests {
         #expect(limiter.bucketCountsForTesting.content == maxEntries)
     }
 
+    // `ContinuousClock` does not step back in production. This test keeps a
+    // bucket stamped after `now` from counting as idle: that rule would
+    // evict every live bucket in one pass.
     @Test func aBackwardInstantDoesNotTreatLiveBucketsAsIdle() {
         var limiter = MessageRateLimiter(
             senderCapacity: 1,
@@ -143,6 +146,31 @@ struct MessageRateLimiterTests {
         #expect(limiter.bucketCountsForTesting.sender == 2)
         _ = limiter.allow(senderKey: "c", contentKey: "c", now: t0.advanced(by: .seconds(2)))
         #expect(limiter.bucketCountsForTesting.sender == 1)
+    }
+
+    @Test func refillCountsWholeSecondsOfALongerGap() {
+        var limiter = MessageRateLimiter(
+            senderCapacity: 3,
+            senderRefillPerSec: 1,
+            contentCapacity: 100,
+            contentRefillPerSec: 100,
+            maxSenderBuckets: 10,
+            maxContentBuckets: 10,
+            bucketIdleTTL: 600
+        )
+        let t0 = ContinuousClock.now
+        for index in 0..<3 {
+            let spent = limiter.allow(senderKey: "s", contentKey: "c\(index)", now: t0)
+            #expect(spent)
+        }
+        // A 2.5 s gap refills 2.5 tokens: two messages pass, the third does not.
+        let later = t0.advanced(by: .milliseconds(2_500))
+        let fourth = limiter.allow(senderKey: "s", contentKey: "c3", now: later)
+        let fifth = limiter.allow(senderKey: "s", contentKey: "c4", now: later)
+        let sixth = limiter.allow(senderKey: "s", contentKey: "c5", now: later)
+        #expect(fourth)
+        #expect(fifth)
+        #expect(!sixth)
     }
 
     @Test("Nil content key enforces sender limit without touching content buckets")
