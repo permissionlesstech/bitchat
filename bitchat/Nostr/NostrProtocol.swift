@@ -421,11 +421,14 @@ struct NostrProtocol {
         recipientPubkey: String
     ) -> Bool {
         let normalizedRecipient = recipientPubkey.lowercased()
-        let pTags = tags.filter { $0.first == "p" }
-        guard !pTags.isEmpty else { return false }
-        return pTags.allSatisfy { tag in
-            tag.count >= 2 && tag[1].lowercased() == normalizedRecipient
+        var sawPTag = false
+        for tag in tags where tag.first == "p" {
+            sawPTag = true
+            guard tag.count >= 2 && tag[1].lowercased() == normalizedRecipient else {
+                return false
+            }
         }
+        return sawPTag
     }
 
     /// Standard NIP-17 kind-14 rumor tags: allows recipient `p` tag (with optional
@@ -436,18 +439,20 @@ struct NostrProtocol {
         recipientPubkey: String,
         senderPubkey: String
     ) -> Bool {
+        if tags.isEmpty { return true }
         let normalizedRecipient = recipientPubkey.lowercased()
         let normalizedSender = senderPubkey.lowercased()
-        if tags.isEmpty { return true }
-        let pTags = tags.filter { $0.first == "p" }
-        guard !pTags.isEmpty else { return false }
-        let addressesRecipient = pTags.contains { tag in
-            tag.count >= 2 && tag[1].lowercased() == normalizedRecipient
+        let senderMatchesRecipient = normalizedSender == normalizedRecipient
+        for tag in tags where tag.first == "p" {
+            guard tag.count >= 2 else { continue }
+            if tag[1].lowercased() == normalizedRecipient {
+                return true
+            }
+            if senderMatchesRecipient && tag[1].count == 64 {
+                return true
+            }
         }
-        let isSelfCopy = normalizedSender == normalizedRecipient && pTags.contains { tag in
-            tag.count >= 2 && tag[1].count == 64
-        }
-        return addressesRecipient || isSelfCopy
+        return false
     }
 
     #if DEBUG
@@ -677,6 +682,7 @@ struct NostrProtocol {
         format: EnvelopeFormat
     ) throws -> NostrEvent {
         let plaintext: Data
+        let utf8Validated: Bool
         switch format {
         case .legacyV2:
             plaintext = try decryptRawBytes(
@@ -686,17 +692,18 @@ struct NostrProtocol {
                 recipientPubkeyHex: recipientPubkeyHex,
                 cacheKey: false // Ephemeral wrap key is single-use
             )
+            utf8Validated = false
         case .nip44v2:
-            let decrypted = try decryptNIP44(
+            plaintext = try decryptNIP44Data(
                 ciphertext: giftWrap.content,
                 senderPubkey: giftWrap.pubkey,
                 recipientPrivateKey: recipientPrivateKey,
                 recipientPubkeyHex: recipientPubkeyHex,
                 cacheKey: false // Ephemeral wrap key is single-use
             )
-            plaintext = Data(decrypted.utf8)
+            utf8Validated = true
         }
-        return try decodeInnerNostrEvent(from: plaintext)
+        return try decodeInnerNostrEvent(from: plaintext, utf8AlreadyValidated: utf8Validated)
     }
 
     private static func openSeal(
@@ -707,6 +714,7 @@ struct NostrProtocol {
         expectedCacheGeneration: UInt64
     ) throws -> NostrEvent {
         let plaintext: Data
+        let utf8Validated: Bool
         switch format {
         case .legacyV2:
             plaintext = try decryptRawBytes(
@@ -717,8 +725,9 @@ struct NostrProtocol {
                 cacheKey: true, // Static-static conversation key: cache across DMs!
                 expectedCacheGeneration: expectedCacheGeneration
             )
+            utf8Validated = false
         case .nip44v2:
-            let decrypted = try decryptNIP44(
+            plaintext = try decryptNIP44Data(
                 ciphertext: seal.content,
                 senderPubkey: seal.pubkey,
                 recipientPrivateKey: recipientPrivateKey,
@@ -726,9 +735,9 @@ struct NostrProtocol {
                 cacheKey: true, // Static-static NIP-44 conversation key: cache across DMs!
                 expectedCacheGeneration: expectedCacheGeneration
             )
-            plaintext = Data(decrypted.utf8)
+            utf8Validated = true
         }
-        return try decodeInnerNostrEvent(from: plaintext)
+        return try decodeInnerNostrEvent(from: plaintext, utf8AlreadyValidated: utf8Validated)
     }
 
     private static let innerEventDecoder = JSONDecoder()
@@ -743,28 +752,29 @@ struct NostrProtocol {
         let sig: String?
     }
 
-    private static func decodeInnerNostrEvent(from plaintext: Data) throws -> NostrEvent {
+    private static func decodeInnerNostrEvent(from plaintext: Data, utf8AlreadyValidated: Bool = false) throws -> NostrEvent {
         guard plaintext.count <= maximumPrivateEnvelopeCiphertextBytes else {
             throw NostrError.invalidCiphertext
         }
-        // Authenticate UTF-8 validity matching legacy `String(data:encoding:.utf8)` behavior.
-        guard String(data: plaintext, encoding: .utf8) != nil else {
-            throw NostrError.invalidCiphertext
+        if !utf8AlreadyValidated {
+            // Authenticate UTF-8 validity matching legacy `String(data:encoding:.utf8)` behavior.
+            guard String(data: plaintext, encoding: .utf8) != nil else {
+                throw NostrError.invalidCiphertext
+            }
         }
         guard let dto = try? innerEventDecoder.decode(InnerEventDTO.self, from: plaintext),
               NostrEvent.isWithinInboundTagLimits(dto.tags) else {
             throw NostrError.invalidEvent
         }
-        var dict: [String: Any] = [
-            "pubkey": dto.pubkey,
-            "created_at": dto.created_at,
-            "kind": dto.kind,
-            "tags": dto.tags,
-            "content": dto.content
-        ]
-        if let id = dto.id { dict["id"] = id }
-        if let sig = dto.sig { dict["sig"] = sig }
-        var event = try NostrEvent(from: dict)
+        var event = NostrEvent(
+            id: dto.id ?? "",
+            pubkey: dto.pubkey,
+            createdAt: dto.created_at,
+            kind: dto.kind,
+            tags: dto.tags,
+            content: dto.content,
+            sig: dto.sig
+        )
         // Unsigned inner kind-14 NIP-17 rumors have no Schnorr signature, so always
         // compute the canonical NIP-01 SHA-256 event ID (`[0, pubkey, created_at, kind, tags, content]`).
         // Reject non-empty claimed IDs that do not match the canonical digest, and populate
@@ -824,14 +834,14 @@ struct NostrProtocol {
         }
     }
 
-    private static func decryptNIP44(
+    private static func decryptNIP44Data(
         ciphertext: String,
         senderPubkey: String,
         recipientPrivateKey: Data,
         recipientPubkeyHex: String,
         cacheKey: Bool,
         expectedCacheGeneration: UInt64? = nil
-    ) throws -> String {
+    ) throws -> Data {
         guard ciphertext.utf8.count <= maximumPrivateEnvelopeCiphertextBytes,
               NIP44v2.isLikelyNIP44v2Payload(ciphertext),
               let senderData = Data(hexString: senderPubkey),
@@ -863,7 +873,7 @@ struct NostrProtocol {
                     peerXOnlyPublicKey: senderData
                 )
             }
-            return try NIP44v2.decrypt(payload: ciphertext, conversationKey: convKey)
+            return try NIP44v2.decryptUTF8Data(payload: ciphertext, conversationKey: convKey)
         } catch {
             throw NostrError.invalidCiphertext
         }
