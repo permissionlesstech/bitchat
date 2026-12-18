@@ -863,10 +863,13 @@ private extension ChatViewModelBootstrapper {
                 viewModel?.hasEstablishedNoiseSession(with: peerID) ?? false
             },
             peerFingerprint: { [weak viewModel] peerID in
-                viewModel?.getFingerprint(for: peerID)
+                viewModel?.noiseSessionPublicKeyData(for: peerID.toShort())?.sha256Fingerprint()
             },
-            onPeerVerifiedByUWB: { [weak viewModel] peerID in
-                viewModel?.verifyFingerprint(for: peerID)
+            onPeerVerifiedByUWB: { [weak viewModel] peerID, confirmedFingerprint in
+                viewModel?.verificationCoordinator.verifyAuthenticatedFingerprint(
+                    confirmedFingerprint,
+                    for: peerID
+                ) ?? false
             }
         )
     }

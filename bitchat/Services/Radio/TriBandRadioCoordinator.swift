@@ -37,7 +37,7 @@ final class TriBandRadioCoordinator: ObservableObject {
     private weak var transport: (any MeshTriBandTransporting)?
     private nonisolated(unsafe) var privacyObserver: NSObjectProtocol?
     private var cancellables = Set<AnyCancellable>()
-    private var onPeerVerifiedByUWB: (@MainActor (_ peerID: PeerID) -> Void)?
+    private var onPeerVerifiedByUWB: (@MainActor (_ peerID: PeerID, _ confirmedFingerprint: String) -> Bool)?
     private var resolveFingerprintForPeer: (@MainActor (_ peerID: PeerID) -> String?)?
 
     init(
@@ -102,7 +102,7 @@ final class TriBandRadioCoordinator: ObservableObject {
         isPeerAuthorizedForWiFiBulk: @escaping @MainActor (PeerID) -> Bool = { _ in false },
         hasEstablishedNoiseSession: @escaping @MainActor (PeerID) -> Bool,
         peerFingerprint: @escaping @MainActor (PeerID) -> String?,
-        onPeerVerifiedByUWB: @escaping @MainActor (PeerID) -> Void
+        onPeerVerifiedByUWB: @escaping @MainActor (PeerID, String) -> Bool
     ) {
         self.transport = transport
         self.resolveFingerprintForPeer = peerFingerprint
@@ -263,8 +263,10 @@ final class TriBandRadioCoordinator: ObservableObject {
         guard let confirmed = uwbService.consumeConfirmedProximityVerification(confirmedSASCode: confirmedSASCode) else {
             return false
         }
-        onPeerVerifiedByUWB?(confirmed.peerID)
-        return true
+        guard let onPeerVerifiedByUWB else {
+            return true
+        }
+        return onPeerVerifiedByUWB(confirmed.peerID, confirmed.fingerprint)
     }
 
     // MARK: - Panic Wipe
