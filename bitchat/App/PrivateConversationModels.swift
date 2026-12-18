@@ -379,13 +379,11 @@ final class PrivateConversationModel {
 
     @discardableResult
     func refreshMultiDeviceSelfCopySync() -> Bool {
-        let isEnabled = hasLinkedDevicesProvider()
         let linkedDevicesProvider = hasLinkedDevicesProvider
-        chatViewModel.messageRouter.nostrTransport?.shouldPublishMultiDeviceSelfCopies = isEnabled
-            ? { linkedDevicesProvider() }
-            : { false }
+        chatViewModel.installMultiDeviceSelfCopyPolicy(hasLinkedDevices: linkedDevicesProvider)
         settingsRevision &+= 1
-        return isEnabled
+        return linkedDevicesProvider()
+            && PrivacyModeSettings.shouldPersistPrivateHistory(in: chatViewModel.userDefaults)
     }
 
     func reloadIdentityAfterRestore(previousNostrIdentity: NostrIdentity? = nil) {
