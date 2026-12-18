@@ -872,6 +872,7 @@ final class EncryptedHistoryStore: ObservableObject {
                         withheldReadReceipts: withheldReadReceipts,
                         scopedReadReceipts: scopedReadReceipts,
                         scopedWithheldReadReceipts: scopedWithheldReadReceipts,
+                        pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
                         now: now
                     )
                 }
@@ -888,6 +889,7 @@ final class EncryptedHistoryStore: ObservableObject {
                 withheldReadReceipts: withheldReadReceipts,
                 scopedReadReceipts: scopedReadReceipts,
                 scopedWithheldReadReceipts: scopedWithheldReadReceipts,
+                pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
                 now: now
             )
             let merged = Self.mergeSnapshots(disk: diskSnapshot, live: liveSnapshot, timers: timers, now: now)
@@ -1376,14 +1378,6 @@ final class EncryptedHistoryStore: ObservableObject {
         let mergedPendingPushHandoffAcks = Array(
             Set(disk.pendingPushHandoffAckIDs).union(live.pendingPushHandoffAckIDs)
         ).sorted()
-        let mergedDeletedIDs = Array(NSOrderedSet(array: disk.deletedMessageIDs + live.deletedMessageIDs)) as? [String] ?? (disk.deletedMessageIDs + live.deletedMessageIDs)
-        var seenThreadTombstones = Set<ThreadTombstone>()
-        let mergedDeletedThreadMessages = (disk.deletedThreadMessages + live.deletedThreadMessages)
-            .filter { seenThreadTombstones.insert($0).inserted }
-        var mergedDeletedBefore = disk.deletedBeforeByKey
-        for (k, v) in live.deletedBeforeByKey {
-            mergedDeletedBefore[k] = max(mergedDeletedBefore[k] ?? .distantPast, v)
-        }
 
         return prunedSnapshot(
             Snapshot(
