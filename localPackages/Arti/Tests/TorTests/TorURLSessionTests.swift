@@ -13,11 +13,16 @@ struct TorURLSessionTests {
             .nostrGeo("9q8yy"),
             .nostrGeo("u4pruyd")
         ]
-        #expect(TorURLSession.IsolationContext.allCases.count == 8)
+        #expect(TorURLSession.IsolationContext.allCases.count == 12)
         #expect(TorURLSession.IsolationContext.nostr.socksUsername == "nostr")
         #expect(TorURLSession.IsolationContext.nostrDM.socksUsername == "nostr-dm")
         #expect(TorURLSession.IsolationContext.nostrGeo("9q8yy").socksUsername == "nostr-geo:9q8yy")
         #expect(TorURLSession.IsolationContext.nostrCourier.socksUsername == "nostr-courier")
+        #expect(TorURLSession.IsolationContext.blossom.socksUsername == "blossom")
+        #expect(TorURLSession.IsolationContext.blossomPublicUpload.socksUsername == "blossom-public-upload")
+        #expect(TorURLSession.IsolationContext.blossomPublicDownload.socksUsername == "blossom-public-download")
+        #expect(TorURLSession.IsolationContext.blossomDMUpload.socksUsername == "blossom-dm-upload")
+        #expect(TorURLSession.IsolationContext.blossomDMDownload.socksUsername == "blossom-dm-download")
         #expect(TorURLSession.IsolationContext.nostrGeo(" 9Q8YY ") == .nostrGeo("9q8yy"))
 
         var seen: [ObjectIdentifier] = []
@@ -144,6 +149,10 @@ struct TorURLSessionTests {
         let initialGeo = manager.session(for: .nostrGeo("9q8yy"))
         let initialCourier = manager.session(for: .nostrCourier)
         let initialBlossom = manager.session(for: .blossom)
+        let initialBlossomPublicUpload = manager.session(for: .blossomPublicUpload)
+        let initialBlossomPublicDownload = manager.session(for: .blossomPublicDownload)
+        let initialBlossomDMUpload = manager.session(for: .blossomDMUpload)
+        let initialBlossomDMDownload = manager.session(for: .blossomDMDownload)
         #expect(manager.cachedGeohashSessionCount == 1)
 
         manager.rebuild()
@@ -154,12 +163,20 @@ struct TorURLSessionTests {
         let rebuiltGeo = manager.session(for: .nostrGeo("9q8yy"))
         let rebuiltCourier = manager.session(for: .nostrCourier)
         let rebuiltBlossom = manager.session(for: .blossom)
+        let rebuiltBlossomPublicUpload = manager.session(for: .blossomPublicUpload)
+        let rebuiltBlossomPublicDownload = manager.session(for: .blossomPublicDownload)
+        let rebuiltBlossomDMUpload = manager.session(for: .blossomDMUpload)
+        let rebuiltBlossomDMDownload = manager.session(for: .blossomDMDownload)
 
         #expect(rotatedEpoch != initialEpoch)
         #expect(rebuiltDM !== initialDM)
         #expect(rebuiltGeo !== initialGeo)
         #expect(rebuiltCourier !== initialCourier)
         #expect(rebuiltBlossom !== initialBlossom)
+        #expect(rebuiltBlossomPublicUpload !== initialBlossomPublicUpload)
+        #expect(rebuiltBlossomPublicDownload !== initialBlossomPublicDownload)
+        #expect(rebuiltBlossomDMUpload !== initialBlossomDMUpload)
+        #expect(rebuiltBlossomDMDownload !== initialBlossomDMDownload)
     }
 
     @Test func togglingProxyModeRebuildsAndRotatesEpoch() {
