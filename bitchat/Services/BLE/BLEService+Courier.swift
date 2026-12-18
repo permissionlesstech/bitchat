@@ -279,6 +279,10 @@ extension BLEService {
         }
     }
 
+    private func isDepositorBlocked(_ depositorKey: Data) -> Bool {
+        identityManager.isBlocked(fingerprint: depositorKey.sha256Fingerprint())
+    }
+
     private func acceptCourierDeposit(_ envelope: CourierEnvelope, from peerID: PeerID, packet: BitchatPacket) {
         // A deposit must come from its depositor over the direct link: the
         // claimed sender has to be the ingress peer, and the packet signature
@@ -294,6 +298,10 @@ extension BLEService {
             SecureLogger.debug("📦 Courier deposit from unknown peer \(peerID.id.prefix(8))… rejected", category: .courier)
             return
         }
+        guard !isDepositorBlocked(depositorKey) else {
+            SecureLogger.debug("🚫 Courier deposit from blocked peer \(peerID.id.prefix(8))… rejected", category: .security)
+            return
+        }
         guard let signingKey = depositorInfo?.signingPublicKey,
               noiseService.verifyPacketSignature(packet, publicKey: signingKey) else {
             SecureLogger.debug("📦 Courier deposit from \(peerID.id.prefix(8))… rejected (missing/invalid signature)", category: .security)
@@ -305,13 +313,18 @@ extension BLEService {
         guard let generation = capturePanicLifecycleGeneration() else { return }
         notifyUI { [weak self] in
             guard let self else { return }
+            guard !self.isDepositorBlocked(depositorKey) else {
+                SecureLogger.debug("🚫 Courier deposit from blocked peer \(peerID.id.prefix(8))… rejected", category: .security)
+                return
+            }
             guard let tier = policy(depositorKey, isVerifiedPeer) else {
                 SecureLogger.debug("📦 Courier deposit from \(peerID.id.prefix(8))… rejected (neither favorite nor verified)", category: .courier)
                 return
             }
             self.messageQueue.async { [weak self] in
                 guard let self,
-                      self.isCurrentPanicLifecycleGeneration(generation) else { return }
+                      self.isCurrentPanicLifecycleGeneration(generation),
+                      !self.isDepositorBlocked(depositorKey) else { return }
                 if store.deposit(envelope, from: depositorKey, tier: tier) {
                     SecureLogger.debug("📦 Carrying courier envelope deposited by \(peerID.id.prefix(8))… (\(tier.rawValue))", category: .courier)
                 }
