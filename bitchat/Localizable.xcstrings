@@ -1174,7 +1174,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "liquid glass"
+            "value": "Liquid Glass"
           }
         },
         "el": {
@@ -1545,7 +1545,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "matrix"
+            "value": "Matrix"
           }
         },
         "el": {
@@ -2658,7 +2658,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "verbindet nahe mesh-inseln über das internet, damit eine menge nicht durch die funkreichweite geteilt wird"
+            "value": "Verbindet nahe Mesh-Inseln über das Internet, damit eine Menge nicht durch die Funkreichweite geteilt wird"
           }
         },
         "el": {
@@ -3029,7 +3029,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "mesh-bridging"
+            "value": "Mesh-Bridging"
           }
         },
         "el": {
@@ -3400,7 +3400,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "private nachrichten werden mit dem noise-protokoll verschlüsselt"
+            "value": "Private Nachrichten werden mit dem Noise-Protokoll verschlüsselt"
           }
         },
         "el": {
@@ -3771,7 +3771,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "end-to-end-verschlüsselung"
+            "value": "End-to-End-Verschlüsselung"
           }
         },
         "el": {
@@ -4142,7 +4142,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "nachrichten werden zwischen peers weitergeleitet und reichen weiter"
+            "value": "Nachrichten werden zwischen Peers weitergeleitet und reichen weiter"
           }
         },
         "el": {
@@ -4513,7 +4513,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "erweiterte reichweite"
+            "value": "Erweiterte Reichweite"
           }
         },
         "el": {
@@ -4884,7 +4884,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "erhalte hinweise, wenn deine lieblingsmenschen online kommen"
+            "value": "Erhalte Hinweise, wenn deine Lieblingsmenschen online kommen"
           }
         },
         "el": {
@@ -5255,7 +5255,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "favoriten"
+            "value": "Favoriten"
           }
         },
         "el": {
@@ -5626,7 +5626,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "geohash-kanäle zum chatten mit menschen in der nähe über dezentrale relays"
+            "value": "Geohash-Kanäle zum Chatten mit Menschen in der Nähe über dezentrale Relays"
           }
         },
         "el": {
@@ -5997,7 +5997,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "lokale kanäle"
+            "value": "Lokale Kanäle"
           }
         },
         "el": {
@@ -6368,7 +6368,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "nutze @nickname, um bestimmte personen zu benachrichtigen"
+            "value": "Nutze @nickname, um bestimmte Personen zu benachrichtigen"
           }
         },
         "el": {
@@ -6739,7 +6739,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "erwähnungen"
+            "value": "Erwähnungen"
           }
         },
         "el": {
@@ -7110,7 +7110,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "funktioniert ohne internet per bluetooth low energy"
+            "value": "Funktioniert ohne Internet per Bluetooth Low Energy"
           }
         },
         "el": {
@@ -7481,7 +7481,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "offline-kommunikation"
+            "value": "Offline-Kommunikation"
           }
         },
         "el": {
@@ -8223,7 +8223,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "• tippe auf #mesh, um den kanal zu wechseln"
+            "value": "• Tippe auf #mesh, um den Kanal zu wechseln"
           }
         },
         "el": {
@@ -8594,7 +8594,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "• tippe den chat dreimal, um ihn zu leeren"
+            "value": "• Tippe den Chat dreimal, um ihn zu leeren"
           }
         },
         "el": {
@@ -8965,7 +8965,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "• tippe /, um befehle zu sehen"
+            "value": "• Tippe /, um Befehle zu sehen"
           }
         },
         "el": {
@@ -9336,7 +9336,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "• tippe auf das personen-icon für die liste"
+            "value": "• Tippe auf das Personen-Icon für die Liste"
           }
         },
         "el": {
@@ -9707,7 +9707,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "• tippe auf deinen nickname, um ihn zu ändern"
+            "value": "• Tippe auf deinen Nickname, um ihn zu ändern"
           }
         },
         "el": {
@@ -10078,7 +10078,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "• tippe auf den namen einer person, um eine pn zu starten"
+            "value": "• Tippe auf den Namen einer Person, um eine PN zu starten"
           }
         },
         "el": {
@@ -10821,7 +10821,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "blockiert"
+            "value": "Blockiert"
           }
         },
         "el": {
@@ -11192,7 +11192,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "nachricht kam über eine mesh-brücke an"
+            "value": "Nachricht kam über eine Mesh-Brücke an"
           }
         },
         "el": {
@@ -11564,7 +11564,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "end-to-end-verschlüsselte sitzung"
+            "value": "End-to-End-verschlüsselte Sitzung"
           }
         },
         "el": {
@@ -11936,7 +11936,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "verschlüsselung fehlgeschlagen — nachrichten nicht gesichert"
+            "value": "Verschlüsselung fehlgeschlagen — Nachrichten nicht gesichert"
           }
         },
         "el": {
@@ -12308,7 +12308,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "favorit — ermöglicht offline-nachrichten über nostr, wenn beidseitig"
+            "value": "Favorit — ermöglicht Offline-Nachrichten über Nostr, wenn beidseitig"
           }
         },
         "el": {
@@ -12680,7 +12680,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "physisch im gebiet dieses standortkanals"
+            "value": "Physisch im Gebiet dieses Standortkanals"
           }
         },
         "el": {
@@ -13052,7 +13052,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "direkt über bluetooth verbunden"
+            "value": "Direkt über Bluetooth verbunden"
           }
         },
         "el": {
@@ -13424,7 +13424,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "über das mesh erreichbar, von anderen weitergeleitet"
+            "value": "Über das Mesh erreichbar, von anderen weitergeleitet"
           }
         },
         "el": {
@@ -13796,7 +13796,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "über das internet erreichbar (nostr) — nur bei beidseitigen favoriten"
+            "value": "Über das Internet erreichbar (Nostr) — nur bei beidseitigen Favoriten"
           }
         },
         "el": {
@@ -14168,7 +14168,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "offline — derzeit nicht erreichbar"
+            "value": "Offline — derzeit nicht erreichbar"
           }
         },
         "el": {
@@ -14540,7 +14540,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "teleportiert — dem kanal von woanders beigetreten"
+            "value": "Teleportiert — dem Kanal von woanders beigetreten"
           }
         },
         "el": {
@@ -15284,7 +15284,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "ungelesene private nachrichten"
+            "value": "Ungelesene private Nachrichten"
           }
         },
         "el": {
@@ -15656,7 +15656,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "identität verifiziert"
+            "value": "Identität verifiziert"
           }
         },
         "el": {
@@ -16400,7 +16400,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "karte der peers und verbindungen, aus mesh-announces gelernt"
+            "value": "Karte der Peers und Verbindungen, aus Mesh-Announces gelernt"
           }
         },
         "el": {
@@ -16772,7 +16772,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "öffnet die mesh-topologie-karte"
+            "value": "Öffnet die Mesh-Topologie-Karte"
           }
         },
         "el": {
@@ -17144,7 +17144,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "mesh-topologie"
+            "value": "Mesh-Topologie"
           }
         },
         "el": {
@@ -17515,7 +17515,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "deine identität ist ein schlüsselpaar, das auf diesem gerät erzeugt wird — der panik-löscher ersetzt es sofort"
+            "value": "Deine Identität ist ein Schlüsselpaar, das auf diesem Gerät erzeugt wird — der Panik-Löscher ersetzt es sofort"
           }
         },
         "el": {
@@ -17886,7 +17886,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "gerätelokale identität"
+            "value": "Gerätelokale Identität"
           }
         },
         "el": {
@@ -18257,7 +18257,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "keine konten, keine telefonnummern, keine datensammlung"
+            "value": "Keine Konten, keine Telefonnummern, keine Datensammlung"
           }
         },
         "el": {
@@ -18628,7 +18628,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "kein tracking"
+            "value": "Kein Tracking"
           }
         },
         "el": {
@@ -18999,7 +18999,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "alle lokalen daten sofort in den einstellungen löschen (mit bestätigung)"
+            "value": "Alle lokalen Daten sofort in den Einstellungen löschen (mit Bestätigung)"
           }
         },
         "el": {
@@ -19370,7 +19370,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "panikmodus"
+            "value": "Panikmodus"
           }
         },
         "el": {
@@ -22338,7 +22338,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "rendezvous-zelle: %@"
+            "value": "Rendezvous-Zelle: %@"
           }
         },
         "el": {
@@ -22956,7 +22956,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "rendezvous-zelle: %1$@ · %2$#@people@"
+            "value": "Rendezvous-Zelle: %1$@ · %2$#@people@"
           },
           "substitutions": {
             "people": {
@@ -24471,7 +24471,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "noch keine rendezvous-zelle — braucht standortzugriff oder einen brücken-peer in der nähe"
+            "value": "Noch keine Rendezvous-Zelle — braucht Standortzugriff oder einen Brücken-Peer in der Nähe"
           }
         },
         "el": {
@@ -24842,7 +24842,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "verbindet nahe mesh-inseln über das internet: was du im mesh-kanal sagst, erreicht auch personen in deiner gegend außerhalb der funkreichweite, und ihre nachrichten erscheinen hier mit dem netzwerk-symbol markiert. solange du internet hast, trägt dein gerät auch brücken- und standortkanal-verkehr für handys um dich herum, die keins haben."
+            "value": "Verbindet nahe Mesh-Inseln über das Internet: Was du im Mesh-Kanal sagst, erreicht auch Personen in deiner Gegend außerhalb der Funkreichweite, und ihre Nachrichten erscheinen hier mit dem Netzwerk-Symbol markiert. Solange du Internet hast, trägt dein Gerät auch Brücken- und Standortkanal-Verkehr für Handys um dich herum, die keins haben."
           }
         },
         "el": {
@@ -25213,7 +25213,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "mesh-brücke"
+            "value": "Mesh-Brücke"
           }
         },
         "el": {
@@ -25955,7 +25955,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "panik-löschung"
+            "value": "Panik-Löschung"
           }
         },
         "el": {
@@ -26326,7 +26326,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "alles löschen"
+            "value": "Alles löschen"
           }
         },
         "el": {
@@ -26697,7 +26697,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "alle daten löschen?"
+            "value": "Alle Daten löschen?"
           }
         },
         "el": {
@@ -27068,7 +27068,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "löscht alle nachrichten, schlüssel und die identität von diesem gerät."
+            "value": "Löscht alle Nachrichten, Schlüssel und die Identität von diesem Gerät."
           }
         },
         "el": {
@@ -29296,7 +29296,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "benachrichtigungen sagen nur, dass etwas angekommen ist — ohne die nachricht, ohne wer sie geschickt hat und ohne den standortkanal, aus dem sie kam. wer dein gesperrtes handy in der hand hält, erfährt vom sperrbildschirm nichts. standardmäßig an."
+            "value": "Benachrichtigungen sagen nur, dass etwas angekommen ist — ohne die Nachricht, ohne wer sie geschickt hat und ohne den Standortkanal, aus dem sie kam. Wer dein gesperrtes Handy in der Hand hält, erfährt vom Sperrbildschirm nichts. Standardmäßig an."
           }
         },
         "el": {
@@ -29668,7 +29668,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "nachrichtenvorschau ausblenden"
+            "value": "Nachrichtenvorschau ausblenden"
           }
         },
         "el": {
@@ -37478,7 +37478,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "hinzufügen"
+            "value": "Hinzufügen"
           }
         },
         "el": {
@@ -37850,7 +37850,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "eingebaut"
+            "value": "Eingebaut"
           }
         },
         "el": {
@@ -38222,7 +38222,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "dieses relay steht schon in der liste."
+            "value": "Dieses Relay steht schon in der Liste."
           }
         },
         "el": {
@@ -38594,7 +38594,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "du kannst bis zu %d relays hinzufügen."
+            "value": "Du kannst bis zu %d Relays hinzufügen."
           }
         },
         "el": {
@@ -38966,7 +38966,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "das sieht nicht wie eine relay-adresse aus. versuch wss://host."
+            "value": "Das sieht nicht wie eine Relay-Adresse aus. Versuch wss://host."
           }
         },
         "el": {
@@ -39710,7 +39710,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "relay entfernen"
+            "value": "Relay entfernen"
           }
         },
         "el": {
@@ -40082,7 +40082,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "wenn das mesh jemanden nicht erreicht, laufen private nachrichten über diese relays. die eingebauten sind bekannte adressen, die ein netzwerkfilter blockieren kann — du kannst also eigene hinzufügen."
+            "value": "Wenn das Mesh jemanden nicht erreicht, laufen private Nachrichten über diese Relays. Die eingebauten sind bekannte Adressen, die ein Netzwerkfilter blockieren kann — du kannst also eigene hinzufügen."
           }
         },
         "el": {
@@ -40454,7 +40454,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "relays für private nachrichten"
+            "value": "Relays für private Nachrichten"
           }
         },
         "el": {
@@ -40826,7 +40826,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "blendet öffentliche nachrichten von leuten aus, die zu schnell posten, sich wiederholen oder links fluten. private nachrichten werden nie gefiltert. standardmäßig an."
+            "value": "Blendet öffentliche Nachrichten von Leuten aus, die zu schnell posten, sich wiederholen oder Links fluten. Private Nachrichten werden nie gefiltert. Standardmäßig an."
           }
         },
         "el": {
@@ -41198,7 +41198,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "spamfilter"
+            "value": "Spamfilter"
           }
         },
         "el": {
@@ -43802,7 +43802,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor ist aus: jedes relay, mit dem du dich verbindest, kann deine ip-adresse sehen, auch die relays, die deine privaten nachrichten tragen."
+            "value": "Tor ist aus: Jedes Relay, mit dem du dich verbindest, kann deine IP-Adresse sehen, auch die Relays, die deine privaten Nachrichten tragen."
           }
         },
         "el": {
@@ -44174,7 +44174,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "sendet internetverkehr über tor, sodass relay-betreiber die adresse von tor statt deiner sehen. gilt für standortkanäle und private nachrichten, die über das internet zugestellt werden. empfohlen: an."
+            "value": "Sendet Internetverkehr über Tor, sodass Relay-Betreiber die Adresse von Tor statt deiner sehen. Gilt für Standortkanäle und private Nachrichten, die über das Internet zugestellt werden. Empfohlen: an."
           }
         },
         "el": {
@@ -44916,7 +44916,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "ansicht"
+            "value": "Ansicht"
           }
         },
         "el": {
@@ -45287,7 +45287,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "einstellungen"
+            "value": "Einstellungen"
           }
         },
         "el": {
@@ -45658,7 +45658,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "sidegroupchat"
+            "value": "Sidegroupchat"
           }
         },
         "el": {
@@ -46771,7 +46771,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "standardmäßig aus. wenn aktiviert, wird deine stimme schon beim sprechen an andere gestreamt — noch bevor du loslässt — und eingehende live-stimmen werden automatisch laut abgespielt."
+            "value": "Standardmäßig aus. Wenn aktiviert, wird deine Stimme schon beim Sprechen an andere gestreamt — noch bevor du loslässt — und eingehende Live-Stimmen werden automatisch laut abgespielt."
           }
         },
         "el": {
@@ -47142,7 +47142,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "live-sprachnachrichten"
+            "value": "Live-Sprachnachrichten"
           }
         },
         "el": {
@@ -49371,7 +49371,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "löschen"
+            "value": "Löschen"
           }
         },
         "el": {
@@ -49743,7 +49743,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "läuft ab in"
+            "value": "Läuft ab in"
           }
         },
         "el": {
@@ -50859,7 +50859,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "einen aushang posten…"
+            "value": "Einen Aushang posten…"
           }
         },
         "el": {
@@ -51231,7 +51231,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "dringend"
+            "value": "Dringend"
           }
         },
         "el": {
@@ -51603,7 +51603,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "pinne den ersten aushang für die leute hier in der gegend an."
+            "value": "Pinne den ersten Aushang für die Leute hier in der Gegend an."
           }
         },
         "el": {
@@ -51975,7 +51975,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "noch keine aushänge"
+            "value": "Noch keine Aushänge"
           }
         },
         "el": {
@@ -52347,7 +52347,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "dringend"
+            "value": "Dringend"
           }
         },
         "el": {
@@ -53091,7 +53091,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "über die brücke"
+            "value": "Über die Brücke"
           }
         },
         "el": {
@@ -62019,7 +62019,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "kanal teilen"
+            "value": "Kanal teilen"
           }
         },
         "el": {
@@ -62391,7 +62391,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "tritt dem #%1$@-kanal auf bitchat bei: bitchat://geohash/%1$@ — neu bei bitchat? hole es unter %2$@ und tippe dann #%1$@ unter standort-kanäle."
+            "value": "Tritt dem #%1$@-Kanal auf bitchat bei: bitchat://geohash/%1$@ — neu bei bitchat? Hole es unter %2$@ und tippe dann #%1$@ unter Standort-Kanäle."
           }
         },
         "el": {
@@ -62763,7 +62763,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "trotzdem teilen"
+            "value": "Trotzdem teilen"
           }
         },
         "el": {
@@ -63135,7 +63135,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "dieser kanal deckt ein kleines gebiet ab. eine einladung per sms oder imessage ist für den netzanbieter und beide geräte sichtbar — sie verrät interesse an diesem ort, nicht nur dass jemand bitchat nutzt."
+            "value": "Dieser Kanal deckt ein kleines Gebiet ab. Eine Einladung per SMS oder iMessage ist für den Netzanbieter und beide Geräte sichtbar — sie verrät Interesse an diesem Ort, nicht nur dass jemand bitchat nutzt."
           }
         },
         "el": {
@@ -63507,7 +63507,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "präzisen standort-kanal teilen?"
+            "value": "Präzisen Standort-Kanal teilen?"
           }
         },
         "el": {
@@ -66850,7 +66850,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "öffnet diese unterhaltung"
+            "value": "Öffnet diese Unterhaltung"
           }
         },
         "el": {
@@ -73167,7 +73167,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "schließen"
+            "value": "Schließen"
           }
         },
         "el": {
@@ -88045,7 +88045,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "abbrechen"
+            "value": "Abbrechen"
           }
         },
         "el": {
@@ -88787,7 +88787,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "schließen"
+            "value": "Schließen"
           }
         },
         "el": {
@@ -89529,7 +89529,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "kopieren"
+            "value": "Kopieren"
           }
         },
         "el": {
@@ -89901,7 +89901,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "fertig"
+            "value": "Fertig"
           }
         },
         "el": {
@@ -91385,7 +91385,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "aus"
+            "value": "Aus"
           }
         },
         "el": {
@@ -91756,7 +91756,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "an"
+            "value": "An"
           }
         },
         "el": {
@@ -92127,7 +92127,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "unbekannt"
+            "value": "Unbekannt"
           }
         },
         "el": {
@@ -96579,7 +96579,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "zu favoriten hinzufügen"
+            "value": "Zu Favoriten hinzufügen"
           }
         },
         "el": {
@@ -96951,7 +96951,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "zeigt app-infos"
+            "value": "Zeigt App-Infos"
           }
         },
         "el": {
@@ -97323,7 +97323,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "foto anhängen"
+            "value": "Foto anhängen"
           }
         },
         "el": {
@@ -97695,7 +97695,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "öffnet die fotobibliothek; nutze die aktion foto aufnehmen für die kamera"
+            "value": "Öffnet die Fotobibliothek; nutze die Aktion Foto aufnehmen für die Kamera"
           }
         },
         "el": {
@@ -98066,7 +98066,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "verfügbar über nostr"
+            "value": "Verfügbar über Nostr"
           }
         },
         "el": {
@@ -98437,7 +98437,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "zurück zum hauptchat"
+            "value": "Zurück zum Hauptchat"
           }
         },
         "el": {
@@ -99179,7 +99179,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Über eine mesh-brücke angekommen"
+            "value": "Über eine Mesh-Brücke angekommen"
           }
         },
         "el": {
@@ -100294,7 +100294,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "foto auswählen"
+            "value": "Foto auswählen"
           }
         },
         "el": {
@@ -100665,7 +100665,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "verbunden über mesh"
+            "value": "Verbunden über Mesh"
           }
         },
         "el": {
@@ -101037,7 +101037,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "tippe, um zustelldetails anzuzeigen"
+            "value": "Tippe, um Zustelldetails anzuzeigen"
           }
         },
         "el": {
@@ -101408,7 +101408,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "verschlüsselungsstatus: %@"
+            "value": "Verschlüsselungsstatus: %@"
           }
         },
         "el": {
@@ -101780,7 +101780,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "Internet-gateway aktiv, teilt deine verbindung mit dem mesh"
+            "value": "Internet-Gateway aktiv, teilt deine Verbindung mit dem Mesh"
           }
         },
         "el": {
@@ -102151,7 +102151,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Öffnet die einstellungen, um das gateway ein- oder auszuschalten"
+            "value": "Öffnet die Einstellungen, um das Gateway ein- oder auszuschalten"
           }
         },
         "el": {
@@ -103265,7 +103265,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "zu den neuesten nachrichten springen"
+            "value": "Zu den neuesten Nachrichten springen"
           }
         },
         "el": {
@@ -103636,7 +103636,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "kanäle für standorte"
+            "value": "Kanäle für Standorte"
           }
         },
         "el": {
@@ -104007,7 +104007,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Überbrückt: nachrichten erreichen auch personen über die brücke"
+            "value": "Überbrückt: Nachrichten erreichen auch Personen über die Brücke"
           }
         },
         "el": {
@@ -104378,7 +104378,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nur in der nähe: nachrichten bleiben innerhalb der funkreichweite"
+            "value": "Nur in der Nähe: Nachrichten bleiben innerhalb der Funkreichweite"
           }
         },
         "el": {
@@ -105493,7 +105493,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "ungelesene privatnachricht öffnen"
+            "value": "Ungelesene Privatnachricht öffnen"
           }
         },
         "el": {
@@ -105865,7 +105865,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "verbunden"
+            "value": "Verbunden"
           }
         },
         "el": {
@@ -106237,7 +106237,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "niemand erreichbar"
+            "value": "Niemand erreichbar"
           }
         },
         "el": {
@@ -108387,7 +108387,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "privatchat mit %@"
+            "value": "Privatchat mit %@"
           }
         },
         "el": {
@@ -108758,7 +108758,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "erreichbar über mesh"
+            "value": "Erreichbar über Mesh"
           }
         },
         "el": {
@@ -109130,7 +109130,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "doppeltippen zum aufnehmen, erneut doppeltippen zum senden"
+            "value": "Doppeltippen zum Aufnehmen, erneut doppeltippen zum Senden"
           }
         },
         "el": {
@@ -109502,7 +109502,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "sprachnachricht aufnehmen"
+            "value": "Sprachnachricht aufnehmen"
           }
         },
         "el": {
@@ -109874,7 +109874,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "aufnahme"
+            "value": "Aufnahme"
           }
         },
         "el": {
@@ -110245,7 +110245,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "aus favoriten entfernen"
+            "value": "Aus Favoriten entfernen"
           }
         },
         "el": {
@@ -110616,7 +110616,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "gib eine nachricht zum senden ein"
+            "value": "Gib eine Nachricht zum Senden ein"
           }
         },
         "el": {
@@ -110987,7 +110987,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "doppelt tippen zum senden"
+            "value": "Doppelt tippen zum Senden"
           }
         },
         "el": {
@@ -111358,7 +111358,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "nachricht senden"
+            "value": "Nachricht senden"
           }
         },
         "el": {
@@ -112101,7 +112101,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "foto mit kamera aufnehmen"
+            "value": "Foto mit Kamera aufnehmen"
           }
         },
         "el": {
@@ -112472,7 +112472,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "bookmark für #%@ umschalten"
+            "value": "Bookmark für #%@ umschalten"
           }
         },
         "el": {
@@ -113215,7 +113215,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "verschlüsselung verifizieren"
+            "value": "Verschlüsselung verifizieren"
           }
         },
         "el": {
@@ -113957,7 +113957,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "tippe, um den verschlüsselungs-fingerprint zu sehen"
+            "value": "Tippe, um den Verschlüsselungs-Fingerprint zu sehen"
           }
         },
         "el": {
@@ -114328,7 +114328,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "blockieren"
+            "value": "Blockieren"
           }
         },
         "el": {
@@ -114699,7 +114699,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "direktnachricht"
+            "value": "Direktnachricht"
           }
         },
         "el": {
@@ -115070,7 +115070,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "umarmen"
+            "value": "Umarmen"
           }
         },
         "el": {
@@ -115441,7 +115441,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "erwähnen"
+            "value": "Erwähnen"
           }
         },
         "el": {
@@ -116555,7 +116555,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "erneut senden"
+            "value": "Erneut senden"
           }
         },
         "el": {
@@ -116926,7 +116926,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "ohrfeige"
+            "value": "Ohrfeige"
           }
         },
         "el": {
@@ -117297,7 +117297,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "aktionen"
+            "value": "Aktionen"
           }
         },
         "el": {
@@ -117668,7 +117668,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "bluetooth ist ausgeschaltet. aktiviere bluetooth in den einstellungen, um bitchat zu verwenden."
+            "value": "Bluetooth ist ausgeschaltet. Aktiviere Bluetooth in den Einstellungen, um bitchat zu verwenden."
           }
         },
         "el": {
@@ -118039,7 +118039,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "bitchat benötigt bluetooth-berechtigung, um sich mit geräten in der nähe zu verbinden. erlaube den zugriff in den einstellungen."
+            "value": "bitchat benötigt Bluetooth-Berechtigung, um sich mit Geräten in der Nähe zu verbinden. Erlaube den Zugriff in den Einstellungen."
           }
         },
         "el": {
@@ -118410,7 +118410,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "einstellungen"
+            "value": "Einstellungen"
           }
         },
         "el": {
@@ -118781,7 +118781,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "bluetooth erforderlich"
+            "value": "Bluetooth erforderlich"
           }
         },
         "el": {
@@ -119152,7 +119152,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "dieses gerät unterstützt kein bluetooth. bitchat benötigt bluetooth zum funktionieren."
+            "value": "Dieses Gerät unterstützt kein Bluetooth. bitchat benötigt Bluetooth zum Funktionieren."
           }
         },
         "el": {
@@ -119523,7 +119523,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "screenshots von standortkanälen verraten deinen standort. überleg dir das teilen vorher gut."
+            "value": "Screenshots von Standortkanälen verraten deinen Standort. Überleg dir das Teilen vorher gut."
           }
         },
         "el": {
@@ -119894,7 +119894,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "achtung"
+            "value": "Achtung"
           }
         },
         "el": {
@@ -120266,7 +120266,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "bluetooth-zugriff verweigert — mesh ist offline. tippen, um die einstellungen zu öffnen."
+            "value": "Bluetooth-Zugriff verweigert — Mesh ist offline. Tippen, um die Einstellungen zu öffnen."
           }
         },
         "el": {
@@ -120638,7 +120638,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "bluetooth ist aus — niemand in der nähe kann dich erreichen. zum beheben tippen."
+            "value": "Bluetooth ist aus — niemand in der Nähe kann dich erreichen. Zum Beheben tippen."
           }
         },
         "el": {
@@ -121010,7 +121010,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "kein bluetooth auf diesem gerät — mesh ist nicht verfügbar. standortkanäle funktionieren weiter übers internet."
+            "value": "Kein Bluetooth auf diesem Gerät — Mesh ist nicht verfügbar. Standortkanäle funktionieren weiter übers Internet."
           }
         },
         "el": {
@@ -121382,7 +121382,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "löschen unvollständig — einige daten könnten übrig sein. bitchat beenden und erneut öffnen, um es noch einmal zu versuchen."
+            "value": "Löschen unvollständig — einige Daten könnten übrig sein. bitchat beenden und erneut öffnen, um es noch einmal zu versuchen."
           }
         },
         "el": {
@@ -121754,7 +121754,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor kann sich nicht verbinden — internetfunktionen pausieren. mesh funktioniert weiter."
+            "value": "Tor kann sich nicht verbinden — Internetfunktionen pausieren. Mesh funktioniert weiter."
           }
         },
         "el": {
@@ -122126,7 +122126,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "chat leeren"
+            "value": "Chat leeren"
           }
         },
         "el": {
@@ -122498,7 +122498,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "diesen chat leeren?"
+            "value": "Diesen Chat leeren?"
           }
         },
         "el": {
@@ -122869,7 +122869,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "blocked peers anzeigen oder blockieren"
+            "value": "Blocked Peers anzeigen oder blockieren"
           }
         },
         "el": {
@@ -123240,7 +123240,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "chatnachrichten löschen"
+            "value": "Chatnachrichten löschen"
           }
         },
         "el": {
@@ -123611,7 +123611,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "zu favoriten hinzufügen"
+            "value": "Zu Favoriten hinzufügen"
           }
         },
         "el": {
@@ -123982,7 +123982,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "private gruppen erstellen oder verwalten"
+            "value": "Private Gruppen erstellen oder verwalten"
           }
         },
         "el": {
@@ -124354,7 +124354,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "verfügbare befehle anzeigen"
+            "value": "Verfügbare Befehle anzeigen"
           }
         },
         "el": {
@@ -124725,7 +124725,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "eine warme umarmung senden"
+            "value": "Eine warme Umarmung senden"
           }
         },
         "el": {
@@ -125096,7 +125096,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "privatnachricht senden"
+            "value": "Privatnachricht senden"
           }
         },
         "el": {
@@ -125468,7 +125468,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "einen cashu-ecash-token in diesem chat senden"
+            "value": "Einen Cashu-Ecash-Token in diesem Chat senden"
           }
         },
         "el": {
@@ -125840,7 +125840,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "die roundtrip-zeit zu einem mesh-peer messen"
+            "value": "Die Roundtrip-Zeit zu einem Mesh-Peer messen"
           }
         },
         "el": {
@@ -126211,7 +126211,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "jemandem eine forelle um die ohren schlagen"
+            "value": "Jemandem eine Forelle um die Ohren schlagen"
           }
         },
         "el": {
@@ -126583,7 +126583,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "den mesh-pfad zu einem peer schätzen"
+            "value": "Den Mesh-Pfad zu einem Peer schätzen"
           }
         },
         "el": {
@@ -126954,7 +126954,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "peer entsperren"
+            "value": "Peer entsperren"
           }
         },
         "el": {
@@ -127325,7 +127325,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "aus favoriten entfernen"
+            "value": "Aus Favoriten entfernen"
           }
         },
         "el": {
@@ -127696,7 +127696,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "sehen, wer online ist"
+            "value": "Sehen, wer online ist"
           }
         },
         "el": {
@@ -128067,7 +128067,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Überbrückt — erreicht personen außerhalb der funkreichweite in dieser gegend"
+            "value": "Überbrückt — erreicht Personen außerhalb der Funkreichweite in dieser Gegend"
           }
         },
         "el": {
@@ -128438,7 +128438,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nur in der nähe — diese nachricht überquert die brücke nicht"
+            "value": "Nur in der Nähe — diese Nachricht überquert die Brücke nicht"
           }
         },
         "el": {
@@ -129181,7 +129181,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "zugestellt an %1$d von %2$d mitgliedern"
+            "value": "Zugestellt an %1$d von %2$d Mitgliedern"
           }
         },
         "el": {
@@ -129552,7 +129552,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "zugestellt an %@"
+            "value": "Zugestellt an %@"
           }
         },
         "el": {
@@ -129923,7 +129923,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "fehlgeschlagen: %@"
+            "value": "Fehlgeschlagen: %@"
           }
         },
         "el": {
@@ -130666,7 +130666,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "gelesen von %@"
+            "value": "Gelesen von %@"
           }
         },
         "el": {
@@ -131037,7 +131037,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "diese person ist blockiert"
+            "value": "Diese Person ist blockiert"
           }
         },
         "el": {
@@ -131409,7 +131409,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "verschlüsselung fehlgeschlagen"
+            "value": "Verschlüsselung fehlgeschlagen"
           }
         },
         "el": {
@@ -133640,7 +133640,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "nicht zugestellt"
+            "value": "Nicht zugestellt"
           }
         },
         "el": {
@@ -136243,7 +136243,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "kann nicht an dich selbst senden"
+            "value": "Kann nicht an dich selbst senden"
           }
         },
         "el": {
@@ -136614,7 +136614,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "sende-fehler"
+            "value": "Sende-Fehler"
           }
         },
         "el": {
@@ -136986,7 +136986,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "nachricht zu lang"
+            "value": "Nachricht zu lang"
           }
         },
         "el": {
@@ -137357,7 +137357,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "unbekannter empfänger"
+            "value": "Unbekannter Empfänger"
           }
         },
         "el": {
@@ -137729,7 +137729,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "sprachnachricht konnte nicht gesendet werden"
+            "value": "Sprachnachricht konnte nicht gesendet werden"
           }
         },
         "el": {
@@ -138101,7 +138101,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "sprachnachricht zu groß"
+            "value": "Sprachnachricht zu groß"
           }
         },
         "el": {
@@ -138473,7 +138473,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "wird gesendet ..."
+            "value": "Wird gesendet ..."
           }
         },
         "el": {
@@ -138845,7 +138845,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "gesendet — noch keine zustellbestätigung"
+            "value": "Gesendet — noch keine Zustellbestätigung"
           }
         },
         "el": {
@@ -139217,7 +139217,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "vorhin hier gehört · letzte 6 std."
+            "value": "Vorhin hier gehört · letzte 6 Std."
           }
         },
         "el": {
@@ -139589,7 +139589,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "leute reden in #%@ — tippen zum beitreten"
+            "value": "Leute reden in #%@ — tippen zum Beitreten"
           }
         },
         "el": {
@@ -139961,7 +139961,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "jemand redet in #%@ — tippen zum beitreten"
+            "value": "Jemand redet in #%@ — tippen zum Beitreten"
           }
         },
         "el": {
@@ -140333,7 +140333,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "du bist in #%@ — ein öffentlicher standortkanal über das internet"
+            "value": "Du bist in #%@ — ein öffentlicher Standortkanal über das Internet"
           }
         },
         "el": {
@@ -140705,7 +140705,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "du bist auf #mesh — erreicht menschen in bluetooth-reichweite"
+            "value": "Du bist auf #mesh — erreicht Menschen in Bluetooth-Reichweite"
           }
         },
         "el": {
@@ -142192,7 +142192,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "tippe oben auf den kanalnamen zum wechseln · tippe bitchat/ für hilfe"
+            "value": "Tippe oben auf den Kanalnamen zum Wechseln · tippe bitchat/ für Hilfe"
           }
         },
         "el": {
@@ -142936,7 +142936,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "teilt deine internetverbindung mit nahen mesh-peers"
+            "value": "Teilt deine Internetverbindung mit nahen Mesh-Peers"
           }
         },
         "el": {
@@ -144050,7 +144050,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "verifizierung: meinen qr zeigen oder freund scannen"
+            "value": "Verifizierung: meinen QR zeigen oder Freund scannen"
           }
         },
         "el": {
@@ -145164,7 +145164,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "nachricht an #%@ — öffentlich"
+            "value": "Nachricht an #%@ — öffentlich"
           }
         },
         "el": {
@@ -145536,7 +145536,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "nachricht an #mesh — öffentlich, in der nähe"
+            "value": "Nachricht an #mesh — öffentlich, in der Nähe"
           }
         },
         "el": {
@@ -145908,7 +145908,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "nachricht an %@ — privat"
+            "value": "Nachricht an %@ — privat"
           }
         },
         "el": {
@@ -147023,7 +147023,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "nachricht kopieren"
+            "value": "Nachricht kopieren"
           }
         },
         "el": {
@@ -147394,7 +147394,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "weniger anzeigen"
+            "value": "Weniger anzeigen"
           }
         },
         "el": {
@@ -147765,7 +147765,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "mehr anzeigen"
+            "value": "Mehr anzeigen"
           }
         },
         "el": {
@@ -148136,7 +148136,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "per cashu bezahlen"
+            "value": "Per Cashu bezahlen"
           }
         },
         "el": {
@@ -148508,7 +148508,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "token kopieren"
+            "value": "Token kopieren"
           }
         },
         "el": {
@@ -148879,7 +148879,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "per lightning bezahlen"
+            "value": "Per Lightning bezahlen"
           }
         },
         "el": {
@@ -149251,7 +149251,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "in wallet einlösen"
+            "value": "In Wallet einlösen"
           }
         },
         "el": {
@@ -149623,7 +149623,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "im web einlösen"
+            "value": "Im Web einlösen"
           }
         },
         "el": {
@@ -149995,7 +149995,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "privates gespräch"
+            "value": "Privates Gespräch"
           }
         },
         "el": {
@@ -150367,7 +150367,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "privat · end-to-end-verschlüsselt"
+            "value": "Privat · End-to-End-verschlüsselt"
           }
         },
         "el": {
@@ -150738,7 +150738,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "verschlüsselte gruppe · nur mitglieder"
+            "value": "Verschlüsselte Gruppe · nur Mitglieder"
           }
         },
         "el": {
@@ -155934,7 +155934,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "sichtbare datei senden"
+            "value": "Sichtbare Datei senden"
           }
         },
         "el": {
@@ -156678,7 +156678,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "einige medien konnten nicht gelöscht werden. versuche zuerst, ältere medien zu löschen."
+            "value": "Einige Medien konnten nicht gelöscht werden. Versuche zuerst, ältere Medien zu löschen."
           }
         },
         "el": {
@@ -166714,7 +166714,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "verschlüsselung wird aufgebaut"
+            "value": "Verschlüsselung wird aufgebaut"
           }
         },
         "el": {
@@ -167085,7 +167085,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "verschlüsselung fehlgeschlagen"
+            "value": "Verschlüsselung fehlgeschlagen"
           }
         },
         "el": {
@@ -167456,7 +167456,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "nicht verschlüsselt"
+            "value": "Nicht verschlüsselt"
           }
         },
         "el": {
@@ -167827,7 +167827,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "verschlüsselt"
+            "value": "Verschlüsselt"
           }
         },
         "el": {
@@ -168198,7 +168198,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "verschlüsselt und verifiziert"
+            "value": "Verschlüsselt und verifiziert"
           }
         },
         "el": {
@@ -168569,7 +168569,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "verschlüsselung wird aufgebaut..."
+            "value": "Verschlüsselung wird aufgebaut..."
           }
         },
         "el": {
@@ -168940,7 +168940,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "verschlüsselung fehlgeschlagen"
+            "value": "Verschlüsselung fehlgeschlagen"
           }
         },
         "el": {
@@ -169311,7 +169311,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "nicht verschlüsselt"
+            "value": "Nicht verschlüsselt"
           }
         },
         "el": {
@@ -169682,7 +169682,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "verschlüsselt"
+            "value": "Verschlüsselt"
           }
         },
         "el": {
@@ -170053,7 +170053,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "verschlüsselt und verifiziert"
+            "value": "Verschlüsselt und verifiziert"
           }
         },
         "el": {
@@ -170424,7 +170424,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "als verifiziert markieren"
+            "value": "Als verifiziert markieren"
           }
         },
         "el": {
@@ -172280,7 +172280,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "nicht verfügbar – handshake läuft"
+            "value": "Nicht verfügbar – Handshake läuft"
           }
         },
         "el": {
@@ -172652,7 +172652,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "nur auf diesem gerät. leer lassen, um den beanspruchten nickname zu verwenden."
+            "value": "Nur auf diesem Gerät. Leer lassen, um den beanspruchten Nickname zu verwenden."
           }
         },
         "el": {
@@ -173024,7 +173024,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "lokaler alias"
+            "value": "Lokaler Alias"
           }
         },
         "el": {
@@ -173396,7 +173396,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "name für diese person"
+            "value": "Name für diese Person"
           }
         },
         "el": {
@@ -173767,7 +173767,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "du hast die identität dieser person verifiziert."
+            "value": "Du hast die Identität dieser Person verifiziert."
           }
         },
         "el": {
@@ -174138,7 +174138,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "vergleiche diese fingerabdrücke mit %@ über einen sicheren kanal."
+            "value": "Vergleiche diese Fingerabdrücke mit %@ über einen sicheren Kanal."
           }
         },
         "el": {
@@ -174756,7 +174756,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "verbürgt von %#@people@, die du verifiziert hast"
+            "value": "Verbürgt von %#@people@, die du verifiziert hast"
           },
           "substitutions": {
             "people": {
@@ -176283,7 +176283,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "deren fingerabdruck:"
+            "value": "Deren Fingerabdruck:"
           }
         },
         "el": {
@@ -176654,7 +176654,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "sicherheitsverifizierung"
+            "value": "Sicherheitsverifizierung"
           }
         },
         "el": {
@@ -177025,7 +177025,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "dein fingerabdruck:"
+            "value": "Dein Fingerabdruck:"
           }
         },
         "el": {
@@ -182976,7 +182976,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "blockieren"
+            "value": "Blockieren"
           }
         },
         "el": {
@@ -183347,7 +183347,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "entsperren"
+            "value": "Entsperren"
           }
         },
         "el": {
@@ -184089,7 +184089,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "niemand in der nähe..."
+            "value": "Niemand in der Nähe..."
           }
         },
         "el": {
@@ -184461,7 +184461,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "in diesem gebiet"
+            "value": "In diesem Gebiet"
           }
         },
         "el": {
@@ -184833,7 +184833,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "von woanders teleportiert"
+            "value": "Von woanders teleportiert"
           }
         },
         "el": {
@@ -185205,7 +185205,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "du"
+            "value": "Du"
           }
         },
         "el": {
@@ -185576,7 +185576,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "in geohash blockiert"
+            "value": "In Geohash blockiert"
           }
         },
         "el": {
@@ -186319,7 +186319,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "genauigkeit verringern"
+            "value": "Genauigkeit verringern"
           }
         },
         "el": {
@@ -186691,7 +186691,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "genauigkeit erhöhen"
+            "value": "Genauigkeit erhöhen"
           }
         },
         "el": {
@@ -187063,7 +187063,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "geohash auswählen"
+            "value": "Geohash auswählen"
           }
         },
         "el": {
@@ -187435,7 +187435,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "ziehen zum drehen · zwei finger zum zoomen · tippen zum fokussieren"
+            "value": "Ziehen zum Drehen · zwei Finger zum Zoomen · tippen zum Fokussieren"
           }
         },
         "el": {
@@ -187807,7 +187807,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "ort auswählen"
+            "value": "Ort auswählen"
           }
         },
         "el": {
@@ -188179,7 +188179,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "auswählen"
+            "value": "Auswählen"
           }
         },
         "el": {
@@ -188921,7 +188921,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "Öffnet den gruppenchat"
+            "value": "Öffnet den Gruppenchat"
           }
         },
         "el": {
@@ -196731,7 +196731,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "gruppen"
+            "value": "Gruppen"
           }
         },
         "el": {
@@ -214570,7 +214570,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "kanal mit lesezeichen versehen"
+            "value": "Kanal mit Lesezeichen versehen"
           }
         },
         "el": {
@@ -214942,7 +214942,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "karte öffnen"
+            "value": "Karte öffnen"
           }
         },
         "el": {
@@ -215314,7 +215314,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "lesezeichen entfernen"
+            "value": "Lesezeichen entfernen"
           }
         },
         "el": {
@@ -215686,7 +215686,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "wechselt zu diesem kanal"
+            "value": "Wechselt zu diesem Kanal"
           }
         },
         "el": {
@@ -216057,7 +216057,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "einstellungen öffnen"
+            "value": "Einstellungen öffnen"
           }
         },
         "el": {
@@ -216428,7 +216428,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "standortzugriff entfernen"
+            "value": "Standortzugriff entfernen"
           }
         },
         "el": {
@@ -216799,7 +216799,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "standort und geohash abrufen"
+            "value": "Standort und Geohash abrufen"
           }
         },
         "el": {
@@ -217170,7 +217170,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "teleportieren"
+            "value": "Teleportieren"
           }
         },
         "el": {
@@ -217541,7 +217541,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "gespeichert"
+            "value": "Gespeichert"
           }
         },
         "el": {
@@ -218284,7 +218284,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "chatte mit leuten in deiner nähe über geohash-kanäle. der gewählte geohash ist öffentlich und kann ein ungefähres gebiet verraten; exaktes GPS wird nie geteilt. mit eingeschaltetem tor (standard) sehen relays tors adresse statt deiner IP-adresse."
+            "value": "Chatte mit Leuten in deiner Nähe über Geohash-Kanäle. Der gewählte Geohash ist öffentlich und kann ein ungefähres Gebiet verraten; exaktes GPS wird nie geteilt. Mit eingeschaltetem Tor (Standard) sehen Relays Tors Adresse statt deiner IP-Adresse."
           }
         },
         "el": {
@@ -218655,7 +218655,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "ungültiger geohash"
+            "value": "Ungültiger Geohash"
           }
         },
         "el": {
@@ -219027,7 +219027,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "standortzugriff erlauben, um kanäle in der nähe zu finden"
+            "value": "Standortzugriff erlauben, um Kanäle in der Nähe zu finden"
           }
         },
         "el": {
@@ -219398,7 +219398,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "suche nach kanälen in der nähe…"
+            "value": "Suche nach Kanälen in der Nähe…"
           }
         },
         "el": {
@@ -219769,7 +219769,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "mesh"
+            "value": "Mesh"
           }
         },
         "el": {
@@ -220140,7 +220140,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "standortberechtigung verweigert. aktiviere sie in den einstellungen für standortkanäle."
+            "value": "Standortberechtigung verweigert. Aktiviere sie in den Einstellungen für Standortkanäle."
           }
         },
         "el": {
@@ -220512,7 +220512,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "der regionskanal, in dem sich leute aus %@ meist sammeln — die weite zelle um das größte bevölkerungszentrum, nicht dein standort. er ist öffentlich und allgemein bekannt, geh also davon aus, dass er beobachtet wird: schnellbeitritt spart nur das eintippen des geohash; er versteckt dich nicht und umgeht keine sperren."
+            "value": "Der Regionskanal, in dem sich Leute aus %@ meist sammeln — die weite Zelle um das größte Bevölkerungszentrum, nicht dein Standort. Er ist öffentlich und allgemein bekannt, geh also davon aus, dass er beobachtet wird: Schnellbeitritt spart nur das Eintippen des Geohash; er versteckt dich nicht und umgeht keine Sperren."
           }
         },
         "el": {
@@ -220884,7 +220884,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "dem regionskanal von %@ beitreten"
+            "value": "Dem Regionskanal von %@ beitreten"
           }
         },
         "el": {
@@ -221256,7 +221256,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "schnellbeitritt"
+            "value": "Schnellbeitritt"
           }
         },
         "el": {
@@ -224891,7 +224891,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "tor-routing"
+            "value": "Tor-Routing"
           }
         },
         "el": {
@@ -225633,7 +225633,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "gebäude"
+            "value": "Gebäude"
           }
         },
         "el": {
@@ -226004,7 +226004,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "stadt"
+            "value": "Stadt"
           }
         },
         "el": {
@@ -226375,7 +226375,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "viertel"
+            "value": "Viertel"
           }
         },
         "el": {
@@ -226746,7 +226746,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "bundesland"
+            "value": "Bundesland"
           }
         },
         "el": {
@@ -227488,7 +227488,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "schließen"
+            "value": "Schließen"
           }
         },
         "el": {
@@ -227859,7 +227859,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "erneut versuchen"
+            "value": "Erneut versuchen"
           }
         },
         "el": {
@@ -228231,7 +228231,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "verbinde mit relays…"
+            "value": "Verbinde mit Relays…"
           }
         },
         "el": {
@@ -228602,7 +228602,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "notiz konnte nicht gesendet werden. %@"
+            "value": "Notiz konnte nicht gesendet werden. %@"
           }
         },
         "el": {
@@ -228973,7 +228973,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "keine geo-relays in der nähe verfügbar. versuch es später erneut."
+            "value": "Keine Geo-Relays in der Nähe verfügbar. Versuch es später erneut."
           }
         },
         "el": {
@@ -229344,7 +229344,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "notizen werden geladen…"
+            "value": "Notizen werden geladen…"
           }
         },
         "el": {
@@ -229715,7 +229715,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "keine geo-relays in der nähe"
+            "value": "Keine Geo-Relays in der Nähe"
           }
         },
         "el": {
@@ -230086,7 +230086,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "notizen hängen von geo-relays ab. prüfe die verbindung und versuch es erneut."
+            "value": "Notizen hängen von Geo-Relays ab. Prüfe die Verbindung und versuch es erneut."
           }
         },
         "el": {
@@ -231946,7 +231946,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "senden abbrechen"
+            "value": "Senden abbrechen"
           }
         },
         "el": {
@@ -234544,7 +234544,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "verstecktes bild"
+            "value": "Verstecktes Bild"
           }
         },
         "el": {
@@ -234916,7 +234916,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "öffnet das bild im vollbild"
+            "value": "Öffnet das Bild im Vollbild"
           }
         },
         "el": {
@@ -235288,7 +235288,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "zeigt das bild"
+            "value": "Zeigt das Bild"
           }
         },
         "el": {
@@ -236402,7 +236402,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "bild"
+            "value": "Bild"
           }
         },
         "el": {
@@ -236774,7 +236774,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "bild wird gesendet"
+            "value": "Bild wird gesendet"
           }
         },
         "el": {
@@ -237146,7 +237146,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "bild nicht verfügbar"
+            "value": "Bild nicht verfügbar"
           }
         },
         "el": {
@@ -238260,7 +238260,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "bild löschen"
+            "value": "Bild löschen"
           }
         },
         "el": {
@@ -238632,7 +238632,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "bild verbergen"
+            "value": "Bild verbergen"
           }
         },
         "el": {
@@ -239004,7 +239004,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "bild öffnen"
+            "value": "Bild öffnen"
           }
         },
         "el": {
@@ -239376,7 +239376,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "bild anzeigen"
+            "value": "Bild anzeigen"
           }
         },
         "el": {
@@ -239748,7 +239748,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "das kann nicht rückgängig gemacht werden — der absender ist möglicherweise nicht in reichweite, um es erneut zu senden."
+            "value": "Das kann nicht rückgängig gemacht werden — der Absender ist möglicherweise nicht in Reichweite, um es erneut zu senden."
           }
         },
         "el": {
@@ -240120,7 +240120,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "dieses bild löschen?"
+            "value": "Dieses Bild löschen?"
           }
         },
         "el": {
@@ -240492,7 +240492,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "zum anzeigen tippen"
+            "value": "Zum Anzeigen tippen"
           }
         },
         "el": {
@@ -240863,7 +240863,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "eingehende live-sprachnachricht"
+            "value": "Eingehende Live-Sprachnachricht"
           }
         },
         "el": {
@@ -241235,7 +241235,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "sprachnachricht pausieren"
+            "value": "Sprachnachricht pausieren"
           }
         },
         "el": {
@@ -241607,7 +241607,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "sprachnachricht abspielen"
+            "value": "Sprachnachricht abspielen"
           }
         },
         "el": {
@@ -242350,7 +242350,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "öffnet einen privaten chat"
+            "value": "Öffnet einen privaten Chat"
           }
         },
         "el": {
@@ -242722,7 +242722,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "fingerabdruck anzeigen"
+            "value": "Fingerabdruck anzeigen"
           }
         },
         "el": {
@@ -243094,7 +243094,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "blockiert"
+            "value": "Blockiert"
           }
         },
         "el": {
@@ -243466,7 +243466,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "favorit"
+            "value": "Favorit"
           }
         },
         "el": {
@@ -244210,7 +244210,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "neue nachrichten"
+            "value": "Neue Nachrichten"
           }
         },
         "el": {
@@ -244582,7 +244582,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "verbürgt"
+            "value": "Verbürgt"
           }
         },
         "el": {
@@ -244953,7 +244953,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "neue nachrichten"
+            "value": "Neue Nachrichten"
           }
         },
         "el": {
@@ -245325,7 +245325,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "verbürgt von jemandem, den du verifiziert hast"
+            "value": "Verbürgt von jemandem, den du verifiziert hast"
           }
         },
         "el": {
@@ -247926,7 +247926,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "hefte kurze hinweise für leute in deiner nähe an. sie springen von handy zu handy, auch offline, und verschwinden nach ein paar tagen von selbst."
+            "value": "Hefte kurze Hinweise für Leute in deiner Nähe an. Sie springen von Handy zu Handy, auch offline, und verschwinden nach ein paar Tagen von selbst."
           }
         },
         "el": {
@@ -248298,7 +248298,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "dauerhaft"
+            "value": "Dauerhaft"
           }
         },
         "el": {
@@ -248670,7 +248670,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "verblasst %@"
+            "value": "Verblasst %@"
           }
         },
         "el": {
@@ -249042,7 +249042,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "mesh"
+            "value": "Mesh"
           }
         },
         "el": {
@@ -249414,7 +249414,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "hinweise"
+            "value": "Hinweise"
           }
         },
         "el": {
@@ -249786,7 +249786,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "winken 👋"
+            "value": "Winken 👋"
           }
         },
         "el": {
@@ -252762,7 +252762,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "öffne bitchat zum lesen"
+            "value": "Öffne bitchat zum Lesen"
           }
         },
         "el": {
@@ -253134,7 +253134,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "🔒 neue pn"
+            "value": "🔒 Neue PN"
           }
         },
         "el": {
@@ -253506,7 +253506,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "📍 neue aktivität in der nähe"
+            "value": "📍 Neue Aktivität in der Nähe"
           }
         },
         "el": {
@@ -254622,7 +254622,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "🫵 du wurdest erwähnt"
+            "value": "🫵 Du wurdest erwähnt"
           }
         },
         "el": {
@@ -254994,7 +254994,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "✅ kontakt verifiziert"
+            "value": "✅ Kontakt verifiziert"
           }
         },
         "el": {
@@ -294708,7 +294708,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "aufnahme %@"
+            "value": "Aufnahme %@"
           }
         },
         "el": {
@@ -319959,7 +319959,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "geschätzt aus verbreiteten nachbarlisten (bis zu 10 pro peer) — dein gerät ist hervorgehoben"
+            "value": "Geschätzt aus verbreiteten Nachbarlisten (bis zu 10 pro Peer) — dein Gerät ist hervorgehoben"
           }
         },
         "el": {
@@ -320331,7 +320331,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "noch keine mesh-verbindungen — die karte füllt sich, sobald peer-announces eintreffen"
+            "value": "Noch keine Mesh-Verbindungen — die Karte füllt sich, sobald Peer-Announces eintreffen"
           }
         },
         "el": {
@@ -320703,7 +320703,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "topologie aktualisieren"
+            "value": "Topologie aktualisieren"
           }
         },
         "el": {
@@ -321447,7 +321447,7 @@
         "de": {
           "stringUnit": {
             "state": "needs_review",
-            "value": "mesh-topologie"
+            "value": "Mesh-Topologie"
           }
         },
         "el": {
@@ -337773,7 +337773,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "verifizierungs-qr-code"
+            "value": "Verifizierungs-QR-Code"
           }
         },
         "el": {
@@ -338144,7 +338144,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "scanne, um mich zu verifizieren"
+            "value": "Scanne, um mich zu verifizieren"
           }
         },
         "el": {
@@ -338515,7 +338515,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "qr nicht verfügbar"
+            "value": "QR nicht verfügbar"
           }
         },
         "el": {
@@ -339257,7 +339257,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "füge den qr-inhalt zum prüfen ein:"
+            "value": "Füge den QR-Inhalt zum Prüfen ein:"
           }
         },
         "el": {
@@ -339628,7 +339628,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "scanne den qr eines freundes"
+            "value": "Scanne den QR eines Freundes"
           }
         },
         "el": {
@@ -339999,7 +339999,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "qr ungültig oder abgelaufen"
+            "value": "QR ungültig oder abgelaufen"
           }
         },
         "el": {
@@ -340370,7 +340370,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "kein passender peer gefunden"
+            "value": "Kein passender Peer gefunden"
           }
         },
         "el": {
@@ -340741,7 +340741,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "verifizierung für %@ angefordert"
+            "value": "Verifizierung für %@ angefordert"
           }
         },
         "el": {
@@ -341112,7 +341112,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "prüfen"
+            "value": "Prüfen"
           }
         },
         "el": {
@@ -348162,7 +348162,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "mikrofonzugriff wird benötigt, um sprachnotizen aufzunehmen."
+            "value": "Mikrofonzugriff wird benötigt, um Sprachnotizen aufzunehmen."
           }
         },
         "el": {
@@ -348534,7 +348534,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "aufnahme konnte nicht gespeichert werden."
+            "value": "Aufnahme konnte nicht gespeichert werden."
           }
         },
         "el": {
@@ -348906,7 +348906,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "aufnahme konnte nicht gestartet werden."
+            "value": "Aufnahme konnte nicht gestartet werden."
           }
         },
         "el": {
@@ -349278,7 +349278,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "aufnahmefehler"
+            "value": "Aufnahmefehler"
           }
         },
         "el": {
@@ -349650,7 +349650,7 @@
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "aufnahme ist zu kurz."
+            "value": "Aufnahme ist zu kurz."
           }
         },
         "el": {
