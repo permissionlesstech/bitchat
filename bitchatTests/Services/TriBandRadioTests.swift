@@ -1291,6 +1291,7 @@ struct UWBRangingServiceTests {
         #expect(backend.invalidatedPeers.contains(bob))
         #expect(sentHandshakes.count == handshakesBeforeBlock)
 
+        currentTime = currentTime.addingTimeInterval(0.2)
         backend.emitSample(for: carol, distance: 2.1)
         #expect(service.activeSessionPeers == [carol])
         #expect(service.activeSamples[carol]?.distanceMeters == 2.1)
@@ -1764,7 +1765,7 @@ struct WiFiBulkTransferServiceTests {
                 transferKey: key
             )!.encode()
             receiver.handleInboundOfferPayload(offer, from: alice)
-            #expect(replies.last?.accepted == true)
+            #expect(receiver.activeTransferCount == i + 1)
         }
         #expect(receiver.activeTransferCount == 3)
 
