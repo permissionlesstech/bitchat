@@ -12,9 +12,6 @@ final class AppChromeModel {
     var showingFingerprintFor: PeerID?
     var isAppInfoPresented = false
     var isNoticesSheetPresented = false
-    /// When the sheet is opened for "notes left here" (empty mesh timeline),
-    /// it should land on the geo tab instead of the channel-derived default.
-    var noticesSheetPrefersGeoTab = false
     var showBluetoothAlert = false
     var bluetoothAlertMessage = ""
     var bluetoothState: CBManagerState = .unknown
@@ -131,8 +128,7 @@ final class AppChromeModel {
         isAppInfoPresented = true
     }
 
-    func presentNotices(geoTab: Bool = false) {
-        noticesSheetPrefersGeoTab = geoTab
+    func presentNotices() {
         isNoticesSheetPresented = true
     }
 

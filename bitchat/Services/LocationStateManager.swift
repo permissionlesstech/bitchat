@@ -66,8 +66,8 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
     private let bookmarkGeocoder: LocationStateGeocoding
     /// Active owner tokens holding `beginLiveRefresh(owner:)` leases so
     /// repeated calls from the same owner (e.g., Crew Radar "Update Pin")
-    /// remain idempotent while independent surfaces (`NoticesView`,
-    /// `PlacesTabView`, `CrewRadarSheetView`) cannot stop each other's GPS.
+    /// remain idempotent while independent surfaces (`PlacesTabView`,
+    /// `CrewRadarSheetView`) cannot stop each other's GPS.
     private var liveRefreshOwners: Set<String> = []
 
     // MARK: - Persistence Keys
@@ -138,7 +138,8 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
     /// fast geocoder completions before the main-actor selection Task finishes
     /// still recognize the active destination.
     private var pendingSelectedChannel: ChannelID?
-    private var panicGeneration: UInt64 = 0
+    private var bookmarkGeocodeQueue: [(geohash: String, generation: UInt64)] = []
+    private var isBookmarkGeocodeRunning = false
     private let storage: UserDefaults
 
     /// Monotonic counters fencing async fix and reverse-geocode commits across
@@ -146,8 +147,13 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
     private struct AuthorizationFence {
         var authorizationEpoch: UInt64 = 0
         var geocodeGeneration: UInt64 = 0
+        var panicGeneration: UInt64 = 0
     }
     private let fenceLock = OSAllocatedUnfairLock(initialState: AuthorizationFence())
+
+    private var currentPanicGeneration: UInt64 {
+        fenceLock.withLock { $0.panicGeneration }
+    }
 
     // MARK: - Initialization
 
@@ -313,10 +319,10 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
     // MARK: - Public API (Channel Selection)
 
     func select(_ channel: ChannelID) {
-        let generation = panicGeneration
+        let generation = currentPanicGeneration
         pendingSelectedChannel = channel
         Task { @MainActor in
-            guard self.panicGeneration == generation else { return }
+            guard self.currentPanicGeneration == generation else { return }
             self.selectedChannel = channel
             if self.pendingSelectedChannel == channel {
                 self.pendingSelectedChannel = nil
@@ -551,7 +557,7 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
             }
             return
         }
-        let generation = panicGeneration
+        let generation = currentPanicGeneration
         let geocodeGeneration = fenceLock.withLock { fence -> UInt64 in
             fence.geocodeGeneration &+= 1
             return fence.geocodeGeneration
@@ -567,10 +573,11 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
                     // invalidated by a panic wipe.
                     let matchesFence = self.fenceLock.withLock { fence in
                         fence.authorizationEpoch == authorizationEpoch &&
-                        fence.geocodeGeneration == geocodeGeneration
+                        fence.geocodeGeneration == geocodeGeneration &&
+                        fence.panicGeneration == generation
                     }
-                    guard self.panicGeneration == generation,
-                          self.permissionState == .authorized,
+                    guard self.permissionState == .authorized,
+                          PrivacyModeSettings.currentMode() != .stealth,
                           matchesFence else { return }
                     self.locationNames = names
                 }
@@ -620,8 +627,31 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
         let gh = Self.normalizeGeohash(geohash)
         guard !gh.isEmpty, bookmarkNames[gh] == nil, !resolvingNames.contains(gh) else { return }
         resolvingNames.insert(gh)
-        let generation = panicGeneration
+        let generation = currentPanicGeneration
+        bookmarkGeocodeQueue.append((geohash: gh, generation: generation))
+        drainNextBookmarkGeocodeIfIdle()
+    }
 
+    private func drainNextBookmarkGeocodeIfIdle() {
+        guard !isBookmarkGeocodeRunning else { return }
+        while !bookmarkGeocodeQueue.isEmpty {
+            let next = bookmarkGeocodeQueue.removeFirst()
+            guard currentPanicGeneration == next.generation,
+                  PrivacyModeSettings.currentMode(in: storage) != .stealth else {
+                resolvingNames.remove(next.geohash)
+                continue
+            }
+            guard bookmarkNames[next.geohash] == nil else {
+                resolvingNames.remove(next.geohash)
+                continue
+            }
+            isBookmarkGeocodeRunning = true
+            startBookmarkGeocode(geohash: next.geohash, generation: next.generation)
+            return
+        }
+    }
+
+    private func startBookmarkGeocode(geohash gh: String, generation: UInt64) {
         if gh.count <= 2 {
             let b = Geohash.decodeBounds(gh)
             let pts: [CLLocation] = [
@@ -639,10 +669,16 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
                 let resolvedName = placemarks?.first.flatMap { Self.nameForGeohashLength(gh.count, from: $0) }
                 let manager = self
                 DispatchQueue.main.async {
-                    manager?.applyResolvedBookmarkName(resolvedName, for: gh, generation: generation)
+                    manager?.finishBookmarkGeocode(resolvedName, for: gh, generation: generation)
                 }
             }
         }
+    }
+
+    private func finishBookmarkGeocode(_ name: String?, for geohash: String, generation: UInt64) {
+        applyResolvedBookmarkName(name, for: geohash, generation: generation)
+        isBookmarkGeocodeRunning = false
+        drainNextBookmarkGeocodeIfIdle()
     }
 
     private func resolveCompositeAdminName(geohash gh: String, points: [CLLocation], generation: UInt64) {
@@ -664,19 +700,39 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
         seenRegions: Set<String>,
         generation: UInt64
     ) {
+        guard currentPanicGeneration == generation,
+              PrivacyModeSettings.currentMode(in: storage) != .stealth else {
+            DispatchQueue.main.async { [weak self] in
+                self?.finishBookmarkGeocode(nil, for: gh, generation: generation)
+            }
+            return
+        }
         if index >= points.count {
             let finalName: String? = {
                 if uniqueRegions.count >= 2 { return uniqueRegions[0] + " and " + uniqueRegions[1] }
                 return uniqueRegions.first
             }()
             DispatchQueue.main.async { [weak self] in
-                self?.applyResolvedBookmarkName(finalName, for: gh, generation: generation)
+                self?.finishBookmarkGeocode(finalName, for: gh, generation: generation)
             }
             return
         }
         let loc = points[index]
-        bookmarkGeocoder.reverseGeocodeLocation(loc) { [weak self] placemarks, _ in
+        bookmarkGeocoder.reverseGeocodeLocation(loc) { [weak self] placemarks, error in
             guard let self else { return }
+            guard self.currentPanicGeneration == generation,
+                  PrivacyModeSettings.currentMode(in: self.storage) != .stealth else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.finishBookmarkGeocode(nil, for: gh, generation: generation)
+                }
+                return
+            }
+            if let clError = error as? CLError, clError.code == .geocodeCanceled {
+                DispatchQueue.main.async { [weak self] in
+                    self?.finishBookmarkGeocode(nil, for: gh, generation: generation)
+                }
+                return
+            }
             var nextUnique = uniqueRegions
             var nextSeen = seenRegions
             if let pm = placemarks?.first {
@@ -726,7 +782,8 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
 
     private func applyResolvedBookmarkName(_ name: String?, for geohash: String, generation: UInt64) {
         resolvingNames.remove(geohash)
-        guard panicGeneration == generation,
+        guard currentPanicGeneration == generation,
+              PrivacyModeSettings.currentMode(in: storage) != .stealth,
               let name, !name.isEmpty else { return }
         let isBookmarked = bookmarkMembership.contains(geohash)
         guard isBookmarked || isSelectedOrPendingLocationGeohash(geohash) else { return }
@@ -782,19 +839,37 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
         }
     }
 
+    /// Cancels in-flight clearnet Apple Maps reverse geocodes and clears live
+    /// friendly place labels immediately when Stealth Mode activates.
+    func handleStealthModeActivated() {
+        fenceLock.withLock { fence in
+            fence.geocodeGeneration &+= 1
+            fence.panicGeneration &+= 1
+        }
+        geocoder.cancelGeocode()
+        bookmarkGeocoder.cancelGeocode()
+        setCrewCoordinateCaptureEnabled(false)
+        bookmarkGeocodeQueue.removeAll()
+        isBookmarkGeocodeRunning = false
+        resolvingNames.removeAll()
+        locationNames = [:]
+    }
+
     /// Removes all persisted location state and resets the in-memory view.
     /// Used by the panic wipe — selected channel, teleport set, live GPS fixes,
     /// and bookmarks (which reveal where the user has been) must not survive.
     func panicWipe() {
-        panicGeneration &+= 1
         fenceLock.withLock { fence in
             fence.authorizationEpoch &+= 1
             fence.geocodeGeneration &+= 1
+            fence.panicGeneration &+= 1
         }
         endLiveRefresh(force: true)
         geocoder.cancelGeocode()
         bookmarkGeocoder.cancelGeocode()
         crewCoordinateCaptureEnabled = false
+        bookmarkGeocodeQueue.removeAll()
+        isBookmarkGeocodeRunning = false
         storage.removeObject(forKey: selectedChannelKey)
         storage.removeObject(forKey: teleportedStoreKey)
         storage.removeObject(forKey: bookmarksKey)

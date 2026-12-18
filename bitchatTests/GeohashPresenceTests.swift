@@ -594,8 +594,12 @@ struct ParticipantTrackerPresenceTests {
         // Record to non-active geohash
         tracker.recordParticipant(pubkeyHex: "user1", geohash: "other_gh")
 
-        // Should fire objectWillChange even for non-active geohash
-        #expect(changeCount >= 1)
+        tracker.recordParticipant(pubkeyHex: "user2", geohash: "other_gh")
+        #expect(changeCount == 0)
+        await tracker.pendingRefreshTask?.value
+        #expect(changeCount == 1)
+        #expect(tracker.participantCount(for: "other_gh") == 2)
+        #expect(tracker.visiblePeople.isEmpty)
 
         _ = cancellable // Keep alive
     }

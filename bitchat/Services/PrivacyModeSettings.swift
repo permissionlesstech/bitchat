@@ -261,8 +261,11 @@ enum PrivacyModeSettings {
             notificationService.clearNearbyNotificationsForStealth()
             ptt.leaveCurrentChannel()
             CrewRadarStore.shared.wipe()
-            LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
-            Task { await PushWakeupService.shared.handleStealthModeActivated() }
+            LocationStateManager.shared.handleStealthModeActivated()
+            let stealthRevocation = PushWakeupService.shared.activateStealthModeSynchronously()
+            if let stealthRevocation {
+                Task { await PushWakeupService.shared.dispatchPresignedStealthUnregister(stealthRevocation) }
+            }
             PublicChatModel.clearPersistedLastViewedMeshTimestamp(in: defaults)
             onClearPersistedHistory?()
         }

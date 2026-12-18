@@ -44,7 +44,7 @@ struct AppFlowSmokeTests {
             disconnectNostrRelays: {},
             resetAllNostrConnections: {},
             rebuildTorURLSession: {},
-            configurePushExtensionSyncProviders: { _, _, _ in },
+            configurePushExtensionSyncProviders: { _, _, _, _ in },
             refreshPushRegistrationIfNeeded: {},
             addCrewInviteFavorite: { _, _, _ in },
             hasLinkedDevices: { false },
@@ -204,7 +204,7 @@ struct AppFlowSmokeTests {
 
             // Open chrome sheets and verify ContentRootModalPresentationState observes them.
             runtime.appChromeModel.presentAppInfo()
-            runtime.appChromeModel.presentNotices(geoTab: true)
+            runtime.appChromeModel.presentNotices()
             runtime.appChromeModel.showFingerprint(for: peerID)
             let beforeWipeModal = ContentRootModalPresentationState(appChromeModel: runtime.appChromeModel)
             #expect(beforeWipeModal.hasPresentation == true)

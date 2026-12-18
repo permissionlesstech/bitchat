@@ -2617,13 +2617,17 @@ private actor WireCheckStateStubMint {
     private var overrideCheckStateRowsByY: [String: [(y: String, state: String)]] = [:]
 
     init(keysetID: String) throws {
-        self.keysetID = keysetID
+        var generatedPriv: [Int: Data] = [:]
+        var generatedPub: [Int: String] = [:]
         for amt in [1, 2, 4, 8, 16] {
             let key = try BitSecp256k1.SchnorrPrivateKey()
             let pub = try BitSecp256k1.publicKeyFromPrivateKey(key.dataRepresentation)
-            privKeys[amt] = key.dataRepresentation
-            pubKeys[amt] = pub.hexEncodedString()
+            generatedPriv[amt] = key.dataRepresentation
+            generatedPub[amt] = pub.hexEncodedString()
         }
+        self.privKeys = generatedPriv
+        self.pubKeys = generatedPub
+        self.keysetID = CashuMintClient.deriveNUT02V1KeysetID(from: generatedPub) ?? keysetID
     }
 
     func setFailNextSwap502(_ value: Bool) {

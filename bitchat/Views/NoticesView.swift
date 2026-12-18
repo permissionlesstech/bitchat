@@ -8,253 +8,26 @@
 
 import SwiftUI
 
-/// The unified notices sheet behind the header's pin icon: one place for
-/// everything pinned around you, with a scope toggle.
-///
-/// - geo: the current geohash's notices — mesh-synced board posts merged and
-///   deduped with Nostr kind-1 location notes, so you also see notices from
-///   people who aren't on your mesh.
-/// - mesh: the mesh-local board only (empty geohash, fully offline).
+/// The offline mesh notices sheet behind the Nearby header's pin icon:
+/// short bulletin-board notices synced phone-to-phone over BLE (`#mesh`).
 struct NoticesView: View {
-    enum Tab: Hashable {
-        case geo
-        case mesh
-    }
-
     let senderNickname: String
     @ObservedObject var board: BoardManager
 
     @ThemedPalette private var palette
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.scenePhase) private var scenePhase
-    @Environment(LocationChannelsModel.self) private var locationChannelsModel
-    @State private var tab: Tab
     @State private var urgent = false
-    /// Owned here, not in the bar: the bar leaves the view on a geo tab
-    /// without a location, and its own state would lose the text.
+    /// Owned here, not in the bar, so transient view refreshes keep the draft.
     @State private var draft = ComposerTextDraft()
-    /// Lifetime until the notice fades: `.permanent` on geo, the last mesh
-    /// choice (else `.days7`) on mesh.
-    @State private var expiry: PostExpiry
-    /// Mirrors the app-info kill switch so its notification produces an
-    /// immediate presentation update as well as tearing down subscriptions.
-    @State private var locationNotesEnabled = LocationNotesSettings.enabled
-
-    /// Injected notes manager for tests; live use derives one per geohash.
-    private let notesManager: LocationNotesManager?
-    /// When set, locks the sheet to a single scope (Mesh Notices from Nearby,
-    /// or Place Notes from Places) and hides the redundant Geo/Mesh switcher.
-    private let lockedScope: Tab?
-    /// When true, the geo scope always targets the device's current building
-    /// cell instead of any previously selected remote location channel.
-    private let prefersDeviceLocation: Bool
-    /// Pooled manager held by the sheet so the composer can post pure Nostr
-    /// notes (∞ expiry has no mesh-board copy) and the list can render them.
-    /// Acquired from `LocationNotesPool` (shared with the nearby-notes
-    /// counter, one REQ per geohash) and released on dismissal.
-    @State private var liveGeoManager: LocationNotesManager?
-    /// Tracks only this sheet's high-accuracy refresh ownership, so repeated
-    /// Combine/SwiftUI invalidations do not restart CoreLocation and a
-    /// revocation or kill-switch transition balances the begin call once.
-    @State private var ownsLiveGeoRefresh = false
-
-    init(
-        senderNickname: String,
-        board: BoardManager,
-        initialTab: Tab,
-        notesManager: LocationNotesManager? = nil,
-        lockedScope: Tab? = nil,
-        prefersDeviceLocation: Bool = false
-    ) {
-        self.senderNickname = senderNickname
-        self.board = board
-        self.notesManager = notesManager
-        self.lockedScope = lockedScope
-        self.prefersDeviceLocation = prefersDeviceLocation
-        let resolvedTab = lockedScope ?? initialTab
-        _tab = State(initialValue: resolvedTab)
-        _expiry = State(initialValue: PostExpiry.lastUsed(allowsPermanent: resolvedTab == .geo))
-    }
-
-    private var activeNotesManager: LocationNotesManager? {
-        notesManager ?? liveGeoManager
-    }
-
-    /// The one explicit act inside the sheet that unlocks the passive
-    /// nearby-notes counter: the person actively picking the geo segment
-    /// while the sheet has a geo scope. Landing on the geo tab via the
-    /// sheet's initial selection (auto-derived from the current channel —
-    /// e.g. browsing a remote geohash) is not an act toward the LOCAL
-    /// building cell and must not reveal it.
-    static func revealsNearbyNotes(onSwitchingTo tab: Tab, geoGeohash: String?) -> Bool {
-        tab == .geo && geoGeohash != nil
-    }
-
-    struct GeoSessionState {
-        let manager: LocationNotesManager?
-        let ownsLiveRefresh: Bool
-    }
-
-    enum GeoPresentationState: Equatable {
-        case disabled
-        case locationUnavailable
-        case available(String)
-    }
-
-    static func geoPresentationState(notesEnabled: Bool, geohash: String?) -> GeoPresentationState {
-        guard notesEnabled else { return .disabled }
-        guard let geohash else { return .locationUnavailable }
-        return .available(geohash)
-    }
-
-    static func composerGeohash(tab: Tab, notesEnabled: Bool, geoGeohash: String?) -> String? {
-        switch tab {
-        case .geo:
-            guard case .available(let geohash) = geoPresentationState(
-                notesEnabled: notesEnabled,
-                geohash: geoGeohash
-            ) else {
-                return nil
-            }
-            return geohash
-        case .mesh:
-            return ""
-        }
-    }
-
-    /// Reconciles both privacy-sensitive resources owned by the sheet: the
-    /// high-accuracy CoreLocation refresh and the precise notes REQ. Kept as
-    /// a callback-driven function so permission and kill-switch transitions
-    /// can be regression tested without presenting SwiftUI.
-    @MainActor
-    static func reconcileGeoSession(
-        tab: Tab,
-        needsDeviceLocation: Bool,
-        permissionState: LocationChannelManager.PermissionState,
-        notesEnabled: Bool,
-        geohash: String?,
-        manager: LocationNotesManager?,
-        ownsLiveRefresh: Bool,
-        isAppActive: Bool = true,
-        beginLiveRefresh: () -> Void,
-        endLiveRefresh: () -> Void,
-        acquire: (String) -> LocationNotesManager,
-        release: (LocationNotesManager?) -> Void
-    ) -> GeoSessionState {
-        let geoTabActive = tab == .geo && notesEnabled
-        let wantsLiveRefresh = geoTabActive && needsDeviceLocation && permissionState == .authorized && isAppActive
-
-        if wantsLiveRefresh != ownsLiveRefresh {
-            if wantsLiveRefresh {
-                beginLiveRefresh()
-            } else {
-                endLiveRefresh()
-            }
-        }
-
-        // A selected location channel is an explicit remote/teleported scope
-        // and remains usable without device permission. Only device-derived
-        // scope requires current authorization.
-        let mayUseNotes = geoTabActive &&
-            (!needsDeviceLocation || permissionState == .authorized)
-        guard mayUseNotes, let geohash else {
-            if manager != nil {
-                release(manager)
-            }
-            return GeoSessionState(manager: nil, ownsLiveRefresh: wantsLiveRefresh)
-        }
-
-        if let manager {
-            if manager.geohash != geohash.lowercased() {
-                // Pooled managers are shared; never retarget one in place.
-                release(manager)
-                return GeoSessionState(
-                    manager: acquire(geohash),
-                    ownsLiveRefresh: wantsLiveRefresh
-                )
-            }
-            if manager.state == .idle {
-                manager.refresh()
-            }
-            return GeoSessionState(manager: manager, ownsLiveRefresh: wantsLiveRefresh)
-        }
-
-        return GeoSessionState(
-            manager: acquire(geohash),
-            ownsLiveRefresh: wantsLiveRefresh
-        )
-    }
-
-    private func reconcileGeoSession(notesEnabled: Bool? = nil) {
-        let notesEnabled = notesEnabled ?? locationNotesEnabled
-        let next = Self.reconcileGeoSession(
-            tab: tab,
-            needsDeviceLocation: geoTabNeedsDeviceLocation,
-            permissionState: locationChannelsModel.permissionState,
-            notesEnabled: notesEnabled,
-            geohash: geoGeohash,
-            manager: liveGeoManager,
-            ownsLiveRefresh: ownsLiveGeoRefresh,
-            isAppActive: scenePhase == .active,
-            beginLiveRefresh: {
-                locationChannelsModel.enableLocationChannels()
-                locationChannelsModel.beginLiveRefresh(owner: "notices")
-            },
-            endLiveRefresh: { locationChannelsModel.endLiveRefresh(owner: "notices") },
-            acquire: { geohash in
-                notesManager ?? LocationNotesPool.shared.acquire(geohash)
-            },
-            release: { manager in
-                guard notesManager == nil else { return }
-                LocationNotesPool.shared.release(manager)
-            }
-        )
-        // A test-injected manager is owned by the caller, not by the pool or
-        // this view's lifecycle state.
-        liveGeoManager = notesManager == nil ? next.manager : nil
-        ownsLiveGeoRefresh = next.ownsLiveRefresh
-    }
+    /// Lifetime until the notice fades: the last mesh choice (else `.days7`).
+    @State private var expiry: PostExpiry = PostExpiry.lastUsed(allowsPermanent: false)
 
     private var maxDraftLines: Int { dynamicTypeSize.isAccessibilitySize ? 5 : 3 }
 
-    /// The geohash the geo tab is scoped to: the selected location channel,
-    /// or the device's building geohash when chatting on mesh.
-    private var geoGeohash: String? {
-        if !prefersDeviceLocation, case .location(let channel) = locationChannelsModel.selectedChannel {
-            return channel.geohash
-        }
-        guard locationChannelsModel.permissionState == .authorized else {
-            return nil
-        }
-        return locationChannelsModel.currentBuildingGeohash
-    }
-
-    /// The geo scope comes from device location only when no location channel
-    /// is selected (or when explicitly opened for the user's current spot).
-    private var geoTabNeedsDeviceLocation: Bool {
-        if prefersDeviceLocation { return true }
-        if case .location = locationChannelsModel.selectedChannel { return false }
-        return true
-    }
-
-    private var activeGeohash: String? {
-        Self.composerGeohash(
-            tab: tab,
-            notesEnabled: locationNotesEnabled,
-            geoGeohash: geoGeohash
-        )
-    }
-
     enum Strings {
-        static let title = String(localized: "notices.title", defaultValue: "notices", comment: "Title prefix of the unified notices sheet")
-        static let geoTab = String(localized: "notices.tab.geo", defaultValue: "geo", comment: "Segmented control label for geohash-scoped notices")
-        static let meshTab = String(localized: "notices.tab.mesh", defaultValue: "mesh", comment: "Segmented control label for mesh-local notices")
-        static let scopePicker = String(localized: "notices.accessibility.scope", defaultValue: "Notices scope", comment: "Accessibility label for the geo/mesh scope toggle")
-        // The pre-merge location-notes explainer, reused so its existing
-        // translations carry over.
-        static let geoDescription = String(localized: "location_notes.description", comment: "Explainer for the geo tab of the notices sheet")
-        static let meshDescription = String(localized: "notices.description.mesh", defaultValue: "pin short notices for people around you. they hop phone to phone, even offline, and disappear on their own after a few days.", comment: "Explainer for the mesh tab of the notices sheet")
+        static let title = String(localized: "notices.title", defaultValue: "notices", comment: "Title prefix of the mesh notices sheet")
+        static let meshDescription = String(localized: "notices.description.mesh", defaultValue: "pin short notices for people around you. they hop phone to phone, even offline, and disappear on their own after a few days.", comment: "Explainer for the mesh notices sheet")
         static let emptyTitle = String(localized: "board.empty_title", defaultValue: "no notices yet", comment: "Title shown when the board has no posts")
         static let emptySubtitle = String(localized: "board.empty_subtitle", defaultValue: "pin the first notice for people around here.", comment: "Subtitle shown when the board has no posts")
         static let urgentBadge = String(localized: "board.urgent_badge", defaultValue: "urgent", comment: "Badge shown on urgent board posts")
@@ -262,18 +35,6 @@ struct NoticesView: View {
         static let placeholder = String(localized: "board.compose.placeholder", defaultValue: "post a notice…", comment: "Placeholder for the board composer text field")
         static let send = String(localized: "board.accessibility.post", defaultValue: "Post notice", comment: "Accessibility label for the board post button")
         static let deleteAction = String(localized: "board.action.delete", defaultValue: "delete", comment: "Delete action for own board posts")
-        static let meshSource = String(localized: "notices.source.mesh", defaultValue: "mesh", comment: "Source badge for notices carried by the mesh")
-        static let nostrSource = String(localized: "notices.source.nostr", defaultValue: "net", comment: "Source badge for notices seen on internet relays")
-        static let locationUnavailable = String(localized: "content.notes.location_unavailable", comment: "Shown when the device location is unavailable for geo notices")
-        static let enableLocation = String(localized: "content.location.enable", comment: "Button enabling location for geo notices")
-        static let locationNotesTitle = String(localized: "app_info.location.notes.title")
-        static let locationNotesDescription = String(localized: "app_info.location.notes.description")
-        static let loadingNotes = String(localized: "location_notes.loading_notes")
-        static let connectingRelays = String(localized: "location_notes.connecting_relays")
-        static let noRelaysNearby = String(localized: "location_notes.no_relays_nearby")
-        static let relaysRetryHint = String(localized: "location_notes.relays_retry_hint")
-        static let retry = String(localized: "location_notes.action.retry")
-        static let dismissError = String(localized: "location_notes.action.dismiss")
 
         @MainActor
         static func fades(_ expiresAt: Date) -> String {
@@ -297,10 +58,17 @@ struct NoticesView: View {
     var body: some View {
         VStack(spacing: 0) {
             headerSection
-            contentSection
-            if activeGeohash != nil {
-                composer
-            }
+            NoticesList(
+                items: board.posts(forGeohash: "").map(NoticeItem.init(post:)),
+                board: board
+            )
+            NoticesComposerBar(
+                maxDraftLines: maxDraftLines,
+                draft: draft,
+                urgent: $urgent,
+                expiry: $expiry,
+                onSubmit: { content in send(content) }
+            )
         }
         .themedSurface()
         #if os(macOS)
@@ -309,219 +77,36 @@ struct NoticesView: View {
         .themedSheetBackground()
         .onAppear {
             board.pruneExpired()
-            if tab == .geo && geoTabNeedsDeviceLocation,
-               Self.revealsNearbyNotes(onSwitchingTo: .geo, geoGeohash: geoGeohash) {
-                NearbyNotesCounter.shared.reveal()
-            }
-            reconcileGeoSession()
-        }
-        .onChange(of: tab) { _, newTab in
-            if newTab == .geo {
-                if Self.revealsNearbyNotes(onSwitchingTo: newTab, geoGeohash: geoGeohash) {
-                    NearbyNotesCounter.shared.reveal()
-                }
-            }
-            reconcileGeoSession()
-            // Geo starts at ∞; mesh restores its last choice (else 7d).
-            expiry = PostExpiry.lastUsed(allowsPermanent: newTab == .geo)
-            urgent = false
-        }
-        // Catches both grant and revocation. Revocation must balance the live
-        // refresh and release a device-derived building REQ immediately.
-        .onChange(of: locationChannelsModel.permissionState) {
-            reconcileGeoSession()
-        }
-        .onChange(of: geoGeohash) {
-            reconcileGeoSession()
-        }
-        .onChange(of: geoTabNeedsDeviceLocation) {
-            reconcileGeoSession()
-        }
-        .onChange(of: scenePhase) {
-            reconcileGeoSession()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: LocationNotesSettings.didChangeNotification)) { _ in
-            let enabled = LocationNotesSettings.enabled
-            locationNotesEnabled = enabled
-            reconcileGeoSession(notesEnabled: enabled)
-        }
-        .onDisappear {
-            if ownsLiveGeoRefresh {
-                locationChannelsModel.endLiveRefresh(owner: "notices")
-                ownsLiveGeoRefresh = false
-            }
-            if notesManager == nil {
-                LocationNotesPool.shared.release(liveGeoManager)
-            }
-            liveGeoManager = nil
-        }
-    }
-
-    private var sheetTitle: String {
-        switch lockedScope {
-        case .geo:
-            return String(localized: "app_info.location.notes.title", defaultValue: "Location Notes", comment: "Title for place-scoped notes sheet").capitalized
-        case .mesh, .none:
-            return Strings.title.capitalized
         }
     }
 
     private var headerSection: some View {
         VStack(alignment: .leading, spacing: 0) {
             ThemedSheetHeader(
-                title: sheetTitle,
-                subtitle: scopeSubtitle,
+                title: Strings.title.capitalized,
+                subtitle: "#mesh",
                 onClose: { dismiss() }
             )
 
-            VStack(alignment: .leading, spacing: 8) {
-                if lockedScope == nil {
-                    Picker(Strings.scopePicker, selection: $tab) {
-                        Text(Strings.geoTab.capitalized).tag(Tab.geo)
-                        Text(Strings.meshTab.capitalized).tag(Tab.mesh)
-                    }
-                    .pickerStyle(.segmented)
-                    .accessibilityLabel(Strings.scopePicker)
-                }
-                Text(tab == .geo ? Strings.geoDescription : Strings.meshDescription)
-                    .bitchatFont(size: 12)
-                    .foregroundColor(palette.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.horizontal, ChromeMetrics.sheetHeaderHorizontalPadding)
-            .padding(.top, 2)
-            .padding(.bottom, 10)
-            .themedSurface()
+            Text(Strings.meshDescription)
+                .bitchatFont(size: 12)
+                .foregroundColor(palette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, ChromeMetrics.sheetHeaderHorizontalPadding)
+                .padding(.top, 2)
+                .padding(.bottom, 10)
+                .themedSurface()
         }
-    }
-
-    private var scopeSubtitle: String? {
-        switch tab {
-        case .mesh:
-            return "#mesh"
-        case .geo:
-            return geoGeohash.map { "#\($0)" }
-        }
-    }
-
-    @ViewBuilder
-    private var contentSection: some View {
-        switch tab {
-        case .mesh:
-            NoticesList(
-                items: UnifiedNotices.merge(posts: board.posts(forGeohash: ""), notes: []),
-                showsSource: false,
-                loadStatus: nil,
-                board: board,
-                notesManager: nil
-            )
-        case .geo:
-            switch Self.geoPresentationState(
-                notesEnabled: locationNotesEnabled,
-                geohash: geoGeohash
-            ) {
-            case .disabled:
-                locationNotesDisabledSection
-            case .available(let geohash):
-                if let manager = activeNotesManager {
-                    GeoNoticesList(geohash: geohash, board: board, manager: manager)
-                } else {
-                    // Manager is created on appear; visible for one frame.
-                    Color.clear
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .onAppear { reconcileGeoSession() }
-                }
-            case .locationUnavailable:
-                locationUnavailableSection
-            }
-        }
-    }
-
-    private var locationNotesDisabledSection: some View {
-        ScrollView {
-            ThemedCard {
-                Toggle(
-                    isOn: Binding(
-                        get: { locationNotesEnabled },
-                        set: { enabled in
-                            locationNotesEnabled = enabled
-                            LocationNotesSettings.enabled = enabled
-                        }
-                    )
-                ) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(Strings.locationNotesTitle)
-                            .bitchatFont(size: 15, weight: .semibold)
-                            .foregroundColor(palette.primary)
-                        Text(Strings.locationNotesDescription)
-                            .bitchatFont(size: 13)
-                            .foregroundColor(palette.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .toggleStyle(.switch)
-            }
-            .padding(16)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var locationUnavailableSection: some View {
-        ScrollView {
-            ThemedCard {
-                Text(Strings.locationUnavailable)
-                    .bitchatFont(size: 13)
-                    .foregroundColor(palette.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Button(action: { locationChannelsModel.enableAndRefresh() }) {
-                    Text(Strings.enableLocation)
-                        .bitchatFont(size: 14, weight: .semibold)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .background(palette.accent)
-                        .foregroundColor(palette.accentForeground)
-                        .clipShape(RoundedRectangle(cornerRadius: palette.buttonRadius, style: .continuous))
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(16)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var composer: some View {
-        NoticesComposerBar(
-            tab: tab,
-            maxDraftLines: maxDraftLines,
-            draft: draft,
-            urgent: $urgent,
-            expiry: $expiry,
-            onSubmit: { content in send(content) }
-        )
     }
 
     private func send(_ content: String) -> Bool {
-        guard let geohash = activeGeohash else { return false }
-
-        // ∞ (geo default): a pure relay note with no NIP-40 tag. It skips
-        // the mesh board deliberately — a board copy must fade within days,
-        // which would contradict the permanence the user just picked.
-        if tab == .geo, expiry.isPermanent {
-            guard let manager = activeNotesManager else { return false }
-            manager.send(content: content, nickname: senderNickname, expiresAt: nil)
-            urgent = false
-            return true
+        guard let lifetime = expiry.duration ?? PostExpiry.defaultMesh.duration else {
+            return false
         }
-
-        // Expiring posts go to the board and are bridged to Nostr by
-        // BoardManager, so mesh and internet see the same notice with the
-        // chosen expiry (expiresAt on mesh, NIP-40 on the bridged note).
-        // Urgency is mesh-only.
-        let lifetime = expiry.duration ?? PostExpiry.defaultMesh.duration!
         let sent = board.createPost(
             content: content,
-            geohash: geohash,
-            urgent: tab == .mesh && urgent,
+            geohash: "",
+            urgent: urgent,
             lifetime: lifetime,
             nickname: senderNickname
         )
@@ -533,9 +118,8 @@ struct NoticesView: View {
 }
 
 /// Isolated composer child view so typing in the Notices sheet never
-/// invalidates `NoticesView.body` or re-merges `NoticesList`.
+/// invalidates `NoticesView.body` or rebuilds `NoticesList`.
 private struct NoticesComposerBar: View {
-    let tab: NoticesView.Tab
     let maxDraftLines: Int
     @Bindable var draft: ComposerTextDraft
     @Binding var urgent: Bool
@@ -552,33 +136,31 @@ private struct NoticesComposerBar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                if tab == .mesh {
-                    Button {
-                        urgent.toggle()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: urgent ? "exclamationmark.triangle.fill" : "exclamationmark.triangle")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text(NoticesView.Strings.urgentToggle)
-                                .bitchatFont(size: 11, weight: .semibold)
-                        }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(urgent ? palette.alertRed.opacity(0.16) : palette.cardBackground)
-                        .foregroundColor(urgent ? palette.alertRed : palette.secondary)
-                        .overlay(
-                            Capsule()
-                                .stroke(urgent ? palette.alertRed.opacity(0.4) : palette.cardBorder, lineWidth: 1)
-                        )
-                        .clipShape(Capsule())
+                Button {
+                    urgent.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: urgent ? "exclamationmark.triangle.fill" : "exclamationmark.triangle")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(NoticesView.Strings.urgentToggle)
+                            .bitchatFont(size: 11, weight: .semibold)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(NoticesView.Strings.urgentToggle)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(urgent ? palette.alertRed.opacity(0.16) : palette.cardBackground)
+                    .foregroundColor(urgent ? palette.alertRed : palette.secondary)
+                    .overlay(
+                        Capsule()
+                            .stroke(urgent ? palette.alertRed.opacity(0.4) : palette.cardBorder, lineWidth: 1)
+                    )
+                    .clipShape(Capsule())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel(NoticesView.Strings.urgentToggle)
 
                 Spacer()
 
-                PostExpiryMenu(selection: $expiry, allowsPermanent: tab == .geo)
+                PostExpiryMenu(selection: $expiry, allowsPermanent: false)
             }
             .padding(.horizontal, 14)
 
@@ -621,60 +203,10 @@ private struct NoticesComposerBar: View {
     }
 }
 
-/// Value snapshot of `LocationNotesManager`'s loading state so `NoticesList`
-/// re-renders when state/initialLoadComplete/errorMessage change even while
-/// `items` is unchanged (e.g. empty geohash finishing EOSE or transitioning to
-/// `.connecting`/`.noRelays`).
-private struct NotesLoadStatus: Equatable {
-    let state: LocationNotesManager.State
-    let initialLoadComplete: Bool
-    let errorMessage: String?
-
-    @MainActor
-    init(_ manager: LocationNotesManager) {
-        self.state = manager.state
-        self.initialLoadComplete = manager.initialLoadComplete
-        self.errorMessage = manager.errorMessage
-    }
-}
-
-/// The geo tab's list: renders the sheet-owned Nostr notes subscription
-/// merged with the board posts for the same geohash. The manager lives on
-/// `NoticesView` so the composer can post through the same instance (∞
-/// notes local-echo into this list).
-private struct GeoNoticesList: View {
-    let geohash: String
-    @ObservedObject var board: BoardManager
-    @ObservedObject var notesManager: LocationNotesManager
-
-    init(geohash: String, board: BoardManager, manager: LocationNotesManager) {
-        self.geohash = geohash.lowercased()
-        self.board = board
-        self.notesManager = manager
-    }
-
-    var body: some View {
-        NoticesList(
-            items: UnifiedNotices.merge(
-                posts: board.posts(forGeohash: geohash),
-                notes: notesManager.notes
-            ),
-            showsSource: true,
-            loadStatus: NotesLoadStatus(notesManager),
-            board: board,
-            notesManager: notesManager
-        )
-    }
-}
-
-/// Renders merged notices with per-source affordances: swipe-delete for own
-/// items and a mesh/net badge when sources mix.
+/// Renders mesh-local notices with delete actions for own posts.
 private struct NoticesList: View {
     let items: [NoticeItem]
-    let showsSource: Bool
-    let loadStatus: NotesLoadStatus?
     let board: BoardManager
-    let notesManager: LocationNotesManager?
 
     @ThemedPalette private var palette
 
@@ -683,30 +215,25 @@ private struct NoticesList: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 10) {
-                statusRows
-                    .padding(.horizontal, max(0, ChromeMetrics.sheetHeaderHorizontalPadding - 16))
-
                 if items.isEmpty {
-                    if showEmptyState {
-                        VStack(spacing: 10) {
-                            Image(systemName: "pin")
-                                .font(.system(size: 24, weight: .medium))
-                                .foregroundColor(palette.secondary)
-                                .frame(width: 52, height: 52)
-                                .background(palette.cardBackground)
-                                .clipShape(Circle())
-                            Text(Strings.emptyTitle)
-                                .bitchatFont(size: 15, weight: .semibold)
-                                .foregroundColor(palette.primary)
-                            Text(Strings.emptySubtitle)
-                                .bitchatFont(size: 13)
-                                .foregroundColor(palette.secondary)
-                                .multilineTextAlignment(.center)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 48)
-                        .padding(.horizontal, 24)
+                    VStack(spacing: 10) {
+                        Image(systemName: "pin")
+                            .font(.system(size: 24, weight: .medium))
+                            .foregroundColor(palette.secondary)
+                            .frame(width: 52, height: 52)
+                            .background(palette.cardBackground)
+                            .clipShape(Circle())
+                        Text(Strings.emptyTitle)
+                            .bitchatFont(size: 15, weight: .semibold)
+                            .foregroundColor(palette.primary)
+                        Text(Strings.emptySubtitle)
+                            .bitchatFont(size: 13)
+                            .foregroundColor(palette.secondary)
+                            .multilineTextAlignment(.center)
                     }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 48)
+                    .padding(.horizontal, 24)
                 } else {
                     ForEach(items) { item in
                         row(item)
@@ -716,90 +243,18 @@ private struct NoticesList: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
         }
-        .refreshable {
-            notesManager?.refresh()
-        }
         .scrollDismissesKeyboard(.interactively)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// Notes may still be loading or unreachable; only claim "no notices yet"
-    /// once the sources settled.
-    private var showEmptyState: Bool {
-        guard let loadStatus else { return true }
-        return loadStatus.initialLoadComplete
-            && loadStatus.state != .loading
-            && loadStatus.state != .connecting
-    }
-
-    @ViewBuilder
-    private var statusRows: some View {
-        if let loadStatus {
-            if loadStatus.state == .loading && !loadStatus.initialLoadComplete {
-                HStack(spacing: 10) {
-                    ProgressView()
-                    Text(Strings.loadingNotes)
-                        .bitchatFont(size: 12)
-                        .foregroundColor(palette.secondary)
-                    Spacer()
-                }
-                .padding(.vertical, 8)
-            } else if loadStatus.state == .connecting {
-                HStack(spacing: 10) {
-                    ProgressView()
-                    Text(Strings.connectingRelays)
-                        .bitchatFont(size: 12)
-                        .foregroundColor(palette.secondary)
-                    Spacer()
-                }
-                .padding(.vertical, 8)
-            } else if loadStatus.state == .noRelays {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(Strings.noRelaysNearby)
-                        .bitchatFont(size: 13, weight: .semibold)
-                    Text(Strings.relaysRetryHint)
-                        .bitchatFont(size: 12)
-                        .foregroundColor(palette.secondary)
-                    Button(Strings.retry) { notesManager?.refresh() }
-                        .bitchatFont(size: 12)
-                        .buttonStyle(.plain)
-                }
-                .padding(.bottom, 8)
-            } else if let error = loadStatus.errorMessage {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .bitchatFont(size: 12)
-                        Text(error)
-                            .bitchatFont(size: 12)
-                        Spacer()
-                    }
-                    Button(Strings.dismissError) { notesManager?.clearError() }
-                        .bitchatFont(size: 12)
-                        .buttonStyle(.plain)
-                }
-                .padding(.bottom, 8)
-            }
-        }
-    }
-
     private func canDelete(_ item: NoticeItem) -> Bool {
-        switch item.source {
-        case .board(let post):
-            return board.isOwnPost(post)
-        case .nostr(let note):
-            return notesManager?.isOwnNote(note) ?? false
-        }
+        guard case .board(let post) = item.source else { return false }
+        return board.isOwnPost(post)
     }
 
     private func delete(_ item: NoticeItem) {
-        switch item.source {
-        case .board(let post):
-            // Tombstones the board post and asks to delete its bridged Nostr copy.
-            board.deletePost(post, notesManager: notesManager)
-        case .nostr(let note):
-            notesManager?.delete(note: note)
-        }
+        guard case .board(let post) = item.source else { return }
+        board.deletePost(post, notesManager: nil)
     }
 
     private func row(_ item: NoticeItem) -> some View {
@@ -833,9 +288,6 @@ private struct NoticesList: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 4)
-                if showsSource {
-                    sourceBadge(item)
-                }
                 if isOwn {
                     Button {
                         delete(item)
@@ -870,20 +322,5 @@ private struct NoticesList: View {
                 Button(Strings.deleteAction) { delete(item) }
             }
         }
-    }
-
-    private func sourceBadge(_ item: NoticeItem) -> some View {
-        HStack(spacing: 3) {
-            Image(systemName: item.isBoardPost ? "antenna.radiowaves.left.and.right" : "globe")
-                .font(.system(size: 10, weight: .medium))
-            Text(item.isBoardPost ? Strings.meshSource : Strings.nostrSource)
-                .bitchatFont(size: 10, weight: .medium)
-        }
-        .foregroundColor(palette.secondary)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .background(palette.secondary.opacity(0.10))
-        .clipShape(Capsule())
-        .accessibilityLabel(item.isBoardPost ? Strings.meshSource : Strings.nostrSource)
     }
 }

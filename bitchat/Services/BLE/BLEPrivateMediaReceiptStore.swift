@@ -81,6 +81,7 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
     private final class Runtime: @unchecked Sendable {
         let lock = NSLock()
         var snapshot: LedgerSnapshot?
+        var pendingUnlinkMessageIDs: Set<String> = []
         var cachedFilesRoot: URL?
         var cachedIncomingDirectoryPaths: Set<String> = []
     }
@@ -120,6 +121,7 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
     func resetForPanic() {
         runtime.lock.lock()
         runtime.snapshot = nil
+        runtime.pendingUnlinkMessageIDs.removeAll(keepingCapacity: false)
         runtime.cachedFilesRoot = nil
         runtime.cachedIncomingDirectoryPaths.removeAll(keepingCapacity: false)
         runtime.lock.unlock()
@@ -279,6 +281,15 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
         guard !newIDs.isEmpty else { return true }
 
         let stableIDSet = Set(stableIDs)
+        var otherOwnedPaths = Set<String>()
+        for (otherID, record) in snapshot.records where !stableIDSet.contains(otherID) {
+            if let path = record.relativePath {
+                otherOwnedPaths.insert(path)
+            }
+            if let pending = record.pendingUnlinkPaths {
+                otherOwnedPaths.formUnion(pending)
+            }
+        }
         var updated = snapshot
         for messageID in newIDs {
             let relativePaths = Array(Set([
@@ -289,12 +300,7 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
             guard !relativePaths.isEmpty,
                   relativePaths.count <= Self.maximumDeletionPathsPerMessage,
                   relativePaths.allSatisfy({ isSafeDeletionTarget(relativePath: $0) }),
-                  !snapshot.records.contains(where: { otherID, record in
-                      otherID != messageID
-                          && !stableIDSet.contains(otherID)
-                          && (record.relativePath.map(relativePaths.contains) == true
-                              || !(Set(record.pendingUnlinkPaths ?? []).isDisjoint(with: relativePaths)))
-                  }) else {
+                  !relativePaths.contains(where: { otherOwnedPaths.contains($0) }) else {
                 return false
             }
 
@@ -316,6 +322,7 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
             return false
         }
         runtime.snapshot = updated
+        runtime.pendingUnlinkMessageIDs.formUnion(newIDs)
         retryPendingUnlinks(in: &updated, ledgerURL: ledgerURL)
         return true
     }
@@ -430,6 +437,9 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
         }
 
         runtime.snapshot = snapshot
+        runtime.pendingUnlinkMessageIDs = Set(snapshot.records.compactMap { id, record in
+            record.kind == .tombstone && !(record.pendingUnlinkPaths ?? []).isEmpty ? id : nil
+        })
         retryPendingUnlinks(in: &snapshot, ledgerURL: ledgerURL)
         return true
     }
@@ -553,42 +563,67 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
     // MARK: - Maintenance & Persistence
 
     private func retryPendingUnlinks(in snapshot: inout LedgerSnapshot, ledgerURL: URL) {
+        guard !runtime.pendingUnlinkMessageIDs.isEmpty else { return }
         var changed = false
-        for (messageID, var record) in snapshot.records {
-            guard record.kind == .tombstone,
+        var stillPending = Set<String>()
+        for messageID in runtime.pendingUnlinkMessageIDs {
+            guard var record = snapshot.records[messageID],
+                  record.kind == .tombstone,
                   let paths = record.pendingUnlinkPaths,
                   !paths.isEmpty else {
                 continue
             }
             let remaining = paths.filter { !removePayload(atRelativePath: $0) }
+            if !remaining.isEmpty {
+                stillPending.insert(messageID)
+            }
             if remaining != paths {
                 record.pendingUnlinkPaths = remaining.isEmpty ? nil : remaining
                 snapshot.records[messageID] = record
                 changed = true
             }
         }
-        if changed, persist(snapshot, to: ledgerURL) {
-            runtime.snapshot = snapshot
+        if changed {
+            if persist(snapshot, to: ledgerURL) {
+                runtime.snapshot = snapshot
+                runtime.pendingUnlinkMessageIDs = stillPending
+            }
+        } else {
+            runtime.pendingUnlinkMessageIDs = stillPending
         }
     }
 
     private func pruneExpiredAndOverflow(in snapshot: inout LedgerSnapshot, at date: Date) -> Bool {
         var changed = false
+        var expiredIDs: [String] = []
         for (messageID, record) in snapshot.records {
+            // Check expiry BEFORE touching the filesystem via `existingPayload`
+            // so unexpired accepted records incur zero `stat()` / URL canonicalization.
+            guard isExpired(record.recordedAt, at: date) else { continue }
+            let hasPendingUnlinks = !(record.pendingUnlinkPaths ?? []).isEmpty
+            guard !hasPendingUnlinks else { continue }
             let retainsAccepted = record.kind == .accepted
                 && record.relativePath.flatMap(existingPayload) != nil
-            let hasPendingUnlinks = !(record.pendingUnlinkPaths ?? []).isEmpty
-            if isExpired(record.recordedAt, at: date), !retainsAccepted, !hasPendingUnlinks {
-                snapshot.records.removeValue(forKey: messageID)
-                changed = true
+            if !retainsAccepted {
+                expiredIDs.append(messageID)
             }
         }
+        for messageID in expiredIDs {
+            snapshot.records.removeValue(forKey: messageID)
+            changed = true
+        }
 
-        for kind in [ReceiptRecord.Kind.accepted, .tombstone] {
-            let allMatching = snapshot.records.filter { $0.value.kind == kind }
-            let overflow = allMatching.count - capacity
+        var acceptedCount = 0
+        var tombstoneCount = 0
+        for record in snapshot.records.values {
+            if record.kind == .accepted { acceptedCount += 1 }
+            else { tombstoneCount += 1 }
+        }
+        for (kind, count) in [(ReceiptRecord.Kind.accepted, acceptedCount), (.tombstone, tombstoneCount)] {
+            let overflow = count - capacity
             guard overflow > 0 else { continue }
-            let eligible = allMatching.filter { _, record in
+            let eligible = snapshot.records.filter { _, record in
+                guard record.kind == kind else { return false }
                 if kind == .accepted {
                     return record.relativePath.flatMap(existingPayload) == nil
                 }
@@ -633,19 +668,32 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
     /// dropped, because no lookup can reach them. Returns whether the
     /// snapshot changed.
     private func quarantineInvalidRecords(in snapshot: inout LedgerSnapshot) -> Bool {
-        let original = snapshot
-        snapshot.quarantined = snapshot.quarantined.filter(PrivateMediaMessageIdentity.isStableID)
-        for (id, record) in original.records {
-            let isStable = PrivateMediaMessageIdentity.isStableID(id)
-            if isStable, isValid(record) { continue }
-            snapshot.records.removeValue(forKey: id)
-            if isStable {
-                snapshot.quarantined.insert(id)
+        var changed = false
+        let quarantinedBefore = snapshot.quarantined.count
+        if quarantinedBefore > 0 {
+            snapshot.quarantined = snapshot.quarantined.filter(PrivateMediaMessageIdentity.isStableID)
+            if snapshot.quarantined.count != quarantinedBefore {
+                changed = true
             }
         }
-        guard snapshot != original else { return false }
+        var invalidRecords: [(id: String, isStable: Bool)] = []
+        for (id, record) in snapshot.records {
+            let isStable = PrivateMediaMessageIdentity.isStableID(id)
+            if isStable, isValid(record) { continue }
+            invalidRecords.append((id, isStable))
+        }
+        if !invalidRecords.isEmpty {
+            changed = true
+            for entry in invalidRecords {
+                snapshot.records.removeValue(forKey: entry.id)
+                if entry.isStable {
+                    snapshot.quarantined.insert(entry.id)
+                }
+            }
+        }
+        guard changed else { return false }
         SecureLogger.warning(
-            "⚠️ Quarantined \(original.records.count - snapshot.records.count) invalid private-media receipt record(s)",
+            "⚠️ Quarantined \(invalidRecords.count) invalid private-media receipt record(s)",
             category: .media
         )
         return true
