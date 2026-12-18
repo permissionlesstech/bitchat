@@ -49,6 +49,8 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     /// The peer's current entry in the unified peer service, if known.
     func unifiedPeer(for peerID: PeerID) -> BitchatPeer?
     func noiseSessionState(for peerID: PeerID) -> LazyHandshakeState
+    func isPeerBlocked(_ peerID: PeerID) -> Bool
+    func isNostrBlocked(pubkeyHexLowercased: String) -> Bool
     func stopMeshServices()
     /// Re-reads the transport's current Bluetooth state and updates the alert UI.
     func refreshBluetoothState()
@@ -58,6 +60,8 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     @discardableResult
     func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool
     func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity)
+    @discardableResult
+    func sendAccountReadReceipt(_ messageID: String, toRecipientHex recipientHex: String) -> Bool
 
     // MARK: Nostr & geohash
     func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity
@@ -99,6 +103,28 @@ extension ChatViewModel: ChatLifecycleContext {
         // ChatViewModelBootstrapper re-scans the open chat when
         // `$isDMRelayConnected` or `$activationAllowed` becomes true.
         isNostrDMRelayConnected()
+    }
+
+    @discardableResult
+    func sendAccountReadReceipt(_ messageID: String, toRecipientHex recipientHex: String) -> Bool {
+        let normalizedHex = FavoritesPersistenceService.nostrPubkeyHex(from: recipientHex)
+            ?? recipientHex.lowercased()
+        guard canSendGeohashReadReceipt,
+              !normalizedHex.isEmpty,
+              !isNostrBlocked(pubkeyHexLowercased: normalizedHex),
+              !nostrKeyMapping.contains(where: { key, value in
+                  value.caseInsensitiveCompare(normalizedHex) == .orderedSame && isPeerBlocked(key)
+              }),
+              let identity = currentNostrIdentity() else {
+            return false
+        }
+        if let mappedNoiseKey = FavoritesPersistenceService.shared.noisePublicKey(forNostrPubkey: normalizedHex)
+            ?? nostrPeerRouteStore.noisePublicKey(forNostrPubkey: normalizedHex),
+           isPeerBlocked(PeerID(hexData: mappedNoiseKey)) {
+            return false
+        }
+        sendNostrReadReceipt(messageID, toRecipientHex: normalizedHex, from: identity, isGeohashDM: false)
+        return true
     }
 
     func scheduleOnMainAfter(_ delay: TimeInterval, _ work: @escaping @MainActor () -> Void) {
@@ -288,6 +314,10 @@ final class ChatLifecycleCoordinator {
             }
             guard context.canSendGeohashReadReceipt,
                   let recipientHex = context.nostrKeyMapping[peerID],
+                  !context.isNostrBlocked(
+                      pubkeyHexLowercased: FavoritesPersistenceService.nostrPubkeyHex(from: recipientHex)
+                          ?? recipientHex.lowercased()
+                  ),
                   NostrPeerInteropStore.shared.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true else {
                 return
             }
@@ -367,8 +397,26 @@ final class ChatLifecycleCoordinator {
 
             // Only record the receipt as sent when it actually left via a
             // reachable transport; a dropped receipt stays unmarked so the
-            // next read scan retries it instead of burning it forever.
+            // next read scan retries it instead of burning it forever. When no
+            // direct/BLE route is reachable (for example a one-sided favorite
+            // or non-mutual peer who DMed our account mailbox), fall back to a
+            // recipient-less account READ on `.nostrDM`.
             if context.routeReadReceipt(receipt, to: recipientPeerID) {
+                context.markReadReceiptSent(message.id, in: readThread)
+            } else if context.geohashForGeoDM(readThread) == nil,
+                      context.geohashForGeoDM(peerID) == nil,
+                      let recipientHex = context.nostrKeyMapping[readThread] ?? context.nostrKeyMapping[peerID],
+                      !isAccountReadFallbackBlocked(
+                          peerID: peerID,
+                          recipientPeerID: recipientPeerID,
+                          senderPeerID: senderPeerID,
+                          readThread: readThread,
+                          aliases: resolvedAliases,
+                          recipientHex: recipientHex,
+                          in: context
+                      ),
+                      NostrPeerInteropStore.shared.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true,
+                      context.sendAccountReadReceipt(message.id, toRecipientHex: recipientHex) {
                 context.markReadReceiptSent(message.id, in: readThread)
             }
         }
@@ -451,6 +499,39 @@ private extension ChatLifecycleCoordinator {
             shortAlias: shortAlias,
             nostrAlias: contextAliases.nostrPeerID
         )
+    }
+
+    func isAccountReadFallbackBlocked(
+        peerID: PeerID,
+        recipientPeerID: PeerID,
+        senderPeerID: PeerID,
+        readThread: PeerID,
+        aliases: ResolvedReadAliases,
+        recipientHex: String,
+        in context: any ChatLifecycleContext
+    ) -> Bool {
+        let normalizedHex = FavoritesPersistenceService.nostrPubkeyHex(from: recipientHex)
+            ?? recipientHex.lowercased()
+        if !normalizedHex.isEmpty,
+           context.isNostrBlocked(pubkeyHexLowercased: normalizedHex) {
+            return true
+        }
+        var checked: Set<PeerID> = []
+        let candidates: [PeerID?] = [
+            peerID,
+            recipientPeerID,
+            senderPeerID,
+            readThread,
+            aliases.noiseKeyPeerID,
+            aliases.shortAlias,
+            aliases.nostrAlias
+        ]
+        for candidate in candidates.compactMap({ $0 }) where checked.insert(candidate).inserted {
+            if context.isPeerBlocked(candidate) {
+                return true
+            }
+        }
+        return false
     }
 
     /// Returns whether the notice actually went out, so the caller can keep

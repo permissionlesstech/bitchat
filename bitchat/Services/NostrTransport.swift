@@ -199,6 +199,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
     private enum QueuedAck {
         case readDirect(ReadReceipt, PeerID)
         case deliveredDirect(messageID: String, peerID: PeerID)
+        case deliveredAccount(messageID: String, recipientHex: String, expectedSenderPubkeyHex: String)
+        case readAccount(messageID: String, recipientHex: String, expectedSenderPubkeyHex: String)
         case deliveredGeohash(messageID: String, recipientHex: String, identity: NostrIdentity)
         case readGeohash(messageID: String, recipientHex: String, identity: NostrIdentity)
 
@@ -206,18 +208,19 @@ final class NostrTransport: Transport, @unchecked Sendable {
         /// never retries it. DELIVERED acks are dropped first.
         var isEvictable: Bool {
             switch self {
-            case .readDirect, .readGeohash: return false
-            case .deliveredDirect, .deliveredGeohash: return true
+            case .readDirect, .readAccount, .readGeohash: return false
+            case .deliveredDirect, .deliveredAccount, .deliveredGeohash: return true
             }
         }
 
-        /// The pacing lane: one per sending identity. Direct acks go out from
-        /// the account identity on the `.nostrDM` stream; geohash acks from
-        /// the identity they carry, on that identity's `.nostrGeo` stream. So
-        /// each relay stream still sees at most one paced lane.
+        /// The pacing lane: one per sending identity / relay stream. Direct and
+        /// recipient-less account acks go out from the account identity on the
+        /// `.nostrDM` stream; geohash acks from the identity they carry, on that
+        /// identity's `.nostrGeo` stream. So each relay stream still sees at
+        /// most one paced lane.
         var paceLane: String {
             switch self {
-            case .readDirect, .deliveredDirect:
+            case .readDirect, .deliveredDirect, .readAccount, .deliveredAccount:
                 return AckPacer.directLane
             case .deliveredGeohash(_, _, let identity), .readGeohash(_, _, let identity):
                 return identity.publicKeyHex.lowercased()
@@ -974,6 +977,34 @@ final class NostrTransport: Transport, @unchecked Sendable {
 
 extension NostrTransport {
 
+    // MARK: Account recipient-less ACK helpers
+    /// Queues a recipient-less `DELIVERED` ACK for an inbound account DM over
+    /// `.nostrDM`, bound to `identity.publicKeyHex` so an identity replacement
+    /// or wipe before paced dispatch drops the ACK rather than signing with a
+    /// retired key or opening a synthetic `.nostrGeo` pool.
+    func sendAccountDeliveryAck(for messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity) {
+        enqueueAck(
+            .deliveredAccount(
+                messageID: messageID,
+                recipientHex: recipientHex,
+                expectedSenderPubkeyHex: identity.publicKeyHex.lowercased()
+            )
+        )
+    }
+
+    /// Queues a recipient-less `READ` receipt for an inbound account DM over
+    /// `.nostrDM`, bound to `identity.publicKeyHex` so an identity replacement
+    /// or wipe before paced dispatch drops the receipt cleanly.
+    func sendAccountReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity) {
+        enqueueAck(
+            .readAccount(
+                messageID: messageID,
+                recipientHex: recipientHex,
+                expectedSenderPubkeyHex: identity.publicKeyHex.lowercased()
+            )
+        )
+    }
+
     // MARK: Geohash ACK helpers
     func sendDeliveryAckGeohash(for messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity) {
         enqueueAck(.deliveredGeohash(messageID: messageID, recipientHex: recipientHex, identity: identity))
@@ -989,13 +1020,7 @@ extension NostrTransport {
         if let geohash = dependencies.geohashForIdentity(identity), !geohash.isEmpty {
             return .nostrGeo(geohash)
         }
-        let pubkeyHex = identity.publicKeyHex.lowercased()
-        if !pubkeyHex.isEmpty,
-           let currentIdentity = try? dependencies.currentIdentity(),
-           pubkeyHex == currentIdentity.publicKeyHex.lowercased() {
-            return .nostrDM
-        }
-        return .nostrGeo("dm-\(pubkeyHex.prefix(12))")
+        return .nostrGeo("dm-\(identity.publicKeyHex.lowercased().prefix(12))")
     }
 
     func sendPrivateMessageGeohash(content: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, messageID: String) {
@@ -1262,6 +1287,28 @@ extension NostrTransport {
                     return
                 }
                 sendWrappedMessage(content: ack, recipientHex: recipientHex, senderIdentity: senderIdentity, registerPending: true, isolationContext: .nostrDM, expectedGeneration: generation)
+
+            case .deliveredAccount(let messageID, let recipientHex, let expectedSenderPubkeyHex):
+                guard !expectedSenderPubkeyHex.isEmpty,
+                      let senderIdentity = try? dependencies.currentIdentity(),
+                      senderIdentity.publicKeyHex.lowercased() == expectedSenderPubkeyHex,
+                      dependencies.peerInteropStore.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true else {
+                    return
+                }
+                SecureLogger.debug("NostrTransport: send account DELIVERED mid=\(messageID.prefix(8))…", category: .nostr)
+                guard let embedded = NostrEmbeddedBitChat.encodeAckForNostrNoRecipient(type: .delivered, messageID: messageID) else { return }
+                sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: senderIdentity, registerPending: true, isolationContext: .nostrDM, expectedGeneration: generation)
+
+            case .readAccount(let messageID, let recipientHex, let expectedSenderPubkeyHex):
+                guard !expectedSenderPubkeyHex.isEmpty,
+                      let senderIdentity = try? dependencies.currentIdentity(),
+                      senderIdentity.publicKeyHex.lowercased() == expectedSenderPubkeyHex,
+                      dependencies.peerInteropStore.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true else {
+                    return
+                }
+                SecureLogger.debug("NostrTransport: send account READ mid=\(messageID.prefix(8))…", category: .nostr)
+                guard let embedded = NostrEmbeddedBitChat.encodeAckForNostrNoRecipient(type: .readReceipt, messageID: messageID) else { return }
+                sendWrappedMessage(content: embedded, recipientHex: recipientHex, senderIdentity: senderIdentity, registerPending: true, isolationContext: .nostrDM, expectedGeneration: generation)
 
             case .deliveredGeohash(let messageID, let recipientHex, let identity):
                 SecureLogger.debug("GeoDM: send DELIVERED mid=\(messageID.prefix(8))…", category: .nostr)

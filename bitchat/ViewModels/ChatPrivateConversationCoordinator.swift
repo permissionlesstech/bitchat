@@ -754,7 +754,7 @@ final class ChatPrivateConversationCoordinator {
             // reconnected); skip redundant ACKs for already-persisted history or
             // BLE-delivered duplicates so reconnects never cause ACK push storms.
             if context.consumePendingPushHandoffAck(messageId) {
-                sendDeliveryAckIfNeeded(to: messageId, senderPubKey: senderPubkey, from: id)
+                sendDeliveryAckIfNeeded(to: messageId, senderPubKey: senderPubkey, from: id, isGeohashDM: isGeohashDM)
             }
             // If this message was already inserted ahead of relay replay (e.g.
             // via the Notification Service Extension handoff on tap) while the
@@ -766,7 +766,13 @@ final class ChatPrivateConversationCoordinator {
                !context.isOutgoingPrivateMessage(messageId, toAny: aliases),
                !context.hasHandledRead(messageId, in: conversationPeerID) {
                 if context.sendReadReceiptsEnabled {
-                    sendReadReceiptIfNeeded(to: messageId, senderPubKey: senderPubkey, from: id, in: conversationPeerID)
+                    sendReadReceiptIfNeeded(
+                        to: messageId,
+                        senderPubKey: senderPubkey,
+                        from: id,
+                        in: conversationPeerID,
+                        isGeohashDM: isGeohashDM
+                    )
                 } else {
                     context.markReadReceiptWithheld(messageId, in: conversationPeerID)
                 }
@@ -777,7 +783,7 @@ final class ChatPrivateConversationCoordinator {
         // Ack only once block, control, deletion, and duplicate checks pass.
         // Outbox retries of a message we've already acked are dropped by the
         // dedup guard, and markGeoDeliveryAckSent dedups sends per identity.
-        sendDeliveryAckIfNeeded(to: messageId, senderPubKey: senderPubkey, from: id)
+        sendDeliveryAckIfNeeded(to: messageId, senderPubKey: senderPubkey, from: id, isGeohashDM: isGeohashDM)
 
         let message = processActionMessage(
             BitchatMessage(
@@ -811,7 +817,13 @@ final class ChatPrivateConversationCoordinator {
 
         if isViewing {
             if context.sendReadReceiptsEnabled {
-                sendReadReceiptIfNeeded(to: messageId, senderPubKey: senderPubkey, from: id, in: conversationPeerID)
+                sendReadReceiptIfNeeded(
+                    to: messageId,
+                    senderPubKey: senderPubkey,
+                    from: id,
+                    in: conversationPeerID,
+                    isGeohashDM: isGeohashDM
+                )
             } else {
                 // Receipts are off: record the read as handled, so turning
                 // receipts on later never sends a READ for it after the fact.
@@ -975,16 +987,27 @@ final class ChatPrivateConversationCoordinator {
         }
     }
 
-    func sendDeliveryAckIfNeeded(to messageId: String, senderPubKey: String, from id: NostrIdentity) {
+    func sendDeliveryAckIfNeeded(
+        to messageId: String,
+        senderPubKey: String,
+        from id: NostrIdentity,
+        isGeohashDM: Bool = true
+    ) {
         guard let context, context.markGeoDeliveryAckSent(messageId, fromIdentity: id.publicKeyHex) else { return }
-        context.sendGeohashDeliveryAck(for: messageId, toRecipientHex: senderPubKey, from: id)
+        context.sendNostrDeliveryAck(for: messageId, toRecipientHex: senderPubKey, from: id, isGeohashDM: isGeohashDM)
     }
 
     /// Sends a READ for `messageId` from `id` unless `peerID`'s thread
     /// already handled that read.
-    func sendReadReceiptIfNeeded(to messageId: String, senderPubKey: String, from id: NostrIdentity, in peerID: PeerID) {
+    func sendReadReceiptIfNeeded(
+        to messageId: String,
+        senderPubKey: String,
+        from id: NostrIdentity,
+        in peerID: PeerID,
+        isGeohashDM: Bool = true
+    ) {
         guard let context, context.markReadReceiptSent(messageId, in: peerID) else { return }
-        context.sendGeohashReadReceipt(messageId, toRecipientHex: senderPubKey, from: id)
+        context.sendNostrReadReceipt(messageId, toRecipientHex: senderPubKey, from: id, isGeohashDM: isGeohashDM)
     }
 
     func handlePrivateMessage(_ message: BitchatMessage) {

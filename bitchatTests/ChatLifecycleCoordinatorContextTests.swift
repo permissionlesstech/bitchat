@@ -125,6 +125,8 @@ private final class MockChatLifecycleContext: ChatLifecycleContext {
     var nicknamesByPeerID: [PeerID: String] = [:]
     var peersByID: [PeerID: BitchatPeer] = [:]
     var noiseSessionStates: [PeerID: LazyHandshakeState] = [:]
+    var blockedPeerIDs: Set<PeerID> = []
+    var blockedNostrPubkeysLowercased: Set<String> = []
     private(set) var stopMeshServicesCount = 0
     private(set) var refreshBluetoothStateCount = 0
 
@@ -133,6 +135,10 @@ private final class MockChatLifecycleContext: ChatLifecycleContext {
     func noiseSessionState(for peerID: PeerID) -> LazyHandshakeState {
         noiseSessionStates[peerID] ?? .none
     }
+    func isPeerBlocked(_ peerID: PeerID) -> Bool { blockedPeerIDs.contains(peerID) }
+    func isNostrBlocked(pubkeyHexLowercased: String) -> Bool {
+        blockedNostrPubkeysLowercased.contains(pubkeyHexLowercased.lowercased())
+    }
     func stopMeshServices() { stopMeshServicesCount += 1 }
     func refreshBluetoothState() { refreshBluetoothStateCount += 1 }
 
@@ -140,6 +146,8 @@ private final class MockChatLifecycleContext: ChatLifecycleContext {
     private(set) var routedPrivateMessages: [(content: String, peerID: PeerID, recipientNickname: String)] = []
     private(set) var routedReadReceipts: [(messageID: String, peerID: PeerID)] = []
     private(set) var geoReadReceipts: [(messageID: String, recipientHex: String)] = []
+    private(set) var accountReadReceipts: [(messageID: String, recipientHex: String)] = []
+    var sendAccountReadReceiptResult = true
 
     func routePrivateMessage(_ content: String, to peerID: PeerID, recipientNickname: String, messageID: String) {
         routedPrivateMessages.append((content, peerID, recipientNickname))
@@ -153,6 +161,12 @@ private final class MockChatLifecycleContext: ChatLifecycleContext {
 
     func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity) {
         geoReadReceipts.append((messageID, recipientHex))
+    }
+
+    func sendAccountReadReceipt(_ messageID: String, toRecipientHex recipientHex: String) -> Bool {
+        guard canSendGeohashReadReceipt, sendAccountReadReceiptResult else { return false }
+        accountReadReceipts.append((messageID, recipientHex))
+        return true
     }
 
     // Nostr & geohash
@@ -779,6 +793,75 @@ struct ChatLifecycleCoordinatorContextTests {
         #expect(!context.unreadPrivateMessages.contains(shortPeerID))
         #expect(context.unreadPrivateMessages.contains(unrelatedGeoDM))
         #expect(!context.sentReadReceipts.contains("plaintext-alias-msg"))
+    }
+
+    @Test @MainActor
+    func markPrivateMessagesAsRead_fallsBackToRecipientlessAccountReadWhenDirectRouteUnavailable() {
+        let context = MockChatLifecycleContext()
+        context.routeReadReceiptResult = false
+        let coordinator = ChatLifecycleCoordinator(context: context)
+
+        let oneSidedNoiseKey = Data((50..<82).map(UInt8.init))
+        let oneSidedPeerID = PeerID(hexData: oneSidedNoiseKey)
+        let senderHex = String(repeating: "e5", count: 32)
+        NostrPeerInteropStore.shared.recordMode(.bitchatNIP44v2, forPubkeyHex: senderHex)
+        context.nostrKeyMapping[oneSidedPeerID] = senderHex
+        context.privateChats[oneSidedPeerID] = [
+            makePrivateMessage(id: "onesided-msg-1", senderPeerID: oneSidedPeerID)
+        ]
+
+        // Offline `.nostrDM`: leaves read unmarked so reconnect retries it.
+        context.canSendGeohashReadReceipt = false
+        coordinator.markPrivateMessagesAsRead(from: oneSidedPeerID)
+        #expect(context.accountReadReceipts.isEmpty)
+        #expect(!context.hasHandledRead("onesided-msg-1", in: oneSidedPeerID))
+
+        // Connected `.nostrDM`: sends recipient-less account READ and records thread read.
+        context.canSendGeohashReadReceipt = true
+        coordinator.markPrivateMessagesAsRead(from: oneSidedPeerID)
+        #expect(context.accountReadReceipts.count == 1)
+        #expect(context.accountReadReceipts.first?.messageID == "onesided-msg-1")
+        #expect(context.accountReadReceipts.first?.recipientHex == senderHex)
+        #expect(context.hasHandledRead("onesided-msg-1", in: oneSidedPeerID))
+    }
+
+    @Test @MainActor
+    func markPrivateMessagesAsRead_rejectsBlockedPeerBeforeAccountReadFallback() {
+        let context = MockChatLifecycleContext()
+        context.routeReadReceiptResult = false
+        let coordinator = ChatLifecycleCoordinator(context: context)
+
+        let peerNoiseKey = Data((90..<122).map(UInt8.init))
+        let peerID = PeerID(hexData: peerNoiseKey)
+        let senderHex = String(repeating: "f6", count: 32)
+        NostrPeerInteropStore.shared.recordMode(.bitchatNIP44v2, forPubkeyHex: senderHex)
+        context.nostrKeyMapping[peerID] = senderHex
+        context.privateChats[peerID] = [
+            makePrivateMessage(id: "blocked-msg-1", senderPeerID: peerID)
+        ]
+
+        // 1. Open chat offline, then block peer on Noise blocklist and reconnect.
+        context.canSendGeohashReadReceipt = false
+        coordinator.markPrivateMessagesAsRead(from: peerID)
+        context.blockedPeerIDs = [peerID]
+        context.canSendGeohashReadReceipt = true
+        coordinator.markPrivateMessagesAsRead(from: peerID)
+        #expect(context.accountReadReceipts.isEmpty)
+        #expect(!context.hasHandledRead("blocked-msg-1", in: peerID))
+
+        // 2. Nostr pubkey blocklist also prevents fallback READ emissions.
+        context.blockedPeerIDs.removeAll()
+        context.blockedNostrPubkeysLowercased = [senderHex]
+        coordinator.markPrivateMessagesAsRead(from: peerID)
+        #expect(context.accountReadReceipts.isEmpty)
+        #expect(!context.hasHandledRead("blocked-msg-1", in: peerID))
+
+        // 3. Unblocking both allows the fallback READ to proceed.
+        context.blockedNostrPubkeysLowercased.removeAll()
+        coordinator.markPrivateMessagesAsRead(from: peerID)
+        #expect(context.accountReadReceipts.count == 1)
+        #expect(context.accountReadReceipts.first?.messageID == "blocked-msg-1")
+        #expect(context.hasHandledRead("blocked-msg-1", in: peerID))
     }
 
 }
