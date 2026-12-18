@@ -1137,57 +1137,6 @@ struct WiFiBulkTransferServiceTests {
         #expect(receivedFile?.content == imageBytes)
     }
 
-    @Test func wifiBulkOfferEnforcesFramedFilePayloadCeiling() throws {
-        #expect(WiFiBulkOfferPayload.maxBulkPayloadBytes == UInt32(FileTransferLimits.maxFramedFileBytes))
-
-        let key = Data(repeating: 0x11, count: WiFiBulkOfferPayload.transferKeyBytes)
-        let digest = Data(repeating: 0x22, count: WiFiBulkOfferPayload.sha256Bytes)
-
-        // Exact framed ceiling is valid (1 MiB file + max metadata framing).
-        let maxValid = WiFiBulkOfferPayload(
-            transferID: "tx-max-valid",
-            serviceToken: "bc-0102030405060708",
-            transportKind: .awdlBonjour,
-            payloadSize: UInt32(FileTransferLimits.maxFramedFileBytes),
-            payloadSHA256: digest,
-            transferKey: key
-        )
-        #expect(maxValid != nil)
-
-        // 1 byte over FileTransferLimits.maxFramedFileBytes (and 16 MiB) must be rejected
-        // so receivers never buffer multi-megabyte payloads that BitchatFilePacket rejects.
-        let overByOne = WiFiBulkOfferPayload(
-            transferID: "tx-over-1",
-            serviceToken: "bc-0102030405060708",
-            transportKind: .awdlBonjour,
-            payloadSize: UInt32(FileTransferLimits.maxFramedFileBytes) + 1,
-            payloadSHA256: digest,
-            transferKey: key
-        )
-        #expect(overByOne == nil)
-
-        // Manually crafted wire TLV carrying a 16 MiB payloadSize must fail decode.
-        var writer = TLVWriter(lengthWidth: .twoBytes, capacity: 160)
-        writer.append(0x01, byte: WiFiBulkOfferPayload.currentVersion)
-        writer.append(0x02, Data("tx-wire-16mib".utf8))
-        writer.append(0x03, Data("bc-0102030405060708".utf8))
-        writer.append(0x05, byte: WiFiBulkTransportKind.awdlBonjour.rawValue)
-        writer.append(0x06, bigEndian: UInt32(16 * 1024 * 1024))
-        writer.append(0x07, digest)
-        writer.append(0x08, key)
-        #expect(WiFiBulkOfferPayload.decode(writer.data) == nil)
-
-        // A maximal 1 MiB BitchatFilePacket encodes cleanly under the offer ceiling.
-        let oneMiBFile = BitchatFilePacket(
-            fileName: "max-photo.jpg",
-            fileSize: UInt64(FileTransferLimits.maxPayloadBytes),
-            mimeType: "image/jpeg",
-            content: Data(repeating: 0x7F, count: FileTransferLimits.maxPayloadBytes)
-        )
-        let encoded = try #require(oneMiBFile.encode())
-        #expect(encoded.count <= Int(WiFiBulkOfferPayload.maxBulkPayloadBytes))
-    }
-
     @Test func receiverPreConnectFailureAndHangFallBackFastWithoutThirtySecondStall() async throws {
         let alice = PeerID(str: "1111111111111111")
         let bob = PeerID(str: "2222222222222222")

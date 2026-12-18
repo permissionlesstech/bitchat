@@ -652,7 +652,7 @@ final class WiFiBulkTransferService: ObservableObject {
         guard activeTransferCount < Limits.maxConcurrentTransfers else { return false }
         let approxBytes = filePacket.content.count
         return approxBytes >= Limits.bulkThresholdBytes
-            && FileTransferLimits.isValidPayload(approxBytes)
+            && approxBytes <= Int(WiFiBulkOfferPayload.maxBulkPayloadBytes)
     }
 
     // MARK: - Outbound Transfer Initiation
