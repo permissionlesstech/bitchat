@@ -82,9 +82,11 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     /// already recorded one — the caller must skip sending.
     @discardableResult
     func markGeoDeliveryAckSent(_ messageID: String, fromIdentity identityPubkeyHex: String) -> Bool
+    func hasSentGeoDeliveryAck(_ messageID: String, fromIdentity identityPubkeyHex: String) -> Bool
     /// Records that `messageID` was pre-inserted via NSE push handoff and still
     /// owes its initial Nostr `DELIVERED` ACK once live relay replay arrives.
     func recordPendingPushHandoffAck(_ messageID: String)
+    func hasPendingPushHandoffAck(_ messageID: String) -> Bool
     /// Consumes a pending push-handoff ACK flag for `messageID`, returning `true`
     /// when a live `DELIVERED` ACK is still owed.
     @discardableResult
@@ -117,6 +119,9 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     /// now. Prevents offline mutual-favorite DMs from falsely showing `.sent`
     /// while they are actually queued in the outbox waiting for internet.
     var isNostrRelayConnected: Bool { get }
+    /// Whether panic-recovery and Nostr activation policy currently permit
+    /// outbound Nostr traffic (including GeoDM / account-DM acks and receipts).
+    var isNostrOutboundAllowed: Bool { get }
     /// True when the transport stack confirms Nostr 1:1 DM sends asynchronously
     /// via NIP-01 `OK` (`MessageRouter.onMessageSent`) instead of stamping
     /// `.sent` synchronously before any relay accepts the event.
@@ -189,7 +194,9 @@ extension ChatPrivateConversationContext {
     func markPrivateChatUnread(_ peerID: PeerID, firstUnreadMessageID: String?) {
         markPrivateChatUnread(peerID)
     }
+    func hasSentGeoDeliveryAck(_ messageID: String, fromIdentity identityPubkeyHex: String) -> Bool { false }
     func recordPendingPushHandoffAck(_ messageID: String) {}
+    func hasPendingPushHandoffAck(_ messageID: String) -> Bool { false }
     @discardableResult
     func consumePendingPushHandoffAck(_ messageID: String) -> Bool { false }
     func boundAccountNostrThreads(forNoiseKey noiseKey: Data) -> [PeerID] {
@@ -207,6 +214,7 @@ extension ChatPrivateConversationContext {
         notifyPrivateMessage(from: senderName, message: message, peerID: peerID)
     }
     var usesConfirmedNostrPrivateSend: Bool { false }
+    var isNostrOutboundAllowed: Bool { true }
     func confirmsMeshSendImmediately(to peerID: PeerID) -> Bool { false }
     func currentNostrIdentity() -> NostrIdentity? { nil }
     func geohashForGeoDM(_ peerID: PeerID) -> String? { nil }
@@ -314,6 +322,10 @@ extension ChatViewModel: ChatPrivateConversationContext {
         isNostrDMRelayConnected()
     }
 
+    var isNostrOutboundAllowed: Bool {
+        networkActivationAllowed && isNostrActivationAllowed()
+    }
+
     var usesConfirmedNostrPrivateSend: Bool { true }
 
     func sendGeohashPrivateMessageConfirmed(
@@ -405,10 +417,6 @@ extension ChatViewModel: ChatPrivateConversationContext {
     @discardableResult
     func markMessageDelivered(_ messageID: String, for peerIDs: [PeerID]) -> Bool {
         messageRouter.markDelivered(messageID, for: peerIDs)
-    }
-
-    func routeFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {
-        messageRouter.sendFavoriteNotification(to: peerID, isFavorite: isFavorite)
     }
 
     func sendGeohashPrivateMessage(_ content: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, messageID: String) {

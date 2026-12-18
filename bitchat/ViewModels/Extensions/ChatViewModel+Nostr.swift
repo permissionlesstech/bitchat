@@ -66,11 +66,6 @@ extension ChatViewModel {
     }
 
     @MainActor
-    func sendFavoriteNotificationViaNostr(noisePublicKey: Data, isFavorite: Bool) {
-        nostrCoordinator.sendFavoriteNotificationViaNostr(noisePublicKey: noisePublicKey, isFavorite: isFavorite)
-    }
-
-    @MainActor
     func nostrPubkeyForDisplayName(_ name: String) -> String? {
         nostrCoordinator.nostrPubkeyForDisplayName(name)
     }

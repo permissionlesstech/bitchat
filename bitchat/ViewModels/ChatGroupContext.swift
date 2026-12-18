@@ -306,7 +306,9 @@ extension ChatViewModel: ChatGroupContext {
         to member: GroupMember,
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
-        guard let transport = messageRouter.nostrTransport,
+        guard networkActivationAllowed,
+              isNostrActivationAllowed(),
+              let transport = messageRouter.nostrTransport,
               let recipientHex = resolvedNostrPubkeyHex(for: member) else {
             completion(false)
             return
@@ -315,18 +317,22 @@ extension ChatViewModel: ChatGroupContext {
     }
 
     func sendGroupKeyUpdateViaNostr(_ payload: Data, to peerID: PeerID) {
+        guard networkActivationAllowed, isNostrActivationAllowed() else { return }
         messageRouter.nostrTransport?.sendGroupKeyUpdate(payload, to: peerID)
     }
 
     func sendGroupKeyUpdateViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {
+        guard networkActivationAllowed, isNostrActivationAllowed() else { return }
         messageRouter.nostrTransport?.sendGroupKeyUpdate(payload, toPubkeyHex: pubkeyHex)
     }
 
     func sendGroupMessageViaNostr(_ payload: Data, to peerID: PeerID) {
+        guard networkActivationAllowed, isNostrActivationAllowed() else { return }
         messageRouter.nostrTransport?.sendGroupMessage(payload, to: peerID)
     }
 
     func sendGroupMessageViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {
+        guard networkActivationAllowed, isNostrActivationAllowed() else { return }
         messageRouter.nostrTransport?.sendGroupMessage(payload, toPubkeyHex: pubkeyHex)
     }
 
@@ -335,7 +341,9 @@ extension ChatViewModel: ChatGroupContext {
         toPubkeyHex pubkeyHex: String,
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
-        guard let nostrTransport = messageRouter.nostrTransport else {
+        guard networkActivationAllowed,
+              isNostrActivationAllowed(),
+              let nostrTransport = messageRouter.nostrTransport else {
             completion(false)
             return
         }

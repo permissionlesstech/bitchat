@@ -221,20 +221,9 @@ private final class MockChatNostrContext: ChatNostrContext {
         !regionalGeohashes.contains(geohash)
     }
 
-    // Routing & acknowledgements
-    private(set) var routedFavoriteNotifications: [(peerID: PeerID, isFavorite: Bool)] = []
-
-    func routeFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {
-        routedFavoriteNotifications.append((peerID, isFavorite))
-    }
-
     // Favorites & notifications
     var favoriteRelationshipsByNoiseKey: [Data: FavoritesPersistenceService.FavoriteRelationship] = [:]
     private(set) var geohashActivityNotifications: [(geohash: String, bodyPreview: String)] = []
-
-    func favoriteRelationship(forNoiseKey noiseKey: Data) -> FavoritesPersistenceService.FavoriteRelationship? {
-        favoriteRelationshipsByNoiseKey[noiseKey]
-    }
 
     func favoriteNoiseKey(forNostrPubkey nostrPubkey: String) -> Data? {
         for relationship in favoriteRelationshipsByNoiseKey.values {
