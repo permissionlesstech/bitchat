@@ -38,6 +38,21 @@ struct CrewRadarSheetView: View {
         status == .sos || status == .needHelp
     }
 
+    static func showsLocationPermissionDeniedNotice(
+        isStealthMode: Bool,
+        permissionState: LocationStateManager.PermissionState
+    ) -> Bool {
+        guard !isStealthMode else { return false }
+        switch permissionState {
+        case .denied, .restricted: return true
+        case .notDetermined, .authorized: return false
+        }
+    }
+
+    private static var acquiringGPSStatus: String {
+        String(localized: "crew.radar.acquiring_gps", defaultValue: "Acquiring fresh GPS fix…", comment: "Status message while waiting for a fresh CoreLocation fix")
+    }
+
     static func radarAccessibilitySummary(
         pins: [CrewMemberPin],
         ownCoordinate: CLLocationCoordinate2D?
@@ -111,8 +126,14 @@ struct CrewRadarSheetView: View {
         .privacySensitiveSurface()
         .onAppear {
             radarStore.pruneExpired()
-            if !isStealthMode {
-                _ = TriBandRadioCoordinator.shared.startCrewUWBRanging(for: group)
+            guard !isStealthMode else { return }
+            _ = TriBandRadioCoordinator.shared.startCrewUWBRanging(for: group)
+            switch locationManager.permissionState {
+            case .denied, .restricted:
+                stopLocationSharing(allGroups: true)
+            case .notDetermined:
+                if !radarStore.sharingGroupIDs.isEmpty { stopLocationSharing(allGroups: true) }
+            case .authorized:
                 if radarStore.isSharingLocation(for: group.groupID) {
                     locationManager.setCrewCoordinateCaptureEnabled(true)
                     locationManager.beginLiveRefresh(owner: "crewRadar")
@@ -120,13 +141,22 @@ struct CrewRadarSheetView: View {
             }
         }
         .onDisappear {
-            pendingPinBroadcast = false
-            locationManager.endLiveRefresh(owner: "crewRadar")
+            if !isStealthMode, locationManager.permissionState != .authorized {
+                stopLocationSharing(allGroups: true)
+            } else {
+                pendingPinBroadcast = false
+                locationManager.endLiveRefresh(owner: "crewRadar")
+            }
         }
         .onChange(of: locationManager.permissionState) { _, newState in
-            if newState == .authorized, !isStealthMode, radarStore.isSharingLocation(for: group.groupID) {
-                locationManager.setCrewCoordinateCaptureEnabled(true)
-                locationManager.beginLiveRefresh(owner: "crewRadar")
+            switch newState {
+            case .authorized:
+                if !isStealthMode, radarStore.isSharingLocation(for: group.groupID) {
+                    locationManager.setCrewCoordinateCaptureEnabled(true)
+                    locationManager.beginLiveRefresh(owner: "crewRadar")
+                }
+            case .denied, .restricted, .notDetermined:
+                stopLocationSharing(allGroups: true)
             }
         }
         .onChange(of: locationManager.latestCrewFixTimestamp) { _, _ in
@@ -267,20 +297,19 @@ struct CrewRadarSheetView: View {
     }
 
     private var quickActionsCard: some View {
-        ThemedCard {
+        let locationPermissionDenied = Self.showsLocationPermissionDeniedNotice(
+            isStealthMode: isStealthMode,
+            permissionState: locationManager.permissionState
+        )
+        return ThemedCard {
             VStack(alignment: .leading, spacing: 12) {
                 Toggle(isOn: Binding(
                     get: { radarStore.isSharingLocation(for: group.groupID) },
                     set: { enabled in
-                        radarStore.setLocationSharing(enabled, for: group.groupID)
-                        locationManager.setCrewCoordinateCaptureEnabled(enabled)
                         if enabled {
-                            locationManager.enableLocationChannels()
-                            locationManager.beginLiveRefresh(owner: "crewRadar")
                             broadcastCurrentPinIfAvailable()
                         } else {
-                            pendingPinBroadcast = false
-                            locationManager.endLiveRefresh(owner: "crewRadar")
+                            stopLocationSharing(allGroups: false)
                         }
                     }
                 )) {
@@ -296,7 +325,20 @@ struct CrewRadarSheetView: View {
                         .foregroundColor(palette.secondary)
                     }
                 }
-                .disabled(isStealthMode)
+                .disabled(isStealthMode || (locationPermissionDenied && !radarStore.isSharingLocation(for: group.groupID)))
+
+                if locationPermissionDenied {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(verbatim: "Location permission denied. Enable it in Settings to share your GPS pin with the crew.")
+                            .bitchatFont(size: 11)
+                            .foregroundColor(palette.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button(String(localized: "location_channels.action.open_settings"), action: SystemSettings.location.open)
+                            .buttonStyle(.plain)
+                            .bitchatFont(size: 12, weight: .semibold)
+                            .foregroundColor(palette.accent)
+                    }
+                }
 
                 HStack(spacing: 10) {
                     Button {
@@ -314,7 +356,7 @@ struct CrewRadarSheetView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                     }
                     .buttonStyle(.plain)
-                    .disabled(isStealthMode)
+                    .disabled(isStealthMode || locationPermissionDenied)
 
                     Button {
                         onOpenWalkieTalkie()
@@ -495,8 +537,32 @@ struct CrewRadarSheetView: View {
         )
     }
 
+    private func stopLocationSharing(allGroups: Bool) {
+        let hadPendingBroadcast = pendingPinBroadcast
+        pendingPinBroadcast = false
+        let groupIDsToStop = allGroups ? Array(radarStore.sharingGroupIDs) : [group.groupID]
+        for groupID in groupIDsToStop where radarStore.isSharingLocation(for: groupID) {
+            radarStore.setLocationSharing(false, for: groupID)
+        }
+        if radarStore.sharingGroupIDs.isEmpty {
+            locationManager.setCrewCoordinateCaptureEnabled(false)
+        }
+        locationManager.endLiveRefresh(owner: "crewRadar")
+        if hadPendingBroadcast || statusBanner == Self.acquiringGPSStatus {
+            statusBanner = nil
+        }
+    }
+
     private func broadcastCurrentPinIfAvailable() {
         guard !isStealthMode else { return }
+        switch locationManager.permissionState {
+        case .denied, .restricted:
+            stopLocationSharing(allGroups: true)
+            return
+        case .notDetermined, .authorized:
+            break
+        }
+
         if !radarStore.isSharingLocation(for: group.groupID) {
             radarStore.setLocationSharing(true, for: group.groupID)
         }
@@ -512,7 +578,7 @@ struct CrewRadarSheetView: View {
             statusBanner = String(localized: "crew.radar.pin_sent", defaultValue: "Encrypted pin sent to crew", comment: "Confirmation after broadcasting an encrypted location pin")
         } else {
             pendingPinBroadcast = true
-            statusBanner = String(localized: "crew.radar.acquiring_gps", defaultValue: "Acquiring fresh GPS fix…", comment: "Status message while waiting for a fresh CoreLocation fix")
+            statusBanner = Self.acquiringGPSStatus
         }
     }
 

@@ -305,6 +305,51 @@ struct CrewModeTests {
         #expect(store.nextExpiryDate(for: groupID) == nil)
     }
 
+    @Test @MainActor func crewRadarDeniedLocationNoticeMatchesPermissionAndStealth() {
+        #expect(CrewRadarSheetView.showsLocationPermissionDeniedNotice(isStealthMode: false, permissionState: .denied))
+        #expect(CrewRadarSheetView.showsLocationPermissionDeniedNotice(isStealthMode: false, permissionState: .restricted))
+        #expect(!CrewRadarSheetView.showsLocationPermissionDeniedNotice(isStealthMode: false, permissionState: .notDetermined))
+        #expect(!CrewRadarSheetView.showsLocationPermissionDeniedNotice(isStealthMode: false, permissionState: .authorized))
+
+        // Stealth Mode suppresses the Settings prompt because crew sharing is disabled.
+        for state: LocationStateManager.PermissionState in [.notDetermined, .denied, .restricted, .authorized] {
+            #expect(!CrewRadarSheetView.showsLocationPermissionDeniedNotice(isStealthMode: true, permissionState: state))
+        }
+    }
+
+    @Test @MainActor func crewRadarSharingGroupTrackingPreservesOtherGroupsUntilLastStops() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let defaults = UserDefaults.standard
+            let previousMode = defaults.object(forKey: PrivacyModeSettings.modeKey)
+            let previousPersist = defaults.object(forKey: PrivacyModeSettings.persistHistoryKey)
+            let isolatedCenter = NotificationCenter()
+            let store = CrewRadarStore(now: { Date() })
+            defer {
+                store.wipe()
+                if let previousMode { defaults.set(previousMode, forKey: PrivacyModeSettings.modeKey) }
+                else { defaults.removeObject(forKey: PrivacyModeSettings.modeKey) }
+                if let previousPersist { defaults.set(previousPersist, forKey: PrivacyModeSettings.persistHistoryKey) }
+                else { defaults.removeObject(forKey: PrivacyModeSettings.persistHistoryKey) }
+            }
+
+            PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: isolatedCenter)
+            let groupA = Data(repeating: 0x0A, count: 16)
+            let groupB = Data(repeating: 0x0B, count: 16)
+            store.setLocationSharing(true, for: groupA)
+            store.setLocationSharing(true, for: groupB)
+            store.setLocationSharing(false, for: groupA)
+            #expect(!store.isSharingLocation(for: groupA))
+            #expect(store.isSharingLocation(for: groupB))
+            #expect(!store.sharingGroupIDs.isEmpty)
+
+            PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: isolatedCenter)
+            store.setLocationSharing(true, for: groupA)
+            #expect(!store.isSharingLocation(for: groupA))
+            store.setLocationSharing(false, for: groupB)
+            #expect(store.sharingGroupIDs.isEmpty)
+        }
+    }
+
     @Test func crewInviteUniversalURLRoundTripAndTamperRejection() throws {
         let founder = makeTestMember("Alice")
         let nostrID = try NostrIdentity.generate()
