@@ -77,6 +77,7 @@ extension ChatViewModel {
 
     @MainActor
     func geohashBlockListDidChange() {
+        privateConversationCoordinator.pruneBlockedPendingGeohashDMs()
         participantTracker.refresh()
     }
 
