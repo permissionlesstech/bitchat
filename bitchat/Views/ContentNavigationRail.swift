@@ -105,24 +105,17 @@ struct ContentNavigationRail: View {
     }
 
     private var nearbyActions: [DuoRailActionItem] {
-        let peerCount = peerListModel.reachableMeshPeerCount + bridgeService.bridgedPeerCount
-        let peerTint: Color = peerListModel.connectedMeshPeerCount > 0 ? palette.accentBlue : palette.secondary
         let someoneSpeaking = conversationUIModel.activeLiveVoiceTalker != nil
         let unseenNotices = boardAlertsModel.unseenCount(forGeohash: "")
         let hasNotices = railMeshHasNotices || unseenNotices > 0
 
         return [
-            DuoRailActionItem(
-                id: "nearby.people",
-                systemImage: "antenna.radiowaves.left.and.right",
-                accessibilityLabel: String(
-                    format: String(localized: "content.accessibility.people_count", comment: "Accessibility label announcing number of people in header"),
-                    locale: .current,
-                    peerCount
-                ),
-                tint: peerTint,
+            Self.nearbyPeopleActionItem(
+                reachableMeshPeerCount: peerListModel.reachableMeshPeerCount,
+                bridgedPeerCount: bridgeService.bridgedPeerCount,
+                connectedMeshPeerCount: peerListModel.connectedMeshPeerCount,
                 isSelected: isSplitLayout && !isPrivateChatOpen && nearbyCockpitMode == .peers,
-                countLabel: peerCount,
+                palette: palette,
                 action: onOpenPeople
             ),
             DuoRailActionItem(
@@ -218,14 +211,9 @@ struct ContentNavigationRail: View {
     private var directoryActions: [DuoRailActionItem] {
         let isFeedMode = placesTabMode == .feed
         var items: [DuoRailActionItem] = [
-            DuoRailActionItem(
-                id: "places.mode",
-                systemImage: isFeedMode ? "rectangle.stack.fill" : "rectangle.stack",
-                accessibilityLabel: isFeedMode
-                    ? String(localized: "places.mode.explore", defaultValue: "Explore", comment: "Segment label for Places directory and globe")
-                    : String(localized: "place_feed.mode.feed", defaultValue: "Feed", comment: "Segment label for Home Feed"),
-                tint: isFeedMode ? palette.accent : palette.secondary,
-                isSelected: isFeedMode,
+            Self.placesModeActionItem(
+                isFeedMode: isFeedMode,
+                palette: palette,
                 action: {
                     withAnimation(.easeInOut(duration: 0.16)) {
                         placesTabMode = isFeedMode ? .explore : .feed
@@ -259,14 +247,9 @@ struct ContentNavigationRail: View {
         guard !isSplitLayout else { return [] }
         let showingInfo = appInfoSelectedPane == .info
         return [
-            DuoRailActionItem(
-                id: "settings.pane",
-                systemImage: showingInfo ? "gearshape.fill" : "info.circle",
-                accessibilityLabel: showingInfo
-                    ? String(localized: "chats.accessibility.settings", defaultValue: "Settings", comment: "Title for Settings tab")
-                    : String(localized: "app_info.tab.info", defaultValue: "Info", comment: "Title for Info sheet"),
-                tint: showingInfo ? palette.accent : palette.secondary,
-                isSelected: showingInfo,
+            Self.settingsPaneActionItem(
+                showingInfo: showingInfo,
+                palette: palette,
                 action: {
                     withAnimation(.easeInOut(duration: 0.16)) {
                         appInfoSelectedPane = showingInfo ? .settings : .info
@@ -274,6 +257,85 @@ struct ContentNavigationRail: View {
                 }
             )
         ]
+    }
+
+    static func nearbyPeopleAccessibilityValue(
+        bridgedPeerCount: Int,
+        connectedMeshPeerCount: Int
+    ) -> String {
+        if bridgedPeerCount > 0 {
+            return String(
+                format: String(
+                    localized: "content.accessibility.bridged_count",
+                    defaultValue: "%lld more people across the bridge",
+                    comment: "Accessibility value announcing the number of people reachable via the mesh bridge"
+                ),
+                locale: .current,
+                bridgedPeerCount
+            )
+        }
+        return connectedMeshPeerCount > 0
+            ? String(localized: "content.accessibility.peers_connected", comment: "Accessibility value when peers are reachable")
+            : String(localized: "content.accessibility.peers_none", comment: "Accessibility value when no peers are reachable")
+    }
+
+    static func nearbyPeopleActionItem(
+        reachableMeshPeerCount: Int,
+        bridgedPeerCount: Int,
+        connectedMeshPeerCount: Int,
+        isSelected: Bool,
+        palette: ThemePalette,
+        action: @escaping () -> Void
+    ) -> DuoRailActionItem {
+        let peerCount = reachableMeshPeerCount + bridgedPeerCount
+        let peerTint: Color = connectedMeshPeerCount > 0 ? palette.accentBlue : palette.secondary
+        return DuoRailActionItem(
+            id: "nearby.people",
+            systemImage: "antenna.radiowaves.left.and.right",
+            accessibilityLabel: String(
+                format: String(localized: "content.accessibility.people_count", comment: "Accessibility label announcing number of people in header"),
+                locale: .current,
+                peerCount
+            ),
+            accessibilityValue: nearbyPeopleAccessibilityValue(
+                bridgedPeerCount: bridgedPeerCount,
+                connectedMeshPeerCount: connectedMeshPeerCount
+            ),
+            tint: peerTint,
+            isSelected: isSelected,
+            countLabel: peerCount,
+            action: action
+        )
+    }
+
+    static func placesModeActionItem(
+        isFeedMode: Bool,
+        palette: ThemePalette,
+        action: @escaping () -> Void
+    ) -> DuoRailActionItem {
+        DuoRailActionItem(
+            id: "places.mode",
+            systemImage: isFeedMode ? "rectangle.stack.fill" : "rectangle.stack",
+            accessibilityLabel: String(localized: "place_feed.mode.feed", defaultValue: "Feed", comment: "Segment label for Home Feed"),
+            tint: isFeedMode ? palette.accent : palette.secondary,
+            isSelected: isFeedMode,
+            action: action
+        )
+    }
+
+    static func settingsPaneActionItem(
+        showingInfo: Bool,
+        palette: ThemePalette,
+        action: @escaping () -> Void
+    ) -> DuoRailActionItem {
+        DuoRailActionItem(
+            id: "settings.pane",
+            systemImage: showingInfo ? "info.circle.fill" : "info.circle",
+            accessibilityLabel: String(localized: "app_info.tab.info", defaultValue: "Info", comment: "Title for Info sheet"),
+            tint: showingInfo ? palette.accent : palette.secondary,
+            isSelected: showingInfo,
+            action: action
+        )
     }
 }
 #endif
