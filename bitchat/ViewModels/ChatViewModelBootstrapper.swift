@@ -102,14 +102,16 @@ final class ChatViewModelBootstrapper {
         return Set(receipts)
     }
 
-    /// Earlier builds saved a salt and salted peer hashes under these keys.
-    /// Nothing reads them now, so launch and panic wipe delete them.
-    static func deleteRetiredMeshSightingsData(from userDefaults: UserDefaults) {
+    /// Earlier builds saved mesh sightings (a salt and salted peer hashes) and
+    /// the removed Location Notes switch under these keys. Nothing reads them
+    /// now, so launch and panic wipe delete them.
+    static func deleteRetiredUserDefaults(from userDefaults: UserDefaults) {
         for key in [
             "meshSightings.dayKey",
             "meshSightings.salt",
             "meshSightings.hashes",
-            "meshSightings.lastSeenAt"
+            "meshSightings.lastSeenAt",
+            "locationNotes.enabled"
         ] {
             userDefaults.removeObject(forKey: key)
         }
@@ -290,7 +292,7 @@ private extension ChatViewModelBootstrapper {
 
     func loadPersistedViewState() {
         guard let viewModel else { return }
-        Self.deleteRetiredMeshSightingsData(from: viewModel.userDefaults)
+        Self.deleteRetiredUserDefaults(from: viewModel.userDefaults)
         viewModel.loadNickname()
         viewModel.loadVerifiedFingerprints()
     }

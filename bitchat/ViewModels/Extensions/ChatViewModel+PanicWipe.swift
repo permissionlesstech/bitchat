@@ -152,7 +152,7 @@ extension ChatViewModel {
         // legacy persisted activity keys
         GeohashChatActivityTracker.shared.clear()
         UserDefaults.standard.removeObject(forKey: "chat.bitchat.storeAndForwardMetrics")
-        ChatViewModelBootstrapper.deleteRetiredMeshSightingsData(from: .standard)
+        ChatViewModelBootstrapper.deleteRetiredUserDefaults(from: .standard)
         MeshEchoSettings.reset()
         NotificationPrivacySettings.reset()
         // The spam filter keeps recent message text and sender keys for its repeat checks
