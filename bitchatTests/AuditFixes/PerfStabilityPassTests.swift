@@ -475,7 +475,9 @@ struct PerfStabilityPassTests {
     @MainActor
     func carrierRelayEngineCapsRotatingDepositors() {
         let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let baseInstant = ContinuousClock.now
         var current = baseDate
+        var currentInstant = baseInstant
         let config = CarrierRelayEngine.Config(
             maxQueuedUplinks: 16,
             maxQueuedUplinksPerDepositor: 4,
@@ -485,10 +487,15 @@ struct PerfStabilityPassTests {
             maxEventAgeSeconds: 300,
             maxTrackedEventIDs: 16
         )
-        let engine = CarrierRelayEngine(config: config, now: { current })
+        let engine = CarrierRelayEngine(
+            config: config,
+            now: { current },
+            monotonicNow: { currentInstant }
+        )
 
         for idx in 0..<100 {
             current = baseDate.addingTimeInterval(Double(idx) * 0.1)
+            currentInstant = baseInstant.advanced(by: .milliseconds(idx * 100))
             let peerID = PeerID(str: String(format: "%016llx", UInt64(idx + 1)))
             #expect(engine.allowUplinkDeposit(from: peerID))
         }
