@@ -461,6 +461,7 @@ extension BLEService {
         }
         logBluetoothStatus("became-active")
         scheduleBluetoothStatusSample(after: 5.0, context: "active-5s")
+        retryPendingIdentityReloadIfNeeded()
         // No Local Name; nothing to refresh for advertising policy
     }
 
@@ -499,6 +500,10 @@ extension BLEService {
         logBluetoothStatus("entered-background")
         scheduleBluetoothStatusSample(after: 15.0, context: "background-15s")
         // No Local Name; nothing to refresh for advertising policy
+    }
+    #elseif os(macOS)
+    @objc func appDidBecomeActive() {
+        retryPendingIdentityReloadIfNeeded()
     }
     #endif
     

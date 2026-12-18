@@ -97,10 +97,12 @@ final class NoiseEncryptionService: @unchecked Sendable {
     // Static identity key (persistent across sessions)
     private let staticIdentityKey: Curve25519.KeyAgreement.PrivateKey
     let staticIdentityPublicKey: Curve25519.KeyAgreement.PublicKey
-    
+    let usesEphemeralStaticIdentityKey: Bool
+
     // Ed25519 signing key (persistent across sessions)
     private let signingKey: Curve25519.Signing.PrivateKey
     let signingPublicKey: Curve25519.Signing.PublicKey
+    let usesEphemeralSigningKey: Bool
     
     // Session manager
     private let sessionManager: NoiseSessionManager
@@ -187,7 +189,7 @@ final class NoiseEncryptionService: @unchecked Sendable {
 
         // BCH-01-009: Load or create static identity and Ed25519 signing keys
         // with proper keychain error classification.
-        let loadedKey = Self.loadOrCreateIdentityKey(
+        let loadedStatic = Self.loadOrCreateIdentityKey(
             keychain: keychain,
             keyName: "noiseStaticKey",
             label: "identity",
@@ -195,10 +197,11 @@ final class NoiseEncryptionService: @unchecked Sendable {
             generate: { Curve25519.KeyAgreement.PrivateKey() },
             rawBytes: { $0.rawRepresentation }
         )
-        self.staticIdentityKey = loadedKey
+        self.staticIdentityKey = loadedStatic.key
         self.staticIdentityPublicKey = staticIdentityKey.publicKey
+        self.usesEphemeralStaticIdentityKey = loadedStatic.isEphemeral
 
-        let loadedSigningKey = Self.loadOrCreateIdentityKey(
+        let loadedSigning = Self.loadOrCreateIdentityKey(
             keychain: keychain,
             keyName: "ed25519SigningKey",
             label: "signing key",
@@ -206,8 +209,9 @@ final class NoiseEncryptionService: @unchecked Sendable {
             generate: { Curve25519.Signing.PrivateKey() },
             rawBytes: { $0.rawRepresentation }
         )
-        self.signingKey = loadedSigningKey
+        self.signingKey = loadedSigning.key
         self.signingPublicKey = signingKey.publicKey
+        self.usesEphemeralSigningKey = loadedSigning.isEphemeral
 
         // Initialize session manager
         self.sessionManager = NoiseSessionManager(
@@ -250,12 +254,12 @@ final class NoiseEncryptionService: @unchecked Sendable {
         decode: (Data) throws -> Key,
         generate: () -> Key,
         rawBytes: (Key) -> Data
-    ) -> Key {
+    ) -> (key: Key, isEphemeral: Bool) {
         switch keychain.getIdentityKeyWithResult(forKey: keyName) {
         case .success(let data):
             if let key = try? decode(data) {
                 SecureLogger.logKeyOperation(.load, keyType: keyName, success: true)
-                return key
+                return (key, false)
             }
             SecureLogger.warning("\(keyName) data corrupted, regenerating", category: .keychain)
             return generateAndSaveKey(
@@ -281,14 +285,14 @@ final class NoiseEncryptionService: @unchecked Sendable {
                 context: "Keychain access denied - using ephemeral \(label)",
                 category: .keychain
             )
-            return generate()
+            return (generate(), true)
 
         case .deviceLocked, .authenticationFailed:
             SecureLogger.warning(
                 "Device locked or auth failed - using ephemeral \(label) until unlocked",
                 category: .keychain
             )
-            return generate()
+            return (generate(), true)
 
         case .otherError(let status):
             SecureLogger.error(
@@ -296,7 +300,7 @@ final class NoiseEncryptionService: @unchecked Sendable {
                 context: "Unexpected keychain error - using ephemeral \(label)",
                 category: .keychain
             )
-            return generate()
+            return (generate(), true)
         }
     }
 
@@ -306,21 +310,23 @@ final class NoiseEncryptionService: @unchecked Sendable {
         label: String,
         generate: () -> Key,
         rawBytes: (Key) -> Data
-    ) -> Key {
+    ) -> (key: Key, isEphemeral: Bool) {
         let newKey = generate()
         switch keychain.saveIdentityKeyWithResult(rawBytes(newKey), forKey: keyName) {
         case .success:
             SecureLogger.logKeyOperation(.create, keyType: keyName, success: true)
+            return (newKey, false)
         case .duplicateItem:
             SecureLogger.warning("\(keyName) already exists (race condition?)", category: .keychain)
+            return (newKey, true)
         default:
             SecureLogger.error(
                 NSError(domain: "Keychain", code: -1),
                 context: "Failed to persist \(label) - identity will be lost on restart",
                 category: .keychain
             )
+            return (newKey, true)
         }
-        return newKey
     }
     
     // MARK: - Public Interface
