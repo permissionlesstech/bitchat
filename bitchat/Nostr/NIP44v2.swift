@@ -69,9 +69,9 @@ enum NIP44v2 {
 
     /// Expands a 32-byte conversation key and 32-byte nonce into
     /// `(chachaKey: 32B, chachaNonce: 12B, hmacKey: 32B)` per RFC 5869 HKDF-Expand.
-    static func messageKeys(
+    static func messageKeys<Nonce: DataProtocol & ContiguousBytes>(
         conversationKey: Data,
-        nonce: Data
+        nonce: Nonce
     ) throws -> (chachaKey: Data, chachaNonce: Data, hmacKey: Data) {
         guard conversationKey.count == 32 else { throw Error.invalidKeyLength }
         guard nonce.count == 32 else { throw Error.invalidNonceLength }
@@ -91,44 +91,43 @@ enum NIP44v2 {
     }
 
     /// RFC 5869 HKDF-Expand using HMAC-SHA256.
-    static func hkdfExpandSHA256(prk: Data, info: Data, outputByteCount: Int) -> Data {
+    static func hkdfExpandSHA256<Info: DataProtocol>(prk: Data, info: Info, outputByteCount: Int) -> Data {
+        guard outputByteCount > 0 else { return Data() }
         let key = SymmetricKey(data: prk)
         let hashLen = 32
         let n = (outputByteCount + hashLen - 1) / hashLen
         precondition(n <= 255)
-        var okm = Data(capacity: n * hashLen)
-        var previous = Data()
-        defer {
-            let prevCount = previous.count
-            if prevCount > 0 {
-                previous.withUnsafeMutableBytes { raw in
-                    if let base = raw.baseAddress { _ = memset_s(base, prevCount, 0, prevCount) }
-                }
-            }
-        }
-        for counter in 1...n {
-            var hmac = HMAC<SHA256>(key: key)
-            if !previous.isEmpty {
-                hmac.update(data: previous)
-            }
-            hmac.update(data: info)
-            hmac.update(data: Data([UInt8(counter)]))
-            let nextBlock = Data(hmac.finalize())
-            if !previous.isEmpty {
-                let prevCount = previous.count
-                previous.withUnsafeMutableBytes { raw in
-                    if let base = raw.baseAddress { _ = memset_s(base, prevCount, 0, prevCount) }
-                }
-            }
-            previous = nextBlock
-            okm.append(previous)
-        }
-        let result = Data(okm.prefix(outputByteCount))
-        let okmCount = okm.count
+        var okm = Data(count: n * hashLen)
         okm.withUnsafeMutableBytes { raw in
-            if let base = raw.baseAddress { _ = memset_s(base, okmCount, 0, okmCount) }
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for blockIndex in 0..<n {
+                var hmac = HMAC<SHA256>(key: key)
+                if blockIndex > 0 {
+                    let prev = UnsafeRawBufferPointer(
+                        start: base.advanced(by: (blockIndex - 1) * hashLen),
+                        count: hashLen
+                    )
+                    hmac.update(data: prev)
+                }
+                hmac.update(data: info)
+                var counter = UInt8(blockIndex + 1)
+                withUnsafeBytes(of: &counter) { hmac.update(data: $0) }
+                let digest = hmac.finalize()
+                digest.withUnsafeBytes { digestRaw in
+                    if let src = digestRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+                        base.advanced(by: blockIndex * hashLen).update(from: src, count: hashLen)
+                    }
+                }
+            }
+            let extra = n * hashLen - outputByteCount
+            if extra > 0 {
+                _ = memset_s(base.advanced(by: outputByteCount), extra, 0, extra)
+            }
         }
-        return result
+        if okm.count > outputByteCount {
+            okm.count = outputByteCount
+        }
+        return okm
     }
 
     // MARK: - Padding (NIP-44 exact formula)
@@ -153,7 +152,7 @@ enum NIP44v2 {
         out.append(UInt8(len & 0xFF))
         out.append(plaintext)
         if paddedLen > len {
-            out.append(Data(count: paddedLen - len))
+            out.count = 2 + paddedLen
         }
         return out
     }
@@ -228,6 +227,18 @@ enum NIP44v2 {
         payload: String,
         conversationKey: Data
     ) throws -> String {
+        var unpadded = try decryptData(payload: payload, conversationKey: conversationKey)
+        defer { wipe(&unpadded) }
+        guard let text = String(data: unpadded, encoding: .utf8) else {
+            throw Error.invalidUTF8
+        }
+        return text
+    }
+
+    static func decryptData(
+        payload: String,
+        conversationKey: Data
+    ) throws -> Data {
         guard !payload.isEmpty, payload.utf8.first != UInt8(ascii: "#") else {
             throw Error.invalidPayload
         }
@@ -246,19 +257,18 @@ enum NIP44v2 {
             throw Error.unsupportedVersion(payloadVersion)
         }
 
-        let nonce = Data(decoded[1..<33])
-        let ciphertext = Data(decoded[33..<(decoded.count - 32)])
-        let providedMAC = Data(decoded[(decoded.count - 32)...])
+        let macOffset = decoded.count - 32
+        let nonce = decoded[1..<33]
+        let ciphertext = decoded[33..<macOffset]
+        let providedMAC = decoded[macOffset...]
 
         var keys = try messageKeys(conversationKey: conversationKey, nonce: nonce)
         var padded = Data()
-        var unpadded = Data()
         defer {
             wipe(&keys.chachaKey)
             wipe(&keys.chachaNonce)
             wipe(&keys.hmacKey)
             wipe(&padded)
-            wipe(&unpadded)
         }
         let expectedMAC = hmacAAD(key: keys.hmacKey, message: ciphertext, aad: nonce)
         guard constantTimeEqual(providedMAC, expectedMAC) else {
@@ -266,11 +276,7 @@ enum NIP44v2 {
         }
 
         padded = chacha20XOR(data: ciphertext, key: keys.chachaKey, nonce: keys.chachaNonce, initialCounter: 0)
-        unpadded = try unpad(padded)
-        guard let text = String(data: unpadded, encoding: .utf8) else {
-            throw Error.invalidUTF8
-        }
-        return text
+        return try unpad(padded)
     }
 
     private static func wipe(_ data: inout Data) {
@@ -300,26 +306,42 @@ enum NIP44v2 {
 
     // MARK: - Internals: HMAC-SHA256 & RFC 8439 ChaCha20
 
-    private static func hmacAAD(key: Data, message: Data, aad: Data) -> Data {
+    private static func hmacAAD<Message: DataProtocol, AAD: DataProtocol>(
+        key: Data,
+        message: Message,
+        aad: AAD
+    ) -> Data {
         var hmac = HMAC<SHA256>(key: SymmetricKey(data: key))
         hmac.update(data: aad)
         hmac.update(data: message)
         return Data(hmac.finalize())
     }
 
-    private static func constantTimeEqual(_ lhs: Data, _ rhs: Data) -> Bool {
+    private static func constantTimeEqual<LHS: DataProtocol & ContiguousBytes, RHS: DataProtocol & ContiguousBytes>(
+        _ lhs: LHS,
+        _ rhs: RHS
+    ) -> Bool {
         guard lhs.count == rhs.count else { return false }
-        var diff: UInt8 = 0
-        for (a, b) in zip(lhs, rhs) {
-            diff |= a ^ b
+        let count = lhs.count
+        return lhs.withUnsafeBytes { lhsRaw in
+            rhs.withUnsafeBytes { rhsRaw in
+                guard let a = lhsRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let b = rhsRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                    return count == 0
+                }
+                var diff: UInt8 = 0
+                for i in 0..<count {
+                    diff |= a[i] ^ b[i]
+                }
+                return diff == 0
+            }
         }
-        return diff == 0
     }
 
     /// Raw RFC 8439 ChaCha20 stream cipher (32-byte key, 12-byte nonce, 32-bit LE block counter).
     /// Vectorized with 4 stack `SIMD4<UInt32>` rows — zero heap allocations per 64-byte block.
-    static func chacha20XOR(
-        data: Data,
+    static func chacha20XOR<Input: DataProtocol & ContiguousBytes>(
+        data: Input,
         key: Data,
         nonce: Data,
         initialCounter: UInt32 = 0

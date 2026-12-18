@@ -29,6 +29,28 @@ struct NostrEvent: Codable, Sendable {
         self.id = "" // Will be set during signing
     }
     
+    init(
+        id: String = "",
+        pubkey: String,
+        createdAt: Int,
+        kind: Int,
+        tags: [[String]],
+        content: String,
+        sig: String? = nil
+    ) throws {
+        guard Self.isWithinInboundTagLimits(tags) else {
+            throw NostrError.invalidEvent
+        }
+
+        self.id = id
+        self.pubkey = pubkey
+        self.created_at = createdAt
+        self.kind = kind
+        self.tags = tags
+        self.content = content
+        self.sig = sig
+    }
+
     init(from dict: [String: Any]) throws {
         guard let pubkey = dict["pubkey"] as? String,
               let createdAt = dict["created_at"] as? Int,
@@ -38,17 +60,15 @@ struct NostrEvent: Codable, Sendable {
             throw NostrError.invalidEvent
         }
 
-        guard Self.isWithinInboundTagLimits(tags) else {
-            throw NostrError.invalidEvent
-        }
-        
-        self.id = dict["id"] as? String ?? ""
-        self.pubkey = pubkey
-        self.created_at = createdAt
-        self.kind = kind
-        self.tags = tags
-        self.content = content
-        self.sig = dict["sig"] as? String
+        try self.init(
+            id: dict["id"] as? String ?? "",
+            pubkey: pubkey,
+            createdAt: createdAt,
+            kind: kind,
+            tags: tags,
+            content: content,
+            sig: dict["sig"] as? String
+        )
     }
 
     /// Bounds untrusted relay tag arrays so attackers cannot force large

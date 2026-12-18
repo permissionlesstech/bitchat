@@ -687,14 +687,13 @@ struct NostrProtocol {
                 cacheKey: false // Ephemeral wrap key is single-use
             )
         case .nip44v2:
-            let decrypted = try decryptNIP44(
+            plaintext = try decryptNIP44Data(
                 ciphertext: giftWrap.content,
                 senderPubkey: giftWrap.pubkey,
                 recipientPrivateKey: recipientPrivateKey,
                 recipientPubkeyHex: recipientPubkeyHex,
                 cacheKey: false // Ephemeral wrap key is single-use
             )
-            plaintext = Data(decrypted.utf8)
         }
         return try decodeInnerNostrEvent(from: plaintext)
     }
@@ -718,7 +717,7 @@ struct NostrProtocol {
                 expectedCacheGeneration: expectedCacheGeneration
             )
         case .nip44v2:
-            let decrypted = try decryptNIP44(
+            plaintext = try decryptNIP44Data(
                 ciphertext: seal.content,
                 senderPubkey: seal.pubkey,
                 recipientPrivateKey: recipientPrivateKey,
@@ -726,7 +725,6 @@ struct NostrProtocol {
                 cacheKey: true, // Static-static NIP-44 conversation key: cache across DMs!
                 expectedCacheGeneration: expectedCacheGeneration
             )
-            plaintext = Data(decrypted.utf8)
         }
         return try decodeInnerNostrEvent(from: plaintext)
     }
@@ -751,20 +749,18 @@ struct NostrProtocol {
         guard String(data: plaintext, encoding: .utf8) != nil else {
             throw NostrError.invalidCiphertext
         }
-        guard let dto = try? innerEventDecoder.decode(InnerEventDTO.self, from: plaintext),
-              NostrEvent.isWithinInboundTagLimits(dto.tags) else {
+        guard let dto = try? innerEventDecoder.decode(InnerEventDTO.self, from: plaintext) else {
             throw NostrError.invalidEvent
         }
-        var dict: [String: Any] = [
-            "pubkey": dto.pubkey,
-            "created_at": dto.created_at,
-            "kind": dto.kind,
-            "tags": dto.tags,
-            "content": dto.content
-        ]
-        if let id = dto.id { dict["id"] = id }
-        if let sig = dto.sig { dict["sig"] = sig }
-        var event = try NostrEvent(from: dict)
+        var event = try NostrEvent(
+            id: dto.id ?? "",
+            pubkey: dto.pubkey,
+            createdAt: dto.created_at,
+            kind: dto.kind,
+            tags: dto.tags,
+            content: dto.content,
+            sig: dto.sig
+        )
         // Unsigned inner kind-14 NIP-17 rumors have no Schnorr signature, so always
         // compute the canonical NIP-01 SHA-256 event ID (`[0, pubkey, created_at, kind, tags, content]`).
         // Reject non-empty claimed IDs that do not match the canonical digest, and populate
@@ -783,6 +779,38 @@ struct NostrProtocol {
 
     // MARK: - Standard NIP-44 v2 Encryption
 
+    private static func nip44ConversationKey(
+        localPrivateKey: Data,
+        localPubkeyHex: String,
+        peerPubkeyHex: String,
+        peerPublicKeyData: Data,
+        cacheKey: Bool,
+        expectedCacheGeneration: UInt64?
+    ) throws -> Data {
+        guard cacheKey else {
+            return try NIP44v2.conversationKey(
+                privateKey: localPrivateKey,
+                peerXOnlyPublicKey: peerPublicKeyData
+            )
+        }
+        let expectedGen = expectedCacheGeneration ?? sharedKeyCache.currentGeneration()
+        let pairKey = SharedKeyCache.PairKey(
+            localPubkeyHex: localPubkeyHex,
+            peerPubkeyHex: peerPubkeyHex
+        )
+        if let cached = sharedKeyCache.entry(for: pairKey)?.nip44ConversationKey {
+            return cached
+        }
+        let derived = try NIP44v2.conversationKey(
+            privateKey: localPrivateKey,
+            peerXOnlyPublicKey: peerPublicKeyData
+        )
+        sharedKeyCache.update(for: pairKey, expectedGeneration: expectedGen) { entry in
+            entry.nip44ConversationKey = derived
+        }
+        return derived
+    }
+
     private static func encryptNIP44(
         plaintext: String,
         recipientPubkey: String,
@@ -794,44 +822,28 @@ struct NostrProtocol {
             throw NostrError.invalidPublicKey
         }
         do {
-            let convKey: Data
-            if cacheKey {
-                let expectedGen = expectedCacheGeneration ?? sharedKeyCache.currentGeneration()
-                let pairKey = SharedKeyCache.PairKey(
-                    localPubkeyHex: senderKey.xonlyPublicKey.hexEncodedString(),
-                    peerPubkeyHex: recipientPubkey
-                )
-                if let cached = sharedKeyCache.entry(for: pairKey)?.nip44ConversationKey {
-                    convKey = cached
-                } else {
-                    convKey = try NIP44v2.conversationKey(
-                        privateKey: senderKey.dataRepresentation,
-                        peerXOnlyPublicKey: recipientData
-                    )
-                    sharedKeyCache.update(for: pairKey, expectedGeneration: expectedGen) { entry in
-                        entry.nip44ConversationKey = convKey
-                    }
-                }
-            } else {
-                convKey = try NIP44v2.conversationKey(
-                    privateKey: senderKey.dataRepresentation,
-                    peerXOnlyPublicKey: recipientData
-                )
-            }
+            let convKey = try nip44ConversationKey(
+                localPrivateKey: senderKey.dataRepresentation,
+                localPubkeyHex: cacheKey ? senderKey.xonlyPublicKey.hexEncodedString() : "",
+                peerPubkeyHex: recipientPubkey,
+                peerPublicKeyData: recipientData,
+                cacheKey: cacheKey,
+                expectedCacheGeneration: expectedCacheGeneration
+            )
             return try NIP44v2.encrypt(plaintext: plaintext, conversationKey: convKey)
         } catch {
             throw NostrError.cryptographicFailure
         }
     }
 
-    private static func decryptNIP44(
+    private static func decryptNIP44Data(
         ciphertext: String,
         senderPubkey: String,
         recipientPrivateKey: Data,
         recipientPubkeyHex: String,
         cacheKey: Bool,
         expectedCacheGeneration: UInt64? = nil
-    ) throws -> String {
+    ) throws -> Data {
         guard ciphertext.utf8.count <= maximumPrivateEnvelopeCiphertextBytes,
               NIP44v2.isLikelyNIP44v2Payload(ciphertext),
               let senderData = Data(hexString: senderPubkey),
@@ -839,31 +851,15 @@ struct NostrProtocol {
             throw NostrError.invalidCiphertext
         }
         do {
-            let convKey: Data
-            if cacheKey {
-                let expectedGen = expectedCacheGeneration ?? sharedKeyCache.currentGeneration()
-                let pairKey = SharedKeyCache.PairKey(
-                    localPubkeyHex: recipientPubkeyHex,
-                    peerPubkeyHex: senderPubkey
-                )
-                if let cached = sharedKeyCache.entry(for: pairKey)?.nip44ConversationKey {
-                    convKey = cached
-                } else {
-                    convKey = try NIP44v2.conversationKey(
-                        privateKey: recipientPrivateKey,
-                        peerXOnlyPublicKey: senderData
-                    )
-                    sharedKeyCache.update(for: pairKey, expectedGeneration: expectedGen) { entry in
-                        entry.nip44ConversationKey = convKey
-                    }
-                }
-            } else {
-                convKey = try NIP44v2.conversationKey(
-                    privateKey: recipientPrivateKey,
-                    peerXOnlyPublicKey: senderData
-                )
-            }
-            return try NIP44v2.decrypt(payload: ciphertext, conversationKey: convKey)
+            let convKey = try nip44ConversationKey(
+                localPrivateKey: recipientPrivateKey,
+                localPubkeyHex: recipientPubkeyHex,
+                peerPubkeyHex: senderPubkey,
+                peerPublicKeyData: senderData,
+                cacheKey: cacheKey,
+                expectedCacheGeneration: expectedCacheGeneration
+            )
+            return try NIP44v2.decryptData(payload: ciphertext, conversationKey: convKey)
         } catch {
             throw NostrError.invalidCiphertext
         }
