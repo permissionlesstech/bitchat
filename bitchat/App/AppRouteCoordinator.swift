@@ -67,6 +67,7 @@ final class AppRouteCoordinator {
     }
 
     func handleOpenURL(_ url: URL) {
+        guard chatViewModel.networkActivationAllowed else { return }
         if url.scheme == "bitchat", url.host == "share" {
             checkForSharedContent()
             return
