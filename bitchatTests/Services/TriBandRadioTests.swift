@@ -959,9 +959,11 @@ struct UWBRangingServiceTests {
         alice.localFingerprintProvider = { aliceFP }
         alice.peerFingerprintProvider = { _ in bobFP }
         alice.hasEstablishedNoiseSession = { _ in true }
+        alice.isPeerAuthorizedForProximityVerify = { _ in true }
         bob.localFingerprintProvider = { bobFP }
         bob.peerFingerprintProvider = { _ in aliceFP }
         bob.hasEstablishedNoiseSession = { _ in true }
+        bob.isPeerAuthorizedForProximityVerify = { _ in true }
 
         enum DirectedPacket {
             case toBob(Data)
@@ -1041,9 +1043,11 @@ struct UWBRangingServiceTests {
         aliceFIFO.localFingerprintProvider = { aliceFP }
         aliceFIFO.peerFingerprintProvider = { _ in bobFP }
         aliceFIFO.hasEstablishedNoiseSession = { _ in true }
+        aliceFIFO.isPeerAuthorizedForProximityVerify = { _ in true }
         bobFIFO.localFingerprintProvider = { bobFP }
         bobFIFO.peerFingerprintProvider = { _ in aliceFP }
         bobFIFO.hasEstablishedNoiseSession = { _ in true }
+        bobFIFO.isPeerAuthorizedForProximityVerify = { _ in true }
         aliceFIFO.sendHandshakePayload = { payload, _ in aToB.append(payload) }
         bobFIFO.sendHandshakePayload = { payload, _ in bToA.append(payload) }
 
@@ -1124,9 +1128,11 @@ struct UWBRangingServiceTests {
         alice.localFingerprintProvider = { aliceFP }
         alice.peerFingerprintProvider = { _ in bobFP }
         alice.hasEstablishedNoiseSession = { _ in true }
+        alice.isPeerAuthorizedForProximityVerify = { _ in true }
         bob.localFingerprintProvider = { bobFP }
         bob.peerFingerprintProvider = { _ in aliceFP }
         bob.hasEstablishedNoiseSession = { _ in true }
+        bob.isPeerAuthorizedForProximityVerify = { _ in true }
 
         alice.sendHandshakePayload = { payload, _ in
             bob.handleInboundHandshakePayload(payload, from: aliceID)
@@ -1551,6 +1557,7 @@ struct WiFiBulkTransferServiceTests {
             userDefaults: defaults,
             transferTimeoutSeconds: 30.0
         )
+        receiver.isPeerAuthorizedForAutoAccept = { _ in true }
         defer { receiver.resetForPanic() }
 
         var replies: [WiFiBulkAcceptPayload] = []
