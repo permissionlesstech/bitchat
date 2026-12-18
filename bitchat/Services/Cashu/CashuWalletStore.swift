@@ -216,6 +216,9 @@ final class CashuWalletStore: ObservableObject {
     var activeSwapIntentIDs: Set<String> = []
     @Published var isSyncing: Bool = false
     @Published var lastSyncError: String?
+    /// `lastSyncError` when a mint's `/v1/checkstate` answer contradicted itself for one of
+    /// our proofs. Such a proof reads as `.pending`, so nothing else says why it waits.
+    static let conflictingProofStatesMessage = "Mint returned conflicting proof states. Affected funds stay pending."
 
     var cachedKeysets: [String: [String: [Int: String]]] = [:]
     var cachedKeysetFees: [String: [String: Int]] = [:]
@@ -1113,9 +1116,10 @@ final class CashuWalletStore: ObservableObject {
             }.value
             guard wipeGeneration == gen else { return }
             if !yToEntryID.isEmpty,
-               let rawStates = try? await mintClient.checkStates(mintURL: first.mintURL, ys: Array(yToEntryID.keys)) {
+               let checked = try? await mintClient.checkStates(mintURL: first.mintURL, ys: Array(yToEntryID.keys)) {
                 guard wipeGeneration == gen else { return }
-                let states = CashuMintClient.normalizeCheckStates(rawStates)
+                noteConflictingProofStates(checked)
+                let states = checked.states
                 let activeLockedClaimIDs = pendingSwapInputIDs.union(inFlightClaimProofIDs)
                 var spentIDs = Set<String>()
                 var pendingAtMintIDs = Set<String>()
@@ -1199,9 +1203,10 @@ final class CashuWalletStore: ObservableObject {
             guard wipeGeneration == gen else { return }
             guard !yToProofID.isEmpty else { continue }
             do {
-                let rawStates = try await mintClient.checkStates(mintURL: mintURL, ys: Array(yToProofID.keys))
+                let checked = try await mintClient.checkStates(mintURL: mintURL, ys: Array(yToProofID.keys))
                 guard wipeGeneration == gen else { return }
-                let states = CashuMintClient.normalizeCheckStates(rawStates)
+                noteConflictingProofStates(checked)
+                let states = checked.states
                 let activeLockedSendIDs = pendingSwapInputIDs.union(inFlightClaimProofIDs)
                 // Build O(1) index over live `.pendingSend` proofs once per mint batch
                 // instead of scanning `proofs` inside the per-spent-proof loop.

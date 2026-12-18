@@ -163,7 +163,7 @@ struct CashuWalletSheetView: View {
                     }
                     Spacer()
                     Button {
-                        Task { await wallet.syncPendingWithMints() }
+                        syncNow()
                     } label: {
                         HStack(spacing: 6) {
                             if wallet.isSyncing {
@@ -360,6 +360,16 @@ struct CashuWalletSheetView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(tint.opacity(0.12))
             .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    /// A sync the user asked for reports its error in the banner. Automatic syncs stay silent.
+    private func syncNow() {
+        errorBanner = nil
+        statusBanner = nil
+        Task {
+            await wallet.syncPendingWithMints()
+            errorBanner = wallet.lastSyncError
+        }
     }
 
     private func claimInputToken() {
