@@ -436,6 +436,7 @@ final class ChatGroupCoordinator {
         closeChatAlways: Bool = false
     ) {
         guard let context else { return }
+        context.cancelOutgoingMediaSends(forPeerID: group.peerID)
         // Close the chat window first so any confirmation message doesn't
         // resurrect the conversation we're about to remove.
         if closeChatAlways || context.selectedPrivateChatPeer == group.peerID {
