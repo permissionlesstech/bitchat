@@ -87,8 +87,7 @@ private extension GeoRelayDirectoryDependencies {
             // the fetch is skipped instead of silently leaking the IP.
             awaitTorReady: {
                 guard NetworkActivationService.persistedTorPreference() else { return true }
-                guard await TorManager.shared.awaitReady() else { return false }
-                return await MainActor.run { NetworkActivationService.shared.activationAllowed }
+                return await TorManager.shared.awaitReady()
             },
             makeFetchData: {
                 let session = TorURLSession.shared.session(for: .directory)
@@ -503,13 +502,12 @@ final class GeoRelayDirectory {
     ) async -> DetachedFetchOutcome {
         let ready = await awaitTorReady()
         guard !Task.isCancelled else { return .cancelled }
-        guard ready else { return .torNotReady }
 
-        // Re-check activation gate after Tor readiness completes so a panic
-        // wipe or offline transition during the wait cannot fire an outbound
-        // request.
+        // A closed gate cancels the fetch even if Tor also stopped during
+        // the wait. Only retry a failed bootstrap while networking is allowed.
         let allowed = await isNetworkActivationAllowed()
         guard !Task.isCancelled, allowed else { return .cancelled }
+        guard ready else { return .torNotReady }
 
         // Resolve the URLSession after Tor readiness completes so a proxy
         // transition or Tor bootstrap while awaiting cannot leave us on a
@@ -882,6 +880,7 @@ final class GeoRelayDirectory {
         }
     }
 
+    var debugIsFetching: Bool { isFetching }
     var debugRetryAttempt: Int { retryAttempt }
     var debugHasRetryTask: Bool { cleanupState.retryTask != nil }
     var debugObserverCount: Int { cleanupState.observers.count }
