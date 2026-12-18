@@ -6,6 +6,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import CoreLocation
 import Foundation
 import Testing
 @testable import bitchat
@@ -95,6 +96,62 @@ struct ChatViewModelBootstrapperTests {
         #expect(viewModel.teleportedGeo.contains(selfKey))
     }
 
+    @Test func enclosingSingleCharacterGeohashIsNotOutsideRegionalChannelsOrBadgedTeleported() async throws {
+        let keychain = MockKeychain()
+        let locationSuite = "ChatViewModelBootstrapperTests.\(UUID().uuidString)"
+        let locationStorage = UserDefaults(suiteName: locationSuite) ?? .standard
+        locationStorage.removePersistentDomain(forName: locationSuite)
+        let locationManager = LocationChannelManager(
+            storage: locationStorage,
+            locationManager: StubAuthorizedLocationManager(),
+            geocoder: NoopLocationGeocoder(),
+            shouldInitializeCoreLocation: true
+        )
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: MockIdentityManager(keychain),
+            transport: MockTransport(),
+            locationManager: locationManager,
+            userDefaults: locationStorage,
+            panicMediaWipe: {}
+        )
+        await drainMainQueue()
+
+        let authorized = await TestHelpers.waitUntil(
+            { locationManager.permissionState == .authorized },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(authorized)
+
+        locationManager.locationManager(
+            CLLocationManager(),
+            didUpdateLocations: [CLLocation(latitude: 57.64911, longitude: 10.40744)]
+        )
+        let hasRegional = await TestHelpers.waitUntil(
+            { locationManager.availableChannels.contains(where: { $0.geohash == "u4" }) },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(hasRegional)
+
+        #expect(!viewModel.isGeohashOutsideRegionalChannels("u"))
+        #expect(!viewModel.isGeohashOutsideRegionalChannels("u4p"))
+        #expect(viewModel.isGeohashOutsideRegionalChannels("s"))
+        #expect(viewModel.isGeohashOutsideRegionalChannels("u4pruydqq"))
+
+        let channelU = GeohashChannel(level: .region, geohash: "u")
+        let selfKey = try viewModel.idBridge.deriveIdentity(forGeohash: "u").publicKeyHex.lowercased()
+        locationManager.markTeleported(for: "u", true)
+        locationManager.select(.location(channelU))
+        let settled = await TestHelpers.waitUntil(
+            { viewModel.activeChannel == .location(channelU) && !locationManager.teleported },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(settled)
+        await drainMainQueue()
+        #expect(!viewModel.teleportedGeo.contains(selfKey))
+    }
+
     @Test func switchingChannelsPrunesOnlyDepartedTeleportBadges() async {
         let viewModel = makeViewModel()
         await TestHelpers.waitForMainQueueTurn()
@@ -168,5 +225,23 @@ struct ChatViewModelBootstrapperTests {
                 DispatchQueue.main.async { continuation.resume() }
             }
         }
+    }
+}
+
+private final class StubAuthorizedLocationManager: LocationStateManaging {
+    weak var delegate: CLLocationManagerDelegate?
+    var desiredAccuracy: CLLocationAccuracy = 0
+    var distanceFilter: CLLocationDistance = 0
+    var authorizationStatus: CLAuthorizationStatus = .authorizedAlways
+    func requestWhenInUseAuthorization() {}
+    func requestLocation() {}
+    func startUpdatingLocation() {}
+    func stopUpdatingLocation() {}
+}
+
+private final class NoopLocationGeocoder: LocationStateGeocoding {
+    func cancelGeocode() {}
+    func reverseGeocodeLocation(_ location: CLLocation, completionHandler: @escaping @Sendable ([CLPlacemark]?, Error?) -> Void) {
+        completionHandler(nil, nil)
     }
 }

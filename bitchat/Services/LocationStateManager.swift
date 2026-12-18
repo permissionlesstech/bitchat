@@ -336,7 +336,7 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
             case .mesh:
                 self.teleported = false
             case .location(let ch):
-                let inRegional = self.availableChannels.contains { $0.geohash == ch.geohash }
+                let inRegional = self.availableChannels.containsRegionalGeohash(ch.geohash)
                 if inRegional {
                     self.teleported = false
                     if self.teleportedSet.contains(ch.geohash) {
@@ -527,7 +527,7 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
             case .mesh:
                 self.teleported = false
             case .location(let ch):
-                let inRegional = result.contains { $0.geohash == ch.geohash }
+                let inRegional = result.containsRegionalGeohash(ch.geohash)
                 if inRegional {
                     self.teleported = false
                     if self.teleportedSet.contains(ch.geohash) {
