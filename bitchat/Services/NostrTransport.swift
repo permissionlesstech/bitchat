@@ -411,10 +411,11 @@ final class NostrTransport: Transport, @unchecked Sendable {
     /// Invoked on the main actor when a 1:1 Nostr DM send settles with NIP-01
     /// `OK` confirmation (`accepted == true`) or failure/offline drop (`false`).
     var onPrivateMessageSendResult: (@MainActor (_ messageID: String, _ peerID: PeerID, _ accepted: Bool) -> Void)?
-    /// Hook enabled when multi-device linking has at least one linked device;
+    /// Hook enabled when multi-device linking has at least one linked device
+    /// and the destination conversation permits persistent multi-device sync;
     /// publishes a standard NIP-17 self-copy to our own pubkey so Mac ↔ iPhone
     /// timelines stay synchronized over Nostr.
-    var shouldPublishMultiDeviceSelfCopies: (@MainActor () -> Bool)?
+    var shouldPublishMultiDeviceSelfCopies: (@MainActor (PeerID) -> Bool)?
     private let queue = DispatchQueue(label: "nostr.transport.state", attributes: .concurrent)
 
     @MainActor
@@ -642,6 +643,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
                     content: content,
                     messageID: messageID,
                     timestamp: timestamp,
+                    peerID: peerID,
                     recipientHex: recipientHex,
                     senderIdentity: senderIdentity,
                     expectedGeneration: generation
@@ -674,6 +676,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
                     self?.sendMultiDeviceSelfCopyIfLinked(
                         content: content,
                         messageID: messageID,
+                        peerID: peerID,
                         peerRecipientHex: recipientHex,
                         senderIdentity: senderIdentity,
                         peerWireMode: wireMode ?? .bitchatLegacyV2,
@@ -1125,12 +1128,13 @@ extension NostrTransport {
 
     /// Sends a standard NIP-17 / NIP-44 v2 plaintext DM to an interoperable
     /// Nostr client (Damus, Amethyst, Primal, etc.) and also dispatches a
-    /// NIP-17 self-copy when linked devices are present.
+    /// NIP-17 self-copy when multi-device sync is permitted for the chat.
     @MainActor
     private func sendNIP17PlaintextConfirmed(
         content: String,
         messageID: String,
         timestamp: Date?,
+        peerID: PeerID,
         recipientHex: String,
         senderIdentity: NostrIdentity,
         expectedGeneration: UInt64,
@@ -1168,6 +1172,7 @@ extension NostrTransport {
                         self?.sendMultiDeviceSelfCopyIfLinked(
                             content: content,
                             messageID: messageID,
+                            peerID: peerID,
                             peerRecipientHex: recipientHex,
                             senderIdentity: senderIdentity,
                             peerWireMode: .standardNIP17Plaintext,
@@ -1184,16 +1189,17 @@ extension NostrTransport {
     private func sendMultiDeviceSelfCopyIfLinked(
         content: String,
         messageID: String,
+        peerID: PeerID,
         peerRecipientHex: String,
         senderIdentity: NostrIdentity,
         peerWireMode: NostrPeerWireMode,
         rumorCreatedAt: Date,
         expectedGeneration: UInt64
     ) {
-        guard shouldPublishMultiDeviceSelfCopies?() == true else { return }
+        guard shouldPublishMultiDeviceSelfCopies?(peerID) == true else { return }
         let dependencies = self.dependencies
         let keyCacheGeneration = NostrProtocol.currentSharedKeyCacheGeneration()
-        Task.detached(priority: .utility) {
+        Task.detached(priority: .utility) { [weak self] in
             guard let selfCopy = try? NostrProtocol.createNIP17SelfCopy(
                 content: content,
                 peerRecipientPubkey: peerRecipientHex,
@@ -1203,8 +1209,12 @@ extension NostrTransport {
                 rumorCreatedAt: rumorCreatedAt,
                 sharedKeyCacheGeneration: keyCacheGeneration
             ) else { return }
-            await MainActor.run {
-                guard dependencies.ackPacer.fastGeneration() == expectedGeneration else { return }
+            await MainActor.run { [weak self] in
+                // Re-check policy after off-main sealing in case privacy mode or
+                // disappearing timer tightened while the gift wrap was built.
+                guard let self,
+                      dependencies.ackPacer.fastGeneration() == expectedGeneration,
+                      self.shouldPublishMultiDeviceSelfCopies?(peerID) == true else { return }
                 dependencies.registerPendingGiftWrap(selfCopy.id)
                 dependencies.dispatchEvent(selfCopy, isolationContext: .nostrDM)
             }

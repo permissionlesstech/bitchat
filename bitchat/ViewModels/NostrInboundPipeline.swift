@@ -307,9 +307,7 @@ extension ChatViewModel {
 
     func noteAuthenticatedSiblingSelfCopyReceived() {
         _ = DeviceLinkingService.shared.recordImplicitLinkedDeviceIfNeeded()
-        messageRouter.nostrTransport?.shouldPublishMultiDeviceSelfCopies = {
-            DeviceLinkingService.shared.hasLinkedDevices
-        }
+        installMultiDeviceSelfCopyPolicy(hasLinkedDevices: { DeviceLinkingService.shared.hasLinkedDevices })
     }
 }
 

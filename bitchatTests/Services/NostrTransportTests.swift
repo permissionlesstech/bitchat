@@ -929,7 +929,7 @@ struct NostrTransportTests {
                 peerInteropStore: interopStore
             )
         )
-        transport.shouldPublishMultiDeviceSelfCopies = { true }
+        transport.shouldPublishMultiDeviceSelfCopies = { _ in true }
         transport.onPrivateMessageSendResult = { mid, pid, ok in
             results.append((mid, pid, ok))
         }
@@ -1302,7 +1302,7 @@ struct NostrTransportTests {
             )
         )
         transport.senderPeerID = PeerID(str: "0123456789abcdef")
-        transport.shouldPublishMultiDeviceSelfCopies = { true }
+        transport.shouldPublishMultiDeviceSelfCopies = { _ in true }
         transport.onPrivateMessageSendResult = { _, _, ok in pmResults.append(ok) }
 
         transport.sendPrivateMessage("sync me", to: peerID, recipientNickname: "LinkedPeer", messageID: "sync-pm-1")
@@ -1321,6 +1321,164 @@ struct NostrTransportTests {
         #expect(selfCopy.originalMessageID == "sync-pm-1")
         #expect(selfCopy.firstPeerRecipientPubkey(excluding: sender.publicKeyHex) == recipient.publicKeyHex)
         #expect(probe.pendingGiftWrapIDs.contains(probe.sentEvents[1].id))
+        withExtendedLifetime(transport) {}
+    }
+
+    @Test("Multi-device self-copy passes destination PeerID and suppresses per-peer across both wire modes and mid-flight policy changes")
+    @MainActor
+    func multiDeviceSelfCopyChecksDestinationPeerIDAcrossBothWireModes() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let sender = try NostrIdentity.generate()
+        let allowedRecipient = try NostrIdentity.generate()
+        let suppressedRecipient = try NostrIdentity.generate()
+        let nip17SuppressedRecipient = try NostrIdentity.generate()
+
+        let allowedNoiseKey = Data((50..<82).map(UInt8.init))
+        let suppressedNoiseKey = Data((90..<122).map(UInt8.init))
+        let nip17SuppressedNoiseKey = Data((130..<162).map(UInt8.init))
+
+        let allowedPeerID = PeerID(hexData: allowedNoiseKey)
+        let suppressedPeerID = PeerID(hexData: suppressedNoiseKey)
+        let nip17SuppressedPeerID = PeerID(hexData: nip17SuppressedNoiseKey)
+
+        let relationships: [Data: FavoriteRelationship] = [
+            allowedNoiseKey: makeRelationship(
+                peerNoisePublicKey: allowedNoiseKey,
+                peerNostrPublicKey: allowedRecipient.npub,
+                peerNickname: "Allowed"
+            ),
+            suppressedNoiseKey: makeRelationship(
+                peerNoisePublicKey: suppressedNoiseKey,
+                peerNostrPublicKey: suppressedRecipient.npub,
+                peerNickname: "EphemeralBitChat"
+            ),
+            nip17SuppressedNoiseKey: makeRelationship(
+                peerNoisePublicKey: nip17SuppressedNoiseKey,
+                peerNostrPublicKey: nip17SuppressedRecipient.npub,
+                peerNickname: "EphemeralNIP17"
+            )
+        ]
+
+        let interopStore = NostrPeerInteropStore()
+        interopStore.recordMode(.standardNIP17Plaintext, forPubkeyHex: nip17SuppressedRecipient.publicKeyHex)
+
+        let probe = NostrTransportProbe()
+        var checkedPeers: [PeerID] = []
+        let confirmedResults = OSAllocatedUnfairLock(initialState: [Bool]())
+        var allowSyncForAllowedPeer = false
+
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { relationships },
+                favoriteStatusForNoiseKey: { relationships[$0] },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: probe.recordPendingGiftWrap(id:),
+                sendEvent: { probe.record(event: $0) },
+                sendEventImmediately: { event, completion in
+                    probe.record(event: event)
+                    completion(true)
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                peerInteropStore: interopStore
+            )
+        )
+        transport.senderPeerID = PeerID(str: "0123456789abcdef")
+        transport.shouldPublishMultiDeviceSelfCopies = { peerID in
+            checkedPeers.append(peerID)
+            if peerID == allowedPeerID {
+                return allowSyncForAllowedPeer
+            }
+            return false
+        }
+
+        // 1. Suppressed BitChat peer publishes only recipient wrap (0 self-copies).
+        transport.sendPrivateMessageConfirmed(
+            "secret-bitchat",
+            to: suppressedPeerID,
+            messageID: "sup-bitchat-1",
+            timestamp: nil
+        ) { accepted, _ in
+            confirmedResults.withLock { $0.append(accepted) }
+        }
+        let step1 = await TestHelpers.waitUntil(
+            { confirmedResults.withLock { $0.count == 1 } && !checkedPeers.isEmpty },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(step1)
+        #expect(checkedPeers == [suppressedPeerID])
+        #expect(probe.sentEvents.count == 1)
+
+        // 2. Suppressed NIP-17 plaintext peer also receives peerID and publishes 0 self-copies.
+        transport.sendPrivateMessageConfirmed(
+            "secret-nip17",
+            to: nip17SuppressedPeerID,
+            messageID: "sup-nip17-1",
+            timestamp: nil
+        ) { accepted, _ in
+            confirmedResults.withLock { $0.append(accepted) }
+        }
+        let step2 = await TestHelpers.waitUntil(
+            { confirmedResults.withLock { $0.count == 2 } && checkedPeers.count == 2 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(step2)
+        #expect(checkedPeers == [suppressedPeerID, nip17SuppressedPeerID])
+        #expect(probe.sentEvents.count == 2)
+
+        // 3. Policy flips to disallowed while self-copy gift wrap seals off-main -> dropped before dispatch.
+        allowSyncForAllowedPeer = true
+        transport.shouldPublishMultiDeviceSelfCopies = { peerID in
+            checkedPeers.append(peerID)
+            guard peerID == allowedPeerID, allowSyncForAllowedPeer else { return false }
+            allowSyncForAllowedPeer = false
+            return true
+        }
+        transport.sendPrivateMessageConfirmed(
+            "midflight-cancelled",
+            to: allowedPeerID,
+            messageID: "allowed-midflight",
+            timestamp: nil
+        ) { accepted, _ in
+            confirmedResults.withLock { $0.append(accepted) }
+        }
+        let step3 = await TestHelpers.waitUntil(
+            { confirmedResults.withLock { $0.count == 3 } && checkedPeers.count == 4 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(step3)
+        #expect(checkedPeers == [suppressedPeerID, nip17SuppressedPeerID, allowedPeerID, allowedPeerID])
+        #expect(probe.sentEvents.count == 3)
+
+        // 4. Allowed peer with stable permission publishes both recipient wrap and self-copy.
+        transport.shouldPublishMultiDeviceSelfCopies = { peerID in
+            checkedPeers.append(peerID)
+            return peerID == allowedPeerID
+        }
+        transport.sendPrivateMessageConfirmed(
+            "allowed-sync",
+            to: allowedPeerID,
+            messageID: "allowed-1",
+            timestamp: nil
+        ) { accepted, _ in
+            confirmedResults.withLock { $0.append(accepted) }
+        }
+        let step4 = await TestHelpers.waitUntil(
+            { confirmedResults.withLock { $0 == [true, true, true, true] } && probe.sentEvents.count == 5 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(step4)
+        let selfCopy = try NostrProtocol.decryptPrivateMessageDetailed(
+            giftWrap: probe.sentEvents[4],
+            recipientIdentity: sender
+        )
+        #expect(selfCopy.content == "allowed-sync")
+        #expect(selfCopy.originalMessageID == "allowed-1")
         withExtendedLifetime(transport) {}
     }
 

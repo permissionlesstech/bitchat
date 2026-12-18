@@ -1766,6 +1766,73 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         #expect(transport.backgroundRestorationLaunches.first?.peripherals == [BLEService.peripheralRestorationID])
     }
     #endif
+
+    @Test("AppRuntime preserves Stealth, global RAM-only, and per-chat timer suppression of self-copies across handleDidBecomeActiveNotification")
+    func appRuntimePreservesSelfCopyPrivacyAcrossDidBecomeActive() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let suiteName = "runtime-selfcopy-\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            defaults.removePersistentDomain(forName: suiteName)
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            var deps = makeDeps(locationManager: makeLocationManager())
+            deps.hasLinkedDevices = { true }
+            deps.isApplicationBackgrounded = { false }
+
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: deps,
+                transport: MockTransport(),
+                userDefaults: defaults
+            )
+            let nostrTransport = try #require(runtime.chatViewModel.messageRouter.nostrTransport)
+            let peerA = PeerID(hexData: TestHelpers.generateRandomData(length: 32))
+            let peerB = PeerID(hexData: TestHelpers.generateRandomData(length: 32))
+
+            // Wait for initial async encrypted-history store load (if any) to settle.
+            let settled = await TestHelpers.waitUntil(
+                { !runtime.chatViewModel.encryptedHistoryStore.isLoadInFlight },
+                timeout: TestConstants.settleTimeout
+            )
+            try #require(settled)
+
+            // Everyday + .off permits self-copies at init and after foreground activation.
+            #expect(nostrTransport.shouldPublishMultiDeviceSelfCopies?(peerA) == true)
+            #expect(nostrTransport.shouldPublishMultiDeviceSelfCopies?(peerB) == true)
+
+            // Per-chat ephemeral / disappearing timers block peerA while keeping peerB enabled across foregrounding.
+            for timer in [DisappearingTimer.ephemeral, .hours24, .days7] {
+                runtime.chatViewModel.setDisappearingTimer(timer, for: peerA)
+                #expect(nostrTransport.shouldPublishMultiDeviceSelfCopies?(peerA) == false)
+                #expect(nostrTransport.shouldPublishMultiDeviceSelfCopies?(peerB) == true)
+            }
+            runtime.handleDidBecomeActiveNotification()
+            #expect(nostrTransport.shouldPublishMultiDeviceSelfCopies?(peerA) == false)
+            #expect(nostrTransport.shouldPublishMultiDeviceSelfCopies?(peerB) == true)
+
+            let isolatedNotificationCenter = NotificationCenter()
+
+            // Stealth Mode blocks both peers across foreground activation.
+            PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: isolatedNotificationCenter)
+            #expect(nostrTransport.shouldPublishMultiDeviceSelfCopies?(peerB) == false)
+            runtime.handleDidBecomeActiveNotification()
+            #expect(nostrTransport.shouldPublishMultiDeviceSelfCopies?(peerA) == false)
+            #expect(nostrTransport.shouldPublishMultiDeviceSelfCopies?(peerB) == false)
+
+            // Global RAM-only in Everyday Mode blocks both peers across foreground activation.
+            PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: isolatedNotificationCenter)
+            PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: isolatedNotificationCenter)
+            #expect(nostrTransport.shouldPublishMultiDeviceSelfCopies?(peerB) == false)
+            runtime.handleDidBecomeActiveNotification()
+            #expect(nostrTransport.shouldPublishMultiDeviceSelfCopies?(peerB) == false)
+
+            // Re-enabling persistence restores peerB while peerA (.days7) stays suppressed.
+            PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults, notificationCenter: isolatedNotificationCenter)
+            #expect(nostrTransport.shouldPublishMultiDeviceSelfCopies?(peerA) == false)
+            #expect(nostrTransport.shouldPublishMultiDeviceSelfCopies?(peerB) == true)
+        }
+    }
 }
 
 private actor WakeAsyncGate {
