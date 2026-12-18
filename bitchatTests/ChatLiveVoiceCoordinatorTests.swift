@@ -1254,7 +1254,7 @@ struct ChatLiveVoiceCoordinatorTests {
             to: try #require(coordinator),
             from: peer
         )
-        // Let idleTask enter Task.sleep, then drop coordinator and its unowned context.
+        // Let idleTask enter Task.sleep, then drop coordinator and its context.
         await Task.yield()
         coordinator = nil
         context = nil
