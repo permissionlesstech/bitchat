@@ -71,7 +71,7 @@ final class AppRuntime {
             if PrivacyModeSettings.currentMode(in: userDefaults) == .stealth {
                 NotificationService.shared.clearNearbyNotificationsForStealth()
             }
-            ChatViewModelBootstrapper.deleteRetiredMeshSightingsData(from: .standard)
+            ChatViewModelBootstrapper.deleteRetiredUserDefaults(from: .standard)
         }
         if !PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) {
             if Self.shouldManageEncryptedMediaCacheForCurrentRuntime() {
