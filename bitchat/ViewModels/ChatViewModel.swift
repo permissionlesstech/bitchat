@@ -949,6 +949,11 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         }
     }
 
+    @MainActor
+    func hasPendingPushHandoffAck(_ messageID: String) -> Bool {
+        pendingPushHandoffAckIDs.contains(messageID)
+    }
+
     /// Consumes a pending push-handoff ACK flag for `messageID`, returning `true`
     /// when a live `DELIVERED` ACK is still owed.
     @MainActor
@@ -1186,7 +1191,9 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         encryptedHistoryStore: EncryptedHistoryStore? = nil,
         nostrPeerRouteStore: NostrPeerRouteStore? = nil,
         nostrTransport: NostrTransport? = nil,
-        nostrActivationAllowed: @escaping @MainActor () -> Bool = { NetworkActivationService.shared.activationAllowed },
+        nostrActivationAllowed: @escaping @MainActor () -> Bool = {
+            TestEnvironment.isRunningTests ? true : NetworkActivationService.shared.activationAllowed
+        },
         notificationService: NotificationService = .shared,
         panicMediaWipe: (() throws -> Void)? = nil,
         panicRecoveryOperations: PanicRecoveryOperations? = nil,

@@ -724,7 +724,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
         to peerID: PeerID,
         isFavorite: Bool,
         recipientNpubOverride: String?,
-        expectedSenderPubkeyHex: String? = nil
+        expectedSenderPubkeyHex: String? = nil,
+        customFavoritePayload: String? = nil
     ) {
         let generation = dependencies.ackPacer.fastGeneration()
         // Snapshot the recipient npub synchronously BEFORE any caller removes
@@ -753,7 +754,12 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 SecureLogger.warning("NostrTransport: dropping favorite notification after identity change", category: .nostr)
                 return
             }
-            let content = isFavorite ? "[FAVORITED]:\(senderIdentity.npub)" : "[UNFAVORITED]:\(senderIdentity.npub)"
+            let content: String
+            if isFavorite, let customFavoritePayload, !customFavoritePayload.isEmpty {
+                content = customFavoritePayload
+            } else {
+                content = isFavorite ? "[FAVORITED]:\(senderIdentity.npub)" : "[UNFAVORITED]:\(senderIdentity.npub)"
+            }
             SecureLogger.debug("NostrTransport: preparing FAVORITE(\(isFavorite)) to \(recipientNpub.prefix(16))…", category: .nostr)
             guard let embedded = NostrEmbeddedBitChat.encodePMForNostr(content: content, messageID: UUID().uuidString, recipientPeerID: peerID, senderPeerID: senderPeerID) else {
                 SecureLogger.error("NostrTransport: failed to embed favorite notification", category: .nostr)
