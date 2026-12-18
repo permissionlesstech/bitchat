@@ -892,7 +892,7 @@ struct BLEIncomingFileStore: @unchecked Sendable {
                     }
                 }
             }
-            privateMediaReceipts.resetForPanic()
+            privateMediaReceipts.reset()
             return removed
         }
     }

@@ -958,7 +958,6 @@ private extension ChatViewModelBootstrapper {
             onBlockedOutboundTransferCancelled: { [weak viewModel] transferID in
                 viewModel?.failBlockedWiFiMediaTransfers([transferID])
             }
-            }
         )
     }
 
