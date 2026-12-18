@@ -23,6 +23,21 @@ in the SwiftUI tree. A view can observe the feature it renders, such as
 that only forward the models into a sheet can pass the non-observing
 `appEnvironmentModels` bundle through `installAppEnvironment(_:)`.
 
+### References back to an owner
+
+`ChatViewModel` owns its feature coordinators, and each coordinator points
+back to it through a narrow context protocol. For new code:
+
+- Hold the context `weak`. A call after the owner is gone does nothing or
+  returns a default.
+- In a `Task`, a timer or a stored callback, capture `[weak self]` and read
+  `self.context` again after each `await`.
+- Check the context once per entry point and pass it to private helpers, as
+  `ChatTransportEventCoordinator` does.
+
+Add a new coordinator to `ChatCoordinatorWeakContextTests`. That suite calls
+its coordinators after their owner is gone.
+
 ## Following a message
 
 1. A transport sends a typed `TransportEvent` to the main-actor

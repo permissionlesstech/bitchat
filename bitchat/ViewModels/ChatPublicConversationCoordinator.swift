@@ -12,11 +12,10 @@ import UIKit
 /// Follows the `ChatDeliveryContext` / `ChatMediaTransferContext` exemplar:
 /// the coordinator depends on the minimal context it actually uses instead of
 /// holding an `unowned` back-ref to the whole `ChatViewModel`. Held `weak` so
-/// owner teardown can never trap (see
-/// `ChatPublicConversationCoordinatorContextTests`). The surface is intentionally large — it
-/// documents the coordinator's real coupling to the public timeline, the
-/// conversation stores, geohash participants, and the inbound public message
-/// pipeline.
+/// owner teardown can never trap (see `ChatCoordinatorWeakContextTests`).
+/// The surface is intentionally large — it documents the coordinator's real
+/// coupling to the public timeline, the conversation stores, geohash
+/// participants, and the inbound public message pipeline.
 @MainActor
 protocol ChatPublicConversationContext: ChatIdentityContext {
     // MARK: Channel state
