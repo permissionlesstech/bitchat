@@ -34,7 +34,9 @@ enum SpamVerdict: Equatable {
 /// Verdicts are remembered by message ID, so the same message arriving over
 /// several links or relays is judged once and counted once.
 ///
-/// Mirrors bitchat-android's `spam` package, with the same defaults.
+/// Mirrors bitchat-android's `spam` package, with the same defaults, while
+/// exempting iOS standalone emoji reaction controls (`MessageInteractionCodec`)
+/// from text/repetition checks so only `messageBucket` applies to reactions.
 final class SpamFilter: @unchecked Sendable {
 
     /// Process-wide filter shared by the mesh and geohash intake, starting
@@ -135,6 +137,11 @@ final class SpamFilter: @unchecked Sendable {
         }
     }
 
+    /// Checks raw text content for transports where the caller does not yet
+    /// hold a `BitchatMessage` and peers cannot assume the bare `"system"`
+    /// display name (for example, Nostr geohash relays where display names
+    /// always append `#<4-hex>`). Callers with a `BitchatMessage` should prefer
+    /// `check(_:senderKey:)` / `shouldHide(_:senderKey:)`.
     func check(
         senderKey: String,
         messageID: String,
@@ -179,7 +186,7 @@ final class SpamFilter: @unchecked Sendable {
         state.rate.prune(before: oldestTrusted)
 
         let repetition = config.repetition
-        let effectiveIsText = isText && !(allowReactionExemption && Self.isReactionControl(content))
+        let effectiveIsText = isText && !(allowReactionExemption && MessageInteractionCodec.parseReaction(from: content) != nil)
         let text = effectiveIsText ? RepetitionDetector.normalize(content, maxLength: repetition.maxAnalyzedLength) : nil
         var fingerprint: Fingerprint?
         if let text { fingerprint = makeFingerprint(text, time: time, config: repetition) }
@@ -229,38 +236,6 @@ final class SpamFilter: @unchecked Sendable {
     /// one budget per sender.
     static func nostrSenderKey(pubkeyHex: String) -> String {
         "nostr:" + pubkeyHex.lowercased()
-    }
-
-    private static let maxReactionControlScalars = 80
-
-    /// Messages with `sender == "system"` are never collapsed into reaction
-    /// chips in the UI and render visibly as notices, so a remote peer with
-    /// that nickname must stay subject to text and content filters.
-    static func isReactionControl(_ message: BitchatMessage) -> Bool {
-        message.sender != "system" && isReactionControl(message.content)
-    }
-
-    /// Standalone reaction control payloads (`[react:<id8>:<emoji>]`) carry no
-    /// author prose and collapse into reaction chips on the timeline, so only
-    /// the message rate applies. The byte/bracket pre-checks skip trimming
-    /// allocations for plain non-ASCII messages, the scalar cap keeps
-    /// combining bloat out of `emoji` (`Character.count <= 4`), and rejecting
-    /// `@` or whitespace inside the parsed fields keeps forged mention/action
-    /// spoofs from claiming the reaction exemption.
-    private static func isReactionControl(_ content: String) -> Bool {
-        let utf8 = content.utf8
-        guard utf8.count <= maxReactionControlScalars * 4,
-              utf8.contains(0x5B), // '['
-              content.unicodeScalars.count <= maxReactionControlScalars,
-              let parsed = MessageInteractionCodec.parseReaction(from: content) else {
-            return false
-        }
-        return !hasDisallowedReactionFieldScalar(parsed.targetShortID)
-            && !hasDisallowedReactionFieldScalar(parsed.emoji)
-    }
-
-    private static func hasDisallowedReactionFieldScalar(_ field: String) -> Bool {
-        field.unicodeScalars.contains { $0.value == 0x40 || $0.properties.isWhitespace }
     }
 
     // MARK: - Checks

@@ -258,6 +258,54 @@ struct ProductPolishTests {
         MessageInteractionCodec.encodeReaction(emoji: emoji, toMessageID: target.id)
     }
 
+    @Test @MainActor func parseReactionEnforcesSingleEmojiGraphemeBoundedScalarsAndIdentifierTargets() {
+        let validPayloads: [(payload: String, target: String, emoji: String)] = [
+            ("[react:7831339C:👍]", "7831339C", "👍"),
+            ("[react:7831339C:❤️]", "7831339C", "❤️"),
+            ("[react:m1:☕️]", "m1", "☕️"),
+            ("[react:dm-voice:1️⃣]", "dm-voice", "1️⃣"),
+            ("[react:grp_dela:👍🏽]", "grp_dela", "👍🏽"),
+            ("[react:12345678:🧑🏽‍❤️‍💋‍🧑🏾]", "12345678", "🧑🏽‍❤️‍💋‍🧑🏾"),
+            ("[react:12345678:🏴󠁧󠁢󠁥󠁮󠁧󠁿]", "12345678", "🏴󠁧󠁢󠁥󠁮󠁧󠁿"),
+            ("  \n[react:7831339C:🔥]\t ", "7831339C", "🔥")
+        ]
+        for item in validPayloads {
+            let parsed = MessageInteractionCodec.parseReaction(from: item.payload)
+            #expect(parsed == ParsedReaction(targetShortID: item.target, emoji: item.emoji), "Expected valid: \(item.payload)")
+        }
+
+        let invalidPayloads: [String] = [
+            "[react:7831339C:FREE]",
+            "[react:7831339C:t.me]",
+            "[react:7831339C:/xyz]",
+            "[react:7831339C:1234]",
+            "[react:7831339C:a]",
+            "[react:7831339C:a\u{FE0F}]",
+            "[react:7831339C:1\u{FE0F}]",
+            "[react:7831339C:👍🔥]",
+            "[react:7831339C:@me]",
+            "[react:7831339C:@\u{0301}me]",
+            "[react:t.me/freesats123:🔥]",
+            "[react:freesats.com:🔥]",
+            "[react:@alice:👍]",
+            "[react:@\u{0301}alice:👍]",
+            "[react:hugs you:🫂]",
+            "[react:7831339C:👍" + String(repeating: "\u{0301}", count: 25) + "]",
+            "[react:7831339C:👍" + String(repeating: "\u{0301}", count: 900) + "]",
+            "[react:7831339C:👍]" + String(repeating: "\u{200B}", count: 90)
+        ]
+        let target = parityLine("7831339C-1111-2222-3333-444455556666", from: "alice", "hello room")
+        var timeline: [BitchatMessage] = [target]
+        for (idx, invalid) in invalidPayloads.enumerated() {
+            #expect(MessageInteractionCodec.parseReaction(from: invalid) == nil, "Expected nil: \(invalid.prefix(40))")
+            timeline.append(parityLine("bad-\(idx)", from: "sybil\(idx)", invalid))
+        }
+
+        let summary = expectReactionCacheParity(growingPrefixes(of: timeline))
+        #expect(summary.reactionsByMessageID.isEmpty)
+        #expect(summary.consumedControlMessageIDs.isEmpty)
+    }
+
     // MARK: - Encrypted Remote Media
 
     @Test func encryptedRemoteMediaRoundTripAndTamperRejection() throws {
