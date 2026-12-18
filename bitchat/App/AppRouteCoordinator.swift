@@ -132,6 +132,7 @@ final class AppRouteCoordinator {
             conversations.requestPrivateLanding()
             clearDeliveredNotifications(forPrivatePeer: peerID)
         case .push(let handoffID):
+            guard chatViewModel.backgroundWakeStoresAreReady else { return }
             showChats()
             openPush(handoffID: handoffID)
         case .nearby:
@@ -200,18 +201,28 @@ final class AppRouteCoordinator {
         forNotificationIdentifier identifier: String,
         userInfo: [AnyHashable: Any]
     ) -> UNNotificationPresentationOptions {
+        presentationOptions(
+            forNotificationIdentifier: identifier,
+            payload: NotificationPayload(userInfo: userInfo)
+        )
+    }
+
+    func presentationOptions(
+        forNotificationIdentifier identifier: String,
+        payload: NotificationPayload
+    ) -> UNNotificationPresentationOptions {
         // Suppress generic remote wake-up alerts while the app is already open
         // in the foreground (the live Nostr connection delivers the real message),
         // while still displaying explicit /v1/test-push probes.
-        if (userInfo["bitchat_silent_control"] as? Bool) == true {
+        if payload.isSilentControl {
             return []
         }
-        if (userInfo["bitchat_wakeup"] as? Bool) == true,
-           (userInfo["event_id"] as? String) != "test-push" {
+        if payload.isWakeup,
+           payload.eventID != "test-push" {
             return []
         }
 
-        if identifier.hasPrefix("private-"), let peerID = PeerID(str: userInfo["peerID"] as? String) {
+        if identifier.hasPrefix("private-"), let peerID = PeerID(str: payload.peerID) {
             if isSameConversation(peerID, as: conversations.selectedPrivatePeerID) {
                 return []
             }
@@ -223,11 +234,11 @@ final class AppRouteCoordinator {
         }
 
         if identifier.hasPrefix("mention-") {
-            if let target = userInfo["target"] as? String,
+            if let target = payload.target,
                target == NotificationService.nearbyTargetValue {
                 return models.publicChatModel.isViewingNearbyMesh ? [] : [.banner, .sound]
             }
-            if let geohash = geohashFromDeepLink(userInfo["deeplink"] as? String),
+            if let geohash = geohashFromDeepLink(payload.deepLink),
                isActivelyViewingGeohashChat(geohash) {
                 return []
             }
@@ -235,7 +246,7 @@ final class AppRouteCoordinator {
         }
 
         if identifier.hasPrefix("geo-activity-"),
-           let geohash = geohashFromDeepLink(userInfo["deeplink"] as? String),
+           let geohash = geohashFromDeepLink(payload.deepLink),
            isActivelyViewingGeohashChat(geohash) {
             return []
         }

@@ -292,11 +292,53 @@ final class AppRuntime {
         userInfo: [AnyHashable: Any],
         isRemote: Bool = false
     ) {
+        handleSettledNotificationResponse(
+            identifier: identifier,
+            actionIdentifier: actionIdentifier,
+            payload: NotificationPayload(userInfo: userInfo),
+            isRemote: isRemote
+        )
+    }
+
+    func handleNotificationResponse(
+        identifier: String,
+        actionIdentifier: String = UNNotificationDefaultActionIdentifier,
+        payload: NotificationPayload,
+        isRemote: Bool = false
+    ) async {
+        guard chatViewModel.networkActivationAllowed else { return }
+        if actionIdentifier != NotificationService.waveActionID,
+           (payload.isWakeup || payload.handoffID != nil),
+           !chatViewModel.backgroundWakeStoresAreReady {
+            // Cold-launched push taps can run before persisted Noise/Nostr
+            // bindings settle; wait so `accountDMConversationKey` opens the
+            // canonical 64-hex Noise thread instead of a split `nostr_` alias.
+            let ready = await chatViewModel.waitForBackgroundWakeStoresReady(
+                timeoutSeconds: dependencies.pushHandoffStoreWaitTimeout()
+            )
+            // A handoff is one-shot. Leave it on disk if startup used up the
+            // wait budget; a later foreground drain or tap can retry safely.
+            guard ready, !Task.isCancelled else { return }
+        }
+        handleSettledNotificationResponse(
+            identifier: identifier,
+            actionIdentifier: actionIdentifier,
+            payload: payload,
+            isRemote: isRemote
+        )
+    }
+
+    private func handleSettledNotificationResponse(
+        identifier: String,
+        actionIdentifier: String,
+        payload: NotificationPayload,
+        isRemote: Bool
+    ) {
         guard chatViewModel.networkActivationAllowed,
               let route = NotificationResponseRoute(
                   identifier: identifier,
                   actionIdentifier: actionIdentifier,
-                  userInfo: userInfo,
+                  payload: payload,
                   isRemote: isRemote
               ) else { return }
         routes.handle(route)
@@ -307,6 +349,13 @@ final class AppRuntime {
         userInfo: [AnyHashable: Any]
     ) async -> UNNotificationPresentationOptions {
         routes.presentationOptions(forNotificationIdentifier: identifier, userInfo: userInfo)
+    }
+
+    func presentationOptions(
+        forNotificationIdentifier identifier: String,
+        payload: NotificationPayload
+    ) async -> UNNotificationPresentationOptions {
+        routes.presentationOptions(forNotificationIdentifier: identifier, payload: payload)
     }
 
     func handleDidBecomeActiveNotification() {

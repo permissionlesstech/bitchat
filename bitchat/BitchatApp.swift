@@ -272,9 +272,53 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
 }
 #endif
 
+struct NotificationPayload: Equatable, Sendable {
+    var peerID: String?
+    var isWakeup = false
+    var handoffID: String?
+    var target: String?
+    var deepLink: String?
+    var isSilentControl = false
+    var eventID: String?
+
+    nonisolated init(
+        peerID: String? = nil,
+        isWakeup: Bool = false,
+        handoffID: String? = nil,
+        target: String? = nil,
+        deepLink: String? = nil,
+        isSilentControl: Bool = false,
+        eventID: String? = nil
+    ) {
+        self.peerID = peerID
+        self.isWakeup = isWakeup
+        self.handoffID = handoffID
+        self.target = target
+        self.deepLink = deepLink
+        self.isSilentControl = isSilentControl
+        self.eventID = eventID
+    }
+
+    nonisolated init(userInfo: [AnyHashable: Any]) {
+        self.peerID = userInfo["peerID"] as? String
+        self.isWakeup = (userInfo["bitchat_wakeup"] as? Bool) == true
+        self.handoffID = userInfo["bitchat_handoff_id"] as? String
+        self.target = userInfo["target"] as? String
+        self.deepLink = userInfo["deeplink"] as? String
+        self.isSilentControl = (userInfo["bitchat_silent_control"] as? Bool) == true
+        self.eventID = userInfo["event_id"] as? String
+    }
+}
+
 final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
     static let shared = NotificationDelegate()
     @MainActor weak var runtime: AppRuntime?
+    let waveFlushDelay: Duration
+
+    init(waveFlushDelay: Duration = .milliseconds(350)) {
+        self.waveFlushDelay = waveFlushDelay
+        super.init()
+    }
 
     func userNotificationCenter(
         _ center: UNUserNotificationCenter,
@@ -284,7 +328,7 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @u
         handleReceivedNotification(
             identifier: response.notification.request.identifier,
             actionIdentifier: response.actionIdentifier,
-            userInfo: response.notification.request.content.userInfo,
+            payload: NotificationPayload(userInfo: response.notification.request.content.userInfo),
             isRemote: response.notification.request.trigger is UNPushNotificationTrigger,
             completionHandler: completionHandler
         )
@@ -297,7 +341,7 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @u
     ) {
         handleWillPresentNotification(
             identifier: notification.request.identifier,
-            userInfo: notification.request.content.userInfo,
+            payload: NotificationPayload(userInfo: notification.request.content.userInfo),
             completionHandler: completionHandler
         )
     }
@@ -305,12 +349,12 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @u
     func handleReceivedNotification(
         identifier: String,
         actionIdentifier: String,
-        userInfo: [AnyHashable: Any],
+        payload: NotificationPayload,
         isRemote: Bool = false,
         completionHandler: @escaping () -> Void
     ) {
-        nonisolated(unsafe) let userInfo = userInfo
         nonisolated(unsafe) let finish = completionHandler
+        let waveFlushDelay = self.waveFlushDelay
 
         // Complete on the main actor after the response is handled: UIKit's
         // completion handler asserts main-thread execution (the nonisolated
@@ -318,16 +362,17 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @u
         // aborts), and for a background wave action the system may suspend the
         // app as soon as the handler runs, which would drop the queued BLE send.
         Task { @MainActor in
-            self.runtime?.handleNotificationResponse(
+            await self.runtime?.handleNotificationResponse(
                 identifier: identifier,
                 actionIdentifier: actionIdentifier,
-                userInfo: userInfo,
+                payload: payload,
                 isRemote: isRemote
             )
-            if actionIdentifier == NotificationService.waveActionID {
+            if actionIdentifier == NotificationService.waveActionID,
+               waveFlushDelay > .zero {
                 // Give CoreBluetooth a brief window to flush the queued GATT
                 // write before returning control to the system.
-                try? await Task.sleep(for: .milliseconds(350))
+                try? await Task.sleep(for: waveFlushDelay)
             }
             finish()
         }
@@ -335,16 +380,15 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @u
 
     func handleWillPresentNotification(
         identifier: String,
-        userInfo: [AnyHashable: Any],
+        payload: NotificationPayload,
         completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        nonisolated(unsafe) let userInfo = userInfo
         nonisolated(unsafe) let finish = completionHandler
 
         Task { @MainActor in
             let options = await self.runtime?.presentationOptions(
                 forNotificationIdentifier: identifier,
-                userInfo: userInfo
+                payload: payload
             ) ?? [.banner, .sound]
             finish(options)
         }
