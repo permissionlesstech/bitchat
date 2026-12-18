@@ -710,7 +710,7 @@ private final class MockNetworkActivationReachability:
     var reachabilityPublisher: AnyPublisher<Bool, Never> {
         subject.removeDuplicates().dropFirst().eraseToAnyPublisher()
     }
-    var pathDidChangePublisher: AnyPublisher<Void, Never> {
+    var pathChangeEventPublisher: AnyPublisher<NetworkPathChangeEvent, Never> {
         Empty().eraseToAnyPublisher()
     }
 
@@ -744,6 +744,8 @@ private final class MockNetworkActivationTorController: NetworkActivationTorCont
     func shutdownCompletely() {
         shutdownCompletelyCallCount += 1
     }
+
+    func handleNetworkPathChange(interfaceChanged: Bool) {}
 }
 
 @MainActor

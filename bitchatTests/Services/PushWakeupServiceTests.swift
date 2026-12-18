@@ -2400,7 +2400,7 @@ private final class FakeArtiRuntimeState: @unchecked Sendable {
 private final class MockPushReachabilityMonitor: NetworkReachabilityMonitoring {
     var isReachable: Bool { true }
     var reachabilityPublisher: AnyPublisher<Bool, Never> { Empty().eraseToAnyPublisher() }
-    var pathDidChangePublisher: AnyPublisher<Void, Never> { Empty().eraseToAnyPublisher() }
+    var pathChangeEventPublisher: AnyPublisher<NetworkPathChangeEvent, Never> { Empty().eraseToAnyPublisher() }
     func start() {}
     func stop() {}
 }
