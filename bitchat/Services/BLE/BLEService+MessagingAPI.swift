@@ -456,10 +456,15 @@ extension BLEService {
         }
     }
 
-    func isAcceptedIngressPayload(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
+    func isAcceptedIngressPayload(
+        _ packet: BitchatPacket,
+        from peerID: PeerID,
+        nowMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)
+    ) -> Bool {
         switch BLEIngressPacketGuard.validatePayload(
             packet,
             from: peerID,
+            nowMs: nowMs,
             isValidSyncResponse: { [requestSyncManager] peerID in
                 requestSyncManager.isValidResponse(from: peerID, isRSR: true)
             }
