@@ -1,6 +1,11 @@
 import Foundation
 
 /// Tracks observed mesh topology and computes hop-by-hop routes.
+///
+/// Times come from `ContinuousClock`, not the wall clock: `lastSeen` is when
+/// this process received a claim, never a time carried in a packet. A
+/// wall-clock step (NTP, a manual change) can then neither keep a departed
+/// node routable for the size of the step nor mark every live node stale.
 final class MeshTopologyTracker {
     /// Fixed 8-byte routing identifier packed big-endian into a UInt64 to avoid
     /// per-node `Data` allocations and byte-loop hashing during BFS routing.
@@ -11,11 +16,11 @@ final class MeshTopologyTracker {
     // Directed claims: Key claims to see Value (neighbors)
     private var claims: [RoutingID: Set<RoutingID>] = [:]
     // Last time we received an update from a node
-    private var lastSeen: [RoutingID: Date] = [:]
+    private var lastSeen: [RoutingID: ContinuousClock.Instant] = [:]
     // Highest protocol version observed from each node's decoded packets.
     // Nodes absent from this map are assumed v1-only and are never used as
     // hops (or targets) for version-gated routes.
-    private var observedVersions: [RoutingID: (version: UInt8, seenAt: Date)] = [:]
+    private var observedVersions: [RoutingID: (version: UInt8, seenAt: ContinuousClock.Instant)] = [:]
 
     // Maximum age for topology claims to be considered fresh for routing
     // Routes computed using stale topology can fail when the network has changed
@@ -42,7 +47,7 @@ final class MeshTopologyTracker {
     }
 
     /// Update the topology with a node's self-reported neighbor list
-    func updateNeighbors(for sourceData: Data?, neighbors: [Data], at now: Date = Date()) {
+    func updateNeighbors(for sourceData: Data?, neighbors: [Data], at now: ContinuousClock.Instant = ContinuousClock.now) {
         guard let source = sanitize(sourceData) else { return }
         // Sanitize neighbors and exclude self-loops
         let validNeighbors = Set(neighbors.compactMap { sanitize($0) }).subtracting([source])
@@ -55,7 +60,7 @@ final class MeshTopologyTracker {
 
     /// Record the protocol version observed on a decoded packet from a node.
     /// Only versions above the v1 baseline are stored; the highest wins.
-    func recordObservedVersion(_ version: UInt8, for peerData: Data?, at now: Date = Date()) {
+    func recordObservedVersion(_ version: UInt8, for peerData: Data?, at now: ContinuousClock.Instant = ContinuousClock.now) {
         guard version > 1, let peer = sanitize(peerData) else { return }
         queue.sync(flags: .barrier) {
             let current = self.observedVersions[peer]?.version ?? 1
@@ -93,15 +98,15 @@ final class MeshTopologyTracker {
     #endif
 
     /// Prune nodes that haven't updated their topology in `age` seconds
-    func prune(olderThan age: TimeInterval, now: Date = Date()) {
-        let deadline = now.addingTimeInterval(-age)
+    func prune(olderThan age: TimeInterval, now: ContinuousClock.Instant = ContinuousClock.now) {
+        let maxAge = Duration.seconds(age)
         queue.sync(flags: .barrier) {
-            let stale = self.lastSeen.filter { $0.value < deadline }
+            let stale = self.lastSeen.filter { $0.value.duration(to: now) > maxAge }
             for (peer, _) in stale {
                 self.claims.removeValue(forKey: peer)
                 self.lastSeen.removeValue(forKey: peer)
             }
-            self.observedVersions = self.observedVersions.filter { $0.value.seenAt >= deadline }
+            self.observedVersions = self.observedVersions.filter { $0.value.seenAt.duration(to: now) <= maxAge }
         }
     }
 
@@ -109,12 +114,16 @@ final class MeshTopologyTracker {
     /// node on the path except the source (i.e. all intermediate hops and the
     /// target) must have been observed speaking at least that protocol
     /// version — a v1-only hop cannot decode a v2 routed packet.
-    func computeRoute(from start: Data?, to goal: Data?, maxHops: Int = 10, requiringVersion: UInt8? = nil, now: Date = Date()) -> [Data]? {
+    func computeRoute(from start: Data?, to goal: Data?, maxHops: Int = 10, requiringVersion: UInt8? = nil, now: ContinuousClock.Instant = ContinuousClock.now) -> [Data]? {
         guard let source = sanitize(start), let target = sanitize(goal) else { return nil }
         if source == target { return [] } // Direct connection, no intermediate hops
 
         return queue.sync {
-            let freshnessDeadline = now.addingTimeInterval(-Self.routeFreshnessThreshold)
+            let freshness = Duration.seconds(Self.routeFreshnessThreshold)
+            func isFresh(_ peer: RoutingID) -> Bool {
+                guard let seenAt = lastSeen[peer] else { return false }
+                return seenAt.duration(to: now) < freshness
+            }
             func meetsRequiredVersion(_ peer: RoutingID) -> Bool {
                 guard let requiringVersion else { return true }
                 return (observedVersions[peer]?.version ?? 1) >= requiringVersion
@@ -139,7 +148,7 @@ final class MeshTopologyTracker {
                 guard let neighbors = claims[last] else { continue }
 
                 // Check if 'last' node's topology info is fresh
-                guard let lastSeenTime = lastSeen[last], lastSeenTime > freshnessDeadline else {
+                guard isFresh(last) else {
                     continue // Skip stale nodes
                 }
 
@@ -159,7 +168,7 @@ final class MeshTopologyTracker {
                     }
 
                     // Check if 'neighbor' node's topology info is fresh
-                    guard let neighborSeenTime = lastSeen[neighbor], neighborSeenTime > freshnessDeadline else {
+                    guard isFresh(neighbor) else {
                         continue // Skip edges to stale nodes
                     }
 
