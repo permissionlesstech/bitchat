@@ -470,11 +470,11 @@ extension BLEService {
                     )
                 }
             },
-            shouldEmitReconnectLog: { [weak self] peerID, now in
+            shouldEmitReconnectLog: { [weak self] peerID in
                 // Called from inside withRegistryBarrier; access debouncer directly.
                 self?.reconnectLogDebouncer.shouldEmit(
                     peerID: peerID,
-                    now: now,
+                    now: ContinuousClock.now,
                     minimumInterval: TransportConfig.bleReconnectLogDebounceSeconds
                 ) ?? false
             },

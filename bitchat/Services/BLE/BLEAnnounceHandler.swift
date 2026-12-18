@@ -49,7 +49,7 @@ struct BLEAnnounceHandlerEnvironment {
     ) -> BLEPeerAnnounceUpdate?
     /// Debounced reconnect-log decision.
     /// Must only be called from inside `withRegistryBarrier`.
-    let shouldEmitReconnectLog: (_ peerID: PeerID, _ now: Date) -> Bool
+    let shouldEmitReconnectLog: (_ peerID: PeerID) -> Bool
     /// Records verified direct-neighbor claims in the mesh topology.
     let updateTopology: (_ peerID: PeerID, _ neighbors: [Data]) -> Void
     /// Persists the announced cryptographic identity for offline verification.
@@ -229,11 +229,10 @@ final class BLEAnnounceHandler {
 
             // Log connection status only for direct connectivity changes; debounce to reduce spam
             if isDirectAnnounce || hasPeripheralConnection || hasCentralSubscription {
-                let now = env.now()
                 if update.isNewPeer {
                     SecureLogger.info("🆕 New peer peer=\(peerID.id.prefix(8))… nick=\(announcement.nickname)", category: .ble)
                 } else if update.wasDisconnected {
-                    if env.shouldEmitReconnectLog(peerID, now) {
+                    if env.shouldEmitReconnectLog(peerID) {
                         SecureLogger.info("🔄 Peer reconnected peer=\(peerID.id.prefix(8))… nick=\(announcement.nickname)", category: .ble)
                     }
                 } else if let previousNickname = update.previousNickname, previousNickname != announcement.nickname {

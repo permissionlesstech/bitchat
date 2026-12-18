@@ -60,7 +60,7 @@ struct BLEAnnounceHandlerTests {
                 recorder.upsertCalls.append((peerID, announcement, isConnected, now))
                 return recorder.upsertResult
             },
-            shouldEmitReconnectLog: { peerID, _ in
+            shouldEmitReconnectLog: { peerID in
                 recorder.reconnectLogQueries.append(peerID)
                 return recorder.shouldEmitReconnectLogResult
             },
@@ -721,7 +721,7 @@ struct BLEAnnounceHandlerTests {
                     now: now
                 )
             },
-            shouldEmitReconnectLog: { _, _ in false },
+            shouldEmitReconnectLog: { _ in false },
             updateTopology: { _, _ in },
             persistIdentity: { announcement in
                 box.persistedIdentities.append(announcement)
@@ -836,7 +836,7 @@ struct BLEAnnounceHandlerTests {
                         now: now
                     )
                 },
-                shouldEmitReconnectLog: { _, _ in false },
+                shouldEmitReconnectLog: { _ in false },
                 updateTopology: { _, _ in },
                 persistIdentity: { announcement in
                     identityManager.upsertCryptographicIdentity(

@@ -1340,7 +1340,7 @@ extension BLEService {
     func notifyPeerDisconnectedDebounced(_ peerID: PeerID) {
         if disconnectNotifyDebouncer.shouldEmit(
             peerID: peerID,
-            now: Date(),
+            now: ContinuousClock.now,
             minimumInterval: TransportConfig.bleDisconnectNotifyDebounceSeconds
         ) {
             deliverTransportEvent(.peerDisconnected(peerID))
