@@ -213,6 +213,30 @@ class BuildIosAndSwiftTestsHardeningTests(unittest.TestCase):
             if "uses:" in line:
                 self.assertRegex(line, SHA_PINNED_USES)
 
+    def test_swift_tests_push_filter_reincludes_docs_test_vectors(self) -> None:
+        directives = strip_comments(SWIFT_TESTS_WORKFLOW.read_text(encoding="utf-8"))
+        push_match = re.search(
+            r"^on:\n  push:\n(.*?)(?=^  \w+:)", directives, re.MULTILINE | re.DOTALL
+        )
+        self.assertIsNotNone(push_match, "missing on.push block in swift-tests.yml")
+        push_block = push_match.group(1)
+        self.assertNotIn("paths-ignore:", push_block)
+        patterns = [
+            m.group(1)
+            for line in push_block.splitlines()
+            if (m := re.match(r'^\s*-\s*"([^"]+)"\s*$', line))
+        ]
+        # Exclude-docs must come before re-including docs/*-test-vectors.json
+        # because GitHub Actions evaluates `paths` sequentially (last match wins).
+        self.assertIn("**", patterns)
+        self.assertIn("!docs/**", patterns)
+        self.assertIn("docs/*-test-vectors.json", patterns)
+        self.assertLess(
+            patterns.index("!docs/**"),
+            patterns.index("docs/*-test-vectors.json"),
+            "docs/*-test-vectors.json must appear after !docs/** so last-match-wins re-includes it",
+        )
+
     def test_all_workflows_use_consistent_checkout_sha(self) -> None:
         shas = set()
         for path in sorted(WORKFLOWS_DIR.glob("*.yml")):
