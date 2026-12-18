@@ -99,7 +99,7 @@ Private messages use **intelligent transport selection**:
    - Direct connection with established Noise session
    - Fastest and most private option
 
-2. **Nostr Fallback** (when Bluetooth unavailable)
+2. **Nostr Fallback** (when Bluetooth is unavailable, or a Bluetooth DM gets no delivery ack within 4 s)
 
    - Uses recipient's Nostr public key
    - Standard NIP-17 / NIP-44 v2 / NIP-59 gift-wrapped encrypted envelopes (with backward-compatible legacy `v2:` XChaCha20-Poly1305 interoperability)
