@@ -130,6 +130,11 @@ extension CashuWalletStore {
         transactions[idx].settledClaimAmount = (transactions[idx].settledClaimAmount ?? 0) + amount
     }
 
+    /// Notes how much of each claim has settled, for the case where the claim later fails
+    /// in part and the settled part gets its own history entry. A batch with one claim
+    /// records what the swap returned, net of the mint fee. A batch with several claims
+    /// records face value: the fee is one rounded-up figure for the whole batch and has
+    /// no exact share per claim.
     private func recordSettledClaimAmounts(forEntries entries: [StoredCashuProof], swappedAmount: Int) {
         let taggedEntries = entries.filter { $0.claimTransactionID != nil }
         guard !taggedEntries.isEmpty else { return }
