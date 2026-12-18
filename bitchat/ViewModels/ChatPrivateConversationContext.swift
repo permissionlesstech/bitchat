@@ -164,6 +164,10 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     /// Fast reverse lookup from a Nostr pubkey (hex or npub) to an existing
     /// favorite's Noise static key (prevents cross-peer `npub` hijacking).
     func favoriteNoiseKey(forNostrPubkey nostrPubkey: String) -> Data?
+    /// Account `nostr_` threads whose mapped Nostr pubkey is bound to `noiseKey`
+    /// via a favorite or learned mutual-DM route. Default implementation scans
+    /// `nostrKeyMapping`; `ChatViewModel` resolves in O(1) via reverse indexes.
+    func boundAccountNostrThreads(forNoiseKey noiseKey: Data) -> [PeerID]
     /// Our own 32-byte Noise static public key (used to reject self-favorites).
     func myNoisePublicKey() -> Data
     /// Our own 32-byte Ed25519 signing public key (used to sign mutual-DM Nostr route bindings).
@@ -188,6 +192,14 @@ extension ChatPrivateConversationContext {
     func recordPendingPushHandoffAck(_ messageID: String) {}
     @discardableResult
     func consumePendingPushHandoffAck(_ messageID: String) -> Bool { false }
+    func boundAccountNostrThreads(forNoiseKey noiseKey: Data) -> [PeerID] {
+        nostrKeyMapping.compactMap { thread, pubkey in
+            guard thread.isGeoDM,
+                  geohashForGeoDM(thread) == nil,
+                  favoriteNoiseKey(forNostrPubkey: pubkey) == noiseKey else { return nil }
+            return thread
+        }
+    }
     func absorbFinalizedPrivateVoiceNote(_ message: BitchatMessage) -> Bool { false }
     func offlineStablePeerID(for shortPeerID: PeerID) -> PeerID? { nil }
     func isVerifiedFingerprint(_ fingerprint: String) -> Bool { false }
@@ -335,6 +347,29 @@ extension ChatViewModel: ChatPrivateConversationContext {
             }
             syncDirectNostrRoutes()
         }
+    }
+
+    func boundAccountNostrThreads(forNoiseKey noiseKey: Data) -> [PeerID] {
+        var candidatePubkeys: [String] = []
+        if let rawFavoritePubkey = FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey)?.peerNostrPublicKey,
+           let favHex = FavoritesPersistenceService.nostrPubkeyHex(from: rawFavoritePubkey) {
+            candidatePubkeys.append(favHex)
+        }
+        if let routeHex = nostrPeerRouteStore.routes[noiseKey]?.nostrPubkeyHex.lowercased(),
+           !candidatePubkeys.contains(routeHex) {
+            candidatePubkeys.append(routeHex)
+        }
+        guard !candidatePubkeys.isEmpty else { return [] }
+        var result: [PeerID] = []
+        for pubkeyHex in candidatePubkeys {
+            for thread in mappedPeerIDs(forNostrPubkeyHexLowercased: pubkeyHex) {
+                guard thread.isGeoDM,
+                      geoDMGeohashByPeerID[thread] == nil,
+                      favoriteNoiseKey(forNostrPubkey: pubkeyHex) == noiseKey else { continue }
+                result.append(thread)
+            }
+        }
+        return result
     }
 
     func hybridSenderNickname(for peerID: PeerID, noiseKey: Data?) -> String? {

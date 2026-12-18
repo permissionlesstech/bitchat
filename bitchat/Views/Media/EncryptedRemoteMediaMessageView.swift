@@ -487,10 +487,22 @@ final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerD
         self.playbackSession = VoiceNotePlaybackSession(coordinator: sessionCoordinator)
         self.exclusivity = exclusivity ?? .shared
         super.init()
-        if let p = try? AVAudioPlayer(data: data) {
-            self.player = p
-            self.duration = p.duration.isFinite ? max(0, p.duration) : 0
-        }
+    }
+
+    /// Parses container duration off the main thread when a RAM-only voice note
+    /// row enters the viewport, avoiding synchronous CoreAudio decode stalls
+    /// during SwiftUI `StateObject` initialization while scrolling.
+    func loadDurationIfNeeded() async {
+        guard duration <= 0, player == nil else { return }
+        let payload = data
+        let parsedDuration: TimeInterval = await Task.detached(priority: .utility) {
+            guard let probe = try? AVAudioPlayer(data: payload), probe.duration.isFinite else {
+                return 0
+            }
+            return max(0, probe.duration)
+        }.value
+        guard !Task.isCancelled, duration <= 0, parsedDuration > 0 else { return }
+        duration = parsedDuration
     }
 
     deinit {
@@ -639,6 +651,9 @@ private struct EphemeralDataVoiceNoteView: View {
             RoundedRectangle(cornerRadius: 14)
                 .stroke(colorScheme == .dark ? palette.accent.opacity(0.3) : palette.accent.opacity(0.2), lineWidth: 1)
         )
+        .task {
+            await player.loadDurationIfNeeded()
+        }
         .onDisappear {
             player.stop()
         }

@@ -836,6 +836,29 @@ private extension ChatViewModelBootstrapper {
             isPeerBlocked: { [weak viewModel] peerID in
                 viewModel?.isPeerBlocked(peerID) ?? false
             },
+            isPeerAuthorizedForCrewRanging: { [weak viewModel] peerID, groupID in
+                guard let viewModel,
+                      let fp = viewModel.getFingerprint(for: peerID),
+                      let group = viewModel.groupStore.group(withID: groupID),
+                      group.crewModeEnabled else {
+                    return false
+                }
+                return group.members.contains { $0.fingerprint == fp }
+            },
+            isPeerAuthorizedForWiFiBulk: { [weak viewModel] peerID in
+                guard let viewModel else { return false }
+                if let fp = viewModel.getFingerprint(for: peerID),
+                   viewModel.peerIdentityStore.isVerified(fp) {
+                    return true
+                }
+                let noiseKey = peerID.noiseKey ?? viewModel.noisePublicKey(for: peerID)
+                let status = noiseKey.flatMap { viewModel.favoriteRelationship(forNoiseKey: $0) }
+                    ?? viewModel.favoriteRelationship(forPeerID: peerID)
+                if status?.isMutual == true {
+                    return true
+                }
+                return false
+            },
             hasEstablishedNoiseSession: { [weak viewModel] peerID in
                 viewModel?.hasEstablishedNoiseSession(with: peerID) ?? false
             },

@@ -1024,7 +1024,8 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(subscribed)
 
         try context.sessionFactory.latestConnection(for: relayURL)?.emitEOSE(subscriptionID: "tor-sub")
-        let eoseCompleted = await waitUntil { eoseCount == 1 }
+        // Both coalesced subscribers receive their deferred EOSE completion.
+        let eoseCompleted = await waitUntil { eoseCount == 2 }
         XCTAssertTrue(eoseCompleted)
     }
 

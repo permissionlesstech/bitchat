@@ -595,21 +595,35 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
 
     private func pruneExpiredAndOverflow(in snapshot: inout LedgerSnapshot, at date: Date) -> Bool {
         var changed = false
+        var expiredIDs: [String] = []
         for (messageID, record) in snapshot.records {
+            // Check expiry BEFORE touching the filesystem via `existingPayload`
+            // so unexpired accepted records incur zero `stat()` / URL canonicalization.
+            guard isExpired(record.recordedAt, at: date) else { continue }
+            let hasPendingUnlinks = !(record.pendingUnlinkPaths ?? []).isEmpty
+            guard !hasPendingUnlinks else { continue }
             let retainsAccepted = record.kind == .accepted
                 && record.relativePath.flatMap(existingPayload) != nil
-            let hasPendingUnlinks = !(record.pendingUnlinkPaths ?? []).isEmpty
-            if isExpired(record.recordedAt, at: date), !retainsAccepted, !hasPendingUnlinks {
-                snapshot.records.removeValue(forKey: messageID)
-                changed = true
+            if !retainsAccepted {
+                expiredIDs.append(messageID)
             }
         }
+        for messageID in expiredIDs {
+            snapshot.records.removeValue(forKey: messageID)
+            changed = true
+        }
 
-        for kind in [ReceiptRecord.Kind.accepted, .tombstone] {
-            let allMatching = snapshot.records.filter { $0.value.kind == kind }
-            let overflow = allMatching.count - capacity
+        var acceptedCount = 0
+        var tombstoneCount = 0
+        for record in snapshot.records.values {
+            if record.kind == .accepted { acceptedCount += 1 }
+            else { tombstoneCount += 1 }
+        }
+        for (kind, count) in [(ReceiptRecord.Kind.accepted, acceptedCount), (.tombstone, tombstoneCount)] {
+            let overflow = count - capacity
             guard overflow > 0 else { continue }
-            let eligible = allMatching.filter { _, record in
+            let eligible = snapshot.records.filter { _, record in
+                guard record.kind == kind else { return false }
                 if kind == .accepted {
                     return record.relativePath.flatMap(existingPayload) == nil
                 }
@@ -654,19 +668,32 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
     /// dropped, because no lookup can reach them. Returns whether the
     /// snapshot changed.
     private func quarantineInvalidRecords(in snapshot: inout LedgerSnapshot) -> Bool {
-        let original = snapshot
-        snapshot.quarantined = snapshot.quarantined.filter(PrivateMediaMessageIdentity.isStableID)
-        for (id, record) in original.records {
-            let isStable = PrivateMediaMessageIdentity.isStableID(id)
-            if isStable, isValid(record) { continue }
-            snapshot.records.removeValue(forKey: id)
-            if isStable {
-                snapshot.quarantined.insert(id)
+        var changed = false
+        let quarantinedBefore = snapshot.quarantined.count
+        if quarantinedBefore > 0 {
+            snapshot.quarantined = snapshot.quarantined.filter(PrivateMediaMessageIdentity.isStableID)
+            if snapshot.quarantined.count != quarantinedBefore {
+                changed = true
             }
         }
-        guard snapshot != original else { return false }
+        var invalidRecords: [(id: String, isStable: Bool)] = []
+        for (id, record) in snapshot.records {
+            let isStable = PrivateMediaMessageIdentity.isStableID(id)
+            if isStable, isValid(record) { continue }
+            invalidRecords.append((id, isStable))
+        }
+        if !invalidRecords.isEmpty {
+            changed = true
+            for entry in invalidRecords {
+                snapshot.records.removeValue(forKey: entry.id)
+                if entry.isStable {
+                    snapshot.quarantined.insert(entry.id)
+                }
+            }
+        }
+        guard changed else { return false }
         SecureLogger.warning(
-            "⚠️ Quarantined \(original.records.count - snapshot.records.count) invalid private-media receipt record(s)",
+            "⚠️ Quarantined \(invalidRecords.count) invalid private-media receipt record(s)",
             category: .media
         )
         return true

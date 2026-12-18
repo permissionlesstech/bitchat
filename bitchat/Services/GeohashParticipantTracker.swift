@@ -66,7 +66,7 @@ final class GeohashParticipantTracker: ObservableObject {
     /// Timer for periodic refresh (armed automatically whenever at least one
     /// participant is tracked, including while on `.mesh` so sampled geohashes
     /// stay bounded and expire promptly).
-    private var refreshTimer: Timer?
+    private nonisolated(unsafe) var refreshTimer: Timer?
     private var configuredRefreshInterval: TimeInterval? = 30.0
 
     /// Snapshot this task and await its value to observe a completed batch,
@@ -76,6 +76,10 @@ final class GeohashParticipantTracker: ObservableObject {
 
     init(activityCutoff: TimeInterval = -300) { // default 5 minutes
         self.activityCutoff = activityCutoff
+    }
+
+    deinit {
+        refreshTimer?.invalidate()
     }
 
     /// Configure with a context provider

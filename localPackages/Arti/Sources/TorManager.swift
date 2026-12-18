@@ -1095,7 +1095,10 @@ public final class TorManager: ObservableObject {
         }
         // Cancel any in-flight bootstrap against the old interface as well as
         // rebuilding blackholed guard connections on an already-ready client.
+        // Drop `isReady` synchronously so callers do not open new sockets on the
+        // dying Tor instance before `restartArti()` tears it down.
         restarting = true
+        isReady = false
         let expectedGeneration = bootstrapGeneration
         SecureLogger.info("TorManager: restarting Arti after network interface change", category: .tor)
         scheduleRestart(clearState: false, expectedGeneration: expectedGeneration)

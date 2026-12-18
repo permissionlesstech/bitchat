@@ -86,6 +86,7 @@ struct CrewRadarSheetView: View {
     }
 
     var body: some View {
+        let pins = activePins
         VStack(spacing: 0) {
             ThemedSheetHeader(
                 title: String(localized: "crew.radar.title", defaultValue: "Crew Radar", comment: "Title of the Offline Crew Mode radar sheet"),
@@ -95,10 +96,10 @@ struct CrewRadarSheetView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    radarCanvasCard
+                    radarCanvasCard(pins: pins)
                     quickActionsCard
                     checkInCard
-                    crewMembersCard
+                    crewMembersCard(pins: pins)
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
@@ -137,24 +138,6 @@ struct CrewRadarSheetView: View {
             onSendLocationBeacon(beacon)
             statusBanner = String(localized: "crew.radar.pin_sent", defaultValue: "Encrypted pin sent to crew", comment: "Confirmation after broadcasting an encrypted location pin")
         }
-        .task(id: radarStore.nextExpiryDate(
-            for: group.groupID,
-            memberFingerprints: Set(group.members.map(\.fingerprint))
-        )) {
-            let memberFPs = Set(group.members.map(\.fingerprint))
-            while !Task.isCancelled,
-                  let nextExpiry = radarStore.nextExpiryDate(for: group.groupID, memberFingerprints: memberFPs) {
-                let remaining = nextExpiry.timeIntervalSinceNow + 0.05
-                if remaining <= 0 {
-                    radarStore.pruneExpired()
-                    return
-                }
-                let delay = min(remaining, 3600.0)
-                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                guard !Task.isCancelled else { return }
-                radarStore.pruneExpired()
-            }
-        }
         .alert(
             sosAlertTitle,
             isPresented: $showSOSConfirmation
@@ -181,7 +164,7 @@ struct CrewRadarSheetView: View {
         "Send Emergency SOS Alert?"
     }
 
-    private var radarCanvasCard: some View {
+    private func radarCanvasCard(pins: [CrewMemberPin]) -> some View {
         ThemedCard {
             VStack(spacing: 10) {
                 ZStack {
@@ -241,7 +224,7 @@ struct CrewRadarSheetView: View {
 
                         // Plot crew GPS pins using log-scaled distance (10m..10km)
                         guard let me = ownCoordinate else { return }
-                        for pin in activePins {
+                        for pin in pins {
                             guard let loc = pin.location else { continue }
                             let vec = CrewRadarStore.relativeVector(
                                 fromLat: me.latitude,
@@ -272,7 +255,7 @@ struct CrewRadarSheetView: View {
                     .frame(height: 210)
                 }
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel(Text(verbatim: Self.radarAccessibilitySummary(pins: activePins, ownCoordinate: ownCoordinate)))
+                .accessibilityLabel(Text(verbatim: Self.radarAccessibilitySummary(pins: pins, ownCoordinate: ownCoordinate)))
 
                 if let statusBanner {
                     Text(verbatim: statusBanner)
@@ -418,18 +401,18 @@ struct CrewRadarSheetView: View {
         statusBanner = "\(status.emoji) \(label)"
     }
 
-    private var crewMembersCard: some View {
+    private func crewMembersCard(pins: [CrewMemberPin]) -> some View {
         ThemedCard {
             VStack(alignment: .leading, spacing: 10) {
                 Text(String(localized: "crew.radar.pins_title", defaultValue: "Active Crew Pins", comment: "Section header listing crew members sharing pins or check-ins"))
                     .bitchatFont(size: 13, weight: .semibold)
 
-                if activePins.isEmpty {
+                if pins.isEmpty {
                     Text(String(localized: "crew.radar.empty", defaultValue: "No crew pins yet. Members who tap Update Pin or Check-In appear here.", comment: "Empty state text when no crew members have shared pins"))
                         .bitchatFont(size: 12)
                         .foregroundColor(palette.secondary)
                 } else {
-                    ForEach(activePins) { pin in
+                    ForEach(pins) { pin in
                         HStack(spacing: 10) {
                             Text(verbatim: pin.checkIn?.status.emoji ?? "📍")
                                 .font(.system(size: 16))

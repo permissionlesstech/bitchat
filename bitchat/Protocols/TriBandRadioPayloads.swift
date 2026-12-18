@@ -534,13 +534,13 @@ enum WiFiBulkFrameCrypto {
         var stream = Data()
         stream.reserveCapacity(payload.count + ((payload.count / effectiveChunk) + 1) * 32)
 
-        var offset = 0
+        var offset = payload.startIndex
         var chunkIndex: UInt32 = 0
-        while offset < payload.count {
-            let end = min(offset + effectiveChunk, payload.count)
-            let isFinal = end == payload.count
+        while offset < payload.endIndex {
+            let end = payload.index(offset, offsetBy: min(effectiveChunk, payload.distance(from: offset, to: payload.endIndex)))
+            let isFinal = end == payload.endIndex
             let flags: UInt8 = isFinal ? finalFlag : 0
-            let chunk = payload.subdata(in: offset..<end)
+            let chunk = payload[offset..<end]
             let nonce = try makeNonce(chunkIndex: chunkIndex)
             let aad = makeAAD(
                 transferID: transferID,
@@ -618,8 +618,8 @@ enum WiFiBulkFrameCrypto {
             let frameEnd = stream.index(lenEnd, offsetBy: bodyLen)
             let tagStart = stream.index(frameEnd, offsetBy: -16)
 
-            let ciphertext = Data(stream[ctStart..<tagStart])
-            let tag = Data(stream[tagStart..<frameEnd])
+            let ciphertext = stream[ctStart..<tagStart]
+            let tag = stream[tagStart..<frameEnd]
             let nonce = try makeNonce(chunkIndex: chunkIndex)
             let aad = makeAAD(
                 transferID: transferID,

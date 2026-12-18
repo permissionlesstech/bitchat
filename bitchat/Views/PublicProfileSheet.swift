@@ -12,22 +12,7 @@
 import SwiftUI
 
 struct PublicProfileSheet: View {
-    private let profileStore = NostrProfileStore.shared
-    private let followsStore = NostrFollowsStore.shared
-
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.colorScheme) private var colorScheme
-    @ThemedPalette private var palette
-
-    @State private var isEnabled = false
-    @State private var displayName = ""
-    @State private var about = ""
-    @State private var nip05 = ""
-    @State private var copiedNpub = false
-    @State private var savedBanner = false
-
-    @State private var followInput = ""
-    @State private var followError: String?
 
     let defaultNickname: String
 
@@ -40,8 +25,8 @@ struct PublicProfileSheet: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    publicHandleSection
-                    followingSection
+                    PublicProfileEditorSection(defaultNickname: defaultNickname)
+                    PrivateFollowingSection()
                 }
                 .padding(16)
             }
@@ -53,12 +38,25 @@ struct PublicProfileSheet: View {
         .frame(minWidth: 420, idealWidth: 460, minHeight: 580, idealHeight: 680)
         #endif
         .themedSheetBackground()
-        .onAppear {
-            loadDraftFromStore()
-        }
     }
+}
 
-    private var publicHandleSection: some View {
+/// Isolated profile editor section so keystrokes in display name / bio / NIP-05
+/// never invalidate or re-render the private follow list below.
+private struct PublicProfileEditorSection: View {
+    private let profileStore = NostrProfileStore.shared
+    @ThemedPalette private var palette
+
+    let defaultNickname: String
+
+    @State private var isEnabled = false
+    @State private var displayName = ""
+    @State private var about = ""
+    @State private var nip05 = ""
+    @State private var copiedNpub = false
+    @State private var savedBanner = false
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ThemedSectionLabel(
                 text: String(localized: "public_profile.section.handle", defaultValue: "PUBLIC HANDLE (OPT-IN)", comment: "Section header for the optional persistent Nostr handle").uppercased()
@@ -181,9 +179,39 @@ struct PublicProfileSheet: View {
                 }
             }
         }
+        .onAppear {
+            loadDraftFromStore()
+        }
     }
 
-    private var followingSection: some View {
+    private func loadDraftFromStore() {
+        let current = profileStore.ownProfile
+        isEnabled = current.isEnabled
+        displayName = current.displayName.trimmed.isEmpty ? defaultNickname : current.displayName
+        about = current.about
+        nip05 = current.nip05
+    }
+
+    private func publishProfile() {
+        let updated = NostrProfileStore.OwnPublicProfile(
+            isEnabled: isEnabled,
+            displayName: displayName.trimmed,
+            about: about.trimmed,
+            nip05: nip05.trimmed
+        )
+        if profileStore.saveAndPublishOwnProfile(updated) {
+            savedBanner = true
+        }
+    }
+}
+
+private struct PrivateFollowingSection: View {
+    private let profileStore = NostrProfileStore.shared
+    private let followsStore = NostrFollowsStore.shared
+    @Environment(\.colorScheme) private var colorScheme
+    @ThemedPalette private var palette
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ThemedSectionLabel(
                 text: String(localized: "public_profile.section.following", defaultValue: "FOLLOWING (PRIVATE)", comment: "Section header for private local-only following list").uppercased()
@@ -195,47 +223,14 @@ struct PublicProfileSheet: View {
                     .foregroundColor(palette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                HStack(spacing: 8) {
-                    TextField(
-                        String(localized: "public_profile.following.placeholder", defaultValue: "npub1… or hex pubkey", comment: "Placeholder for adding a Nostr pubkey to follow"),
-                        text: $followInput
-                    )
-                    .textFieldStyle(.plain)
-                    .bitchatFont(size: 13)
-                    .foregroundColor(palette.primary)
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled(true)
-                    #endif
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .themedInputBackground()
-
-                    Button(action: addFollow) {
-                        Text(String(localized: "public_profile.action.follow", defaultValue: "Follow", comment: "Button to follow a Nostr author"))
-                            .bitchatFont(size: 13, weight: .semibold)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(palette.accent)
-                            .foregroundColor(palette.accentForeground)
-                            .clipShape(RoundedRectangle(cornerRadius: palette.buttonRadius, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(followInput.trimmed.isEmpty)
-                }
-
-                if let followError {
-                    Text(followError)
-                        .bitchatFont(size: 12)
-                        .foregroundColor(palette.alertRed)
-                }
+                PrivateFollowInputBar()
 
                 if !followsStore.explicitFollows.isEmpty {
                     Rectangle()
                         .fill(palette.divider)
                         .frame(height: 1)
 
-                    VStack(alignment: .leading, spacing: 10) {
+                    LazyVStack(alignment: .leading, spacing: 10) {
                         ForEach(followsStore.explicitFollows) { entry in
                             followedRow(entry)
                         }
@@ -311,24 +306,54 @@ struct PublicProfileSheet: View {
             .buttonStyle(.plain)
         }
     }
+}
 
-    private func loadDraftFromStore() {
-        let current = profileStore.ownProfile
-        isEnabled = current.isEnabled
-        displayName = current.displayName.trimmed.isEmpty ? defaultNickname : current.displayName
-        about = current.about
-        nip05 = current.nip05
-    }
+/// Isolated input field for pasting an `npub` / hex key so typing never
+/// invalidates `PrivateFollowingSection` or re-renders follow rows.
+private struct PrivateFollowInputBar: View {
+    private let profileStore = NostrProfileStore.shared
+    private let followsStore = NostrFollowsStore.shared
+    @ThemedPalette private var palette
 
-    private func publishProfile() {
-        let updated = NostrProfileStore.OwnPublicProfile(
-            isEnabled: isEnabled,
-            displayName: displayName.trimmed,
-            about: about.trimmed,
-            nip05: nip05.trimmed
-        )
-        if profileStore.saveAndPublishOwnProfile(updated) {
-            savedBanner = true
+    @State private var followInput = ""
+    @State private var followError: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                TextField(
+                    String(localized: "public_profile.following.placeholder", defaultValue: "npub1… or hex pubkey", comment: "Placeholder for adding a Nostr pubkey to follow"),
+                    text: $followInput
+                )
+                .textFieldStyle(.plain)
+                .bitchatFont(size: 13)
+                .foregroundColor(palette.primary)
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
+                #endif
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .themedInputBackground()
+
+                Button(action: addFollow) {
+                    Text(String(localized: "public_profile.action.follow", defaultValue: "Follow", comment: "Button to follow a Nostr author"))
+                        .bitchatFont(size: 13, weight: .semibold)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(palette.accent)
+                        .foregroundColor(palette.accentForeground)
+                        .clipShape(RoundedRectangle(cornerRadius: palette.buttonRadius, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(followInput.trimmed.isEmpty)
+            }
+
+            if let followError {
+                Text(followError)
+                    .bitchatFont(size: 12)
+                    .foregroundColor(palette.alertRed)
+            }
         }
     }
 
@@ -344,9 +369,9 @@ struct PublicProfileSheet: View {
             followInput = ""
         }
     }
+}
 
-    private func abbreviatedNpub(_ npub: String) -> String {
-        guard npub.count > 20 else { return npub }
-        return "\(npub.prefix(12))…\(npub.suffix(6))"
-    }
+private func abbreviatedNpub(_ npub: String) -> String {
+    guard npub.count > 20 else { return npub }
+    return "\(npub.prefix(12))…\(npub.suffix(6))"
 }

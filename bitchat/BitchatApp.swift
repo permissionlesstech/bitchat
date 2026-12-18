@@ -208,6 +208,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         Task { @MainActor in
             PushWakeupService.shared.syncExtensionBridgeIfAvailable()
         }
+        let restoredCentrals = (launchOptions?[.bluetoothCentrals] as? [String]) ?? []
+        let restoredPeripherals = (launchOptions?[.bluetoothPeripherals] as? [String]) ?? []
+        if !restoredCentrals.isEmpty || !restoredPeripherals.isEmpty {
+            resolvedRuntime?.handleBluetoothBackgroundRestorationLaunch(
+                centralIdentifiers: restoredCentrals,
+                peripheralIdentifiers: restoredPeripherals
+            )
+        }
         return true
     }
 
