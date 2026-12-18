@@ -358,6 +358,70 @@ struct TorIsolationAndRoutingFixTests {
         #expect(harness.manager.debugActivePoolContexts(for: sharedRelay).isEmpty)
     }
 
+    @Test("Home Feed follow notes and kind-0 profile lookups use .nostrFeed sockets on the default relays, apart from the .nostrDM inbox")
+    @MainActor
+    func authorKeyedReadsUseFeedPoolOnDefaultRelays() async throws {
+        let harness = ContextAwareRelayHarness(customRelays: [])
+        let relay = harness.manager
+        let relayURL = try #require(relay.defaultRelays.first)
+        let account = try NostrIdentity.generate()
+        let followed = try NostrIdentity.generate()
+
+        // No explicit context, as the DM inbox, Home Feed and the profile store subscribe.
+        let followNotes = OSAllocatedUnfairLock(initialState: [String]())
+        relay.subscribe(filter: .giftWrapsFor(pubkey: account.publicKeyHex), id: "chat-messages", handler: { _ in })
+        relay.subscribe(
+            filter: .authorNotes([followed.publicKeyHex]),
+            id: "homefeed-following",
+            handler: { event in followNotes.withLock { $0.append(event.id) } }
+        )
+        relay.subscribe(filter: .authorProfiles([followed.publicKeyHex]), id: "profiles", handler: { _ in })
+
+        let requestsSent = await TestHelpers.waitUntil(
+            {
+                guard let dm = harness.sessionRegistry.connection(context: .nostrDM, url: relayURL),
+                      let feed = harness.sessionRegistry.connection(context: .nostrFeed, url: relayURL) else {
+                    return false
+                }
+                return dm.sentSubscriptionIDs().count == 1 && feed.sentSubscriptionIDs().count == 2
+            },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(requestsSent)
+        let dmConn = try #require(harness.sessionRegistry.connection(context: .nostrDM, url: relayURL))
+        let feedConn = try #require(harness.sessionRegistry.connection(context: .nostrFeed, url: relayURL))
+
+        // Two sockets on the same relay URL. The followed key is named only on the feed socket.
+        #expect(dmConn !== feedConn)
+        #expect(dmConn.sentSubscriptionIDs() == ["chat-messages"])
+        #expect(Set(feedConn.sentSubscriptionIDs()) == ["homefeed-following", "profiles"])
+        #expect(Set(relay.debugActivePoolContexts(for: relayURL)) == [.nostrDM, .nostrFeed])
+
+        // Each pool reports its own connectivity.
+        let bothConnected = await TestHelpers.waitUntil(
+            { relay.isDMRelayConnected && relay.isFeedRelayConnected },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(bothConnected)
+
+        // A follow note arrives on the feed socket.
+        let note = try NostrProtocol.createPublicTextNote(
+            content: "followed post",
+            senderIdentity: followed,
+            nickname: "alice",
+            createdAt: Date()
+        )
+        try feedConn.emitEvent(subscriptionID: "homefeed-following", event: note)
+        let delivered = await TestHelpers.waitUntil(
+            { followNotes.withLock { $0 == [note.id] } },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(delivered)
+
+        relay.disconnect()
+        #expect(!relay.isFeedRelayConnected)
+    }
+
     @Test("NostrTransport isolates outbound permanent DMs (.nostrDM) from per-geohash DMs and ACKs (.nostrGeo)")
     @MainActor
     func nostrTransportIsolatesAccountDMsFromGeohashDMs() async throws {
@@ -1218,6 +1282,19 @@ private final class IsolatedMockConnection: NostrRelayConnectionProtocol, @unche
                 return nil
             }
             return id
+        }
+    }
+
+    func sentSubscriptionIDs() -> [String] {
+        let snapshot = lock.withLock { sentStrings }
+        return snapshot.compactMap { raw -> String? in
+            guard let data = raw.data(using: .utf8),
+                  let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+                  arr.count >= 2,
+                  (arr[0] as? String) == "REQ" else {
+                return nil
+            }
+            return arr[1] as? String
         }
     }
 

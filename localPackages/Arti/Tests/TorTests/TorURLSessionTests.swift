@@ -13,9 +13,10 @@ struct TorURLSessionTests {
             .nostrGeo("9q8yy"),
             .nostrGeo("u4pruyd")
         ]
-        #expect(TorURLSession.IsolationContext.allCases.count == 8)
+        #expect(TorURLSession.IsolationContext.allCases.count == 9)
         #expect(TorURLSession.IsolationContext.nostr.socksUsername == "nostr")
         #expect(TorURLSession.IsolationContext.nostrDM.socksUsername == "nostr-dm")
+        #expect(TorURLSession.IsolationContext.nostrFeed.socksUsername == "nostr-feed")
         #expect(TorURLSession.IsolationContext.nostrGeo("9q8yy").socksUsername == "nostr-geo:9q8yy")
         #expect(TorURLSession.IsolationContext.nostrCourier.socksUsername == "nostr-courier")
         #expect(TorURLSession.IsolationContext.nostrGeo(" 9Q8YY ") == .nostrGeo("9q8yy"))
