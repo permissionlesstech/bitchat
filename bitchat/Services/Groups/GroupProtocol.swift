@@ -463,6 +463,11 @@ struct GroupStatePayload: Equatable {
             rawMemberRouting = nil
             routingByFingerprint = [:]
         }
+        let resolvedAdmins = adminFingerprints ?? [creatorFingerprint]
+        guard resolvedMembers.contains(where: { $0.fingerprint == creatorFingerprint }),
+              resolvedAdmins.contains(creatorFingerprint) else {
+            return nil
+        }
         if let rawMemberRouting {
             for index in resolvedMembers.indices {
                 if let pubkeyHex = routingByFingerprint[resolvedMembers[index].fingerprint] {
@@ -482,7 +487,7 @@ struct GroupStatePayload: Equatable {
             epoch: epoch,
             members: resolvedMembers,
             creatorFingerprint: creatorFingerprint,
-            adminFingerprints: adminFingerprints ?? [creatorFingerprint],
+            adminFingerprints: resolvedAdmins,
             signerFingerprint: signerFingerprint ?? creatorFingerprint,
             crewModeEnabled: crewModeEnabled,
             signature: signature,
@@ -567,6 +572,8 @@ struct GroupStatePayload: Equatable {
         pinnedSignerSigningKey: Data? = nil
     ) -> Bool {
         guard members.count <= BitchatGroup.maxMembers,
+              members.contains(where: { $0.fingerprint == creatorFingerprint }),
+              adminFingerprints.contains(creatorFingerprint),
               let signer = members.first(where: { $0.fingerprint == signerFingerprint }),
               let rosterBlob = GroupRosterCoding.encode(members) else { return false }
         if let authorizedAdmins {
@@ -576,13 +583,10 @@ struct GroupStatePayload: Equatable {
                 return false
             }
         }
-        let verificationKey: Data
         if let pinnedSignerSigningKey {
             guard signer.signingKey == pinnedSignerSigningKey else { return false }
-            verificationKey = pinnedSignerSigningKey
-        } else {
-            verificationKey = signer.signingKey
         }
+        let verificationKey = signer.signingKey
         let legacyContent: Data
         if usesV2Signing {
             legacyContent = GroupStatePayload.signingContentV2(

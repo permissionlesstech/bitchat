@@ -985,6 +985,108 @@ struct NostrTransportTests {
         withExtendedLifetime(transport) {}
     }
 
+    @Test("Standard NIP-17 rumor timestamp cache evicts only the oldest entry past 256 in-flight messages")
+    @MainActor
+    func standardNIP17RumorTimestampCacheEvictsOldestInsteadOfWipingAll() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let noiseKey = Data((192..<224).map(UInt8.init))
+        let peerID = PeerID(hexData: noiseKey)
+        let relationship = makeRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: recipient.npub,
+            peerNickname: "OfflinePeer"
+        )
+        let interopStore = NostrPeerInteropStore()
+        interopStore.recordMode(.standardNIP17Plaintext, forPubkeyHex: recipient.publicKeyHex)
+
+        let probe = NostrTransportProbe()
+        var resultsCount = 0
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [noiseKey: relationship] },
+                favoriteStatusForNoiseKey: { $0 == noiseKey ? relationship : nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: probe.recordPendingGiftWrap(id:),
+                sendEvent: { probe.record(event: $0) },
+                sendEventImmediately: { event, completion in
+                    probe.record(event: event)
+                    completion(false)
+                },
+                scheduleAfter: { delay, action in
+                    probe.enqueueScheduledAction(delay: delay, action: action)
+                },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                peerInteropStore: interopStore
+            )
+        )
+        transport.shouldPublishMultiDeviceSelfCopies = { false }
+        transport.onPrivateMessageSendResult = { _, _, _ in
+            resultsCount += 1
+        }
+
+        // Insert entry #0 first so it is deterministically the oldest FIFO entry.
+        transport.sendPrivateMessage("msg-0", to: peerID, recipientNickname: "OfflinePeer", messageID: "bulk-0")
+        try #require(await TestHelpers.waitUntil({ resultsCount == 1 }, timeout: TestConstants.settleTimeout))
+        let initialOldestEvent = try #require(probe.sentEvents.last)
+
+        // Fill entries #1..#254 concurrently, then #255 so its event is captured deterministically.
+        for idx in 1..<255 {
+            transport.sendPrivateMessage("msg-\(idx)", to: peerID, recipientNickname: "OfflinePeer", messageID: "bulk-\(idx)")
+        }
+        try #require(await TestHelpers.waitUntil({ resultsCount == 255 }, timeout: TestConstants.settleTimeout))
+
+        transport.sendPrivateMessage("msg-255", to: peerID, recipientNickname: "OfflinePeer", messageID: "bulk-255")
+        try #require(await TestHelpers.waitUntil({ resultsCount == 256 }, timeout: TestConstants.settleTimeout))
+        let initialRecentEvent = try #require(probe.sentEvents.last)
+
+        // Entry #256 exceeds capacity (256) and must evict only `bulk-0`, keeping `bulk-255` pinned.
+        transport.sendPrivateMessage("msg-256", to: peerID, recipientNickname: "OfflinePeer", messageID: "bulk-256")
+        try #require(await TestHelpers.waitUntil({ resultsCount == 257 }, timeout: TestConstants.settleTimeout))
+
+        // Advance past NIP-01's 1-second integer `created_at` granularity before retrying.
+        try await Task.sleep(nanoseconds: 1_100_000_000)
+
+        transport.sendPrivateMessage("msg-255", to: peerID, recipientNickname: "OfflinePeer", messageID: "bulk-255")
+        try #require(await TestHelpers.waitUntil({ resultsCount == 258 }, timeout: TestConstants.settleTimeout))
+        let retriedRecentEvent = try #require(probe.sentEvents.last)
+
+        transport.sendPrivateMessage("msg-0", to: peerID, recipientNickname: "OfflinePeer", messageID: "bulk-0")
+        try #require(await TestHelpers.waitUntil({ resultsCount == 259 }, timeout: TestConstants.settleTimeout))
+        let retriedOldestEvent = try #require(probe.sentEvents.last)
+
+        let firstRecent = try NostrProtocol.decryptPrivateMessageDetailed(
+            giftWrap: initialRecentEvent,
+            recipientIdentity: recipient
+        )
+        let retryRecent = try NostrProtocol.decryptPrivateMessageDetailed(
+            giftWrap: retriedRecentEvent,
+            recipientIdentity: recipient
+        )
+        #expect(firstRecent.content == "msg-255")
+        #expect(retryRecent.content == "msg-255")
+        #expect(firstRecent.rumorID == retryRecent.rumorID)
+
+        let firstOldest = try NostrProtocol.decryptPrivateMessageDetailed(
+            giftWrap: initialOldestEvent,
+            recipientIdentity: recipient
+        )
+        let retryOldest = try NostrProtocol.decryptPrivateMessageDetailed(
+            giftWrap: retriedOldestEvent,
+            recipientIdentity: recipient
+        )
+        #expect(firstOldest.content == "msg-0")
+        #expect(retryOldest.content == "msg-0")
+        #expect(firstOldest.rumorID != retryOldest.rumorID)
+        withExtendedLifetime(transport) {}
+    }
+
     @Test("Group message, invite, key update, and confirmed group send encode and verify relay OK")
     @MainActor
     func groupMessageAndStateSendsOverNostr() async throws {
