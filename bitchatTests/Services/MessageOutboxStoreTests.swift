@@ -329,4 +329,95 @@ struct MessageOutboxStoreTests {
         let recovered = restored.retryDeferredLoad()
         #expect(recovered?[peerID]?.map(\.messageID) == ["durable"])
     }
+
+    // MARK: - RAM-only key scrub
+
+    private func makeIsolatedDefaults() throws -> (UserDefaults, String, NotificationCenter) {
+        let suiteName = "outbox-key-scrub-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        return (defaults, suiteName, NotificationCenter())
+    }
+
+    private func storedKey(in keychain: MockKeychain) -> Data? {
+        keychain.load(key: "outbox-encryption-key", service: "chat.bitchat.outbox")
+    }
+
+    /// A RAM-only scrub with a locked keychain leaves the old key behind.
+    /// Back in Everyday Mode, new mail must not be sealed with that key.
+    @Test func returningToEverydayAfterFailedKeyScrubSealsWithFreshKey() throws {
+        let fileURL = makeTempURL()
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let (defaults, suiteName, center) = try makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let keychain = MockKeychain()
+        let peerID = PeerID(str: "0000000000000001")
+        let store = MessageOutboxStore(
+            keychain: keychain,
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: center
+        )
+        store.save([peerID: [makeMessage("before-ram-only")]])
+        let oldKey = try #require(storedKey(in: keychain))
+
+        keychain.simulatedGenericDeleteFailure = true
+        PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: center)
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+        #expect(storedKey(in: keychain) == oldKey)
+
+        keychain.simulatedGenericDeleteFailure = false
+        PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults, notificationCenter: center)
+        #expect(storedKey(in: keychain) == nil)
+
+        store.save([peerID: [makeMessage("after-return")]])
+        let newKey = try #require(storedKey(in: keychain))
+        #expect(newKey != oldKey)
+        let reloaded = MessageOutboxStore(
+            keychain: keychain,
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: NotificationCenter()
+        ).load()
+        #expect(reloaded[peerID]?.map(\.messageID) == ["after-return"])
+    }
+
+    /// While the old key still cannot be deleted, Everyday saves wait instead
+    /// of sealing with it. The first save after the delete works uses a new key.
+    @Test func staleKeyNeverSealsEverydayMailWhileItsDeleteStillFails() throws {
+        let fileURL = makeTempURL()
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let (defaults, suiteName, center) = try makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let keychain = MockKeychain()
+        let peerID = PeerID(str: "0000000000000001")
+        let store = MessageOutboxStore(
+            keychain: keychain,
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: center
+        )
+        store.save([peerID: [makeMessage("before-ram-only")]])
+        let oldKey = try #require(storedKey(in: keychain))
+
+        keychain.simulatedGenericDeleteFailure = true
+        PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: center)
+        PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults, notificationCenter: center)
+
+        store.save([peerID: [makeMessage("held")]])
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+        #expect(storedKey(in: keychain) == oldKey)
+
+        keychain.simulatedGenericDeleteFailure = false
+        store.save([peerID: [makeMessage("held")]])
+        let newKey = try #require(storedKey(in: keychain))
+        #expect(newKey != oldKey)
+        let reloaded = MessageOutboxStore(
+            keychain: keychain,
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: NotificationCenter()
+        ).load()
+        #expect(reloaded[peerID]?.map(\.messageID) == ["held"])
+    }
 }

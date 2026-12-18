@@ -229,7 +229,9 @@ final class MessageOutboxStore: @unchecked Sendable {
     }
 
     private func handleProtectedDataDidBecomeAvailable() {
-        retryKeyScrubIfPending()
+        lock.lock()
+        finishPendingKeyScrubLocked()
+        lock.unlock()
         if shouldPersistToDisk {
             retryDeferredLoad()
         }
@@ -246,10 +248,12 @@ final class MessageOutboxStore: @unchecked Sendable {
             lock.unlock()
             return
         }
-        lock.unlock()
         if !wasEnabled {
-            retryKeyScrubIfPending()
+            // Back in Everyday Mode: finish a key delete that failed in RAM-only
+            // mode, so the next save seals with a fresh key.
+            finishPendingKeyScrubLocked()
         }
+        lock.unlock()
     }
 
     private func scrubDiskAndKeyForRAMOnlyMode() {
@@ -287,15 +291,16 @@ final class MessageOutboxStore: @unchecked Sendable {
         return false
     }
 
-    private func retryKeyScrubIfPending() {
-        lock.lock()
-        defer { lock.unlock() }
-        guard keyScrubPending, !PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) else {
-            return
-        }
-        if deleteKeyAndVerifyAbsentLocked() {
-            keyScrubPending = false
-        }
+    /// Must be called with `lock` held. Finishes a key delete that failed
+    /// during a RAM-only scrub, in any mode: no file is sealed with that key
+    /// (the scrub removed it, and `readEncryptionKey()` refuses the key while
+    /// the delete is pending). Returns false while the old key is still stored.
+    @discardableResult
+    private func finishPendingKeyScrubLocked() -> Bool {
+        guard keyScrubPending else { return true }
+        cachedEncryptionKey = nil
+        keyScrubPending = !deleteKeyAndVerifyAbsentLocked()
+        return !keyScrubPending
     }
 
     // MARK: - API (call from the router's actor; IO is small and atomic)
@@ -663,6 +668,10 @@ final class MessageOutboxStore: @unchecked Sendable {
     }
 
     private func readEncryptionKey() -> EncryptionKeyReadResult {
+        // A key that a RAM-only scrub could not delete must never seal or open
+        // Everyday mail. Finish the delete first; until then, defer like a
+        // locked Keychain.
+        guard finishPendingKeyScrubLocked() else { return .unavailable(nil) }
         if let cachedEncryptionKey {
             return .available(cachedEncryptionKey)
         }

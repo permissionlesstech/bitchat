@@ -22,6 +22,7 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
     private var _simulatedGenericReadError: KeychainReadResult?
     private var _simulatedDeleteAllResult = true
     private var _simulatedIdentityDeleteFailure = false
+    private var _simulatedGenericDeleteFailure = false
     private var _deleteAllCallCount = 0
     private var _saveIdentityKeyCallCount = 0
     private var _getIdentityKeyCallCount = 0
@@ -51,6 +52,11 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
     var simulatedIdentityDeleteFailure: Bool {
         get { lock.withLock { _simulatedIdentityDeleteFailure } }
         set { lock.withLock { _simulatedIdentityDeleteFailure = newValue } }
+    }
+    /// When true, `delete(key:service:)` deletes nothing, as with a locked keychain.
+    var simulatedGenericDeleteFailure: Bool {
+        get { lock.withLock { _simulatedGenericDeleteFailure } }
+        set { lock.withLock { _simulatedGenericDeleteFailure = newValue } }
     }
     var deleteAllCallCount: Int { lock.withLock { _deleteAllCallCount } }
     // periphery:ignore - test double call-count inspection API
@@ -179,6 +185,7 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
 
     func delete(key: String, service: String) {
         lock.withLock {
+            guard !_simulatedGenericDeleteFailure else { return }
             _ = serviceStorage[service]?.removeValue(forKey: key)
         }
     }
