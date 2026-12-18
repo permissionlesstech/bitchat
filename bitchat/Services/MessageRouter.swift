@@ -19,6 +19,10 @@ final class MessageRouter {
     private let courierDirectory: CourierDirectory
     private let outboxStore: MessageOutboxStore?
     private let connectedTransportFailoverDelaySeconds: TimeInterval
+    /// Extra wait before the unacked failover of a pre-handshake send, used
+    /// only if the handshake still runs at the deadline. It covers the longer
+    /// Noise timeout, after which one lost handshake message is retried.
+    private let handshakeFailoverGraceSeconds: TimeInterval
 
     /// Invoked whenever a retained private message is dropped without a
     /// delivery ack (attempt cap, TTL expiry, or per-peer overflow eviction)
@@ -138,13 +142,20 @@ final class MessageRouter {
     // Redundant couriers improve delivery odds; receivers dedup by message ID.
     private static let maxCouriersPerMessage = 3
     static let defaultConnectedTransportFailoverDelaySeconds: TimeInterval = 4.0
+    /// A lost handshake message is retried after a Noise timeout: 10 s for an
+    /// initiator, 20 s for a responder that retries after a lost message 3.
+    static let defaultHandshakeFailoverGraceSeconds: TimeInterval = max(
+        NoiseSecurityConstants.ordinaryHandshakeTimeout,
+        NoiseSecurityConstants.ordinaryResponderHandshakeTimeout
+    )
 
     init(
         transports: [Transport],
         now: @escaping () -> Date = Date.init,
         courierDirectory: CourierDirectory? = nil,
         outboxStore: MessageOutboxStore? = nil,
-        connectedTransportFailoverDelaySeconds: TimeInterval = MessageRouter.defaultConnectedTransportFailoverDelaySeconds
+        connectedTransportFailoverDelaySeconds: TimeInterval = MessageRouter.defaultConnectedTransportFailoverDelaySeconds,
+        handshakeFailoverGraceSeconds: TimeInterval = MessageRouter.defaultHandshakeFailoverGraceSeconds
     ) {
         let routes = MessageRoutes(transports: transports)
         self.routes = routes
@@ -153,6 +164,7 @@ final class MessageRouter {
         self.courierDirectory = courierDirectory ?? .favoritesBacked()
         self.outboxStore = outboxStore
         self.connectedTransportFailoverDelaySeconds = max(0, connectedTransportFailoverDelaySeconds)
+        self.handshakeFailoverGraceSeconds = max(0, handshakeFailoverGraceSeconds)
         self.outbox = PrivateMessageOutbox(outboxStore?.load() ?? [:])
         outboxStore?.setRecoveryHandler { [weak self] recovered in
             self?.mergeRecoveredOutbox(recovered)
@@ -228,7 +240,7 @@ final class MessageRouter {
             enqueue(message, for: peerID)
             transmit(message, for: peerID, using: transport, to: peerID)
             attemptCourierDeposit(messageID: messageID, for: peerID)
-            scheduleConnectedFailoverIfNeeded(messageID: messageID, for: peerID, excluding: transport)
+            scheduleConnectedFailoverIfNeeded(messageID: messageID, for: peerID, excluding: transport, handshakePeerID: peerID)
             return
         }
 
@@ -877,7 +889,12 @@ final class MessageRouter {
             // subsequent authentication callback does not duplicate it.
             SecureLogger.debug("Outbox -> \(type(of: transport)) (connected, no secure session) for \(peerID.id.prefix(8))… id=\(message.messageID.prefix(8))…", category: .routing)
             transmit(message, for: peerID, using: transport, to: sendPeerID)
-            scheduleConnectedFailoverIfNeeded(messageID: message.messageID, for: peerID, excluding: transport)
+            scheduleConnectedFailoverIfNeeded(
+                messageID: message.messageID,
+                for: peerID,
+                excluding: transport,
+                handshakePeerID: sendPeerID
+            )
             return outbox.markHandoff(message.messageID, for: peerID)
         }
 
@@ -938,11 +955,14 @@ final class MessageRouter {
     /// or mesh-reachable non-Nostr transport (e.g. BLE). If no delivery/read ACK clears the
     /// retained entry before `connectedTransportFailoverDelaySeconds`, the same
     /// message ID fails over to any live alternate prompt transport (such as
-    /// Nostr relays) instead of stalling on a half-dead BLE link.
+    /// Nostr relays) instead of stalling on a half-dead BLE link. A send made
+    /// before the Noise session existed (`handshakePeerID`) waits
+    /// `handshakeFailoverGraceSeconds` more if that handshake still runs then.
     private func scheduleConnectedFailoverIfNeeded(
         messageID: String,
         for peerID: PeerID,
-        excluding transport: Transport
+        excluding transport: Transport,
+        handshakePeerID: PeerID? = nil
     ) {
         // A newer send replaces an older timer, even a Nostr send that arms
         // none; otherwise a stale mesh timer sends the same DM to Nostr again.
@@ -954,9 +974,25 @@ final class MessageRouter {
             return
         }
         let delayNs = UInt64(connectedTransportFailoverDelaySeconds * 1_000_000_000)
+        let graceNs = UInt64(handshakeFailoverGraceSeconds * 1_000_000_000)
         attempts[key, default: .init()].failover = Task { @MainActor [weak self, weak transport] in
             if delayNs > 0 {
                 try? await Task.sleep(nanoseconds: delayNs)
+            }
+            // A send made before the Noise session existed, checked once at
+            // the deadline: if the handshake still runs, a lost message is
+            // retried within the grace, so wait once more. If our side already
+            // finished it, a missing ack means the peer cannot read this copy.
+            // BLE keys Noise sessions by the short wire ID.
+            let handshakeRunning: Bool = {
+                guard let handshakePeerID, let transport else { return false }
+                if case .handshaking = transport.getNoiseSessionState(for: handshakePeerID.toShort()) {
+                    return true
+                }
+                return false
+            }()
+            if handshakeRunning, graceNs > 0, !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: graceNs)
             }
             guard !Task.isCancelled, let self, let transport else { return }
             self.attempts[key]?.failover = nil
