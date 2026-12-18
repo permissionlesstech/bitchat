@@ -103,19 +103,45 @@ final class LocationStateManagerTests: XCTestCase {
         // remain idempotent so a single endLiveRefresh releases that owner.
         manager.beginLiveRefresh(owner: "crewRadar")
         manager.beginLiveRefresh(owner: "crewRadar")
-        XCTAssertEqual(locationManager.startUpdatingLocationCallCount, 1)
         XCTAssertEqual(locationManager.requestLocationCallCount, 2)
 
         manager.beginLiveRefresh(owner: "placesTab")
-        XCTAssertEqual(locationManager.startUpdatingLocationCallCount, 1)
+        XCTAssertTrue(locationManager.isUpdatingLocation)
 
         // Ending one owner must not stop live updates while another owner holds a lease.
+        let stopsWhileHeld = locationManager.stopUpdatingLocationCallCount
         manager.endLiveRefresh(owner: "crewRadar")
-        XCTAssertEqual(locationManager.stopUpdatingLocationCallCount, 0)
+        XCTAssertEqual(locationManager.stopUpdatingLocationCallCount, stopsWhileHeld)
+        XCTAssertTrue(locationManager.isUpdatingLocation)
 
         // Ending the last owner stops high-accuracy updates cleanly.
         manager.endLiveRefresh(owner: "placesTab")
+        XCTAssertEqual(locationManager.stopUpdatingLocationCallCount, stopsWhileHeld + 1)
+        XCTAssertFalse(locationManager.isUpdatingLocation)
+    }
+
+    func test_beginLiveRefresh_whileUpdatesRun_restartsThemForANewFix() async {
+        let locationManager = MockLocationManager(authorizationStatus: .authorizedAlways)
+        let manager = LocationStateManager(
+            storage: makeStorage(),
+            locationManager: locationManager,
+            geocoder: MockLocationGeocoder(),
+            shouldInitializeCoreLocation: true
+        )
+
+        let authorizedLoaded = await waitUntil { manager.permissionState == .authorized }
+        XCTAssertTrue(authorizedLoaded)
+
+        manager.beginLiveRefresh(owner: "crewRadar")
+        XCTAssertEqual(locationManager.stopUpdatingLocationCallCount, 0)
+
+        // Crew Radar "Update Pin" on a still device: requestLocation() does
+        // nothing while updates run, and the 10 m filter holds back fixes.
+        // A stop before the start makes CoreLocation send a new first fix.
+        manager.beginLiveRefresh(owner: "crewRadar")
         XCTAssertEqual(locationManager.stopUpdatingLocationCallCount, 1)
+        XCTAssertEqual(locationManager.startUpdatingLocationCallCount, 2)
+        XCTAssertTrue(locationManager.isUpdatingLocation, "updates run again after the restart")
     }
 
     func test_permissionRevocation_endsLiveRefreshWithoutDiscardingExplicitState() async {
@@ -1065,6 +1091,7 @@ private final class MockLocationManager: LocationStateManaging {
     private(set) var requestLocationCallCount = 0
     private(set) var startUpdatingLocationCallCount = 0
     private(set) var stopUpdatingLocationCallCount = 0
+    private(set) var isUpdatingLocation = false
 
     init(authorizationStatus: CLAuthorizationStatus) {
         self.authorizationStatus = authorizationStatus
@@ -1080,10 +1107,12 @@ private final class MockLocationManager: LocationStateManaging {
 
     func startUpdatingLocation() {
         startUpdatingLocationCallCount += 1
+        isUpdatingLocation = true
     }
 
     func stopUpdatingLocation() {
         stopUpdatingLocationCallCount += 1
+        isUpdatingLocation = false
     }
 }
 
