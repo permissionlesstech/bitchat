@@ -47,7 +47,6 @@ final class AppRuntime {
     private var hasDeferredBackgroundGeoWork = false
     private var backgroundWakeLeaseCount = 0
     private var backgroundWakeOwnsTorForeground = false
-    private var hasRebuiltTorSessionForBackgroundWake = false
     private var foregroundTorReconnectTask: Task<Void, Never>?
     private var foregroundTorReconnectGeneration: UInt64 = 0
 
@@ -365,6 +364,7 @@ final class AppRuntime {
             return .noData
         }
 
+        let deadline = ContinuousClock.now + .seconds(18)
         var didStartColdNetworkActivation = false
         var didEnterRelaySync = false
         defer {
@@ -377,18 +377,24 @@ final class AppRuntime {
         if !dependencies.activationAllowed() {
             // On cold background launches `runtime.start()` has not run yet, so
             // settle persisted stores before enabling network activation.
-            await chatViewModel.waitForBackgroundWakeStoresReady()
+            let storesReady = await chatViewModel.waitForBackgroundWakeStoresReady()
             await Task.yield()
             guard !Task.isCancelled else { return .failed }
             guard dependencies.isPushWakeupEnabled(),
                   chatViewModel.networkActivationAllowed else {
                 return .noData
             }
+            guard storesReady, ContinuousClock.now < deadline else { return .failed }
+            chatViewModel.syncDirectNostrRoutes()
             didStartColdNetworkActivation = true
             dependencies.startNetworkActivation()
         }
 
-        return await dependencies.performPushBackgroundWakeFetch(18.0) { [weak self] in
+        // The fetch timer has a one-second minimum. Charge cold activation and
+        // store loading to the same budget rather than starting a fresh 18s.
+        let remaining = ContinuousClock.now.duration(to: deadline) / .seconds(1)
+        guard remaining >= 1 else { return .failed }
+        return await dependencies.performPushBackgroundWakeFetch(remaining) { [weak self] in
             guard let self, !Task.isCancelled else { return nil }
             didEnterRelaySync = true
             return await self.performBackgroundWakeRelaySync()
@@ -408,27 +414,26 @@ final class AppRuntime {
                     dependencies.torGoDormantOnBackground()
                     chatViewModel.handleTorDidStop()
                 }
-                hasRebuiltTorSessionForBackgroundWake = false
             }
         }
 
-        await chatViewModel.waitForBackgroundWakeStoresReady()
+        let storesReady = await chatViewModel.waitForBackgroundWakeStoresReady()
         guard !Task.isCancelled else { return nil }
         guard dependencies.isPushWakeupEnabled(),
               chatViewModel.networkActivationAllowed else {
             return 0
         }
+        guard storesReady else { return nil }
+        chatViewModel.syncDirectNostrRoutes()
         guard dependencies.activationAllowed() else { return nil }
 
-        var didRebuildTorSession = false
         let wasBackgrounded = !chatViewModel.isAppActive && !isTemporarilyInactiveFromForeground
         if wasBackgrounded && dependencies.torEnforced() && dependencies.torIsAutoStartAllowed() {
             let wakeLifecycleGen = backgroundWakeLifecycleGeneration
-            let torWasAlreadyReady = dependencies.torIsReady()
             if !backgroundWakeOwnsTorForeground {
                 backgroundWakeOwnsTorForeground = true
                 dependencies.setTorAppForeground(true)
-                if !torWasAlreadyReady {
+                if !dependencies.torIsReady() {
                     dependencies.torEnsureRunningOnForeground()
                 }
             }
@@ -454,19 +459,13 @@ final class AppRuntime {
                   ready || dependencies.torIsReady() else {
                 return nil
             }
-            if !torWasAlreadyReady && !hasRebuiltTorSessionForBackgroundWake {
-                hasRebuiltTorSessionForBackgroundWake = true
-                didRebuildTorSession = true
-                dependencies.rebuildTorURLSession()
-            }
         }
 
         let beforeMessageCount = chatViewModel.privateChats.values.reduce(0) { $0 + $1.count }
-        if didRebuildTorSession {
-            dependencies.resetAllNostrConnections()
-        } else {
-            dependencies.connectNostrRelays()
-        }
+        // TorManager rotates the session before publishing restart readiness.
+        // Only dial missing relays; rebuilding or resetting here would cancel
+        // requests other ready waiters just started.
+        dependencies.connectNostrRelays()
         chatViewModel.nostrCoordinator.subscriptions.ensureNostrMessageHandlingSubscribed()
         await dependencies.sleepForPushWakeup(dependencies.pushWakeupSyncDurationSeconds)
         guard !Task.isCancelled else { return nil }
@@ -570,7 +569,6 @@ final class AppRuntime {
         backgroundWakeLifecycleGeneration &+= 1
         isTemporarilyInactiveFromForeground = false
         backgroundWakeOwnsTorForeground = false
-        hasRebuiltTorSessionForBackgroundWake = false
         // Always restore foreground state and BLE mesh before checking the
         // internet activation gate: returning from background while offline
         // must never trap `TorManager.isAppForeground == false` or leave
@@ -655,7 +653,6 @@ final class AppRuntime {
             backgroundWakeLifecycleGeneration &+= 1
             isTemporarilyInactiveFromForeground = false
             backgroundWakeOwnsTorForeground = false
-            hasRebuiltTorSessionForBackgroundWake = false
             chatViewModel.flushPersistedPrivateHistorySynchronously()
             if Self.shouldManageEncryptedMediaCacheForCurrentRuntime() {
                 if !PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) {

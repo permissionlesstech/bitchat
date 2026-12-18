@@ -161,7 +161,6 @@ struct PushWakeupServiceTests {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let awaitTorCount = MutableBox(0)
-        let torReadyGate = AsyncGate()
 
         let service = PushWakeupService(
             keychain: PreviewKeychainManager(),
@@ -171,8 +170,7 @@ struct PushWakeupServiceTests {
                 isTorEnabled: { true },
                 awaitTorReady: {
                     awaitTorCount.value += 1
-                    await torReadyGate.wait()
-                    return true
+                    return false
                 },
                 isStealthMode: { false },
                 performRequest: { _ in throw URLError(.notConnectedToInternet) },
@@ -183,16 +181,11 @@ struct PushWakeupServiceTests {
         )
         PushWakeupSettings.setEnabled(true, in: defaults)
 
-        // With Tor ON and dormancy active (`torReadyGate` initially closed),
-        // `performBackgroundWakeFetch` must enter `fetchAction` immediately
-        // instead of stalling on `dependencies.awaitTorReady()`.
-        let newDataOutcome = await service.performBackgroundWakeFetch(budgetSeconds: TestConstants.settleTimeout) {
-            #expect(awaitTorCount.value == 0)
-            await torReadyGate.open()
-            return 3
-        }
+        // Only the fetch action can wake dormant Tor. Fail fast if the service
+        // waits first, rather than hanging on a gate the action cannot open.
+        let newDataOutcome = await service.performBackgroundWakeFetch(budgetSeconds: TestConstants.settleTimeout) { 3 }
+        try #require(awaitTorCount.value == 0)
         #expect(newDataOutcome == .newData)
-        #expect(awaitTorCount.value == 0)
 
         let noDataOutcome = await service.performBackgroundWakeFetch(budgetSeconds: TestConstants.settleTimeout) { 0 }
         #expect(noDataOutcome == .noData)

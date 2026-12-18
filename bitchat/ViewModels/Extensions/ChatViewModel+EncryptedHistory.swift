@@ -734,21 +734,23 @@ extension ChatViewModel {
         }
     }
 
-    /// Waits for initial cold-launch async stores (processed Nostr event dedup,
-    /// encrypted history, group roster, and peer routes) to settle before
-    /// evaluating network activation or snapshotting message counts on wakeup.
-    func waitForBackgroundWakeStoresReady(timeoutSeconds: TimeInterval = 1.5) async {
-        await deduplicationService.waitForPersistedNostrEventsLoaded()
-        let deadline = Date().addingTimeInterval(max(0, timeoutSeconds))
-        while (isInitialPrivateHistoryRestorePending
-               || !groupStore.isInitialLoadSettled
-               || !nostrPeerRouteStore.isInitialLoadSettled),
-              !Task.isCancelled,
-              Date() < deadline {
-            try? await Task.sleep(nanoseconds: 10_000_000)
+    var backgroundWakeStoresAreReady: Bool {
+        !isInitialPrivateHistoryRestorePending
+            && groupStore.isInitialLoadSettled
+            && nostrPeerRouteStore.isInitialLoadSettled
+            && deduplicationService.isNostrEventPreloadSettled
+    }
+
+    /// Bound all four initial loads together. Timing out must not cancel the
+    /// shared reads: a later wake or the foreground can still use their results.
+    func waitForBackgroundWakeStoresReady(timeoutSeconds: TimeInterval = 1.5) async -> Bool {
+        let deadline = ContinuousClock.now + .seconds(timeoutSeconds)
+        while !backgroundWakeStoresAreReady {
+            guard !Task.isCancelled, ContinuousClock.now < deadline else { return false }
+            deduplicationService.retryNostrEventPreloadIfNeeded()
+            try? await Task.sleep(for: .milliseconds(10))
         }
-        guard !Task.isCancelled else { return }
-        syncDirectNostrRoutes()
+        return !Task.isCancelled
     }
 
     private func applyRestoredPrivateHistory(

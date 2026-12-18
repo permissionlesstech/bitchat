@@ -218,6 +218,13 @@ final class MessageDeduplicationService {
     /// Waits for any in-flight initial preload (or a retry after a transient
     /// locked-device read error) to settle before inbound Nostr checks run.
     func waitForNostrEventPreload() async {
+        retryNostrEventPreloadIfNeeded()
+        await preloadTask?.value
+    }
+
+    /// A bounded background wake can request the same throttled retry without
+    /// joining the shared disk read, which may outlive that wake.
+    func retryNostrEventPreloadIfNeeded() {
         if needsNostrPreloadRetry, preloadTask == nil, let nostrEventStore {
             let now = Date()
             if lastNostrPreloadRetryAt.map({ now.timeIntervalSince($0) >= 1.0 }) ?? true {
@@ -226,7 +233,6 @@ final class MessageDeduplicationService {
                 preloadTask = startNostrPreloadTask(from: nostrEventStore)
             }
         }
-        await preloadTask?.value
     }
 
     private func startNostrPreloadTask(from store: NostrProcessedEventStore) -> Task<Void, Never> {
@@ -282,13 +288,6 @@ final class MessageDeduplicationService {
         for eventID in sessionIDs {
             nostrEventCache.record(eventID, value: true)
         }
-    }
-
-    /// Awaits completion of the initial asynchronous `NostrProcessedEventStore`
-    /// preload before a background silent-push wake connects to relays, preventing
-    /// cold-start replays of already processed kind-1059 DMs.
-    func waitForPersistedNostrEventsLoaded() async {
-        await waitForNostrEventPreload()
     }
 
     // MARK: - Content Deduplication
