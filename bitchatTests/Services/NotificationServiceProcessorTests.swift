@@ -804,6 +804,72 @@ struct NotificationServiceProcessorTests {
         #expect(content.title.isEmpty && content.body.isEmpty)
     }
 
+    @Test func unreadableKeyKeepsGenericAlertWhilePushIsOnAndStaysSilentAfterWipe() throws {
+        let suiteName = "NotificationServiceProcessorTests.unreadableKey.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        PushNotificationExtensionBridge.sync(
+            nostrPrivateKey: recipient.privateKey,
+            hideMessagePreviews: false,
+            persistPrivateHistory: false,
+            peerNames: [:],
+            peerIDs: [:],
+            blockedPubkeys: [],
+            mutedPubkeys: [],
+            in: defaults
+        )
+        let wrap = try NostrProtocol.createNIP17PrivateMessage(
+            content: "Hello!",
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender
+        )
+
+        func pushWithoutKey(
+            _ payload: [String: Any],
+            defaults: UserDefaults?
+        ) -> UNMutableNotificationContent {
+            let content = UNMutableNotificationContent()
+            content.title = "Spoofed"
+            content.body = "Phishing"
+            content.sound = .default
+            content.interruptionLevel = .timeSensitive
+            content.userInfo = payload.merging(["event_id": wrap.id]) { current, _ in current }
+            NotificationServiceProcessor.process(
+                content: content,
+                sharedDefaults: defaults,
+                recipientPrivateKey: nil
+            )
+            return content
+        }
+        let inlineWrap: [String: Any] = ["gw": ["p": wrap.pubkey, "c": wrap.content]]
+
+        // 1. The app synced its metadata, so push is on and the key is only unreadable.
+        let unreadable = pushWithoutKey(inlineWrap, defaults: defaults)
+        #expect(!NotificationServiceProcessor.shouldSuppressNotification(unreadable))
+        #expect(unreadable.title == NotificationServiceProcessor.fallbackTitle)
+        #expect(unreadable.body == NotificationServiceProcessor.fallbackBody)
+        #expect(unreadable.sound != nil)
+
+        // 2. An oversized push stays quiet, as it does with a readable key.
+        let oversized = pushWithoutKey(["gw_oversized": true], defaults: defaults)
+        #expect(!NotificationServiceProcessor.shouldSuppressNotification(oversized))
+        #expect(oversized.sound == nil)
+        #expect(oversized.interruptionLevel == .passive)
+
+        // 3. A wipe, Stealth Mode or turning push off removes the metadata too.
+        PushNotificationExtensionBridge.clearAll(in: defaults)
+        let wiped = pushWithoutKey(inlineWrap, defaults: defaults)
+        #expect(NotificationServiceProcessor.shouldSuppressNotification(wiped))
+
+        // 4. Without the App Group container nothing shows that push is on.
+        let noContainer = pushWithoutKey(inlineWrap, defaults: nil)
+        #expect(NotificationServiceProcessor.shouldSuppressNotification(noContainer))
+    }
+
     @Test func bleFragmentBufferRejectsZeroByteFragmentsAndOversizedSingleAssembly() {
         // Zero-byte fragment packet must be rejected on parse
         var raw = Data(repeating: 0x11, count: 8)

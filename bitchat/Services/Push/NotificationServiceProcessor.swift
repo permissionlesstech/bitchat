@@ -766,14 +766,17 @@ enum NotificationServiceProcessor {
 
         // Decrypt and verify NIP-17 / BitChat envelope without holding
         // the cross-process lock.
-        guard let recipientPrivateKey else {
-            // No active shared push key (after panic wipe, Stealth Mode activation, or
-            // disabling Push Wakeups): fail closed to quiet suppressed delivery rather
-            // than ringing a loud `.timeSensitive` alert on a wiped/Stealth lock screen.
+        if recipientPrivateKey == nil && initialRawSealedMetadata == nil {
+            // A panic wipe, Stealth Mode or disabling Push Wakeups removes the shared push
+            // key and the sealed metadata: suppress the push rather than ringing a loud
+            // `.timeSensitive` alert on a wiped/Stealth lock screen.
             applySuppressedContent(to: mutable, baseInfo: sanitizedInfo)
             return nil
         }
-        guard let gw = incomingGiftWrap,
+        // With the metadata still there, push is on and the key is only unreadable.
+        // Keep the sanitized generic alert, as when the message cannot be decrypted.
+        guard let recipientPrivateKey,
+              let gw = incomingGiftWrap,
               let ephemeralPubHex = gw["p"] as? String,
               let ciphertext = gw["c"] as? String,
               let decrypted = decryptGiftWrap(
