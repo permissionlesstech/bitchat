@@ -355,33 +355,10 @@ enum IdentityRecoveryKit {
             }
         }
 
-        for fav in payload.favorites {
-            if fav.isFavorite && fav.theyFavoritedUs {
-                favorites.establishMutualFavorite(
-                    peerNoisePublicKey: fav.peerNoisePublicKey,
-                    peerNostrPublicKey: fav.peerNostrPublicKey,
-                    peerNickname: fav.peerNickname
-                )
-            } else if fav.isFavorite {
-                favorites.addFavorite(
-                    peerNoisePublicKey: fav.peerNoisePublicKey,
-                    peerNostrPublicKey: fav.peerNostrPublicKey,
-                    peerNickname: fav.peerNickname
-                )
-            } else if fav.theyFavoritedUs {
-                favorites.updatePeerFavoritedUs(
-                    peerNoisePublicKey: fav.peerNoisePublicKey,
-                    favorited: true,
-                    peerNickname: fav.peerNickname,
-                    peerNostrPublicKey: fav.peerNostrPublicKey
-                )
-            }
-        }
+        favorites.importBackupRelationships(payload.favorites)
 
         if let groupStore {
-            for item in payload.groups {
-                _ = groupStore.restoreFromBackup(item.group, key: item.symmetricKey)
-            }
+            groupStore.restoreFromBackupBatch(payload.groups.map { ($0.group, $0.symmetricKey) })
         }
 
         if !payload.nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

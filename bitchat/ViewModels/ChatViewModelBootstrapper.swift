@@ -77,7 +77,7 @@ struct ChatViewModelServiceBundle {
 
 @MainActor
 final class ChatViewModelBootstrapper {
-    private unowned let viewModel: ChatViewModel
+    private weak var viewModel: ChatViewModel?
 
     init(viewModel: ChatViewModel) {
         self.viewModel = viewModel
@@ -137,6 +137,7 @@ final class ChatViewModelBootstrapper {
 
 private extension ChatViewModelBootstrapper {
     func wireServiceGraph() {
+        guard let viewModel else { return }
         LocalWebOfTrustService.shared.configure(
             identityManager: viewModel.identityManager,
             nostrPeerRouteStore: viewModel.nostrPeerRouteStore
@@ -248,20 +249,14 @@ private extension ChatViewModelBootstrapper {
     }
 
     func bindFeatureObjectChanges() {
-        // Teleport markers describe people present now, so they follow the
-        // roster (pruned against it as it is when this runs, not the
-        // delivered snapshot). Nicknames don't: they name the authors of
-        // messages on screen, including replayed history from people no
-        // longer present, so they stay for the channel (cleared on switch,
-        // bounded by the store's capacity).
+        guard let viewModel else { return }
+        // The tracker publishes on the main actor. Prune against that
+        // publication immediately: a delayed empty roster from a channel
+        // switch could otherwise erase a new badge before the next batch
+        // publishes. Keep nicknames for authors of replayed messages.
         viewModel.participantTracker.$visiblePeople
-            .receive(on: DispatchQueue.main)
-            .sink { [weak viewModel] _ in
-                MainActor.assumeIsolated {
-                    guard let viewModel else { return }
-                    let visible = Set(viewModel.participantTracker.visiblePeople.map(\.id))
-                    viewModel.locationPresenceStore.retainTeleportedGeo(keeping: visible)
-                }
+            .sink { [weak viewModel] people in
+                viewModel?.locationPresenceStore.retainTeleportedGeo(keeping: Set(people.map(\.id)))
             }
             .store(in: &viewModel.cancellables)
 
@@ -295,12 +290,14 @@ private extension ChatViewModelBootstrapper {
     }
 
     func loadPersistedViewState() {
+        guard let viewModel else { return }
         Self.deleteRetiredMeshSightingsData(from: viewModel.userDefaults)
         viewModel.loadNickname()
         viewModel.loadVerifiedFingerprints()
     }
 
     func configureTransport() {
+        guard let viewModel else { return }
         viewModel.meshService.eventDelegate = viewModel
 
         let initialDelay = TransportConfig.uiStartupInitialDelaySeconds
@@ -315,6 +312,7 @@ private extension ChatViewModelBootstrapper {
     }
 
     func startRuntimeServices() {
+        guard let viewModel else { return }
         viewModel.meshService.startServices()
 
         viewModel.publicMessagePipeline.delegate = viewModel.publicConversationCoordinator
@@ -352,6 +350,7 @@ private extension ChatViewModelBootstrapper {
     /// instead of a void. The archive restore runs async on the sync queue
     /// right after transport start, so give it a beat before asking.
     private func loadArchivedEchoes() {
+        guard let viewModel else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + TransportConfig.uiArchivedEchoLoadDelaySeconds) { [weak viewModel] in
             guard let viewModel,
                   let archive = viewModel.meshService as? MeshPublicArchiving else { return }
@@ -408,6 +407,7 @@ private extension ChatViewModelBootstrapper {
     }
 
     func bindPeerService() {
+        guard let viewModel else { return }
         viewModel.unifiedPeerService.$peers
             .receive(on: DispatchQueue.main)
             .sink { [weak viewModel] peers in
@@ -438,10 +438,11 @@ private extension ChatViewModelBootstrapper {
     }
 
     func configureNoiseCallbacks() {
-        viewModel.setupNoiseCallbacks()
+        viewModel?.setupNoiseCallbacks()
     }
 
     func bindTransferProgress() {
+        guard let viewModel else { return }
         TransferProgressManager.shared.publisher
             .receive(on: DispatchQueue.main)
             .sink { [weak viewModel] event in
@@ -453,6 +454,7 @@ private extension ChatViewModelBootstrapper {
     }
 
     func configureGeoChannels() {
+        guard let viewModel else { return }
         viewModel.geoChannelCoordinator = GeoChannelCoordinator(
             locationManager: viewModel.locationManager,
             context: viewModel
@@ -490,7 +492,7 @@ private extension ChatViewModelBootstrapper {
     func configureGateway() {
         // Gateway mode bridges BLE mesh <-> Nostr; a mock transport (tests)
         // has no carrier packets to bridge.
-        guard let bleService = viewModel.meshService as? MeshBridgingTransport else { return }
+        guard let viewModel, let bleService = viewModel.meshService as? MeshBridgingTransport else { return }
         let gateway = GatewayService.shared
 
         gateway.publishToRelays = { event, geohash in
@@ -578,7 +580,7 @@ private extension ChatViewModelBootstrapper {
     /// transport, the relay manager, location, and the public timeline. Same
     /// closure-injection style as `configureGateway`.
     func configureBridge() {
-        guard let bleService = viewModel.meshService as? MeshBridgingTransport else { return }
+        guard let viewModel, let bleService = viewModel.meshService as? MeshBridgingTransport else { return }
         let bridge = BridgeService.shared
         let idBridge = viewModel.idBridge
 
@@ -717,7 +719,7 @@ private extension ChatViewModelBootstrapper {
     /// manager, the mesh transport's sealing/opening primitives, the courier
     /// store, and the message router's deposit path.
     func configureBridgeCourier() {
-        guard let bleService = viewModel.meshService as? MeshBridgingTransport else { return }
+        guard let viewModel, let bleService = viewModel.meshService as? MeshBridgingTransport else { return }
         let courier = BridgeCourierService.shared
 
         courier.bridgeEnabled = { BridgeService.shared.isEnabled }
@@ -838,7 +840,7 @@ private extension ChatViewModelBootstrapper {
     /// and `LoRaBridgeService`) onto the mesh transport's Noise control plane,
     /// capability announces, private media delivery, and LoRa packet injection.
     func configureTriBandRadio() {
-        guard let triBandTransport = viewModel.meshService as? MeshTriBandTransporting else { return }
+        guard let viewModel, let triBandTransport = viewModel.meshService as? MeshTriBandTransporting else { return }
         TriBandRadioCoordinator.shared.configure(
             transport: triBandTransport,
             localFingerprint: { [weak viewModel] in
@@ -846,6 +848,29 @@ private extension ChatViewModelBootstrapper {
             },
             isPeerBlocked: { [weak viewModel] peerID in
                 viewModel?.isPeerBlocked(peerID) ?? false
+            },
+            isPeerAuthorizedForCrewRanging: { [weak viewModel] peerID, groupID in
+                guard let viewModel,
+                      let fp = viewModel.getFingerprint(for: peerID),
+                      let group = viewModel.groupStore.group(withID: groupID),
+                      group.crewModeEnabled else {
+                    return false
+                }
+                return group.members.contains { $0.fingerprint == fp }
+            },
+            isPeerAuthorizedForWiFiBulk: { [weak viewModel] peerID in
+                guard let viewModel else { return false }
+                if let fp = viewModel.getFingerprint(for: peerID),
+                   viewModel.peerIdentityStore.isVerified(fp) {
+                    return true
+                }
+                let noiseKey = peerID.noiseKey ?? viewModel.noisePublicKey(for: peerID)
+                let status = noiseKey.flatMap { viewModel.favoriteRelationship(forNoiseKey: $0) }
+                    ?? viewModel.favoriteRelationship(forPeerID: peerID)
+                if status?.isMutual == true {
+                    return true
+                }
+                return false
             },
             hasEstablishedNoiseSession: { [weak viewModel] peerID in
                 viewModel?.hasEstablishedNoiseSession(with: peerID) ?? false
@@ -884,6 +909,7 @@ private extension ChatViewModelBootstrapper {
     private static let courierDropSubscriptionID = "bridge-courier-drops"
 
     func bindTeleportState() {
+        guard let viewModel else { return }
         viewModel.locationManager.$teleported
             .receive(on: DispatchQueue.main)
             .sink { [weak viewModel] isTeleported in
@@ -912,6 +938,7 @@ private extension ChatViewModelBootstrapper {
     }
 
     func registerObservers() {
+        guard let viewModel else { return }
         NotificationCenter.default.addObserver(
             viewModel,
             selector: #selector(ChatViewModel.handleFavoriteStatusChanged(_:)),

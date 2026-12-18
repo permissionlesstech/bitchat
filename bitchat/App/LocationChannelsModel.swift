@@ -100,7 +100,7 @@ final class LocationChannelsModel {
     }
 
     /// Resolves the header title for a place room without letting the user's
-    /// own GPS location names bleed into teleported or popular regions.
+    /// own GPS location names bleed into teleported or quick-join regions.
     nonisolated static func resolveDisplayTitle(
         for channel: GeohashChannel,
         availableChannels: [GeohashChannel],
@@ -177,7 +177,8 @@ final class LocationChannelsModel {
             return nil
         }
         let channel = GeohashChannel(level: GeohashCoverage.level(forLength: normalized.count), geohash: normalized)
-        markTeleported(for: normalized, true)
+        let isRegional = availableChannels.contains { $0.geohash == normalized }
+        markTeleported(for: normalized, !isRegional)
         select(.location(channel))
         return channel
     }

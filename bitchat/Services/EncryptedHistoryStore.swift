@@ -265,6 +265,9 @@ final class EncryptedHistoryStore: ObservableObject {
     #endif
 
     @Published private(set) var timers: [PeerID: DisappearingTimer] = [:]
+    /// Count of conversations currently configured with a positive disappearing
+    /// duration (`.hours24` / `.days7`) so expiration scheduling short-circuits in O(1).
+    private(set) var activePositiveTimerCount: Int = 0
     private var deletedMessageIDs: [String] = []
     private var deletedMessageIDSet: Set<String> = []
     private var deletedThreadMessages: [ThreadTombstone] = []
@@ -349,7 +352,8 @@ final class EncryptedHistoryStore: ObservableObject {
             fileURL: fileURL,
             subdirectory: "history",
             fileName: "private-chats.sealed",
-            protection: .untilFirstUserAuthentication
+            protection: .untilFirstUserAuthentication,
+            useDedicatedHistoryQueue: true
         )
         self.onTimerBecameEphemeral = onTimerBecameEphemeral
         self.persistenceEnabledProvider = persistenceEnabledProvider
@@ -384,8 +388,19 @@ final class EncryptedHistoryStore: ObservableObject {
         isLoadInFlight || loadUnavailable || timer(for: peerID).duration == 0
     }
 
+    private static func isPositiveDuration(_ timer: DisappearingTimer) -> Bool {
+        guard let duration = timer.duration else { return false }
+        return duration > 0
+    }
+
     func setTimer(_ timer: DisappearingTimer, for peerID: PeerID) {
-        let becameEphemeral = timer == .ephemeral && self.timer(for: peerID) != .ephemeral
+        let previous = self.timer(for: peerID)
+        let becameEphemeral = timer == .ephemeral && previous != .ephemeral
+        let wasPositive = Self.isPositiveDuration(previous)
+        let isPositive = Self.isPositiveDuration(timer)
+        if wasPositive != isPositive {
+            activePositiveTimerCount += isPositive ? 1 : -1
+        }
         if timer == .off {
             timers.removeValue(forKey: peerID)
         } else {
@@ -427,6 +442,9 @@ final class EncryptedHistoryStore: ObservableObject {
         guard oldPeerID != newPeerID else { return }
         let oldTimer = timer(for: oldPeerID)
         let newTimer = timer(for: newPeerID)
+        if Self.isPositiveDuration(oldTimer) {
+            activePositiveTimerCount -= 1
+        }
         timers.removeValue(forKey: oldPeerID)
         let merged = DisappearingTimer.stricter(oldTimer, newTimer)
         setTimer(merged, for: newPeerID)
@@ -531,7 +549,7 @@ final class EncryptedHistoryStore: ObservableObject {
         guard let fileURL = fileStore.fileURL else {
             return nil
         }
-        AppSupportFileStore.drainPendingWrites()
+        fileStore.drainPendingWrites()
 
         let sealedBytes: Data
         do {
@@ -689,7 +707,7 @@ final class EncryptedHistoryStore: ObservableObject {
             }
         }
         if let customReadData {
-            AppSupportFileStore.performOffMain {
+            fileStore.performOffMain {
                 do {
                     handleReadResult(.success(try customReadData(fileURL)))
                 } catch {
@@ -845,7 +863,12 @@ final class EncryptedHistoryStore: ObservableObject {
         var firstUnreadMessageIDByPeerID: [String: String] = [:]
         var mappedKeys: [String: String] = [:]
         var mappedGeohashes: [String: String] = [:]
+        let trackPendingHandoffIDs = !pendingPushHandoffAckIDs.isEmpty
+        let trackPlainReadIDs = !sentReadReceipts.isEmpty || !withheldReadReceipts.isEmpty
+        let trackScopedReadIDs = !scopedReadReceipts.isEmpty || !scopedWithheldReadReceipts.isEmpty
         var persistedMessageIDs = Set<String>()
+        var plainThreadIDs = Set<String>()
+        var persistedIDsByThreadID: [String: Set<String>] = [:]
 
         for (id, conversation) in store.conversationsByID {
             guard case .direct(let handle) = id else { continue }
@@ -857,6 +880,7 @@ final class EncryptedHistoryStore: ObservableObject {
             let retained = Self.filterMessages(conversation.messages, timer: chatTimer, now: now)
             guard !retained.isEmpty else { continue }
 
+            let isBoundedFull = retained.count == conversation.messages.count && retained.count <= Self.maxMessagesPerConversation
             let bounded = retained.count > Self.maxMessagesPerConversation
                 ? Array(retained.suffix(Self.maxMessagesPerConversation))
                 : retained
@@ -865,8 +889,21 @@ final class EncryptedHistoryStore: ObservableObject {
             // on the live reference-typed `BitchatMessage` instances.
             var detached: [BitchatMessage] = []
             detached.reserveCapacity(bounded.count)
+            let scopedThreadID = ScopedReadReceipt.threadID(for: peerID)
+            let recordPlain = trackPlainReadIDs && scopedThreadID == nil
+            let recordScoped = trackScopedReadIDs && scopedThreadID != nil
+            var scopedThreadMessageIDs: Set<String>? = recordScoped ? Set<String>(minimumCapacity: bounded.count) : nil
+
             for message in bounded {
-                persistedMessageIDs.insert(message.id)
+                if trackPendingHandoffIDs {
+                    persistedMessageIDs.insert(message.id)
+                }
+                if recordPlain {
+                    plainThreadIDs.insert(message.id)
+                }
+                if recordScoped {
+                    scopedThreadMessageIDs?.insert(message.id)
+                }
                 detached.append(
                     BitchatMessage(
                         id: message.id,
@@ -885,12 +922,22 @@ final class EncryptedHistoryStore: ObservableObject {
                 )
             }
             messagesByPeerID[rawPeerID] = detached
+            if let scopedThreadID, let scopedThreadMessageIDs {
+                persistedIDsByThreadID[scopedThreadID] = scopedThreadMessageIDs
+            }
 
             if conversation.isUnread {
                 unreadPeerIDs.append(rawPeerID)
-                if let firstUnreadID = conversation.firstUnreadMessageID,
-                   persistedMessageIDs.contains(firstUnreadID) {
-                    firstUnreadMessageIDByPeerID[rawPeerID] = firstUnreadID
+                if let firstUnreadID = conversation.firstUnreadMessageID {
+                    let hasFirstUnread: Bool
+                    if isBoundedFull {
+                        hasFirstUnread = conversation.containsMessage(withID: firstUnreadID)
+                    } else {
+                        hasFirstUnread = bounded.contains { $0.id == firstUnreadID }
+                    }
+                    if hasFirstUnread {
+                        firstUnreadMessageIDByPeerID[rawPeerID] = firstUnreadID
+                    }
                 }
             }
             if let nostrKey = nostrKeyMapping[peerID] {
@@ -909,19 +956,17 @@ final class EncryptedHistoryStore: ObservableObject {
         // Only seal read-receipt IDs for retained non-ephemeral messages so
         // RAM-only or disappeared chats never leak message IDs onto disk.
         // Plain records belong to mesh and Noise-key threads only.
-        let plainThreadIDs = ScopedReadReceipt.plainThreadMessageIDs(messagesByPeerID)
-        let retainedReadReceipts = sentReadReceipts.intersection(plainThreadIDs).sorted()
-        let retainedWithheldReceipts = withheldReadReceipts.intersection(plainThreadIDs).sorted()
+        let retainedReadReceipts = sentReadReceipts.isEmpty ? [] : sentReadReceipts.intersection(plainThreadIDs).sorted()
+        let retainedWithheldReceipts = withheldReadReceipts.isEmpty ? [] : withheldReadReceipts.intersection(plainThreadIDs).sorted()
         // Thread records are kept only while their own thread is saved
         // with the message.
-        let persistedIDsByThreadID = messagesByPeerID.mapValues { Set($0.map(\.id)) }
-        let retainedScopedReceipts = ScopedReadReceipt.sorted(ScopedReadReceipt.retained(
+        let retainedScopedReceipts = scopedReadReceipts.isEmpty ? [] : ScopedReadReceipt.sorted(ScopedReadReceipt.retained(
             Array(scopedReadReceipts), messageIDsByThreadID: persistedIDsByThreadID
         ))
-        let retainedScopedWithheld = ScopedReadReceipt.sorted(ScopedReadReceipt.retained(
+        let retainedScopedWithheld = scopedWithheldReadReceipts.isEmpty ? [] : ScopedReadReceipt.sorted(ScopedReadReceipt.retained(
             Array(scopedWithheldReadReceipts), messageIDsByThreadID: persistedIDsByThreadID
         ))
-        let retainedPendingPushHandoffAcks = Array(
+        let retainedPendingPushHandoffAcks = pendingPushHandoffAckIDs.isEmpty ? [] : Array(
             pendingPushHandoffAckIDs.intersection(persistedMessageIDs).sorted()
                 .suffix(Self.maxPendingPushHandoffAckIDs)
         )
@@ -990,6 +1035,7 @@ final class EncryptedHistoryStore: ObservableObject {
         loadUnavailable = false
         cachedKey = nil
         timers.removeAll()
+        activePositiveTimerCount = 0
         deletedMessageIDs.removeAll()
         deletedMessageIDSet.removeAll()
         deletedThreadMessages.removeAll()
@@ -1291,6 +1337,11 @@ final class EncryptedHistoryStore: ObservableObject {
             let peerID = PeerID(str: rawPeerID)
             let previous = timers[peerID] ?? .off
             let next = previous == .off ? timer : DisappearingTimer.stricter(previous, timer)
+            let wasPositive = Self.isPositiveDuration(previous)
+            let isPositive = Self.isPositiveDuration(next)
+            if wasPositive != isPositive {
+                activePositiveTimerCount += isPositive ? 1 : -1
+            }
             timers[peerID] = next
             if next == .ephemeral && previous != .ephemeral {
                 introducedEphemeral = true
@@ -1319,7 +1370,7 @@ final class EncryptedHistoryStore: ObservableObject {
         if snapshot.isEmpty {
             fileStore.removeOffMain(shouldExecute: shouldExecute)
             if synchronous {
-                AppSupportFileStore.drainPendingWrites()
+                fileStore.drainPendingWrites()
             }
             return
         }
@@ -1334,7 +1385,7 @@ final class EncryptedHistoryStore: ObservableObject {
         }
         let store = fileStore
         // Move multi-MB JSONEncoder().encode + ChaChaPoly.seal completely off @MainActor.
-        AppSupportFileStore.performOffMain { [weak self] in
+        fileStore.performOffMain { [weak self] in
             guard shouldExecute() else { return }
             do {
                 var plaintext = try JSONEncoder().encode(snapshot)
@@ -1358,7 +1409,7 @@ final class EncryptedHistoryStore: ObservableObject {
             }
         }
         if synchronous {
-            AppSupportFileStore.drainPendingWrites()
+            fileStore.drainPendingWrites()
         }
     }
 

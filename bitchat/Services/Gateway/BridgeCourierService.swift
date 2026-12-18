@@ -190,6 +190,7 @@ final class BridgeCourierService: ObservableObject {
 
     private var dedupPersistScheduled = false
     private var dedupPersistTask: Task<Void, Never>?
+    private nonisolated(unsafe) var lifecycleObservers: [NSObjectProtocol] = []
 
     init(now: @escaping () -> Date = Date.init, dedupStore: BridgeDropDedupStore? = nil) {
         self.now = now
@@ -216,9 +217,16 @@ final class BridgeCourierService: ObservableObject {
         let flushNotifications = [NSApplication.willTerminateNotification]
         #endif
         for name in flushNotifications {
-            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            let observer = NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.flushDedupSnapshot() }
             }
+            lifecycleObservers.append(observer)
+        }
+    }
+
+    deinit {
+        for observer in lifecycleObservers {
+            NotificationCenter.default.removeObserver(observer)
         }
     }
 

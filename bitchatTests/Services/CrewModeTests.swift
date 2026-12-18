@@ -185,6 +185,15 @@ struct CrewModeTests {
             content: content
         )
         let sig = try alice.signingKey.signature(for: msgSigContent)
+        let msgSigContentV2 = GroupCrypto.messageSigningContentV2(
+            groupID: groupID,
+            epoch: epoch,
+            messageID: messageID,
+            senderNickname: "Alice",
+            timestampMs: timestampMs,
+            content: content
+        )
+        let sigV2 = try alice.signingKey.signature(for: msgSigContentV2)
         func putTLV(_ type: UInt8, _ value: Data, into out: inout Data) {
             out.append(type)
             let len = UInt16(value.count)
@@ -200,6 +209,7 @@ struct CrewModeTests {
         putTLV(0x04, withUnsafeBytes(of: &tsBE) { Data($0) }, into: &inner)
         putTLV(0x05, Data(content.utf8), into: &inner)
         putTLV(0x06, sig, into: &inner)
+        putTLV(0x0D, sigV2, into: &inner)
         putTLV(0x0B, Data(count: 256), into: &inner)
         putTLV(0x0C, Data(repeating: 0xAA, count: 64), into: &inner)
 

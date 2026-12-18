@@ -128,8 +128,9 @@ extension BLEService {
                 }
                 let peerID = request.peerID
                 guard self.isPeerReachable(peerID) else {
-                    self.noteNoiseSessionCleared(for: peerID)
                     service.cancelHandshakeRecovery(request)
+                    service.clearSession(for: peerID)
+                    self.noteNoiseSessionCleared(for: peerID)
                     return
                 }
 
