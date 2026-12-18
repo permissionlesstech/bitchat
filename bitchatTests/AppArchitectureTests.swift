@@ -554,12 +554,25 @@ struct AppArchitectureTests {
             chromeModel.presentAppInfo()
             chromeModel.presentNotices()
             chromeModel.showFingerprint(for: PeerID(str: "peer-3"))
+            let tokenBeforePanic = chromeModel.panicResetToken
+            var didClearRootImagePreview = false
+            var didClearRootModals = false
 
+            ContentView.prepareForPanic(
+                voiceRecordingVM: nil,
+                draftModel: nil,
+                leaveSystemPTTChannel: {},
+                clearImagePreview: { didClearRootImagePreview = true },
+                clearRootModals: { didClearRootModals = true }
+            )
             chromeModel.panicClearAllData()
 
             #expect(!chromeModel.isAppInfoPresented)
             #expect(!chromeModel.isNoticesSheetPresented)
             #expect(chromeModel.showingFingerprintFor == nil)
+            #expect(chromeModel.panicResetToken == tokenBeforePanic &+ 1)
+            #expect(didClearRootImagePreview)
+            #expect(didClearRootModals)
         }
     }
 
