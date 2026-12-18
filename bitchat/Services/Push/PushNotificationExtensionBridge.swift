@@ -159,6 +159,13 @@ struct PushAuthenticatedHandoff: Codable, Equatable, Sendable {
         self.isLegacyV2 = isLegacyV2
         self.isGroupMessage = isGroupMessage
     }
+
+    var preferredMessageID: String? {
+        if isBitChatEmbedded == true {
+            return embeddedMessageID?.nilIfEmpty ?? rumorID?.nilIfEmpty
+        }
+        return rumorID?.nilIfEmpty
+    }
 }
 
 /// Bridges minimal decryption material and display preferences between the main app

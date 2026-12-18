@@ -154,16 +154,15 @@ final class AppRouteCoordinator {
             let targetPeerID = chatViewModel.accountDMConversationKey(
                 for: senderHex, fallback: PeerID(str: handoff.peerID)
             )
-            let resolvedPeerID = ingestPushAuthenticatedHandoff(
+            let ingested = ingestPushAuthenticatedHandoff(
                 handoff,
                 currentIdentity: identity,
                 targetPeerID: targetPeerID,
                 markAsRead: false
-            ) ?? targetPeerID
+            )
+            let resolvedPeerID = ingested?.peerID ?? targetPeerID
             chatViewModel.startPrivateChat(with: resolvedPeerID)
-            let nonEmptyEmbeddedID = handoff.embeddedMessageID.flatMap { $0.isEmpty ? nil : $0 }
-            let nonEmptyRumorID = handoff.rumorID.flatMap { $0.isEmpty ? nil : $0 }
-            if let msgID = nonEmptyEmbeddedID ?? nonEmptyRumorID,
+            if let msgID = ingested?.messageID ?? handoff.preferredMessageID,
                !chatViewModel.hasHandledRead(msgID, in: resolvedPeerID) {
                 conversations.recordSessionUnreadAnchor(msgID, for: .directPeer(resolvedPeerID))
             }
@@ -287,19 +286,17 @@ final class AppRouteCoordinator {
         currentIdentity: NostrIdentity,
         targetPeerID: PeerID,
         markAsRead: Bool
-    ) -> PeerID? {
+    ) -> (peerID: PeerID, messageID: String?)? {
         guard handoff.isGroupMessage != true else { return nil }
         let senderHex = handoff.senderPubkeyHex.lowercased()
         chatViewModel.registerNostrKeyMapping(senderHex, for: targetPeerID)
         guard let content = handoff.decryptedContent, !content.isEmpty else {
-            return targetPeerID
+            return (targetPeerID, handoff.preferredMessageID)
         }
         let createdAt = handoff.rumorTimestamp.map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? Date()
+        let messageID = handoff.preferredMessageID ?? UUID().uuidString
         if handoff.isBitChatEmbedded == true {
-            let messageID = handoff.embeddedMessageID.flatMap { $0.isEmpty ? nil : $0 }
-                ?? handoff.rumorID.flatMap { $0.isEmpty ? nil : $0 }
-                ?? UUID().uuidString
-            return chatViewModel.ingestPushDecryptedBitChatMessage(
+            let resolvedPeerID = chatViewModel.ingestPushDecryptedBitChatMessage(
                 messageID: messageID,
                 content: content,
                 senderPubkeyHex: senderHex,
@@ -308,10 +305,10 @@ final class AppRouteCoordinator {
                 isLegacyV2: handoff.isLegacyV2 ?? true,
                 markAsRead: markAsRead
             )
+            return (resolvedPeerID, messageID)
         } else {
-            let rumorID = handoff.rumorID.flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
             chatViewModel.ingestPushDecryptedStandardNIP17Message(
-                messageID: rumorID,
+                messageID: messageID,
                 content: content,
                 senderPubkeyHex: senderHex,
                 peerID: targetPeerID,
@@ -319,7 +316,7 @@ final class AppRouteCoordinator {
                 timestamp: createdAt,
                 markAsRead: markAsRead
             )
-            return targetPeerID
+            return (targetPeerID, messageID)
         }
     }
 
