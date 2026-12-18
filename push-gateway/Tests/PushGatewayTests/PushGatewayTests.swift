@@ -1786,7 +1786,7 @@ struct PushGatewayTests {
             silentOnly: false,
             eventID: String(repeating: "a", count: 64),
             giftWrapPubkey: String(repeating: "b", count: 64),
-            giftWrapCiphertext: controlCiphertext
+            giftWrapCiphertext: .inline(controlCiphertext)
         )
         #expect(result == .delivered)
         let body = try #require(capturedBodies.snapshot.first)
@@ -2510,6 +2510,62 @@ struct PushGatewayTests {
 
     // MARK: - Audit Regression Tests (H6, H7, H8, H9, M20, M21)
 
+    @Test("APNSClient sends gw_oversized and no gw for an oversized gift wrap")
+    func apnsMarksOversizedGiftWrapWithoutCiphertext() async throws {
+        let p256 = P256.Signing.PrivateKey()
+        let capturedBodies = LockedList<Data>()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                capturedBodies.append(req.httpBody ?? Data())
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(), resp)
+            }
+        )
+
+        func send(_ ciphertext: GiftWrapCiphertext) async throws -> [String: Any] {
+            let result = try await apns.sendWakeup(
+                deviceToken: "deadbeef01020304",
+                bundleID: "chat.bitchat",
+                sandbox: false,
+                silentOnly: false,
+                eventID: String(repeating: "1", count: 64),
+                giftWrapPubkey: String(repeating: "2", count: 64),
+                giftWrapCiphertext: ciphertext
+            )
+            #expect(result == .delivered)
+            let body = try #require(capturedBodies.snapshot.last)
+            #expect(body.count <= APNSClient.maxAPNSBodyBytes)
+            return try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        }
+
+        // The caller states that the ciphertext does not fit. No stand-in string is needed.
+        let marked = try await send(.oversized)
+        #expect(marked["gw"] == nil)
+        #expect(marked["gw_oversized"] as? Bool == true)
+        let markedAps = try #require(marked["aps"] as? [String: Any])
+        #expect(markedAps["interruption-level"] == nil)
+        #expect(markedAps["content-available"] as? Int == 1)
+
+        // An inline ciphertext over the limit gives the same push. Compare as JSON with
+        // sorted keys: NSDictionary equality differs between Darwin and Linux Foundation.
+        func canonical(_ json: [String: Any]) throws -> Data {
+            try JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])
+        }
+        let tooLong = try await send(.inline(String(repeating: "A", count: APNSClient.maxAPNSBodyBytes + 1)))
+        #expect(try canonical(tooLong) == canonical(marked))
+
+        // An empty inline ciphertext is no gift wrap at all.
+        let empty = try await send(.inline(""))
+        #expect(empty["gw"] == nil)
+        #expect(empty["gw_oversized"] == nil)
+    }
+
     @Test("H6 + H7: APNSClient inlines 3.4KB gift wraps inside 4KB envelope and RelayWatcher handles >16KiB frames")
     func apnsInlinesLargeSub4KBGiftWrapsAndRelayWatcherHandles64KiBFrames() async throws {
         let p256 = P256.Signing.PrivateKey()
@@ -2537,7 +2593,7 @@ struct PushGatewayTests {
             silentOnly: false,
             eventID: String(repeating: "1", count: 64),
             giftWrapPubkey: String(repeating: "2", count: 64),
-            giftWrapCiphertext: mediumCiphertext
+            giftWrapCiphertext: .inline(mediumCiphertext)
         )
         #expect(res1 == .delivered)
         let body1 = try #require(capturedBodies.snapshot.first)
