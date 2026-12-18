@@ -1,6 +1,6 @@
 # bitchat Privacy Assessment
 
-Last reviewed: November 2026
+Last reviewed: December 2026
 
 ## Scope
 
@@ -42,7 +42,7 @@ Ingress validates announce structure, sender binding, signatures, payload sizes,
 
 - Direct mesh sessions use Noise XX with X25519, ChaCha20-Poly1305, and SHA-256.
 - In Everyday Mode (fresh 2.0 default), private direct-message and private-group timelines persist in `EncryptedHistoryStore` (`private-chats.sealed`), sealed with ChaCha20-Poly1305 under a device-only keychain key, with per-conversation disappearing timers (24h, 7d, or RAM-only ephemeral). Verified 1:1 Nostr DM routes learned over authenticated Noise sessions (`NoisePayloadType.nostrRouteExchange`, `0x22`, gated on bilateral 1:1 DM or mutual-favorite consent; inbound routes additionally require local DM initiation or `isFavorite` and reject blocked peers/pubkeys) persist in `NostrPeerRouteStore` (`nostr/peer_routes.sealed`, bounded to 256 routes, ChaCha20-Poly1305 under device-only keychain key `nostrPeerRoutesEncryptionKey`) only while `PrivacyModeSettings.persistPrivateHistory` is true. Turning off history persistence deletes `peer_routes.sealed` and its keychain key while keeping active routes in RAM; Stealth Mode hard-disables `nostrRouteExchange` (outbound and inbound), wipes `NostrPeerRouteStore` (RAM and disk), and deletes `private-chats.sealed`; 1.x upgrades preserve RAM-only behavior until the user chooses Everyday Mode. Public mesh and geohash timelines are never stored in `EncryptedHistoryStore`.
-- Undelivered outgoing private messages remain in a bounded, ChaChaPoly-sealed outbox for at most 24 hours. Its key is stored in the keychain.
+- Undelivered outgoing private messages remain in a bounded, ChaChaPoly-sealed outbox for at most 24 hours. Its key is stored in the keychain. Pending hybrid Nostr group deliveries (`GroupOutboxStore`, `group_outbox.sealed`) follow the same 24-hour cap in Everyday Mode when local history is enabled, and switch to RAM-only in Stealth Mode or when local history is disabled—removing `group_outbox.sealed` and deleting `groupOutboxEncryptionKey` (or recording `keyScrubPending` to retry when protected data becomes available or on a later write if keychain deletion is temporarily unavailable).
 - Physical couriers store opaque Noise-sealed envelopes, not plaintext. Deposits have trust-tier quotas, per-depositor caps, a global cap, and at most a 24-hour lifetime.
 - Spray-and-wait copies are bounded and progress cannot be replenished by replaying a deposit.
 - Delivery status advances only after real transport admission or explicit relay acceptance; late failure cannot downgrade a delivered/read message.
@@ -54,7 +54,7 @@ Residual risk: private-message metadata such as timing, radio adjacency, ciphert
 
 - Recent signed public mesh messages are archived in Application Support for up to 6 hours so gossip sync survives a relaunch and can cross mesh partitions.
 - Signed public board posts and tombstones persist until author-selected expiry, at most seven days. Stores are bounded by global and per-author quotas.
-- Group metadata (name, roster, creator, epoch) persists as protected JSON; group keys live in the keychain until leave/removal/wipe.
+- In Everyday Mode with local history enabled, group metadata (name, roster, co-admins, creator, epoch, verified member bindings) persists in Application Support sealed with ChaCha20-Poly1305 under `groupStoreEncryptionKey`, and per-group symmetric keys (`groupKey-*`) live in the keychain until leave/removal/wipe; Stealth Mode or disabling local history keeps `GroupStore` in RAM only, securely deletes the sealed file, and scrubs `groupStoreEncryptionKey` and every `groupKey-*` keychain entry (recording `keyScrubPending` and retrying on protected-data availability or a later store write if the keychain is locked or refuses deletion at that moment).
 - Voice notes and images are stored in Application Support. Incoming media has a 100 MB oldest-first quota, and all managed media — incoming and outgoing — is additionally bounded by age: a launch-time sweep deletes anything older than seven days. In-flight live captures and files reserved by a delivery or deletion in progress are exempt regardless of age. Panic wipe invalidates detached preparation work, cancels active transfers, closes live capture files, and removes the managed media tree before returning.
 
 Public archives contain content already intended for public mesh/board distribution, but a seized unlocked device can reveal it. Group metadata and media can reveal relationships or content even when the in-memory chat timeline has gone away.
