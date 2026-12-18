@@ -581,8 +581,14 @@ final class MessageRouter {
         favorites.cancel(for: peerID)
     }
 
-    func clearPendingFavoriteNotifications() {
-        favorites.removeAll()
+    func reconcilePendingFavoriteNotifications(
+        isFavoriteForNoiseKey: (Data) -> Bool,
+        isFavoriteForShortPeerID: (PeerID) -> Bool
+    ) {
+        favorites.reconcileWithCurrentFavorites(
+            isFavoriteForNoiseKey: isFavoriteForNoiseKey,
+            isFavoriteForShortPeerID: isFavoriteForShortPeerID
+        )
     }
 
     func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {

@@ -389,7 +389,6 @@ final class PrivateConversationModel {
     }
 
     func reloadIdentityAfterRestore(previousNostrIdentity: NostrIdentity? = nil) {
-        chatViewModel.messageRouter.clearPendingFavoriteNotifications()
         chatViewModel.nostrCoordinator.inbound.invalidateInFlightDecrypts()
         NostrProtocol.clearCachedSharedKeys()
 
@@ -421,6 +420,16 @@ final class PrivateConversationModel {
             chatViewModel.verificationCoordinator.resetForPanic()
             PTTSettings.clearChatAutoListenPolicies()
             settingsRevision &+= 1
+        } else {
+            let favoritesService = self.favoritesService
+            chatViewModel.messageRouter.reconcilePendingFavoriteNotifications(
+                isFavoriteForNoiseKey: { noiseKey in
+                    favoritesService.getFavoriteStatus(for: noiseKey)?.isFavorite == true
+                },
+                isFavoriteForShortPeerID: { shortPeerID in
+                    favoritesService.getFavoriteStatus(forPeerID: shortPeerID)?.isFavorite == true
+                }
+            )
         }
         chatViewModel.invalidateCachedGeohashIdentity()
         if let ble = chatViewModel.meshService as? BLEService {

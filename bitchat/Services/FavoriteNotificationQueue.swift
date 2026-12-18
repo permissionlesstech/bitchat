@@ -193,3 +193,34 @@ final class FavoriteNotificationQueue {
         }
     }
 }
+
+extension FavoriteNotificationQueue {
+    /// Reconciles queued offline toggles after a same-identity backup restore:
+    /// drops any entry from a different Nostr sender or whose desired state now
+    /// contradicts the restored `FavoritesPersistenceService` snapshot.
+    func reconcileWithCurrentFavorites(
+        isFavoriteForNoiseKey: (Data) -> Bool,
+        isFavoriteForShortPeerID: (PeerID) -> Bool
+    ) {
+        guard !pending.isEmpty else { return }
+        let currentSender = routes.nostrTransport?.currentFavoriteNotificationSenderPubkeyHex()
+        for (storedPeerID, entry) in Array(pending) {
+            if routes.nostrTransport != nil,
+               let currentSender,
+               entry.senderNostrPubkeyHex != currentSender {
+                cancel(for: storedPeerID)
+                continue
+            }
+            let isCurrentlyFavorite: Bool
+            if let noiseKey = storedPeerID.noiseKey,
+               noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+                isCurrentlyFavorite = isFavoriteForNoiseKey(noiseKey)
+            } else {
+                isCurrentlyFavorite = isFavoriteForShortPeerID(storedPeerID.toShort())
+            }
+            if entry.isFavorite != isCurrentlyFavorite {
+                cancel(for: storedPeerID)
+            }
+        }
+    }
+}
