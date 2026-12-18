@@ -6,6 +6,7 @@
 //
 
 import BitSecp256k1
+import CryptoKit
 import Foundation
 import Testing
 @testable import bitchat
@@ -287,5 +288,139 @@ struct NIP44v2Tests {
             recipientIdentity: own
         )
         #expect(decryptedUntagged.selfCopyPeerWireMode == nil)
+    }
+
+    @Test func decryptUTF8DataMatchesDecryptAcrossBoundariesAndErrors() throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let convKey = try NIP44v2.conversationKey(
+            privateKey: sender.privateKey,
+            peerXOnlyPublicKey: recipient.publicKey
+        )
+
+        let payloads = [
+            "a",
+            String(repeating: "x", count: 32),
+            String(repeating: "y", count: 33),
+            String(repeating: "z", count: 256),
+            String(repeating: "w", count: 257),
+            "multi-byte UTF-8: 🌐🚀✨ café naïve"
+        ]
+        for body in payloads {
+            let encrypted = try NIP44v2.encrypt(plaintext: body, conversationKey: convKey)
+            let decodedText = try NIP44v2.decrypt(payload: encrypted, conversationKey: convKey)
+            let decodedData = try NIP44v2.decryptUTF8Data(payload: encrypted, conversationKey: convKey)
+            #expect(decodedText == body)
+            #expect(decodedData == Data(body.utf8))
+        }
+
+        // Tampered MAC and unsupported version
+        let sample = try NIP44v2.encrypt(plaintext: "boundary-error-check", conversationKey: convKey)
+        var raw = try #require(Data(base64Encoded: sample))
+        var badMAC = raw
+        badMAC[badMAC.count - 1] ^= 0x80
+        #expect(throws: NIP44v2.Error.invalidMAC) {
+            _ = try NIP44v2.decryptUTF8Data(payload: badMAC.base64EncodedString(), conversationKey: convKey)
+        }
+        raw[0] = 0x03
+        #expect(throws: NIP44v2.Error.unsupportedVersion(0x03)) {
+            _ = try NIP44v2.decryptUTF8Data(payload: raw.base64EncodedString(), conversationKey: convKey)
+        }
+    }
+
+    @Test func decryptRejectsInvalidUTF8AndNonZeroPaddingInBothModes() throws {
+        let convKey = Data((0..<32).map { UInt8($0 + 1) })
+        let nonce = Data(repeating: 0x22, count: 32)
+        let keys = try NIP44v2.messageKeys(conversationKey: convKey, nonce: nonce)
+
+        func sealRawPadded(_ padded: Data) -> String {
+            let ct = NIP44v2.chacha20XOR(data: padded, key: keys.chachaKey, nonce: keys.chachaNonce, initialCounter: 0)
+            var hmac = HMAC<SHA256>(key: SymmetricKey(data: keys.hmacKey))
+            hmac.update(data: nonce)
+            hmac.update(data: ct)
+            let mac = Data(hmac.finalize())
+            var raw = Data([NIP44v2.version])
+            raw.append(nonce)
+            raw.append(ct)
+            raw.append(mac)
+            return raw.base64EncodedString()
+        }
+
+        // Invalid UTF-8 sequences with valid padding and valid MAC
+        let invalidUTF8Sequences: [[UInt8]] = [
+            [0x80],                   // stray continuation byte
+            [0xC0, 0xAF],             // overlong '/'
+            [0xE2, 0x82],             // truncated 3-byte sequence
+            [0xED, 0xA0, 0x80]        // UTF-16 surrogate half
+        ]
+        for bytes in invalidUTF8Sequences {
+            let padded = try NIP44v2.pad(Data(bytes))
+            let payload = sealRawPadded(padded)
+            #expect(throws: NIP44v2.Error.invalidUTF8) {
+                _ = try NIP44v2.decrypt(payload: payload, conversationKey: convKey)
+            }
+            #expect(throws: NIP44v2.Error.invalidUTF8) {
+                _ = try NIP44v2.decryptUTF8Data(payload: payload, conversationKey: convKey)
+            }
+        }
+
+        // Non-zero trailing padding byte with valid MAC
+        var corruptedPadding = try NIP44v2.pad(Data("ok".utf8))
+        corruptedPadding[corruptedPadding.count - 1] = 0x01
+        let badPadPayload = sealRawPadded(corruptedPadding)
+        #expect(throws: NIP44v2.Error.invalidPadding) {
+            _ = try NIP44v2.decrypt(payload: badPadPayload, conversationKey: convKey)
+        }
+        #expect(throws: NIP44v2.Error.invalidPadding) {
+            _ = try NIP44v2.decryptUTF8Data(payload: badPadPayload, conversationKey: convKey)
+        }
+    }
+
+    @Test func hkdfExpandSHA256MatchesMessageKeysAndHandlesEmptyInfo() throws {
+        let prk = Data((0..<32).map { UInt8($0 &* 3 &+ 7) })
+        let nonce = Data((0..<32).map { UInt8($0 &* 5 &+ 11) })
+        let expanded = NIP44v2.hkdfExpandSHA256(prk: prk, info: nonce, outputByteCount: 76)
+        let keys = try NIP44v2.messageKeys(conversationKey: prk, nonce: nonce)
+        #expect(expanded.count == 76)
+        #expect(keys.chachaKey == Data(expanded[0..<32]))
+        #expect(keys.chachaNonce == Data(expanded[32..<44]))
+        #expect(keys.hmacKey == Data(expanded[44..<76]))
+
+        // Empty info and zero output byte count
+        #expect(NIP44v2.hkdfExpandSHA256(prk: prk, info: Data(), outputByteCount: 0).isEmpty)
+        let emptyInfoOut = NIP44v2.hkdfExpandSHA256(prk: prk, info: Data(), outputByteCount: 40)
+        #expect(emptyInfoOut.count == 40)
+    }
+
+    @Test func nip59OuterTagsRejectMultipleOrWrongRecipientsAndAcceptRelayHint() throws {
+        let recipient = try NostrIdentity.generate()
+        let other = try NostrIdentity.generate()
+        let wrapper = try NostrIdentity.generate()
+
+        let makeWrap: ([[String]]) -> NostrEvent = { tags in
+            NostrEvent(
+                pubkey: wrapper.publicKeyHex,
+                createdAt: Date(),
+                kind: .giftWrap,
+                tags: tags,
+                content: "A" + "g" + String(repeating: "A", count: 130)
+            )
+        }
+
+        // Single p tag with relay hint is accepted
+        #expect(NostrProtocol.isGiftWrapAddressed(
+            makeWrap([["p", recipient.publicKeyHex.uppercased(), "wss://relay.damus.io"]]),
+            to: recipient.publicKeyHex
+        ))
+        // Extra p tag for another recipient is rejected
+        #expect(!NostrProtocol.isGiftWrapAddressed(
+            makeWrap([["p", recipient.publicKeyHex], ["p", other.publicKeyHex]]),
+            to: recipient.publicKeyHex
+        ))
+        // Missing p tag is rejected
+        #expect(!NostrProtocol.isGiftWrapAddressed(
+            makeWrap([["e", recipient.publicKeyHex]]),
+            to: recipient.publicKeyHex
+        ))
     }
 }

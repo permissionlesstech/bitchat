@@ -136,6 +136,29 @@ extension PerformanceBaselineTests {
         reportThroughput("crypto.xchacha20RoundTrip", samples: samples, operations: rounds, unit: "roundtrips")
     }
 
+    func testNIP44v2RoundTrip() throws {
+        let key = Data((0..<32).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ 3) })
+        let nonce = Data((0..<32).map { UInt8(truncatingIfNeeded: $0 &* 11 &+ 5) })
+        let plaintext = String(repeating: "a", count: 256)
+        let rounds = 500
+        var samples: [TimeInterval] = []
+
+        measure {
+            var totalChars = 0
+            let start = Date()
+            for _ in 0..<rounds {
+                if let sealed = try? NIP44v2.encrypt(plaintext: plaintext, conversationKey: key, nonce: nonce),
+                   let opened = try? NIP44v2.decrypt(payload: sealed, conversationKey: key) {
+                    totalChars += opened.count
+                }
+            }
+            samples.append(Date().timeIntervalSince(start))
+            XCTAssertEqual(totalChars, rounds * plaintext.count)
+        }
+
+        reportThroughput("crypto.nip44v2RoundTrip", samples: samples, operations: rounds, unit: "roundtrips")
+    }
+
     func testNoiseCipherAndReplayWindow() throws {
         let key = SymmetricKey(data: Data((0..<32).map { UInt8($0 &+ 1) }))
         let plaintext = Data(repeating: 0xAB, count: 160)

@@ -14,6 +14,24 @@ struct NostrEvent: Codable, Sendable {
     var sig: String?
     
     init(
+        id: String = "",
+        pubkey: String,
+        createdAt: Int,
+        kind: Int,
+        tags: [[String]],
+        content: String,
+        sig: String? = nil
+    ) {
+        self.id = id
+        self.pubkey = pubkey
+        self.created_at = createdAt
+        self.kind = kind
+        self.tags = tags
+        self.content = content
+        self.sig = sig
+    }
+
+    init(
         pubkey: String,
         createdAt: Date,
         kind: NostrProtocol.EventKind,
