@@ -126,6 +126,38 @@ struct MessageFormattingEngineTests {
         #expect(matches.count == 2)
     }
 
+    @Test func scanContentHints_matchesURLPrefixesCaseInsensitively() {
+        let urlInputs = [
+            "www.example.com",
+            "Www.example.com",
+            "WWW.EXAMPLE.COM",
+            "Visit WwW.example.com/docs",
+            "Https://example.com",
+            "HTTP://example.com"
+        ]
+        for content in urlInputs {
+            let hints = MessageFormattingEngine.scanContentHints(in: content)
+            #expect(hints.hasURLs, "Expected URL hint for \(content)")
+            #expect(hints.any)
+        }
+
+        let plainInputs = [
+            "hello world",
+            "What a day",
+            "Www",
+            "WWW",
+            "Www ",
+            "ww.",
+            "HTTP 404 on example.com",
+            "hTtP example.com"
+        ]
+        for content in plainInputs {
+            let hints = MessageFormattingEngine.scanContentHints(in: content)
+            #expect(!hints.hasURLs, "Did not expect URL hint for \(content)")
+            #expect(!hints.any)
+        }
+    }
+
     // MARK: - String Extension Tests
 
     @Test func splitSuffix_withSuffix() {

@@ -95,10 +95,10 @@ enum MessageFormattingEngine {
                     && utf8[i + 2] == UInt8(ascii: "/") {
                     hints.hasURLs = true
                 }
-            case UInt8(ascii: "w"):
+            case UInt8(ascii: "w"), UInt8(ascii: "W"):
                 if !hints.hasURLs && i + 3 < count
-                    && utf8[i + 1] == UInt8(ascii: "w")
-                    && utf8[i + 2] == UInt8(ascii: "w")
+                    && (utf8[i + 1] | 0x20) == UInt8(ascii: "w")
+                    && (utf8[i + 2] | 0x20) == UInt8(ascii: "w")
                     && utf8[i + 3] == UInt8(ascii: ".") {
                     hints.hasURLs = true
                 }
