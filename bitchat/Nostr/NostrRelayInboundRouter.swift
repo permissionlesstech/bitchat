@@ -266,7 +266,6 @@ final class InboundFrameRouter: @unchecked Sendable {
         case duplicate(totalDrops: Int, subscriptionDrops: Int)
     }
 
-    private static let maxBufferedBytesPerRelay = 4 * 1024 * 1024
     private static let maxTrackedDuplicateSubscriptions = 2048
 
     private let lock = NSLock()
@@ -301,11 +300,12 @@ final class InboundFrameRouter: @unchecked Sendable {
     private var nextDuplicateDropGeneration: UInt64 = 0
 
     /// Start a relay's stream + consumer if one does not already exist.
-    /// Returns true when a new pipeline was created. The bounded
-    /// `.bufferingNewest` policy makes a single relay shed its OWN oldest
-    /// frames under a flood, never other relays' frames. Buffered memory per
-    /// relay is bounded (not eliminated) at the frame cap times the per-frame
-    /// byte cap (`maximumMessageSize`) — see TransportConfig.
+    /// Returns true when a new pipeline was created. The bounded queue
+    /// makes a single relay shed its OWN oldest frames under a flood, never
+    /// other relays' frames. Buffered memory per relay is bounded (not
+    /// eliminated) by a frame cap and a byte cap — see
+    /// `TransportConfig.nostrInboundPerRelayBufferCap` and
+    /// `TransportConfig.nostrInboundPerRelayBufferBytes`.
     func startPipeline(
         for relayUrl: String,
         connectionID: ObjectIdentifier,
@@ -317,7 +317,7 @@ final class InboundFrameRouter: @unchecked Sendable {
         if queues[relayUrl] != nil { return false }
         let queue = BoundedRelayFrameQueue(
             maxFrames: TransportConfig.nostrInboundPerRelayBufferCap,
-            maxBytes: Self.maxBufferedBytesPerRelay
+            maxBytes: TransportConfig.nostrInboundPerRelayBufferBytes
         )
         let stream = AsyncStream<InboundFrame> {
             await queue.next()
@@ -342,7 +342,7 @@ final class InboundFrameRouter: @unchecked Sendable {
         if queues[relayUrl] != nil { return false }
         let queue = BoundedRelayFrameQueue(
             maxFrames: TransportConfig.nostrInboundPerRelayBufferCap,
-            maxBytes: Self.maxBufferedBytesPerRelay
+            maxBytes: TransportConfig.nostrInboundPerRelayBufferBytes
         )
         let stream = AsyncStream<[InboundFrame]> {
             let batch = await queue.nextBatch(maxCount: maxBatchSize)
