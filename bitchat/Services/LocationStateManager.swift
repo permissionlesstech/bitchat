@@ -300,6 +300,13 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
             cl.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
             cl.distanceFilter = TransportConfig.locationDistanceFilterLiveMeters
             cl.startUpdatingLocation()
+        } else {
+            // requestLocation() does nothing while updates run, and the
+            // distance filter holds back fixes on a still device. A stop
+            // before the start makes CoreLocation send a new first fix, so
+            // Crew Radar "Update Pin" does not wait for a 10 m move.
+            cl.stopUpdatingLocation()
+            cl.startUpdatingLocation()
         }
         requestOneShotLocation()
     }
