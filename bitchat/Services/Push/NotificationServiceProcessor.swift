@@ -1185,25 +1185,6 @@ enum NotificationServiceProcessor {
         return validCount >= 12
     }
 
-    /// Lowercase hex without `String(format:)` per byte. Gift-wrap decrypt
-    /// and event-id checks do this for every push.
-    static func lowercaseHex(_ bytes: some Sequence<UInt8>) -> String {
-        let source = Array(bytes)
-        if source.isEmpty { return "" }
-        return String(unsafeUninitializedCapacity: source.count &* 2) { buffer in
-            guard let dst = buffer.baseAddress else { return 0 }
-            var out = 0
-            for byte in source {
-                let hi = byte &>> 4
-                let lo = byte & 0x0F
-                dst[out] = hi < 10 ? hi &+ 48 : hi &+ 87
-                dst[out &+ 1] = lo < 10 ? lo &+ 48 : lo &+ 87
-                out &+= 2
-            }
-            return out
-        }
-    }
-
     // MARK: - NIP-17 / NIP-44 v2 Decryption
 
     static func decryptGiftWrap(
@@ -1402,7 +1383,7 @@ enum NotificationServiceProcessor {
         kind: Int,
         tags: [[String]],
         content: String
-    ) -> (idHex: String, digest: Data)? {
+    ) -> (idHex: String, digest: CryptoKit.SHA256.Digest)? {
         let serialized: [Any] = [0, pubkeyHex, createdAt, kind, tags, content]
         guard let jsonData = try? JSONSerialization.data(
             withJSONObject: serialized,
@@ -1410,7 +1391,7 @@ enum NotificationServiceProcessor {
         ) else {
             return nil
         }
-        let digest = Data(CryptoKit.SHA256.hash(data: jsonData))
+        let digest = CryptoKit.SHA256.hash(data: jsonData)
         return (Self.lowercaseHex(digest), digest)
     }
 
@@ -1434,11 +1415,13 @@ enum NotificationServiceProcessor {
               computed.idHex == idHex.lowercased() else {
             return false
         }
-        return BitSecp256k1.verifySchnorr(
-            signature: signatureData,
-            message: [UInt8](computed.digest),
-            xonlyPublicKey: pubkeyData
-        )
+        return computed.digest.withUnsafeBytes { raw in
+            BitSecp256k1.verifySchnorr(
+                signature: signatureData,
+                messageBytes: raw,
+                xonlyPublicKey: pubkeyData
+            )
+        }
     }
 
     private static func validRumorTags(
@@ -1992,6 +1975,35 @@ enum NotificationServiceProcessor {
             return "\(npub.prefix(10))…\(npub.suffix(6))"
         }
         return String(hex.prefix(12))
+    }
+
+    // MARK: - Hex Coding
+
+    /// Lowercase hex without per-byte `String(format:)` or intermediate `[UInt8]` copies.
+    ///
+    /// Kept here instead of calling `BitFoundation`'s `Data.hexEncodedString()` because
+    /// `bitchatNotificationServiceExtension` compiles this file directly and links only
+    /// `BitSecp256k1` (keeping `BitFoundation` and `BitLogger` out of the extension binary,
+    /// even though `Package.swift` compiles this file with `BitFoundation` linked).
+    /// Main-app callers should continue using `Data.hexEncodedString()`.
+    static func lowercaseHex(_ bytes: some ContiguousBytes) -> String {
+        bytes.withUnsafeBytes { raw in
+            let byteCount = raw.count
+            if byteCount == 0 { return "" }
+            return String(unsafeUninitializedCapacity: byteCount * 2) { buffer in
+                guard let dst = buffer.baseAddress else { return 0 }
+                var out = 0
+                for i in 0..<byteCount {
+                    let byte = raw[i]
+                    let hi = byte &>> 4
+                    let lo = byte & 0x0F
+                    dst[out] = hi < 10 ? hi &+ 48 : hi &+ 87
+                    dst[out &+ 1] = lo < 10 ? lo &+ 48 : lo &+ 87
+                    out &+= 2
+                }
+                return out
+            }
+        }
     }
 
     /// One ASCII hex digit. `nil` for anything that is not `0-9`, `a-f`, or `A-F`.
