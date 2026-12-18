@@ -245,24 +245,56 @@ extension ChatViewModel: ChatMediaTransferContext {
     }
 
     func allowsEncryptedMediaDiskCache(for peerID: PeerID) -> Bool {
+        allowsPersistedConversationActivity(
+            for: peerID,
+            allowIsolatedConversations: true
+        ) { $0.duration == 0 }
+    }
+
+    /// True when outbound Nostr DMs to `peerID` (or any linked alias) may
+    /// publish a NIP-17 multi-device self-copy to public relays. Returns false
+    /// in Stealth Mode, global RAM-only mode, while history timers are still
+    /// loading or unavailable, for non-1:1/location-GeoDM threads, and for any
+    /// conversation with a disappearing or RAM-only timer.
+    func allowsMultiDeviceSelfCopies(for peerID: PeerID) -> Bool {
+        allowsPersistedConversationActivity(
+            for: peerID,
+            allowIsolatedConversations: false
+        ) { $0 != .off }
+    }
+
+    func installMultiDeviceSelfCopyPolicy(hasLinkedDevices: @escaping @MainActor () -> Bool) {
+        messageRouter.nostrTransport?.shouldPublishMultiDeviceSelfCopies = { [weak self] peerID in
+            guard let self, hasLinkedDevices() else { return false }
+            return self.allowsMultiDeviceSelfCopies(for: peerID)
+        }
+    }
+
+    private func allowsPersistedConversationActivity(
+        for peerID: PeerID,
+        allowIsolatedConversations: Bool,
+        timerRestricts: (DisappearingTimer) -> Bool
+    ) -> Bool {
         guard PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) else {
             return false
         }
-        // Fails closed while history load is in flight or unavailable, and
-        // short-circuits immediately when `peerID` itself is `.ephemeral`.
-        if encryptedHistoryStore.requiresMemoryOnlyMedia(for: peerID) {
+        // Fail closed while history load is in flight or unavailable, and
+        // short-circuit immediately when `peerID` itself has a restricted timer.
+        if encryptedHistoryStore.isLoadInFlight
+            || encryptedHistoryStore.isLoadUnavailable
+            || timerRestricts(encryptedHistoryStore.timer(for: peerID)) {
             return false
         }
         guard !peerID.isGroup,
               !peerID.isGeoChat,
               !peerID.isBridge else {
-            return true
+            return allowIsolatedConversations
         }
         if peerID.isGeoDM, geoDMGeohashByPeerID[peerID] != nil {
-            return true
+            return allowIsolatedConversations
         }
-        let ephemeralCandidates = encryptedHistoryStore.timers.compactMap { candidate, timer -> PeerID? in
-            guard timer == .ephemeral,
+        let restrictedCandidates = encryptedHistoryStore.timers.compactMap { candidate, timer -> PeerID? in
+            guard timerRestricts(timer),
                   candidate != peerID,
                   !candidate.isGroup,
                   !candidate.isGeoChat,
@@ -274,19 +306,19 @@ extension ChatViewModel: ChatMediaTransferContext {
             }
             return candidate
         }
-        guard !ephemeralCandidates.isEmpty else {
+        guard !restrictedCandidates.isEmpty else {
             return true
         }
         // Fail closed while alias-bearing stores are still loading or incomplete so
-        // an ephemeral timer on a linked alias cannot be missed on cold launch.
+        // a restricted timer on a linked alias cannot be missed on cold launch.
         guard nostrBindingStoresLoaded else {
             return false
         }
         return !privatePrivacyAliases(
             for: peerID,
-            ephemeralCandidates: ephemeralCandidates
+            ephemeralCandidates: restrictedCandidates
         ).contains {
-            encryptedHistoryStore.requiresMemoryOnlyMedia(for: $0)
+            timerRestricts(encryptedHistoryStore.timer(for: $0))
         }
     }
 
@@ -402,7 +434,8 @@ extension ChatViewModel: ChatMediaTransferContext {
         if peerID.prefix == .empty, peerID.isShort {
             if let known = FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: peerID)?.peerNoisePublicKey
                 ?? nostrPeerRouteStore.route(forPeerID: peerID)?.peerNoisePublicKey
-                ?? resolveKnownNoiseKey(forShortPeerID: peerID) {
+                ?? resolveKnownNoiseKey(forShortPeerID: peerID)
+                ?? uniqueNoiseKey(matchingShortPeerID: peerID, in: nostrKeyMapping.keys) {
                 return known
             }
         }
@@ -415,22 +448,28 @@ extension ChatViewModel: ChatMediaTransferContext {
            ) {
             return mappedKey
         }
-        if let ephemeralCandidates, peerID.prefix == .empty, peerID.isShort {
-            let matchingKeys = Set(ephemeralCandidates.compactMap { candidate -> Data? in
-                guard (candidate.prefix == .empty || candidate.prefix == .noise),
-                      candidate.isNoiseKeyHex,
-                      candidate.toShort() == peerID,
-                      let noiseKey = candidate.noiseKey,
-                      noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength else {
-                    return nil
-                }
-                return noiseKey
-            })
-            if matchingKeys.count == 1 {
-                return matchingKeys.first
-            }
+        if let ephemeralCandidates, peerID.prefix == .empty, peerID.isShort,
+           let matchedKey = uniqueNoiseKey(matchingShortPeerID: peerID, in: ephemeralCandidates) {
+            return matchedKey
         }
         return nil
+    }
+
+    private func uniqueNoiseKey(
+        matchingShortPeerID shortPeerID: PeerID,
+        in candidates: some Sequence<PeerID>
+    ) -> Data? {
+        let matchingKeys = Set(candidates.compactMap { candidate -> Data? in
+            guard (candidate.prefix == .empty || candidate.prefix == .noise),
+                  candidate.isNoiseKeyHex,
+                  candidate.toShort() == shortPeerID,
+                  let noiseKey = candidate.noiseKey,
+                  noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength else {
+                return nil
+            }
+            return noiseKey
+        })
+        return matchingKeys.count == 1 ? matchingKeys.first : nil
     }
 
     private func resolvedNostrHexForAccountAlias(

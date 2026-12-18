@@ -160,7 +160,8 @@ final class AppRuntime {
             chatViewModel: self.chatViewModel,
             conversations: conversations,
             locationChannelsModel: self.locationChannelsModel,
-            peerIdentityStore: peerIdentityStore
+            peerIdentityStore: peerIdentityStore,
+            hasLinkedDevicesProvider: dependencies.hasLinkedDevices
         )
         self.verificationModel = VerificationModel(
             chatViewModel: self.chatViewModel,
@@ -368,10 +369,7 @@ final class AppRuntime {
         routes.clearSuppressedExtensionNotifications()
         flushDeferredBackgroundGeoWorkIfNeeded()
         routes.checkForSharedContent()
-        let hasLinked = dependencies.hasLinkedDevices
-        chatViewModel.messageRouter.nostrTransport?.shouldPublishMultiDeviceSelfCopies = {
-            hasLinked()
-        }
+        chatViewModel.installMultiDeviceSelfCopyPolicy(hasLinkedDevices: dependencies.hasLinkedDevices)
         let syncCashu = dependencies.syncPendingCashuWithMints
         let refreshPush = dependencies.refreshPushRegistrationIfNeeded
         Task { await syncCashu() }
