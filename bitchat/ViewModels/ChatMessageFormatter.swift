@@ -930,6 +930,7 @@ private extension ChatMessageFormatter {
     }
 
     func selfMentionContext(for message: BitchatMessage) -> (tokens: Set<String>, cacheTag: String) {
+        guard let viewModel else { return ([], "") }
         let myNickname = viewModel.nickname.normalizedNickname.lowercased()
         guard !myNickname.isEmpty else { return ([], "") }
 
