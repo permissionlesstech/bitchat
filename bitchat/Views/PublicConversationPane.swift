@@ -28,6 +28,7 @@ struct PublicConversationPane: View {
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @Environment(\.appTheme) private var appTheme
     @Environment(\.contentFlexLayout) private var flexLayout
+    @Environment(\.usesVerticalChromeRail) private var usesVerticalChromeRail
     @ThemedPalette private var palette
 
     let header: ContentHeaderView
@@ -44,8 +45,16 @@ struct PublicConversationPane: View {
         privateConversationModel.selectedPeerID == nil && !isShowingPlaceFeed
     }
 
+    /// Nearby (`placeChannel == nil`) renders a frameless `CompactRailTitleHeader`
+    /// when the Duo vertical rail is active, so stack it directly above the
+    /// timeline with `.hideTopScrollEdgeEffect()` like `ChatsInboxView`,
+    /// `PlacesTabView`, and `AppInfoView`.
+    private var usesStackedRailHeader: Bool {
+        usesVerticalChromeRail && placeChannel == nil
+    }
+
     private var glassTopContentInset: CGFloat {
-        appTheme.usesGlassChrome ? viewport.topChromeHeight : 0
+        (appTheme.usesGlassChrome && !usesStackedRailHeader) ? viewport.topChromeHeight : 0
     }
 
     private var glassBottomContentInset: CGFloat {
@@ -89,10 +98,21 @@ struct PublicConversationPane: View {
     }
 
     /// Glass scrolls under floating chrome. Explicit content margins avoid
-    /// double top-insetting the full-bleed timeline on iOS.
+    /// double top-insetting the full-bleed timeline on iOS. Keep `timeline` at
+    /// a single structural node inside `VStack` across vertical-rail transitions
+    /// so enabling or disabling the rail never recreates `UIScrollView` or
+    /// resets the reader's scroll position to `.bottom`.
     private var glassLayout: some View {
-        timeline
-            .overlay(alignment: .top) {
+        VStack(spacing: 0) {
+            if usesStackedRailHeader {
+                roomHeader
+            }
+            timeline
+                .topScrollEdgeEffectHidden(usesStackedRailHeader)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .overlay(alignment: .top) {
+            if !usesStackedRailHeader {
                 roomHeader
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                         if abs(viewport.topChromeHeight - height) > 0.5 {
@@ -100,22 +120,29 @@ struct PublicConversationPane: View {
                         }
                     }
             }
-            .overlay(alignment: .bottom) {
-                if showsComposer {
-                    composer
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                            if abs(viewport.bottomChromeHeight - height) > 0.5 {
-                                viewport.bottomChromeHeight = height
-                            }
-                        }
+        }
+        .overlay(alignment: .bottom) {
+            composerOverlay
+        }
+    }
+
+    @ViewBuilder
+    private var composerOverlay: some View {
+        if showsComposer {
+            composer
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                    if abs(viewport.bottomChromeHeight - height) > 0.5 {
+                        viewport.bottomChromeHeight = height
+                    }
                 }
-            }
+        }
     }
 
     private var stackedLayout: some View {
         VStack(spacing: 0) {
             roomHeader
             timeline
+                .topScrollEdgeEffectHidden(usesStackedRailHeader)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             if showsComposer {
                 composer
@@ -196,5 +223,20 @@ struct PublicConversationPane: View {
         .onChange(of: publicChatModel.timelineRevision) { _, _ in
             search.scheduleRefresh(in: publicChatModel, queryChanged: false)
         }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func topScrollEdgeEffectHidden(_ hidden: Bool) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, macOS 26.0, *) {
+            scrollEdgeEffectHidden(hidden, for: .top)
+        } else {
+            self
+        }
+        #else
+        self
+        #endif
     }
 }

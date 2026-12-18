@@ -69,6 +69,8 @@ struct ContentView: View {
     #if os(iOS)
     @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.usesVerticalChromeRail) private var inheritedUsesVerticalChromeRail
+    @Environment(\.verticalRailLayoutOverride) private var verticalRailLayoutOverride
     @State private var activeVerticalRailLayout: DuoVerticalRailLayout? = nil
     @State private var placeShareRequestToken = 0
     #endif
@@ -88,10 +90,18 @@ struct ContentView: View {
 
     private let shouldPersistSelection: Bool
 
+    #if os(iOS)
+    init(initialTab: AppRootTab? = nil, initialPlaceChannel: GeohashChannel? = nil) {
+        self.shouldPersistSelection = (initialTab == nil)
+        _selectedTab = State(initialValue: initialTab ?? AppRootTab.persisted())
+        _activePlaceChannel = State(initialValue: initialPlaceChannel)
+    }
+    #else
     init(initialTab: AppRootTab? = nil) {
         self.shouldPersistSelection = (initialTab == nil)
         _selectedTab = State(initialValue: initialTab ?? AppRootTab.persisted())
     }
+    #endif
 
     @ThemedPalette private var palette
 
@@ -454,7 +464,7 @@ struct ContentView: View {
                         )
                         : nil
                     let cornerClearance = TopCornerClearance.from(proxy: proxy, isRightToLeft: isRTL)
-                    let railLayout = DuoVerticalRailLayout.resolve(
+                    let resolvedRailLayout = DuoVerticalRailLayout.resolve(
                         preferredEdge: verticalRailEdge,
                         safeArea: proxy.safeAreaInsets,
                         containerWidth: proxy.size.width,
@@ -464,33 +474,28 @@ struct ContentView: View {
                             DuoVerticalRailLayout.statusCornerHeight(in: proxy, edge: $0, isRightToLeft: isRTL)
                         } ?? 0
                     )
+                    let effectiveRailLayout = resolvedRailLayout ?? verticalRailLayoutOverride
+                    let usesVerticalRail = effectiveRailLayout != nil || inheritedUsesVerticalChromeRail
 
                     tabRootView(
                         splitLayout: splitLayout,
                         cornerClearance: cornerClearance
                     )
                     .environment(\.isSplitLayout, splitLayout != nil)
-                    .environment(\.usesWideNavStrip, splitLayout != nil && railLayout == nil)
-                    .environment(\.usesVerticalChromeRail, railLayout != nil)
+                    .environment(\.usesWideNavStrip, splitLayout != nil && !usesVerticalRail)
+                    .environment(\.usesVerticalChromeRail, usesVerticalRail)
                     .environment(\.contentFlexLayout, flexLayout)
                     .environment(\.topCornerClearance, cornerClearance)
+                    .preference(key: VerticalRailLayoutPreferenceKey.self, value: effectiveRailLayout)
                     .onAppear {
                         handleSplitLayoutChange(to: splitLayout != nil)
-                        if activeVerticalRailLayout != railLayout {
-                            activeVerticalRailLayout = railLayout
-                        }
                     }
                     .onChange(of: splitLayout != nil) { _, newSplit in
                         handleSplitLayoutChange(to: newSplit)
                     }
-                    .onChange(of: railLayout) { _, newRail in
-                        if activeVerticalRailLayout != newRail {
-                            activeVerticalRailLayout = newRail
-                        }
-                    }
                 }
 
-                if let rail = activeVerticalRailLayout {
+                if let rail = activeVerticalRailLayout ?? verticalRailLayoutOverride {
                     ContentNavigationRail(
                         layout: rail,
                         selectedTab: selectedTab,
@@ -509,6 +514,11 @@ struct ContentView: View {
                         onOpenWalkieTalkie: { openWalkieTalkie(inSplit: isSplitLayout) },
                         onToggleSearch: togglePublicSearch
                     )
+                }
+            }
+            .onPreferenceChange(VerticalRailLayoutPreferenceKey.self) { newRail in
+                if activeVerticalRailLayout != newRail {
+                    activeVerticalRailLayout = newRail
                 }
             }
         }
@@ -820,6 +830,29 @@ struct ContentView: View {
         draftModel?.resetForPanic()
     }
 }
+
+#if os(iOS)
+private struct VerticalRailLayoutPreferenceKey: PreferenceKey {
+    static let defaultValue: DuoVerticalRailLayout? = nil
+
+    static func reduce(value: inout DuoVerticalRailLayout?, nextValue: () -> DuoVerticalRailLayout?) {
+        value = nextValue() ?? value
+    }
+}
+
+private struct VerticalRailLayoutOverrideEnvironmentKey: EnvironmentKey {
+    static let defaultValue: DuoVerticalRailLayout? = nil
+}
+
+extension EnvironmentValues {
+    /// Allows simulator smoke tests and previews to inject a resolved Duo
+    /// vertical rail layout when `toolbarVerticalEdge` is unavailable.
+    var verticalRailLayoutOverride: DuoVerticalRailLayout? {
+        get { self[VerticalRailLayoutOverrideEnvironmentKey.self] }
+        set { self[VerticalRailLayoutOverrideEnvironmentKey.self] = newValue }
+    }
+}
+#endif
 
 #if os(iOS) && canImport(SwiftUI, _version: 8.0.85)
 @available(iOS 27.1, *)
