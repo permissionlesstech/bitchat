@@ -516,7 +516,6 @@ final class ChatGroupCoordinator {
             Task { @MainActor [weak self] in
                 guard await store.waitForInboundState(),
                       let self,
-                      self.context != nil,
                       self.wipeGeneration == generation else { return }
                 self.handleGroupStatePayload(from: peerID, payload: payload, isInvite: isInvite)
             }

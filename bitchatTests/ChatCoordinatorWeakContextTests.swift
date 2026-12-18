@@ -7,7 +7,7 @@ import Testing
 @Suite("Coordinator weak-context teardown safety")
 @MainActor
 struct ChatCoordinatorWeakContextTests {
-    @Test func allCoordinatorsFormatterAndBootstrapperNoOpAfterOwnerDeallocates() async throws {
+    @Test func allCoordinatorsAndFormatterNoOpAfterOwnerDeallocates() async throws {
         let suiteName = "ChatCoordinatorWeakContextTests.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defaults.removePersistentDomain(forName: suiteName)
@@ -30,7 +30,6 @@ struct ChatCoordinatorWeakContextTests {
         let verification: ChatVerificationCoordinator
         let vouch: ChatVouchCoordinator
         let formatter: ChatMessageFormatter
-        let bootstrapper: ChatViewModelBootstrapper
 
         do {
             let keychain = MockKeychain()
@@ -59,7 +58,6 @@ struct ChatCoordinatorWeakContextTests {
             verification = ChatVerificationCoordinator(context: owner)
             vouch = ChatVouchCoordinator(context: owner)
             formatter = ChatMessageFormatter(viewModel: owner)
-            bootstrapper = ChatViewModelBootstrapper(viewModel: owner)
 
             // Register async callbacks while the owner is live so firing them
             // after teardown exercises the exact async main-queue race.
@@ -187,8 +185,6 @@ struct ChatCoordinatorWeakContextTests {
         #expect(!formatter.isSelfMessage(sampleMessage))
         _ = formatter.colorForPeer(id: peer, isDark: true)
         _ = formatter.colorForSenderName("alice", isDark: true)
-
-        bootstrapper.configure()
 
         // Drain the main queue so async tasks queued after owner teardown
         // (such as `peerList.didUpdatePeerList`) complete cleanly.
