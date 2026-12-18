@@ -2680,22 +2680,69 @@ final class NostrRelayManagerTests: XCTestCase {
     }
 
     func test_resetForPanicWipe_marksConnectedRelaysDisconnected() async {
-        let relayURL = "wss://panic-connected.example"
-        let context = makeContext(permission: .denied)
+        let adHocRelayURL = "wss://panic-connected.example"
+        let standingRelayURL = NostrRelayManager.builtInRelays[0]
+        let context = makeContext(permission: .authorized)
 
-        context.manager.ensureConnections(to: [relayURL])
+        context.manager.connect()
+        context.manager.ensureConnections(to: [adHocRelayURL])
         let connected = await waitUntil {
-            context.manager.isConnected &&
-                context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
+            context.manager.isConnected
+                && context.manager.relays.first(where: { $0.url == standingRelayURL })?.isConnected == true
+                && context.manager.relays.first(where: { $0.url == adHocRelayURL })?.isConnected == true
         }
         XCTAssertTrue(connected)
 
         context.manager.resetForPanicWipe()
 
         XCTAssertFalse(context.manager.isConnected)
-        XCTAssertEqual(context.manager.relays.first(where: { $0.url == relayURL })?.isConnected, false)
-        XCTAssertEqual(context.manager.relays.first(where: { $0.url == relayURL })?.reconnectAttempts, 0)
-        XCTAssertNil(context.manager.relays.first(where: { $0.url == relayURL })?.lastError)
+        XCTAssertNil(
+            context.manager.relays.first(where: { $0.url == adHocRelayURL }),
+            "Ad-hoc session relays must be evicted on panic wipe so restart cannot reconnect to peer DM relays"
+        )
+        let standingRelay = context.manager.relays.first(where: { $0.url == standingRelayURL })
+        XCTAssertNotNil(standingRelay)
+        XCTAssertEqual(standingRelay?.isConnected, false)
+        XCTAssertEqual(standingRelay?.reconnectAttempts, 0)
+        XCTAssertNil(standingRelay?.lastError)
+    }
+
+    func test_resetForPanicWipe_fencesStaleEpochInboundEventAndOKDeliveries() throws {
+        let standingRelayURL = NostrRelayManager.builtInRelays[0]
+        let poolKey = RelayPoolKey(url: standingRelayURL, context: .nostrDM)
+        let context = makeContext(permission: .authorized)
+        let preWipeEpoch = context.manager.inboundRouter.currentResetEpoch()
+        let staleEvent = try makeSignedEvent(content: "verified right before panic wipe")
+
+        context.manager.resetForPanicWipe()
+
+        // Re-registering the static account subscription ID after wipe must not
+        // accept a pre-wipe verified event hopping onto @MainActor from an old epoch.
+        var postWipeDeliveredEvents: [String] = []
+        context.manager.subscribe(
+            filter: makeFilter(),
+            id: "chat-messages",
+            relayUrls: [standingRelayURL],
+            handler: { postWipeDeliveredEvents.append($0.id) }
+        )
+        let postWipeGiftWrapID = "post-wipe-giftwrap-\(UUID().uuidString)"
+        NostrRelayManager.registerPendingGiftWrap(id: postWipeGiftWrapID)
+        defer { _ = NostrRelayManager.removePendingGiftWrap(id: postWipeGiftWrapID) }
+
+        context.manager.deliverVerifiedInboundEvent(
+            subscriptionID: "chat-messages",
+            event: staleEvent,
+            from: poolKey,
+            expectedResetEpoch: preWipeEpoch
+        )
+        context.manager.handleParsedMessage(
+            .ok(eventId: postWipeGiftWrapID, success: false, reason: "blocked"),
+            from: poolKey,
+            expectedResetEpoch: preWipeEpoch
+        )
+
+        XCTAssertTrue(postWipeDeliveredEvents.isEmpty)
+        XCTAssertTrue(NostrRelayManager.pendingGiftWrapIDs.contains(postWipeGiftWrapID))
     }
 
     func test_reconnectBackoff_appliesJitterWithinConfiguredBounds() async {

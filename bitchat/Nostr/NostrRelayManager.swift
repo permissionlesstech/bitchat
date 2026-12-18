@@ -525,12 +525,15 @@ final class NostrRelayManager: ObservableObject {
 
     func ensureRelayInboundPipeline(for poolKey: RelayPoolKey, connectionID: ObjectIdentifier) {
         let pipelineKey = poolKey.pipelineKey
+        let pipelineEpoch = inboundRouter.currentResetEpoch()
         let started = inboundRouter.startBatchedPipeline(for: pipelineKey, connectionID: connectionID) { [weak self] stream in
             Task.detached(priority: .userInitiated) {
                 for await frameBatch in stream {
+                    guard !Task.isCancelled else { break }
                     guard let self else { return }
-                    var verifiedEvents: [(subId: String, event: NostrEvent)] = []
+                    var verifiedEvents: [(subId: String, event: NostrEvent, expectedResetEpoch: UInt64)] = []
                     for frame in frameBatch {
+                        guard !Task.isCancelled else { break }
                         guard let parsed = ParsedInbound(frame.message) else { continue }
                         switch parsed {
                         case .event(let subId, let event):
@@ -569,7 +572,7 @@ final class NostrRelayManager: ObservableObject {
                                 expectedGeneration: subscriptionGeneration
                             ) {
                             case .recorded:
-                                verifiedEvents.append((subId: subId, event: event))
+                                verifiedEvents.append((subId: subId, event: event, expectedResetEpoch: resetEpoch))
                             case .staleSubscription:
                                 continue
                             case .duplicate(let total, let subTotal):
@@ -588,10 +591,16 @@ final class NostrRelayManager: ObservableObject {
                                 verifiedEvents.removeAll(keepingCapacity: true)
                                 await self.deliverVerifiedInboundEvents(batchToDeliver, from: poolKey)
                             }
-                            await self.handleParsedMessage(parsed, from: poolKey)
+                            guard !Task.isCancelled,
+                                  self.inboundRouter.currentResetEpoch() == pipelineEpoch else { break }
+                            await self.handleParsedMessage(
+                                parsed,
+                                from: poolKey,
+                                expectedResetEpoch: pipelineEpoch
+                            )
                         }
                     }
-                    if !verifiedEvents.isEmpty {
+                    if !Task.isCancelled && !verifiedEvents.isEmpty {
                         await self.deliverVerifiedInboundEvents(verifiedEvents, from: poolKey)
                     }
                 }
@@ -814,8 +823,33 @@ final class NostrRelayManager: ObservableObject {
         }
         removeAllConnections()
         teardownAllRelayInboundPipelines(cancelTasks: true)
-        let nonDMKeys = Set(relayIndexByKey.keys.filter { $0.context != .nostrDM })
-        removeRelayPools(in: nonDMKeys)
+
+        // Panic wipe always erases custom operator relays (`NostrRelaySettings.reset()`),
+        // even when `NetworkActivationService.stopForPanic()` runs before settings wipe
+        // or before `DispatchQueue.main` Combine notifications drain before `start()`.
+        var seenBuiltIns = Set<String>()
+        defaultRelays = Self.builtInRelays
+            .compactMap { NostrRelayURL.normalized($0) }
+            .filter { seenBuiltIns.insert($0).inserted }
+        defaultRelaySet = Set(defaultRelays)
+        hasMutualFavorites = dependencies.hasMutualFavorites()
+        hasLocationPermission = dependencies.hasLocationPermission()
+        hasNostrGroups = dependencies.hasNostrGroups()
+        hasFollowedAuthors = dependencies.hasFollowedAuthors()
+        let wasAllowDefaultRelays = allowDefaultRelays
+        allowDefaultRelays = hasMutualFavorites
+            || hasLocationPermission
+            || dependencies.isInLocationChannel()
+            || hasNostrGroups
+            || hasFollowedAuthors
+
+        let keysToRemove = Set(relayIndexByKey.keys.filter { !allowDefaultRelays || !isStandingDefaultPool($0) })
+        removeRelayPools(in: keysToRemove)
+        if allowDefaultRelays {
+            for url in defaultRelays {
+                appendRelayIfMissing(RelayPoolKey(url: url, context: .nostrDM))
+            }
+        }
         markRelaySocketsClosed(resetState: true)
         subscriptions.removeAll()
         pendingSubscriptions.removeAll()
@@ -848,6 +882,9 @@ final class NostrRelayManager: ObservableObject {
         }
 
         updateConnectionStatus()
+        if allowDefaultRelays != wasAllowDefaultRelays {
+            defaultRelayPolicySubject.send(allowDefaultRelays)
+        }
     }
 
     func markRelaySocketsClosed(resetState: Bool) {

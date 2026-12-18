@@ -253,6 +253,7 @@ extension ChatViewModel {
         // decrypt spawned just before the wipe still holds a pre-wipe key and
         // ciphertext; bump the pipeline's wipe generation so its result is
         // dropped at the main-actor delivery hop instead of landing here.
+        nostrCoordinator.subscriptions.resetForPanic()
         nostrCoordinator.inbound.invalidateInFlightDecrypts()
         nostrRelayManager = nil
         geohashNostrTransportStorage = nil
