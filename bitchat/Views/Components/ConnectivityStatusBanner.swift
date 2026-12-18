@@ -74,6 +74,20 @@ enum ConnectivityIssue: Equatable {
         if torBlocked { return .torBlocked }
         return torTransientStatus?.connectivityIssue
     }
+
+    /// Issue for the people sheet's mirrored banner. An open DM that routes
+    /// over Nostr shows its own Tor banner, so the sheet leaves Tor out then
+    /// and a blocked Tor shows once, not twice.
+    static func resolveForPeopleSheet(
+        bluetoothState: CBManagerState,
+        torBlocked: Bool,
+        openChatAvailability: PrivateConversationAvailability?
+    ) -> ConnectivityIssue? {
+        resolve(
+            bluetoothState: bluetoothState,
+            torBlocked: torBlocked && openChatAvailability?.routesOverNostr != true
+        )
+    }
 }
 
 /// Tap behavior associated with a `ConnectivityIssue`.
