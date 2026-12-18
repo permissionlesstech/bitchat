@@ -706,6 +706,16 @@ extension BLEService {
                     completion: completion,
                     finalization: finalization
                 )
+            },
+            mediaWipeGeneration: { [weak self] in
+                self?.incomingFileStore.currentWipeGeneration ?? 0
+            },
+            commitPrivateMediaFileForGeneration: { [weak self] messageID, storedURL, expectedWipeGeneration in
+                self?.incomingFileStore.commitPrivateMediaFile(
+                    messageID: messageID,
+                    storedURL: storedURL,
+                    expectedWipeGeneration: expectedWipeGeneration
+                ) ?? false
             }
         )
     }
