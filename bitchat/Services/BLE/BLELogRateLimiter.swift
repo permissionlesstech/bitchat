@@ -1,10 +1,13 @@
 import Foundation
 
+/// Times come from `ContinuousClock`, not the wall clock, so a backward
+/// wall-clock step (NTP or manual change) cannot suppress logs until wall
+/// time catches up.
 final class BLELogRateLimiter {
     private static let maxTrackedKeys = 256
     private let defaultMinimumInterval: TimeInterval
     private let lock = NSLock()
-    private var lastLogTimeByKey = BoundedCache<String, Date>(capacity: maxTrackedKeys)
+    private var lastLogTimeByKey = BoundedCache<String, ContinuousClock.Instant>(capacity: maxTrackedKeys)
 
     init(defaultMinimumInterval: TimeInterval) {
         self.defaultMinimumInterval = defaultMinimumInterval
@@ -12,13 +15,13 @@ final class BLELogRateLimiter {
 
     func shouldLog(
         key: String,
-        now: Date = Date(),
+        now: ContinuousClock.Instant = ContinuousClock.now,
         minimumInterval: TimeInterval? = nil
     ) -> Bool {
         lock.withLock {
-            let interval = minimumInterval ?? defaultMinimumInterval
+            let interval = Duration.seconds(minimumInterval ?? defaultMinimumInterval)
             if let lastLogTime = lastLogTimeByKey.value(for: key),
-               now.timeIntervalSince(lastLogTime) < interval {
+               lastLogTime.duration(to: now) < interval {
                 return false
             }
             lastLogTimeByKey.set(key, value: now, refreshOrder: true)
