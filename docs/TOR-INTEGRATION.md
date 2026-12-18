@@ -13,7 +13,7 @@ Tor is provided by **Arti, in-process**, vendored as a Swift package under `loca
   - `isStarting` and `bootstrapProgress` describe an attempt in flight.
   - `bootstrapDidStall` becomes true when an attempt spends its whole 75-second deadline without completing, and posts `.TorBootstrapDidStall`. This is the state a network that blocks Tor produces, and it is deliberately distinct from `isStarting`: without it the UI says "starting tor…" indefinitely. It is cleared on each new start or restart.
   - Interface transitions (e.g. Wi-Fi ↔ Cellular) and macOS system wake trigger `handleNetworkPathChange(interfaceChanged:)` / `restartArti()` via `NetworkActivationService` and `AppRuntime` so stalled circuits recover cleanly without duplicate `NWPathMonitor` instances.
-- **`TorURLSession`** — lazily creates an ephemeral `URLSession` with the SOCKS5 proxy configured when Tor is on, and an unproxied ephemeral session only if Tor is explicitly turned off. `setProxyMode(useTor:)` is driven by `NetworkActivationService`.
+- **`TorURLSession`** — lazily creates per-context ephemeral `URLSession` instances configured with `ProxyConfiguration(socksv5Proxy:)` (`allowFailover = false`) and distinct RFC 1929 SOCKS5 isolation credentials when Tor is on, and a single unproxied ephemeral session only if Tor is explicitly turned off. Every session, Tor or direct, sends the same fixed `User-Agent: bitchat` and `Accept-Language: en-US,en;q=0.9`, so these headers do not carry the app build, the OS version, or the device locale. `setProxyMode(useTor:)` is driven by `NetworkActivationService`, and `rebuild()` rotates the isolation epoch nonce and invalidates cached sessions on Tor restarts, proxy-mode changes, and panic wipes.
 - **`NetworkActivationService`** — decides whether Tor and Nostr networking may run at all. Tor starts when the activation policy permits it *and* the Tor preference is on. `persistedTorPreference(in:)` is a `nonisolated` read of that preference for callers off the main actor.
 
 ## Complete outbound network inventory
@@ -29,6 +29,15 @@ Every app-initiated HTTP/WebSocket call site routes through `TorURLSession`:
 Non-`URLSession` OS-level network surfaces:
 - **Apple Maps reverse geocoding (`CLGeocoder` in `LocationStateManager`)** — resolves human-readable place names for GPS/bookmarked geohashes. **Suppressed in Stealth Mode** so coordinates never leave the device via Apple clearnet services.
 - **Apple Push Notification service (APNs)** — OS-managed push wakeup delivery when opted in; disabled in Stealth Mode.
+
+## Stream isolation contexts
+
+`arti-bitchat/src/socks.rs` maps RFC 1929 SOCKS5 `username`/`password` credentials onto Arti `StreamPrefs::set_isolation(...)` tokens, and `NostrRelayManager` keys WebSocket pools, subscriptions, and send queues by `(relayURL, TorURLSession.IsolationContext)` so separate personas and subsystems never share a WebSocket or Tor exit circuit:
+
+- **`.nostrDM` (`nostr-dm`)** — standing pool for account 1:1 DMs, Nostr group envelopes, linked-device NIP-17 self-copies, and active-account `DELIVERED` / `READ` receipts (which still use recipient-less envelopes to withhold the 8-byte BLE mesh `senderPeerID` while reusing warm `.nostrDM` sockets, including during silent-push wakes).
+- **`.nostrGeo(<token>)` (`nostr-geo:<token>`)** — per-geohash location channels, derived-identity geohash DMs/receipts, and mesh-bridge rendezvous cells (`bridge-<cell>`). `TorURLSession` bounds idle `.nostrGeo` sessions with an 8-entry LRU while pinning contexts with live subscriptions, and `NostrRelayManager` closes idle non-standing pools after 30 seconds.
+- **`.nostrCourier` (`nostr-courier`)** — throwaway bridge courier drop subscriptions and publications.
+- **`.directory`, `.blossom`, `.cashu`, `.push`** — dedicated circuits for the geo-relay CSV directory, Blossom media transfers, Cashu mint requests, and opt-in push gateway registration.
 
 ## The Tor preference is user-visible
 
@@ -60,7 +69,6 @@ Private messages target the built-in relay set plus any relays added by hand (`N
 ## Known gaps in Arti (`localPackages/Arti/arti-bitchat`)
 
 1. **No bridges or pluggable transports:** `arti-client` is built with `default-features = false` and features `["tokio", "rustls", "onion-service-client"]` — no `pt-client`, no `bridge-client` — and `arti-bitchat/src/lib.rs` bootstraps from stock configuration with no bridge lines and no configurable directory authorities. In a network that blocks public Tor relays/authorities, bootstrap stalls at 75s (reported cleanly to the user while BLE mesh continues working), and obfs4/snowflake/meek are not yet available.
-2. **Swift-side per-context stream isolation:** `arti-bitchat/src/socks.rs` supports RFC 1929 username/password credentials mapped to Arti `StreamPrefs::set_isolation(...)` tokens (with handshake timeouts, typed `TorAddr` validation, and full-duplex `copy_bidirectional`), and `lib.rs` supports `DormantMode::Soft`/`Normal` and interruptible bootstrap; wiring distinct RFC 1929 isolation credentials per Swift transport context (DM / geohash / Blossom / directory) on iOS/macOS `URLSession` remains a follow-up.
 
 ## Dev bypass (local only)
 
