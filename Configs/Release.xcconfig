@@ -13,6 +13,6 @@ PRODUCT_BUNDLE_IDENTIFIER = chat.bitchat
 APP_GROUP_ID = group.chat.bitchat
 PUSH_KEYCHAIN_GROUP = chat.bitchat.push
 SHARE_KEYCHAIN_GROUP = chat.bitchat.share
-NSE_CODE_SIGN_ENTITLEMENTS = bitchatNotificationServiceExtension/bitchatNotificationServiceExtension.entitlements
+// YES or NO. Picks the extension's entitlements file and sets NotificationFilteringEntitled.
 NSE_NOTIFICATION_FILTERING_ENTITLED = YES
 ENABLE_HARDENED_RUNTIME[sdk=macosx*] = YES
