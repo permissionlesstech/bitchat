@@ -672,8 +672,9 @@ enum NotificationServiceProcessor {
 
     /// A second push for the same gift-wrap event replaces the first alert,
     /// because both carry the same `apns-collapse-id`. It must show the same
-    /// message again, or the quiet card takes the place of the real alert.
-    /// A new wrap of a delivered rumor has its own alert, so it stays suppressed.
+    /// message again, or empty content (the quiet card in builds without the
+    /// filtering entitlement) takes the place of the real alert. A new wrap of a
+    /// delivered rumor has its own alert, so it stays suppressed.
     static func deliveryDecision(
         senderHex: String,
         incomingEventID: String?,
