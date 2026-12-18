@@ -203,6 +203,10 @@ final class AppChromeModel {
         }
     }
 
+    func setLocalMediaWipePreparation(_ preparation: (@MainActor () -> Void)?, id: UUID) {
+        chatViewModel.setLocalMediaWipePreparation(preparation, id: id)
+    }
+
     /// Entry point for the header triple-tap: confirm before destroying.
     /// The Settings-pane button has always confirmed; the gesture now goes
     /// through the same dialog so a mis-tap can't wipe the device.
