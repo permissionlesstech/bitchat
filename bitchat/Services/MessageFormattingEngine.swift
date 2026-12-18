@@ -51,7 +51,8 @@ enum MessageFormattingEngine {
             return url
         }
         let range = NSRange(location: 0, length: (matchText as NSString).length)
-        guard Patterns.linkDetector?.firstMatch(in: matchText, options: [], range: range)?.url?.scheme == "http" else {
+        let detectedScheme = Patterns.linkDetector?.firstMatch(in: matchText, options: [], range: range)?.url?.scheme?.lowercased()
+        guard detectedScheme == "http" || detectedScheme == "https" else {
             return URL(string: matchText)
         }
         return URL(string: "https://" + matchText)
