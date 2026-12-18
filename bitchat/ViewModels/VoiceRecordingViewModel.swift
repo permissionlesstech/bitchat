@@ -102,7 +102,7 @@ final class VoiceRecordingViewModel {
     @ObservationIgnored var now: () -> Date = Date.init
     @ObservationIgnored private var activeSession: VoiceCaptureSession?
     /// Conversation captured at hold-start for the active recording.
-    @ObservationIgnored private var capturedTarget: VoiceNoteTarget?
+    private(set) var capturedTarget: VoiceNoteTarget?
     /// Monotonic press identity. A slow permission/start/finalize task from an
     /// older hold may still deliver its file, but it must never mutate the UI
     /// state of a newer hold.
@@ -165,6 +165,7 @@ final class VoiceRecordingViewModel {
             guard granted else {
                 state = .permissionDenied
                 activeSession = nil
+                capturedTarget = nil
                 holdOwner = nil
                 return
             }
@@ -194,6 +195,7 @@ final class VoiceRecordingViewModel {
                       activeSession === session
                 else { return }
                 activeSession = nil
+                capturedTarget = nil
                 holdOwner = nil
                 isLockedRecording = false
                 state = .idle
@@ -232,6 +234,7 @@ final class VoiceRecordingViewModel {
                     }
                 }
                 activeSession = nil
+                capturedTarget = nil
                 holdOwner = nil
                 isLockedRecording = false
                 state = .error(message: String(localized: "voice.error.start_failed", defaultValue: "could not start recording.", comment: "Alert message when the recorder fails to start"))
