@@ -693,6 +693,15 @@ extension LiveCoreBluetoothLoRaBackend: CBCentralManagerDelegate, CBPeripheralDe
 
 // MARK: - LoRaBridgeService
 
+struct LoRaAirtimeBudgetSnapshot: Equatable, Sendable {
+    let usedFrames: Int
+    let maxFrames: Int
+
+    var utilizationFraction: Double {
+        min(1.0, Double(usedFrames) / Double(max(1, maxFrames)))
+    }
+}
+
 @MainActor
 final class LoRaBridgeService: ObservableObject {
     static let shared = LoRaBridgeService()
@@ -729,6 +738,10 @@ final class LoRaBridgeService: ObservableObject {
     private var sentFrameTimestamps: [Date] = []
     private var drainTask: Task<Void, Never>?
     private var nextOuterFrameID: UInt32 = UInt32.random(in: 1...UInt32.max)
+    private var airtimeExpiryTask: Task<Void, Never>?
+    private var scheduledAirtimeExpiryAnchor: Date?
+    private var airtimeExpiryGeneration: UInt64 = 0
+    private var isDispatchingAirtimeExpiry = false
 
     // MARK: - Wiring (closure-injected)
 
@@ -739,6 +752,8 @@ final class LoRaBridgeService: ObservableObject {
     var onAvailabilityChanged: (@MainActor (_ advertised: Bool) -> Void)?
     /// Injectable drain scheduler for deterministic tests.
     var scheduleDrain: (@MainActor (_ delay: TimeInterval, _ action: @escaping @MainActor @Sendable () -> Void) -> Void)?
+    /// Injectable rolling-window expiry scheduler for deterministic tests.
+    var scheduleAirtimeExpiry: (@MainActor (_ delay: TimeInterval, _ action: @escaping @MainActor @Sendable () -> Void) -> Void)?
 
     /// Advertise `.loraBridge` on BLE mesh only when enabled AND an external
     /// LoRa radio is actively connected.
@@ -746,20 +761,35 @@ final class LoRaBridgeService: ObservableObject {
         isEnabled && connectionState.isConnected
     }
 
-    /// Pure read-only airtime utilization fraction in `[0, 1]`. Safe to read
-    /// during SwiftUI view updates without mutating `@Published` state.
-    var airtimeUtilizationFraction: Double {
+    /// Pure read-only snapshot of the rolling 60-second airtime budget,
+    /// evaluating `now()` once so view labels and progress meters agree
+    /// without mutating `@Published` state during SwiftUI view updates.
+    var airtimeBudgetSnapshot: LoRaAirtimeBudgetSnapshot {
         let cutoff = now().addingTimeInterval(-Limits.airtimeWindowSeconds)
         let activeCount = sentFrameTimestamps.reduce(into: 0) { count, timestamp in
             if timestamp >= cutoff { count += 1 }
         }
-        let cap = max(1, regionPreset.maxFramesPerMinute)
-        return min(1.0, Double(activeCount) / Double(cap))
+        return LoRaAirtimeBudgetSnapshot(
+            usedFrames: activeCount,
+            maxFrames: regionPreset.maxFramesPerMinute
+        )
+    }
+
+    /// Pure read-only airtime utilization fraction in `[0, 1]`. Safe to read
+    /// during SwiftUI view updates without mutating `@Published` state.
+    var airtimeUtilizationFraction: Double {
+        airtimeBudgetSnapshot.utilizationFraction
+    }
+
+    /// Monotonic continuous-uptime clock (`CLOCK_MONOTONIC`) unaffected by NTP
+    /// or manual wall-clock adjustments while continuing to advance across sleep.
+    nonisolated static func monotonicNow() -> Date {
+        Date(timeIntervalSinceReferenceDate: TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1_000_000_000)
     }
 
     init(
         backend: (any LoRaRadioBackend)? = nil,
-        now: @escaping () -> Date = Date.init,
+        now: @escaping () -> Date = LoRaBridgeService.monotonicNow,
         userDefaults: UserDefaults = .standard
     ) {
         self.backend = backend ?? LiveCoreBluetoothLoRaBackend()
@@ -772,6 +802,7 @@ final class LoRaBridgeService: ObservableObject {
 
     deinit {
         drainTask?.cancel()
+        airtimeExpiryTask?.cancel()
     }
 
     private func bindBackendCallbacks() {
@@ -789,11 +820,19 @@ final class LoRaBridgeService: ObservableObject {
     // MARK: - Controls
 
     func setEnabled(_ enabled: Bool) {
+        let storedEnabled = TriBandRadioSettings.isLoRaBridgeEnabled(in: userDefaults)
+        guard isEnabled != enabled || storedEnabled != enabled else {
+            return
+        }
         TriBandRadioSettings.setLoRaBridgeEnabled(enabled, in: userDefaults)
         if isEnabled != enabled {
             isEnabled = enabled
         }
         if !enabled {
+            // Cancel timers and queued packets, but intentionally retain
+            // `sentFrameTimestamps` so toggling off/on within 60 seconds
+            // cannot reset the rolling ISM duty-cycle budget (`resetForPanic()`
+            // wipes `sentFrameTimestamps` completely).
             disconnectRadio()
             clearQueues()
         } else {
@@ -803,10 +842,15 @@ final class LoRaBridgeService: ObservableObject {
     }
 
     func setRegionPreset(_ preset: LoRaRegionPreset) {
+        let storedPreset = TriBandRadioSettings.loraRegionPreset(in: userDefaults)
+        guard regionPreset != preset || storedPreset != preset else {
+            return
+        }
         TriBandRadioSettings.setLoRaRegionPreset(preset, in: userDefaults)
         if regionPreset != preset {
             regionPreset = preset
         }
+        pruneAirtimeWindow()
         drainOutboundQueue()
     }
 
@@ -899,6 +943,8 @@ final class LoRaBridgeService: ObservableObject {
 
         pruneAirtimeWindow()
         let limit = regionPreset.maxFramesPerMinute
+        var sentFramesInPass = 0
+        var completedPacketsInPass = 0
 
         while !outboundQueue.isEmpty && sentFrameTimestamps.count < limit {
             var head = outboundQueue[0]
@@ -920,18 +966,32 @@ final class LoRaBridgeService: ObservableObject {
             guard sent else { break }
 
             sentFrameTimestamps.append(now())
-            recentFramesInLastMinute = sentFrameTimestamps.count
+            sentFramesInPass += 1
             head.remainingChunks.removeFirst()
 
             if head.remainingChunks.isEmpty {
                 outboundQueue.removeFirst()
-                packetsBridgedOutbound += 1
+                completedPacketsInPass += 1
             } else {
                 outboundQueue[0] = head
             }
         }
 
-        pendingOutboundCount = outboundQueue.count
+        if sentFramesInPass > 0 {
+            let count = sentFrameTimestamps.count
+            if recentFramesInLastMinute != count {
+                recentFramesInLastMinute = count
+            }
+        }
+        if completedPacketsInPass > 0 {
+            packetsBridgedOutbound += completedPacketsInPass
+        }
+        let remainingQueued = outboundQueue.count
+        if pendingOutboundCount != remainingQueued {
+            pendingOutboundCount = remainingQueued
+        }
+
+        scheduleAirtimeWindowExpiryIfNeeded()
 
         if !outboundQueue.isEmpty {
             scheduleNextDrain()
@@ -1059,12 +1119,71 @@ final class LoRaBridgeService: ObservableObject {
         if recentFramesInLastMinute != count {
             recentFramesInLastMinute = count
         }
+        scheduleAirtimeWindowExpiryIfNeeded()
+    }
+
+    private func cancelAirtimeWindowExpiry() {
+        airtimeExpiryGeneration &+= 1
+        airtimeExpiryTask?.cancel()
+        airtimeExpiryTask = nil
+        scheduledAirtimeExpiryAnchor = nil
+    }
+
+    private func scheduleAirtimeWindowExpiryIfNeeded() {
+        guard isEnabled, let oldest = sentFrameTimestamps.first else {
+            cancelAirtimeWindowExpiry()
+            return
+        }
+        if scheduledAirtimeExpiryAnchor == oldest {
+            return
+        }
+
+        airtimeExpiryGeneration &+= 1
+        let generation = airtimeExpiryGeneration
+        airtimeExpiryTask?.cancel()
+        airtimeExpiryTask = nil
+        scheduledAirtimeExpiryAnchor = oldest
+
+        let current = now()
+        let elapsed = max(0, current.timeIntervalSince(oldest))
+        let remaining = max(0, Limits.airtimeWindowSeconds - elapsed)
+        let delay = min(Limits.airtimeWindowSeconds + 0.05, max(0.05, remaining + 0.05))
+
+        if let scheduleAirtimeExpiry {
+            isDispatchingAirtimeExpiry = true
+            defer { isDispatchingAirtimeExpiry = false }
+            scheduleAirtimeExpiry(delay) { [weak self] in
+                guard let self,
+                      self.airtimeExpiryGeneration == generation,
+                      self.isEnabled else {
+                    return
+                }
+                if !self.isDispatchingAirtimeExpiry {
+                    self.scheduledAirtimeExpiryAnchor = nil
+                }
+                self.pruneAirtimeWindow()
+            }
+            return
+        }
+
+        airtimeExpiryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled,
+                  let self,
+                  self.airtimeExpiryGeneration == generation,
+                  self.isEnabled else {
+                return
+            }
+            self.scheduledAirtimeExpiryAnchor = nil
+            self.pruneAirtimeWindow()
+        }
     }
 
     private func scheduleNextDrain() {
         let delay: TimeInterval
         if let oldest = sentFrameTimestamps.first {
-            delay = max(1.0, Limits.airtimeWindowSeconds - now().timeIntervalSince(oldest) + 0.1)
+            let elapsed = max(0, now().timeIntervalSince(oldest))
+            delay = min(Limits.airtimeWindowSeconds + 0.1, max(1.0, Limits.airtimeWindowSeconds - elapsed + 0.1))
         } else {
             delay = 5.0
         }
@@ -1087,8 +1206,11 @@ final class LoRaBridgeService: ObservableObject {
     private func clearQueues() {
         drainTask?.cancel()
         drainTask = nil
+        cancelAirtimeWindowExpiry()
         outboundQueue.removeAll()
-        pendingOutboundCount = 0
+        if pendingOutboundCount != 0 {
+            pendingOutboundCount = 0
+        }
         reassembler.reset()
     }
 }
