@@ -1134,7 +1134,8 @@ final class ChatPrivateConversationCoordinator {
         context.storeNostrPeerRoute(
             noiseKey: peerNoiseKey,
             nostrPubkey: verified.nostrNpub,
-            nickname: senderNickname
+            nickname: senderNickname,
+            authenticatedOverNoise: true
         )
         SecureLogger.info("🌐 Learned verified Nostr DM route over Noise for \(peerID.id.prefix(8))…", category: .session)
 
@@ -1276,6 +1277,37 @@ final class ChatPrivateConversationCoordinator {
     ) {
         guard !isGeohashDM, let context else { return }
 
+        // Over Nostr, compare with stored npubs only after the stores loaded.
+        if senderNostrPubkeyHex != nil, !context.nostrBindingStoresLoaded {
+            let generation = wipeGeneration
+            Task { @MainActor [weak self] in
+                guard let self,
+                      await self.context?.waitForNostrBindingStores() == true,
+                      self.wipeGeneration == generation else { return }
+                self.applyFavoriteNotification(
+                    content,
+                    from: peerID,
+                    senderNickname: senderNickname,
+                    senderNostrPubkeyHex: senderNostrPubkeyHex
+                )
+            }
+            return
+        }
+        applyFavoriteNotification(
+            content,
+            from: peerID,
+            senderNickname: senderNickname,
+            senderNostrPubkeyHex: senderNostrPubkeyHex
+        )
+    }
+
+    private func applyFavoriteNotification(
+        _ content: String,
+        from peerID: PeerID,
+        senderNickname: String,
+        senderNostrPubkeyHex: String?
+    ) {
+        guard let context else { return }
         let isFavorite = content.hasPrefix("[FAVORITED]")
         let parts = content.split(separator: ":", omittingEmptySubsequences: false)
         let expectedSenderHex = senderNostrPubkeyHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1322,6 +1354,14 @@ final class ChatPrivateConversationCoordinator {
             if let existingOwner = context.favoriteNoiseKey(forNostrPubkey: verifiedInvite.nostrNpub),
                existingOwner != verifiedInvite.noisePublicKey {
                 SecureLogger.warning("🚫 Rejecting invite acceptance claiming an npub already bound to another peer", category: .security)
+                return
+            }
+            // A stored npub for this Noise key changes only over a Noise session.
+            if context.storedNostrPubkeyDiffers(
+                forNoiseKey: verifiedInvite.noisePublicKey,
+                from: verifiedInvite.nostrNpub
+            ) {
+                SecureLogger.warning("🚫 Rejecting invite acceptance with a different npub for a known Noise key", category: .security)
                 return
             }
             context.registerVerifiedFriendInviteIdentity(verifiedInvite)
@@ -1379,6 +1419,17 @@ final class ChatPrivateConversationCoordinator {
             nostrPubkey = nil
         }
 
+        // Over Nostr, never change the npub already stored for this Noise key.
+        if isAuthenticatedNostrSender,
+           let candidateNpub = nostrPubkey,
+           context.storedNostrPubkeyDiffers(forNoiseKey: finalNoiseKey, from: candidateNpub) {
+            SecureLogger.warning(
+                "🚫 Ignoring Nostr npub that differs from the stored one for \(peerID.id.prefix(8))…",
+                category: .security
+            )
+            nostrPubkey = nil
+        }
+
         context.updatePeerFavoritedUs(
             noiseKey: finalNoiseKey,
             favorited: isFavorite,
@@ -1390,7 +1441,8 @@ final class ChatPrivateConversationCoordinator {
             context.storeNostrPeerRoute(
                 noiseKey: finalNoiseKey,
                 nostrPubkey: nostrPubkey,
-                nickname: senderNickname
+                nickname: senderNickname,
+                authenticatedOverNoise: !isAuthenticatedNostrSender
             )
             SecureLogger.info(
                 "💾 Storing Nostr key association for \(senderNickname): \(nostrPubkey.prefix(16))...",
