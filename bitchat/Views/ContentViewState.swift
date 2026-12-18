@@ -175,6 +175,31 @@ struct FocusEffectDisabledModifier: ViewModifier {
     }
 }
 
+/// Disables keyboard autocorrection (and system dictionary learning) whenever
+/// Stealth Mode or global RAM-only chat history is active, or when the caller
+/// passes `isDisabled == true` (such as per-chat RAM-only mode or literal tokens).
+struct PrivacyAutocorrectionModifier: ViewModifier {
+    var isDisabled: Bool
+    @State private var isPrivacyModeDisabled = PrivacyModeSettings.shouldDisableKeyboardAutocorrection()
+
+    func body(content: Content) -> some View {
+        content
+            .autocorrectionDisabled(isDisabled || isPrivacyModeDisabled)
+            .onReceive(NotificationCenter.default.publisher(for: PrivacyModeSettings.didChangeNotification)) { _ in
+                isPrivacyModeDisabled = PrivacyModeSettings.shouldDisableKeyboardAutocorrection()
+            }
+            .onAppear {
+                isPrivacyModeDisabled = PrivacyModeSettings.shouldDisableKeyboardAutocorrection()
+            }
+    }
+}
+
+extension View {
+    func privacyAutocorrectionDisabled(_ isDisabled: Bool = false) -> some View {
+        modifier(PrivacyAutocorrectionModifier(isDisabled: isDisabled))
+    }
+}
+
 
 enum AppRootTab: String, Hashable {
     case chats
