@@ -28,7 +28,7 @@ This project is released into the public domain. See the [LICENSE](LICENSE) file
 - **Intelligent Message Routing**: Automatically chooses best transport (Bluetooth → Nostr fallback → store-and-forward couriers)
 - **Decentralized Mesh Network**: Automatic peer discovery and multi-hop message relay over Bluetooth LE
 - **Privacy First**: No accounts, no phone numbers, no messaging servers. Note that the mesh does use a persistent per-device identifier derived from your identity key — see [the whitepaper](WHITEPAPER.md) on identity and metadata for what a nearby radio can observe
-- **Private Message End-to-End Encryption**: [Noise Protocol](https://noiseprotocol.org) for mesh (with one-time prekeys for forward-secret courier mail), and NIP-17 / NIP-44 v2 / NIP-59 (plus legacy `v2:` fallback) over Nostr
+- **Private Message End-to-End Encryption**: [Noise Protocol](https://noiseprotocol.org) for mesh (with one-time prekeys for forward-secret courier mail), and gift-wrapped envelopes over Nostr (BitChat's `v2:` format by default; standard NIP-17 / NIP-44 v2 / NIP-59 for peers that use it and for linked-device self-copies)
 - **Private Groups**: End-to-end encrypted group chats (`GroupProtocol`) with ChaCha20-Poly1305 encryption, Ed25519-signed membership/epoch updates, and dual mesh + Nostr delivery
 - **Offline Crew Mode**: Opt-in per-group encrypted GPS pins (Crew Radar), check-ins (Safe, Moving, Meetup, SOS), and copy/paste Crew invite links, stored in RAM only with automatic TTL expiry and hard-disabled in Stealth Mode
 - **Blossom End-to-End Encrypted Media**: Photos and voice notes in remote 1:1 DMs (and voice notes in private groups; group photo attachments are not yet enabled in the composer) are encrypted locally with per-file AES-256-GCM keys before uploading ciphertext to Blossom servers over Tor
@@ -60,13 +60,14 @@ BitChat uses a **hybrid messaging architecture** with two complementary transpor
 - **Global Reach**: Connect with users worldwide via internet relays
 - **Location Channels**: Geographic chat rooms using geohash coordinates
 - **340+ Relay Network**: Distributed across the globe for reliability (`relays/online_relays_gps.csv`)
-- **Encrypted Private Envelopes**: Standard NIP-17 / NIP-44 v2 / NIP-59 gift-wrapped private messages over Nostr relays, with backward-compatible support for BitChat's legacy `v2:` XChaCha20-Poly1305 envelopes
+- **Encrypted Private Envelopes**: Gift-wrapped private messages over Nostr relays, in BitChat's `v2:` XChaCha20-Poly1305 format by default and in standard NIP-17 / NIP-44 v2 / NIP-59 for peers that use it
 - **Ephemeral Keys**: Fresh cryptographic identity per geohash area
 
-BitChat supports **both** standard **NIP-17 / NIP-44 v2 / NIP-59** encrypted
-envelopes (for interoperability with standard Nostr clients and linked-device
-self-copies) and BitChat's legacy `v2:`-prefixed XChaCha20-Poly1305 format
-inside kind-1059 events for backward compatibility with older BitChat clients.
+BitChat sends its own `v2:`-prefixed XChaCha20-Poly1305 format inside
+kind-1059 events by default, so all BitChat clients can read it. It switches a
+conversation to standard **NIP-17 / NIP-44 v2 / NIP-59** after that peer writes
+in the standard format, and it always uses the standard format for
+linked-device self-copies.
 
 ### Channel Types
 
@@ -102,7 +103,7 @@ Private messages use **intelligent transport selection**:
 2. **Nostr Fallback** (when Bluetooth unavailable)
 
    - Uses recipient's Nostr public key
-   - Standard NIP-17 / NIP-44 v2 / NIP-59 gift-wrapped encrypted envelopes (with backward-compatible legacy `v2:` XChaCha20-Poly1305 interoperability)
+   - Gift-wrapped encrypted envelopes: BitChat's `v2:` XChaCha20-Poly1305 format by default, standard NIP-17 / NIP-44 v2 / NIP-59 for peers that use it
    - Routes through global relay network (over Tor by default)
 
 3. **Smart Queuing** (when neither available)
