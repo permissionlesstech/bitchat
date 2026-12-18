@@ -300,11 +300,15 @@ struct MessageFormattingEngineTests {
         let repeatedClosingParens = "lightning:" + String(repeating: ")", count: 59_990)
         #expect(repeatedClosingParens.extractLightningLinks().isEmpty)
 
-        let nestedFallback = "lightning:a" + String(repeating: "?lightning=", count: 5_453)
+        let nestedFallback = "lightning:lnbc1test" + String(repeating: "?lightning=", count: 5_453)
         #expect(nestedFallback.extractLightningLinks() == [nestedFallback])
+        #expect(("lightning:a" + String(repeating: "?lightning=", count: 5_453)).extractLightningLinks().isEmpty)
 
-        let mixedSchemeAndBare = String(repeating: "lightning:x ", count: 2_000) + lnurl
-        #expect(mixedSchemeAndBare.extractLightningLinks() == ["lightning:x", "lightning:\(lnurl)"])
+        let mixedSchemeAndBare = String(repeating: "lightning:lnbc1test ", count: 2_000) + lnurl
+        #expect(mixedSchemeAndBare.extractLightningLinks() == ["lightning:lnbc1test", "lightning:\(lnurl)"])
+
+        let noisyInvalidSchemes = String(repeating: "lightning:x ", count: 2_000) + lnurl
+        #expect(noisyInvalidSchemes.extractLightningLinks() == ["lightning:\(lnurl)"])
     }
 
     @Test func extractLightningLinks_preservesCaseSensitiveNonBech32PathsQueriesAndLocalParts() {
@@ -363,8 +367,9 @@ struct MessageFormattingEngineTests {
             "lightning:https://example.com/pay",
             "lightning:\(invoice)"
         ])
-        #expect("lightning:https://Alice@Example.COM:badport/PayToken".extractLightningLinks() == [
-            "lightning:https://Alice@Example.COM:badport/PayToken"
+        #expect("lightning:https://Alice@Example.COM:badport/PayToken".extractLightningLinks().isEmpty)
+        #expect("LIGHTNING:https://Alice@Example.COM/PayToken".extractLightningLinks() == [
+            "lightning:https://Alice@example.com/PayToken"
         ])
         #expect("lightning:***".extractLightningLinks().isEmpty)
         #expect("lightning:?".extractLightningLinks().isEmpty)
@@ -407,7 +412,25 @@ struct MessageFormattingEngineTests {
             "lightning:\(invoice)?lightning=\(lnurl)"
         ])
         #expect("Pay lightning:lnurlp://example.com/pay?token=AbC.".extractLightningLinks() == [
+            "lightning:lnurlp://example.com/pay?token=AbC"
+        ])
+        #expect("Pay <lightning:lnurlp://example.com/pay?token=AbC.>.".extractLightningLinks() == [
             "lightning:lnurlp://example.com/pay?token=AbC."
+        ])
+        #expect("Pay lightning:lnurlp://example.com/pay, or lightning:lnurlp://example.com/pay.".extractLightningLinks() == [
+            "lightning:lnurlp://example.com/pay"
+        ])
+        #expect("Did you pay lightning:https://example.com/pay?".extractLightningLinks() == [
+            "lightning:https://example.com/pay"
+        ])
+        #expect("Pay lightning:https://example.com/~alice".extractLightningLinks() == [
+            "lightning:https://example.com/~alice"
+        ])
+        #expect("Pay lightning:https://example.com/pay?token=abc_".extractLightningLinks() == [
+            "lightning:https://example.com/pay?token=abc_"
+        ])
+        #expect("Pay lightning:https://example.com/pay?token=abc*".extractLightningLinks() == [
+            "lightning:https://example.com/pay?token=abc*"
         ])
         #expect("Pay lightning:\(invoice)?label=Coffee!".extractLightningLinks() == [
             "lightning:\(invoice)?label=Coffee!"
@@ -432,6 +455,171 @@ struct MessageFormattingEngineTests {
         ])
         #expect("lightning:?LIGHTNING=\(lnurl.uppercased())".extractLightningLinks() == [
             "lightning:?lightning=\(lnurl)"
+        ])
+    }
+
+    @MainActor @Test func extractLightningLinks_validatesPayloadsUnwrapsPairedMarkupAndRescansAdjacentTokens() {
+        let invoice = "lnbc10u1pjexampleinvoice0000000000000000000000000000000000000000000"
+        let invoice2 = "lntb10u1pjsecondinvoice0000000000000000000000000000000000000000000"
+        let lnurl = "lnurl1dp68gurn8ghj7um9wfmxjcm99e3k7mf0v9cxj0m385ekvcenxc6r2c35xvukxefcv5mkvv34x5ekzd3ev56nyd3hxqurzepexejxxepnxscrvwfnv9nxzcn9xq6xyefhvgcxxcmyxymnserx"
+        let bolt12Offer = "lno1qgsqvgnwgcg35z6ee2h3yczraddm72xrfua9uve2rlrm9deu7xyfzrc2q"
+
+        // Reject arbitrary/unpayable scheme bodies so they do not render dead chips,
+        // burn the 3-chip cap, or suppress bare invoices inside malformed prefixes.
+        #expect("lightning:100%".extractLightningLinks().isEmpty)
+        #expect("{\"type\":\"lightning:pay\"}".extractLightningLinks().isEmpty)
+        #expect("lightning:file:///etc/passwd".extractLightningLinks().isEmpty)
+        #expect("lightning:bitchat://user/1234".extractLightningLinks().isEmpty)
+        #expect("lightning:https:///missing-host".extractLightningLinks().isEmpty)
+        #expect("lightning:https://example.com:0/pay".extractLightningLinks().isEmpty)
+        #expect("lightning:?foo=bar".extractLightningLinks().isEmpty)
+        #expect("lightning:one lightning:two lightning:three \(invoice) \(invoice2) \(lnurl)".extractLightningLinks() == [
+            "lightning:\(invoice)",
+            "lightning:\(invoice2)",
+            "lightning:\(lnurl)"
+        ])
+        #expect("lightning:pay-\(invoice.uppercased())".extractLightningLinks() == [
+            "lightning:\(invoice)"
+        ])
+
+        // Double-slash non-URL `lightning://` forms normalize and deduplicate cleanly.
+        #expect("LIGHTNING://\(invoice.uppercased()) or \(invoice)".extractLightningLinks() == [
+            "lightning:\(invoice)"
+        ])
+        #expect("LIGHTNING://Alice@Example.COM and lightning:Alice@example.com".extractLightningLinks() == [
+            "lightning:Alice@example.com"
+        ])
+        #expect("lightning://".extractLightningLinks().isEmpty)
+        #expect("lightning:///".extractLightningLinks().isEmpty)
+
+        // Paired Markdown emphasis, single quotes, and RTL BiDi isolates unwrap around URL/query links.
+        #expect("Pay **lightning:https://Example.COM/pay**.".extractLightningLinks() == [
+            "lightning:https://example.com/pay"
+        ])
+        #expect("Pay *lightning:lnurlp://example.com/pay*,".extractLightningLinks() == [
+            "lightning:lnurlp://example.com/pay"
+        ])
+        #expect("Pay __lightning:https://example.com/pay__".extractLightningLinks() == [
+            "lightning:https://example.com/pay"
+        ])
+        #expect("Pay _lightning:https://example.com/wiki/Lightning_(Bitcoin)_.".extractLightningLinks() == [
+            "lightning:https://example.com/wiki/Lightning_(Bitcoin)"
+        ])
+        #expect("foo_lightning:Alice@Example.COM".extractLightningLinks().isEmpty)
+        #expect("Pay ~~lightning:https://example.com/pay~~".extractLightningLinks() == [
+            "lightning:https://example.com/pay"
+        ])
+        #expect("Pay 'lightning:https://example.com/pay'.".extractLightningLinks() == [
+            "lightning:https://example.com/pay"
+        ])
+        #expect("Pay **lightning:\(invoice)?label=Coffee**.".extractLightningLinks() == [
+            "lightning:\(invoice)?label=Coffee"
+        ])
+        #expect("\u{2068}lightning:https://example.com/pay\u{2069}".extractLightningLinks() == [
+            "lightning:https://example.com/pay"
+        ])
+
+        // Adjacent `lightning:` URIs without whitespace are all recovered.
+        #expect("(lightning:https://example.com/pay),lightning:Alice@Example.COM".extractLightningLinks() == [
+            "lightning:https://example.com/pay",
+            "lightning:Alice@example.com"
+        ])
+        #expect("<lightning:https://example.com/pay>,lightning:https://example.com/tip".extractLightningLinks() == [
+            "lightning:https://example.com/pay",
+            "lightning:https://example.com/tip"
+        ])
+        #expect("[lightning:Alice@Example.COM](lightning:https://example.com/pay)".extractLightningLinks() == [
+            "lightning:Alice@example.com",
+            "lightning:https://example.com/pay"
+        ])
+        #expect("lightning:\(invoice)—lightning:\(bolt12Offer.uppercased())".extractLightningLinks() == [
+            "lightning:\(invoice)",
+            "lightning:\(bolt12Offer)"
+        ])
+        #expect("lightning:https://example.com/pay,lightning:Alice@Example.COM".extractLightningLinks() == [
+            "lightning:https://example.com/pay",
+            "lightning:Alice@example.com"
+        ])
+        #expect("lightning:bad,lightning:Alice@Example.COM".extractLightningLinks() == [
+            "lightning:Alice@example.com"
+        ])
+        #expect(String(repeating: "lightning:", count: 5_000).extractLightningLinks().isEmpty)
+        let linearClock = ContinuousClock()
+        let linearElapsed = linearClock.measure {
+            #expect(String(repeating: "lightning:x,", count: 5_000).extractLightningLinks().isEmpty)
+            #expect(String(repeating: "lightning:)", count: 5_000).extractLightningLinks().isEmpty)
+            #expect(
+                String(repeating: "lightning:lnbc10000000000000000000(", count: 1_500).extractLightningLinks()
+                    == ["lightning:lnbc10000000000000000000"]
+            )
+        }
+        #expect(linearElapsed < .seconds(1))
+        #expect("foo_lightning:bar,lightning:Alice@Example.COM".extractLightningLinks() == [
+            "lightning:Alice@example.com"
+        ])
+        #expect("cafe\u{0301}_lightning:Alice@Example.COM".extractLightningLinks().isEmpty)
+        #expect("cafe\u{0301}lightning:Alice@Example.COM".extractLightningLinks().isEmpty)
+        #expect("1\u{FE0F}\u{20E3}lightning:Alice@Example.COM".extractLightningLinks().isEmpty)
+        #expect("\u{26A1}\u{FE0F}lightning:Alice@Example.COM".extractLightningLinks() == [
+            "lightning:Alice@example.com"
+        ])
+        #expect("\u{26A1}\u{FE0F}_lightning:https://example.com/pay_".extractLightningLinks() == [
+            "lightning:https://example.com/pay"
+        ])
+        #expect("lightning:https://example.com/pay\u{26A1}\u{FE0F}lightning:Alice@Example.COM".extractLightningLinks() == [
+            "lightning:https://example.com/pay",
+            "lightning:Alice@example.com"
+        ])
+        #expect("<lightning:lnurlp://example.com/pay?token=abc,lightning:Alice@Example.COM>".extractLightningLinks() == [
+            "lightning:lnurlp://example.com/pay?token=abc,lightning:Alice@Example.COM"
+        ])
+        #expect("lightning:https://example.com/pay,**lightning:https://example.com/tip**".extractLightningLinks() == [
+            "lightning:https://example.com/pay",
+            "lightning:https://example.com/tip"
+        ])
+        #expect("_lightning:https://example.com/pay?token=abc_def_".extractLightningLinks() == [
+            "lightning:https://example.com/pay?token=abc_def"
+        ])
+        let underscoreRejected = "_lightning:100%_ and __lightning:pay__"
+        #expect(underscoreRejected.extractLightningLinks().isEmpty)
+        let keychain = MockKeychain()
+        let suiteName = "MessageFormattingEngineTests.Lightning.\(UUID().uuidString)"
+        let storage = UserDefaults(suiteName: suiteName) ?? .standard
+        defer { storage.removePersistentDomain(forName: suiteName) }
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: MockIdentityManager(keychain),
+            transport: MockTransport(),
+            locationManager: LocationChannelManager(storage: storage),
+            userDefaults: storage,
+            panicMediaWipe: {}
+        )
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        let rejectedMsg = BitchatMessage(sender: "bob", content: underscoreRejected, timestamp: Date(), isRelay: false)
+        #expect(String(formatter.formatMessageBody(rejectedMsg, colorScheme: .dark, theme: .liquidGlass).characters) == underscoreRejected)
+        #expect(
+            String(formatter.formatMessageAsText(rejectedMsg, colorScheme: .dark, theme: .matrix).characters)
+                == "<@bob> \(underscoreRejected) [\(rejectedMsg.formattedTimestamp)]"
+        )
+
+        // Combining marks fused onto `:` are rejected instead of stripped via Character dropFirst(10);
+        // fallback query suffixes and unclosed openers recover cleanly.
+        #expect("lightning:\u{0301}https://example.com/pay".extractLightningLinks().isEmpty)
+        #expect("lightning:\u{0301}Alice@Example.COM".extractLightningLinks().isEmpty)
+        #expect("lightning:\u{FF9E}\(bolt12Offer)".extractLightningLinks().isEmpty)
+        #expect("lightning:\u{0301}\(invoice)⚡".extractLightningLinks() == ["lightning:\(invoice)"])
+        #expect("lightning:\(invoice)?LIGHTNING=\(lnurl.uppercased())—check".extractLightningLinks() == [
+            "lightning:\(invoice)?lightning=\(lnurl)"
+        ])
+        #expect("lightning:Alice@Example.COM(".extractLightningLinks() == [
+            "lightning:Alice@example.com"
+        ])
+        #expect("lightning:https://example.com/pay([{.".extractLightningLinks() == [
+            "lightning:https://example.com/pay"
+        ])
+        #expect("lightning:https://example.com/pay?x=()".extractLightningLinks() == [
+            "lightning:https://example.com/pay?x=()"
         ])
     }
 
