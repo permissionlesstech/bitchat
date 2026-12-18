@@ -27,6 +27,14 @@ struct ContactDetailActions {
     var onSlap: ((String) -> Void)? = nil
     var onOpenConversation: ((PeerID) -> Void)? = nil
     var blockTarget: ConversationTarget? = nil
+
+    static func allowsEmoteQuickActions(
+        for peerID: PeerID,
+        isCurrentOneToOneDM: Bool,
+        actionsTargetThisList: Bool
+    ) -> Bool {
+        !isCurrentOneToOneDM && !peerID.isBridge && actionsTargetThisList
+    }
 }
 
 struct ContactDetailSheet: View {
@@ -47,7 +55,7 @@ struct ContactDetailSheet: View {
 
     @State private var aliasDraft = ""
     @State private var didLoadAlias = false
-    @State private var showFingerprints = false
+    @State private var showFingerprintsOverride: Bool? = nil
     @State private var showQRVerifySheet = false
     @State private var showClearConfirm = false
     @State private var showBlockConfirm = false
@@ -730,8 +738,21 @@ struct ContactDetailSheet: View {
         }
     }
 
+    static func shouldExpandFingerprints(
+        override: Bool?,
+        canToggleVerification: Bool,
+        isVerified: Bool
+    ) -> Bool {
+        override ?? (canToggleVerification && !isVerified)
+    }
+
     private func securityCard(fpState: FingerprintPresentationState) -> some View {
-        ThemedCard {
+        let isFingerprintsExpanded = Self.shouldExpandFingerprints(
+            override: showFingerprintsOverride,
+            canToggleVerification: fpState.canToggleVerification,
+            isVerified: fpState.isVerified
+        )
+        return ThemedCard {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
                     Image(systemName: fpState.isVerified ? "checkmark.shield.fill" : "lock.shield.fill")
@@ -751,10 +772,10 @@ struct ContactDetailSheet: View {
 
                     Button {
                         withAnimation(.easeInOut(duration: 0.18)) {
-                            showFingerprints.toggle()
+                            showFingerprintsOverride = !isFingerprintsExpanded
                         }
                     } label: {
-                        Image(systemName: showFingerprints ? "chevron.up" : "chevron.down")
+                        Image(systemName: isFingerprintsExpanded ? "chevron.up" : "chevron.down")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundColor(palette.secondary)
                             .frame(width: 28, height: 28)
@@ -763,7 +784,7 @@ struct ContactDetailSheet: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel(String(localized: "fingerprint.title", defaultValue: "Security Verification", comment: "Title for security verification section"))
                     .accessibilityValue(
-                        showFingerprints
+                        isFingerprintsExpanded
                             ? String(localized: "common.expanded", defaultValue: "Expanded", comment: "Accessibility state for an expanded disclosure section")
                             : String(localized: "common.collapsed", defaultValue: "Collapsed", comment: "Accessibility state for a collapsed disclosure section")
                     )
@@ -795,7 +816,7 @@ struct ContactDetailSheet: View {
                     }
                 }
 
-                if showFingerprints {
+                if isFingerprintsExpanded {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(String(localized: "fingerprint.their_label"))
                             .bitchatFont(size: 11, weight: .bold)

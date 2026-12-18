@@ -640,10 +640,18 @@ private struct MessageListContentView: View {
                     onMention: (!isCurrentOneToOneDM && actionsTargetThisList) ? { name in
                         pendingMentionSender = name
                     } : nil,
-                    onHug: (!isCurrentOneToOneDM && actionsTargetThisList) ? { name in
+                    onHug: ContactDetailActions.allowsEmoteQuickActions(
+                        for: target.peerID,
+                        isCurrentOneToOneDM: isCurrentOneToOneDM,
+                        actionsTargetThisList: actionsTargetThisList
+                    ) ? { name in
                         conversationUIModel.sendHug(to: name)
                     } : nil,
-                    onSlap: (!isCurrentOneToOneDM && actionsTargetThisList) ? { name in
+                    onSlap: ContactDetailActions.allowsEmoteQuickActions(
+                        for: target.peerID,
+                        isCurrentOneToOneDM: isCurrentOneToOneDM,
+                        actionsTargetThisList: actionsTargetThisList
+                    ) ? { name in
                         conversationUIModel.sendSlap(to: name)
                     } : nil,
                     onOpenConversation: { groupPeerID in

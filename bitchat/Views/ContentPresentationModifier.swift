@@ -209,7 +209,8 @@ struct ContentPresentationModifier: ViewModifier {
                 PeopleSheetPresentationPolicy.shouldPresentRootContactDetailSheet(
                     showingContactFor: appChromeModel.showingFingerprintFor,
                     isPeopleSheetPresented: isPeopleSheetPresented,
-                    showWalkieTalkieSheet: sheets.showWalkieTalkie
+                    showWalkieTalkieSheet: sheets.showWalkieTalkie,
+                    showPlacePeopleSheet: sheets.showPlacePeople
                 )
             },
             set: { presented in
