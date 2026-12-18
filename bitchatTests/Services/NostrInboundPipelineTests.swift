@@ -7,6 +7,7 @@
 //
 
 import BitFoundation
+import Combine
 import Foundation
 import Testing
 @testable import bitchat
@@ -78,6 +79,38 @@ struct NostrInboundPipelineTests {
         #expect(delivered.messageID == "orig-msg-42")
         #expect(delivered.convKey == PeerID(hexData: favNoiseKey))
         #expect(interopStore.mode(forPubkeyHex: peer.publicKeyHex) == .bitchatNIP44v2)
+    }
+
+    @Test("Default NostrInboundPipeline and NostrTransport.Dependencies initializers isolate peerInteropStore from .shared")
+    func defaultInitializersIsolatePeerInteropStoreFromSharedSingleton() async throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let ctx = MockInboundPipelineContext(accountIdentity: recipient)
+        let pipeline = NostrInboundPipeline(context: ctx, presence: GeoPresenceTracker(context: ctx))
+
+        let wrap = try NostrProtocol.createNIP17PrivateMessage(
+            content: "isolated mode check",
+            recipientPubkey: recipient.publicKeyHex,
+            senderIdentity: sender
+        )
+        await pipeline.processNostrMessage(wrap)
+        #expect(ctx.standardNIP17Messages.count == 1)
+        #expect(NostrPeerInteropStore.shared.mode(forPubkeyHex: sender.publicKeyHex) == nil)
+
+        let deps = NostrTransport.Dependencies(
+            notificationCenter: NotificationCenter(),
+            loadFavorites: { [:] },
+            favoriteStatusForNoiseKey: { _ in nil },
+            favoriteStatusForPeerID: { _ in nil },
+            currentIdentity: { nil },
+            registerPendingGiftWrap: { _ in },
+            sendEvent: { _ in },
+            scheduleAfter: { _, _ in },
+            relayConnectivity: { Empty().eraseToAnyPublisher() }
+        )
+        #expect(deps.peerInteropStore !== NostrPeerInteropStore.shared)
+        deps.peerInteropStore.recordMode(.standardNIP17Plaintext, forPubkeyHex: sender.publicKeyHex)
+        #expect(NostrPeerInteropStore.shared.mode(forPubkeyHex: sender.publicKeyHex) == nil)
     }
 
     @Test("Account DM drops blank, oversized, verify-prefix, undecryptable, and stale rumor gift wraps")

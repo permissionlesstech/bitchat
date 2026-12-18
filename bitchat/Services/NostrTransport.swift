@@ -30,6 +30,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
         /// Paces outbound acks. Defaults to an isolated pacer so tests don't
         /// serialize behind each other; `live` passes the process-wide one.
         let ackPacer: AckPacer
+        /// Tracks per-pubkey wire modes. Defaults to an isolated store so tests
+        /// don't race on `.shared`; `live` passes the process-wide one.
         let peerInteropStore: NostrPeerInteropStore
 
         init(
@@ -44,7 +46,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
             scheduleAfter: @escaping @Sendable (TimeInterval, @escaping @Sendable () -> Void) -> Void,
             relayConnectivity: @escaping @MainActor () -> AnyPublisher<Bool, Never>,
             ackPacer: AckPacer? = nil,
-            peerInteropStore: NostrPeerInteropStore = .shared,
+            peerInteropStore: NostrPeerInteropStore = NostrPeerInteropStore(),
             sendEventIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext) -> Void)? = nil,
             sendEventImmediatelyIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext, @escaping @MainActor (Bool) -> Void) -> Void)? = nil,
             geohashForIdentity: (@MainActor (NostrIdentity) -> String?)? = nil
@@ -111,6 +113,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 },
                 relayConnectivity: { NostrRelayManager.shared.$isDMRelayConnected.eraseToAnyPublisher() },
                 ackPacer: NostrTransport.sharedAckPacer,
+                peerInteropStore: .shared,
                 sendEventIsolated: { event, context in
                     NostrRelayManager.shared.sendEvent(event, isolationContext: context)
                 },
