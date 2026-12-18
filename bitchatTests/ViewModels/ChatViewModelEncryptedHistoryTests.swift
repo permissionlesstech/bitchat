@@ -1165,14 +1165,8 @@ struct ChatViewModelEncryptedHistoryTests {
     @Test("RAM-only chats, disabled history, peer aliases, and unloaded timers force-redact local notifications")
     func ramOnlyLocalNotificationsRedactAcrossHistoryTimersAliasesAndLoad() async throws {
         try await SharedStateTestGate.shared.withSharedAccess {
-            var delivered: [UNNotificationRequest] = []
-            var deps = NotificationService.Dependencies.noop
-            deps.deliver = { delivered.append($0) }
-            let notifService = NotificationService(
-                isRunningTestsProvider: { false },
-                dependencies: deps,
-                hidePreviewsProvider: { false }
-            )
+            let recorder = NotificationRecorder()
+            let notifService = recorder.makeService(hidePreviews: false)
 
             let (vm, _, url, defaults, suiteName) = makeViewModel(notificationService: notifService)
             defer {
@@ -1190,62 +1184,62 @@ struct ChatViewModelEncryptedHistoryTests {
             let groupPeer = PeerID(str: "group_11223344556677889900aabbccddeeff")
             vm.notifyPrivateMessage(from: "Alice", message: "hello clear", peerID: regularPeer, isCatchUp: false)
             vm.notifyGroupMessage(from: "Bob", groupName: "Crew", message: "group clear", groupPeerID: groupPeer, isCatchUp: false)
-            #expect(delivered.count == 2)
-            #expect(delivered[0].content.title.contains("Alice"))
-            #expect(delivered[0].content.body == "hello clear")
-            #expect(delivered[1].content.title.contains("Bob"))
-            #expect(delivered[1].content.title.contains("Crew"))
-            #expect(delivered[1].content.body == "group clear")
+            #expect(recorder.requests.count == 2)
+            #expect(recorder.requests[0].content.title.contains("Alice"))
+            #expect(recorder.requests[0].content.body == "hello clear")
+            #expect(recorder.requests[1].content.title.contains("Bob"))
+            #expect(recorder.requests[1].content.title.contains("Crew"))
+            #expect(recorder.requests[1].content.body == "group clear")
 
             // Muting reads the ViewModel's isolated UserDefaults store rather than `.standard`.
-            delivered.removeAll()
+            recorder.requests.removeAll()
             #expect(vm.toggleConversationMute(for: regularPeer, in: defaults))
             #expect(vm.toggleConversationMute(for: groupPeer, in: defaults))
             vm.notifyPrivateMessage(from: "Alice", message: "muted dm", peerID: regularPeer, isCatchUp: false)
             vm.notifyGroupMessage(from: "Bob", groupName: "Crew", message: "muted group", groupPeerID: groupPeer, isCatchUp: false)
             vm.notifyGroupInvite(from: "Bob", groupName: "Crew", notice: "Bob added you to Crew", groupPeerID: groupPeer)
-            #expect(delivered.isEmpty)
+            #expect(recorder.requests.isEmpty)
             #expect(!vm.toggleConversationMute(for: regularPeer, in: defaults))
             #expect(!vm.toggleConversationMute(for: groupPeer, in: defaults))
 
             // Disabling private history persistence force-redacts DM, group, and group invite notifications.
-            delivered.removeAll()
+            recorder.requests.removeAll()
             PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: NotificationCenter())
             vm.notifyPrivateMessage(from: "Alice", message: "no history dm", peerID: regularPeer, isCatchUp: false)
             vm.notifyGroupMessage(from: "Bob", groupName: "Crew", message: "no history group", groupPeerID: groupPeer, isCatchUp: false)
             vm.notifyGroupInvite(from: "Bob", groupName: "Crew", notice: "Bob added you to Crew", groupPeerID: groupPeer)
-            #expect(delivered.count == 3)
-            #expect(!delivered[0].content.title.contains("Alice"))
-            #expect(!delivered[0].content.body.contains("no history dm"))
-            #expect(!delivered[1].content.title.contains("Bob"))
-            #expect(!delivered[1].content.title.contains("Crew"))
-            #expect(!delivered[1].content.body.contains("no history group"))
-            #expect(!delivered[2].content.title.contains("Crew"))
-            #expect(!delivered[2].content.body.contains("Crew"))
+            #expect(recorder.requests.count == 3)
+            #expect(!recorder.requests[0].content.title.contains("Alice"))
+            #expect(!recorder.requests[0].content.body.contains("no history dm"))
+            #expect(!recorder.requests[1].content.title.contains("Bob"))
+            #expect(!recorder.requests[1].content.title.contains("Crew"))
+            #expect(!recorder.requests[1].content.body.contains("no history group"))
+            #expect(!recorder.requests[2].content.title.contains("Crew"))
+            #expect(!recorder.requests[2].content.body.contains("Crew"))
 
             // Re-enabling history restores cleartext for non-ephemeral chats, while `.ephemeral` still redacts.
-            delivered.removeAll()
+            recorder.requests.removeAll()
             PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults, notificationCenter: NotificationCenter())
             vm.setDisappearingTimer(.ephemeral, for: groupPeer)
             vm.notifyGroupMessage(from: "Bob", groupName: "Crew", message: "ram only group", groupPeerID: groupPeer, isCatchUp: false)
-            #expect(delivered.count == 1)
-            #expect(!delivered[0].content.title.contains("Bob"))
-            #expect(!delivered[0].content.title.contains("Crew"))
-            #expect(!delivered[0].content.body.contains("ram only group"))
+            #expect(recorder.requests.count == 1)
+            #expect(!recorder.requests[0].content.title.contains("Bob"))
+            #expect(!recorder.requests[0].content.title.contains("Crew"))
+            #expect(!recorder.requests[0].content.body.contains("ram only group"))
 
             // Peer alias resolution: `.ephemeral` on 64-hex stable key redacts notifications for 16-hex short ID.
-            delivered.removeAll()
+            recorder.requests.removeAll()
             let noiseKey = TestHelpers.generateRandomData(length: 32)
             let stablePeer = PeerID(hexData: noiseKey)
             let shortPeer = PeerID(publicKey: noiseKey)
             vm.setDisappearingTimer(.ephemeral, for: stablePeer)
             vm.notifyPrivateMessage(from: "Carol", message: "alias secret", peerID: shortPeer, isCatchUp: false)
-            #expect(delivered.count == 1)
-            #expect(!delivered[0].content.title.contains("Carol"))
-            #expect(!delivered[0].content.body.contains("alias secret"))
+            #expect(recorder.requests.count == 1)
+            #expect(!recorder.requests[0].content.title.contains("Carol"))
+            #expect(!recorder.requests[0].content.body.contains("alias secret"))
 
             // Fail closed when history timers could not be loaded (e.g. locked device / EPERM).
-            delivered.removeAll()
+            recorder.requests.removeAll()
             let lockedURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("cvm-locked-\(UUID().uuidString)", isDirectory: true)
                 .appendingPathComponent("history.enc")
@@ -1266,23 +1260,17 @@ struct ChatViewModelEncryptedHistoryTests {
             )
             defer { lockedDefaults.removePersistentDomain(forName: lockedSuite) }
             lockedVM.notifyPrivateMessage(from: "Dave", message: "locked secret", peerID: regularPeer, isCatchUp: false)
-            #expect(delivered.count == 1)
-            #expect(!delivered[0].content.title.contains("Dave"))
-            #expect(!delivered[0].content.body.contains("locked secret"))
+            #expect(recorder.requests.count == 1)
+            #expect(!recorder.requests[0].content.title.contains("Dave"))
+            #expect(!recorder.requests[0].content.body.contains("locked secret"))
         }
     }
 
     @Test("Verified group SignedNostrBinding and 64-hex nostrKeyMapping aliases redact local notifications")
     func linkedGroupBindingAndNostrMappingAliasesRedactLocalNotifications() async throws {
         try await SharedStateTestGate.shared.withSharedAccess {
-            var delivered: [UNNotificationRequest] = []
-            var deps = NotificationService.Dependencies.noop
-            deps.deliver = { delivered.append($0) }
-            let notifService = NotificationService(
-                isRunningTestsProvider: { false },
-                dependencies: deps,
-                hidePreviewsProvider: { false }
-            )
+            let recorder = NotificationRecorder()
+            let notifService = recorder.makeService(hidePreviews: false)
 
             let keychain = MockKeychain()
             let identityManager = SecureIdentityStateManager(keychain)
@@ -1378,45 +1366,45 @@ struct ChatViewModelEncryptedHistoryTests {
             #expect(vm.nostrPeerRouteStore.route(forFingerprint: aliceFP) == nil)
 
             // `.ephemeral` on account DM redacts both 16-hex short ID and 64-hex stable key.
-            delivered.removeAll()
+            recorder.requests.removeAll()
             vm.setDisappearingTimer(.ephemeral, for: aliceAccount)
             vm.notifyPrivateMessage(from: "Alice", message: "group bind short secret", peerID: aliceShort, isCatchUp: false)
             vm.notifyPrivateMessage(from: "Alice", message: "group bind stable secret", peerID: aliceStable, isCatchUp: false)
-            #expect(delivered.count == 2)
-            #expect(!delivered[0].content.title.contains("Alice"))
-            #expect(!delivered[0].content.body.contains("group bind short secret"))
-            #expect(!delivered[1].content.title.contains("Alice"))
-            #expect(!delivered[1].content.body.contains("group bind stable secret"))
+            #expect(recorder.requests.count == 2)
+            #expect(!recorder.requests[0].content.title.contains("Alice"))
+            #expect(!recorder.requests[0].content.body.contains("group bind short secret"))
+            #expect(!recorder.requests[1].content.title.contains("Alice"))
+            #expect(!recorder.requests[1].content.body.contains("group bind stable secret"))
 
             // `.ephemeral` on 64-hex stable key redacts account DM (with and without `nostrKeyMapping[account]`).
-            delivered.removeAll()
+            recorder.requests.removeAll()
             vm.setDisappearingTimer(.off, for: aliceAccount)
             vm.setDisappearingTimer(.ephemeral, for: aliceStable)
             vm.notifyPrivateMessage(from: "Alice", message: "unmapped account secret", peerID: aliceAccount, isCatchUp: false)
             vm.registerNostrKeyMapping(aliceNostr.publicKeyHex, for: aliceAccount)
             vm.notifyPrivateMessage(from: "Alice", message: "mapped account secret", peerID: aliceAccount, isCatchUp: false)
-            #expect(delivered.count == 2)
-            #expect(!delivered[0].content.title.contains("Alice"))
-            #expect(!delivered[0].content.body.contains("unmapped account secret"))
-            #expect(!delivered[1].content.title.contains("Alice"))
-            #expect(!delivered[1].content.body.contains("mapped account secret"))
+            #expect(recorder.requests.count == 2)
+            #expect(!recorder.requests[0].content.title.contains("Alice"))
+            #expect(!recorder.requests[0].content.body.contains("unmapped account secret"))
+            #expect(!recorder.requests[1].content.title.contains("Alice"))
+            #expect(!recorder.requests[1].content.body.contains("mapped account secret"))
 
             // `.ephemeral` on 16-hex short ID also redacts account DM via SignedNostrBinding.
-            delivered.removeAll()
+            recorder.requests.removeAll()
             vm.setDisappearingTimer(.off, for: aliceStable)
             vm.setDisappearingTimer(.ephemeral, for: aliceShort)
             vm.notifyPrivateMessage(from: "Alice", message: "short-to-account secret", peerID: aliceAccount, isCatchUp: false)
-            #expect(delivered.count == 1)
-            #expect(!delivered[0].content.title.contains("Alice"))
-            #expect(!delivered[0].content.body.contains("short-to-account secret"))
+            #expect(recorder.requests.count == 1)
+            #expect(!recorder.requests[0].content.title.contains("Alice"))
+            #expect(!recorder.requests[0].content.body.contains("short-to-account secret"))
 
             // Location-bound GeoDM sharing the same Nostr pubkey stays isolated.
-            delivered.removeAll()
+            recorder.requests.removeAll()
             vm.registerGeoDMGeohash("u4pru", for: aliceAccount)
             vm.notifyPrivateMessage(from: "Alice#geo", message: "geo clear", peerID: aliceAccount, isCatchUp: false)
-            #expect(delivered.count == 1)
-            #expect(delivered[0].content.title.contains("Alice#geo"))
-            #expect(delivered[0].content.body == "geo clear")
+            #expect(recorder.requests.count == 1)
+            #expect(recorder.requests[0].content.title.contains("Alice#geo"))
+            #expect(recorder.requests[0].content.body == "geo clear")
 
             // 2. Peer linked ONLY via `nostrKeyMapping` on resolved 64-hex Noise key (no favorite, route, or group).
             let bobNoiseKey = TestHelpers.generateRandomData(length: 32)
@@ -1433,39 +1421,39 @@ struct ChatViewModelEncryptedHistoryTests {
             vm.registerNostrKeyMapping(bobNostr.publicKeyHex, for: bobStable)
 
             // Non-ephemeral timers on unrelated chats keep Bob unredacted before `.ephemeral` is set.
-            delivered.removeAll()
+            recorder.requests.removeAll()
             vm.setDisappearingTimer(.hours24, for: settlePeer)
             vm.notifyPrivateMessage(from: "Bob", message: "bob baseline", peerID: bobShort, isCatchUp: false)
-            #expect(delivered.count == 1)
-            #expect(delivered[0].content.title.contains("Bob"))
-            #expect(delivered[0].content.body == "bob baseline")
+            #expect(recorder.requests.count == 1)
+            #expect(recorder.requests[0].content.title.contains("Bob"))
+            #expect(recorder.requests[0].content.body == "bob baseline")
 
             // `.ephemeral` on account DM redacts 16-hex short ID via resolved 64-hex `nostrKeyMapping`.
-            delivered.removeAll()
+            recorder.requests.removeAll()
             vm.setDisappearingTimer(.ephemeral, for: bobAccount)
             vm.notifyPrivateMessage(from: "Bob", message: "mapped short secret", peerID: bobShort, isCatchUp: false)
-            #expect(delivered.count == 1)
-            #expect(!delivered[0].content.title.contains("Bob"))
-            #expect(!delivered[0].content.body.contains("mapped short secret"))
+            #expect(recorder.requests.count == 1)
+            #expect(!recorder.requests[0].content.title.contains("Bob"))
+            #expect(!recorder.requests[0].content.body.contains("mapped short secret"))
 
             // `.ephemeral` on 64-hex stable key redacts account DM via `nostrKeyMapping` without favorite/route/group.
-            delivered.removeAll()
+            recorder.requests.removeAll()
             vm.setDisappearingTimer(.off, for: bobAccount)
             vm.setDisappearingTimer(.ephemeral, for: bobStable)
             vm.registerNostrKeyMapping(bobNostr.publicKeyHex, for: bobAccount)
             vm.notifyPrivateMessage(from: "Bob", message: "mapped account secret", peerID: bobAccount, isCatchUp: false)
-            #expect(delivered.count == 1)
-            #expect(!delivered[0].content.title.contains("Bob"))
-            #expect(!delivered[0].content.body.contains("mapped account secret"))
+            #expect(recorder.requests.count == 1)
+            #expect(!recorder.requests[0].content.title.contains("Bob"))
+            #expect(!recorder.requests[0].content.body.contains("mapped account secret"))
 
             // `.ephemeral` on 16-hex short ID also redacts account DM via resolved 64-hex `nostrKeyMapping`.
-            delivered.removeAll()
+            recorder.requests.removeAll()
             vm.setDisappearingTimer(.off, for: bobStable)
             vm.setDisappearingTimer(.ephemeral, for: bobShort)
             vm.notifyPrivateMessage(from: "Bob", message: "short-to-mapped-account secret", peerID: bobAccount, isCatchUp: false)
-            #expect(delivered.count == 1)
-            #expect(!delivered[0].content.title.contains("Bob"))
-            #expect(!delivered[0].content.body.contains("short-to-mapped-account secret"))
+            #expect(recorder.requests.count == 1)
+            #expect(!recorder.requests[0].content.title.contains("Bob"))
+            #expect(!recorder.requests[0].content.body.contains("short-to-mapped-account secret"))
         }
     }
 
