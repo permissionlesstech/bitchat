@@ -16,13 +16,6 @@ struct ChannelShareTests {
         .deletingLastPathComponent()  // bitchatTests
         .deletingLastPathComponent()  // repo root
 
-    private static let nonLatinLocales: [String] = [
-        "am", "ar", "be", "bg", "bn", "ckb", "el", "fa", "gu", "he",
-        "hi", "ja", "ka", "kk", "km", "kn", "ko", "ml", "mr", "my",
-        "ne", "pa", "ps", "ru", "si", "sr", "ta", "te", "th", "uk",
-        "ur", "zh-HK", "zh-Hans", "zh-Hant"
-    ]
-
     @Test func payloadIncludesGeohashDeepLinkAndStoreURL() {
         let text = ChannelShare.payload(forGeohash: "u4pru")
         #expect(text.contains("#u4pru"))
@@ -113,7 +106,7 @@ struct ChannelShareTests {
                       let enValue = enUnit["value"] as? String
                 else { continue }
                 let normalizedEn = enValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                let hits = Self.nonLatinLocales.filter { locale in
+                let hits = LocaleScript.nonLatin(among: locs.keys).filter { locale in
                     guard let unit = (locs[locale] as? [String: Any])?["stringUnit"] as? [String: Any],
                           let val = unit["value"] as? String
                     else { return false }
