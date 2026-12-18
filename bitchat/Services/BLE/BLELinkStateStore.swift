@@ -126,24 +126,18 @@ final class BLELinkStateStore {
         excluding excludedPeripheralID: String? = nil
     ) -> BLEPeripheralLinkState? {
         assertOwned()
-        let candidates = peripherals.values.filter { state in
-            guard state.isConnecting && !state.isConnected && state.isBackgroundPendingConnect else {
-                return false
-            }
-            if let excludedPeripheralID,
-               state.peripheral.identifier.uuidString == excludedPeripheralID {
-                return false
-            }
-            return true
+        let links = peripherals.map { uuid, state in
+            BLEPendingConnectEvictionPolicy.PeripheralLink(
+                uuid: uuid,
+                isConnecting: state.isConnecting,
+                isConnected: state.isConnected,
+                isBackgroundPendingConnect: state.isBackgroundPendingConnect,
+                pendingArmedAt: state.pendingArmedAt
+            )
         }
-        return candidates.min { lhs, rhs in
-            let lhsDate = lhs.pendingArmedAt ?? .distantPast
-            let rhsDate = rhs.pendingArmedAt ?? .distantPast
-            if lhsDate != rhsDate {
-                return lhsDate < rhsDate
-            }
-            return lhs.peripheral.identifier.uuidString < rhs.peripheral.identifier.uuidString
-        }
+        return BLEPendingConnectEvictionPolicy
+            .oldestEvictableUUID(links: links, excluding: excludedPeripheralID)
+            .flatMap { peripherals[$0] }
     }
 
     func state(forPeripheralID peripheralID: String) -> BLEPeripheralLinkState? {

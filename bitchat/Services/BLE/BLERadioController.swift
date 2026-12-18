@@ -517,7 +517,7 @@ final class BLERadioController: @unchecked Sendable {
                 if self.verifiedBitChatPeripheralIDs.contains(peripheralID) {
                     // Verified BitChat peer in background: convert to a tracked
                     // wake-on-proximity pending connect bounded by the RPA
-                    // rotation window and preemptible by any live discovery.
+                    // rotation window and preemptible by an eligible discovery.
                     self.linkStateStore.updatePeripheral(peripheralID) {
                         $0.isBackgroundPendingConnect = true
                         $0.pendingArmedAt = now
@@ -640,7 +640,7 @@ final class BLERadioController: @unchecked Sendable {
                     isExpired = now.timeIntervalSince(armedAt) > TransportConfig.bleBackgroundPendingConnectMaxAgeSeconds
                 } else {
                     // Restored from a prior process: capped by reconcileRestoredPendingConnects
-                    // and always preemptible on live discovery.
+                    // and preemptible by an eligible discovery.
                     isExpired = false
                 }
             } else if let startedAt = state.lastConnectionAttempt,
@@ -661,8 +661,9 @@ final class BLERadioController: @unchecked Sendable {
         return pruned
     }
 
-    /// Cancels the oldest non-connected pending connect to immediately free a
-    /// central slot for a live discovered peripheral. Must run on `bleQueue`.
+    /// Cancels the oldest background pending connect to immediately free a
+    /// central slot for a live discovered peripheral. Never cancels a live
+    /// connect attempt. Must run on `bleQueue`.
     @discardableResult
     func evictOldestPendingConnectForLiveDiscovery(
         excluding peripheralID: String,
