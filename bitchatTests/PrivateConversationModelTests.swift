@@ -20,6 +20,7 @@ struct PrivateConversationModelTests {
     private func makeGeohashAckCaptureTransport(
         keychain: KeychainManagerProtocol,
         idBridge: NostrIdentityBridge,
+        ackPacer: NostrTransport.AckPacer? = nil,
         onSend: @escaping @MainActor @Sendable (NostrEvent) -> Void
     ) -> NostrTransport {
         NostrTransport(
@@ -37,7 +38,7 @@ struct PrivateConversationModelTests {
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
                 },
                 relayConnectivity: { Just(true).eraseToAnyPublisher() },
-                ackPacer: NostrTransport.sharedAckPacer
+                ackPacer: ackPacer
             )
         )
     }
@@ -164,9 +165,12 @@ struct PrivateConversationModelTests {
         #expect(!vm.isBlocked(geoIdentity.publicKeyHex))
 
         // Mute toggle and disappearing timer update settingsRevision.
-        let revBefore = model.settingsRevision
-        model.toggleMute(for: meshPeer)
-        #expect(model.settingsRevision > revBefore)
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            defer { InboxMutedChats.unmute(meshPeer.id) }
+            let revBefore = model.settingsRevision
+            model.toggleMute(for: meshPeer)
+            #expect(model.settingsRevision > revBefore)
+        }
         model.setDisappearingTimer(.hours24, for: meshPeer)
         #expect(model.disappearingTimer(for: meshPeer) == .hours24)
         model.clearHistory(for: meshPeer)
@@ -177,6 +181,10 @@ struct PrivateConversationModelTests {
     @Test("reloadIdentityAfterRestore clears pre-restore outboxes and session caches on identity replacement")
     func reloadIdentityAfterRestoreClearsOutboxesAndCachesOnIdentityReplacement() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
+            let defaults = UserDefaults.standard
+            let previousMode = defaults.object(forKey: PrivacyModeSettings.modeKey)
+            defaults.set(PrivacyMode.everyday.rawValue, forKey: PrivacyModeSettings.modeKey)
+            defer { defaults.set(previousMode, forKey: PrivacyModeSettings.modeKey) }
             defer {
                 CrewRadarStore.shared.wipe()
                 NostrPeerInteropStore.shared.resetForPanic()
@@ -212,6 +220,7 @@ struct PrivateConversationModelTests {
             vm.geohashNostrTransportStorage = makeGeohashAckCaptureTransport(
                 keychain: keychain,
                 idBridge: idBridge,
+                ackPacer: NostrTransport.sharedAckPacer,
                 onSend: { sentAckEvents.append($0) }
             )
             let model = PrivateConversationModel(

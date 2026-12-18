@@ -1970,14 +1970,16 @@ struct ChatMediaTransferCoordinatorContextTests {
         ))
 
         // 2. Offline group live-streamed PTT voice burst (`voice_<16hex>...`) marks `.sent`.
-        let burstFileName = "voice_0123456789abcdef_live.m4a"
-        let liveURL = FileManager.default.temporaryDirectory.appendingPathComponent(burstFileName)
+        let liveDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voice_burst_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: liveDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: liveDir) }
+        let liveURL = liveDir.appendingPathComponent("voice_0123456789abcdef_live.m4a")
         try (Data([0x00, 0x00, 0x00, 0x18]) + Data("ftypM4A live".utf8)).write(to: liveURL)
-        defer { try? FileManager.default.removeItem(at: liveURL) }
         coordinator.sendVoiceNote(at: liveURL)
         #expect(await TestHelpers.waitUntil(
             { context.deliveryStatusUpdates.contains { $0.status == .sent } },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         ))
 
         // 3. handleTransferEvent(.started, .updated, .completed) drives progress -> .sent on a tracked transfer.
