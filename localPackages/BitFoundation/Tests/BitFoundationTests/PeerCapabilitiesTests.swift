@@ -29,7 +29,7 @@ struct PeerCapabilitiesTests {
 
         #expect(PeerCapabilities.uwbRanging.encoded() == Data([0x00, 0x08]))
         #expect(PeerCapabilities.loraBridge.encoded() == Data([0x00, 0x10]))
-        #expect(PeerCapabilities.hybridPQRekey.encoded() == Data([0x00, 0x20]))
+        #expect(PeerCapabilities.hybridPQRekey.encoded() == Data([0x00, 0x80]))
 
         let all: PeerCapabilities = [
             .prekeys,

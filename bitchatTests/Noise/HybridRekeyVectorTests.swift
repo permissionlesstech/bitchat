@@ -123,8 +123,8 @@ struct HybridRekeyVectorTests {
         _ = try initiator.readMessage(try responder.writeMessage(payload: payloads[1]))
         _ = try responder.readMessage(try initiator.writeMessage(payload: payloads[2]))
 
-        let initiatorTransport = try initiator.getTransportCiphersWithRekeyRoot(useExtractedNonce: false)
-        let responderTransport = try responder.getTransportCiphersWithRekeyRoot(useExtractedNonce: false)
+        let initiatorTransport = try initiator.getTransportCiphers(useExtractedNonce: false)
+        let responderTransport = try responder.getTransportCiphers(useExtractedNonce: false)
         #expect(initiatorTransport.handshakeHash.hexEncodedString() == vector.handshakeHash)
         #expect(bytes(initiatorTransport.rekeyRoot).hexEncodedString() == vector.rekeyRoot)
         #expect(bytes(responderTransport.rekeyRoot).hexEncodedString() == vector.rekeyRoot)

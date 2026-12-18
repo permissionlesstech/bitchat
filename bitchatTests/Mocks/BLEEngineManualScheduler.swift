@@ -24,6 +24,11 @@ final class BLEEngineManualScheduler: BLEEngineScheduling, @unchecked Sendable {
         lock.withLock { pending.count }
     }
 
+    /// The manual clock's reading, for tests that time their own delivery.
+    var currentTime: TimeInterval {
+        lock.withLock { now }
+    }
+
     /// Advances the clock, releasing due work in deadline order.
     /// Cancellation keeps its production semantics: dispatch skips a
     /// cancelled `DispatchWorkItem` at execution.

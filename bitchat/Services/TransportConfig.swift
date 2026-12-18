@@ -34,21 +34,24 @@ enum TransportConfig {
     // Opt-in hybrid post-quantum session upgrade. Ordinary traffic stays on
     // the classical keys until both sides prove they hold the new ones, so
     // every limit here only bounds effort; giving up never loses messages.
-    // Inits (each a fresh 1.2 KB X-Wing key) are sent at most this many
-    // times per attempt, while the peer is reachable and has not answered.
-    static let hybridRekeyInitRetryIntervalSeconds: TimeInterval = 8
+    // A session gets one attempt. Its init (a fresh 1.2 KB X-Wing key each
+    // time, so only an answer to the newest init counts) is sent at most
+    // this many times; the wait before each retry doubles from the first
+    // interval (8, 16, then 32 s for the last answer), so answers up to
+    // 32 s late still complete. If none arrives, the session stays classical
+    // until its next handshake.
+    static let hybridRekeyFirstInitRetrySeconds: TimeInterval = 8
     static let hybridRekeyMaxInitAttempts: Int = 3
-    // The initiator's confirmation is sent at most this many times on a
-    // timer. After that, traffic from the peer (proof the link is back)
-    // re-sends it, at most once per nudge interval, until the keys switch.
+    // The initiator's confirmation is sent at most this many times. Any
+    // answer to any copy completes the switch.
     static let hybridRekeyConfirmRetryIntervalSeconds: TimeInterval = 4
     static let hybridRekeyMaxConfirmTransmissions: Int = 4
-    static let hybridRekeyConfirmNudgeIntervalSeconds: TimeInterval = 30
-    // An attempt whose inits all went unanswered is abandoned (the session
-    // stays classical) and restarted after this back-off, at most this many
-    // times per session.
-    static let hybridRekeyRestartBackoffSeconds: TimeInterval = 300
-    static let hybridRekeyMaxRestartsPerSession: Int = 2
+
+    /// Wait after the `initsSent`-th init before retrying (or, after the
+    /// last one, giving up): 8, 16, then 32 s.
+    static func hybridRekeyInitWaitSeconds(afterInit initsSent: Int) -> TimeInterval {
+        hybridRekeyFirstInitRetrySeconds * TimeInterval(1 << max(0, initsSent - 1))
+    }
     static let bleFragmentRelayMinDelayMs: Int = 8          // Faster forwarding for media fragments
     static let bleFragmentRelayMaxDelayMs: Int = 25         // Upper jitter bound for fragment relays
     // Fragment relay TTL in sparse graphs; matches messageTTLDefault so media

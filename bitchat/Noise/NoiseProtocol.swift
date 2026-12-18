@@ -473,18 +473,13 @@ final class NoiseSymmetricState {
         }
     }
     
-    func split(useExtractedNonce: Bool) -> (NoiseCipherState, NoiseCipherState) {
-        let result = splitWithRekeyRoot(useExtractedNonce: useExtractedNonce)
-        return (result.c1, result.c2)
-    }
-
     /// Noise `Split()` plus a third HKDF output used only as the root of the
     /// optional hybrid post-quantum rekey (`NoiseHybridRekeyKDF`).
     ///
     /// HKDF outputs are computed in sequence, so the first two outputs are
     /// byte-for-byte the standard `Split()` keys. Peers that never upgrade
     /// see no difference.
-    func splitWithRekeyRoot(
+    func split(
         useExtractedNonce: Bool
     ) -> (c1: NoiseCipherState, c2: NoiseCipherState, rekeyRoot: SymmetricKey) {
         var output = hkdf(chainingKey: chainingKey, inputKeyMaterial: Data(), numOutputs: 3)
@@ -760,7 +755,11 @@ final class NoiseHandshakeState {
         return currentPattern >= messagePatterns.count
     }
     
-    func getTransportCiphers(useExtractedNonce: Bool) throws -> (send: NoiseCipherState, receive: NoiseCipherState, handshakeHash: Data) {
+    /// Transport keys for this side, the handshake hash, and the root secret
+    /// for an optional hybrid post-quantum rekey of the session.
+    func getTransportCiphers(
+        useExtractedNonce: Bool
+    ) throws -> (send: NoiseCipherState, receive: NoiseCipherState, handshakeHash: Data, rekeyRoot: SymmetricKey) {
         guard isHandshakeComplete() else {
             throw NoiseError.handshakeNotComplete
         }
@@ -768,25 +767,10 @@ final class NoiseHandshakeState {
         // BCH-01-010: Capture handshake hash BEFORE split() clears symmetric state
         let finalHandshakeHash = symmetricState.getHandshakeHash()
 
-        let (c1, c2) = symmetricState.split(useExtractedNonce: useExtractedNonce)
+        let split = symmetricState.split(useExtractedNonce: useExtractedNonce)
 
         // Initiator uses c1 for sending, c2 for receiving
         // Responder uses c2 for sending, c1 for receiving
-        let ciphers = role == .initiator ? (c1, c2) : (c2, c1)
-        return (send: ciphers.0, receive: ciphers.1, handshakeHash: finalHandshakeHash)
-    }
-
-    /// Same as `getTransportCiphers`, plus the root secret for an optional
-    /// hybrid post-quantum rekey of this session.
-    func getTransportCiphersWithRekeyRoot(
-        useExtractedNonce: Bool
-    ) throws -> (send: NoiseCipherState, receive: NoiseCipherState, handshakeHash: Data, rekeyRoot: SymmetricKey) {
-        guard isHandshakeComplete() else {
-            throw NoiseError.handshakeNotComplete
-        }
-
-        let finalHandshakeHash = symmetricState.getHandshakeHash()
-        let split = symmetricState.splitWithRekeyRoot(useExtractedNonce: useExtractedNonce)
         let ciphers = role == .initiator ? (split.c1, split.c2) : (split.c2, split.c1)
         return (
             send: ciphers.0,

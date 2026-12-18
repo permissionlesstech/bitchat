@@ -239,9 +239,6 @@ extension BLEService {
                 deferOutboundUntilConvergence: deferOutboundUntilConvergence,
                 sendInitialStateAndAnnounce: false
             )
-            if !deferOutboundUntilConvergence {
-                resumeHybridRekeyAfterRestore(for: normalizedPeerID, sessionGeneration: generation)
-            }
             return
         }
 

@@ -440,7 +440,7 @@ struct NoiseHybridRekeyTests {
         let service = NoiseEncryptionService(keychain: MockKeychain())
         let peerID = PeerID(str: "0011223344556677")
         // An ordinary payload is refused before any session lookup.
-        #expect(throws: NoiseSecurityError.messageTooLarge) {
+        #expect(throws: NoiseHybridRekeyError.malformedPacket) {
             try service.encryptHybridRekeyControl(
                 Data([NoisePayloadType.privateMessage.rawValue, 0x01]),
                 for: peerID,

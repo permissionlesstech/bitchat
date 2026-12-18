@@ -2,32 +2,20 @@ import BitFoundation
 import BitLogger
 import Foundation
 
-/// Per-peer progress of the opt-in hybrid post-quantum session upgrade on
-/// the initiator, keyed to one Noise session generation so a replaced
-/// session never inherits retries or retransmissions from the old one.
+/// The initiator's progress through the one hybrid post-quantum upgrade
+/// attempt a Noise session gets, keyed to that session's generation so a
+/// replaced session never inherits retries from the old one.
 struct BLEHybridRekeyAttempt {
     let sessionGeneration: UUID
     var initsSent = 0
     var responseReceived = false
     var confirmsSent = 0
-    /// Every init went unanswered; the session reads as classical again.
+    /// The attempt ended without new keys: no answer arrived, a step failed,
+    /// or the user turned the offer off. The session stays classical until
+    /// its next handshake.
     var abandoned = false
-    var restarts = 0
-    /// The back-off restart came due while the peer had withdrawn its
-    /// offer. The next authenticated peer state that offers it again runs
-    /// that restart (still within the restart budget).
-    var restartAwaitingOffer = false
     /// The keys switched; nothing is left to do for this generation.
     var finished = false
-    /// A scheduled step found the peer unreachable or the session
-    /// quarantined and stopped. Peer traffic or a rollback resumes it.
-    var paused = false
-    /// Names the one live timer chain; a timer from an older chain finds a
-    /// different token and stops, so chains never double up.
-    var timerToken = UUID()
-    /// Set while a confirmation went out recently; peer traffic nudges a
-    /// re-send only after the cooldown timer for this token clears it.
-    var confirmCooldownToken: UUID?
 }
 
 /// Lock-backed because session teardown (`noteNoiseSessionCleared`) can run
@@ -40,18 +28,12 @@ final class BLEHybridRekeyAttemptStore: @unchecked Sendable {
         lock.withLock { attempts[peerID] }
     }
 
-    /// Starts tracking `generation`. Returns false while this generation has
-    /// an attempt, so repeated peer-state packets start one upgrade. Only a
-    /// user action (`allowRestartingAbandoned`) revives an abandoned attempt
-    /// outside the bounded restart back-off; its restart count is kept.
-    func begin(for peerID: PeerID, generation: UUID, allowRestartingAbandoned: Bool) -> Bool {
+    /// Starts tracking `generation`. Returns false if this generation
+    /// already had its attempt, so each session tries at most once.
+    func begin(for peerID: PeerID, generation: UUID) -> Bool {
         lock.withLock {
-            var next = BLEHybridRekeyAttempt(sessionGeneration: generation)
-            if let existing = attempts[peerID], existing.sessionGeneration == generation {
-                guard existing.abandoned, allowRestartingAbandoned else { return false }
-                next.restarts = existing.restarts
-            }
-            attempts[peerID] = next
+            if attempts[peerID]?.sessionGeneration == generation { return false }
+            attempts[peerID] = BLEHybridRekeyAttempt(sessionGeneration: generation)
             return true
         }
     }
@@ -92,37 +74,20 @@ extension BLEService {
         hybridRekeyKEMProvider()
     }
 
-    /// Starts the upgrade once the peer has proven, inside this exact Noise
-    /// session, that it offers it. Only the session's Noise initiator starts,
-    /// so the two sides never race to begin.
+    /// Starts the session's one upgrade attempt once the peer has proven,
+    /// inside this exact Noise session, that it offers the upgrade. Only the
+    /// session's Noise initiator starts, so the two sides never race.
     func startHybridRekeyIfEligible(
         with peerID: PeerID,
         sessionGeneration generation: UUID,
-        peerCapabilities: PeerCapabilities,
-        allowRestartingAbandoned: Bool = false
+        peerCapabilities: PeerCapabilities
     ) {
         let peerID = peerID.toShort()
         guard peerCapabilities.contains(.hybridPQRekey),
               let kem = offeredHybridRekeyKEM,
               noiseService.sessionRole(for: peerID, sessionGeneration: generation) == .initiator,
-              noiseService.hybridRekeyStatus(for: peerID) == .classical else {
-            return
-        }
-        if !allowRestartingAbandoned,
-           let existing = hybridRekeyAttempts.attempt(for: peerID),
-           existing.sessionGeneration == generation,
-           existing.abandoned,
-           existing.restartAwaitingOffer {
-            // The peer offers the upgrade again after its back-off restart
-            // found the offer withdrawn: run that restart now.
-            restartHybridRekey(with: peerID, sessionGeneration: generation)
-            return
-        }
-        guard hybridRekeyAttempts.begin(
-                for: peerID,
-                generation: generation,
-                allowRestartingAbandoned: allowRestartingAbandoned
-              ) else {
+              noiseService.hybridRekeyStatus(for: peerID) == .classical,
+              hybridRekeyAttempts.begin(for: peerID, generation: generation) else {
             return
         }
         SecureLogger.info(
@@ -132,12 +97,14 @@ extension BLEService {
         sendHybridRekeyInit(to: peerID, sessionGeneration: generation, using: kem)
     }
 
-    /// Re-evaluates every authenticated session after the user changes the
-    /// post-quantum preference. Turning it on starts the upgrade where we are
-    /// the initiator and re-sends our authenticated state where we are the
-    /// responder, so the initiator learns the offer. Turning it off re-sends
-    /// the state without the offer and stops attempts that have not
-    /// exchanged keys yet. Sessions that already switched keep their keys.
+    /// Applies a change to the post-quantum preference to live sessions.
+    /// Each one gets our authenticated state again, so the peer learns
+    /// whether we offer the upgrade now; where we are the responder, that
+    /// is what lets the initiator start. Where we are the initiator,
+    /// turning it on starts the upgrade if this session has not tried yet,
+    /// and turning it off stops an attempt that has not exchanged keys yet.
+    /// A session that already tried keeps its result until its next
+    /// handshake.
     func refreshHybridRekeyPreference() {
         messageQueue.async { [weak self] in
             guard let self, !self.isPanicSuspended else { return }
@@ -149,31 +116,16 @@ extension BLEService {
                       let role = self.noiseService.sessionRole(for: peerID, sessionGeneration: generation) else {
                     continue
                 }
-                let status = self.noiseService.hybridRekeyStatus(for: peerID)
+                self.emitAuthenticatedPeerStatePacket(to: peerID)
+                guard role == .initiator else { continue }
                 if offered {
-                    switch role {
-                    case .initiator:
-                        self.startHybridRekeyIfEligible(
-                            with: peerID,
-                            sessionGeneration: generation,
-                            peerCapabilities: entry.state.capabilities,
-                            allowRestartingAbandoned: true
-                        )
-                    case .responder:
-                        // Also while pending keys from an unanswered round
-                        // remain: the initiator may still hold our earlier
-                        // withdrawal and refuse to restart without this.
-                        if status != .hybrid {
-                            self.emitAuthenticatedPeerStatePacket(to: peerID)
-                        }
-                    }
+                    self.startHybridRekeyIfEligible(
+                        with: peerID,
+                        sessionGeneration: generation,
+                        peerCapabilities: entry.state.capabilities
+                    )
                 } else {
-                    if role == .initiator {
-                        self.withdrawHybridRekeyAttempt(with: peerID, sessionGeneration: generation)
-                    }
-                    if status != .hybrid {
-                        self.emitAuthenticatedPeerStatePacket(to: peerID)
-                    }
+                    self.withdrawHybridRekeyAttempt(with: peerID, sessionGeneration: generation)
                 }
             }
         }
@@ -194,8 +146,9 @@ extension BLEService {
         // Only the current established generation sends upgrade replies. A
         // quarantined (receive-only) transport may still promote pending keys
         // while decrypting, which is safe because promotion needs proof that
-        // the peer holds them. After a rollback the initiator's confirmation
-        // retransmits and nudges reach the restored session and converge.
+        // the peer holds them. A reply skipped here is not queued: a later
+        // confirmation copy or ordinary traffic finishes the switch, or the
+        // session stays classical.
         guard noiseService.sessionGeneration(for: peerID) == generation else { return }
 
         switch type {
@@ -210,44 +163,6 @@ extension BLEService {
         }
     }
 
-    /// Called after a ciphertext from `peerID` authenticated and was
-    /// dispatched. Traffic proves the link works, so a paused step resumes,
-    /// and an initiator still waiting for the responder's answer re-sends
-    /// its confirmation (throttled). Engine-only.
-    func noteHybridRekeyPeerTraffic(from peerID: PeerID, sessionGeneration generation: UUID) {
-        let peerID = peerID.toShort()
-        guard let attempt = hybridRekeyAttempts.attempt(for: peerID),
-              attempt.sessionGeneration == generation,
-              !attempt.finished else {
-            return
-        }
-        if attempt.paused {
-            resumeHybridRekey(with: peerID, sessionGeneration: generation)
-        } else if attempt.responseReceived, !attempt.abandoned {
-            nudgeHybridConfirm(to: peerID, sessionGeneration: generation)
-        }
-    }
-
-    /// A rolled-back quarantine restores the same session generation; any
-    /// step that came due while the transport was receive-only resumes.
-    /// Engine-only.
-    func resumeHybridRekeyAfterRestore(for peerID: PeerID, sessionGeneration generation: UUID) {
-        resumeHybridRekey(with: peerID.toShort(), sessionGeneration: generation)
-    }
-
-    /// A verified announce from a peer whose upgrade step paused while it
-    /// was out of reach resumes that step. Engine-only and cheap otherwise.
-    func resumeHybridRekeyAfterPeerReturned(_ peerID: PeerID) {
-        let peerID = peerID.toShort()
-        guard let attempt = hybridRekeyAttempts.attempt(for: peerID),
-              attempt.paused,
-              !attempt.finished,
-              attempt.sessionGeneration == noiseService.sessionGeneration(for: peerID) else {
-            return
-        }
-        resumeHybridRekey(with: peerID, sessionGeneration: attempt.sessionGeneration)
-    }
-
     // MARK: - Initiator Steps
 
     private func sendHybridRekeyInit(
@@ -255,7 +170,7 @@ extension BLEService {
         sessionGeneration generation: UUID,
         using kem: NoiseHybridKEM
     ) {
-        var token: UUID?
+        var initsSent = 0
         let mayAttempt = hybridRekeyAttempts.update(for: peerID, generation: generation) { attempt in
             guard !attempt.responseReceived,
                   !attempt.abandoned,
@@ -264,10 +179,10 @@ extension BLEService {
                 return false
             }
             attempt.initsSent += 1
-            token = attempt.timerToken
+            initsSent = attempt.initsSent
             return true
         }
-        guard mayAttempt, let token else { return }
+        guard mayAttempt else { return }
 
         do {
             let packet = try noiseService.beginHybridRekey(
@@ -285,17 +200,20 @@ extension BLEService {
             return
         }
 
-        engineScheduler.schedule(after: TransportConfig.hybridRekeyInitRetryIntervalSeconds) { [weak self] in
+        // Each init replaces the key pair, so the wait doubles: a slow link
+        // still gets a reply to the newest init back before it is replaced.
+        let wait = TransportConfig.hybridRekeyInitWaitSeconds(afterInit: initsSent)
+        engineScheduler.schedule(after: wait) { [weak self] in
             guard let self,
-                  self.hybridRekeyTimerGate(for: peerID, generation: generation, token: token) != nil else {
+                  self.liveHybridRekeyAttempt(for: peerID, generation: generation) != nil else {
                 return
             }
             self.continueHybridRekeyInit(to: peerID, sessionGeneration: generation)
         }
     }
 
-    /// Retries an unanswered init, or abandons the attempt once the retry
-    /// budget is spent or the user withdrew the offer.
+    /// Retries an unanswered init, or abandons the attempt once every init
+    /// went unanswered.
     private func continueHybridRekeyInit(to peerID: PeerID, sessionGeneration generation: UUID) {
         guard let attempt = hybridRekeyAttempts.attempt(for: peerID),
               attempt.sessionGeneration == generation,
@@ -314,80 +232,27 @@ extension BLEService {
 
     private func abandonHybridRekey(with peerID: PeerID, sessionGeneration generation: UUID) {
         noiseService.abandonHybridRekeyAttempt(with: peerID, sessionGeneration: generation)
-        var restartToken: UUID?
         hybridRekeyAttempts.update(for: peerID, generation: generation) { attempt in
             attempt.abandoned = true
-            attempt.paused = false
-            attempt.timerToken = UUID()
-            if attempt.restarts < TransportConfig.hybridRekeyMaxRestartsPerSession {
-                restartToken = attempt.timerToken
-            }
             return true
         }
         SecureLogger.info(
             "Hybrid upgrade with \(peerID.id.prefix(8))… got no response; session stays classical",
             category: .noise
         )
-        guard let restartToken, offeredHybridRekeyKEM != nil else { return }
-        engineScheduler.schedule(after: TransportConfig.hybridRekeyRestartBackoffSeconds) { [weak self] in
-            guard let self,
-                  self.hybridRekeyTimerGate(for: peerID, generation: generation, token: restartToken) != nil else {
-                return
-            }
-            self.restartHybridRekey(with: peerID, sessionGeneration: generation)
-        }
     }
 
     /// The user turned the offer off: stop an attempt that has not exchanged
-    /// keys yet, with no automatic restart.
+    /// keys yet.
     private func withdrawHybridRekeyAttempt(with peerID: PeerID, sessionGeneration generation: UUID) {
         let withdrawn = hybridRekeyAttempts.update(for: peerID, generation: generation) { attempt in
-            guard !attempt.responseReceived, !attempt.finished else { return false }
+            guard !attempt.responseReceived, !attempt.abandoned, !attempt.finished else { return false }
             attempt.abandoned = true
-            attempt.paused = false
-            attempt.restarts = TransportConfig.hybridRekeyMaxRestartsPerSession
-            attempt.timerToken = UUID()
             return true
         }
         if withdrawn {
             noiseService.abandonHybridRekeyAttempt(with: peerID, sessionGeneration: generation)
         }
-    }
-
-    private func restartHybridRekey(with peerID: PeerID, sessionGeneration generation: UUID) {
-        guard let kem = offeredHybridRekeyKEM,
-              noiseService.sessionRole(for: peerID, sessionGeneration: generation) == .initiator,
-              noiseService.hybridRekeyStatus(for: peerID) == .classical else {
-            return
-        }
-        guard privateMediaSessions.authenticatedCapabilities(for: peerID, generation: generation)?
-                .contains(.hybridPQRekey) == true else {
-            // Withdrawn for now: keep the restart (and its budget) until the
-            // peer's authenticated state offers the upgrade again.
-            hybridRekeyAttempts.update(for: peerID, generation: generation) { attempt in
-                guard attempt.abandoned,
-                      attempt.restarts < TransportConfig.hybridRekeyMaxRestartsPerSession else {
-                    return false
-                }
-                attempt.restartAwaitingOffer = true
-                return true
-            }
-            return
-        }
-        let restarted = hybridRekeyAttempts.update(for: peerID, generation: generation) { attempt in
-            guard attempt.abandoned,
-                  attempt.restarts < TransportConfig.hybridRekeyMaxRestartsPerSession else {
-                return false
-            }
-            attempt.restarts += 1
-            attempt.abandoned = false
-            attempt.restartAwaitingOffer = false
-            attempt.initsSent = 0
-            attempt.timerToken = UUID()
-            return true
-        }
-        guard restarted else { return }
-        sendHybridRekeyInit(to: peerID, sessionGeneration: generation, using: kem)
     }
 
     private func handleHybridRekeyResponse(
@@ -406,20 +271,13 @@ extension BLEService {
                 from: peerID,
                 sessionGeneration: generation
             )
-            var token: UUID?
             hybridRekeyAttempts.update(for: peerID, generation: generation) { attempt in
                 attempt.responseReceived = true
                 attempt.confirmsSent = 1
-                attempt.paused = false
-                attempt.timerToken = UUID()
-                token = attempt.timerToken
                 return true
             }
             broadcastPacket(noiseEncryptedPacket(confirmation, to: peerID))
-            startHybridConfirmCooldown(for: peerID, sessionGeneration: generation)
-            if let token {
-                scheduleHybridConfirmRetransmit(to: peerID, sessionGeneration: generation, token: token)
-            }
+            scheduleHybridConfirmRetransmit(to: peerID, sessionGeneration: generation)
         } catch {
             SecureLogger.warning(
                 "Rejected hybrid upgrade response from \(peerID.id.prefix(8))…: \(error)",
@@ -428,60 +286,21 @@ extension BLEService {
         }
     }
 
-    private func scheduleHybridConfirmRetransmit(
-        to peerID: PeerID,
-        sessionGeneration generation: UUID,
-        token: UUID
-    ) {
+    private func scheduleHybridConfirmRetransmit(to peerID: PeerID, sessionGeneration generation: UUID) {
         engineScheduler.schedule(after: TransportConfig.hybridRekeyConfirmRetryIntervalSeconds) { [weak self] in
             guard let self,
-                  let attempt = self.hybridRekeyTimerGate(for: peerID, generation: generation, token: token),
-                  attempt.confirmsSent < TransportConfig.hybridRekeyMaxConfirmTransmissions else {
+                  let attempt = self.liveHybridRekeyAttempt(for: peerID, generation: generation),
+                  attempt.confirmsSent < TransportConfig.hybridRekeyMaxConfirmTransmissions,
+                  self.retransmitHybridConfirm(to: peerID, sessionGeneration: generation) else {
                 return
             }
-            guard self.retransmitHybridConfirm(to: peerID, sessionGeneration: generation, countsTowardBudget: true) else {
-                return
-            }
-            self.scheduleHybridConfirmRetransmit(to: peerID, sessionGeneration: generation, token: token)
-        }
-    }
-
-    private func nudgeHybridConfirm(to peerID: PeerID, sessionGeneration generation: UUID) {
-        guard noiseService.sessionGeneration(for: peerID) == generation else { return }
-        let due = hybridRekeyAttempts.update(for: peerID, generation: generation) { attempt in
-            attempt.responseReceived
-                && !attempt.finished
-                && !attempt.paused
-                && attempt.confirmCooldownToken == nil
-        }
-        guard due else { return }
-        retransmitHybridConfirm(to: peerID, sessionGeneration: generation, countsTowardBudget: false)
-    }
-
-    /// Blocks nudged re-sends for one nudge interval after any confirmation.
-    private func startHybridConfirmCooldown(for peerID: PeerID, sessionGeneration generation: UUID) {
-        let cooldown = UUID()
-        hybridRekeyAttempts.update(for: peerID, generation: generation) { attempt in
-            attempt.confirmCooldownToken = cooldown
-            return true
-        }
-        engineScheduler.schedule(after: TransportConfig.hybridRekeyConfirmNudgeIntervalSeconds) { [weak self] in
-            self?.hybridRekeyAttempts.update(for: peerID, generation: generation) { attempt in
-                guard attempt.confirmCooldownToken == cooldown else { return false }
-                attempt.confirmCooldownToken = nil
-                return true
-            }
+            self.scheduleHybridConfirmRetransmit(to: peerID, sessionGeneration: generation)
         }
     }
 
     /// Re-sends the initiator's confirmation under the pending key. Returns
     /// false when nothing was sent (keys already switched, or an error).
-    @discardableResult
-    private func retransmitHybridConfirm(
-        to peerID: PeerID,
-        sessionGeneration generation: UUID,
-        countsTowardBudget: Bool
-    ) -> Bool {
+    private func retransmitHybridConfirm(to peerID: PeerID, sessionGeneration generation: UUID) -> Bool {
         do {
             guard let confirmation = try noiseService.retransmitHybridConfirm(
                 to: peerID,
@@ -490,14 +309,11 @@ extension BLEService {
                 markHybridRekeyFinished(for: peerID, sessionGeneration: generation)
                 return false
             }
-            if countsTowardBudget {
-                hybridRekeyAttempts.update(for: peerID, generation: generation) { attempt in
-                    attempt.confirmsSent += 1
-                    return true
-                }
+            hybridRekeyAttempts.update(for: peerID, generation: generation) { attempt in
+                attempt.confirmsSent += 1
+                return true
             }
             broadcastPacket(noiseEncryptedPacket(confirmation, to: peerID))
-            startHybridConfirmCooldown(for: peerID, sessionGeneration: generation)
             return true
         } catch {
             SecureLogger.warning(
@@ -581,79 +397,25 @@ extension BLEService {
 
     // MARK: - Helpers
 
-    /// Common gate for every scheduled step: returns the attempt when the
-    /// step should run now. A quarantined session or an unreachable peer
-    /// pauses the attempt instead of spending its budget; a replaced session
-    /// or a newer timer chain simply ends this one.
-    private func hybridRekeyTimerGate(
-        for peerID: PeerID,
-        generation: UUID,
-        token: UUID
-    ) -> BLEHybridRekeyAttempt? {
+    /// The attempt a scheduled step belongs to, while that step should still
+    /// run: the attempt is open and its session is the current one. A
+    /// replaced or quarantined session ends the timer chain, and the
+    /// session stays classical.
+    private func liveHybridRekeyAttempt(for peerID: PeerID, generation: UUID) -> BLEHybridRekeyAttempt? {
         guard !isPanicSuspended,
               let attempt = hybridRekeyAttempts.attempt(for: peerID),
               attempt.sessionGeneration == generation,
-              attempt.timerToken == token,
-              !attempt.finished else {
+              !attempt.abandoned,
+              !attempt.finished,
+              noiseService.sessionGeneration(for: peerID) == generation else {
             return nil
         }
-        let currentGeneration = noiseService.sessionGeneration(for: peerID)
-        if currentGeneration == generation, isPeerReachable(peerID) {
-            return attempt
-        }
-        if currentGeneration == nil || currentGeneration == generation {
-            hybridRekeyAttempts.update(for: peerID, generation: generation) { attempt in
-                guard attempt.timerToken == token else { return false }
-                attempt.paused = true
-                return true
-            }
-        }
-        return nil
-    }
-
-    private func resumeHybridRekey(with peerID: PeerID, sessionGeneration generation: UUID) {
-        guard !isPanicSuspended,
-              noiseService.sessionGeneration(for: peerID) == generation,
-              isPeerReachable(peerID) else {
-            return
-        }
-        enum Step { case restart, confirm, initiate }
-        var step: Step?
-        var token: UUID?
-        hybridRekeyAttempts.update(for: peerID, generation: generation) { attempt in
-            guard attempt.paused, !attempt.finished else { return false }
-            attempt.paused = false
-            attempt.timerToken = UUID()
-            token = attempt.timerToken
-            if attempt.abandoned {
-                step = attempt.restarts < TransportConfig.hybridRekeyMaxRestartsPerSession ? .restart : nil
-            } else if attempt.responseReceived {
-                step = .confirm
-            } else {
-                step = .initiate
-            }
-            return true
-        }
-        switch step {
-        case .restart:
-            restartHybridRekey(with: peerID, sessionGeneration: generation)
-        case .confirm:
-            if retransmitHybridConfirm(to: peerID, sessionGeneration: generation, countsTowardBudget: false),
-               let token {
-                scheduleHybridConfirmRetransmit(to: peerID, sessionGeneration: generation, token: token)
-            }
-        case .initiate:
-            continueHybridRekeyInit(to: peerID, sessionGeneration: generation)
-        case nil:
-            return
-        }
+        return attempt
     }
 
     private func markHybridRekeyFinished(for peerID: PeerID, sessionGeneration generation: UUID) {
         hybridRekeyAttempts.update(for: peerID, generation: generation) { attempt in
             attempt.finished = true
-            attempt.paused = false
-            attempt.timerToken = UUID()
             return true
         }
     }

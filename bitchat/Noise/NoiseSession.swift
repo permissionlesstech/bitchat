@@ -76,8 +76,9 @@ class NoiseSession: @unchecked Sendable {
     /// The replaced receive keys, kept briefly for reordered mesh packets.
     private var retiredReceiveCipher: NoiseCipherState?
     private var retiredReceiveDeadline = Date.distantPast
-    private var sendUsesHybridKeys = false
-    private var receiveUsesHybridKeys = false
+    /// Both directions use the promoted hybrid keys. The pending keys are
+    /// staged, promoted and cleared as a pair, so one flag covers both.
+    private var usesHybridKeys = false
     /// The peer proved it sends only on the current (hybrid) keys: it sent
     /// ordinary traffic or a `switched` confirmation under them.
     private var peerSwitchedToHybridKeys = false
@@ -188,7 +189,7 @@ class NoiseSession: @unchecked Sendable {
     }
 
     private func completeHandshake(_ handshake: NoiseHandshakeState) throws {
-        let transport = try handshake.getTransportCiphersWithRekeyRoot(useExtractedNonce: true)
+        let transport = try handshake.getTransportCiphers(useExtractedNonce: true)
         sendCipher = transport.send
         receiveCipher = transport.receive
         hybridRekeyRoot = transport.rekeyRoot
@@ -491,11 +492,8 @@ class NoiseSession: @unchecked Sendable {
                 || pendingReceiveCipher != nil {
                 return .upgrading
             }
-            if sendUsesHybridKeys && receiveUsesHybridKeys && peerSwitchedToHybridKeys {
-                return .hybrid
-            }
-            if sendUsesHybridKeys || receiveUsesHybridKeys {
-                return .upgrading
+            if usesHybridKeys {
+                return peerSwitchedToHybridKeys ? .hybrid : .upgrading
             }
             return .classical
         }
@@ -576,7 +574,7 @@ class NoiseSession: @unchecked Sendable {
     /// Ordinary traffic or a `switched` confirmation is that proof, and
     /// starts the grace window for old-key packets still in flight.
     private func noteCurrentKeyTrafficLocked(_ plaintext: Data) {
-        guard !peerSwitchedToHybridKeys, receiveUsesHybridKeys else { return }
+        guard !peerSwitchedToHybridKeys, usesHybridKeys else { return }
         if plaintext.first == NoisePayloadType.hybridRekeyConfirm.rawValue {
             guard let confirm = NoiseHybridRekeyConfirmPacket.decode(Data(plaintext.dropFirst())),
                   confirm.phase == .switched else {
@@ -592,22 +590,21 @@ class NoiseSession: @unchecked Sendable {
     }
 
     private func promotePendingHybridKeysLocked() {
-        guard let pendingReceive = pendingReceiveCipher else { return }
+        guard let pendingReceive = pendingReceiveCipher,
+              let pendingSend = pendingSendCipher else {
+            return
+        }
 
         retiredReceiveCipher?.clearSensitiveData()
         retiredReceiveCipher = receiveCipher
         retiredReceiveDeadline = .distantFuture
         receiveCipher = pendingReceive
         pendingReceiveCipher = nil
-        receiveUsesHybridKeys = true
+        sendCipher?.clearSensitiveData()
+        sendCipher = pendingSend
+        pendingSendCipher = nil
+        usesHybridKeys = true
         peerSwitchedToHybridKeys = false
-
-        if let pendingSend = pendingSendCipher {
-            sendCipher?.clearSensitiveData()
-            sendCipher = pendingSend
-            pendingSendCipher = nil
-            sendUsesHybridKeys = true
-        }
         // One upgrade per session: the root has done its job.
         hybridRekeyRoot = nil
         lastPromotedRekeyID = pendingRekeyID
@@ -636,8 +633,7 @@ class NoiseSession: @unchecked Sendable {
         handshakeHash = Data()
         lastHybridAttempt = 0
         lastPromotedRekeyID = nil
-        sendUsesHybridKeys = false
-        receiveUsesHybridKeys = false
+        usesHybridKeys = false
         peerSwitchedToHybridKeys = false
     }
 
@@ -646,7 +642,7 @@ class NoiseSession: @unchecked Sendable {
     private func checkHybridRekeyAllowedLocked() throws -> SymmetricKey {
         guard case .established = state else { throw NoiseHybridRekeyError.notEstablished }
         guard !isPastLifetimeLocked() else { throw NoiseHybridRekeyError.sessionExpired }
-        guard !sendUsesHybridKeys, !receiveUsesHybridKeys else {
+        guard !usesHybridKeys else {
             throw NoiseHybridRekeyError.alreadyUpgraded
         }
         guard let root = hybridRekeyRoot else { throw NoiseHybridRekeyError.notEstablished }

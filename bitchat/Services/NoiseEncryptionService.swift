@@ -1026,8 +1026,10 @@ extension NoiseEncryptionService {
         sessionGeneration: UUID
     ) throws -> Data {
         guard let rawType = typedPayload.first,
-              NoisePayloadType(rawValue: rawType)?.isHybridRekeyControl == true,
-              NoiseSecurityValidator.validateMessageSize(typedPayload) else {
+              NoisePayloadType(rawValue: rawType)?.isHybridRekeyControl == true else {
+            throw NoiseHybridRekeyError.malformedPacket
+        }
+        guard NoiseSecurityValidator.validateMessageSize(typedPayload) else {
             throw NoiseSecurityError.messageTooLarge
         }
         guard rateLimiter.allowMessage(from: peerID) else {

@@ -50,7 +50,9 @@ public struct PeerCapabilities: OptionSet, Equatable, Hashable, Sendable {
     /// (ML-KEM-768 + X25519) exchange mixed into established Noise
     /// transport keys (Noise payloads `0x26`–`0x28`). Sent only inside the
     /// Noise-authenticated peer state, never in the public announce.
-    public static let hybridPQRekey = PeerCapabilities(rawValue: 1 << 13)
+    /// Bits 13 and 14 are claimed by open proposals (DM compose time,
+    /// peer-ID rotation), so this takes bit 15.
+    public static let hybridPQRekey = PeerCapabilities(rawValue: 1 << 15)
 
     /// Minimal little-endian byte encoding; always at least one byte so an
     /// empty set is distinguishable from an absent TLV.
