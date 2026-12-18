@@ -340,7 +340,11 @@ extension BLEService {
                 self?.isAcceptedIngressPayload(packet, from: validationPeerID) ?? false
             },
             processReassembledPacket: { [weak self] packet, peerID in
-                self?.handleReceivedPacket(packet, from: peerID)
+                self?.handleReceivedPacket(
+                    packet,
+                    from: peerID,
+                    isReassembledFromFragments: true
+                )
             }
         )
     }
