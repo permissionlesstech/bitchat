@@ -12,12 +12,134 @@
 import BitFoundation
 import Foundation
 
+/// Pre-indexed alias-aware lookup over `EncryptedHistoryStore.timers`.
+/// Resolves the strictest disappearing timer configured on a peer ID or any
+/// authenticated short (16-hex) / stable Noise-key (64-hex) / fingerprint alias.
+struct DisappearingTimerLookup {
+    private let timers: [PeerID: DisappearingTimer]
+    private let byShortID: [PeerID: DisappearingTimer]
+    private let byFingerprint: [String: DisappearingTimer]
+
+    init(
+        timers: [PeerID: DisappearingTimer],
+        fingerprintForPeer: (PeerID) -> String?,
+        fingerprintForNoiseKey: (Data) -> String = { $0.sha256Fingerprint() }
+    ) {
+        self.timers = timers
+        guard !timers.isEmpty else {
+            self.byShortID = [:]
+            self.byFingerprint = [:]
+            return
+        }
+        var byShort: [PeerID: DisappearingTimer] = [:]
+        var byFP: [String: DisappearingTimer] = [:]
+        for (timerPeerID, timer) in timers where !timerPeerID.isGroup && !timerPeerID.isGeoDM {
+            if let noiseKey = timerPeerID.noiseKey {
+                let shortID = timerPeerID.toShort()
+                byShort[shortID] = DisappearingTimer.stricter(byShort[shortID] ?? .off, timer)
+                let fp = fingerprintForPeer(timerPeerID) ?? fingerprintForNoiseKey(noiseKey)
+                byFP[fp] = DisappearingTimer.stricter(byFP[fp] ?? .off, timer)
+            } else if let fp = fingerprintForPeer(timerPeerID) {
+                byFP[fp] = DisappearingTimer.stricter(byFP[fp] ?? .off, timer)
+            }
+        }
+        self.byShortID = byShort
+        self.byFingerprint = byFP
+    }
+
+    func timer(
+        for peerID: PeerID,
+        alternatePeerID: PeerID? = nil,
+        fingerprint: String? = nil
+    ) -> DisappearingTimer {
+        guard !timers.isEmpty else { return .off }
+        var result = timers[peerID] ?? .off
+        if let alternatePeerID {
+            result = DisappearingTimer.stricter(result, timers[alternatePeerID] ?? .off)
+        }
+        guard !peerID.isGroup, !peerID.isGeoDM else { return result }
+        if peerID.isShort, let shortTimer = byShortID[peerID] {
+            result = DisappearingTimer.stricter(result, shortTimer)
+        }
+        if let alternatePeerID, alternatePeerID.isShort, let shortTimer = byShortID[alternatePeerID] {
+            result = DisappearingTimer.stricter(result, shortTimer)
+        }
+        if peerID.noiseKey != nil {
+            result = DisappearingTimer.stricter(result, timers[peerID.toShort()] ?? .off)
+        }
+        if let alternatePeerID, alternatePeerID.noiseKey != nil {
+            result = DisappearingTimer.stricter(result, timers[alternatePeerID.toShort()] ?? .off)
+        }
+        if let fingerprint, let fpTimer = byFingerprint[fingerprint] {
+            result = DisappearingTimer.stricter(result, fpTimer)
+        }
+        return result
+    }
+}
+
 extension ChatViewModel {
 
     // MARK: - Encrypted Local History & Disappearing Timers
 
     func disappearingTimer(for peerID: PeerID) -> DisappearingTimer {
         encryptedHistoryStore.timer(for: peerID)
+    }
+
+    func makeDisappearingTimerLookup(
+        fingerprintForNoiseKey: (Data) -> String = { $0.sha256Fingerprint() }
+    ) -> DisappearingTimerLookup {
+        DisappearingTimerLookup(
+            timers: encryptedHistoryStore.timers,
+            fingerprintForPeer: { getFingerprint(for: $0) },
+            fingerprintForNoiseKey: fingerprintForNoiseKey
+        )
+    }
+
+    /// Returns `true` when `peerID` (or any authenticated short/stable alias of
+    /// the same contact) is configured as RAM-only (`.ephemeral`).
+    func isRAMOnlyConversation(for peerID: PeerID) -> Bool {
+        if encryptedHistoryStore.timer(for: peerID) == .ephemeral {
+            return true
+        }
+        guard !peerID.isGroup, !peerID.isGeoDM, !encryptedHistoryStore.timers.isEmpty else {
+            return false
+        }
+        let targetFingerprint = getFingerprint(for: peerID) ?? peerID.noiseKey?.sha256Fingerprint()
+        return makeDisappearingTimerLookup().timer(for: peerID, fingerprint: targetFingerprint) == .ephemeral
+    }
+
+    /// Returns `true` when durable disappearing timers are still loading or
+    /// unavailable (fail closed), when the open private/group/Geo-DM chat (or
+    /// any authenticated short/stable/fingerprint alias) is RAM-only, or when
+    /// any RAM-only conversation holds in-memory messages.
+    func hasActiveRAMOnlyConversation() -> Bool {
+        if encryptedHistoryStore.hasPendingTimerLoad {
+            return true
+        }
+        guard !encryptedHistoryStore.timers.isEmpty else {
+            return false
+        }
+        let lookup = makeDisappearingTimerLookup()
+        if let selected = selectedPrivateChatPeer {
+            let fp = (selected.isGroup || selected.isGeoDM)
+                ? nil
+                : (getFingerprint(for: selected) ?? selected.noiseKey?.sha256Fingerprint())
+            if lookup.timer(for: selected, fingerprint: fp) == .ephemeral {
+                return true
+            }
+        }
+        for (id, conversation) in conversations.conversationsByID {
+            guard !conversation.messages.isEmpty,
+                  case .direct(let handle) = id else { continue }
+            let peerID = handle.routingPeerID
+            let fp = (peerID.isGroup || peerID.isGeoDM)
+                ? nil
+                : (getFingerprint(for: peerID) ?? peerID.noiseKey?.sha256Fingerprint())
+            if lookup.timer(for: peerID, fingerprint: fp) == .ephemeral {
+                return true
+            }
+        }
+        return false
     }
 
     func setDisappearingTimer(_ timer: DisappearingTimer, for peerID: PeerID) {
