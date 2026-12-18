@@ -1,3 +1,4 @@
+import Combine
 import CoreLocation
 import MapKit
 import XCTest
@@ -213,6 +214,50 @@ final class LocationStateManagerTests: XCTestCase {
             manager.availableChannels.count == GeohashChannelLevel.allCases.count
         }
         XCTAssertTrue(channelsBack)
+    }
+
+    func test_selectPlaceChannel_keepsSavedTeleportWhenModelMirrorLagsRevocation() async {
+        let locationManager = MockLocationManager(authorizationStatus: .authorizedAlways)
+        let manager = LocationStateManager(
+            storage: makeStorage(),
+            locationManager: locationManager,
+            geocoder: MockLocationGeocoder(),
+            shouldInitializeCoreLocation: true
+        )
+        let model = LocationChannelsModel(manager: manager)
+        let authorized = await waitUntil { manager.permissionState == .authorized }
+        XCTAssertTrue(authorized)
+
+        // A saved teleport mark for #9q, then a fix that also lists #9q.
+        manager.markTeleported(for: "9q", true)
+        let sanFrancisco = CLLocation(latitude: 37.7749, longitude: -122.4194)
+        manager.locationManager(CLLocationManager(), didUpdateLocations: [sanFrancisco])
+        let fixLoaded = await waitUntil { model.availableChannels.contains { $0.geohash == "9q" } }
+        XCTAssertTrue(fixLoaded)
+
+        // Open the bookmark in the hop after revocation empties the manager's
+        // list, before the model's mirror follows and while it still lists #9q.
+        let regionCell = GeohashChannel(level: .region, geohash: "9q")
+        var mirrorStillListedCell = false
+        let tap = manager.$availableChannels
+            .filter(\.isEmpty)
+            .sink { _ in
+                MainActor.assumeIsolated {
+                    mirrorStillListedCell = model.availableChannels.contains { $0.geohash == "9q" }
+                    model.selectPlaceChannel(regionCell)
+                }
+            }
+        locationManager.authorizationStatus = .denied
+        manager.locationManager(CLLocationManager(), didChangeAuthorization: .denied)
+
+        let selected = await waitUntil {
+            manager.permissionState == .denied && manager.selectedChannel == .location(regionCell)
+        }
+        tap.cancel()
+        XCTAssertTrue(selected)
+        XCTAssertTrue(mirrorStillListedCell)
+        // No regional fix is left, so the saved teleport mark must stay.
+        XCTAssertTrue(manager.teleported)
     }
 
     func test_selectPlaceChannel_preservesTeleportedBookmarkAfterPermissionRevocation() async {
