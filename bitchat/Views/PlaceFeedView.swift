@@ -348,6 +348,8 @@ private struct PlaceFeedPostRow: View {
     let reactions: [AggregatedReaction]
     let onSelectAuthorProfile: (FeedAuthorProfileTarget) -> Void
     let onBlockPubkey: (String) -> Void
+    let onBlockBoardAuthor: (String) -> Void
+    let onReportContent: (ContentReportReason) -> Void
     let onOpenThread: () -> Void
     let onToggleReaction: (String) -> Void
     let onDelete: () -> Void
@@ -394,12 +396,23 @@ private struct PlaceFeedPostRow: View {
                     profileStore.ensureProfiles(for: [hex])
                 }
             } : nil,
-            onBlockAuthor: (!isOwn && authorHex != nil) ? {
-                guard let hex = authorHex else { return }
-                LocalWebOfTrustService.shared.blockNostrAuthor(hex)
-                followsStore.unfollow(hex)
-                onBlockPubkey(hex.lowercased())
-            } : nil,
+            onBlockAuthor: {
+                guard !isOwn else { return nil }
+                if let hex = authorHex {
+                    return {
+                        LocalWebOfTrustService.shared.blockNostrAuthor(hex)
+                        followsStore.unfollow(hex)
+                        onBlockPubkey(hex.lowercased())
+                    }
+                }
+                if let boardKey = item.boardAuthorSigningKeyHex {
+                    return {
+                        onBlockBoardAuthor(boardKey)
+                    }
+                }
+                return nil
+            }(),
+            onReportContent: isOwn ? nil : onReportContent,
             onOpenThread: onOpenThread,
             onToggleReaction: onToggleReaction,
             onDelete: onDelete
@@ -432,6 +445,7 @@ private struct PlaceFeedContent: View {
     let maxDraftLines: Int
 
     private let profileStore = NostrProfileStore.shared
+    @ObservedObject private var moderationStore = ContentModerationStore.shared
     @ThemedPalette private var palette
     @State private var blockedPubkeys: Set<String> = LocalWebOfTrustService.shared.blockedNostrPubkeys()
     @State private var selectedAuthorProfile: FeedAuthorProfileTarget?
@@ -452,6 +466,8 @@ private struct PlaceFeedContent: View {
             filter: filter,
             query: searchQuery,
             blockedPubkeys: blockedPubkeys,
+            blockedBoardAuthorKeys: moderationStore.blockedBoardAuthorKeys,
+            hiddenItemIDs: moderationStore.reportedContentIDs,
             replyCount: { manager.replyCount(forRootID: $0) },
             reactionCount: { manager.totalReactionCount(forNoteID: $0) },
             isVouched: { item in
@@ -533,6 +549,10 @@ private struct PlaceFeedContent: View {
                             reactions: item.nostrNote.map { manager.reactions(forNoteID: $0.id) } ?? [],
                             onSelectAuthorProfile: { selectedAuthorProfile = $0 },
                             onBlockPubkey: { blockedPubkeys.insert($0) },
+                            onBlockBoardAuthor: { moderationStore.blockBoardAuthor(signingKeyHex: $0) },
+                            onReportContent: { reason in
+                                moderationStore.reportAndHideContent(id: item.id, reason: reason)
+                            },
                             onOpenThread: {
                                 if let note = item.nostrNote {
                                     selectedThreadRoot = note

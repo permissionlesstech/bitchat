@@ -3,6 +3,22 @@ import SwiftUI
 extension AppInfoView {
     // MARK: - Info pane
 
+    private static let privacyPolicyURL = URL(string: "https://github.com/permissionlesstech/bitchat/blob/main/PRIVACY_POLICY.md")
+
+    private var appVersionLabel: String? {
+        guard let shortVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+              !shortVersion.isEmpty else {
+            return nil
+        }
+        let buildNumber = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? ""
+        return String(
+            format: String(localized: "app_info.version_format", defaultValue: "Version %@ (%@)", comment: "App version and build number label in About pane"),
+            locale: .current,
+            shortVersion,
+            buildNumber
+        )
+    }
+
     @ViewBuilder
     var infoContent: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -16,6 +32,12 @@ extension AppInfoView {
                     .bitchatFont(size: 14)
                     .foregroundColor(secondaryTextColor)
                     .multilineTextAlignment(.center)
+
+                if let versionLabel = appVersionLabel {
+                    Text(verbatim: versionLabel)
+                        .bitchatFont(size: 11, weight: .medium)
+                        .foregroundColor(secondaryTextColor.opacity(0.85))
+                }
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 10)
@@ -62,6 +84,46 @@ extension AppInfoView {
                     FeatureRow(info: Strings.Privacy.noTracking)
                     Divider().opacity(0.35)
                     FeatureRow(info: Strings.Privacy.panic)
+                    Divider().opacity(0.35)
+                    infoGuideRow(
+                        icon: "hand.raised.fill",
+                        tint: palette.accent,
+                        title: String(localized: "app_info.guidelines.title", defaultValue: "Community Guidelines", comment: "Title for community safety guidelines row in About pane"),
+                        detail: String(localized: "app_info.guidelines.description", defaultValue: "Abuse, harassment, illegal content, and spam are not tolerated in public channels or feeds. You can report and hide any post or block its author at any time.", comment: "Description of zero-tolerance community guidelines and local moderation tools")
+                    )
+                    if let policyURL = Self.privacyPolicyURL {
+                        Divider().opacity(0.35)
+                        Link(destination: policyURL) {
+                            HStack(alignment: .top, spacing: 12) {
+                                Image(systemName: "doc.text.fill")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(palette.accentBlue)
+                                    .frame(width: 30, height: 30)
+                                    .background(palette.accentBlue.opacity(0.12))
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(String(localized: "app_info.privacy.policy_title", defaultValue: "Privacy Policy", comment: "Link title to open the bitchat Privacy Policy"))
+                                        .bitchatFont(size: 14, weight: .semibold)
+                                        .foregroundColor(palette.accentBlue)
+                                    Text(String(localized: "app_info.privacy.policy_description", defaultValue: "Read what bitchat stores on your device and what optional internet features send.", comment: "Subtitle for the Privacy Policy link in About pane"))
+                                        .bitchatFont(size: 12)
+                                        .foregroundColor(secondaryTextColor)
+                                        .multilineTextAlignment(.leading)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+
+                                Spacer()
+
+                                Image(systemName: "arrow.up.right.square")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(secondaryTextColor)
+                                    .padding(.top, 2)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
             }
 

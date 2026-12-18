@@ -25,6 +25,7 @@ struct HomeFeedView: View {
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
     private let followsStore = NostrFollowsStore.shared
     private let profileStore = NostrProfileStore.shared
+    @ObservedObject private var moderationStore = ContentModerationStore.shared
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ThemedPalette private var palette
 
@@ -65,8 +66,9 @@ struct HomeFeedView: View {
 
     private var visibleItems: [HomeFeedItem] {
         let items = feedManager.filteredItems(scope: scope, sort: sort, filter: filter)
-        guard !blockedPubkeys.isEmpty else { return items }
-        return items.filter { !blockedPubkeys.contains($0.note.pubkey.lowercased()) }
+        let hiddenIDs = moderationStore.reportedContentIDs
+        guard !blockedPubkeys.isEmpty || !hiddenIDs.isEmpty else { return items }
+        return items.filter { !blockedPubkeys.contains($0.note.pubkey.lowercased()) && !hiddenIDs.contains($0.note.id) }
     }
 
     private var hasAnySources: Bool {
@@ -237,6 +239,9 @@ struct HomeFeedView: View {
                             placeLabel: placeLabel,
                             onSelectAuthorProfile: { selectedAuthorProfile = $0 },
                             onBlockPubkey: { blockedPubkeys.insert($0) },
+                            onReportContent: { reason in
+                                moderationStore.reportAndHideContent(id: item.note.id, reason: reason)
+                            },
                             onTapPlace: postGeohash.map { gh in
                                 {
                                     onSelectPlace(gh, locationChannelsModel.bookmarkNames[gh])
@@ -468,6 +473,7 @@ private struct HomeFeedPostRow: View {
     let placeLabel: String?
     let onSelectAuthorProfile: (FeedAuthorProfileTarget) -> Void
     let onBlockPubkey: (String) -> Void
+    let onReportContent: (ContentReportReason) -> Void
     let onTapPlace: (() -> Void)?
     let onOpenThread: (() -> Void)?
     let onToggleReaction: ((String) -> Void)?
@@ -519,6 +525,7 @@ private struct HomeFeedPostRow: View {
                 followsStore.unfollow(authorHex)
                 onBlockPubkey(authorHex.lowercased())
             },
+            onReportContent: isOwn ? nil : onReportContent,
             onOpenThread: onOpenThread,
             onToggleReaction: onToggleReaction,
             onDelete: onDelete

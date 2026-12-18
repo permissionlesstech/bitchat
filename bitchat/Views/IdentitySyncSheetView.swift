@@ -157,11 +157,27 @@ struct IdentitySyncSheetView: View {
     private func confirmationTitle(for action: PendingDestructiveAction?) -> String {
         switch action {
         case .adoptLinkedIdentity:
-            return "Replace Local Identity?"
+            return String(
+                localized: "identity.link.replace_title",
+                defaultValue: "Replace Local Identity?",
+                comment: "Confirmation alert title before adopting a linked device identity"
+            )
         case .restoreBackup:
-            return "Overwrite Local Identity?"
+            return String(
+                localized: "identity.backup.overwrite_title",
+                defaultValue: "Overwrite Local Identity?",
+                comment: "Confirmation alert title before restoring an identity backup"
+            )
         case .unlinkDevice(let device):
-            return "Unlink \(device.name)?"
+            return String(
+                format: String(
+                    localized: "identity.unlink.title",
+                    defaultValue: "Unlink %@?",
+                    comment: "Confirmation alert title before removing a linked device"
+                ),
+                locale: .current,
+                device.name
+            )
         case .none:
             return ""
         }
@@ -182,11 +198,28 @@ struct IdentitySyncSheetView: View {
     private func confirmationMessage(for action: PendingDestructiveAction) -> String {
         switch action {
         case .adoptLinkedIdentity:
-            return "Linking this device will overwrite your current local identity keys, contacts, and groups with the primary device's identity. This cannot be undone."
+            return String(
+                localized: "identity.link.replace_message",
+                defaultValue: "Linking this device will overwrite your current local identity keys, contacts, and groups with the primary device's identity. This cannot be undone.",
+                comment: "Confirmation alert body before adopting a linked identity"
+            )
         case .restoreBackup:
-            return "Restoring from backup will overwrite your current local identity keys, contacts, and groups on this device. This cannot be undone."
+            return String(
+                localized: "identity.backup.overwrite_message",
+                defaultValue: "Restoring from backup will overwrite your current local identity keys, contacts, and groups on this device. This cannot be undone.",
+                comment: "Confirmation alert body before restoring an identity backup"
+            )
         case .unlinkDevice(let device):
-            return "Remove \(device.name) (\(device.platform)) from your linked devices list? Multi-device sync copies will stop if no other linked devices remain."
+            return String(
+                format: String(
+                    localized: "identity.unlink.message",
+                    defaultValue: "Remove %1$@ (%2$@) from your linked devices list? Multi-device sync copies will stop if no other linked devices remain.",
+                    comment: "Confirmation alert body before unlinking a device"
+                ),
+                locale: .current,
+                device.name,
+                device.platform
+            )
         }
     }
 
@@ -235,14 +268,22 @@ struct IdentitySyncSheetView: View {
                             .buttonStyle(.plain)
                         }
 
-                        Text(verbatim: "After the other device finishes linking, confirm below to turn on multi-device message sync immediately.")
+                        Text(String(
+                            localized: "identity.link.confirm_hint",
+                            defaultValue: "After the other device finishes linking, confirm below to turn on multi-device message sync immediately.",
+                            comment: "Hint explaining how to confirm a linked device offer"
+                        ))
                             .bitchatFont(size: 11)
                             .foregroundColor(palette.secondary)
 
                         Button {
                             confirmActiveLinkOffer()
                         } label: {
-                            Text(verbatim: "Confirm Linked Device")
+                            Text(String(
+                                localized: "identity.link.confirm_button",
+                                defaultValue: "Confirm Linked Device",
+                                comment: "Button to confirm a linked device and activate multi-device sync"
+                            ))
                                 .bitchatFont(size: 12, weight: .semibold)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 8)

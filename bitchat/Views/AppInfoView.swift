@@ -420,27 +420,51 @@ struct AppInfoView: View {
     private func historyClearAlertTitle(for action: PendingHistoryClearAction?) -> String {
         switch action {
         case .switchToStealth:
-            return "Switch to Stealth Mode?"
+            return String(
+                localized: "app_info.privacy.switch_stealth_title",
+                defaultValue: "Switch to Stealth Mode?",
+                comment: "Confirmation alert title before switching to Stealth Mode and deleting saved history"
+            )
         case .disableHistoryPersistence, .none:
-            return "Turn Off Saved Chat History?"
+            return String(
+                localized: "app_info.privacy.disable_history_title",
+                defaultValue: "Turn Off Saved Chat History?",
+                comment: "Confirmation alert title before disabling encrypted chat history persistence"
+            )
         }
     }
 
     private func historyClearAlertConfirmLabel(for action: PendingHistoryClearAction) -> String {
         switch action {
         case .switchToStealth:
-            return "Switch & Delete History"
+            return String(
+                localized: "app_info.privacy.switch_stealth_confirm",
+                defaultValue: "Switch & Delete History",
+                comment: "Destructive confirm button when switching to Stealth Mode"
+            )
         case .disableHistoryPersistence:
-            return "Delete Saved History"
+            return String(
+                localized: "app_info.privacy.disable_history_confirm",
+                defaultValue: "Delete Saved History",
+                comment: "Destructive confirm button when disabling saved chat history"
+            )
         }
     }
 
     private func historyClearAlertMessage(for action: PendingHistoryClearAction) -> String {
         switch action {
         case .switchToStealth:
-            return "Switching to Stealth Mode permanently deletes saved encrypted private chat history and cached media on this device. Future chats stay in RAM only."
+            return String(
+                localized: "app_info.privacy.switch_stealth_message",
+                defaultValue: "Switching to Stealth Mode permanently deletes saved encrypted private chat history and cached media on this device. Future chats stay in RAM only.",
+                comment: "Explanation shown before switching to Stealth Mode"
+            )
         case .disableHistoryPersistence:
-            return "Turning off Save Encrypted Chat History permanently deletes saved private messages and cached media on this device."
+            return String(
+                localized: "app_info.privacy.disable_history_message",
+                defaultValue: "Turning off Save Encrypted Chat History permanently deletes saved private messages and cached media on this device.",
+                comment: "Explanation shown before turning off saved encrypted chat history"
+            )
         }
     }
 
@@ -973,7 +997,7 @@ struct AppInfoView: View {
                                 Text(String(localized: "app_info.settings.advanced.title", defaultValue: "Advanced & Network", comment: "Collapsible section title for relays, mesh bridge, custom push gateway, and location controls"))
                                     .bitchatFont(size: 13, weight: .semibold)
                                     .foregroundColor(textColor)
-                                Text(String(localized: "app_info.settings.advanced.subtitle", defaultValue: "Mesh Bridge, Nostr relays, custom push server, location, and topology.", comment: "Collapsible section subtitle for advanced network controls"))
+                                Text(String(localized: "app_info.settings.advanced.subtitle", defaultValue: "Mesh Bridge, Nostr relays, location, and topology.", comment: "Collapsible section subtitle for advanced network controls"))
                                     .bitchatFont(size: 11)
                                     .foregroundColor(secondaryTextColor)
                             }

@@ -419,6 +419,7 @@ extension ChatViewModel {
         }
         BlossomMediaService.clearEncryptedRemoteMediaCache()
         PublicChatModel.clearPersistedLastViewedMeshTimestamp(in: userDefaults)
+        ContentModerationStore.shared.clearPersistedData()
         mediaTransferCoordinator.cancelPendingImagePreparation()
         liveVoiceCoordinator.cancelActiveBurstsForMediaWipe()
         prepareForLocalMediaWipe()
