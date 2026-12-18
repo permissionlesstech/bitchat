@@ -1045,13 +1045,14 @@ private struct ContactMediaThumbnail: View {
         .buttonStyle(.plain)
         .accessibilityLabel(String(localized: "media.image.accessibility.preview", defaultValue: "Shared photo", comment: "Accessibility label for a shared photo thumbnail"))
         .task(id: url) {
-            if let cached = ImageDownsampler.cachedImage(for: url, maxPixelSize: 200) {
+            let thumbSize = ImageDownsampler.contactThumbnailMaxPixelSize
+            if let cached = ImageDownsampler.cachedImage(for: url, maxPixelSize: thumbSize) {
                 image = cached
                 return
             }
             let targetURL = url
             let loaded = await Task.detached(priority: .userInitiated) {
-                ImageDownsampler.loadDownsampledImage(from: targetURL, maxPixelSize: 200)
+                ImageDownsampler.loadDownsampledImage(from: targetURL, maxPixelSize: thumbSize)
             }.value
             if !Task.isCancelled, let loaded {
                 image = loaded
