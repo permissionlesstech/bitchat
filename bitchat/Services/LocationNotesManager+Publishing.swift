@@ -8,54 +8,6 @@ import Foundation
 extension LocationNotesManager {
     // MARK: - Publishing (Posts, NIP-10 Replies, NIP-25 Reactions)
 
-    /// Send a location note synchronously for the current geohash using the
-    /// per-geohash identity (preserved for NoticesView and existing tests).
-    func send(
-        content: String,
-        nickname: String,
-        expiresAt: Date? = nil,
-        urgent: Bool = false,
-        teleported: Bool = false,
-        replyTo: NostrProtocol.ThreadReference? = nil
-    ) {
-        guard let trimmed = content.trimmedOrNilIfEmpty else { return }
-        let relays = dependencies.relayLookup(geohash, TransportConfig.nostrGeoRelayCount)
-        guard dependencies.activationAllowed(), !relays.isEmpty else {
-            state = relays.isEmpty ? .noRelays : .connecting
-            errorMessage = Strings.noRelays
-            SecureLogger.warning("LocationNotesManager: send blocked, relays unavailable for geohash=\(geohash)", category: .nostr)
-            return
-        }
-        do {
-            let id = try dependencies.deriveIdentity(geohash)
-            ownPubkey = id.publicKeyHex.lowercased()
-            let event = try NostrProtocol.createGeohashTextNote(
-                content: trimmed,
-                geohash: geohash,
-                senderIdentity: id,
-                nickname: nickname,
-                expiresAt: expiresAt,
-                urgent: urgent,
-                replyTo: replyTo,
-                teleported: teleported,
-                createdAt: dependencies.now()
-            )
-            publishAndEcho(
-                event: event,
-                relays: relays,
-                content: trimmed,
-                nickname: nickname,
-                expiresAt: expiresAt,
-                urgent: urgent,
-                teleported: teleported,
-                replyTo: replyTo
-            )
-        } catch {
-            SecureLogger.error("LocationNotesManager: failed to send note: \(error)", category: .nostr)
-            errorMessage = Strings.failedToSend(error.localizedDescription)
-        }
-    }
-
     /// Signs synchronously and publishes a kind-1 Place Feed post or NIP-10
     /// reply. Supports dual-posture identity: `.placePersona` (unlinkable
     /// per-geohash key, default) or `.publicHandle` (persistent primary key,
@@ -316,6 +268,7 @@ extension LocationNotesManager {
             if let rootID = note.rootEventID {
                 var thread = repliesByRootID[rootID] ?? []
                 thread.removeAll { $0.id == note.id }
+                liveNoteIDs.remove(note.id)
                 if thread.isEmpty {
                     repliesByRootID.removeValue(forKey: rootID)
                 } else {
@@ -323,6 +276,8 @@ extension LocationNotesManager {
                 }
             } else {
                 notes.removeAll { $0.id == note.id }
+                liveRootNoteIDs.remove(note.id)
+                liveNoteIDs.remove(note.id)
             }
             return true
         } catch {
@@ -340,11 +295,17 @@ extension LocationNotesManager {
             for evictedNote in notes.suffix(removed) {
                 let id = evictedNote.id.lowercased()
                 evictedTargetIDs.insert(id)
+                liveRootNoteIDs.remove(evictedNote.id)
+                liveNoteIDs.remove(evictedNote.id)
                 if let thread = repliesByRootID.removeValue(forKey: id) {
                     for reply in thread {
                         evictedTargetIDs.insert(reply.id.lowercased())
+                        liveNoteIDs.remove(reply.id)
                     }
                 }
+            }
+            if repliesByRootID.count < Self.maxTrackedReplyThreads {
+                nextReplyOrphanSweepAt = Self.maxTrackedReplyThreads
             }
             notes = Array(notes.prefix(maxNotesInMemory))
             pruneReactionState(forEvictedTargetIDs: evictedTargetIDs)
@@ -359,45 +320,17 @@ extension LocationNotesManager {
             reactionEmojiOrderByTarget.removeValue(forKey: targetID)
             reactionsByNoteID.removeValue(forKey: targetID)
         }
-        reactionMetaByEventID = reactionMetaByEventID.filter { !evictedTargetIDs.contains($0.value.targetID) }
-        ownReactionEventIDs = ownReactionEventIDs.filter { key, _ in
-            guard let sep = key.firstIndex(of: "\u{0}") else { return true }
-            return !evictedTargetIDs.contains(String(key[..<sep]))
+        if reactionActorsByTarget.count < Self.maxTrackedReactionTargets {
+            nextReactionOrphanSweepAt = Self.maxTrackedReactionTargets
         }
-    }
-
-    /// One-shot dead-drop publish without holding a subscription: pins a
-    /// note to `geohash` that expires via NIP-40. Returns false when no geo
-    /// relays are known or signing fails.
-    @MainActor
-    static func postDrop(
-        content: String,
-        nickname: String,
-        geohash: String,
-        expiry: TimeInterval = TransportConfig.locationDropExpirySeconds,
-        dependencies: LocationNotesDependencies = .live
-    ) -> Bool {
-        guard let trimmed = content.trimmedOrNilIfEmpty else { return false }
-        let normalizedGeohash = geohash.lowercased()
-        let relays = dependencies.relayLookup(normalizedGeohash, TransportConfig.nostrGeoRelayCount)
-        guard dependencies.activationAllowed(), !relays.isEmpty else {
-            SecureLogger.warning("LocationNotesManager: drop blocked, relays unavailable for geohash=\(normalizedGeohash)", category: .nostr)
-            return false
+        if !reactionMetaByEventID.isEmpty {
+            reactionMetaByEventID = reactionMetaByEventID.filter { !evictedTargetIDs.contains($0.value.targetID) }
         }
-        do {
-            let identity = try dependencies.deriveIdentity(normalizedGeohash)
-            let event = try NostrProtocol.createGeohashTextNote(
-                content: trimmed,
-                geohash: normalizedGeohash,
-                senderIdentity: identity,
-                nickname: nickname,
-                expiresAt: dependencies.now().addingTimeInterval(expiry)
-            )
-            dependencies.sendEvent(event, relays)
-            return true
-        } catch {
-            SecureLogger.error("LocationNotesManager: failed to post drop: \(error)", category: .nostr)
-            return false
+        if !ownReactionEventIDs.isEmpty {
+            ownReactionEventIDs = ownReactionEventIDs.filter { key, _ in
+                guard let sep = key.firstIndex(of: "\u{0}") else { return true }
+                return !evictedTargetIDs.contains(String(key[..<sep]))
+            }
         }
     }
 }

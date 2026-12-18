@@ -20,13 +20,11 @@ struct PlaceThreadSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ThemedPalette private var palette
 
     private let followsStore = NostrFollowsStore.shared
     private let profileStore = NostrProfileStore.shared
 
-    @State private var replyDraft = ""
     /// Optional nested reply target inside the thread (nil replies directly to rootNote).
     @State private var replyTarget: LocationNotesManager.Note?
     @State private var blockedPubkeys: Set<String> = LocalWebOfTrustService.shared.blockedNostrPubkeys()
@@ -46,23 +44,14 @@ struct PlaceThreadSheet: View {
         return all.filter { !blockedPubkeys.contains($0.pubkey.lowercased()) }
     }
 
-    private var maxDraftLines: Int {
-        dynamicTypeSize.isAccessibilitySize ? 5 : 3
-    }
-
-    private var sendEnabled: Bool {
-        let trimmed = replyDraft.trimmed
-        return !trimmed.isEmpty && trimmed.utf8.count <= BoardWireConstants.contentMaxBytes && !manager.isSending
-    }
-
-    private var replyCountHeader: String {
-        if replies.count == 1 {
+    private func replyCountHeader(count: Int) -> String {
+        if count == 1 {
             return String(localized: "place_feed.thread.replies_one", defaultValue: "1 reply", comment: "Header count when a Place Feed thread has 1 reply")
         }
         return String(
             format: String(localized: "place_feed.thread.replies_many", defaultValue: "%lld replies", comment: "Header count when a Place Feed thread has multiple replies"),
             locale: .current,
-            replies.count
+            count
         )
     }
 
@@ -75,6 +64,7 @@ struct PlaceThreadSheet: View {
             )
 
             let currentReplies = replies
+            let repliesByID = Dictionary(currentReplies.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
@@ -152,12 +142,12 @@ struct PlaceThreadSheet: View {
 
                         // Section divider / reply count
                         if !currentReplies.isEmpty {
-                            ThemedSectionLabel(text: replyCountHeader.uppercased())
+                            ThemedSectionLabel(text: replyCountHeader(count: currentReplies.count).uppercased())
                                 .padding(.horizontal, 4)
                                 .padding(.top, 2)
 
                             ForEach(currentReplies) { reply in
-                                replyRow(reply)
+                                replyRow(reply, parentReply: reply.replyToEventID.flatMap { repliesByID[$0] })
                             }
                         } else {
                             Text(String(localized: "place_feed.thread.no_replies", defaultValue: "No replies yet — start the conversation.", comment: "Empty state inside a Place Feed thread with zero replies"))
@@ -185,7 +175,11 @@ struct PlaceThreadSheet: View {
                 }
             }
 
-            composer
+            PlaceThreadComposerBar(
+                isSending: manager.isSending,
+                replyTarget: $replyTarget,
+                onSubmit: submitReply
+            )
         }
         .themedSurface()
         .onAppear {
@@ -235,7 +229,10 @@ struct PlaceThreadSheet: View {
         )
     }
 
-    private func replyRow(_ reply: LocationNotesManager.Note) -> some View {
+    private func replyRow(
+        _ reply: LocationNotesManager.Note,
+        parentReply: LocationNotesManager.Note?
+    ) -> some View {
         let isOwn = manager.isOwnNote(reply)
         let authorColor = isOwn
             ? PeerColorContrast.selfColor(isDark: colorScheme == .dark)
@@ -249,9 +246,6 @@ struct PlaceThreadSheet: View {
         let isFollowingReplyAuthor = followsStore.isFollowing(reply.pubkey)
         let isExplicitlyFollowingReplyAuthor = followsStore.isExplicitlyFollowing(reply.pubkey)
         let authorTrust = LocalWebOfTrustService.shared.trust(forNostrPubkey: reply.pubkey)
-        let parentReply = reply.replyToEventID.flatMap { parentID in
-            replies.first(where: { $0.id == parentID })
-        }
         let openReplyAuthorProfile = {
             selectedAuthorProfile = FeedAuthorProfileTarget(
                 pubkeyHex: reply.pubkey,
@@ -483,7 +477,50 @@ struct PlaceThreadSheet: View {
         }
     }
 
-    private var composer: some View {
+    private func submitReply(_ content: String) -> Bool {
+        let target = replyTarget ?? rootNote
+        let reference = NostrProtocol.ThreadReference(
+            rootEventID: rootNote.id,
+            replyEventID: target.id == rootNote.id ? nil : target.id,
+            replyAuthorPubkey: target.pubkey
+        )
+        if manager.sendFeedPost(
+            content: content,
+            nickname: senderNickname,
+            expiresAt: nil,
+            urgent: false,
+            teleported: isTeleported,
+            replyTo: reference
+        ) {
+            replyTarget = nil
+            scrollToSubmittedReplyToken &+= 1
+            return true
+        }
+        return false
+    }
+}
+
+/// Isolated reply composer holding its own draft `@State` so typing never
+/// invalidates or re-renders the `PlaceThreadSheet` reply `LazyVStack`.
+private struct PlaceThreadComposerBar: View {
+    let isSending: Bool
+    @Binding var replyTarget: LocationNotesManager.Note?
+    let onSubmit: (String) -> Bool
+
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ThemedPalette private var palette
+    @State private var replyDraft = ""
+
+    private var maxDraftLines: Int {
+        dynamicTypeSize.isAccessibilitySize ? 5 : 3
+    }
+
+    private var sendEnabled: Bool {
+        let trimmed = replyDraft.trimmed
+        return !trimmed.isEmpty && trimmed.utf8.count <= BoardWireConstants.contentMaxBytes && !isSending
+    }
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let target = replyTarget {
                 HStack(spacing: 6) {
@@ -529,8 +566,13 @@ struct PlaceThreadSheet: View {
                 .themedInputBackground()
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                Button(action: submitReply) {
-                    if manager.isSending {
+                Button {
+                    guard let content = replyDraft.trimmedOrNilIfEmpty else { return }
+                    if onSubmit(content) {
+                        replyDraft = ""
+                    }
+                } label: {
+                    if isSending {
                         ProgressView()
                             .frame(width: 32, height: 32)
                     } else {
@@ -549,27 +591,5 @@ struct PlaceThreadSheet: View {
         }
         .padding(.top, 8)
         .themedChromePanel(edge: .bottom)
-    }
-
-    private func submitReply() {
-        guard let content = replyDraft.trimmedOrNilIfEmpty else { return }
-        let target = replyTarget ?? rootNote
-        let reference = NostrProtocol.ThreadReference(
-            rootEventID: rootNote.id,
-            replyEventID: target.id == rootNote.id ? nil : target.id,
-            replyAuthorPubkey: target.pubkey
-        )
-        if manager.sendFeedPost(
-            content: content,
-            nickname: senderNickname,
-            expiresAt: nil,
-            urgent: false,
-            teleported: isTeleported,
-            replyTo: reference
-        ) {
-            replyDraft = ""
-            replyTarget = nil
-            scrollToSubmittedReplyToken &+= 1
-        }
     }
 }

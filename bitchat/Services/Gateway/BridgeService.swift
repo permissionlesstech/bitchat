@@ -221,6 +221,7 @@ final class BridgeService: ObservableObject {
     private var injectedRadioAliases: [String: String] = [:]
     private var injectedEventIDsByRadioID: [String: Set<String>] = [:]
     private var injectedRadioAliasOrder: [String] = []
+    private var nextAliasPruneThreshold: Int = Limits.maxTrackedRadioAliases + max(1, Limits.maxTrackedRadioAliases / 4)
 
     /// Cells the rendezvous subscription covers (own + neighbor ring).
     private(set) var subscribedCells: Set<String> = []
@@ -247,6 +248,7 @@ final class BridgeService: ObservableObject {
 
     /// pubkey -> (lastSeen, last known nickname).
     private var participants: [String: (lastSeen: Date, nickname: String?)] = [:]
+    private var oldestParticipantSeenAt: Date = .distantFuture
 
     private let defaults: UserDefaults
     private let now: () -> Date
@@ -336,6 +338,7 @@ final class BridgeService: ObservableObject {
             inboundEventTimes.removeAll()
             inboundEventTimesBySigner.removeAll()
             participants.removeAll()
+            oldestParticipantSeenAt = .distantFuture
             bridgedPeerCount = 0
             bridgedParticipants = []
         }
@@ -367,6 +370,7 @@ final class BridgeService: ObservableObject {
         signatureVerificationTokens = Double(Limits.signatureVerificationAttemptsPerMinute)
         signatureVerificationLastRefillAt = nil
         participants.removeAll(keepingCapacity: false)
+        oldestParticipantSeenAt = .distantFuture
         bridgedPeerCount = 0
         bridgedParticipants = []
         injectedMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
@@ -375,6 +379,7 @@ final class BridgeService: ObservableObject {
         injectedRadioAliases.removeAll(keepingCapacity: false)
         injectedEventIDsByRadioID.removeAll(keepingCapacity: false)
         injectedRadioAliasOrder.removeAll(keepingCapacity: false)
+        nextAliasPruneThreshold = Limits.maxTrackedRadioAliases + max(1, Limits.maxTrackedRadioAliases / 4)
         onEnabledChanged?(false)
     }
 
@@ -630,7 +635,8 @@ final class BridgeService: ObservableObject {
             removeInjectedInbound?(eventID)
             injectedRadioAliases.removeValue(forKey: eventID)
         }
-        injectedRadioAliasOrder.removeAll { eventIDs.contains($0) }
+        // Leave removed IDs lazily tombstoned in `injectedRadioAliasOrder`;
+        // `recordRadioAlias` compacts dead tombstones in amortized O(1).
 
         // A relay event can already be waiting inside the multi-gateway jitter
         // window. Remove it now so it cannot consume BLE airtime after the
@@ -842,20 +848,26 @@ final class BridgeService: ObservableObject {
         injectedRadioAliases[eventID] = radioMessageID
         injectedEventIDsByRadioID[radioMessageID, default: []].insert(eventID)
         injectedRadioAliasOrder.append(eventID)
-        guard injectedRadioAliasOrder.count > Limits.maxTrackedRadioAliases,
-              let isInjectedInboundPresent else { return }
+        guard injectedRadioAliasOrder.count >= nextAliasPruneThreshold else { return }
 
         // Arrival order and signed event timestamps are independent. The
         // conversation cap trims by timestamp, so blindly evicting the oldest
         // alias could discard the proof for a still-visible row and then
         // actively delete that history. Prune only aliases whose exact row is
         // already absent; temporary overflow is safer than losing radio-wins
-        // reconciliation for any visible bridge message.
-        var overflow = injectedRadioAliasOrder.count - Limits.maxTrackedRadioAliases
+        // reconciliation for any visible bridge message. Amortize pruning via
+        // a high-water threshold + backoff so sustained live bursts stay O(1)
+        // amortized instead of rescanning on every insert.
+        let beforeCount = injectedRadioAliasOrder.count
+        var overflow = max(0, injectedRadioAliases.count - Limits.maxTrackedRadioAliases)
         var retained: [String] = []
-        retained.reserveCapacity(injectedRadioAliasOrder.count)
+        retained.reserveCapacity(beforeCount)
         for candidate in injectedRadioAliasOrder {
-            if overflow > 0, !isInjectedInboundPresent(candidate) {
+            guard injectedRadioAliases[candidate] != nil else {
+                // Lazy tombstone removed by `handleAuthenticatedRadioMessage`.
+                continue
+            }
+            if overflow > 0, let isInjectedInboundPresent, !isInjectedInboundPresent(candidate) {
                 if let removedRadioID = injectedRadioAliases.removeValue(forKey: candidate) {
                     injectedEventIDsByRadioID[removedRadioID]?.remove(candidate)
                     if injectedEventIDsByRadioID[removedRadioID]?.isEmpty == true {
@@ -868,11 +880,24 @@ final class BridgeService: ObservableObject {
             }
         }
         injectedRadioAliasOrder = retained
+        let baseIncrement = max(1, Limits.maxTrackedRadioAliases / 4)
+        if retained.count <= Limits.maxTrackedRadioAliases {
+            nextAliasPruneThreshold = Limits.maxTrackedRadioAliases + baseIncrement
+        } else {
+            let reclaimed = beforeCount - retained.count
+            let increment = (reclaimed * 10 < beforeCount)
+                ? max(baseIncrement, retained.count / 4)
+                : baseIncrement
+            nextAliasPruneThreshold = retained.count + increment
+        }
     }
 
     private func recordParticipant(_ pubkey: String, nickname: String?) {
-        let cutoff = now().addingTimeInterval(-Limits.participantFreshnessSeconds)
-        participants = participants.filter { $0.value.lastSeen >= cutoff }
+        let timestamp = now()
+        let cutoff = timestamp.addingTimeInterval(-Limits.participantFreshnessSeconds)
+        if oldestParticipantSeenAt < cutoff {
+            pruneExpiredParticipants(cutoff: cutoff)
+        }
         if participants[pubkey] == nil, participants.count >= Limits.maxParticipants,
            let oldest = participants.min(by: { $0.value.lastSeen < $1.value.lastSeen })?.key {
             participants.removeValue(forKey: oldest)
@@ -881,22 +906,34 @@ final class BridgeService: ObservableObject {
         // Presence events carry no nickname, so a known name is never
         // forgotten. Radio hints deliberately do not mutate this record.
         participants[pubkey] = (
-            lastSeen: now(),
+            lastSeen: timestamp,
             nickname: nickname?.trimmedOrNilIfEmpty ?? previous?.nickname
         )
+        if timestamp < oldestParticipantSeenAt {
+            oldestParticipantSeenAt = timestamp
+        }
         recomputeBridgedCount()
     }
 
     private func pruneParticipants() {
         let cutoff = now().addingTimeInterval(-Limits.participantFreshnessSeconds)
-        participants = participants.filter { $0.value.lastSeen >= cutoff }
+        if oldestParticipantSeenAt < cutoff {
+            pruneExpiredParticipants(cutoff: cutoff)
+        }
         recomputeBridgedCount()
     }
 
+    private func pruneExpiredParticipants(cutoff: Date) {
+        participants = participants.filter { $0.value.lastSeen >= cutoff }
+        var minSeen = Date.distantFuture
+        for entry in participants.values where entry.lastSeen < minSeen {
+            minSeen = entry.lastSeen
+        }
+        oldestParticipantSeenAt = minSeen
+    }
+
     private func recomputeBridgedCount() {
-        let cutoff = now().addingTimeInterval(-Limits.participantFreshnessSeconds)
         let visible = participants
-            .filter { $0.value.lastSeen >= cutoff }
             .map { BridgedParticipant(pubkey: $0.key, nickname: $0.value.nickname, lastSeen: $0.value.lastSeen) }
             .sorted { $0.lastSeen > $1.lastSeen }
         if visible.count != bridgedPeerCount {

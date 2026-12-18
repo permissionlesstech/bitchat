@@ -47,6 +47,11 @@ extension ChatViewModel {
         conversations.upsertByID(message, in: .directPeer(peerID))
     }
 
+    @MainActor
+    func rewritePrivateSenderPeerID(from source: PeerID, to destination: PeerID) {
+        conversations.rewriteSenderPeerID(from: source, to: destination, in: .directPeer(destination))
+    }
+
     /// Applies a delivery status to a private message by ID. Returns `false`
     /// when the message is unknown or the update would downgrade the status
     /// (read beats delivered beats sent).
@@ -212,20 +217,18 @@ extension ChatViewModel {
         func currentRemovalPlan() -> [ConversationID: Set<String>] {
             // Identity handoff removes the source conversation and inserts its
             // rows elsewhere. The old source may then be recreated by a new
-            // arrival before journal I/O finishes, so always scan all direct
-            // conversations. Only IDs exclusive at command time may follow a
-            // migration; shared aliases remain outside the source.
+            // arrival before journal I/O finishes, so consult the store's
+            // message-ID reverse index across all direct conversations. Only IDs
+            // exclusive at command time may follow a migration; shared aliases
+            // remain outside the source.
             var plan: [ConversationID: Set<String>] = [:]
-            for (conversationID, conversation) in
-                conversations.conversationsByID {
-                guard case .direct = conversationID else { continue }
-                let eligibleIDs = conversationID == selectedConversationID
-                    ? capturedMessageIDs
-                    : capturedExclusiveIDs
-                let matchingIDs = Set(conversation.messages.map(\.id))
-                    .intersection(eligibleIDs)
-                if !matchingIDs.isEmpty {
-                    plan[conversationID] = matchingIDs
+            for messageID in capturedMessageIDs {
+                let isExclusive = capturedExclusiveIDs.contains(messageID)
+                for conversationID in conversations.conversationIDs(forMessageID: messageID) {
+                    guard case .direct = conversationID else { continue }
+                    if conversationID == selectedConversationID || isExclusive {
+                        plan[conversationID, default: []].insert(messageID)
+                    }
                 }
             }
             return plan
@@ -235,12 +238,9 @@ extension ChatViewModel {
             of messageID: String,
             after plan: [ConversationID: Set<String>]
         ) -> Bool {
-            conversations.conversationsByID.contains { conversationID, conversation in
+            conversations.conversationIDs(forMessageID: messageID).contains { conversationID in
                 guard case .direct = conversationID else { return false }
-                return conversation.messages.contains { message in
-                    message.id == messageID
-                        && plan[conversationID]?.contains(messageID) != true
-                }
+                return plan[conversationID]?.contains(messageID) != true
             }
         }
 
@@ -548,14 +548,33 @@ extension ChatViewModel {
         guard noisePubKey.count == 32,
               signingPubKey.count == 32,
               let nostrIdentity = try? idBridge.getCurrentNostrIdentity() else {
+            cachedMyFriendInvite = nil
             return nil
         }
-        return FriendInvite.makeSigned(
+        let nostrHex = nostrIdentity.publicKeyHex
+        if let cached = cachedMyFriendInvite,
+           cached.nickname == nickname,
+           cached.noisePublicKey == noisePubKey,
+           cached.signingPublicKey == signingPubKey,
+           cached.nostrPubkeyHex == nostrHex {
+            return cached.invite
+        }
+        guard let invite = FriendInvite.makeSigned(
             nickname: nickname,
             noisePublicKey: noisePubKey,
             signingPublicKey: signingPubKey,
             nostrIdentity: nostrIdentity
+        ) else {
+            return nil
+        }
+        cachedMyFriendInvite = (
+            nickname: nickname,
+            noisePublicKey: noisePubKey,
+            signingPublicKey: signingPubKey,
+            nostrPubkeyHex: nostrHex,
+            invite: invite
         )
+        return invite
     }
 
     @MainActor
