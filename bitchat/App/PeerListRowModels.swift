@@ -217,6 +217,20 @@ struct InboxChatRow: Identifiable, Equatable {
     let disappearingTimer: DisappearingTimer
 
     var id: String { peerID.id }
+
+    /// Body text of the delete confirmation in the Chats inbox. A 1:1 delete
+    /// also removes the favorite and the learned Nostr route, and a favorite
+    /// peer receives an unfavorite notice, so the text names these effects.
+    var deleteConfirmationMessage: String {
+        if isGroup {
+            return "Leave #\(displayName) and permanently erase its local chat history on this device?"
+        }
+        let history = "Permanently delete local chat history with \(displayName) on this device?"
+        if isFavorite {
+            return history + " This also removes \(displayName) from your contacts and tells \(displayName) that they are no longer your favorite."
+        }
+        return history + " This also removes \(displayName) from your contacts."
+    }
 }
 
 /// Eligible contact that can be added to a private encrypted group

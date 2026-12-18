@@ -18,6 +18,43 @@ struct PeerListModelTests {
 
     /// A refresh trigger that leaves the rows as they were must not trigger
     /// SwiftUI `@Observable` invalidations on any tracked property.
+    @Test func deleteConfirmationNamesWhatTheDeleteRemoves() {
+        func row(isGroup: Bool, isFavorite: Bool) -> InboxChatRow {
+            InboxChatRow(
+                peerID: isGroup
+                    ? PeerID(groupID: Data((0..<16).map(UInt8.init)))
+                    : PeerID(hexData: Data(repeating: 0x42, count: 32)),
+                pinKey: "pin",
+                displayName: "Alice",
+                subtitle: "",
+                lastActivity: nil,
+                hasUnread: false,
+                isPinned: false,
+                isMuted: false,
+                isGroup: isGroup,
+                memberCount: isGroup ? 3 : 0,
+                isFavorite: isFavorite,
+                reachability: isGroup ? .group : .offline,
+                disappearingTimer: .off
+            )
+        }
+
+        // A 1:1 delete also removes the learned Nostr route and the favorite.
+        let contact = row(isGroup: false, isFavorite: false).deleteConfirmationMessage
+        #expect(contact.contains("chat history with Alice"))
+        #expect(contact.contains("removes Alice from your contacts"))
+        #expect(!contact.contains("favorite"))
+
+        // A favorite peer also receives an unfavorite notice.
+        let favorite = row(isGroup: false, isFavorite: true).deleteConfirmationMessage
+        #expect(favorite.contains("removes Alice from your contacts"))
+        #expect(favorite.contains("no longer your favorite"))
+
+        // The group text is unchanged.
+        let group = row(isGroup: true, isFavorite: false).deleteConfirmationMessage
+        #expect(group == "Leave #Alice and permanently erase its local chat history on this device?")
+    }
+
     @Test func refreshThatChangesNothingDoesNotRepublish() async {
         await SharedStateTestGate.shared.withExclusiveAccess {
             let viewModel = makeViewModel()
