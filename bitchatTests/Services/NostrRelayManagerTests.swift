@@ -736,6 +736,49 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(policyClosed)
     }
 
+    func test_resolveIsolationContext_authorKeyedPublicReadsUseFeedContext() throws {
+        let context = makeContext(permission: .authorized)
+        let author = String(repeating: "b", count: 64)
+
+        func resolved(
+            _ filter: NostrFilter,
+            explicit: TorURLSession.IsolationContext? = nil
+        ) throws -> TorURLSession.IsolationContext {
+            let request = try JSONEncoder().encode(NostrRequest.subscribe(id: "sub", filters: [filter]))
+            return context.manager.resolveIsolationContext(
+                explicit: explicit,
+                forFilter: filter,
+                encodedRequestData: request
+            )
+        }
+
+        // Home Feed follow notes and kind-0 profile lookups: their own context.
+        XCTAssertEqual(try resolved(.authorNotes([author])), .nostrFeed)
+        XCTAssertEqual(try resolved(.authorProfiles([author])), .nostrFeed)
+
+        // An explicit context still wins (the per-place follow subscriptions).
+        XCTAssertEqual(try resolved(.authorNotes([author]), explicit: .nostrGeo("9q8yy")), .nostrGeo("9q8yy"))
+
+        // Everything else keeps its context.
+        XCTAssertEqual(try resolved(.giftWrapsFor(pubkey: author)), .nostrDM)
+        XCTAssertEqual(try resolved(.geohashFeed(["9q8yy"])), .nostrGeo("9q8yy"))
+
+        var otherKind = NostrFilter()
+        otherKind.authors = [author]
+        otherKind.kinds = [10_050]
+        XCTAssertEqual(try resolved(otherKind), .nostrDM)
+
+        var mixedKinds = NostrFilter()
+        mixedKinds.authors = [author]
+        mixedKinds.kinds = [
+            NostrProtocol.EventKind.textNote.rawValue,
+            NostrProtocol.EventKind.reaction.rawValue
+        ]
+        XCTAssertEqual(try resolved(mixedKinds), .nostrDM)
+
+        XCTAssertEqual(try resolved(.authorNotes([])), .nostrDM)
+    }
+
     func test_sendEvent_queueIsPrunedWhenDefaultRelaysAreRevoked() async throws {
         let context = makeContext(
             permission: .authorized,
@@ -4085,6 +4128,75 @@ final class NostrRelayManagerTests: XCTestCase {
             context.manager.isDMRelayConnected
         }
         XCTAssertTrue(reconnected)
+    }
+
+    func test_feedPoolWithFollowSubscription_schedulesCooldownRecoveryAfterPermanentDNSFailure() async {
+        let context = makeContext(permission: .authorized)
+        context.manager.connect()
+        let dmConnected = await waitUntil { context.manager.isDMRelayConnected }
+        XCTAssertTrue(dmConnected)
+
+        // DNS now fails for new sockets. The durable follow request opens the feed pools.
+        let dnsError = NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotFindHost)
+        for relay in NostrRelayManager.builtInRelayURLs {
+            context.sessionFactory.pingErrorByURL[relay] = dnsError
+        }
+        let author = String(repeating: "b", count: 64)
+        context.manager.subscribe(filter: .authorNotes([author]), id: "homefeed-following") { _ in }
+
+        func feedPools() -> [NostrRelayManager.Relay] {
+            context.manager.relays.filter { $0.isolationContext == .nostrFeed }
+        }
+        func cooldownRetries() -> Int {
+            context.scheduler.scheduled.filter { $0.delay >= TransportConfig.nostrRelayFailureCooldownSeconds }.count
+        }
+        let cooldownScheduled = await waitUntil {
+            feedPools().count == self.expectedDefaultRelayCount &&
+            feedPools().allSatisfy { $0.reconnectAttempts == TransportConfig.nostrRelayMaxReconnectAttempts } &&
+            cooldownRetries() == self.expectedDefaultRelayCount
+        }
+        XCTAssertTrue(cooldownScheduled)
+        XCTAssertTrue(context.manager.hasRegisteredSubscription(id: "homefeed-following"))
+        XCTAssertFalse(context.manager.isFeedRelayConnected)
+
+        // When the cooldown elapses and DNS heals, the feed pools recover and the request goes out again.
+        for relay in NostrRelayManager.builtInRelayURLs {
+            context.sessionFactory.pingErrorByURL[relay] = nil
+        }
+        context.clock.now = context.clock.now.addingTimeInterval(TransportConfig.nostrRelayFailureCooldownSeconds + 2)
+        while !context.scheduler.scheduled.isEmpty {
+            context.scheduler.runNext()
+        }
+        let reconnected = await waitUntil { context.manager.isFeedRelayConnected }
+        XCTAssertTrue(reconnected)
+    }
+
+    func test_idleFeedPool_schedulesNoCooldownRecoveryAfterPermanentDNSFailure() async {
+        let context = makeContext(permission: .authorized)
+        context.manager.connect()
+        let dmConnected = await waitUntil { context.manager.isDMRelayConnected }
+        XCTAssertTrue(dmConnected)
+
+        let dnsError = NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotFindHost)
+        for relay in NostrRelayManager.builtInRelayURLs {
+            context.sessionFactory.pingErrorByURL[relay] = dnsError
+        }
+        // A one-shot profile lookup opens the feed pools and ends before they fail.
+        let author = String(repeating: "b", count: 64)
+        context.manager.subscribe(filter: .authorProfiles([author]), id: "profiles") { _ in }
+        context.manager.unsubscribe(id: "profiles")
+
+        let failed = await waitUntil {
+            let feedPools = context.manager.relays.filter { $0.isolationContext == .nostrFeed }
+            return feedPools.count == self.expectedDefaultRelayCount &&
+                feedPools.allSatisfy { $0.reconnectAttempts == TransportConfig.nostrRelayMaxReconnectAttempts }
+        }
+        XCTAssertTrue(failed)
+        await drainMainQueue()
+        // No registered request needs these pools, so nothing reopens them.
+        XCTAssertTrue(context.scheduler.scheduled.allSatisfy {
+            $0.delay < TransportConfig.nostrRelayFailureCooldownSeconds
+        })
     }
 
     private func makeContext(

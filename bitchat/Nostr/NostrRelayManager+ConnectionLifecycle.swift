@@ -745,6 +745,12 @@ extension NostrRelayManager {
         if nextDMConnected != isDMRelayConnected {
             isDMRelayConnected = nextDMConnected
         }
+        let nextFeedConnected = relayStates.contains {
+            $0.isConnected && $0.isolationContext == .nostrFeed && defaultRelaySet.contains($0.url)
+        }
+        if nextFeedConnected != isFeedRelayConnected {
+            isFeedRelayConnected = nextFeedConnected
+        }
     }
 
     func settleEOSETrackers(droppingPoolKey poolKey: RelayPoolKey) {
@@ -834,10 +840,11 @@ extension NostrRelayManager {
                 relayStates[index].nextReconnectTime = nil
             }
             pendingSubscriptions[poolKey] = nil
-            // Standing default DM pools must not stay dead forever after a
-            // transient DNS/WAF outage: schedule a cooldown retry so they
-            // recover automatically once `failureCooldownSeconds` elapses.
-            if isStandingDefaultPool(poolKey) && allowDefaultRelays {
+            // Standing default DM pools, and feed pools with a registered
+            // subscription, must not stay dead forever after a transient
+            // DNS/WAF outage: schedule a cooldown retry so they recover
+            // automatically once `failureCooldownSeconds` elapses.
+            if recoversAfterFailureCooldown(poolKey) && allowDefaultRelays {
                 scheduleStandingPoolCooldownRetry(for: poolKey, delay: backoffPolicy.failureCooldownSeconds + 1.0)
             }
             return
@@ -849,7 +856,7 @@ extension NostrRelayManager {
 
         if relayStates[index].reconnectAttempts >= maxReconnectAttempts {
             SecureLogger.warning("Max reconnection attempts (\(maxReconnectAttempts)) reached for \(poolKey.pipelineKey)", category: .nostr)
-            if isStandingDefaultPool(poolKey) && allowDefaultRelays {
+            if recoversAfterFailureCooldown(poolKey) && allowDefaultRelays {
                 let retryDelay = isDMRelayConnected
                     ? backoffPolicy.failureCooldownSeconds + 1.0
                     : backoffPolicy.maxBackoffInterval
@@ -961,7 +968,7 @@ extension NostrRelayManager {
                 guard let self,
                       gen == self.connectionGeneration,
                       self.dependencies.activationAllowed(),
-                      self.isStandingDefaultPool(poolKey),
+                      self.recoversAfterFailureCooldown(poolKey),
                       self.allowDefaultRelays,
                       let index = self.relayIndexByKey[poolKey],
                       self.relayStates[index].nextReconnectTime == scheduledReconnectTime,
