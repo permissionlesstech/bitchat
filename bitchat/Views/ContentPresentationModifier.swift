@@ -129,11 +129,15 @@ struct ContentPresentationModifier: ViewModifier {
             get: {
                 scenePhase == .active
                     && appChromeModel.showBluetoothAlert
+                    && !appChromeModel.isFriendInviteHoldingAlerts
                     && !hasRootModalPresentation
             },
             set: { isPresented in
+                // The invite check keeps the alert due: when an invite closes
+                // it, that is not the user dismissing it.
                 guard !isPresented,
                       scenePhase == .active,
+                      !appChromeModel.isFriendInviteHoldingAlerts,
                       !hasRootModalPresentation else {
                     return
                 }
@@ -330,6 +334,13 @@ struct ContentPresentationModifier: ViewModifier {
                     .installAppEnvironment(models)
                 }
             }
+            .modifier(PendingFriendInviteSheet(
+                // The panic confirmation is not in the modal state. The sheet
+                // would close it, so the link waits.
+                isActive: !hasRootModalPresentation
+                    && !appChromeModel.showPanicConfirmation,
+                onInviteAccepted: { _ in selectedTab = .chats }
+            ))
             .mediaPickerPresentation(
                 mode: $sheets.mediaPickerMode,
                 isActive: !isPeopleSheetPresented,
