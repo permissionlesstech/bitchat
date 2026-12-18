@@ -269,6 +269,7 @@ struct CashuWalletSheetView: View {
                         text: $controller.sendMemoInput
                     )
                     .textFieldStyle(.roundedBorder)
+                    .privacyAutocorrectionDisabled()
                 }
 
                 Button {
