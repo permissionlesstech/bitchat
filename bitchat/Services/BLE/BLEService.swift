@@ -697,18 +697,69 @@ final class BLEService: NSObject, @unchecked Sendable {
         sendAnnounce(forceSend: true)
     }
 
+    func hasPendingKeychainIdentityChange() -> Bool {
+        switch noiseService.evaluateKeychainIdentityReloadDisposition() {
+        case .changed:
+            return true
+        case .unreadable, .unchanged, .missingInKeychain:
+            return false
+        }
+    }
+
     /// Atomically reloads `NoiseEncryptionService` from Keychain after an
     /// identity restore or Mac ↔ iPhone device link (preserving the newly
     /// imported Curve25519 static key and Ed25519 signing key).
+    ///
+    /// Short-circuits as a no-op when persisted Keychain keys match the active
+    /// non-ephemeral BLE identity (preserving established Noise sessions) or
+    /// when Keychain is transiently locked, and flushes active BLE link/queue
+    /// state when the cryptographic persona actually changes.
     func reloadIdentityFromKeychain() {
-        onEngine {
+        let reloadResult: (
+            didReloadIdentity: Bool,
+            didReloadPrekeys: Bool,
+            transfers: [(id: String, workItems: [DispatchWorkItem])],
+            pingTimeouts: [DispatchWorkItem]
+        ) = onEngine {
+            switch noiseService.evaluateKeychainIdentityReloadDisposition() {
+            case .unreadable:
+                SecureLogger.warning(
+                    "BLEService: Keychain unavailable during identity reload; preserving active BLE identity",
+                    category: .security
+                )
+                return (false, false, [], [])
+            case .unchanged:
+                let prekeysChanged = noiseService.reloadPrekeysFromKeychain()
+                if prekeysChanged {
+                    lastPrekeyBundleSentAt = nil
+                }
+                return (false, prekeysChanged, [], [])
+            case .changed, .missingInKeychain:
+                break
+            }
+
+            gossipSyncManager?.stop()
+            gossipSyncManager = nil
+
             noisePacketHandler.resetForPanic()
             pendingNoiseSessionQueues.removeAll()
+            let transfers = outboundFragmentTransfers.removeAll()
+            let pingTimeouts = meshPings.reset()
+            peerRegistry.mutate { $0.removeAll() }
+            fragmentAssemblyBuffer.removeAll()
+            sourceRouteFailures = BLESourceRouteFailureCache()
+            pendingDirectedRelays.removeAll()
             ingressLinks.removeAll()
             verifiedDirectAnnounceOwners.removeAll()
+            pendingPrekeyBundles.removeAll()
+            recentTrafficTracker.removeAll()
+            scheduledRelays.cancelAll()
+            linkBindings.removeAll()
             linkAuth.removeAll()
             privateMediaSessions.panicReset()
+            openedCourierMessageIDs = BoundedIDSet(capacity: TransportConfig.courierOpenedMessageIDCap)
             lastPrekeyBundleSentAt = nil
+            reconnectLogDebouncer.removeAll()
             noiseService.clearEphemeralStateForPanic()
             let reloaded = NoiseEncryptionService(
                 keychain: keychain,
@@ -720,6 +771,65 @@ final class BLEService: NSObject, @unchecked Sendable {
             refreshPeerIdentity()
             selfBroadcastTracker.removeAll()
             announceThrottle.reset()
+            return (true, false, transfers, pingTimeouts)
+        }
+        guard reloadResult.didReloadIdentity else {
+            if reloadResult.didReloadPrekeys {
+                if !isPanicSuspended {
+                    sendPrekeyBundle(force: true)
+                }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        BridgeCourierService.shared.refresh()
+                    }
+                } else {
+                    Task { @MainActor in
+                        BridgeCourierService.shared.refresh()
+                    }
+                }
+            }
+            return
+        }
+
+        for entry in reloadResult.transfers {
+            entry.workItems.forEach { $0.cancel() }
+            TransferProgressManager.shared.cancel(id: entry.id)
+        }
+        reloadResult.pingTimeouts.forEach { $0.cancel() }
+
+        bleQueue.sync {
+            pendingPeripheralWrites.removeAll()
+            pendingNotifications.removeAll()
+            pendingWriteBuffers.removeAll()
+            for state in linkStateStore.peripheralStates {
+                centralManager?.cancelPeripheralConnection(state.peripheral)
+            }
+            // Central-role peripheral connections were cancelled above, while
+            // remote centrals subscribed to our still-published characteristic
+            // stay physically subscribed across key rotation and must remain
+            // reachable for the forced rotation announce and subsequent traffic.
+            linkStateStore.resetForIdentityRotation(
+                preservingSubscribedCentrals: BLEService.shouldPreserveSubscribedCentralsOnIdentityReload(
+                    hasPublishedCharacteristic: characteristic != nil,
+                    isPanicSuspended: isPanicSuspended
+                )
+            )
+            radio.reset()
+            subscriptionAnnounceLimiter.removeAll()
+            if !isPanicSuspended {
+                radio.startScanning()
+            }
+        }
+        messageDeduplicator.reset()
+        meshTopology.reset()
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                disconnectNotifyDebouncer.removeAll()
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                self?.disconnectNotifyDebouncer.removeAll()
+            }
         }
         if !isPanicSuspended {
             restartGossipManager()

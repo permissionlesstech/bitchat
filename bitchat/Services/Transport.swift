@@ -208,6 +208,13 @@ protocol Transport: AnyObject {
         onPeerAuthenticated: @escaping (PeerID, String) -> Void,
         onHandshakeRequired: @escaping (PeerID) -> Void
     )
+    /// Whether Keychain holds a different persisted identity key than this
+    /// transport's active cryptographic identity. Fails closed to `false` when
+    /// Keychain is transiently locked or unreadable.
+    func hasPendingKeychainIdentityChange() -> Bool
+    /// Reloads cryptographic identity keys from Keychain when changed,
+    /// preserving live sessions when keys match and failing safe when locked.
+    func reloadIdentityFromKeychain()
 
     // Messaging
     func sendMessage(_ content: String, mentions: [String])
@@ -291,6 +298,8 @@ extension Transport {
         onPeerAuthenticated: @escaping (PeerID, String) -> Void,
         onHandshakeRequired: @escaping (PeerID) -> Void
     ) {}
+    func hasPendingKeychainIdentityChange() -> Bool { false }
+    func reloadIdentityFromKeychain() {}
 
     func peerCapabilities(_ peerID: PeerID) -> PeerCapabilities { [] }
     func addPeerAuthenticatedObserver(_ handler: @escaping (PeerID, String) -> Void) {}

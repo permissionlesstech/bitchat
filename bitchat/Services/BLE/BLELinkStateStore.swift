@@ -278,4 +278,12 @@ final class BLELinkStateStore {
         peripherals.removeAll()
         subscribedCentrals.removeAll()
     }
+
+    func resetForIdentityRotation(preservingSubscribedCentrals: Bool) {
+        assertOwned()
+        peripherals.removeAll()
+        if !preservingSubscribedCentrals {
+            subscribedCentrals.removeAll()
+        }
+    }
 }

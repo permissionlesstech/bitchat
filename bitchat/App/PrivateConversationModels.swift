@@ -1,6 +1,5 @@
 import BitFoundation
 import Combine
-import CryptoKit
 import Foundation
 import Observation
 
@@ -423,9 +422,7 @@ final class PrivateConversationModel {
             settingsRevision &+= 1
         }
         chatViewModel.invalidateCachedGeohashIdentity()
-        if let ble = chatViewModel.meshService as? BLEService {
-            ble.reloadIdentityFromKeychain()
-        }
+        chatViewModel.meshService.reloadIdentityFromKeychain()
         chatViewModel.invalidateEncryptionCache()
         for peerID in Array(peerIdentityStore.encryptionStatuses.keys) {
             chatViewModel.updateEncryptionStatus(for: peerID)
@@ -444,30 +441,7 @@ final class PrivateConversationModel {
     }
 
     private func hasNoiseOrSigningKeyChange() -> Bool {
-        guard let ble = chatViewModel.meshService as? BLEService else { return false }
-
-        func publicKeyChanged(
-            currentPublicKey: Data,
-            keychainAccount: String,
-            derivePublicKey: (Data) throws -> Data
-        ) -> Bool {
-            guard !currentPublicKey.isEmpty,
-                  let rawPrivateKey = ble.keychain.getIdentityKey(forKey: keychainAccount),
-                  let restoredPublicKey = try? derivePublicKey(rawPrivateKey) else {
-                return false
-            }
-            return restoredPublicKey != currentPublicKey
-        }
-
-        return publicKeyChanged(
-            currentPublicKey: ble.noiseStaticPublicKeyData(),
-            keychainAccount: "noiseStaticKey",
-            derivePublicKey: { try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: $0).publicKey.rawRepresentation }
-        ) || publicKeyChanged(
-            currentPublicKey: ble.noiseSigningPublicKeyData(),
-            keychainAccount: "ed25519SigningKey",
-            derivePublicKey: { try Curve25519.Signing.PrivateKey(rawRepresentation: $0).publicKey.rawRepresentation }
-        )
+        chatViewModel.meshService.hasPendingKeychainIdentityChange()
     }
 
     func leaveGroup(peerID: PeerID) -> CommandResult {
