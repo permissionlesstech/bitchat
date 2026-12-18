@@ -716,7 +716,7 @@ struct BlossomEncryptedMediaServiceTests {
                 .appendingPathComponent("blossom-cache-key-\(UUID().uuidString)", isDirectory: true)
             defer { try? FileManager.default.removeItem(at: isolatedCache) }
 
-            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+            try BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
                 let plaintext = Data("confidential-shared-plaintext-payload".utf8)
                 let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
                 let genuine = EncryptedRemoteMediaDescriptor(
@@ -792,6 +792,83 @@ struct BlossomEncryptedMediaServiceTests {
         }
     }
 
+    @Test("an outgoing send's cache claim is dropped by a wipe but survives a prune")
+    func outgoingMediaCacheClaimIsDroppedByWipeButNotByPrune() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let isolatedCache = FileManager.default.temporaryDirectory
+                .appendingPathComponent("blossom-outgoing-claim-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: isolatedCache) }
+
+            try BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+                let suite = "blossom-outgoing-claim-\(UUID().uuidString)"
+                let defaults = try #require(UserDefaults(suiteName: suite))
+                defer {
+                    defaults.removePersistentDomain(forName: suite)
+                    BlossomMediaService.clearEncryptedRemoteMediaCache()
+                }
+                PrivacyModeSettings.setMode(.everyday, in: defaults)
+                let service = BlossomMediaService(defaults: defaults)
+
+                func makeSentMedia(_ label: String) throws -> (Data, EncryptedRemoteMediaDescriptor) {
+                    let plaintext = Data("outgoing-\(label)-\(UUID().uuidString)".utf8)
+                    let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
+                    let descriptor = EncryptedRemoteMediaDescriptor(
+                        v: 1,
+                        u: "https://nostr.download/\(sealed.cipherSha256Hex).bin",
+                        k: Base64URLCoding.encode(sealed.keyData),
+                        h: sealed.cipherSha256Hex,
+                        p: sealed.plainSha256Hex,
+                        m: "audio/mp4",
+                        n: "voice.m4a",
+                        s: plaintext.count
+                    )
+                    return (plaintext, descriptor)
+                }
+
+                // 1. RAM-only: the clear that runs when the app goes to the
+                // background drops the claim, so the late write stores nothing.
+                PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults)
+                let (ramPlaintext, ramDescriptor) = try makeSentMedia("ram")
+                let ramClaim = service.claimCacheForOutgoingMedia()
+                BlossomMediaService.clearEncryptedRemoteMediaCache()
+                #expect(service.precacheDecryptedFile(
+                    plaintext: ramPlaintext,
+                    descriptor: ramDescriptor,
+                    claim: ramClaim
+                ) == nil)
+                #expect(BlossomMediaService.cachedEphemeralPlaintext(for: ramDescriptor) == nil)
+                service.releaseCacheClaim(ramClaim)
+
+                // 2. Disk cache: a wipe during the upload also stops the disk write.
+                PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
+                let (diskPlaintext, diskDescriptor) = try makeSentMedia("disk")
+                let diskClaim = service.claimCacheForOutgoingMedia()
+                BlossomMediaService.clearEncryptedRemoteMediaCache()
+                #expect(service.precacheDecryptedFile(
+                    plaintext: diskPlaintext,
+                    descriptor: diskDescriptor,
+                    claim: diskClaim
+                ) == nil)
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: diskDescriptor) == nil)
+                service.releaseCacheClaim(diskClaim)
+
+                // 3. A prune that runs during the upload keeps the claim: the
+                // sent media is not in history yet, but it is about to be.
+                let (keptPlaintext, keptDescriptor) = try makeSentMedia("kept")
+                let keptClaim = service.claimCacheForOutgoingMedia()
+                BlossomMediaService.pruneEncryptedRemoteMediaCache(retaining: [])
+                BlossomMediaService.pruneDecryptedCache(retaining: [])
+                let keptURL = try #require(service.precacheDecryptedFile(
+                    plaintext: keptPlaintext,
+                    descriptor: keptDescriptor,
+                    claim: keptClaim
+                ))
+                #expect(BlossomMediaService.cachedDecryptedFileURL(for: keptDescriptor) == keptURL)
+                service.releaseCacheClaim(keptClaim)
+            }
+        }
+    }
+
     @Test("removeCachedDecryptedFile deletes both v2-prefixed and legacy <p>.<ext> cache files")
     func removeCachedDecryptedFileDeletesBothV2AndLegacyFiles() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
@@ -799,7 +876,7 @@ struct BlossomEncryptedMediaServiceTests {
                 .appendingPathComponent("blossom-remove-legacy-\(UUID().uuidString)", isDirectory: true)
             defer { try? FileManager.default.removeItem(at: isolatedCache) }
 
-            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+            try BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
                 let plaintext = Data("remove-both-v2-and-legacy".utf8)
                 let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
                 let descriptor = EncryptedRemoteMediaDescriptor(
@@ -922,7 +999,7 @@ struct BlossomEncryptedMediaServiceTests {
             defer { try? FileManager.default.removeItem(at: isolatedCache) }
             try FileManager.default.createDirectory(at: isolatedCache, withIntermediateDirectories: true)
 
-            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+            try BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
                 let keepPlaintext = Data("keep-v2-attachment".utf8)
                 let dropPlaintext = Data("drop-v2-attachment".utf8)
                 let keepSealed = try EncryptedRemoteMedia.seal(plaintext: keepPlaintext)

@@ -138,14 +138,6 @@ extension AppInfoView {
             // the toggle (they ride the shared settingToggle now).
         }
 
-        enum Location {
-            static let notes = AppInfoFeatureInfo(
-                icon: "mappin.and.ellipse",
-                title: "app_info.location.notes.title",
-                description: "app_info.location.notes.description"
-            )
-        }
-
         enum Network {
             static let topology = AppInfoFeatureInfo(
                 icon: "point.3.connected.trianglepath.dotted",

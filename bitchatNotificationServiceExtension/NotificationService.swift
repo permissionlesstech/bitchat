@@ -20,14 +20,7 @@ final class NotificationService: UNNotificationServiceExtension {
     private static let log = Logger(subsystem: "chat.bitchat.NotificationServiceExtension", category: "PushExt")
     #endif
 
-    private struct DeliveryState {
-        var contentHandler: ((UNNotificationContent) -> Void)?
-        var fallbackContent: UNMutableNotificationContent?
-        var delivered = false
-    }
-
-    private let deliveryLock = NSLock()
-    private var deliveryState = DeliveryState()
+    private let deliveryRegistry = NotificationServiceProcessor.DeliveryRegistry()
 
     override func didReceive(
         _ request: UNNotificationRequest,
@@ -36,14 +29,14 @@ final class NotificationService: UNNotificationServiceExtension {
         // Prepare a pre-sanitized timeout fallback BEFORE any Keychain or App Group
         // IPC so `serviceExtensionTimeWillExpire()` can never expose untrusted
         // gateway alert strings, forged `userInfo`, or forged `threadIdentifier`.
+        let requestID = request.identifier
         let fallback = (request.content.mutableCopy() as? UNMutableNotificationContent) ?? UNMutableNotificationContent()
         NotificationServiceProcessor.sanitizeUntrustedContent(fallback)
-
-        deliveryLock.lock()
-        deliveryState.contentHandler = contentHandler
-        deliveryState.fallbackContent = fallback
-        deliveryState.delivered = false
-        deliveryLock.unlock()
+        deliveryRegistry.register(
+            requestID: requestID,
+            fallbackContent: fallback,
+            contentHandler: contentHandler
+        )
 
         let mutable = (request.content.mutableCopy() as? UNMutableNotificationContent) ?? UNMutableNotificationContent()
 
@@ -62,7 +55,13 @@ final class NotificationService: UNNotificationServiceExtension {
             in: sharedDefaults,
             lockFileURL: lockFileURL
         )
-        var recipientPrivateKey = Self.loadNostrPrivateKey(mainBundleID: mainBundleID)
+        var recipientPrivateKey: Data? = Self.loadNostrPrivateKey(mainBundleID: mainBundleID).map { loaded in
+            var owned = Data(count: loaded.count)
+            owned.withUnsafeMutableBytes { raw in
+                _ = loaded.copyBytes(to: raw)
+            }
+            return owned
+        }
         defer {
             recipientPrivateKey?.withUnsafeMutableBytes { raw in
                 if let base = raw.baseAddress, raw.count > 0 {
@@ -87,41 +86,32 @@ final class NotificationService: UNNotificationServiceExtension {
         _ = decrypted
         #endif
 
-        deliverOnce(NotificationServiceProcessor.deliveryContent(for: mutable))
+        let supportsFiltering = NotificationServiceProcessor.supportsNotificationFiltering(
+            infoValue: Bundle.main.object(forInfoDictionaryKey: "NotificationFilteringEntitled")
+        )
+        let isSuppressed = NotificationServiceProcessor.shouldSuppressNotification(mutable)
+        let staleSuppressedIDs = NotificationServiceProcessor.takeAndRecordSuppressedRequestIDs(
+            currentRequestID: request.identifier,
+            isCurrentSuppressed: isSuppressed && !supportsFiltering,
+            in: sharedDefaults,
+            expectedPanicGeneration: initialPanicGeneration,
+            lockFileURL: lockFileURL
+        )
+        if !staleSuppressedIDs.isEmpty {
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: staleSuppressedIDs)
+        }
+
+        deliveryRegistry.deliverOnce(
+            requestID: requestID,
+            content: NotificationServiceProcessor.deliveryContent(
+                for: mutable,
+                supportsNotificationFiltering: supportsFiltering
+            )
+        )
     }
 
     override func serviceExtensionTimeWillExpire() {
-        deliveryLock.lock()
-        let pending: (((UNNotificationContent) -> Void), UNMutableNotificationContent)?
-        if !deliveryState.delivered,
-           let handler = deliveryState.contentHandler,
-           let fallback = deliveryState.fallbackContent {
-            deliveryState.delivered = true
-            deliveryState.contentHandler = nil
-            deliveryState.fallbackContent = nil
-            pending = (handler, fallback)
-        } else {
-            pending = nil
-        }
-        deliveryLock.unlock()
-        if let (handler, fallback) = pending {
-            handler(fallback)
-        }
-    }
-
-    private func deliverOnce(_ content: UNNotificationContent) {
-        deliveryLock.lock()
-        let handler: ((UNNotificationContent) -> Void)?
-        if !deliveryState.delivered, let current = deliveryState.contentHandler {
-            deliveryState.delivered = true
-            deliveryState.contentHandler = nil
-            deliveryState.fallbackContent = nil
-            handler = current
-        } else {
-            handler = nil
-        }
-        deliveryLock.unlock()
-        handler?(content)
+        deliveryRegistry.expireAll()
     }
 
     // MARK: - Keychain
@@ -129,8 +119,9 @@ final class NotificationService: UNNotificationServiceExtension {
     private static func loadNostrPrivateKey(mainBundleID: String) -> Data? {
         let candidateBundleIDs = Array(NSOrderedSet(array: [mainBundleID, NotificationServiceProcessor.defaultBundleID]))
             .compactMap { $0 as? String }
-        let prefix = (Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String)
-            .flatMap { $0.isEmpty ? nil : $0 }
+        let appIdentifierPrefix = Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String
+        let developmentTeamID = Bundle.main.object(forInfoDictionaryKey: "DevelopmentTeamID") as? String
+        let pushKeychainGroup = Bundle.main.object(forInfoDictionaryKey: "PushKeychainGroup") as? String
 
         for bundleID in candidateBundleIDs {
             let service = "\(bundleID).pushExt"
@@ -142,8 +133,13 @@ final class NotificationService: UNNotificationServiceExtension {
                 kSecReturnData as String: true,
                 kSecMatchLimit as String: kSecMatchLimitOne
             ]
-            if let prefix {
-                query[kSecAttrAccessGroup as String] = "\(prefix)\(bundleID).push"
+            if let accessGroup = NotificationServiceProcessor.resolvePushKeychainAccessGroup(
+                mainBundleID: bundleID,
+                appIdentifierPrefix: appIdentifierPrefix,
+                developmentTeamID: developmentTeamID,
+                pushKeychainGroup: pushKeychainGroup
+            ) {
+                query[kSecAttrAccessGroup as String] = accessGroup
             }
 
             var result: AnyObject?

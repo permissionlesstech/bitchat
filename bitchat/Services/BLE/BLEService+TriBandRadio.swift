@@ -72,6 +72,22 @@ extension BLEService {
     func injectExternalMeshPacket(_ packet: BitchatPacket) {
         guard !isPanicSuspended else { return }
         let senderPeer = PeerID(hexData: packet.senderID)
+        // Enforce core ingress invariants on LoRa-bridged packets:
+        // reject self-loopback, unsolicited sync-response (isRSR) flags,
+        // and excessive future timestamp skew.
+        guard senderPeer != myPeerID else {
+            SecureLogger.debug("LoRa: dropped self-loopback packet", category: .ble)
+            return
+        }
+        guard !packet.isRSR else {
+            SecureLogger.warning("LoRa: dropped unsolicited isRSR packet from \(senderPeer.id.prefix(8))…", category: .security)
+            return
+        }
+        let nowMs = UInt64(max(0, Date().timeIntervalSince1970 * 1000))
+        if packet.timestamp > nowMs, packet.timestamp - nowMs > TransportConfig.bleMaxTimestampSkewMs {
+            SecureLogger.warning("LoRa: dropped packet with excessive future timestamp skew from \(senderPeer.id.prefix(8))…", category: .security)
+            return
+        }
         handleReceivedPacket(packet, from: senderPeer)
     }
 

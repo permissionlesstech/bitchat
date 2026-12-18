@@ -59,7 +59,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             disconnectNostrRelays: {},
             resetAllNostrConnections: {},
             rebuildTorURLSession: {},
-            configurePushExtensionSyncProviders: { _, _, _ in },
+            configurePushExtensionSyncProviders: { _, _, _, _ in },
             refreshPushRegistrationIfNeeded: {
                 refreshPushCalls.withLock { $0 += 1 }
             },
@@ -1440,6 +1440,88 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             }
         }
     }
+
+    @Test("Background refresh heals local BLE mesh without activating Nostr or Tor when Push Wakeup is off")
+    func backgroundRefreshPerformsLocalBLEHealthRefreshWithoutNostrOrTorWhenPushDisabled() async throws {
+        let suiteName = "runtime-bg-ble-refresh-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let events = Box<[String]>([])
+        let settledDuration = Box<TimeInterval?>(nil)
+        var deps = makeDeps(locationManager: makeLocationManager())
+        deps.activationAllowed = { false }
+        deps.startNetworkActivation = { events.withLock { $0.append("startNetworkActivation") } }
+        deps.connectNostrRelays = { events.withLock { $0.append("connectNostrRelays") } }
+        deps.torEnsureRunningOnForeground = { events.withLock { $0.append("torEnsureRunningOnForeground") } }
+        deps.isApplicationBackgrounded = { true }
+        deps.isPushWakeupEnabled = { false }
+        deps.backgroundMeshRefreshSettleSeconds = 0.01
+        deps.sleepForBackgroundMeshRefresh = { duration in
+            settledDuration.withLock { $0 = duration }
+        }
+
+        let transport = MockTransport()
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps,
+            transport: transport,
+            userDefaults: defaults
+        )
+
+        let outcome = await runtime.performBackgroundRefreshWork()
+        #expect(outcome == .noData)
+        #expect(transport.backgroundMeshHealthRefreshCallCount == 1)
+        #expect(settledDuration.withLock { $0 } == 0.01)
+        #expect(events.withLock { $0 }.isEmpty)
+    }
+
+    #if os(iOS)
+    @Test("iOS applicationWillTerminate preserves CoreBluetooth state restoration instead of calling stopServices")
+    func iOSTerminationPreservesCoreBluetoothRestoration() throws {
+        let suiteName = "runtime-ios-terminate-restore-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let transport = MockTransport()
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: makeDeps(locationManager: makeLocationManager()),
+            transport: transport,
+            userDefaults: defaults
+        )
+
+        runtime.applicationWillTerminate()
+        #expect(transport.prepareForSystemTerminationCallCount == 1)
+        #expect(transport.stopServicesCallCount == 0)
+    }
+
+    @Test("iOS Bluetooth background restoration launch notifies transport")
+    func iOSBluetoothRestorationLaunchNotifiesTransport() throws {
+        let suiteName = "runtime-ios-bt-restore-launch-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let transport = MockTransport()
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: makeDeps(locationManager: makeLocationManager()),
+            transport: transport,
+            userDefaults: defaults
+        )
+
+        runtime.handleBluetoothBackgroundRestorationLaunch(
+            centralIdentifiers: [BLEService.centralRestorationID],
+            peripheralIdentifiers: [BLEService.peripheralRestorationID]
+        )
+        #expect(transport.backgroundRestorationLaunches.count == 1)
+        #expect(transport.backgroundRestorationLaunches.first?.centrals == [BLEService.centralRestorationID])
+        #expect(transport.backgroundRestorationLaunches.first?.peripherals == [BLEService.peripheralRestorationID])
+    }
+    #endif
 }
 
 private actor WakeAsyncGate {

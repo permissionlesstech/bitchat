@@ -93,11 +93,27 @@ final class BoardStore: @unchecked Sendable {
     private let queue = DispatchQueue(label: "chat.bitchat.board.store")
     private let fileStore: AppSupportFileStore
     private let now: () -> Date
+    private let readData: (URL) throws -> Data
+    private let notificationCenter: NotificationCenter
+    private var protectedDataObserver: NSObjectProtocol?
+    /// A protected file can be present but unreadable during an iOS background
+    /// wake before first unlock. Keep that distinct from an absent file so
+    /// in-memory mutations never overwrite the unread durable snapshot.
+    private var diskLoadDeferred = false
+    private var needsPersistAfterDeferredLoad = false
 
     /// - Parameter fileURL: Overrides the on-disk location (tests). Ignored
     ///   when `persistsToDisk` is false.
-    init(persistsToDisk: Bool = true, fileURL: URL? = nil, now: @escaping () -> Date = Date.init) {
+    init(
+        persistsToDisk: Bool = true,
+        fileURL: URL? = nil,
+        now: @escaping () -> Date = Date.init,
+        readData: @escaping (URL) throws -> Data = { try Data(contentsOf: $0) },
+        notificationCenter: NotificationCenter = .default
+    ) {
         self.now = now
+        self.readData = readData
+        self.notificationCenter = notificationCenter
         self.fileStore = AppSupportFileStore(
             persistsToDisk: persistsToDisk,
             fileURL: fileURL,
@@ -106,6 +122,15 @@ final class BoardStore: @unchecked Sendable {
             protection: .untilFirstUserAuthentication
         )
         if self.fileStore.fileURL != nil {
+            protectedDataObserver = notificationCenter.addObserver(
+                forName: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.queue.async { [weak self] in
+                    self?.handleProtectedDataAvailableLocked()
+                }
+            }
             // Restore off the calling thread (cold launch on MainActor) on the
             // serial store queue. Every synchronous accessor (`posts`,
             // `syncCandidates`, `ingest`, `wipe`) serializes on `queue` after
@@ -114,6 +139,12 @@ final class BoardStore: @unchecked Sendable {
             queue.async { [self] in
                 loadFromDiskLocked()
             }
+        }
+    }
+
+    deinit {
+        if let protectedDataObserver {
+            notificationCenter.removeObserver(protectedDataObserver)
         }
     }
 
@@ -150,6 +181,9 @@ final class BoardStore: @unchecked Sendable {
     func posts(forGeohash geohash: String) -> [BoardPostPacket] {
         let nowMs = currentMs()
         return queue.sync {
+            if diskLoadDeferred {
+                _ = resolveDeferredLoadLocked()
+            }
             let countBefore = posts.count
             pruneExpiredLocked(nowMs: nowMs)
             if posts.count != countBefore {
@@ -163,6 +197,9 @@ final class BoardStore: @unchecked Sendable {
     func syncCandidates() -> [BitchatPacket] {
         let nowMs = currentMs()
         return queue.sync {
+            if diskLoadDeferred {
+                _ = resolveDeferredLoadLocked()
+            }
             let countBefore = posts.count
             pruneExpiredLocked(nowMs: nowMs)
             if posts.count != countBefore {
@@ -179,6 +216,9 @@ final class BoardStore: @unchecked Sendable {
     func pruneExpired() {
         let nowMs = currentMs()
         queue.sync {
+            if diskLoadDeferred {
+                _ = resolveDeferredLoadLocked()
+            }
             let postsBefore = posts.count
             let tombstonesBefore = tombstones.count
             pruneExpiredLocked(nowMs: nowMs)
@@ -194,6 +234,8 @@ final class BoardStore: @unchecked Sendable {
     /// Panic wipe: drop all board data from memory and disk.
     func wipe() {
         queue.sync {
+            diskLoadDeferred = false
+            needsPersistAfterDeferredLoad = false
             posts.removeAll()
             tombstones.removeAll()
             fileStore.removeIgnoringErrors()
@@ -380,6 +422,11 @@ final class BoardStore: @unchecked Sendable {
     // MARK: - Persistence
 
     private func persistLocked() {
+        if diskLoadDeferred && !resolveDeferredLoadLocked() {
+            needsPersistAfterDeferredLoad = true
+            return
+        }
+        needsPersistAfterDeferredLoad = false
         let payloads = posts.map { PersistedEntry(packet: $0.rawPacket, retainUntil: nil) }
             + tombstones.map { PersistedEntry(packet: $0.rawPacket, retainUntil: $0.retainUntil) }
         do {
@@ -389,24 +436,60 @@ final class BoardStore: @unchecked Sendable {
         }
     }
 
+    private func handleProtectedDataAvailableLocked() {
+        guard diskLoadDeferred else { return }
+        if resolveDeferredLoadLocked() && needsPersistAfterDeferredLoad {
+            persistLocked()
+        }
+    }
+
     private func loadFromDiskLocked() {
-        guard let payloads = try? fileStore.loadJSON([PersistedEntry].self) else {
-            return
+        _ = attemptDiskMergeLocked()
+    }
+
+    @discardableResult
+    private func resolveDeferredLoadLocked() -> Bool {
+        guard diskLoadDeferred else { return true }
+        return attemptDiskMergeLocked()
+    }
+
+    @discardableResult
+    private func attemptDiskMergeLocked() -> Bool {
+        guard fileStore.fileURL != nil else {
+            diskLoadDeferred = false
+            return true
         }
-        let nowMs = currentMs()
-        for entry in payloads {
-            guard let packet = BitchatPacket.from(entry.packet),
-                  packet.type == MessageType.boardPost.rawValue,
-                  let wire = BoardWire.decode(from: packet.payload),
-                  wire.verifySignature() else { continue }
-            _ = ingestLocked(
-                wire,
-                packet: packet,
-                rawPacket: entry.packet,
-                nowMs: nowMs,
-                retainUntilOverride: entry.retainUntil
-            )
+        do {
+            guard let payloads = try fileStore.loadJSON([PersistedEntry].self, readData: readData) else {
+                diskLoadDeferred = false
+                return true
+            }
+            let nowMs = currentMs()
+            for entry in payloads {
+                guard let packet = BitchatPacket.from(entry.packet),
+                      packet.type == MessageType.boardPost.rawValue,
+                      let wire = BoardWire.decode(from: packet.payload),
+                      wire.verifySignature() else { continue }
+                _ = ingestLocked(
+                    wire,
+                    packet: packet,
+                    rawPacket: entry.packet,
+                    nowMs: nowMs,
+                    retainUntilOverride: entry.retainUntil
+                )
+            }
+            diskLoadDeferred = false
+            publishSnapshotLocked()
+            fileStore.migrateProtectionIfNeeded(logContext: "board store")
+            return true
+        } catch let error as DecodingError {
+            diskLoadDeferred = false
+            SecureLogger.error("Failed to decode board store: \(error)", category: .session)
+            return true
+        } catch {
+            diskLoadDeferred = true
+            SecureLogger.warning("Board store unavailable; deferring load until protected data is available: \(error)", category: .session)
+            return false
         }
-        publishSnapshotLocked()
     }
 }

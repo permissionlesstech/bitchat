@@ -221,14 +221,16 @@ final class NostrPeerRouteStore: ObservableObject {
 
     private func loadFromDisk() {
         AppSupportFileStore.drainPendingWrites()
-        guard let fileURL = fileStore.fileURL,
-              FileManager.default.fileExists(atPath: fileURL.path) else {
+        guard let fileURL = fileStore.fileURL else {
             loadUnavailable = false
             return
         }
         let sealedData: Data
         do {
             sealedData = try Data(contentsOf: fileURL)
+        } catch where AppSupportFileStore.isMissingFileError(error) {
+            loadUnavailable = false
+            return
         } catch {
             loadUnavailable = true
             return

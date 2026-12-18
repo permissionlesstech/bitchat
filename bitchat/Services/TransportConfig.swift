@@ -254,8 +254,6 @@ enum TransportConfig {
     // Startup delay before reading the gossip archive for "heard here
     // earlier" echoes; covers the archive's async disk restore.
     static let uiArchivedEchoLoadDelaySeconds: TimeInterval = 1.5
-    // Dead drops: location notes left via /drop expire after this long.
-    static let locationDropExpirySeconds: TimeInterval = 24 * 60 * 60
     // Poll cadence while geo notes wait for a relay connection (Tor warming
     // up); re-subscribes as soon as one comes up.
     static let uiGeoNotesConnectivityRetrySeconds: TimeInterval = 3.0
@@ -314,9 +312,12 @@ enum TransportConfig {
     // BLE operational delays
     static let bleInitialAnnounceDelaySeconds: TimeInterval = 0.6
     static let bleConnectTimeoutSeconds: TimeInterval = 8.0
-    static let bleRestartScanDelaySeconds: TimeInterval = 0.1
     static let blePostSubscribeAnnounceDelaySeconds: TimeInterval = 0.05
+    static let blePostSubscribeFallbackAnnounceDelaySeconds: TimeInterval = 0.25
     static let blePostAnnounceDelaySeconds: TimeInterval = 0.4
+    #if os(iOS)
+    static let bleBackgroundPostSubscribePeripheralAnnounceDelaySeconds: TimeInterval = 0.05
+    #endif
     static let bleForceAnnounceMinIntervalSeconds: TimeInterval = 0.15
 
     // BCH-01-004: Rate-limiting for subscription-triggered announces
@@ -370,11 +371,31 @@ enum TransportConfig {
     // backgrounding never expire at the OS level: the Bluetooth controller
     // completes them whenever the peer reappears in range and relaunches the
     // app via state restoration. Entries older than the BLE address-rotation
-    // window no longer map to a reachable address, so the cache prunes them.
+    // window no longer map to a reachable address, so both the cache and
+    // background pending connects prune them so zombie connects never saturate
+    // the central link budget while at rest.
     static let bleRecentPeripheralCacheCap: Int = 16
     static let bleRecentPeripheralMaxAgeSeconds: TimeInterval = 15 * 60
-    // Central slots kept free for connects driven by live background discovery
+    static let bleBackgroundPendingConnectMaxAgeSeconds: TimeInterval = 15 * 60
+    /// Unverified background connect attempts (e.g. overflow-area hash collisions
+    /// or passing devices that never completed BitChat service discovery) cancel
+    /// after this window so they cannot pin central slots indefinitely.
+    static let bleBackgroundUnverifiedConnectTimeoutSeconds: TimeInterval = 20.0
+    /// Central slots kept free for connects driven by live background discovery.
     static let bleBackgroundPendingConnectSlotReserve: Int = 2
+    /// Maximum restored `.connecting` peripherals retained after a cold state
+    /// restoration relaunch so live discovery always keeps free slots.
+    static let bleBackgroundMaxRestoredPendingConnects: Int = 2
+    /// Bounded iOS `beginBackgroundTask` lease held during background BLE wakes
+    /// so connect -> GATT -> announce -> local notification finish before suspension.
+    static let bleBackgroundWakeLeaseSeconds: TimeInterval = 12.0
+    #if os(iOS)
+    /// Short `beginBackgroundTask` lease protecting `didEnterBackground` radio prep.
+    static let bleBackgroundPrepLeaseSeconds: TimeInterval = 5.0
+    #endif
+    /// Brief settle window during offline `BGAppRefreshTask` wakes so a freshly
+    /// restarted background scan can complete an immediate peer handshake.
+    static let bleBackgroundRefreshSettleSeconds: TimeInterval = 2.5
 
     // Weak-link cooldown after connection timeouts
     static let bleWeakLinkCooldownSeconds: TimeInterval = 30.0

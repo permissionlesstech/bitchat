@@ -67,16 +67,58 @@ public final class TorURLSession: @unchecked Sendable {
         }
 
         public static func == (lhs: IsolationContext, rhs: IsolationContext) -> Bool {
-            lhs.rawValue == rhs.rawValue
+            switch (lhs, rhs) {
+            case (.defaultContext, .defaultContext),
+                 (.nostr, .nostr),
+                 (.nostrDM, .nostrDM),
+                 (.nostrCourier, .nostrCourier),
+                 (.directory, .directory),
+                 (.blossom, .blossom),
+                 (.cashu, .cashu),
+                 (.push, .push):
+                return true
+            case (.nostrGeo(let a), .nostrGeo(let b)):
+                if a == b { return true }
+                return normalizedGeohashToken(a) == normalizedGeohashToken(b)
+            default:
+                return false
+            }
         }
 
         public func hash(into hasher: inout Hasher) {
-            hasher.combine(rawValue)
+            switch self {
+            case .defaultContext: hasher.combine(0 as UInt8)
+            case .nostr: hasher.combine(1 as UInt8)
+            case .nostrDM: hasher.combine(2 as UInt8)
+            case .nostrGeo(let geohash):
+                hasher.combine(3 as UInt8)
+                hasher.combine(Self.normalizedGeohashToken(geohash))
+            case .nostrCourier: hasher.combine(4 as UInt8)
+            case .directory: hasher.combine(5 as UInt8)
+            case .blossom: hasher.combine(6 as UInt8)
+            case .cashu: hasher.combine(7 as UInt8)
+            case .push: hasher.combine(8 as UInt8)
+            }
         }
 
         /// Normalizes a geohash/cell token to lowercase ASCII within RFC 1929
         /// `ULEN` (`1..255` bytes) bounds.
         static func normalizedGeohashToken(_ raw: String) -> String {
+            let utf8 = raw.utf8
+            if !utf8.isEmpty && utf8.count <= 64 {
+                var alreadyNormalizedASCII = true
+                for b in utf8 {
+                    // Reject ASCII whitespace/control (<= 0x20), uppercase A-Z (0x41..0x5A),
+                    // or non-ASCII (>= 0x80) which may contain Unicode whitespace or case.
+                    if b <= 0x20 || (b >= 0x41 && b <= 0x5A) || b >= 0x7F {
+                        alreadyNormalizedASCII = false
+                        break
+                    }
+                }
+                if alreadyNormalizedASCII {
+                    return raw
+                }
+            }
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !trimmed.isEmpty else { return "" }
             if trimmed.utf8.count <= 64 {
@@ -140,6 +182,13 @@ public final class TorURLSession: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return isolationEpochNonce
+    }
+
+    /// Whether sessions are currently configured to route strictly through the local Tor SOCKS5 proxy.
+    public var isUsingTorProxy: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return useTorProxy
     }
 
     /// Current SOCKS5 RFC 1929 password for `context`, combining the session
@@ -364,22 +413,37 @@ public final class TorURLSession: @unchecked Sendable {
         }
     }
 
+    private static let normalizedHTTPHeaders: [String: String] = [
+        "User-Agent": "bitchat",
+        "Accept-Language": "en-US,en;q=0.9"
+    ]
+
+    private static func makeEphemeralConfiguration(
+        waitsForConnectivity: Bool
+    ) -> URLSessionConfiguration {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.waitsForConnectivity = waitsForConnectivity
+        cfg.urlCache = nil
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieStorage = nil
+        // Pin fixed User-Agent and Accept-Language headers so CFNetwork does not
+        // emit app build, Darwin kernel, or OS locale fingerprints across circuits.
+        cfg.httpAdditionalHeaders = normalizedHTTPHeaders
+        return cfg
+    }
+
     private static func makeTorSession(
         host: String,
         port: UInt16,
         context: IsolationContext,
         epochNonce: String
     ) -> URLSession {
-        let cfg = URLSessionConfiguration.ephemeral
         // Tor sessions talk exclusively to the local loopback Arti SOCKS5 proxy;
         // `waitsForConnectivity = true` can park WebSocket tasks silently after a
         // SOCKS5 refusal (status 5) instead of failing fast so callers can rotate
         // circuits and retry with backoff.
-        cfg.waitsForConnectivity = false
-        cfg.urlCache = nil
-        cfg.httpCookieAcceptPolicy = .never
-        cfg.httpShouldSetCookies = false
-        cfg.httpCookieStorage = nil
+        let cfg = makeEphemeralConfiguration(waitsForConnectivity: false)
         let endpoint = NWEndpoint.hostPort(
             host: NWEndpoint.Host(host),
             port: NWEndpoint.Port(rawValue: port) ?? NWEndpoint.Port(integerLiteral: UInt16(TorProxyDefaults.port))
@@ -392,12 +456,6 @@ public final class TorURLSession: @unchecked Sendable {
     }
 
     private static func makeDefaultSession() -> URLSession {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.waitsForConnectivity = true
-        cfg.urlCache = nil
-        cfg.httpCookieAcceptPolicy = .never
-        cfg.httpShouldSetCookies = false
-        cfg.httpCookieStorage = nil
-        return URLSession(configuration: cfg)
+        URLSession(configuration: makeEphemeralConfiguration(waitsForConnectivity: true))
     }
 }

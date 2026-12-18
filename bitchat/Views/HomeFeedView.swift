@@ -228,51 +228,19 @@ struct HomeFeedView: View {
                             return "#\(gh)"
                         }
                         let isOwn = feedManager.isOwn(item)
-                        let authorHex = item.note.pubkey
-                        let resolvedAuthor = profileStore.displayName(for: authorHex, fallbackNickname: item.note.nickname)
-                        let resolvedNip05 = profileStore.profile(for: authorHex)?.nip05
-                        let resolvedTrust = LocalWebOfTrustService.shared.trust(forNostrPubkey: authorHex)
-                        PlaceFeedPostCard(
-                            item: item.noticeItem,
+                        HomeFeedPostRow(
+                            item: item,
                             isOwn: isOwn,
                             replyCount: feedManager.replyCount(for: item),
                             reactions: feedManager.reactions(for: item),
-                            authorDisplayName: resolvedAuthor,
-                            authorNip05: resolvedNip05,
-                            authorTrust: resolvedTrust,
-                            placeBadgeLabel: placeLabel,
-                            isFollowingAuthor: followsStore.isFollowing(authorHex),
-                            onTapAuthor: {
-                                selectedAuthorProfile = FeedAuthorProfileTarget(
-                                    pubkeyHex: authorHex,
-                                    fallbackNickname: item.note.nickname,
-                                    sourceGeohash: postGeohash,
-                                    isOwn: isOwn
-                                )
-                            },
+                            postGeohash: postGeohash,
+                            placeLabel: placeLabel,
+                            onSelectAuthorProfile: { selectedAuthorProfile = $0 },
+                            onBlockPubkey: { blockedPubkeys.insert($0) },
                             onTapPlace: postGeohash.map { gh in
                                 {
                                     onSelectPlace(gh, locationChannelsModel.bookmarkNames[gh])
                                 }
-                            },
-                            onToggleFollow: isOwn ? nil : {
-                                let alias = profileStore.displayName(
-                                    for: authorHex,
-                                    fallbackNickname: item.note.nickname
-                                )
-                                followsStore.toggleFollow(
-                                    authorHex,
-                                    alias: alias,
-                                    sourceGeohash: postGeohash
-                                )
-                                if followsStore.isFollowing(authorHex) {
-                                    profileStore.ensureProfiles(for: [authorHex])
-                                }
-                            },
-                            onBlockAuthor: isOwn ? nil : {
-                                LocalWebOfTrustService.shared.blockNostrAuthor(authorHex)
-                                followsStore.unfollow(authorHex)
-                                blockedPubkeys.insert(authorHex.lowercased())
                             },
                             onOpenThread: postGeohash.map { gh in
                                 {
@@ -486,6 +454,75 @@ struct HomeFeedView: View {
         case .following:
             return String(localized: "home_feed.scope.following", defaultValue: "Following", comment: "Scope pill filtering Home Feed to followed accounts")
         }
+    }
+}
+
+/// Isolated row wrapper so kind-0 profile updates and follow-button state reads
+/// stay scoped to visible post cards instead of recomputing `HomeFeedView.visibleItems`.
+private struct HomeFeedPostRow: View {
+    let item: HomeFeedItem
+    let isOwn: Bool
+    let replyCount: Int
+    let reactions: [AggregatedReaction]
+    let postGeohash: String?
+    let placeLabel: String?
+    let onSelectAuthorProfile: (FeedAuthorProfileTarget) -> Void
+    let onBlockPubkey: (String) -> Void
+    let onTapPlace: (() -> Void)?
+    let onOpenThread: (() -> Void)?
+    let onToggleReaction: ((String) -> Void)?
+    let onDelete: () -> Void
+
+    private let profileStore = NostrProfileStore.shared
+    private let followsStore = NostrFollowsStore.shared
+
+    var body: some View {
+        let authorHex = item.note.pubkey
+        let resolvedAuthor = profileStore.displayName(for: authorHex, fallbackNickname: item.note.nickname)
+        let resolvedNip05 = profileStore.profile(for: authorHex)?.nip05
+        let resolvedTrust = LocalWebOfTrustService.shared.trust(forNostrPubkey: authorHex)
+        PlaceFeedPostCard(
+            item: item.noticeItem,
+            isOwn: isOwn,
+            replyCount: replyCount,
+            reactions: reactions,
+            authorDisplayName: resolvedAuthor,
+            authorNip05: resolvedNip05,
+            authorTrust: resolvedTrust,
+            placeBadgeLabel: placeLabel,
+            isFollowingAuthor: followsStore.isFollowing(authorHex),
+            onTapAuthor: {
+                onSelectAuthorProfile(FeedAuthorProfileTarget(
+                    pubkeyHex: authorHex,
+                    fallbackNickname: item.note.nickname,
+                    sourceGeohash: postGeohash,
+                    isOwn: isOwn
+                ))
+            },
+            onTapPlace: onTapPlace,
+            onToggleFollow: isOwn ? nil : {
+                let alias = profileStore.displayName(
+                    for: authorHex,
+                    fallbackNickname: item.note.nickname
+                )
+                followsStore.toggleFollow(
+                    authorHex,
+                    alias: alias,
+                    sourceGeohash: postGeohash
+                )
+                if followsStore.isFollowing(authorHex) {
+                    profileStore.ensureProfiles(for: [authorHex])
+                }
+            },
+            onBlockAuthor: isOwn ? nil : {
+                LocalWebOfTrustService.shared.blockNostrAuthor(authorHex)
+                followsStore.unfollow(authorHex)
+                onBlockPubkey(authorHex.lowercased())
+            },
+            onOpenThread: onOpenThread,
+            onToggleReaction: onToggleReaction,
+            onDelete: onDelete
+        )
     }
 }
 
