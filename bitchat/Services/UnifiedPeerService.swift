@@ -30,6 +30,7 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
     private let meshService: Transport
     private let identityManager: SecureIdentityStateManagerProtocol
     weak var messageRouter: MessageRouter?
+    var additionalVerifiedNostrPubkeys: ((PeerID, String?) -> [String])?
     private let favoritesService: FavoritesPersistenceService
     private weak var nostrPeerRouteStore: NostrPeerRouteStore?
     private var routeCancellable: AnyCancellable?
@@ -706,6 +707,23 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
         }
         guard peer.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength else {
             SecureLogger.warning("⚠️ Cannot toggle favorite - missing valid Noise key for peer: \(peerID)", category: .security)
+            return false
+        }
+        let fingerprint = cachedFingerprint(forNoiseKey: peer.noisePublicKey)
+        let favoriteStatus = favoritesService.getFavoriteStatus(for: peer.noisePublicKey)
+        let contactRoute = nostrPeerRouteStore?.route(forFingerprint: fingerprint)
+            ?? nostrPeerRouteStore?.route(forPeerID: peerID)
+        let hasBlockedGroupBinding = (additionalVerifiedNostrPubkeys?(peerID, fingerprint) ?? [])
+            .contains(where: { isNostrBlocked($0) })
+        if isContactBlocked(
+            fingerprint: fingerprint,
+            favorite: favoriteStatus,
+            contactRoute: contactRoute
+        ) || hasBlockedGroupBinding || isNostrBlocked(peer.nostrPublicKey) || isBlocked(peerID) {
+            messageRouter?.cancelPendingFavoriteNotification(for: PeerID(hexData: peer.noisePublicKey))
+            messageRouter?.cancelPendingFavoriteNotification(for: PeerID(publicKey: peer.noisePublicKey))
+            messageRouter?.cancelPendingFavoriteNotification(for: peerID)
+            SecureLogger.warning("⚠️ Cannot toggle favorite - peer is blocked: \(peerID)", category: .security)
             return false
         }
         

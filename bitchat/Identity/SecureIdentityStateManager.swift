@@ -697,6 +697,16 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
     // MARK: - Geohash (Nostr) Blocking
 
     static let blockedUsersDidChangeNotification = Notification.Name("bitchat.blockedUsersDidChange")
+
+    private static func postBlockedUsersDidChange() {
+        if Thread.isMainThread {
+            NotificationCenter.default.post(name: blockedUsersDidChangeNotification, object: nil)
+        } else {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: blockedUsersDidChangeNotification, object: nil)
+            }
+        }
+    }
     
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool {
         queue.sync {
@@ -742,9 +752,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
             self.saveIdentityCache()
         }
         if didChange {
-            DispatchQueue.main.async {
-                NotificationCenter.default.post(name: Self.blockedUsersDidChangeNotification, object: nil)
-            }
+            Self.postBlockedUsersDidChange()
         }
     }
 
@@ -784,9 +792,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol {
             self.saveIdentityCache()
         }
         if didChange {
-            DispatchQueue.main.async {
-                NotificationCenter.default.post(name: Self.blockedUsersDidChangeNotification, object: nil)
-            }
+            Self.postBlockedUsersDidChange()
         }
     }
     
