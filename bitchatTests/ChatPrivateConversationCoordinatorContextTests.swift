@@ -71,8 +71,18 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
         ).inserted
     }
 
+    func hasSentGeoDeliveryAck(_ messageID: String, fromIdentity identityPubkeyHex: String) -> Bool {
+        sentGeoDeliveryAcks.contains(
+            NostrInboundDMKey(messageID: messageID, recipientPubkeyHex: identityPubkeyHex)
+        )
+    }
+
     func recordPendingPushHandoffAck(_ messageID: String) {
         pendingPushHandoffAckIDs.insert(messageID)
+    }
+
+    func hasPendingPushHandoffAck(_ messageID: String) -> Bool {
+        pendingPushHandoffAckIDs.contains(messageID)
     }
 
     @discardableResult
@@ -190,12 +200,14 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     var displayNamesByPubkey: [String: String] = [:]
     var geohashesByGeoDM: [PeerID: String] = [:]
     var nostrRelayConnected = true
+    var nostrOutboundAllowed = true
     var myNostrIdentityOverride: NostrIdentity?
     var mySigningKeyOverride = Data(repeating: 0x55, count: 32)
     private(set) var sentNostrRouteExchanges: [(payload: Data, peerID: PeerID)] = []
     private(set) var storedNostrPeerRoutes: [(noiseKey: Data, nostrPubkey: String, nickname: String)] = []
 
     var isNostrRelayConnected: Bool { nostrRelayConnected }
+    var isNostrOutboundAllowed: Bool { nostrOutboundAllowed }
     func currentNostrIdentity() -> NostrIdentity? { myNostrIdentityOverride }
     func geohashForGeoDM(_ peerID: PeerID) -> String? { geohashesByGeoDM[peerID] }
     func isOutgoingPrivateMessage(_ messageID: String, toAny peerIDs: Set<PeerID>) -> Bool {
@@ -2593,6 +2605,17 @@ struct ChatPrivateConversationCoordinatorContextTests {
             isGeohashDM: false
         )
         #expect(context.geoDeliveryAcks.isEmpty)
+        // A second distinct gift-wrap replay of the same restored-history / BLE-delivered message
+        // must ALSO emit zero DELIVERED ACKs since activation never deferred an ACK for it.
+        coordinator.handlePrivateMessage(
+            try privateMessagePayload(id: "hist-1", content: "old msg"),
+            senderPubkey: senderHex,
+            convKey: convKey,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: now.addingTimeInterval(-600),
+            isGeohashDM: false
+        )
+        #expect(context.geoDeliveryAcks.isEmpty)
 
         // 2. Deleted message: relay replay must NOT emit a DELIVERED ACK.
         context.deletedMessageIDs.insert("deleted-1")
@@ -2627,5 +2650,100 @@ struct ChatPrivateConversationCoordinatorContextTests {
             isGeohashDM: false
         )
         #expect(context.geoDeliveryAcks.map(\.messageID) == ["fresh-1"])
+    }
+
+    @Test @MainActor
+    func inboundNostrDM_whenNostrOutboundDisallowed_withholdsDeliveryAndReadAcksWithoutBurningReadReceipt() throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let senderHex = String(repeating: "c", count: 64)
+        let convKey = PeerID(nostr_: senderHex)
+
+        context.nostrOutboundAllowed = false
+        context.isAppActive = true
+        context.sendReadReceiptsEnabled = true
+        context.selectedPrivateChatPeer = convKey
+        context.recordPendingPushHandoffAck("handoff-pre-1")
+        _ = context.appendPrivateMessage(
+            BitchatMessage(
+                id: "handoff-pre-1",
+                sender: "Alice",
+                content: "from push handoff",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: convKey
+            ),
+            to: convKey
+        )
+
+        // Replay of push-handoff message while Nostr outbound is disallowed must keep pending handoff ACK and not burn READ.
+        coordinator.handlePrivateMessage(
+            try privateMessagePayload(id: "handoff-pre-1", content: "from push handoff"),
+            senderPubkey: senderHex,
+            convKey: convKey,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: Date(),
+            isGeohashDM: false
+        )
+        #expect(context.geoDeliveryAcks.isEmpty)
+        #expect(context.geoReadReceipts.isEmpty)
+        #expect(context.pendingPushHandoffAckIDs.contains("handoff-pre-1"))
+        #expect(!context.hasHandledRead("handoff-pre-1", in: convKey))
+
+        // Brand-new inbound GeoDM while Nostr outbound is disallowed appends locally without emitting wire ACKs or burning READ.
+        coordinator.handlePrivateMessage(
+            try privateMessagePayload(id: "gated-in-1", content: "hello"),
+            senderPubkey: senderHex,
+            convKey: convKey,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: Date(),
+            isGeohashDM: true
+        )
+        #expect(context.privateMessages(for: convKey).map(\.id).contains("gated-in-1"))
+        #expect(context.geoDeliveryAcks.isEmpty)
+        #expect(context.geoReadReceipts.isEmpty)
+        #expect(!context.hasHandledRead("gated-in-1", in: convKey))
+        #expect(!context.sentGeoDeliveryAcks.contains(
+            NostrInboundDMKey(messageID: "gated-in-1", recipientPubkeyHex: MockChatPrivateConversationContext.dummyIdentity.publicKeyHex)
+        ))
+
+        // Reopening Nostr outbound while Tor/DM relays are still reconnecting must keep both
+        // deferred ACK records and persisted push-handoff markers intact until a relay is live.
+        context.nostrOutboundAllowed = true
+        context.nostrRelayConnected = false
+        coordinator.flushPendingGeohashDMs()
+        #expect(context.geoDeliveryAcks.isEmpty)
+        #expect(context.pendingPushHandoffAckIDs.contains("handoff-pre-1"))
+
+        // Once a live relay connects, recovery flush emits both deferred DELIVERED ACKs
+        // and consumes the preserved push-handoff ACK marker.
+        context.nostrRelayConnected = true
+        coordinator.flushPendingGeohashDMs()
+        #expect(Set(context.geoDeliveryAcks.map(\.messageID)) == ["handoff-pre-1", "gated-in-1"])
+        #expect(!context.pendingPushHandoffAckIDs.contains("handoff-pre-1"))
+
+        // Deduplicated sender retry after a gated receive also emits its withheld DELIVERED ACK once without duplicating the row.
+        context.nostrOutboundAllowed = false
+        coordinator.handlePrivateMessage(
+            try privateMessagePayload(id: "gated-retry-1", content: "needs retry ack"),
+            senderPubkey: senderHex,
+            convKey: convKey,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: Date(),
+            isGeohashDM: true
+        )
+        #expect(!context.geoDeliveryAcks.map(\.messageID).contains("gated-retry-1"))
+        context.nostrOutboundAllowed = true
+        coordinator.handlePrivateMessage(
+            try privateMessagePayload(id: "gated-retry-1", content: "needs retry ack"),
+            senderPubkey: senderHex,
+            convKey: convKey,
+            id: MockChatPrivateConversationContext.dummyIdentity,
+            messageTimestamp: Date(),
+            isGeohashDM: true
+        )
+        #expect(context.geoDeliveryAcks.filter { $0.messageID == "gated-retry-1" }.count == 1)
+        #expect(context.privateMessages(for: convKey).filter { $0.id == "gated-retry-1" }.count == 1)
     }
 }

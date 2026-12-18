@@ -677,14 +677,21 @@ extension ChatViewModel {
             registerNostrKeyMapping(data.hexEncodedString(), for: invite.stablePeerID)
         }
 
-        if let myInvite = buildMyFriendInvite(),
+        let acceptancePayload = buildMyFriendInvite()?.favoriteAcceptancePayload()
+        if isNostrDMRelayConnected(),
+           let acceptancePayload,
            let nostrTransport = messageRouter.nostrTransport {
             nostrTransport.sendFriendInviteAcceptance(
                 to: invite.stablePeerID,
-                payload: myInvite.favoriteAcceptancePayload()
+                payload: acceptancePayload
             )
         } else {
-            sendFavoriteNotificationViaNostr(noisePublicKey: invite.noisePublicKey, isFavorite: true)
+            messageRouter.sendFavoriteNotification(
+                to: invite.stablePeerID,
+                isFavorite: true,
+                recipientNpubHint: invite.nostrNpub,
+                customFavoritePayload: acceptancePayload
+            )
         }
         unifiedPeerService.refreshPeers()
         startPrivateChat(with: invite.stablePeerID)
