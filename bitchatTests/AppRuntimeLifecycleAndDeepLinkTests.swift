@@ -84,7 +84,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         return deps
     }
 
-    @Test("handleOpenURL teleports valid geohash links, ignores invalid ones, and handles signed crew invite links")
+    @Test("handleOpenURL teleports valid geohash links, ignores invalid ones, and holds signed crew invite links for Add")
     func handleOpenURLGeohashAndCrewInvite() async throws {
         let locationManager = makeLocationManager()
         let clearedThreads = Box<[Set<String>]>([])
@@ -127,7 +127,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         runtime.handleOpenURL(URL(string: "bitchat://geohash/not-valid-!!!")!)
         #expect(clearedThreads.withLock { $0.count } == countBefore)
 
-        // Signed crew invite deep link records favorite and posts system notice.
+        // Signed crew invite link.
         let inviter = try NostrIdentity.generate()
         let inviterNoise = Data((1...32).map(UInt8.init))
         let inviterSigning = Data((33...64).map(UInt8.init))
@@ -152,8 +152,18 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             inviterSigningPublicKey: inviterSigning,
             inviterNostrIdentity: inviter
         ))
+        // Both link forms only wait for the Add Friend sheet.
+        for url in [try #require(invite.universalURL), try #require(invite.customSchemeURL)] {
+            runtime.handleOpenURL(url)
+            #expect(crewInvites.withLock { $0 }.isEmpty)
+            let confirmation = try #require(runtime.appChromeModel.beginPendingFriendInviteConfirmation())
+            #expect(confirmation.link == url.absoluteString)
+            runtime.appChromeModel.endFriendInviteConfirmation(confirmation.id)
+        }
+
+        // The sheet's Add button records the favorite.
         let crewURL = try #require(invite.universalURL)
-        runtime.handleOpenURL(crewURL)
+        #expect(runtime.appChromeModel.acceptFriendInvite(from: crewURL.absoluteString) == .success(PeerID(hexData: inviterNoise)))
         let recorded = crewInvites.withLock { $0 }
         #expect(recorded.count == 1)
         #expect(recorded[0].0 == inviterNoise)
@@ -205,11 +215,17 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
                 favorites.removeFavorite(peerNoisePublicKey: bobNoise)
             }
 
-            runtime.handleOpenURL(try crewLinkURL(noiseKey: bobNoise, nickname: "Bob", nostr: dave))
+            let spoofedURL = try crewLinkURL(noiseKey: bobNoise, nickname: "Bob", nostr: dave)
+            runtime.handleOpenURL(spoofedURL)
+            #expect(crewInvites.withLock { $0 }.isEmpty)
+            _ = runtime.appChromeModel.acceptFriendInvite(from: spoofedURL.absoluteString)
             #expect(crewInvites.withLock { $0 }.isEmpty)
 
-            // Control: Bob's own crew link still adds him.
-            runtime.handleOpenURL(try crewLinkURL(noiseKey: bobNoise, nickname: "Bob", nostr: bob))
+            // Control: Bob's own crew link still adds him after confirmation.
+            let bobURL = try crewLinkURL(noiseKey: bobNoise, nickname: "Bob", nostr: bob)
+            runtime.handleOpenURL(bobURL)
+            #expect(runtime.appChromeModel.pendingFriendInvite?.link == bobURL.absoluteString)
+            _ = runtime.appChromeModel.acceptFriendInvite(from: bobURL.absoluteString)
             let recorded = crewInvites.withLock { $0 }
             #expect(recorded.count == 1)
             #expect(recorded.first?.1 == bob.npub)
@@ -254,11 +270,15 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             // Bob is not a favorite, so only the group binding knows his npub.
             #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: bobNoise) == nil)
 
-            runtime.handleOpenURL(try crewLinkURL(noiseKey: bobNoise, nickname: "Bob", nostr: dave))
+            let spoofedURL = try crewLinkURL(noiseKey: bobNoise, nickname: "Bob", nostr: dave)
+            runtime.handleOpenURL(spoofedURL)
+            _ = runtime.appChromeModel.acceptFriendInvite(from: spoofedURL.absoluteString)
             #expect(crewInvites.withLock { $0 }.isEmpty)
 
-            // Control: Bob's own crew link still adds him.
-            runtime.handleOpenURL(try crewLinkURL(noiseKey: bobNoise, nickname: "Bob", nostr: bob))
+            // Control: Bob's own crew link still adds him after confirmation.
+            let bobURL = try crewLinkURL(noiseKey: bobNoise, nickname: "Bob", nostr: bob)
+            runtime.handleOpenURL(bobURL)
+            _ = runtime.appChromeModel.acceptFriendInvite(from: bobURL.absoluteString)
             #expect(crewInvites.withLock { $0 }.count == 1)
         }
     }
@@ -358,12 +378,14 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             #expect(runtime.environmentModels.sharedContentImportModel.offer == nil)
 
             runtime.handleOpenURL(friendURL)
+            #expect(runtime.appChromeModel.pendingFriendInvite == nil)
             #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: friendNoise) == nil)
             #expect(runtime.chatViewModel.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: friendNoise) == nil)
             #expect(runtime.chatViewModel.nostrKeyMapping[friendInvite.stablePeerID] == nil)
             #expect(runtime.chatViewModel.selectedPrivateChatPeer == initialPeer)
 
             runtime.handleOpenURL(crewURL)
+            #expect(runtime.appChromeModel.pendingFriendInvite == nil)
             #expect(crewInvites.withLock { $0 }.isEmpty)
             #expect(runtime.conversations.conversationsByID[.mesh]?.messages.isEmpty ?? true)
 
@@ -383,9 +405,13 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             #expect(runtime.environmentModels.sharedContentImportModel.offer?.payload == stagedPayload)
 
             runtime.handleOpenURL(crewURL)
+            #expect(runtime.appChromeModel.pendingFriendInvite?.link == crewURL.absoluteString)
+            #expect(runtime.appChromeModel.acceptFriendInvite(from: crewURL.absoluteString) == .success(PeerID(hexData: crewNoise)))
             #expect(crewInvites.withLock { $0 }.count == 1)
 
             runtime.handleOpenURL(friendURL)
+            #expect(runtime.appChromeModel.pendingFriendInvite?.link == friendURL.absoluteString)
+            #expect(runtime.appChromeModel.acceptFriendInvite(from: friendURL.absoluteString) == .success(friendInvite.stablePeerID))
             #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: friendNoise) != nil)
             #expect(runtime.chatViewModel.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: friendNoise) == friendNostr.publicKeyHex)
             #expect(runtime.chatViewModel.nostrKeyMapping[friendInvite.stablePeerID] == friendNostr.publicKeyHex)

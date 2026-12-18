@@ -66,46 +66,45 @@ final class AppRouteCoordinator {
         models.sharedContentImportModel.refresh(destination: destination)
     }
 
-    private func acceptCrewInvite(_ crewInvite: CrewInvite) {
-        // Like an invite link, a crew link does not replace a stored npub.
-        guard !chatViewModel.storedNostrPubkeyDiffers(
-            forNoiseKey: crewInvite.inviterNoisePublicKey,
-            from: crewInvite.inviterNostrNpub
-        ) else {
-            return
-        }
-        dependencies.addCrewInviteFavorite(
-            crewInvite.inviterNoisePublicKey,
-            crewInvite.inviterNostrNpub,
-            crewInvite.inviterNickname
-        )
-        chatViewModel.addSystemMessage(
-            String(
-                format: String(localized: "crew.invite.accepted", defaultValue: "Added %@ for crew #%@ — they can now add you over mesh or Nostr", comment: "System notice after opening a Crew invite link"),
-                locale: .current,
-                crewInvite.inviterNickname,
-                crewInvite.groupName
+    /// Adds the crew link's inviter as a favorite, so they can add us to the
+    /// crew. Runs from the Add button in Add Friend, not on opening the link.
+    func acceptCrewInvite(_ crewInvite: CrewInvite) {
+        // Like an invite link, a crew link does not replace a stored npub,
+        // and stored npubs are compared only after their stores finish loading.
+        chatViewModel.runAfterNostrBindingStoresLoad { [weak self] in
+            guard let self else { return }
+            guard !self.chatViewModel.storedNostrPubkeyDiffers(
+                forNoiseKey: crewInvite.inviterNoisePublicKey,
+                from: crewInvite.inviterNostrNpub
+            ) else {
+                return
+            }
+            self.dependencies.addCrewInviteFavorite(
+                crewInvite.inviterNoisePublicKey,
+                crewInvite.inviterNostrNpub,
+                crewInvite.inviterNickname
             )
-        )
+            self.chatViewModel.addSystemMessage(
+                String(
+                    format: String(localized: "crew.invite.accepted", defaultValue: "Added %@ for crew #%@ — they can now add you over mesh or Nostr", comment: "System notice after opening a Crew invite link"),
+                    locale: .current,
+                    crewInvite.inviterNickname,
+                    crewInvite.groupName
+                )
+            )
+        }
     }
 
-    func handleOpenURL(_ url: URL) {
+    func handleOpenURL(_ url: URL, inviteSceneID: UUID? = nil) {
         guard chatViewModel.networkActivationAllowed else { return }
         if url.scheme == "bitchat", url.host == "share" {
             checkForSharedContent()
             return
         }
-        if let invite = FriendInvite.parse(url: url) {
-            // Stored npubs are compared only after their stores finished loading.
-            chatViewModel.runAfterNostrBindingStoresLoad { [weak self] in
-                _ = self?.chatViewModel.acceptFriendInvite(invite)
-            }
-            return
-        }
-        if let crewInvite = CrewInvite.parse(url: url) {
-            chatViewModel.runAfterNostrBindingStoresLoad { [weak self] in
-                self?.acceptCrewInvite(crewInvite)
-            }
+        if FriendInvite.parse(url: url) != nil || CrewInvite.parse(url: url) != nil {
+            // Show the friend or crew invite in Add Friend; its Add button
+            // accepts it, the same step as for a pasted link.
+            models.appChromeModel.requestFriendInviteConfirmation(url.absoluteString, sceneID: inviteSceneID)
             return
         }
         if url.scheme?.lowercased() == "bitchat",

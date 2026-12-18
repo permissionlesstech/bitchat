@@ -1,5 +1,6 @@
 import BitFoundation
 import Combine
+import CryptoKit
 import Foundation
 import Observation
 #if os(iOS)
@@ -557,6 +558,18 @@ struct AppArchitectureTests {
             let tokenBeforePanic = chromeModel.panicResetToken
             var didClearRootImagePreview = false
             var didClearRootModals = false
+            // Confirmations in two windows are independent. Ending the first
+            // must not unblock the Bluetooth alert in the second.
+            chromeModel.requestFriendInviteConfirmation("bitchat://invite?first")
+            let first = chromeModel.beginPendingFriendInviteConfirmation()
+            chromeModel.requestFriendInviteConfirmation("bitchat://invite?second")
+            let second = chromeModel.beginPendingFriendInviteConfirmation()
+            #expect(chromeModel.activeFriendInviteConfirmations.count == 2)
+            if let first { chromeModel.endFriendInviteConfirmation(first.id) }
+            #expect(chromeModel.isFriendInviteHoldingAlerts)
+            #expect(second.map { chromeModel.activeFriendInviteConfirmations.contains($0.id) } == true)
+            // An invite link can wait behind a modal; a wipe must drop it too.
+            chromeModel.requestFriendInviteConfirmation("bitchat://invite?pending")
 
             ContentView.prepareForPanic(
                 voiceRecordingVM: nil,
@@ -573,6 +586,9 @@ struct AppArchitectureTests {
             #expect(chromeModel.panicResetToken == tokenBeforePanic &+ 1)
             #expect(didClearRootImagePreview)
             #expect(didClearRootModals)
+            #expect(chromeModel.pendingFriendInvite == nil)
+            #expect(chromeModel.activeFriendInviteConfirmations.isEmpty)
+            #expect(!chromeModel.isFriendInviteHoldingAlerts)
         }
     }
 
@@ -1303,6 +1319,40 @@ struct AppArchitectureTests {
         let first = runtime.environmentModels
         let second = runtime.environmentModels
         #expect(first == second)
+    }
+
+    @Test("AppRuntime shows an opened friend invite link in Add Friend instead of accepting it")
+    @MainActor
+    func appRuntimeOpenedFriendInviteWaitsForAddTap() throws {
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            sharedContentStore: nil
+        )
+        let noiseKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let invite = try #require(FriendInvite.makeSigned(
+            nickname: "alice",
+            noisePublicKey: noiseKey,
+            signingPublicKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
+            nostrIdentity: try NostrIdentity.generate()
+        ))
+        defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey) }
+        let deepLink = try #require(invite.deepLinkURL)
+
+        for url in [deepLink, try #require(invite.universalURL)] {
+            let receivingScene = UUID()
+            runtime.handleOpenURL(url, inviteSceneID: receivingScene)
+            #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey) == nil)
+            #expect(runtime.chatViewModel.selectedPrivateChatPeer == nil)
+            #expect(runtime.appChromeModel.beginPendingFriendInviteConfirmation(sceneID: UUID(), isKeyWindow: true) == nil)
+            let confirmation = try #require(runtime.appChromeModel.beginPendingFriendInviteConfirmation(sceneID: receivingScene, isKeyWindow: false))
+            #expect(confirmation.link == url.absoluteString)
+            runtime.appChromeModel.endFriendInviteConfirmation(confirmation.id)
+        }
+
+        // The Add button in the sheet is the step that accepts.
+        #expect(runtime.appChromeModel.acceptFriendInvite(from: deepLink.absoluteString) == .success(invite.stablePeerID))
+        #expect(FavoritesPersistenceService.shared.isMutualFavorite(noiseKey))
     }
 
     @Test("VerificationModel bridges selected conversation and fingerprint actions")
