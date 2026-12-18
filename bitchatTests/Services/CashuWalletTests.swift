@@ -2577,6 +2577,24 @@ struct CashuWalletTests {
         #expect(rows.last?.id == "unclaimed-send")
     }
 
+    @Test @MainActor func walletHistoryRowsSayWhenAnEntryIsNotPlainMoneyInOrOut() {
+        func status(
+            _ direction: CashuWalletTransaction.Direction,
+            _ state: CashuWalletTransaction.State
+        ) -> CashuWalletSheetView.HistoryRowStatus? {
+            CashuWalletSheetView.historyRowStatus(for: Self.historyEntry(id: "tx", direction: direction, state: state))
+        }
+
+        #expect(status(.received, .confirmed) == nil)
+        #expect(status(.received, .pendingOffline) == .pending)
+        // A refused token must not read as money received.
+        #expect(status(.received, .failed) == .notReceived)
+        #expect(status(.sent, .confirmed) == nil)
+        #expect(status(.sent, .pendingRecipient) == nil)
+        #expect(status(.sent, .failed) == .reclaimed)
+        #expect(status(.reclaimed, .confirmed) == .reclaimed)
+    }
+
     @Test @MainActor func ownPaymentChipNeverOffersClaim() {
         #expect(PaymentChipView.offersClaim(hasCashuToken: true, isOwnMessage: false, isAlreadyClaimed: false))
         #expect(!PaymentChipView.offersClaim(hasCashuToken: true, isOwnMessage: true, isAlreadyClaimed: false))
