@@ -1100,7 +1100,13 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     func handOffSelectedPrivateChat(from oldPeerIDs: [PeerID], to newPeerID: PeerID) {
         guard oldPeerIDs.contains(where: { selectedPrivateChatPeer == $0 })
                 || selectedPrivateChatPeer == newPeerID else { return }
-        selectedPrivateChatPeer = newPeerID
+        if isAppActive {
+            selectedPrivateChatPeer = newPeerID
+        } else {
+            // Keep selection aligned with the migrated conversation without
+            // calling startChat/markAsRead while the app is inactive.
+            conversations.setSelectedPrivatePeer(newPeerID, notifySelection: false)
+        }
     }
 
     // MARK: - Initialization

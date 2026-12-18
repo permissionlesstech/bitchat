@@ -838,6 +838,7 @@ struct HistoryUnreadAndCommandFixTests {
             var myPeerID = PeerID(str: "1111222233334444")
             var activeChannel: ChannelID = .mesh
             var privateChats: [PeerID: [BitchatMessage]] = [:]
+            var unreadPrivateMessages: Set<PeerID> = []
             var sentReadReceipts: Set<String> = []
             var selectedPrivateChatPeer: PeerID?
             var isAppActive = true

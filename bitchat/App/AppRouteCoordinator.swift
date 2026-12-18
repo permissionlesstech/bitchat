@@ -25,6 +25,8 @@ final class AppRouteCoordinator {
     private let models: AppEnvironmentModels
     private let dependencies: Dependencies
     private var cancellables = Set<AnyCancellable>()
+    private var selectionNotificationClearSuppressionDepth = 0
+    private var deferredSelectionClearPeerID: PeerID?
 
     private var conversations: ConversationStore { chatViewModel.conversations }
 
@@ -36,11 +38,14 @@ final class AppRouteCoordinator {
     }
 
     private func observeSelections() {
-        conversations.$selectedPrivatePeerID
-            .dropFirst()
-            .removeDuplicates()
+        conversations.privatePeerSelections
             .sink { [weak self] peerID in
-                guard let self, let peerID else { return }
+                guard let self else { return }
+                if !self.chatViewModel.isAppActive || self.selectionNotificationClearSuppressionDepth > 0 {
+                    self.deferredSelectionClearPeerID = peerID
+                    return
+                }
+                self.deferredSelectionClearPeerID = nil
                 self.clearDeliveredNotifications(forPrivatePeer: peerID)
             }
             .store(in: &cancellables)
@@ -111,9 +116,23 @@ final class AppRouteCoordinator {
             chatViewModel.sendMeshWave()
         case .privateChat(let peerID):
             showChats()
-            chatViewModel.startPrivateChat(with: peerID)
-            conversations.requestPrivateLanding()
-            clearDeliveredNotifications(forPrivatePeer: peerID)
+            var openedPeerID: PeerID?
+            withSuppressedSelectionNotificationClear {
+                chatViewModel.startPrivateChat(with: peerID)
+                if isSameConversation(peerID, as: conversations.selectedPrivatePeerID) {
+                    openedPeerID = conversations.selectedPrivatePeerID
+                }
+                drainPendingPushAuthenticatedHandoffs(activeIdentity: nil, explicitOpenPeerID: openedPeerID)
+            }
+            if let openedPeerID {
+                if selectionNotificationClearSuppressionDepth == 0 {
+                    deferredSelectionClearPeerID = nil
+                }
+                conversations.requestPrivateLanding()
+                clearDeliveredNotifications(forPrivatePeer: openedPeerID)
+            } else {
+                flushDeferredSelectionClearIfNeeded()
+            }
         case .push(let handoffID):
             showChats()
             openPush(handoffID: handoffID)
@@ -141,41 +160,91 @@ final class AppRouteCoordinator {
         models.appChromeModel.requestRootTab(.chats)
     }
 
+    private func withSuppressedSelectionNotificationClear(_ body: () -> Void) {
+        selectionNotificationClearSuppressionDepth += 1
+        defer { selectionNotificationClearSuppressionDepth -= 1 }
+        body()
+    }
+
+    @discardableResult
+    private func flushDeferredSelectionClearIfNeeded() -> Bool {
+        guard selectionNotificationClearSuppressionDepth == 0,
+              chatViewModel.isAppActive,
+              let deferredPeerID = deferredSelectionClearPeerID else {
+            return false
+        }
+        deferredSelectionClearPeerID = nil
+        guard isSameConversation(deferredPeerID, as: conversations.selectedPrivatePeerID) else {
+            return false
+        }
+        clearDeliveredNotifications(forPrivatePeer: deferredPeerID)
+        return true
+    }
+
     private func openPush(handoffID: String?) {
         guard let identity = try? chatViewModel.idBridge.getCurrentNostrIdentity() else { return }
         var openedPeerID: PeerID?
-        if let handoffID,
-           let handoff = dependencies.consumePushAuthenticatedHandoff(
-               handoffID,
-               identity.publicKeyHex.lowercased(),
-               identity.privateKey
-           ), handoff.isGroupMessage != true {
-            let senderHex = handoff.senderPubkeyHex.lowercased()
-            let targetPeerID = chatViewModel.accountDMConversationKey(
-                for: senderHex, fallback: PeerID(str: handoff.peerID)
-            )
-            let resolvedPeerID = ingestPushAuthenticatedHandoff(
-                handoff,
-                currentIdentity: identity,
-                targetPeerID: targetPeerID,
-                markAsRead: false
-            ) ?? targetPeerID
-            chatViewModel.startPrivateChat(with: resolvedPeerID)
-            let nonEmptyEmbeddedID = handoff.embeddedMessageID.flatMap { $0.isEmpty ? nil : $0 }
-            let nonEmptyRumorID = handoff.rumorID.flatMap { $0.isEmpty ? nil : $0 }
-            if let msgID = nonEmptyEmbeddedID ?? nonEmptyRumorID,
-               !chatViewModel.hasHandledRead(msgID, in: resolvedPeerID) {
-                conversations.recordSessionUnreadAnchor(msgID, for: .directPeer(resolvedPeerID))
+        withSuppressedSelectionNotificationClear {
+            if let handoffID,
+               let handoff = dependencies.consumePushAuthenticatedHandoff(
+                   handoffID,
+                   identity.publicKeyHex.lowercased(),
+                   identity.privateKey
+               ), handoff.isGroupMessage != true {
+                let senderHex = handoff.senderPubkeyHex.lowercased()
+                let targetPeerID = chatViewModel.accountDMConversationKey(
+                    for: senderHex, fallback: PeerID(str: handoff.peerID)
+                )
+                let resolvedPeerID = ingestPushAuthenticatedHandoff(
+                    handoff,
+                    currentIdentity: identity,
+                    targetPeerID: targetPeerID,
+                    markAsRead: false
+                ) ?? targetPeerID
+                chatViewModel.startPrivateChat(with: resolvedPeerID)
+                if isSameConversation(resolvedPeerID, as: conversations.selectedPrivatePeerID) {
+                    let nonEmptyEmbeddedID = handoff.embeddedMessageID.flatMap { $0.isEmpty ? nil : $0 }
+                    let nonEmptyRumorID = handoff.rumorID.flatMap { $0.isEmpty ? nil : $0 }
+                    if let msgID = nonEmptyEmbeddedID ?? nonEmptyRumorID,
+                       !chatViewModel.hasHandledRead(msgID, in: resolvedPeerID) {
+                        conversations.recordSessionUnreadAnchor(msgID, for: .directPeer(resolvedPeerID))
+                    }
+                    chatViewModel.markPrivateChatRead(resolvedPeerID)
+                    openedPeerID = resolvedPeerID
+                }
             }
-            chatViewModel.markPrivateChatRead(resolvedPeerID)
-            openedPeerID = resolvedPeerID
-        }
 
-        // Bring in the rest of the burst before landing on the opened thread.
-        drainPendingPushAuthenticatedHandoffs(activeIdentity: identity, explicitOpenPeerID: openedPeerID)
+            // Bring in the rest of the burst before landing on the opened thread.
+            drainPendingPushAuthenticatedHandoffs(activeIdentity: identity, explicitOpenPeerID: openedPeerID)
+        }
         if let openedPeerID {
+            if selectionNotificationClearSuppressionDepth == 0 {
+                deferredSelectionClearPeerID = nil
+            }
             conversations.requestPrivateLanding()
             clearDeliveredNotifications(forPrivatePeer: openedPeerID)
+        } else {
+            flushDeferredSelectionClearIfNeeded()
+        }
+    }
+
+    func activateForegroundSelectionAndDrainPendingHandoffs() {
+        let activePeerBeforeActivation = conversations.selectedPrivatePeerID
+        let hadUnreadActivePeer = activePeerBeforeActivation.map {
+            chatViewModel.hasUnreadMessages(for: $0)
+        } ?? false
+
+        withSuppressedSelectionNotificationClear {
+            chatViewModel.handleDidBecomeActive()
+            drainPendingPushAuthenticatedHandoffs(activeIdentity: nil, explicitOpenPeerID: nil)
+        }
+
+        if !flushDeferredSelectionClearIfNeeded(),
+           selectionNotificationClearSuppressionDepth == 0,
+           hadUnreadActivePeer,
+           chatViewModel.isAppActive,
+           let currentSelectedPeer = conversations.selectedPrivatePeerID ?? activePeerBeforeActivation {
+            clearDeliveredNotifications(forPrivatePeer: currentSelectedPeer)
         }
     }
 
@@ -226,11 +295,40 @@ final class AppRouteCoordinator {
         return [.banner, .sound]
     }
 
+    private func authenticatedAliases(for peerID: PeerID) -> (noiseKeyPeerID: PeerID?, nostrPeerID: PeerID?) {
+        let resolvedAliases = chatViewModel.peerUnreadAliases(for: peerID)
+        let noiseKeyPeerID: PeerID? = if let resolvedNoiseKey = resolvedAliases.noiseKeyPeerID,
+            !peerID.isGeoDM || resolvedAliases.nostrPeerID == peerID {
+            resolvedNoiseKey
+        } else {
+            nil
+        }
+        let nostrPeerID: PeerID? = if !peerID.isGeoDM {
+            resolvedAliases.nostrPeerID
+        } else if resolvedAliases.nostrPeerID == peerID {
+            peerID
+        } else {
+            nil
+        }
+        return (noiseKeyPeerID, nostrPeerID)
+    }
+
     private func isSameConversation(_ peerID: PeerID, as selected: PeerID?) -> Bool {
         guard let selected else { return false }
         if selected == peerID { return true }
         guard !peerID.isGroup, !selected.isGroup else { return false }
-        return chatViewModel.canonicalMuteKey(for: selected) == chatViewModel.canonicalMuteKey(for: peerID)
+        if chatViewModel.canonicalMuteKey(for: selected) == chatViewModel.canonicalMuteKey(for: peerID) {
+            return true
+        }
+        let peerAliases = authenticatedAliases(for: peerID)
+        let selectedAliases = authenticatedAliases(for: selected)
+        if let peerNoise = peerAliases.noiseKeyPeerID, peerNoise == selectedAliases.noiseKeyPeerID {
+            return true
+        }
+        if let peerNostr = peerAliases.nostrPeerID, peerNostr == selectedAliases.nostrPeerID {
+            return true
+        }
+        return false
     }
 
     private func isActivelyViewingGeohashChat(_ geohash: String) -> Bool {
@@ -262,12 +360,34 @@ final class AppRouteCoordinator {
             NotificationService.verificationThreadID(for: peerID),
             NotificationServiceProcessor.suppressedThreadID
         ]
+        var clearedUnreadPeers: Set<PeerID> = [peerID]
         if peerID.isGroup {
             threads.insert(NotificationService.groupThreadID(for: peerID))
         } else {
-            threads.insert(NotificationService.directThreadID(for: chatViewModel.canonicalMuteKey(for: peerID)))
+            var aliasPeerIDs: Set<PeerID> = [peerID]
+            if peerID.prefix == .empty {
+                aliasPeerIDs.insert(peerID.toShort())
+            }
+            let resolvedAliases = authenticatedAliases(for: peerID)
+            if let noiseKeyPeerID = resolvedAliases.noiseKeyPeerID {
+                aliasPeerIDs.insert(noiseKeyPeerID)
+                if noiseKeyPeerID.prefix == .empty {
+                    aliasPeerIDs.insert(noiseKeyPeerID.toShort())
+                }
+            }
+            if !peerID.isGeoDM, let nostrPeerID = resolvedAliases.nostrPeerID {
+                aliasPeerIDs.insert(nostrPeerID)
+            }
+            clearedUnreadPeers = aliasPeerIDs
+            for alias in aliasPeerIDs {
+                threads.insert(NotificationService.directThreadID(for: alias.id))
+                threads.insert(NotificationService.verificationThreadID(for: alias))
+                if !alias.isGeoDM {
+                    threads.insert(NotificationService.directThreadID(for: chatViewModel.canonicalMuteKey(for: alias)))
+                }
+            }
         }
-        if models.privateInboxModel.unreadPeerIDs.isEmpty {
+        if models.privateInboxModel.unreadPeerIDs.subtracting(clearedUnreadPeers).isEmpty {
             threads.insert(NotificationServiceProcessor.genericPrivateThreadID)
         }
         clearDeliveredNotifications(threads: threads)
@@ -341,25 +461,37 @@ final class AppRouteCoordinator {
 
         let openPeerID = explicitOpenPeerID ?? (chatViewModel.isAppActive ? conversations.selectedPrivatePeerID : nil)
         var landedOpenPeer = false
-        for handoff in pending {
-            guard handoff.isGroupMessage != true else { continue }
-            let senderHex = handoff.senderPubkeyHex.lowercased()
-            let targetPeerID = chatViewModel.accountDMConversationKey(
-                for: senderHex, fallback: PeerID(str: handoff.peerID)
-            )
-            let isViewingTarget = isSameConversation(targetPeerID, as: openPeerID)
-            _ = ingestPushAuthenticatedHandoff(
-                handoff,
-                currentIdentity: identity,
-                targetPeerID: targetPeerID,
-                markAsRead: isViewingTarget
-            )
-            if isViewingTarget {
-                landedOpenPeer = true
+        withSuppressedSelectionNotificationClear {
+            for handoff in pending {
+                guard handoff.isGroupMessage != true else { continue }
+                let senderHex = handoff.senderPubkeyHex.lowercased()
+                let targetPeerID = chatViewModel.accountDMConversationKey(
+                    for: senderHex, fallback: PeerID(str: handoff.peerID)
+                )
+                let isViewingTarget = isSameConversation(targetPeerID, as: openPeerID)
+                _ = ingestPushAuthenticatedHandoff(
+                    handoff,
+                    currentIdentity: identity,
+                    targetPeerID: targetPeerID,
+                    markAsRead: isViewingTarget
+                )
+                if isViewingTarget {
+                    landedOpenPeer = true
+                }
+            }
+            if explicitOpenPeerID == nil,
+               landedOpenPeer,
+               chatViewModel.isAppActive,
+               let targetPeerID = conversations.selectedPrivatePeerID ?? openPeerID,
+               deferredSelectionClearPeerID.map({ !isSameConversation($0, as: targetPeerID) }) ?? true {
+                deferredSelectionClearPeerID = targetPeerID
             }
         }
         if landedOpenPeer {
             conversations.requestPrivateLanding()
+        }
+        if explicitOpenPeerID == nil {
+            flushDeferredSelectionClearIfNeeded()
         }
     }
 

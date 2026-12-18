@@ -272,7 +272,11 @@ final class AppRuntime {
         dependencies.startNetworkActivation()
         syncInitialTorStatusIfNeeded()
         dependencies.startGeohashPresence()
-        routes.drainPendingHandoffs()
+        if chatViewModel.isAppActive {
+            routes.activateForegroundSelectionAndDrainPendingHandoffs()
+        } else {
+            routes.drainPendingHandoffs()
+        }
         routes.checkForSharedContent()
         dependencies.performMediaMaintenance()
         let refreshPush = dependencies.refreshPushRegistrationIfNeeded
@@ -314,8 +318,7 @@ final class AppRuntime {
             restoreForegroundFromBackground(includeActiveNotifications: false)
         }
         guard chatViewModel.networkActivationAllowed else { return }
-        chatViewModel.handleDidBecomeActive()
-        routes.drainPendingHandoffs()
+        routes.activateForegroundSelectionAndDrainPendingHandoffs()
         routes.clearSuppressedExtensionNotifications()
         flushDeferredBackgroundGeoWorkIfNeeded()
         routes.checkForSharedContent()
@@ -640,8 +643,7 @@ final class AppRuntime {
 
         if includeActiveNotifications {
             chatViewModel.pruneAllExpiredPrivateMessages()
-            chatViewModel.handleDidBecomeActive()
-            routes.drainPendingHandoffs()
+            routes.activateForegroundSelectionAndDrainPendingHandoffs()
             flushPendingNostrDeliveries()
             routes.checkForSharedContent()
         }

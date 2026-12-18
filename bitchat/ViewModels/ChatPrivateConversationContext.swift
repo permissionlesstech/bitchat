@@ -29,6 +29,7 @@ struct NostrInboundDMKey: Hashable {
 protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageStoreContext, ChatAccountConversationMigrationContext {
     // MARK: Conversation state
     var privateChats: [PeerID: [BitchatMessage]] { get }
+    var unreadPrivateMessages: Set<PeerID> { get }
     var selectedPrivateChatPeer: PeerID? { get }
     /// Whether the app is currently active in the foreground. A DM left open
     /// while the app is backgrounded or the phone is locked must not emit
