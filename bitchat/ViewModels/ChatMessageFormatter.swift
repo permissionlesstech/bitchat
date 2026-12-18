@@ -341,7 +341,7 @@ final class ChatMessageFormatter {
                                     weight: isSelf ? .bold : .semibold,
                                     design: design
                                 ),
-                                link: isURL ? URL(string: matchText) : nil,
+                                link: isURL ? MessageFormattingEngine.linkURL(for: matchText) : nil,
                                 underlineStyle: isURL ? .single : nil
                             )
                             result.append(AttributedString(matchText).mergingAttributes(matchStyle))
@@ -643,7 +643,7 @@ final class ChatMessageFormatter {
                         let matchStyle = AttributeContainer.chatStyle(
                             foregroundColor: isURL ? linkColor : bodyColor,
                             font: .bitchatSystem(size: 15, weight: .medium, design: design),
-                            link: isURL ? URL(string: matchText) : nil,
+                            link: isURL ? MessageFormattingEngine.linkURL(for: matchText) : nil,
                             underlineStyle: isURL ? .single : nil
                         )
                         result.append(AttributedString(matchText).mergingAttributes(matchStyle))
