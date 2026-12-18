@@ -180,6 +180,20 @@ struct ChatMessageFormatterTests {
         #expect(unknownColor == Color(peerSeed: "totallyunknownpeer", isDark: false))
     }
 
+    /// The payment chip stands in for a Cashu token, so no part of the token
+    /// may stay in the text. A token ending in `-` used to leave the `-`.
+    @Test func cashuTokenEndingInDashLeavesNothingInTheText() {
+        let viewModel = makeViewModel()
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        let token = "cashuB" + String(repeating: "x", count: 46) + "-"
+        let message = BitchatMessage(sender: "alice", content: "pay \(token) now", timestamp: Date(), isRelay: false)
+
+        let body = formatter.formatMessageBody(message, colorScheme: .dark)
+        #expect(String(body.characters) == "pay   now")
+        let text = formatter.formatMessageAsText(message, colorScheme: .dark)
+        #expect(String(text.characters).contains("pay   now"))
+    }
+
     // MARK: - Helpers
 
     private func makeViewModel() -> ChatViewModel {

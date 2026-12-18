@@ -27,7 +27,11 @@ enum MessageFormattingEngine {
             "@(?!\\p{Grapheme_Extend})((?:[\\p{L}0-9_][\\p{L}\\p{M}0-9_]*)?)$"
         )
 
-        static let cashu = SafeRegex.compile("\\bcashu[AB][A-Za-z0-9._-]{40,}\\b")
+        // Ends on a base64url character, not `\b`: `-` is not a word character,
+        // so a trailing `\b` stopped one short of a token whose encoding ends in
+        // `-`, and that token no longer decoded. A `.` after the token is still
+        // left out, and the minimum length is unchanged.
+        static let cashu = SafeRegex.compile("\\bcashu[AB][A-Za-z0-9._-]{39,}[A-Za-z0-9_-]")
 
         static let bolt11 = SafeRegex.compile("(?i)\\bln(bc|tb|bcrt)[0-9][a-z0-9]{50,}\\b")
 

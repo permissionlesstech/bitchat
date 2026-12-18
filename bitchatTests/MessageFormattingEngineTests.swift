@@ -80,6 +80,26 @@ struct MessageFormattingEngineTests {
         #expect(matches.count == 1)
     }
 
+    @Test func cashuPattern_endsOnTheTokenNotOnPunctuationAfterIt() {
+        func matchedText(_ content: String) -> [String] {
+            let nsContent = content as NSString
+            let range = NSRange(location: 0, length: nsContent.length)
+            return MessageFormattingEngine.Patterns.cashu.matches(in: content, options: [], range: range)
+                .map { nsContent.substring(with: $0.range) }
+        }
+
+        let body = "cashuB" + String(repeating: "x", count: 39)
+        // A token may end in any base64url character, `-` included.
+        for token in [body + "Q", body + "_", body + "-"] {
+            for content in [token, "pay \(token)", "pay \(token).", "(\(token))", "\(token)..."] {
+                #expect(matchedText(content) == [token], "\(content)")
+            }
+        }
+        // The minimum is still 40 characters after the prefix.
+        #expect(matchedText(body).isEmpty)
+        #expect(matchedText(body + ".").isEmpty)
+    }
+
     // MARK: - URL Detection Tests
 
     @Test func linkDetector_httpURL() {
