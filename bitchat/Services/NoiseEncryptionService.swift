@@ -171,8 +171,50 @@ final class NoiseEncryptionService: @unchecked Sendable {
         }
     }
     
+    convenience init(
+        keychain: KeychainManagerProtocol,
+        ordinaryHandshakeTimeout: TimeInterval =
+            NoiseSecurityConstants.ordinaryHandshakeTimeout,
+        ordinaryResponderHandshakeTimeout: TimeInterval =
+            NoiseSecurityConstants.ordinaryResponderHandshakeTimeout,
+        recentInitiatorCompletionGracePeriod: TimeInterval =
+            NoiseSecurityConstants.recentInitiatorCompletionGracePeriod,
+        ordinaryReconnectRollbackCooldown: TimeInterval =
+            NoiseSecurityConstants.ordinaryReconnectRollbackCooldown
+    ) {
+        // BCH-01-009: Load or create static identity and Ed25519 signing keys
+        // with proper keychain error classification.
+        let loadedKey = Self.loadOrCreateIdentityKey(
+            keychain: keychain,
+            keyName: "noiseStaticKey",
+            label: "identity",
+            decode: { try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: $0) },
+            generate: { Curve25519.KeyAgreement.PrivateKey() },
+            rawBytes: { $0.rawRepresentation }
+        )
+        let loadedSigningKey = Self.loadOrCreateIdentityKey(
+            keychain: keychain,
+            keyName: "ed25519SigningKey",
+            label: "signing key",
+            decode: { try Curve25519.Signing.PrivateKey(rawRepresentation: $0) },
+            generate: { Curve25519.Signing.PrivateKey() },
+            rawBytes: { $0.rawRepresentation }
+        )
+        self.init(
+            keychain: keychain,
+            staticIdentityKey: loadedKey,
+            signingKey: loadedSigningKey,
+            ordinaryHandshakeTimeout: ordinaryHandshakeTimeout,
+            ordinaryResponderHandshakeTimeout: ordinaryResponderHandshakeTimeout,
+            recentInitiatorCompletionGracePeriod: recentInitiatorCompletionGracePeriod,
+            ordinaryReconnectRollbackCooldown: ordinaryReconnectRollbackCooldown
+        )
+    }
+
     init(
         keychain: KeychainManagerProtocol,
+        staticIdentityKey: Curve25519.KeyAgreement.PrivateKey,
+        signingKey: Curve25519.Signing.PrivateKey,
         ordinaryHandshakeTimeout: TimeInterval =
             NoiseSecurityConstants.ordinaryHandshakeTimeout,
         ordinaryResponderHandshakeTimeout: TimeInterval =
@@ -184,29 +226,9 @@ final class NoiseEncryptionService: @unchecked Sendable {
     ) {
         self.keychain = keychain
         self.localPrekeys = LocalPrekeyStore(keychain: keychain)
-
-        // BCH-01-009: Load or create static identity and Ed25519 signing keys
-        // with proper keychain error classification.
-        let loadedKey = Self.loadOrCreateIdentityKey(
-            keychain: keychain,
-            keyName: "noiseStaticKey",
-            label: "identity",
-            decode: { try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: $0) },
-            generate: { Curve25519.KeyAgreement.PrivateKey() },
-            rawBytes: { $0.rawRepresentation }
-        )
-        self.staticIdentityKey = loadedKey
+        self.staticIdentityKey = staticIdentityKey
         self.staticIdentityPublicKey = staticIdentityKey.publicKey
-
-        let loadedSigningKey = Self.loadOrCreateIdentityKey(
-            keychain: keychain,
-            keyName: "ed25519SigningKey",
-            label: "signing key",
-            decode: { try Curve25519.Signing.PrivateKey(rawRepresentation: $0) },
-            generate: { Curve25519.Signing.PrivateKey() },
-            rawBytes: { $0.rawRepresentation }
-        )
-        self.signingKey = loadedSigningKey
+        self.signingKey = signingKey
         self.signingPublicKey = signingKey.publicKey
 
         // Initialize session manager
@@ -241,7 +263,74 @@ final class NoiseEncryptionService: @unchecked Sendable {
         startRekeyTimer()
     }
 
+    /// Loads a `NoiseEncryptionService` strictly from persisted Keychain identity keys.
+    /// Returns `nil` instead of falling back to ephemeral in-memory keys when either
+    /// Keychain read fails (e.g. `.deviceLocked`, `.authenticationFailed`, `.accessDenied`,
+    /// `.otherError`, `.itemNotFound`, or corrupted bytes), so live identity reloads never
+    /// mistake a transient Keychain failure for an identity replacement.
+    static func makeFromPersistedIdentity(
+        keychain: KeychainManagerProtocol,
+        ordinaryHandshakeTimeout: TimeInterval =
+            NoiseSecurityConstants.ordinaryHandshakeTimeout,
+        ordinaryResponderHandshakeTimeout: TimeInterval =
+            NoiseSecurityConstants.ordinaryResponderHandshakeTimeout,
+        recentInitiatorCompletionGracePeriod: TimeInterval =
+            NoiseSecurityConstants.recentInitiatorCompletionGracePeriod,
+        ordinaryReconnectRollbackCooldown: TimeInterval =
+            NoiseSecurityConstants.ordinaryReconnectRollbackCooldown
+    ) -> NoiseEncryptionService? {
+        guard let staticIdentityKey = loadPersistedIdentityKey(
+            keychain: keychain,
+            keyName: "noiseStaticKey",
+            label: "identity",
+            decode: { try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: $0) }
+        ),
+        let signingKey = loadPersistedIdentityKey(
+            keychain: keychain,
+            keyName: "ed25519SigningKey",
+            label: "signing key",
+            decode: { try Curve25519.Signing.PrivateKey(rawRepresentation: $0) }
+        ) else {
+            return nil
+        }
+        return NoiseEncryptionService(
+            keychain: keychain,
+            staticIdentityKey: staticIdentityKey,
+            signingKey: signingKey,
+            ordinaryHandshakeTimeout: ordinaryHandshakeTimeout,
+            ordinaryResponderHandshakeTimeout: ordinaryResponderHandshakeTimeout,
+            recentInitiatorCompletionGracePeriod: recentInitiatorCompletionGracePeriod,
+            ordinaryReconnectRollbackCooldown: ordinaryReconnectRollbackCooldown
+        )
+    }
+
     // MARK: - BCH-01-009: Key Generation Helpers with Save Verification
+
+    private static func loadPersistedIdentityKey<Key>(
+        keychain: KeychainManagerProtocol,
+        keyName: String,
+        label: String,
+        decode: (Data) throws -> Key
+    ) -> Key? {
+        switch keychain.getIdentityKeyWithResult(forKey: keyName) {
+        case .success(let data):
+            guard let key = try? decode(data) else {
+                SecureLogger.warning(
+                    "\(keyName) data corrupted during persisted reload; deferring reload",
+                    category: .keychain
+                )
+                return nil
+            }
+            SecureLogger.logKeyOperation(.load, keyType: keyName, success: true)
+            return key
+        case .itemNotFound, .accessDenied, .deviceLocked, .authenticationFailed, .otherError:
+            SecureLogger.warning(
+                "Persisted \(label) unavailable during reload; deferring reload",
+                category: .keychain
+            )
+            return nil
+        }
+    }
 
     private static func loadOrCreateIdentityKey<Key>(
         keychain: KeychainManagerProtocol,

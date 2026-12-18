@@ -22,6 +22,8 @@ enum VoiceNoteTarget: Equatable {
 @Observable
 @MainActor
 final class VoiceRecordingViewModel {
+    static let abortForIdentityChangeNotification = Notification.Name("bitchat.voiceRecordingAbortForIdentityChange")
+
     enum State: Equatable {
         case idle
         case requestingPermission
@@ -120,6 +122,55 @@ final class VoiceRecordingViewModel {
     /// synchronously before media deletion proceeds.
     @ObservationIgnored private var pendingShutdownSessions: [UUID: VoiceCaptureSession] = [:]
     @ObservationIgnored private var hintDismissTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var identityAbortNotificationCenter: NotificationCenter
+    @ObservationIgnored private nonisolated(unsafe) var identityAbortObserver: NSObjectProtocol?
+
+    init(
+        notificationCenter: NotificationCenter = .default,
+        identityAbortSource: AnyObject? = nil
+    ) {
+        self.identityAbortNotificationCenter = notificationCenter
+        if let identityAbortSource {
+            bindIdentityAbort(source: identityAbortSource, notificationCenter: notificationCenter)
+        }
+    }
+
+    /// Scopes identity-replacement abort notifications to a specific source
+    /// (`ChatViewModel`) so standalone or sibling `VoiceRecordingViewModel`
+    /// instances are never aborted by unrelated identity reloads.
+    func bindIdentityAbort(
+        source: AnyObject?,
+        notificationCenter: NotificationCenter = .default
+    ) {
+        if let identityAbortObserver {
+            identityAbortNotificationCenter.removeObserver(identityAbortObserver)
+            self.identityAbortObserver = nil
+        }
+        self.identityAbortNotificationCenter = notificationCenter
+        guard let source else { return }
+        identityAbortObserver = notificationCenter.addObserver(
+            forName: Self.abortForIdentityChangeNotification,
+            object: source,
+            queue: nil
+        ) { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.panicWipe()
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.panicWipe()
+                }
+            }
+        }
+    }
+
+    deinit {
+        if let identityAbortObserver {
+            identityAbortNotificationCenter.removeObserver(identityAbortObserver)
+        }
+        hintDismissTask?.cancel()
+    }
 
     func formattedDuration(for date: Date) -> String {
         let clamped = max(0, state.duration(for: date))

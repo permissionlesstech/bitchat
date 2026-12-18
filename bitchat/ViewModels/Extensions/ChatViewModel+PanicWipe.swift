@@ -20,6 +20,30 @@ extension ChatViewModel {
 
     // MARK: - Emergency Functions
 
+    /// Cancels in-flight media uploads, retained BLE private-media retries,
+    /// live/note voice playback, P2P Wi-Fi bulk bursts, and decrypted/decoded
+    /// media caches when replacing the active identity.
+    @MainActor
+    func resetMediaAndVoiceForIdentityChange(notificationCenter: NotificationCenter = .default) {
+        // Abort active or finalizing outgoing voice capture synchronously first:
+        // `liveVoiceCoordinator.resetForPanic()` leaves the iOS system PTT channel,
+        // which synchronously invokes `onSystemTransmitEnded -> voiceRecordingVM.finish(...)`.
+        notificationCenter.post(
+            name: VoiceRecordingViewModel.abortForIdentityChangeNotification,
+            object: self
+        )
+        publicMessagePipeline.reset()
+        mediaTransferCoordinator.resetForPanic()
+        liveVoiceCoordinator.resetForPanic()
+        cancelAllLegacyPrivateMediaConsents()
+        WiFiBulkTransferService.shared.resetTransfersForIdentityChange()
+        TransferProgressManager.shared.resetForPanic()
+        BlossomMediaService.shared.resetCachesForIdentityChange()
+        WaveformCache.shared.resetForPanic()
+        VoiceNotePlaybackCoordinator.shared.stopAllForPanic()
+        ImageDownsampler.resetForPanic()
+    }
+
     // PANIC: Emergency data clearing for activist safety
     @MainActor
     @discardableResult

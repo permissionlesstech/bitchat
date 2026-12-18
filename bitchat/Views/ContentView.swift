@@ -137,6 +137,7 @@ struct ContentView: View {
                 voiceRecordingVM.targetSessionProvider = { [weak uiModel] target in
                     uiModel?.makeVoiceCaptureSession(for: target) ?? VoiceNoteCaptureSession()
                 }
+                privateConversationModel.bindVoiceRecording(voiceRecordingVM)
                 #if os(iOS)
                 appChromeModel.setSplitLayoutScreenshotProbe {
                     isSplitLayout ? (selectedTab == .places) : nil

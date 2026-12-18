@@ -388,6 +388,13 @@ final class PrivateConversationModel {
         return isEnabled
     }
 
+    func bindVoiceRecording(_ voiceRecordingVM: VoiceRecordingViewModel) {
+        voiceRecordingVM.bindIdentityAbort(
+            source: chatViewModel,
+            notificationCenter: notificationCenter
+        )
+    }
+
     func reloadIdentityAfterRestore(previousNostrIdentity: NostrIdentity? = nil) {
         chatViewModel.messageRouter.clearPendingFavoriteNotifications()
         chatViewModel.nostrCoordinator.inbound.invalidateInFlightDecrypts()
@@ -404,6 +411,7 @@ final class PrivateConversationModel {
             chatViewModel.messageRouter.wipeOutbox()
             chatViewModel.privateConversationCoordinator.resetForPanic()
             chatViewModel.groupCoordinator.resetForPanic()
+            chatViewModel.resetMediaAndVoiceForIdentityChange(notificationCenter: notificationCenter)
             chatViewModel.nostrPeerRouteStore.wipe()
             chatViewModel.encryptedHistoryStore.wipe()
             chatViewModel.endPrivateChat()

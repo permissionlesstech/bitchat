@@ -224,7 +224,7 @@ extension ChatViewModel: ChatMediaTransferContext {
     }
 
     func currentNostrIdentityForMedia(to peerID: PeerID) -> NostrIdentity? {
-        guard NetworkActivationService.shared.activationAllowed,
+        guard isNostrActivationAllowed(),
               peerID.isGroup || hasDirectNostrRoute(for: peerID) else { return nil }
         return try? idBridge.getCurrentNostrIdentity()
     }

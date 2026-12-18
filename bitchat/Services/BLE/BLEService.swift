@@ -197,6 +197,7 @@ final class BLEService: NSObject, @unchecked Sendable {
     let panicLifecycleLock = NSLock()
     var _isPanicSuspended: Bool
     var panicLifecycleGeneration: UInt64 = 0
+    var transportDeliveryGeneration: UInt64 = 0
     
     // MARK: - Identity
     
@@ -584,6 +585,26 @@ final class BLEService: NSObject, @unchecked Sendable {
         return !_isPanicSuspended && panicLifecycleGeneration == generation
     }
 
+    func advanceTransportDeliveryGeneration() {
+        panicLifecycleLock.lock()
+        transportDeliveryGeneration &+= 1
+        panicLifecycleLock.unlock()
+    }
+
+    func captureTransportDeliveryGeneration() -> (panic: UInt64, delivery: UInt64)? {
+        panicLifecycleLock.lock()
+        defer { panicLifecycleLock.unlock() }
+        return _isPanicSuspended ? nil : (panicLifecycleGeneration, transportDeliveryGeneration)
+    }
+
+    func isCurrentTransportDeliveryGeneration(_ token: (panic: UInt64, delivery: UInt64)) -> Bool {
+        panicLifecycleLock.lock()
+        defer { panicLifecycleLock.unlock() }
+        return !_isPanicSuspended
+            && panicLifecycleGeneration == token.panic
+            && transportDeliveryGeneration == token.delivery
+    }
+
     func initializeBluetoothManagersIfNeeded() {
         guard shouldInitializeBluetoothManagers,
               centralManager == nil,
@@ -701,7 +722,25 @@ final class BLEService: NSObject, @unchecked Sendable {
     /// identity restore or Mac ↔ iPhone device link (preserving the newly
     /// imported Curve25519 static key and Ed25519 signing key).
     func reloadIdentityFromKeychain() {
-        onEngine {
+        let reloadResult: (
+            reloaded: Bool,
+            identityChanged: Bool,
+            transfers: [(id: String, workItems: [DispatchWorkItem])],
+            pauseTokens: [UUID]
+        ) = onEngine {
+            // Defer live reload if either persisted identity key is temporarily
+            // unavailable (e.g. `.deviceLocked`, `.authenticationFailed`) so an
+            // ephemeral fallback key is never mistaken for an identity change
+            // that would authorize wiping managed attachments or receipt state.
+            guard let reloaded = NoiseEncryptionService.makeFromPersistedIdentity(
+                keychain: keychain,
+                ordinaryHandshakeTimeout: noiseHandshakeTimeout,
+                ordinaryResponderHandshakeTimeout: noiseResponderHandshakeTimeout
+            ) else {
+                return (false, false, [], [])
+            }
+            let previousStaticKey = noiseService.staticIdentityPublicKey.rawRepresentation
+            let previousSigningKey = noiseService.signingPublicKey.rawRepresentation
             noisePacketHandler.resetForPanic()
             pendingNoiseSessionQueues.removeAll()
             ingressLinks.removeAll()
@@ -710,16 +749,51 @@ final class BLEService: NSObject, @unchecked Sendable {
             privateMediaSessions.panicReset()
             lastPrekeyBundleSentAt = nil
             noiseService.clearEphemeralStateForPanic()
-            let reloaded = NoiseEncryptionService(
-                keychain: keychain,
-                ordinaryHandshakeTimeout: noiseHandshakeTimeout,
-                ordinaryResponderHandshakeTimeout: noiseResponderHandshakeTimeout
-            )
+            let identityChanged =
+                reloaded.staticIdentityPublicKey.rawRepresentation != previousStaticKey
+                || reloaded.signingPublicKey.rawRepresentation != previousSigningKey
+            let pauseTokens: [UUID]
+            let transfers: [(id: String, workItems: [DispatchWorkItem])]
+            if identityChanged {
+                advanceTransportDeliveryGeneration()
+                pauseTokens = outboundFragmentTransfers.activeScanPauseTokens
+                transfers = outboundFragmentTransfers.removeAll()
+                fragmentAssemblyBuffer.removeAll()
+                pendingDirectedRelays.removeAll()
+                pendingPrekeyBundles.removeAll()
+                scheduledRelays.cancelAll()
+                privateMediaTransferAdmissions.cancelAll()
+                // Wipe inside the `onEngine` barrier (`messageQueue -> storageLock`
+                // matches `BLEFileTransferHandler.storeIncomingFile`) so a post-swap
+                // `messageQueue` receive task cannot save a new payload under the
+                // new delivery generation and have a trailing wipe delete it.
+                incomingFileStore.wipeManagedMediaForIdentityChange()
+            } else {
+                pauseTokens = []
+                transfers = []
+            }
             noiseService = reloaded
             configureNoiseServiceCallbacks(for: reloaded)
             refreshPeerIdentity()
             selfBroadcastTracker.removeAll()
             announceThrottle.reset()
+            return (true, identityChanged, transfers, pauseTokens)
+        }
+        guard reloadResult.reloaded else { return }
+        if reloadResult.identityChanged {
+            for entry in reloadResult.transfers {
+                entry.workItems.forEach { $0.cancel() }
+                TransferProgressManager.shared.cancel(id: entry.id)
+            }
+            if !reloadResult.pauseTokens.isEmpty {
+                let tokens = reloadResult.pauseTokens
+                bleQueue.async { [weak self] in
+                    guard let self else { return }
+                    for token in tokens {
+                        self.radio.endFragmentScanPause(token: token)
+                    }
+                }
+            }
         }
         if !isPanicSuspended {
             restartGossipManager()
@@ -772,6 +846,7 @@ final class BLEService: NSObject, @unchecked Sendable {
             // These callbacks belong to pre-panic transfer state. Invoking
             // them would let queued UI work recreate or resend wiped media.
             privateMediaSessions.panicReset()
+            privateMediaTransferAdmissions.cancelAll()
             // Let the post-panic identity publish its fresh bundle promptly.
             lastPrekeyBundleSentAt = nil
             reconnectLogDebouncer.removeAll()

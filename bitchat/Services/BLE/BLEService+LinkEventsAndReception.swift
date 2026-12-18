@@ -22,16 +22,16 @@ extension BLEService {
     
     /// Notify UI on the MainActor to satisfy Swift concurrency isolation
     func notifyUI(_ block: @escaping @MainActor @Sendable () -> Void) {
-        // Capture the panic lifecycle before queueing the MainActor hop. A
-        // receive callback can enqueue UI delivery immediately before panic
-        // clears application state; rechecking here prevents that stale work
-        // from repopulating the wiped conversation store afterward.
-        guard let generation = capturePanicLifecycleGeneration() else {
+        // Capture the panic/identity delivery lifecycle before queueing the
+        // MainActor hop. A receive callback can enqueue UI delivery immediately
+        // before panic or identity replacement clears application state;
+        // rechecking here prevents stale work from repopulating the wiped store.
+        guard let generation = captureTransportDeliveryGeneration() else {
             return
         }
         Task { @MainActor [weak self] in
             guard let self,
-                  self.isCurrentPanicLifecycleGeneration(generation) else {
+                  self.isCurrentTransportDeliveryGeneration(generation) else {
                 return
             }
             block()
@@ -44,17 +44,25 @@ extension BLEService {
         completion: (@Sendable () -> Void)? = nil,
         finalization: (@Sendable (TransportEventDeliveryOutcome) -> Void)? = nil
     ) {
-        guard let generation = capturePanicLifecycleGeneration() else {
+        guard let generation = captureTransportDeliveryGeneration() else {
             Task { @MainActor in
                 finalization?(.rejected)
             }
             return
         }
+        let isIdentityIndependentHardwareState: Bool
+        if case .bluetoothStateUpdated = event {
+            isIdentityIndependentHardwareState = true
+        } else {
+            isIdentityIndependentHardwareState = false
+        }
         Task { @MainActor [weak self] in
             var outcome = TransportEventDeliveryOutcome.rejected
             defer { finalization?(outcome) }
             guard let self,
-                  self.isCurrentPanicLifecycleGeneration(generation),
+                  isIdentityIndependentHardwareState
+                    ? self.isCurrentPanicLifecycleGeneration(generation.panic)
+                    : self.isCurrentTransportDeliveryGeneration(generation),
                   shouldDeliver?() ?? true else {
                 return
             }
@@ -67,7 +75,9 @@ extension BLEService {
             case .accepted:
                 break
             }
-            guard self.isCurrentPanicLifecycleGeneration(generation),
+            guard isIdentityIndependentHardwareState
+                    ? self.isCurrentPanicLifecycleGeneration(generation.panic)
+                    : self.isCurrentTransportDeliveryGeneration(generation),
                   shouldDeliver?() ?? true else {
                 return
             }
