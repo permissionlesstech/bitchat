@@ -2583,6 +2583,51 @@ struct CashuWalletTests {
         #expect(!PaymentChipView.offersClaim(hasCashuToken: true, isOwnMessage: false, isAlreadyClaimed: true))
     }
 
+    @Test @MainActor func cancelUnsentPreparedTokenRevertsOfflineAndOnlineSends() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-cancel-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let mint = try MockCashuMint()
+        let mintURL = "https://mint.example.com"
+        let store = CashuWalletStore(
+            keychain: PreviewKeychainManager(),
+            fileStore: AppSupportFileStore(
+                fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+                subdirectory: "cashu",
+                fileName: "wallet.sealed",
+                protection: .untilFirstUserAuthentication
+            ),
+            mintClient: mint
+        )
+        let proof16 = try mint.mintProof(amount: 16, secret: "cancel-16")
+        let proof8 = try mint.mintProof(amount: 8, secret: "cancel-8")
+        let seedToken = try CashuProtocol.encodeV4Token(
+            CashuToken(mintURL: mintURL, unit: "sat", memo: nil, proofs: [proof16, proof8])
+        )
+        _ = try await store.claimToken(seedToken, attemptOnlineSwap: true)
+        #expect(store.spendableBalance(unit: "sat") == 24)
+
+        // 1. Offline exact send -> cancel restores all proofs and removes pending tx
+        let offlineToken = try await store.prepareSendToken(amount: 8, unit: "sat", allowOnlineSplit: false)
+        #expect(store.spendableBalance(unit: "sat") == 16)
+        #expect(store.transactions.contains { $0.tokenString == offlineToken && $0.state == .pendingRecipient })
+        #expect(store.cancelUnsentPreparedToken(offlineToken))
+        #expect(store.spendableBalance(unit: "sat") == 24)
+        #expect(!store.transactions.contains { $0.tokenString == offlineToken })
+
+        // 2. Online split -> cancel converts freshly swapped outbound proofs to unspent
+        let splitToken = try await store.prepareSendToken(amount: 5, unit: "sat", allowOnlineSplit: true)
+        #expect(store.spendableBalance(unit: "sat") == 19)
+        #expect(store.cancelUnsentPreparedToken(splitToken))
+        #expect(store.spendableBalance(unit: "sat") == 24)
+        #expect(!store.transactions.contains { $0.tokenString == splitToken })
+
+        // 3. Re-canceling or canceling after wipe returns false
+        #expect(!store.cancelUnsentPreparedToken(splitToken))
+        let wipedToken = try await store.prepareSendToken(amount: 4, unit: "sat", allowOnlineSplit: true)
+        store.wipe()
+        #expect(!store.cancelUnsentPreparedToken(wipedToken))
+    }
+
     private static func historyEntry(
         id: String,
         direction: CashuWalletTransaction.Direction,
