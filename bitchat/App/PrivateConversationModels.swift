@@ -401,6 +401,7 @@ final class PrivateConversationModel {
             }
         } ?? false
         if nostrIdentityChanged || hasNoiseOrSigningKeyChange() {
+            chatViewModel.commandProcessor.cancelInFlightPayTasks()
             chatViewModel.messageRouter.wipeOutbox()
             chatViewModel.privateConversationCoordinator.resetForPanic()
             chatViewModel.groupCoordinator.resetForPanic()
