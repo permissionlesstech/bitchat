@@ -250,6 +250,7 @@ extension ChatViewModel {
         historyPersistTask?.cancel()
         historyPersistTask = nil
         guard !isPanicResetting else { return }
+        completeInitialPrivateHistoryRestoreSynchronouslyIfNeeded()
         markPrivateHistoryPersisted()
         encryptedHistoryStore.save(
             from: conversations,
@@ -332,6 +333,7 @@ extension ChatViewModel {
     }
 
     func setInboxConversationUnread(_ unread: Bool, for peerID: PeerID, pinKey: String) {
+        completeInitialPrivateHistoryRestoreSynchronouslyIfNeeded()
         let targetFingerprint = peerID.isGroup
             ? nil
             : (getFingerprint(for: peerID) ?? (pinKey != peerID.id ? pinKey : nil))
@@ -360,6 +362,7 @@ extension ChatViewModel {
     /// favorite entry, and learned Nostr route (for 1:1 DMs), then flushes
     /// encrypted history to disk.
     func deleteInboxConversation(peerID: PeerID, pinKey: String, isGroup: Bool) {
+        completeInitialPrivateHistoryRestoreSynchronouslyIfNeeded()
         InboxPinnedChats.unpin(pinKey)
         InboxMutedChats.unmute(pinKey)
         if peerID.id != pinKey {
@@ -718,7 +721,7 @@ extension ChatViewModel {
         }
         isInitialPrivateHistoryRestorePending = true
         encryptedHistoryStore.loadAsyncWithOutcome { [weak self] snapshot, shouldPruneOrphans in
-            guard let self else { return }
+            guard let self, self.isInitialPrivateHistoryRestorePending else { return }
             defer { self.isInitialPrivateHistoryRestorePending = false }
             guard !self.isPanicResetting else { return }
             let hadDeferredSave = self.encryptedHistoryStore.consumeDeferredSaveDuringLoad()
@@ -729,8 +732,19 @@ extension ChatViewModel {
                 self.pruneOrphanEncryptedRemoteMedia()
             }
             if hadDeferredSave {
-                self.schedulePersistPrivateHistory()
+                self.persistPrivateHistoryImmediately()
             }
+        }
+    }
+
+    private func completeInitialPrivateHistoryRestoreSynchronouslyIfNeeded() {
+        guard isInitialPrivateHistoryRestorePending else { return }
+        let snapshot = encryptedHistoryStore.completePendingLoadSynchronously()
+        guard !encryptedHistoryStore.isLoadUnavailable else { return }
+        isInitialPrivateHistoryRestorePending = false
+        _ = encryptedHistoryStore.consumeDeferredSaveDuringLoad()
+        if let snapshot {
+            applyRestoredPrivateHistory(snapshot, scheduleFollowUpSave: false)
         }
     }
 
@@ -753,7 +767,8 @@ extension ChatViewModel {
 
     private func applyRestoredPrivateHistory(
         _ snapshot: EncryptedHistoryStore.Snapshot,
-        persistImmediately: Bool = false
+        persistImmediately: Bool = false,
+        scheduleFollowUpSave: Bool = true
     ) {
         let hadPreexistingDirectMessages = conversations.conversationsByID.contains { id, conv in
             if case .direct = id { return !conv.messages.isEmpty }
@@ -767,7 +782,7 @@ extension ChatViewModel {
             scheduleNextExpirationSweep(now: now)
             if persistImmediately {
                 persistPrivateHistoryImmediately()
-            } else if hadPreexistingDirectMessages || didConsolidateSelectedPeer {
+            } else if scheduleFollowUpSave && (hadPreexistingDirectMessages || didConsolidateSelectedPeer) {
                 schedulePersistPrivateHistory()
             }
         }
