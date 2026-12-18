@@ -80,6 +80,31 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
         XCTAssertEqual(onDisk?.messagesByPeerID[peerID.id]?.first?.content, "persisted before upgrade")
     }
 
+    func test_nostrPeerRouteStore_distinguishesEmptyAndUnavailableSnapshots() async {
+        let keychain = MockKeychain()
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("peer_routes.sealed")
+        let empty = NostrPeerRouteStore(keychain: keychain, fileURL: url, loadSynchronously: true)
+        XCTAssertTrue(empty.hasCompleteRouteState)
+
+        let key = Data(repeating: 0x11, count: 32)
+        let pubkey = String(repeating: "a", count: 64)
+        XCTAssertTrue(empty.upsert(noisePublicKey: key, nostrPubkey: pubkey, nickname: "alice"))
+        AppSupportFileStore.drainPendingWrites()
+        keychain.simulatedReadError = .deviceLocked
+        let loading = NostrPeerRouteStore(keychain: keychain, fileURL: url, loadSynchronously: false)
+        XCTAssertFalse(loading.hasCompleteRouteState)
+        let settled = await TestHelpers.waitUntil { loading.isInitialLoadSettled }
+        XCTAssertTrue(settled)
+        XCTAssertFalse(loading.hasCompleteRouteState)
+
+        keychain.simulatedReadError = nil
+        let loaded = NostrPeerRouteStore(keychain: keychain, fileURL: url, loadSynchronously: true)
+        XCTAssertTrue(loaded.hasCompleteRouteState)
+        XCTAssertEqual(loaded.nostrPubkeyHex(forNoiseKey: key), pubkey)
+    }
+
     func test_nostrPeerRouteStore_asyncLoadPreservesDiskRoutesAndBlocksWipeResurrection() async {
         let keychain = MockKeychain()
         let dir = makeTempDir()

@@ -46,6 +46,11 @@ final class NostrPeerRouteStore: ObservableObject {
     private var removedFingerprintsDuringLoad: Set<String> = []
     private var lifecycleGeneration: UInt64 = 0
 
+    /// True once the first disk load has ended and the stored routes are readable.
+    var hasCompleteRouteState: Bool {
+        !isInitialLoadPending && !loadUnavailable
+    }
+
     var isInitialLoadSettled: Bool {
         !isInitialLoadPending
     }
