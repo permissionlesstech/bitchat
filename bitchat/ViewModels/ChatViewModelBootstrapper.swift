@@ -893,6 +893,10 @@ private extension ChatViewModelBootstrapper {
                     confirmedFingerprint,
                     for: peerID
                 ) ?? false
+            },
+            onBlockedOutboundTransferCancelled: { [weak viewModel] transferID in
+                viewModel?.failBlockedWiFiMediaTransfers([transferID])
+            }
             }
         )
     }

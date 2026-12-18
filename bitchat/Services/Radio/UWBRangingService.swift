@@ -560,6 +560,10 @@ final class UWBRangingService: ObservableObject {
             return nil
         }
         let shortPeer = peerID.toShort()
+        guard !(isPeerBlocked?(shortPeer) ?? false) else {
+            handlePeerBlocked(shortPeer)
+            return nil
+        }
         tokenExchangeTimeoutTask?.cancel()
         tokenExchangeTimeoutTask = nil
         activeSamples.removeValue(forKey: shortPeer)
@@ -631,6 +635,25 @@ final class UWBRangingService: ObservableObject {
     func clearProximityVerifySheetPeer(_ peerID: PeerID) {
         if authorizedProximityVerifyPeer == peerID.toShort() {
             authorizedProximityVerifyPeer = nil
+        }
+    }
+
+    func handlePeerBlocked(_ peerID: PeerID) {
+        let shortPeer = peerID.toShort()
+        if authorizedProximityVerifyPeer == shortPeer {
+            authorizedProximityVerifyPeer = nil
+        }
+        stopSession(for: shortPeer, notifyPeer: false)
+        switch verificationState {
+        case .awaitingToken(let activePeer),
+             .ranging(let activePeer, _, _, _),
+             .readyToConfirm(let activePeer, _, _, _):
+            if activePeer == shortPeer {
+                verificationProgress = nil
+                verificationState = .idle
+            }
+        case .idle, .failed:
+            break
         }
     }
 
@@ -980,8 +1003,13 @@ final class UWBRangingService: ObservableObject {
         distanceMeters: Float?,
         direction: UWBDirectionVector?
     ) {
-        guard postConfirmCleanupTasks[peerID] == nil,
-              let meta = sessions[peerID],
+        let shortPeer = peerID.toShort()
+        guard !(isPeerBlocked?(shortPeer) ?? false) else {
+            handlePeerBlocked(shortPeer)
+            return
+        }
+        guard postConfirmCleanupTasks[shortPeer] == nil,
+              let meta = sessions[shortPeer],
               let distance = distanceMeters,
               distance.isFinite,
               distance >= 0 else {
@@ -989,29 +1017,29 @@ final class UWBRangingService: ObservableObject {
         }
         let timestamp = now()
         let sample = UWBRangingSample(
-            peerID: peerID,
+            peerID: shortPeer,
             distanceMeters: distance,
             direction: direction,
             timestamp: timestamp
         )
         if meta.purpose == .proximityVerify {
-            activeSamples[peerID] = sample
+            activeSamples[shortPeer] = sample
             onRangingSampleUpdated?(sample)
-            evaluateProximityVerificationSample(peerID: peerID, distanceMeters: distance, timestamp: timestamp)
+            evaluateProximityVerificationSample(peerID: shortPeer, distanceMeters: distance, timestamp: timestamp)
         } else {
             // Throttle Crew Radar UI/store fan-out to ~10 Hz per peer (U1/U2
             // delivers 30–60 Hz per active peer) while publishing the first
             // measurement immediately.
             let shouldPublish: Bool
-            if let lastPublished = lastCrewRadarPublishByPeer[peerID] {
+            if let lastPublished = lastCrewRadarPublishByPeer[shortPeer] {
                 let delta = timestamp.timeIntervalSince(lastPublished)
                 shouldPublish = delta >= Self.crewRadarPublishMinInterval || delta < 0
             } else {
                 shouldPublish = true
             }
             if shouldPublish {
-                lastCrewRadarPublishByPeer[peerID] = timestamp
-                activeSamples[peerID] = sample
+                lastCrewRadarPublishByPeer[shortPeer] = timestamp
+                activeSamples[shortPeer] = sample
                 onRangingSampleUpdated?(sample)
             }
         }

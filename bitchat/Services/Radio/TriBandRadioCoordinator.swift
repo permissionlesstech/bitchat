@@ -33,6 +33,7 @@ final class TriBandRadioCoordinator: ObservableObject {
     let wifiBulkService: WiFiBulkTransferService
     let loraBridgeService: LoRaBridgeService
     @Published private(set) var advertisedCapabilities: PeerCapabilities = []
+    private let crewRadarStore: CrewRadarStore
 
     private weak var transport: (any MeshTriBandTransporting)?
     private nonisolated(unsafe) var privacyObserver: NSObjectProtocol?
@@ -43,11 +44,13 @@ final class TriBandRadioCoordinator: ObservableObject {
     init(
         uwbService: UWBRangingService = .shared,
         wifiBulkService: WiFiBulkTransferService = .shared,
-        loraBridgeService: LoRaBridgeService = .shared
+        loraBridgeService: LoRaBridgeService = .shared,
+        crewRadarStore: CrewRadarStore = .shared
     ) {
         self.uwbService = uwbService
         self.wifiBulkService = wifiBulkService
         self.loraBridgeService = loraBridgeService
+        self.crewRadarStore = crewRadarStore
 
         // Observe only coarse capability-affecting state transitions rather than
         // forwarding every child objectWillChange (which fires at 60–360 Hz during
@@ -102,7 +105,8 @@ final class TriBandRadioCoordinator: ObservableObject {
         isPeerAuthorizedForWiFiBulk: @escaping @MainActor (PeerID) -> Bool = { _ in false },
         hasEstablishedNoiseSession: @escaping @MainActor (PeerID) -> Bool,
         peerFingerprint: @escaping @MainActor (PeerID) -> String?,
-        onPeerVerifiedByUWB: @escaping @MainActor (PeerID, String) -> Bool
+        onPeerVerifiedByUWB: @escaping @MainActor (PeerID, String) -> Bool,
+        onBlockedOutboundTransferCancelled: (@MainActor (String) -> Void)? = nil
     ) {
         self.transport = transport
         self.resolveFingerprintForPeer = peerFingerprint
@@ -125,7 +129,7 @@ final class TriBandRadioCoordinator: ObservableObject {
                   let fingerprint = self.resolveFingerprintForPeer?(sample.peerID) else {
                 return
             }
-            CrewRadarStore.shared.recordUWBSample(sample, forFingerprint: fingerprint)
+            self.crewRadarStore.recordUWBSample(sample, forFingerprint: fingerprint)
         }
 
         // Band 2: P2P Wi-Fi Bulk
@@ -147,6 +151,7 @@ final class TriBandRadioCoordinator: ObservableObject {
         wifiBulkService.onReceivedPrivateFile = { [weak transport] filePacket, peerID, transferID in
             transport?.deliverExternalPrivateFile(filePacket, from: peerID, transferID: transferID)
         }
+        wifiBulkService.onBlockedOutboundTransferCancelled = onBlockedOutboundTransferCancelled
 
         // Band 3: LoRa Bridge
         loraBridgeService.onInboundMeshPacket = { [weak transport] packet in
@@ -232,6 +237,19 @@ final class TriBandRadioCoordinator: ObservableObject {
         wifiBulkService.handlePeerDisconnected(peerID)
     }
 
+    @discardableResult
+    func handlePeerBlocked(_ peerID: PeerID) -> [String] {
+        let shortPeer = peerID.toShort()
+        transport?.cancelPendingTriBandPayloads(for: shortPeer)
+        uwbService.handlePeerBlocked(shortPeer)
+        let cancelledWiFiTransferIDs = wifiBulkService.handlePeerBlocked(shortPeer)
+        let fingerprint = resolveFingerprintForPeer?(peerID)
+            ?? (shortPeer != peerID ? resolveFingerprintForPeer?(shortPeer) : nil)
+            ?? peerID.noiseKey?.sha256Fingerprint()
+        crewRadarStore.removeUWBSample(forFingerprint: fingerprint, peerID: shortPeer)
+        return cancelledWiFiTransferIDs
+    }
+
     // MARK: - High-Level Actions
 
     /// Starts UWB centimeter ranging with all currently reachable group members
@@ -286,7 +304,7 @@ final class TriBandRadioCoordinator: ObservableObject {
         uwbService.resetForPanic()
         wifiBulkService.resetForPanic()
         loraBridgeService.resetForPanic()
-        CrewRadarStore.shared.clearUWBSamples()
+        crewRadarStore.clearUWBSamples()
         TriBandRadioSettings.resetForPanic()
         transport?.setLocalCapability(.uwbRanging, enabled: false)
         transport?.setLocalCapability(.wifiBulk, enabled: false)
