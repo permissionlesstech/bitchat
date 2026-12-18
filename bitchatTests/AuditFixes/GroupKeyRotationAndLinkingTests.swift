@@ -169,6 +169,7 @@ struct GroupKeyRotationAndLinkingTests {
         }
 
         func markPrivateChatUnread(_ peerID: PeerID) {}
+        func cancelOutgoingMediaSends(forPeerID peerID: PeerID) {}
         func removePrivateChat(_ peerID: PeerID) {}
         func startPrivateChat(with peerID: PeerID) { selectedPrivateChatPeer = peerID }
         func endPrivateChat() { selectedPrivateChatPeer = nil }
