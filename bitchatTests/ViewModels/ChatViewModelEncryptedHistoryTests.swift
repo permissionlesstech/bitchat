@@ -377,11 +377,8 @@ struct ChatViewModelEncryptedHistoryTests {
             to: convID
         )
         vm1.conversations.markUnread(convID, firstUnreadMessageID: "persist-1")
-        // Cold-launch `loadAsync` defers saves until it settles, so flush until sealed on disk.
-        #expect(await TestHelpers.waitUntil({
-            vm1.flushPersistedPrivateHistorySynchronously()
-            return FileManager.default.fileExists(atPath: url.path)
-        }, timeout: TestConstants.settleTimeout))
+        vm1.flushPersistedPrivateHistorySynchronously()
+        #expect(FileManager.default.fileExists(atPath: url.path))
 
         let (vm2, _, _, d2, s2) = makeViewModel(keychain: keychain, historyURL: url)
         defer { d2.removePersistentDomain(forName: s2) }
@@ -578,6 +575,151 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(vm.changeAffectsDirectConversation(.statusChanged(direct, messageID: "m1", .delivered(to: "A", at: Date()))))
         #expect(vm.changeAffectsDirectConversation(.migrated(from: mesh, to: direct)))
         #expect(!vm.changeAffectsDirectConversation(.cleared(mesh)))
+    }
+
+    @Test("flushPersistedPrivateHistorySynchronously during cold-launch loadAsync merges existing disk history and honors deletions")
+    func flushPersistedPrivateHistorySynchronouslyDuringColdLaunchMergesDiskAndHonorsDeletions() async throws {
+        let keychain = MockKeychain()
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cvm-cold-sync-flush-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("history.enc")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        let alice = try NostrIdentity.generate()
+        let bob = try NostrIdentity.generate()
+        let alicePeer = PeerID(nostr_: alice.publicKeyHex)
+        let bobPeer = PeerID(nostr_: bob.publicKeyHex)
+        let aliceConv = ConversationID.directPeer(alicePeer)
+        let bobConv = ConversationID.directPeer(bobPeer)
+        let baseTime = Date()
+
+        // Seed durable history with both Alice and Bob.
+        let (seeder, _, _, d0, s0) = makeViewModel(keychain: keychain, historyURL: url)
+        defer { d0.removePersistentDomain(forName: s0) }
+        seeder.registerNostrKeyMapping(alice.publicKeyHex, for: alicePeer)
+        seeder.registerNostrKeyMapping(bob.publicKeyHex, for: bobPeer)
+        _ = seeder.conversations.append(
+            BitchatMessage(id: "alice-disk-1", sender: "Alice", content: "from yesterday", timestamp: baseTime.addingTimeInterval(-60), isRelay: false, isPrivate: true, senderPeerID: alicePeer),
+            to: aliceConv
+        )
+        _ = seeder.conversations.append(
+            BitchatMessage(id: "bob-disk-1", sender: "Bob", content: "delete me", timestamp: baseTime.addingTimeInterval(-30), isRelay: false, isPrivate: true, senderPeerID: bobPeer),
+            to: bobConv
+        )
+        seeder.flushPersistedPrivateHistorySynchronously()
+        #expect(FileManager.default.fileExists(atPath: url.path))
+
+        // Cold-launch a new ViewModel (`loadAsync` still in flight), append a live message
+        // to Alice, delete Bob's conversation, and flush synchronously before `loadAsync` settles.
+        let (coldVM, _, _, d1, s1) = makeViewModel(keychain: keychain, historyURL: url)
+        defer { d1.removePersistentDomain(forName: s1) }
+        #expect(coldVM.isInitialPrivateHistoryRestorePending)
+        _ = coldVM.conversations.append(
+            BitchatMessage(id: "alice-live-2", sender: "Alice", content: "arrived cold", timestamp: baseTime, isRelay: false, isPrivate: true, senderPeerID: alicePeer),
+            to: aliceConv
+        )
+        await SharedStateTestGate.shared.withSharedAccess {
+            coldVM.deleteInboxConversation(peerID: bobPeer, pinKey: bobPeer.id, isGroup: false)
+        }
+        #expect(!coldVM.isInitialPrivateHistoryRestorePending)
+
+        // Verify disk immediately contains both Alice messages and zero Bob messages without waiting.
+        let verifier = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: url,
+            persistenceEnabledProvider: { true }
+        )
+        let onDisk = try #require(verifier.load())
+        #expect(onDisk.messagesByPeerID[alicePeer.id]?.map(\.id) == ["alice-disk-1", "alice-live-2"])
+        #expect(onDisk.messagesByPeerID[bobPeer.id] == nil)
+
+        // Let the superseded off-main `loadAsync` callback hop back to @MainActor and verify
+        // it neither resurrects Bob nor duplicates Alice.
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(coldVM.conversations.conversationsByID[aliceConv]?.messages.map(\.id) == ["alice-disk-1", "alice-live-2"])
+        #expect(coldVM.conversations.conversationsByID[bobConv]?.messages.isEmpty ?? true)
+    }
+
+    @Test("EncryptedHistoryStore.save(synchronous: true) while loadAsync is in flight merges disk and live snapshots")
+    func encryptedHistoryStoreSynchronousSaveWhileLoadInFlightMergesDiskAndLiveSnapshots() async throws {
+        let keychain = MockKeychain()
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ehs-sync-inflight-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("history.enc")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        let peer = PeerID(str: "0123456789abcdef")
+        let conv = ConversationID.directPeer(peer)
+        let removedThread = PeerID(nostr_: String(repeating: "a", count: 64))
+        let keptThread = PeerID(nostr_: String(repeating: "b", count: 64))
+        let sharedID = "shared-id"
+        let receipt = ScopedReadReceipt(threadID: keptThread.id, messageID: sharedID)
+        let tombstone = EncryptedHistoryStore.ThreadTombstone(threadID: removedThread.id, messageID: sharedID)
+        let t0 = Date()
+
+        let seededConversations = ConversationStore()
+        _ = seededConversations.append(
+            BitchatMessage(id: "disk-1", sender: "Alice", content: "seeded", timestamp: t0.addingTimeInterval(-20), isRelay: false, isPrivate: true, senderPeerID: peer),
+            to: conv
+        )
+        for thread in [removedThread, keptThread] {
+            _ = seededConversations.append(
+                BitchatMessage(id: sharedID, sender: "Alice", content: "seeded", timestamp: t0, isRelay: false, isPrivate: true, senderPeerID: thread),
+                to: .directPeer(thread)
+            )
+        }
+        let writer = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: url,
+            persistenceEnabledProvider: { true }
+        )
+        writer.save(from: seededConversations, nostrKeyMapping: [:], synchronous: true)
+
+        let reader = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: url,
+            persistenceEnabledProvider: { true }
+        )
+        var asyncCallbackFired = false
+        reader.loadAsync { _ in
+            asyncCallbackFired = true
+        }
+
+        let liveConversations = ConversationStore()
+        _ = liveConversations.append(
+            BitchatMessage(id: "live-2", sender: "Alice", content: "live", timestamp: t0, isRelay: false, isPrivate: true, senderPeerID: peer),
+            to: conv
+        )
+        _ = liveConversations.append(
+            BitchatMessage(id: sharedID, sender: "Alice", content: "seeded", timestamp: t0, isRelay: false, isPrivate: true, senderPeerID: keptThread),
+            to: .directPeer(keptThread)
+        )
+        reader.recordDeletedPrivateMessages(messageIDs: [], threadMessages: [tombstone], keys: [])
+        reader.save(
+            from: liveConversations, nostrKeyMapping: [:],
+            scopedReadReceipts: [receipt], scopedWithheldReadReceipts: [receipt], synchronous: true
+        )
+
+        let verifier = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: url,
+            persistenceEnabledProvider: { true }
+        )
+        let merged = try #require(verifier.load())
+        #expect(merged.messagesByPeerID[peer.id]?.map(\.id) == ["disk-1", "live-2"])
+
+        #expect(merged.messagesByPeerID[removedThread.id] == nil)
+        #expect(merged.messagesByPeerID[keptThread.id]?.map(\.id) == [sharedID])
+        #expect(merged.deletedThreadMessages == [tombstone])
+        #expect(merged.scopedReadReceipts == [receipt])
+        #expect(merged.scopedWithheldReadReceipts == [receipt])
+
+        // Standalone `loadAsync` callers still receive their completion callback.
+        #expect(await TestHelpers.waitUntil({ asyncCallbackFired }, timeout: TestConstants.settleTimeout))
     }
 
     @Test("Cold-launch pruning, ephemeral switch, and Everyday termination clean expired and ephemeral Blossom cache files")
