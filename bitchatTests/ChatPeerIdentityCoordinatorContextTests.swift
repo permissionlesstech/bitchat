@@ -39,6 +39,20 @@ private final class MockChatPeerIdentityContext: ChatPeerIdentityContext {
         unreadPrivateMessages.remove(peerID)
     }
 
+    func markPrivateChatUnread(_ peerID: PeerID) {
+        unreadPrivateMessages.insert(peerID)
+    }
+
+    @discardableResult
+    func appendPrivateMessage(_ message: BitchatMessage, to peerID: PeerID) -> Bool {
+        var chat = privateChats[peerID] ?? []
+        guard !chat.contains(where: { $0.id == message.id }) else { return false }
+        let index = chat.firstIndex(where: { $0.timestamp > message.timestamp }) ?? chat.count
+        chat.insert(message, at: index)
+        privateChats[peerID] = chat
+        return true
+    }
+
     func migratePrivateChat(from oldPeerID: PeerID, to newPeerID: PeerID) {
         migratedChats.append((oldPeerID, newPeerID))
         guard oldPeerID != newPeerID, let source = privateChats[oldPeerID] else { return }
@@ -754,5 +768,228 @@ struct ChatPeerIdentityCoordinatorContextTests {
         #expect(context.markedReadPeers.last == groupStableID)
         context.unreadPrivateMessages = [groupShortID]
         #expect(coordinator.hasUnreadMessages(for: groupNostrDM))
+    }
+}
+
+// MARK: - Refused Signing Keys
+
+/// The notice for an announce that claimed a contact's identity with a
+/// different signing key and was refused.
+struct ChatPeerIdentityCoordinatorRefusedSigningKeyTests {
+    private let noiseKey = Data(repeating: 0x9B, count: 32)
+    private var peerID: PeerID { PeerID(publicKey: noiseKey) }
+
+    @MainActor
+    private func refuse(
+        _ coordinator: ChatPeerIdentityCoordinator,
+        key: UInt8,
+        reason: SigningKeyRefusalReason = .pinnedKey
+    ) {
+        coordinator.warnOfRefusedSigningKey(
+            for: peerID,
+            noisePublicKey: noiseKey,
+            signingPublicKey: Data(repeating: key, count: 32),
+            reason: reason
+        )
+    }
+
+    @MainActor
+    private func notices(in chat: [BitchatMessage]) -> [BitchatMessage] {
+        chat.filter { $0.id.hasPrefix(ChatPeerIdentityCoordinator.refusedSigningKeyNoticeIDPrefix) }
+    }
+
+    @Test @MainActor
+    func warnsInTheExistingChatUnderTheNameAlreadyKnown() throws {
+        let context = MockChatPeerIdentityContext()
+        let coordinator = ChatPeerIdentityCoordinator(context: context)
+        context.nicknamesByPeerID[peerID] = "alice"
+        context.privateChats[peerID] = [makePrivateMessage(id: "m1", timestamp: Date(timeIntervalSince1970: 1))]
+
+        refuse(coordinator, key: 0x99)
+
+        let chat = context.privateChats[peerID] ?? []
+        #expect(chat.count == 2)
+        let notice = try #require(chat.last)
+        #expect(notice.sender == "system")
+        #expect(notice.isPrivate)
+        #expect(notice.content.contains("alice"))
+        #expect(context.unreadPrivateMessages.contains(peerID))
+    }
+
+    @Test @MainActor
+    func theSameRefusedKeyWarnsOnce() {
+        let context = MockChatPeerIdentityContext()
+        let coordinator = ChatPeerIdentityCoordinator(context: context)
+        context.privateChats[peerID] = [makePrivateMessage(id: "m1", timestamp: Date(timeIntervalSince1970: 1))]
+
+        refuse(coordinator, key: 0x99)
+        // A real message in between, so only the per-key de-dup can hold it.
+        _ = context.appendPrivateMessage(makePrivateMessage(id: "m2"), to: peerID)
+        refuse(coordinator, key: 0x99)
+
+        #expect(notices(in: context.privateChats[peerID] ?? []).count == 1)
+    }
+
+    /// Signing keys cost nothing to generate, so de-duplicating per key alone
+    /// would let a stream of fresh keys fill the chat with notices. A real
+    /// message in between doesn't reopen the window.
+    @Test @MainActor
+    func freshKeysCannotFloodTheChat() {
+        let context = MockChatPeerIdentityContext()
+        let coordinator = ChatPeerIdentityCoordinator(context: context)
+        context.privateChats[peerID] = [makePrivateMessage(id: "m1", timestamp: Date(timeIntervalSince1970: 1))]
+
+        refuse(coordinator, key: 0xA1)
+        refuse(coordinator, key: 0xA2)
+        refuse(coordinator, key: 0xA3, reason: .authenticatedKey)
+        #expect(notices(in: context.privateChats[peerID] ?? []).count == 1)
+
+        _ = context.appendPrivateMessage(makePrivateMessage(id: "m2"), to: peerID)
+        refuse(coordinator, key: 0xA4)
+        #expect(notices(in: context.privateChats[peerID] ?? []).count == 1)
+    }
+
+    /// Review finding on #2434: a message dated ahead of the local clock
+    /// (BLE accepts 120 s of skew, Nostr DMs 900 s) sorts after every
+    /// `Date()`-stamped notice, so a check on the newest row never saw them.
+    @Test @MainActor
+    func aFutureDatedMessageDoesNotReopenTheFloodGate() {
+        let context = MockChatPeerIdentityContext()
+        let coordinator = ChatPeerIdentityCoordinator(context: context)
+        let future = makePrivateMessage(id: "future", timestamp: Date().addingTimeInterval(900))
+        context.privateChats[peerID] = [future]
+
+        for key in UInt8(0x10)..<UInt8(0x24) {
+            refuse(coordinator, key: key)
+        }
+
+        let chat = context.privateChats[peerID] ?? []
+        #expect(notices(in: chat).count == 1)
+        #expect(chat.contains { $0.id == "future" })
+    }
+
+    /// Once the last notice is older than the window, a new refusal warns
+    /// again, even though that old notice is the newest row.
+    @Test @MainActor
+    func anotherRefusalWarnsAgainAfterTheWindow() {
+        let context = MockChatPeerIdentityContext()
+        let coordinator = ChatPeerIdentityCoordinator(context: context)
+        let window = ChatPeerIdentityCoordinator.refusedSigningKeyNoticeWindow
+        context.privateChats[peerID] = [
+            makePrivateMessage(id: "m1", timestamp: Date().addingTimeInterval(-2 * window)),
+            makePrivateMessage(
+                id: ChatPeerIdentityCoordinator.refusedSigningKeyNoticeIDPrefix + "old",
+                sender: "system",
+                timestamp: Date().addingTimeInterval(-window - 60)
+            )
+        ]
+
+        refuse(coordinator, key: 0x99)
+
+        #expect(notices(in: context.privateChats[peerID] ?? []).count == 2)
+    }
+
+    /// The window alone would still allow one notice per window forever. A
+    /// hard cap makes the bound absolute: an attacker can never push more
+    /// than this many rows of real history out of the chat.
+    @Test @MainActor
+    func noticesAreCappedPerChat() {
+        let context = MockChatPeerIdentityContext()
+        let coordinator = ChatPeerIdentityCoordinator(context: context)
+        let window = ChatPeerIdentityCoordinator.refusedSigningKeyNoticeWindow
+        let limit = ChatPeerIdentityCoordinator.refusedSigningKeyNoticeLimit
+        context.privateChats[peerID] = (0..<limit).map { index in
+            makePrivateMessage(
+                id: ChatPeerIdentityCoordinator.refusedSigningKeyNoticeIDPrefix + "old\(index)",
+                sender: "system",
+                timestamp: Date().addingTimeInterval(-Double(index + 2) * window)
+            )
+        }
+
+        refuse(coordinator, key: 0x99)
+
+        #expect(notices(in: context.privateChats[peerID] ?? []).count == limit)
+    }
+
+    @Test @MainActor
+    func withNoChatNothingIsCreated() {
+        let context = MockChatPeerIdentityContext()
+        let coordinator = ChatPeerIdentityCoordinator(context: context)
+
+        refuse(coordinator, key: 0x99)
+
+        #expect(context.privateChats.isEmpty)
+        #expect(context.unreadPrivateMessages.isEmpty)
+    }
+
+    @Test @MainActor
+    func theOpenChatIsWarnedWithoutMarkingItUnread() {
+        let context = MockChatPeerIdentityContext()
+        let coordinator = ChatPeerIdentityCoordinator(context: context)
+        context.selectedPrivateChatPeer = peerID
+
+        refuse(coordinator, key: 0x99)
+
+        #expect(notices(in: context.privateChats[peerID] ?? []).count == 1)
+        #expect(!context.unreadPrivateMessages.contains(peerID))
+    }
+
+    @Test @MainActor
+    func warnsInTheChatHeldUnderTheFullNoiseKey() {
+        let context = MockChatPeerIdentityContext()
+        let coordinator = ChatPeerIdentityCoordinator(context: context)
+        let stableID = PeerID(hexData: noiseKey)
+        context.privateChats[stableID] = [makePrivateMessage(id: "m1", timestamp: Date(timeIntervalSince1970: 1))]
+
+        refuse(coordinator, key: 0x99)
+
+        #expect(notices(in: context.privateChats[stableID] ?? []).count == 1)
+        #expect(context.privateChats[peerID] == nil)
+    }
+
+    @Test @MainActor
+    func warnsInTheChatHeldUnderTheBridgedNostrKey() {
+        let context = MockChatPeerIdentityContext()
+        let coordinator = ChatPeerIdentityCoordinator(context: context)
+        let nostrPublicKey = String(repeating: "ab", count: 32)
+        context.nostrRoutesByPeerID[PeerID(hexData: noiseKey)] = NostrPeerRouteStore.Route(
+            peerNoisePublicKey: noiseKey,
+            nostrPubkeyHex: nostrPublicKey,
+            peerNickname: "alice",
+            updatedAt: Date(timeIntervalSince1970: 1)
+        )
+        let nostrID = PeerID(nostr_: nostrPublicKey)
+        context.privateChats[nostrID] = [makePrivateMessage(id: "m1", timestamp: Date(timeIntervalSince1970: 1))]
+
+        refuse(coordinator, key: 0x99)
+
+        #expect(notices(in: context.privateChats[nostrID] ?? []).count == 1)
+        #expect(context.privateChats[peerID] == nil)
+    }
+
+    /// Review finding on #2434: history restored under the account alias,
+    /// with the contact known through a persisted favorite but no route
+    /// entry, was missed because the lookup required a route.
+    @Test @MainActor
+    func warnsInTheChatHeldUnderAFavoriteBackedNostrAlias() {
+        let context = MockChatPeerIdentityContext()
+        let coordinator = ChatPeerIdentityCoordinator(context: context)
+        let nostrPublicKey = String(repeating: "cd", count: 32)
+        context.favoriteRelationshipsByNoiseKey[noiseKey] = FavoritesPersistenceService.FavoriteRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: nostrPublicKey,
+            peerNickname: "alice",
+            isFavorite: true,
+            theyFavoritedUs: true,
+            favoritedAt: Date(timeIntervalSince1970: 1),
+            lastUpdated: Date(timeIntervalSince1970: 1)
+        )
+        let nostrID = PeerID(nostr_: nostrPublicKey)
+        context.privateChats[nostrID] = [makePrivateMessage(id: "m1", timestamp: Date(timeIntervalSince1970: 1))]
+
+        refuse(coordinator, key: 0x99)
+
+        #expect(notices(in: context.privateChats[nostrID] ?? []).count == 1)
+        #expect(context.privateChats[peerID] == nil)
     }
 }
