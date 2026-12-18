@@ -229,6 +229,19 @@ final class GeohashSubscriptionManager {
         }
     }
 
+    /// Closes the `.nostrGeo(geohash)` sockets after this manager removed its
+    /// own subscriptions for that place. A Place Feed or Home Feed can hold a
+    /// subscription in the same context. `disconnectIsolationContext` would
+    /// remove that subscription too, and its owner gets no signal. In that
+    /// case the context stays open, and the relay manager's idle teardown
+    /// closes it after the last subscription goes.
+    @MainActor
+    private func disconnectGeoContextIfUnused(_ geohash: String, relayManager: NostrRelayManager) {
+        let isolationContext = TorURLSession.IsolationContext.nostrGeo(geohash)
+        guard !relayManager.hasRegisteredSubscriptions(in: isolationContext) else { return }
+        relayManager.disconnectIsolationContext(isolationContext)
+    }
+
     private static func makeOpaqueSubscriptionID(prefix: String) -> String {
         "\(prefix)-\(UUID().uuidString.prefix(12).lowercased())"
     }
@@ -280,7 +293,7 @@ final class GeohashSubscriptionManager {
             reconcileGeohashSamplingIfNeeded()
             if let departedGeohash,
                !context.geoSamplingSubs.values.contains(where: { $0.lowercased() == departedGeohash }) {
-                relayManager.disconnectIsolationContext(.nostrGeo(departedGeohash))
+                disconnectGeoContextIfUnused(departedGeohash, relayManager: relayManager)
             }
             return
         }
@@ -293,7 +306,7 @@ final class GeohashSubscriptionManager {
         if let departedGeohash,
            departedGeohash != channel.geohash.lowercased(),
            !context.geoSamplingSubs.values.contains(where: { $0.lowercased() == departedGeohash }) {
-            relayManager.disconnectIsolationContext(.nostrGeo(departedGeohash))
+            disconnectGeoContextIfUnused(departedGeohash, relayManager: relayManager)
         }
 
         if let identity = try? context.deriveNostrIdentity(forGeohash: channel.geohash) {
@@ -519,7 +532,7 @@ final class GeohashSubscriptionManager {
         }
         for norm in droppedSamplingGeohashes
         where !context.geoSamplingSubs.values.contains(where: { $0.lowercased() == norm }) {
-            relayManager.disconnectIsolationContext(.nostrGeo(norm))
+            disconnectGeoContextIfUnused(norm, relayManager: relayManager)
         }
 
         for gh in desired.subtracting(registeredCurrent) {
@@ -573,7 +586,7 @@ final class GeohashSubscriptionManager {
             relayManager.unsubscribe(id: subID)
         }
         for gh in sampledGeohashes where gh != activeLower {
-            relayManager.disconnectIsolationContext(.nostrGeo(gh))
+            disconnectGeoContextIfUnused(gh, relayManager: relayManager)
         }
         presence.clearGeoSamplingEventDedup()
     }
