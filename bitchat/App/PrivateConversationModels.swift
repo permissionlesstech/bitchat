@@ -388,6 +388,20 @@ final class PrivateConversationModel {
         return isEnabled
     }
 
+    func bindComposerDraft(_ draftModel: ComposerDraftModel) {
+        draftModel.bindIdentityChangeReset(
+            source: chatViewModel,
+            notificationCenter: notificationCenter
+        )
+    }
+
+    func bindSharedContentImport(_ sharedContentImportModel: SharedContentImportModel) {
+        sharedContentImportModel.bindIdentityChangeReset(
+            source: chatViewModel,
+            notificationCenter: notificationCenter
+        )
+    }
+
     func reloadIdentityAfterRestore(previousNostrIdentity: NostrIdentity? = nil) {
         chatViewModel.messageRouter.clearPendingFavoriteNotifications()
         chatViewModel.nostrCoordinator.inbound.invalidateInFlightDecrypts()
@@ -405,6 +419,7 @@ final class PrivateConversationModel {
             chatViewModel.privateConversationCoordinator.resetForPanic()
             chatViewModel.groupCoordinator.resetForPanic()
             chatViewModel.nostrPeerRouteStore.wipe()
+            chatViewModel.resetLocalUIAndNotificationsForIdentityChange(notificationCenter: notificationCenter)
             chatViewModel.encryptedHistoryStore.wipe()
             chatViewModel.endPrivateChat()
             conversations.clearAll()
@@ -415,6 +430,7 @@ final class PrivateConversationModel {
             NostrPeerInteropStore.shared.resetForPanic()
             NostrTransport.sharedAckPacer.resetForPanic()
             chatViewModel.clearReadReceiptsForPanic()
+            chatViewModel.cancelPendingHistoryAndExpirationTasks()
             chatViewModel.clearGeoDeliveryAcksForPanic()
             chatViewModel.deduplicationService.clearAll()
             verificationService.resetForPanic()

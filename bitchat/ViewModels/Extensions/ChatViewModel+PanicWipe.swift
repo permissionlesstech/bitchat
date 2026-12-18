@@ -371,4 +371,57 @@ extension ChatViewModel {
         PrivacyScreen.clearCachedSnapshots()
     }
     #endif
+
+    // MARK: - Identity Replacement Cleanup
+
+    /// Clears pre-restore local UI drafts, inbox pin/mute preferences, buffered
+    /// public message batches, staged share-extension handoffs, in-flight history
+    /// timers, and Notification Service Extension / Notification Center state
+    /// before the restored identity re-syncs its own extension bridge payload.
+    @MainActor
+    func resetLocalUIAndNotificationsForIdentityChange(notificationCenter: NotificationCenter = .default) {
+        let shouldPersistHistory = PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults)
+        panicNotificationOperations.fenceExtension()
+        panicNotificationOperations.syncPersistPrivateHistory(shouldPersistHistory)
+        panicNotificationOperations.clear()
+
+        cancelPendingHistoryAndExpirationTasks()
+        publicMessagePipeline.reset()
+        lifecycleCoordinator.resetForPanic()
+        ComposerDraftStore.reset()
+        notificationCenter.post(
+            name: ComposerDraftModel.resetForIdentityChangeNotification,
+            object: self
+        )
+        InboxPinnedChats.clear(in: userDefaults)
+        InboxMutedChats.clear(in: userDefaults)
+        if !TestEnvironment.isRunningTests, userDefaults !== UserDefaults.standard {
+            InboxPinnedChats.clear()
+            InboxMutedChats.clear()
+        }
+
+        autocompleteSuggestions.removeAll()
+        showAutocomplete = false
+        autocompleteRange = nil
+        selectedAutocompleteIndex = 0
+
+        notificationCenter.post(
+            name: SharedContentImportModel.resetForIdentityChangeNotification,
+            object: self,
+            userInfo: [SharedContentImportModel.ephemeralPrivacyModeUserInfoKey: !shouldPersistHistory]
+        )
+        if !TestEnvironment.isRunningTests, let sharedDefaults = BitchatApp.sharedUserDefaults() {
+            let sharedStore = SharedContentStore(defaults: sharedDefaults)
+            sharedStore.discardAll()
+            sharedStore.setEphemeralPrivacyMode(!shouldPersistHistory)
+        }
+    }
+
+    @MainActor
+    func cancelPendingHistoryAndExpirationTasks() {
+        historyPersistTask?.cancel()
+        historyPersistTask = nil
+        expirationSweepTask?.cancel()
+        expirationSweepTask = nil
+    }
 }
