@@ -1944,7 +1944,9 @@ enum NotificationServiceProcessor {
         }
     }
 
-    private static func isFavoriteControlContent(_ trimmed: String) -> Bool {
+    /// Shared with the DM receiver: a marker followed by prose is chat text,
+    /// not a favorite update. Only a colon can introduce a control payload.
+    static func isFavoriteControlContent(_ trimmed: String) -> Bool {
         trimmed == "[FAVORITED]"
             || trimmed.hasPrefix("[FAVORITED]:")
             || trimmed == "[UNFAVORITED]"
