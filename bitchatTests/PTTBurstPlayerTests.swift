@@ -80,16 +80,20 @@ private final class MockPlaybackEngine: PTTPlaybackEngine {
     private var heldCompletions: [HeldCompletion] = []
     private(set) var requestedCompletionTypes: [PTTPlaybackCompletionType] = []
     var startError: Error?
+    var isRunning = true
+    var onStart: (() async -> Void)?
+    private(set) var playCount = 0
 
     // No object -> the player registers no configuration-change observer.
     var configChangeObject: AnyObject? { nil }
 
-    func start() throws {
+    func start() async throws {
+        await onStart?()
         if let error = startError { throw error }
         startCount += 1
     }
 
-    func play() {}
+    func play() { playCount += 1 }
 
     func stop() {
         stopCount += 1
@@ -147,7 +151,8 @@ private final class MockPlaybackEngine: PTTPlaybackEngine {
 @MainActor
 struct PTTBurstPlayerTests {
     private func makePlayer(
-        coordinator: AudioSessionCoordinator
+        coordinator: AudioSessionCoordinator,
+        configureFirst: @escaping (MockPlaybackEngine) -> Void = { _ in }
     ) throws -> (player: PTTBurstPlayer, engines: () -> [MockPlaybackEngine]) {
         final class EngineBox { var engines: [MockPlaybackEngine] = [] }
         let box = EngineBox()
@@ -159,6 +164,7 @@ struct PTTBurstPlayerTests {
             exclusivity: VoiceNotePlaybackCoordinator(),
             makeEngine: {
                 let engine = MockPlaybackEngine()
+                if box.engines.isEmpty { configureFirst(engine) }
                 box.engines.append(engine)
                 return engine
             }
@@ -194,6 +200,77 @@ struct PTTBurstPlayerTests {
             try? await Task.sleep(nanoseconds: 1_000_000)
         }
         #expect(condition(), sourceLocation: sourceLocation)
+    }
+
+    @Test func noGraphBeforeAudioAndSessionActivation() async throws {
+        let session = GatedAudioSession()
+        defer { session.open() }
+        let coordinator = AudioSessionCoordinator(session: session)
+        let (player, engines) = try makePlayer(coordinator: coordinator)
+        #expect(engines().isEmpty)
+        player.enqueue(try encodeSineFrames())
+        await waitUntil { session.categoryCallCount == 1 }
+        #expect(engines().isEmpty)
+
+        player.stop()
+        session.open()
+        await waitUntil { session.activationCalls == [true, false] }
+        #expect(engines().isEmpty)
+    }
+
+    @Test func lateFirstFramesStartEvenBelowJitterThreshold() async throws {
+        let coordinator = AudioSessionCoordinator(session: StubAudioSession())
+        let (player, engines) = try makePlayer(coordinator: coordinator)
+        defer { player.stop() }
+        try await Task.sleep(for: .seconds(TransportConfig.pttJitterDeadlineSeconds + 0.05))
+        #expect(engines().isEmpty)
+        player.enqueue(Array(try encodeSineFrames().prefix(3)))
+        await waitUntil { player.isPlaying }
+        #expect(engines().count == 1)
+    }
+
+    @Test func cancelledGraphStartupStopsBeforeReleasingSession() async throws {
+        let session = GatedAudioSession()
+        session.open()
+        let coordinator = AudioSessionCoordinator(session: session)
+        var resume: CheckedContinuation<Void, Never>?
+        let (player, engines) = try makePlayer(coordinator: coordinator) { engine in
+            engine.onStart = { await withCheckedContinuation { resume = $0 } }
+        }
+        player.enqueue(try encodeSineFrames())
+        await waitUntil { resume != nil }
+        player.stop()
+        await coordinator.drain()
+        #expect(session.activationCalls == [true])
+        resume?.resume()
+        await waitUntil { session.activationCalls == [true, false] }
+        let engine = try #require(engines().first)
+        #expect(engine.playCount == 0)
+        #expect(engine.stopCount == 1)
+        #expect(engine.scheduledBuffers.isEmpty)
+    }
+
+    @Test func escalationDuringStartupReplacesStaleGraphBeforePlaying() async throws {
+        let coordinator = AudioSessionCoordinator(session: StubAudioSession())
+        var resume: CheckedContinuation<Void, Never>?
+        let (player, engines) = try makePlayer(coordinator: coordinator) { engine in
+            engine.onStart = { await withCheckedContinuation { resume = $0 } }
+        }
+        player.enqueue(try encodeSineFrames())
+        await waitUntil { resume != nil }
+        defer { resume?.resume() }
+        let capture = try await coordinator.acquire(.capture) {}
+        defer { coordinator.release(capture) }
+        player.finishAfterDrain()
+        resume?.resume()
+        resume = nil
+        await waitUntil { player.isPlaying }
+        try #require(engines().count == 2)
+        #expect(engines()[0].playCount == 0)
+        #expect(engines()[0].stopCount == 1)
+        #expect(!engines()[1].scheduledBuffers.isEmpty)
+        engines()[1].fireDataPlayedBackCallbacks()
+        await waitUntil { player.stopped }
     }
 
     // MARK: - Talk-over (bidirectional)
@@ -244,8 +321,7 @@ struct PTTBurstPlayerTests {
         session.open()
 
         await waitUntil { player.stopped }
-        #expect(box.engines.count == 1)
-        #expect(box.engines[0].startCount == 0)
+        #expect(box.engines.isEmpty)
         #expect(voiceNote.pauseCount == 0)
         #expect(!player.isPlaying)
     }
@@ -263,10 +339,10 @@ struct PTTBurstPlayerTests {
 
         // Push-to-talk pressed while the burst plays: capture escalates the
         // session category. The playback engine must restart under the new
-        // configuration, not die. (Escalation fan-out is delivered before
-        // acquire returns, so no waiting is needed here.)
+        // configuration. Graph startup now suspends off-main.
         let capture = try await coordinator.acquire(.capture) {}
-        #expect(engines().count == 2)
+        await waitUntil { engines().count == 2 && engines()[1].playCount == 1 }
+        try #require(engines().count == 2)
         #expect(engines()[0].stopCount == 1)
         #expect(engines()[1].startCount == 1)
         #expect(player.isPlaying)
@@ -308,6 +384,7 @@ struct PTTBurstPlayerTests {
         // to the old engine. The fresh engine must replay that tail instead
         // of looking empty and stopping immediately.
         let capture = try await coordinator.acquire(.capture) {}
+        await waitUntil { engines().count == 2 && engines()[1].playCount == 1 }
         try #require(engines().count == 2)
         let restartedEngine = engines()[1]
         #expect(restartedEngine.scheduledBuffers.count == originallyScheduled - 1)
@@ -438,13 +515,12 @@ struct PTTBurstPlayerTests {
         player.enqueue(frames)
         await waitUntil { player.stopped }
 
-        #expect(engines().count == 1)
-        #expect(engines()[0].startCount == 0)
+        #expect(engines().isEmpty)
         #expect(!player.isPlaying)
 
         // The failed start latched the player off; later frames are ignored.
         player.enqueue(frames)
-        #expect(engines()[0].scheduledBuffers.isEmpty)
+        #expect(engines().isEmpty)
         #expect(!player.isPlaying)
     }
 
@@ -452,13 +528,14 @@ struct PTTBurstPlayerTests {
 
     @Test func engineStartFailureRebuildsOnceBeforeGivingUp() async throws {
         let coordinator = AudioSessionCoordinator(session: StubAudioSession())
-        let (player, engines) = try makePlayer(coordinator: coordinator)
+        let (player, engines) = try makePlayer(coordinator: coordinator) {
+            $0.startError = StubSessionError()
+        }
 
         // A capture racing the start can reconfigure the session while the
         // engine spins up (its escalation fan-out no-ops on a never-started
         // player): the player must rebuild once against the settled
         // configuration instead of latching off.
-        engines()[0].startError = StubSessionError()
         let frames = try encodeSineFrames()
         player.enqueue(frames)
 
@@ -487,16 +564,14 @@ struct PTTBurstPlayerTests {
         #expect(player.stopped)
         #expect(!player.isPlaying)
         #expect(player._test_pendingDecodeCount == 0)
-        #expect(engines().count == 1)
-        #expect(engines()[0].startCount == 0)
-        #expect(engines()[0].scheduledBuffers.isEmpty)
+        #expect(engines().isEmpty)
 
         // Post-stop enqueue is also ignored without touching decodeWorker.
         let completedAfterStop = player._test_completedDecodeBatchCount
         player.enqueue(frames)
         await player._test_drainDecodeQueue()
         #expect(player._test_completedDecodeBatchCount == completedAfterStop)
-        #expect(engines()[0].scheduledBuffers.isEmpty)
+        #expect(engines().isEmpty)
     }
 
     @Test func decodeWorkerCancelHaltsQueuedBatchDeterministically() async throws {

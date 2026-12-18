@@ -183,6 +183,7 @@ struct WalkieTalkieTests {
             sweepsOnInit: false
         )
         coordinator.liveVoiceEnabled = { true }
+        coordinator.makeBurstPlayer = { nil }
 
         let burstID = Data(repeating: 0x42, count: VoiceBurstPacket.burstIDSize)
         guard let startPacket = VoiceBurstPacket(burstID: burstID, seq: 0, kind: .start(codec: .aacLC16kMono)),
@@ -253,6 +254,7 @@ struct WalkieTalkieTests {
             sweepsOnInit: false
         )
         coordinator.liveVoiceEnabled = { true }
+        coordinator.makeBurstPlayer = { nil }
 
         let burstID = Data(repeating: 0x33, count: VoiceBurstPacket.burstIDSize)
         let startPacket = VoiceBurstPacket(burstID: burstID, seq: 0, kind: .start(codec: .aacLC16kMono), groupID: groupID)!
