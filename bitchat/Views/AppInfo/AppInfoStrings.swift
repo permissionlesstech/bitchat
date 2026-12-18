@@ -71,6 +71,8 @@ extension AppInfoView {
                 switch failure {
                 case .malformed:
                     return String(localized: "app_info.settings.relays.error.malformed", defaultValue: "That doesn't look like a relay address. Try wss://host.", comment: "Error shown when a typed relay address cannot be parsed")
+                case .notAllowed:
+                    return String(localized: "app_info.settings.relays.error.not_allowed", defaultValue: "That relay address isn't allowed. Use a public wss:// address or a .onion address.", comment: "Error shown when a typed relay address is well-formed but refused: a local or private network host, plain ws:// outside .onion, or an address with a query")
                 case .alreadyPresent:
                     return String(localized: "app_info.settings.relays.error.duplicate", defaultValue: "That relay is already in the list.", comment: "Error shown when the typed relay address is already in the list")
                 case .limitReached:

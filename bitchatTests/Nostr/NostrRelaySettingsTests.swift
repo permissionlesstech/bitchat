@@ -50,13 +50,37 @@ struct NostrRelaySettingsTests {
         #expect(NostrRelaySettings.add("   ", builtIn: builtIn, in: defaults) == .failure(.malformed))
         // A scheme the relay layer cannot dial must not be stored.
         #expect(NostrRelaySettings.add("ftp://relay.example.com", builtIn: builtIn, in: defaults) == .failure(.malformed))
-        // Cleartext clearnet WebSockets and local/private SSRF targets must be rejected.
-        #expect(NostrRelaySettings.add("ws://relay.example.com", builtIn: builtIn, in: defaults) == .failure(.malformed))
-        #expect(NostrRelaySettings.add("wss://localhost", builtIn: builtIn, in: defaults) == .failure(.malformed))
-        #expect(NostrRelaySettings.add("wss://localhost.", builtIn: builtIn, in: defaults) == .failure(.malformed))
-        #expect(NostrRelaySettings.add("wss://127.0.0.1", builtIn: builtIn, in: defaults) == .failure(.malformed))
-        #expect(NostrRelaySettings.add("wss://0x7f000001", builtIn: builtIn, in: defaults) == .failure(.malformed))
-        #expect(NostrRelaySettings.add("wss://user:pass@relay.example.com", builtIn: builtIn, in: defaults) == .failure(.malformed))
+        #expect(NostrRelaySettings.add("wss://exa mple.com", builtIn: builtIn, in: defaults) == .failure(.malformed))
+        #expect(NostrRelaySettings.customRelays(in: defaults).isEmpty)
+    }
+
+    @Test func addReportsWellFormedButRefusedAddressesAsNotAllowed() {
+        let defaults = makeDefaults()
+
+        // Cleartext clearnet WebSockets, local/private hosts, queries and user
+        // names are refused. They are real addresses, so "not allowed" is the
+        // true reason; "malformed" sent people hunting for a typo. A relay
+        // saved like this before the filter got stricter now drops out of the
+        // list, and adding it again must say why.
+        let refused = [
+            "ws://relay.example.com",
+            "wss://localhost",
+            "wss://localhost.",
+            "wss://127.0.0.1",
+            "wss://0x7f000001",
+            "wss://user:pass@relay.example.com",
+            "ws://192.168.1.10:7777",
+            "wss://relay.local",
+            "relay.local",
+            "wss://nas",
+            "wss://relay.example.com?x=1"
+        ]
+        for address in refused {
+            #expect(
+                NostrRelaySettings.add(address, builtIn: builtIn, in: defaults) == .failure(.notAllowed),
+                "\(address)"
+            )
+        }
         #expect(NostrRelaySettings.customRelays(in: defaults).isEmpty)
     }
 
