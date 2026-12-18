@@ -890,6 +890,292 @@ struct PrivateConversationModelTests {
         }
     }
 
+    @Test("reloadIdentityAfterRestore clears NostrFollowsStore, NostrProfileStore, PrekeyBundleStore, and DMRelayListPublisher.digestKey on identity replacement while preserving them on same-identity restore")
+    func reloadIdentityAfterRestoreClearsNostrFollowsProfilePrekeysAndRelayDigestOnIdentityReplacement() async throws {
+        final class CounterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.withLock { value += 1 } }
+            var count: Int { lock.withLock { value } }
+        }
+
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let previousStandardDigest = UserDefaults.standard.string(forKey: DMRelayListPublisher.digestKey)
+            defer {
+                if let previousStandardDigest {
+                    UserDefaults.standard.set(previousStandardDigest, forKey: DMRelayListPublisher.digestKey)
+                } else {
+                    UserDefaults.standard.removeObject(forKey: DMRelayListPublisher.digestKey)
+                }
+                BridgeCourierService.shared.wipe()
+                CrewRadarStore.shared.wipe()
+                NostrPeerInteropStore.shared.resetForPanic()
+                NostrProtocol.clearCachedSharedKeys()
+                NostrTransport.sharedAckPacer.resetForPanic()
+            }
+
+            let keychain = PreviewKeychainManager()
+            let idBridge = NostrIdentityBridge(keychain: keychain)
+            let identityManager = MockIdentityManager(keychain)
+            let favorites = FavoritesPersistenceService(keychain: keychain)
+
+            let identityA = try NostrIdentity.generate()
+            let identityB = try NostrIdentity.generate()
+            let followedAuthor = try NostrIdentity.generate()
+            let remoteAuthor = try NostrIdentity.generate()
+            let favNostrA = try NostrIdentity.generate()
+            let favNostrB = try NostrIdentity.generate()
+            let favNoiseA = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let favNoiseB = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let peerNoiseKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let peerSigningKey = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+
+            let ble = BLEService(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: identityManager,
+                initializeBluetoothManagers: false
+            )
+            ble.courierStore = CourierStore(persistsToDisk: false)
+
+            let prekeyDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("priv-conv-prekeys-\(UUID().uuidString)", isDirectory: true)
+            let prekeyFileURL = prekeyDir.appendingPathComponent("bundles.json")
+            defer { try? FileManager.default.removeItem(at: prekeyDir) }
+            let prekeyStore = PrekeyBundleStore(fileURL: prekeyFileURL)
+            ble.prekeyBundleStore = prekeyStore
+
+            let suite = "priv-conv-restore-nostr-profile-\(UUID().uuidString)"
+            let storage = UserDefaults(suiteName: suite) ?? .standard
+            storage.removePersistentDomain(forName: suite)
+            defer { storage.removePersistentDomain(forName: suite) }
+
+            _ = try idBridge.importNostrIdentity(identityA)
+            let initialNoiseKey = try #require(keychain.getIdentityKey(forKey: "noiseStaticKey"))
+            let initialSigningKey = try #require(keychain.getIdentityKey(forKey: "ed25519SigningKey"))
+
+            favorites.establishMutualFavorite(
+                peerNoisePublicKey: favNoiseA,
+                peerNostrPublicKey: favNostrA.npub,
+                peerNickname: "FavA"
+            )
+            let followsStore = NostrFollowsStore(keychain: keychain, favoritesService: favorites)
+            #expect(followsStore.follow(followedAuthor.publicKeyHex, alias: "Alice", sourceGeohash: "9q8yy"))
+            #expect(followsStore.isFollowing(favNostrA.publicKeyHex))
+
+            let profileDeps = NostrProfileStoreDependencies(
+                subscribe: { _, _, _, _ in },
+                unsubscribe: { _ in },
+                sendEvent: { _ in },
+                currentIdentity: { try idBridge.getCurrentNostrIdentity() },
+                now: Date.init
+            )
+            let profileStore = NostrProfileStore(keychain: keychain, dependencies: profileDeps)
+            #expect(profileStore.saveAndPublishOwnProfile(.init(
+                isEnabled: true,
+                displayName: "PersonaA",
+                about: "persona a bio",
+                nip05: "alice@example.com"
+            )))
+            let remoteMeta = try NostrProtocol.createMetadataEvent(
+                profile: NostrProtocol.ProfileMetadata(name: "RemoteBob", displayName: "RemoteBob", about: nil, nip05: nil),
+                senderIdentity: remoteAuthor,
+                createdAt: Date()
+            )
+            profileStore.ingestMetadataEvent(remoteMeta)
+
+            let peerBundle = PrekeyBundle(
+                noiseStaticPublicKey: peerNoiseKey,
+                prekeys: [
+                    PrekeyBundle.Prekey(id: 0, publicKey: Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation),
+                    PrekeyBundle.Prekey(id: 1, publicKey: Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation)
+                ],
+                generatedAt: UInt64(Date().timeIntervalSince1970 * 1000),
+                signature: Data(count: PrekeyBundle.signatureLength)
+            )
+            #expect(prekeyStore.ingest(peerBundle, signingPublicKey: peerSigningKey))
+            #expect(prekeyStore.assignPrekey(messageID: "msg-a", recipientNoiseKey: peerNoiseKey)?.id == 0)
+            AppSupportFileStore.drainPendingWrites()
+            #expect(FileManager.default.fileExists(atPath: prekeyFileURL.path))
+
+            let digestA = "digest-persona-a"
+            storage.set(digestA, forKey: DMRelayListPublisher.digestKey)
+            UserDefaults.standard.set(digestA, forKey: DMRelayListPublisher.digestKey)
+
+            let conversations = ConversationStore()
+            let vm = ChatViewModel(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: identityManager,
+                transport: ble,
+                conversations: conversations,
+                locationManager: LocationChannelManager(storage: storage),
+                userDefaults: storage,
+                panicNetworkLifecycle: .noop
+            )
+            let model = PrivateConversationModel(
+                chatViewModel: vm,
+                conversations: conversations,
+                favoritesService: favorites,
+                nostrIdentityBridge: idBridge,
+                hasLinkedDevicesProvider: { false },
+                nostrFollowsStore: followsStore,
+                nostrProfileStore: profileStore,
+                prekeyBundleStore: prekeyStore
+            )
+
+            // 1. Same-identity restore preserves all four stores and DM relay list digest.
+            let previousSame = try IdentityRecoveryKit.restore(
+                payload: IdentityBackupPayload(
+                    nickname: "persona-a",
+                    noiseStaticPrivateKey: initialNoiseKey,
+                    ed25519SigningPrivateKey: initialSigningKey,
+                    nostrPrivateKey: identityA.privateKey,
+                    favorites: [
+                        FavoritesPersistenceService.FavoriteRelationship(
+                            peerNoisePublicKey: favNoiseA,
+                            peerNostrPublicKey: favNostrA.npub,
+                            peerNickname: "FavA",
+                            isFavorite: true,
+                            theyFavoritedUs: true,
+                            favoritedAt: Date(),
+                            lastUpdated: Date()
+                        )
+                    ]
+                ),
+                keychain: keychain,
+                idBridge: idBridge,
+                favorites: favorites,
+                groupStore: vm.groupStore
+            )
+            model.reloadIdentityAfterRestore(previousNostrIdentity: previousSame)
+
+            #expect(followsStore.isExplicitlyFollowing(followedAuthor.publicKeyHex))
+            #expect(followsStore.followedPubkeysByGeohash["9q8yy"] == [followedAuthor.publicKeyHex.lowercased()])
+            #expect(followsStore.localAlias(for: followedAuthor.publicKeyHex) == "Alice")
+            #expect(profileStore.isPublicHandleEnabled)
+            #expect(profileStore.ownProfile.displayName == "PersonaA")
+            #expect(profileStore.profile(for: remoteAuthor.publicKeyHex)?.preferredName == "RemoteBob")
+            #expect(prekeyStore.hasUsableBundle(for: peerNoiseKey))
+            #expect(prekeyStore.assignPrekey(messageID: "msg-a", recipientNoiseKey: peerNoiseKey)?.id == 0)
+            #expect(storage.string(forKey: DMRelayListPublisher.digestKey) == digestA)
+            #expect(UserDefaults.standard.string(forKey: DMRelayListPublisher.digestKey) == digestA)
+
+            // 2. Replacing with Persona B clears Persona A's follows, profile, prekey bundles, and relay list digest,
+            // while keeping Persona B's restored favorites synchronized in NostrFollowsStore.
+            let followsNoticeCount = CounterBox()
+            let profileNoticeCount = CounterBox()
+            let followsObs = NotificationCenter.default.addObserver(
+                forName: NostrFollowsStore.didChangeNotification,
+                object: followsStore,
+                queue: nil
+            ) { _ in followsNoticeCount.increment() }
+            let profileObs = NotificationCenter.default.addObserver(
+                forName: NostrProfileStore.didChangeNotification,
+                object: profileStore,
+                queue: nil
+            ) { _ in profileNoticeCount.increment() }
+            defer {
+                NotificationCenter.default.removeObserver(followsObs)
+                NotificationCenter.default.removeObserver(profileObs)
+            }
+
+            let noiseB = Curve25519.KeyAgreement.PrivateKey()
+            let signingB = Curve25519.Signing.PrivateKey()
+            let previousForB = try IdentityRecoveryKit.restore(
+                payload: IdentityBackupPayload(
+                    nickname: "persona-b",
+                    noiseStaticPrivateKey: noiseB.rawRepresentation,
+                    ed25519SigningPrivateKey: signingB.rawRepresentation,
+                    nostrPrivateKey: identityB.privateKey,
+                    favorites: [
+                        FavoritesPersistenceService.FavoriteRelationship(
+                            peerNoisePublicKey: favNoiseB,
+                            peerNostrPublicKey: favNostrB.npub,
+                            peerNickname: "FavB",
+                            isFavorite: true,
+                            theyFavoritedUs: true,
+                            favoritedAt: Date(),
+                            lastUpdated: Date()
+                        )
+                    ]
+                ),
+                keychain: keychain,
+                idBridge: idBridge,
+                favorites: favorites,
+                groupStore: vm.groupStore
+            )
+            model.reloadIdentityAfterRestore(previousNostrIdentity: previousForB)
+
+            #expect(followsNoticeCount.count >= 1)
+            #expect(profileNoticeCount.count == 1)
+            #expect(followsStore.explicitFollows.isEmpty)
+            #expect(!followsStore.isExplicitlyFollowing(followedAuthor.publicKeyHex))
+            #expect(!followsStore.isFollowing(followedAuthor.publicKeyHex))
+            #expect(!followsStore.isFollowing(favNostrA.publicKeyHex))
+            #expect(followsStore.followedPubkeysByGeohash.isEmpty)
+            #expect(followsStore.favoriteFollowPubkeys == [favNostrB.publicKeyHex.lowercased()])
+            #expect(followsStore.allFollowedPubkeys == [favNostrB.publicKeyHex.lowercased()])
+            #expect(followsStore.localAlias(for: favNostrB.publicKeyHex) == "FavB")
+
+            let reloadedFollows = NostrFollowsStore(keychain: keychain, favoritesProvider: { [] })
+            #expect(reloadedFollows.explicitFollows.isEmpty)
+
+            #expect(!profileStore.isPublicHandleEnabled)
+            #expect(profileStore.ownProfile == NostrProfileStore.OwnPublicProfile())
+            #expect(profileStore.profiles.isEmpty)
+            let reloadedProfile = NostrProfileStore(keychain: keychain, dependencies: profileDeps)
+            #expect(reloadedProfile.ownProfile == NostrProfileStore.OwnPublicProfile())
+
+            #expect(!prekeyStore.hasUsableBundle(for: peerNoiseKey))
+            #expect(prekeyStore.assignPrekey(messageID: "msg-b", recipientNoiseKey: peerNoiseKey) == nil)
+            #expect(!FileManager.default.fileExists(atPath: prekeyFileURL.path))
+            let reloadedPrekeys = PrekeyBundleStore(fileURL: prekeyFileURL)
+            #expect(!reloadedPrekeys.hasUsableBundle(for: peerNoiseKey))
+
+            #expect(storage.string(forKey: DMRelayListPublisher.digestKey) == nil)
+            #expect(UserDefaults.standard.string(forKey: DMRelayListPublisher.digestKey) == nil)
+
+            // 3. Rotating only the Noise static key (Nostr identity unchanged) also clears disabled profile drafts,
+            // explicit follows, distinct BLEService prekeyBundleStore instances, and relay list digests.
+            #expect(followsStore.follow(followedAuthor.publicKeyHex, alias: "DraftFollow"))
+            #expect(profileStore.saveAndPublishOwnProfile(.init(
+                isEnabled: false,
+                displayName: "DisabledDraftB",
+                about: "draft",
+                nip05: "b@example.com"
+            )))
+            let distinctBlePrekeys = PrekeyBundleStore(persistsToDisk: false)
+            #expect(distinctBlePrekeys.ingest(peerBundle, signingPublicKey: peerSigningKey))
+            ble.prekeyBundleStore = distinctBlePrekeys
+            storage.set("digest-b", forKey: DMRelayListPublisher.digestKey)
+            UserDefaults.standard.set("digest-b", forKey: DMRelayListPublisher.digestKey)
+
+            let noiseC = Curve25519.KeyAgreement.PrivateKey()
+            let previousNoiseSwap = try IdentityRecoveryKit.restore(
+                payload: IdentityBackupPayload(
+                    nickname: "persona-b-rotated-noise",
+                    noiseStaticPrivateKey: noiseC.rawRepresentation,
+                    ed25519SigningPrivateKey: signingB.rawRepresentation,
+                    nostrPrivateKey: identityB.privateKey
+                ),
+                keychain: keychain,
+                idBridge: idBridge,
+                favorites: favorites,
+                groupStore: vm.groupStore
+            )
+            model.reloadIdentityAfterRestore(previousNostrIdentity: previousNoiseSwap)
+
+            #expect(followsStore.explicitFollows.isEmpty)
+            #expect(profileStore.ownProfile == NostrProfileStore.OwnPublicProfile())
+            let reloadedProfileAfterNoise = NostrProfileStore(keychain: keychain, dependencies: profileDeps)
+            #expect(reloadedProfileAfterNoise.ownProfile == NostrProfileStore.OwnPublicProfile())
+            #expect(!distinctBlePrekeys.hasUsableBundle(for: peerNoiseKey))
+            #expect(storage.string(forKey: DMRelayListPublisher.digestKey) == nil)
+            #expect(UserDefaults.standard.string(forKey: DMRelayListPublisher.digestKey) == nil)
+        }
+    }
+
     @Test("auto-listen policy uses canonical Noise fingerprint across offline 64-hex and online 16-hex DM transitions")
     func autoListenPolicyCanonicalKeyOfflineOnlineAndLegacyMigration() async {
         await SharedStateTestGate.shared.withExclusiveAccess {
