@@ -284,7 +284,13 @@ struct BLEPeerRegistry {
         let effectiveCapabilities = capabilities ?? []
         let didChangeObservableState: Bool
         if let existing {
-            didChangeObservableState = existing.nickname != normalizedNickname
+            // The roster hides an offline peer once its `lastSeen` is older
+            // than the reachability window, so the announce that brings it
+            // back must be published even when nothing else changed.
+            let reachabilityMayHaveLapsed = !isConnected
+                && now.timeIntervalSince(existing.lastSeen) > TransportConfig.bleReachabilityRetentionUnverifiedSeconds
+            didChangeObservableState = reachabilityMayHaveLapsed
+                || existing.nickname != normalizedNickname
                 || existing.isConnected != isConnected
                 || existing.noisePublicKey != noisePublicKey
                 || existing.signingPublicKey != effectiveSigningKey
