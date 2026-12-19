@@ -33,6 +33,10 @@ struct BackedUpGroup: Codable, Equatable, Sendable {
     /// `GroupStore.isLocallyParticipated` at backup time. Nil in backups made
     /// before this field existed; such a group restores as not participated.
     var locallyParticipated: Bool? = nil
+    /// The authenticated sender of the invite, as `GroupStore` recorded it for
+    /// the invite quota. Nil when none was recorded; the quota then counts the
+    /// group for the creator it names.
+    var inviterFingerprint: String? = nil
 }
 
 struct IdentityBackupPayload: Codable, Sendable {
@@ -247,7 +251,8 @@ enum IdentityRecoveryKit {
             return BackedUpGroup(
                 group: group,
                 symmetricKey: symKey,
-                locallyParticipated: groupStore?.isLocallyParticipated(groupID: group.groupID)
+                locallyParticipated: groupStore?.isLocallyParticipated(groupID: group.groupID),
+                inviterFingerprint: groupStore?.inviterFingerprint(forGroupID: group.groupID)
             )
         }
 
@@ -367,7 +372,13 @@ enum IdentityRecoveryKit {
         if let groupStore {
             groupStore.restoreFromBackupBatch(
                 payload.groups.map { ($0.group, $0.symmetricKey) },
-                participatedGroupIDs: Set(payload.groups.filter { $0.locallyParticipated == true }.map(\.group.groupID))
+                participatedGroupIDs: Set(payload.groups.filter { $0.locallyParticipated == true }.map(\.group.groupID)),
+                inviterFingerprintsByGroupID: Dictionary(
+                    payload.groups.compactMap { backedUp in
+                        backedUp.inviterFingerprint.map { (backedUp.group.groupID, $0) }
+                    },
+                    uniquingKeysWith: { first, _ in first }
+                )
             )
         }
 

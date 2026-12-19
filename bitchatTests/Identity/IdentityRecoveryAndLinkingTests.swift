@@ -136,6 +136,91 @@ struct IdentityRecoveryAndLinkingTests {
         #expect(groupStore.key(forGroupID: newer.groupID) == newerKey)
     }
 
+    @Test @MainActor func restoredGroupsKeepTheInviteSenderForTheInviteQuota() throws {
+        let payload = try makeTestPayload()
+        let keychain = PreviewKeychainManager()
+        let bridge = NostrIdentityBridge(keychain: keychain)
+        let groupStore = GroupStore(keychain: keychain, persistsToDisk: false)
+        let favorites = FavoritesPersistenceService(keychain: keychain)
+        _ = try IdentityRecoveryKit.restore(
+            payload: payload,
+            keychain: keychain,
+            idBridge: bridge,
+            favorites: favorites,
+            groupStore: groupStore
+        )
+        let me = try #require(payload.groups.first?.group.members.first)
+        let friend = GroupMember(
+            fingerprint: Data(repeating: 0xF1, count: 32).hexEncodedString(),
+            signingKey: Data(repeating: 0xF2, count: 32),
+            nickname: "friend"
+        )
+        let stranger = GroupMember(
+            fingerprint: Data(repeating: 0xE1, count: 32).hexEncodedString(),
+            signingKey: Data(repeating: 0xE2, count: 32),
+            nickname: "stranger"
+        )
+        let key = Data(repeating: 0xBB, count: 32)
+        // A group that names the friend as creator and lists the stranger as co-admin.
+        func group(_ index: UInt8) -> BitchatGroup {
+            BitchatGroup(
+                groupID: Data(repeating: index, count: 16),
+                name: "group-\(index)",
+                epoch: 1,
+                members: [friend, stranger, me],
+                creatorFingerprint: friend.fingerprint,
+                adminFingerprints: [friend.fingerprint, stranger.fingerprint]
+            )
+        }
+        // The stranger sent both invites.
+        for index in [0x71, 0x72] as [UInt8] {
+            #expect(groupStore.upsert(
+                group(index),
+                key: key,
+                isUnsolicitedInvite: true,
+                inviterFingerprint: stranger.fingerprint
+            ))
+        }
+
+        let snapshot = try IdentityRecoveryKit.snapshotCurrentIdentity(
+            nickname: "jack",
+            keychain: keychain,
+            idBridge: bridge,
+            favorites: favorites,
+            groupStore: groupStore
+        )
+        let sealed = try IdentityRecoveryKit.seal(
+            payload: snapshot,
+            passphrase: "correct-horse-battery-staple",
+            iterations: 10_000
+        )
+        let opened = try IdentityRecoveryKit.open(encoded: sealed, passphrase: "correct-horse-battery-staple")
+
+        // The same backup on a new device.
+        let newKeychain = PreviewKeychainManager()
+        let newStore = GroupStore(keychain: newKeychain, persistsToDisk: false)
+        _ = try IdentityRecoveryKit.restore(
+            payload: opened,
+            keychain: newKeychain,
+            idBridge: NostrIdentityBridge(keychain: newKeychain),
+            favorites: FavoritesPersistenceService(keychain: newKeychain),
+            groupStore: newStore
+        )
+        // The two invites still count for the stranger, not for the friend they name.
+        #expect(!newStore.upsert(
+            group(0x73),
+            key: key,
+            isUnsolicitedInvite: true,
+            inviterFingerprint: stranger.fingerprint
+        ))
+        #expect(newStore.upsert(
+            group(0x74),
+            key: key,
+            isUnsolicitedInvite: true,
+            inviterFingerprint: friend.fingerprint
+        ))
+    }
+
     @Test @MainActor func restoredGroupsKeepLocalParticipationForTheInviteQuota() throws {
         let payload = try makeTestPayload()
         let keychain = PreviewKeychainManager()

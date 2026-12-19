@@ -338,6 +338,11 @@ final class GroupStore: ObservableObject {
         locallyParticipatedGroupIDs.contains(groupID)
     }
 
+    /// The authenticated sender recorded for an unsolicited invite, if any.
+    func inviterFingerprint(forGroupID groupID: Data) -> String? {
+        inviterFingerprintsByGroupID[groupID]
+    }
+
     func markLocallyParticipated(groupID: Data) {
         guard groups.contains(where: { $0.groupID == groupID }) else { return }
         guard locallyParticipatedGroupIDs.insert(groupID).inserted else { return }
@@ -477,10 +482,13 @@ final class GroupStore: ObservableObject {
     /// Batch-restores groups from an identity recovery backup, persisting the
     /// sealed group envelope once instead of once per group. A group in
     /// `participatedGroupIDs` keeps its local participation, so it does not
-    /// count as an unsolicited invite after the restore.
+    /// count as an unsolicited invite after the restore. A group in
+    /// `inviterFingerprintsByGroupID` keeps its invite sender, so the quota
+    /// still counts it for that sender and not for the creator it names.
     func restoreFromBackupBatch(
         _ items: [(group: BitchatGroup, key: Data)],
-        participatedGroupIDs: Set<Data> = []
+        participatedGroupIDs: Set<Data> = [],
+        inviterFingerprintsByGroupID restoredInviters: [Data: String] = [:]
     ) {
         guard !items.isEmpty else { return }
         if (isInitialLoadPending || loadUnavailable) && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
@@ -495,6 +503,11 @@ final class GroupStore: ObservableObject {
                 && locallyParticipatedGroupIDs.insert(item.group.groupID).inserted
             if upsert(item.group, key: item.key, shouldPersist: false) {
                 restoredAny = true
+                // A sender this device recorded itself wins over the backup's.
+                if inviterFingerprintsByGroupID[item.group.groupID] == nil,
+                   let inviter = restoredInviters[item.group.groupID] {
+                    inviterFingerprintsByGroupID[item.group.groupID] = inviter
+                }
             } else if newlyParticipated {
                 locallyParticipatedGroupIDs.remove(item.group.groupID)
             }
