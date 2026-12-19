@@ -24,7 +24,6 @@ struct PlaceThreadSheet: View {
 
     private let followsStore = NostrFollowsStore.shared
     private let profileStore = NostrProfileStore.shared
-    @ObservedObject private var moderationStore = ContentModerationStore.shared
 
     /// Optional nested reply target inside the thread (nil replies directly to rootNote).
     @State private var replyTarget: LocationNotesManager.Note?
@@ -32,9 +31,6 @@ struct PlaceThreadSheet: View {
     /// Reply whose author waits for the Block confirmation.
     @State private var replyPendingBlock: LocationNotesManager.Note?
     @State private var showReplyBlockConfirm = false
-    /// Reply waiting for the Report & Hide dialog.
-    @State private var replyPendingReport: LocationNotesManager.Note?
-    @State private var pendingReplyReportReason: ContentReportReason?
     /// Author whose profile sheet is currently presented from the root post or a reply.
     @State private var selectedAuthorProfile: FeedAuthorProfileTarget?
     /// Bumped when the user submits a reply so the thread scrolls down to show it.
@@ -44,9 +40,8 @@ struct PlaceThreadSheet: View {
 
     private var replies: [LocationNotesManager.Note] {
         let all = manager.replies(forRootID: rootNote.id)
-        let hiddenIDs = moderationStore.reportedContentIDs
-        guard !blockedPubkeys.isEmpty || !hiddenIDs.isEmpty else { return all }
-        return all.filter { !blockedPubkeys.contains($0.pubkey.lowercased()) && !hiddenIDs.contains($0.id) }
+        guard !blockedPubkeys.isEmpty else { return all }
+        return all.filter { !blockedPubkeys.contains($0.pubkey.lowercased()) }
     }
 
     private func replyCountHeader(count: Int) -> String {
@@ -134,10 +129,6 @@ struct PlaceThreadSheet: View {
                                 blockedPubkeys.insert(hex.lowercased())
                                 dismiss()
                             },
-                            onReportContent: rootIsOwn ? nil : { reason in
-                                moderationStore.reportAndHideContent(id: rootNote.id, reason: reason)
-                                dismiss()
-                            },
                             onOpenThread: { replyTarget = nil },
                             onToggleReaction: { emoji in
                                 manager.toggleReaction(emoji: emoji, on: rootNote)
@@ -212,69 +203,6 @@ struct PlaceThreadSheet: View {
                 blockedPubkeys.insert(hex.lowercased())
             }
             Button(String(localized: "common.cancel"), role: .cancel) {}
-        }
-        .confirmationDialog(
-            String(localized: "moderation.report.title", defaultValue: "Report & Hide Content", comment: "Confirmation dialog title when reporting and hiding content"),
-            isPresented: Binding(
-                get: { replyPendingReport != nil && pendingReplyReportReason == nil },
-                set: { if !$0 && pendingReplyReportReason == nil { replyPendingReport = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            ForEach(ContentReportReason.allCases) { reason in
-                Button(reason.localizedTitle) {
-                    pendingReplyReportReason = reason
-                }
-            }
-            Button(String(localized: "common.cancel"), role: .cancel) {
-                replyPendingReport = nil
-            }
-        } message: {
-            Text(String(localized: "moderation.report.message", defaultValue: "This hides the content on your device immediately. You can also block the author so their future posts stay hidden.", comment: "Explanation in report and hide content confirmation"))
-        }
-        .confirmationDialog(
-            String(localized: "moderation.report.title", defaultValue: "Report & Hide Content", comment: "Confirmation dialog title when reporting and hiding content"),
-            isPresented: Binding(
-                get: { replyPendingReport != nil && pendingReplyReportReason != nil },
-                set: {
-                    if !$0 {
-                        pendingReplyReportReason = nil
-                        replyPendingReport = nil
-                    }
-                }
-            ),
-            titleVisibility: .visible
-        ) {
-            Button(
-                String(localized: "moderation.report.hide_only", defaultValue: "Report & Hide", comment: "Button to report and hide a single post or message"),
-                role: .destructive
-            ) {
-                if let reply = replyPendingReport, let reason = pendingReplyReportReason {
-                    moderationStore.reportAndHideContent(id: reply.id, reason: reason)
-                }
-                pendingReplyReportReason = nil
-                replyPendingReport = nil
-            }
-            Button(
-                String(localized: "moderation.report.hide_and_block", defaultValue: "Hide & Block Author", comment: "Button to hide the reported content and block its author"),
-                role: .destructive
-            ) {
-                if let reply = replyPendingReport, let reason = pendingReplyReportReason {
-                    moderationStore.reportAndHideContent(id: reply.id, reason: reason)
-                    let hex = reply.pubkey
-                    LocalWebOfTrustService.shared.blockNostrAuthor(hex)
-                    NostrFollowsStore.shared.unfollow(hex)
-                    blockedPubkeys.insert(hex.lowercased())
-                }
-                pendingReplyReportReason = nil
-                replyPendingReport = nil
-            }
-            Button(String(localized: "common.cancel"), role: .cancel) {
-                pendingReplyReportReason = nil
-                replyPendingReport = nil
-            }
-        } message: {
-            Text(String(localized: "moderation.report.message", defaultValue: "This hides the content on your device immediately. You can also block the author so their future posts stay hidden.", comment: "Explanation in report and hide content confirmation"))
         }
         .sheet(item: $selectedAuthorProfile) { target in
             FeedAuthorProfileSheet(target: target) {
@@ -426,14 +354,6 @@ struct PlaceThreadSheet: View {
                                 }
                             }
                             Divider()
-                            Button {
-                                replyPendingReport = reply
-                            } label: {
-                                Label(
-                                    String(localized: "content.actions.report", defaultValue: "Report & Hide", comment: "Action to report and hide objectionable content"),
-                                    systemImage: "flag"
-                                )
-                            }
                             Button(role: .destructive) {
                                 replyPendingBlock = reply
                                 showReplyBlockConfirm = true

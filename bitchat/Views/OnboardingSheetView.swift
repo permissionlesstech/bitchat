@@ -387,40 +387,8 @@ struct OnboardingSheetView: View {
         .buttonStyle(.plain)
     }
 
-    private static let privacyPolicyURL = URL(string: "https://github.com/permissionlesstech/bitchat/blob/main/PRIVACY_POLICY.md")
-
     private var actionButtons: some View {
         VStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(String(
-                    localized: "onboarding.guidelines_notice",
-                    defaultValue: "By continuing, you agree not to post abusive, harassing, spam, or illegal content in public channels or feeds. You can report, hide, or block anyone anytime.",
-                    comment: "Zero-tolerance community guidelines notice shown on first-run onboarding"
-                ))
-                .bitchatFont(size: 11)
-                .foregroundColor(palette.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-                if let policyURL = Self.privacyPolicyURL {
-                    Link(destination: policyURL) {
-                        HStack(spacing: 4) {
-                            Text(String(
-                                localized: "app_info.privacy.policy_title",
-                                defaultValue: "Privacy Policy",
-                                comment: "Link title to open the bitchat Privacy Policy"
-                            ))
-                            .bitchatFont(size: 11, weight: .semibold)
-                            Image(systemName: "arrow.up.right.square")
-                                .font(.system(size: 10, weight: .semibold))
-                        }
-                        .foregroundColor(palette.accentBlue)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 4)
-            .padding(.bottom, 2)
-
             Button {
                 finish(openAddFriend: false)
             } label: {

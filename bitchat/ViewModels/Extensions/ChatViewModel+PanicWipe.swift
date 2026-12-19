@@ -174,7 +174,6 @@ extension ChatViewModel {
         WaveformCache.shared.resetForPanic()
         VoiceNotePlaybackCoordinator.shared.stopAllForPanic()
         LocalWebOfTrustService.shared.resetForPanic()
-        ContentModerationStore.shared.resetForPanic()
         ImageDownsampler.resetForPanic()
         CashuTokenDecoder.resetForPanic()
         CashuMintClient.shared.resetForPanic()

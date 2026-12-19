@@ -447,7 +447,6 @@ final class PrivateConversationModel {
                 peerIdentityStore.clearAll()
             }
             LocalWebOfTrustService.shared.resetForPanic()
-            ContentModerationStore.shared.resetForPanic()
             chatViewModel.unifiedPeerService.resetForPanic()
             chatViewModel.allPeers = []
             chatViewModel.peerIndex.removeAll(keepingCapacity: false)

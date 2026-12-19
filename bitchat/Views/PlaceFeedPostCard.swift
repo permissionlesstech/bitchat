@@ -16,7 +16,6 @@ struct PlaceFeedPostCard: View {
     var onTapPlace: (() -> Void)? = nil
     var onToggleFollow: (() -> Void)? = nil
     var onBlockAuthor: (() -> Void)? = nil
-    var onReportContent: ((ContentReportReason) -> Void)? = nil
     var onOpenThread: (() -> Void)? = nil
     var onToggleReaction: ((String) -> Void)? = nil
     let onDelete: () -> Void
@@ -24,8 +23,6 @@ struct PlaceFeedPostCard: View {
     @Environment(\.colorScheme) private var colorScheme
     @ThemedPalette private var palette
     @State private var showBlockConfirm = false
-    @State private var showReportDialog = false
-    @State private var pendingReportReason: ContentReportReason?
 
     private var resolvedAuthorName: String {
         if let authorDisplayName {
@@ -80,27 +77,15 @@ struct PlaceFeedPostCard: View {
                     .buttonStyle(.plain)
                 }
 
-                if !isOwn && (onBlockAuthor != nil || onReportContent != nil) {
+                if onBlockAuthor != nil, !isOwn {
                     Menu {
-                        if onReportContent != nil {
-                            Button {
-                                showReportDialog = true
-                            } label: {
-                                Label(
-                                    String(localized: "content.actions.report", defaultValue: "Report & Hide", comment: "Action to report and hide objectionable content"),
-                                    systemImage: "flag"
-                                )
-                            }
-                        }
-                        if onBlockAuthor != nil {
-                            Button(role: .destructive) {
-                                showBlockConfirm = true
-                            } label: {
-                                Label(
-                                    String(localized: "content.actions.block"),
-                                    systemImage: "hand.raised.slash"
-                                )
-                            }
+                        Button(role: .destructive) {
+                            showBlockConfirm = true
+                        } label: {
+                            Label(
+                                String(localized: "content.actions.block"),
+                                systemImage: "hand.raised.slash"
+                            )
                         }
                     } label: {
                         Image(systemName: "ellipsis")
@@ -199,55 +184,6 @@ struct PlaceFeedPostCard: View {
                 onBlockAuthor?()
             }
             Button(String(localized: "common.cancel"), role: .cancel) {}
-        }
-        .confirmationDialog(
-            String(localized: "moderation.report.title", defaultValue: "Report & Hide Content", comment: "Confirmation dialog title when reporting and hiding content"),
-            isPresented: $showReportDialog,
-            titleVisibility: .visible
-        ) {
-            ForEach(ContentReportReason.allCases) { reason in
-                Button(reason.localizedTitle) {
-                    pendingReportReason = reason
-                }
-            }
-            Button(String(localized: "common.cancel"), role: .cancel) {}
-        } message: {
-            Text(String(localized: "moderation.report.message", defaultValue: "This hides the content on your device immediately. You can also block the author so their future posts stay hidden.", comment: "Explanation in report and hide content confirmation"))
-        }
-        .confirmationDialog(
-            String(localized: "moderation.report.title", defaultValue: "Report & Hide Content", comment: "Confirmation dialog title when reporting and hiding content"),
-            isPresented: Binding(
-                get: { pendingReportReason != nil },
-                set: { if !$0 { pendingReportReason = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            Button(
-                String(localized: "moderation.report.hide_only", defaultValue: "Report & Hide", comment: "Button to report and hide a single post or message"),
-                role: .destructive
-            ) {
-                if let reason = pendingReportReason {
-                    onReportContent?(reason)
-                }
-                pendingReportReason = nil
-            }
-            if let onBlockAuthor {
-                Button(
-                    String(localized: "moderation.report.hide_and_block", defaultValue: "Hide & Block Author", comment: "Button to hide the reported content and block its author"),
-                    role: .destructive
-                ) {
-                    if let reason = pendingReportReason {
-                        onReportContent?(reason)
-                    }
-                    onBlockAuthor()
-                    pendingReportReason = nil
-                }
-            }
-            Button(String(localized: "common.cancel"), role: .cancel) {
-                pendingReportReason = nil
-            }
-        } message: {
-            Text(String(localized: "moderation.report.message", defaultValue: "This hides the content on your device immediately. You can also block the author so their future posts stay hidden.", comment: "Explanation in report and hide content confirmation"))
         }
     }
 
