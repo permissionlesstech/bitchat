@@ -1695,6 +1695,404 @@ struct BLEServiceCoreTests {
         await ble._test_drainAllPipelines()
         #expect(outbound.count(ofType: .pong) == budget * 2)
     }
+
+    @Test
+    func unboundCentralBindRespectsSameRoleNoiseAuthenticationAndAllowsCrossRole() async throws {
+        let ble = makeService(engineScheduler: BLEEngineManualScheduler())
+
+        // Same-role guard: a peer with a Noise-authenticated central link must
+        // not bind a second unbound central link on a verified direct announce.
+        let sameRoleSigner = makeNoiseService()
+        let sameRolePeer = PeerID(publicKey: sameRoleSigner.getStaticPublicKeyData())
+        let authCentral = "central-same-role-auth"
+        let secondCentral = "central-same-role-extra"
+        ble._test_seedConnectedPeer(sameRolePeer, nickname: "alice")
+        ble._test_bindCentral(authCentral, to: sameRolePeer)
+        ble._test_markNoiseAuthenticatedCentral(authCentral, to: sameRolePeer)
+
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let firstAnnounce = try makeSignedDirectAnnounce(
+            signer: sameRoleSigner,
+            nickname: "alice",
+            timestamp: nowMs
+        )
+        ble._test_ingestFrame(firstAnnounce, link: .central(secondCentral))
+        await ble._test_drainAllPipelines()
+
+        #expect(ble._test_linkBinding(.central(secondCentral)) == nil)
+        #expect(ble._test_linkBinding(.central(authCentral)) == sameRolePeer)
+        #expect(ble._test_isNoiseAuthenticatedCentral(authCentral, for: sameRolePeer))
+
+        // Duplicate-copy path must apply the exact same same-role guard.
+        let duplicateAnnounce = try makeSignedDirectAnnounce(
+            signer: sameRoleSigner,
+            nickname: "alice",
+            timestamp: nowMs + 1
+        )
+        ble._test_ingestFrame(duplicateAnnounce, link: .central(authCentral))
+        ble._test_ingestFrame(duplicateAnnounce, link: .central(secondCentral))
+        await ble._test_drainAllPipelines()
+
+        #expect(ble._test_linkBinding(.central(secondCentral)) == nil)
+        #expect(ble._test_isNoiseAuthenticatedCentral(authCentral, for: sameRolePeer))
+
+        // Cross-role control: a peer whose Noise-authenticated link is a
+        // peripheral link must still bind its honest central link.
+        let dualRoleSigner = makeNoiseService()
+        let dualRolePeer = PeerID(publicKey: dualRoleSigner.getStaticPublicKeyData())
+        let authPeripheral = "peripheral-dual-role-auth"
+        let dualCentral = "central-dual-role-honest"
+        ble._test_seedConnectedPeer(dualRolePeer, nickname: "bob")
+        ble._test_bindPeripheral(authPeripheral, to: dualRolePeer)
+        ble._test_markNoiseAuthenticatedPeripheral(authPeripheral, to: dualRolePeer)
+
+        let dualAnnounce = try makeSignedDirectAnnounce(
+            signer: dualRoleSigner,
+            nickname: "bob",
+            timestamp: nowMs + 2
+        )
+        ble._test_ingestFrame(dualAnnounce, link: .central(dualCentral))
+        await ble._test_drainAllPipelines()
+
+        #expect(ble._test_linkBinding(.central(dualCentral)) == dualRolePeer)
+        #expect(ble._test_linkBinding(.peripheral(authPeripheral)) == dualRolePeer)
+        #expect(ble._test_isNoiseAuthenticatedPeripheral(authPeripheral, for: dualRolePeer))
+    }
+
+    @Test
+    func unauthenticatedCentralRebindRefusedWhilePeerOwnsAuthenticatedPeripheralWithoutConsumingCooldown() async throws {
+        let ble = makeService(engineScheduler: BLEEngineManualScheduler())
+        let oldPeer = PeerID(str: "1122334455667788")
+        let authPeripheral = "peripheral-victim-auth"
+        let unauthCentral = "central-sibling-unauth"
+        ble._test_seedConnectedPeer(oldPeer, nickname: "alice")
+        ble._test_bindPeripheral(authPeripheral, to: oldPeer)
+        ble._test_markNoiseAuthenticatedPeripheral(authPeripheral, to: oldPeer)
+        ble._test_bindCentral(unauthCentral, to: oldPeer)
+
+        let newSigner = makeNoiseService()
+        let newPeer = PeerID(publicKey: newSigner.getStaticPublicKeyData())
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let firstAnnounce = try makeSignedDirectAnnounce(
+            signer: newSigner,
+            nickname: "carol",
+            timestamp: nowMs
+        )
+        ble._test_ingestFrame(firstAnnounce, link: .central(unauthCentral))
+        await ble._test_drainAllPipelines()
+
+        #expect(ble._test_linkBinding(.central(unauthCentral)) == oldPeer)
+        #expect(ble._test_linkBinding(.peripheral(authPeripheral)) == oldPeer)
+        #expect(ble._test_isNoiseAuthenticatedPeripheral(authPeripheral, for: oldPeer))
+        #expect(ble.isPeerConnected(oldPeer))
+        #expect(!ble.isPeerConnected(newPeer))
+
+        // Retire the authenticated peripheral link; an immediate rebind on the
+        // central link proves the refused attempt did not consume cooldown.
+        ble.emitLinkEvent(.peripheralLinkEnded(peripheralID: authPeripheral, runPeerBookkeeping: false))
+        await ble._test_drainAllPipelines()
+
+        let followUpAnnounce = try makeSignedDirectAnnounce(
+            signer: newSigner,
+            nickname: "carol",
+            timestamp: nowMs + 1
+        )
+        ble._test_ingestFrame(followUpAnnounce, link: .central(unauthCentral))
+        await ble._test_drainAllPipelines()
+
+        #expect(ble._test_linkBinding(.central(unauthCentral)) == newPeer)
+        #expect(ble.isPeerConnected(newPeer))
+        #expect(!ble._test_knownPeerIDs().contains(oldPeer))
+    }
+
+    @Test
+    func unauthenticatedRebindRefusedWhilePeerOwnsAuthenticatedCentral() async throws {
+        let ble = makeService(engineScheduler: BLEEngineManualScheduler())
+        let oldPeer = PeerID(str: "2233445566778899")
+        let authCentral = "central-owner-auth"
+        let unauthPeripheral = "peripheral-sibling-unauth"
+        let unauthCentral = "central-sibling-unauth"
+        ble._test_seedConnectedPeer(oldPeer, nickname: "alice")
+        ble._test_bindCentral(authCentral, to: oldPeer)
+        ble._test_markNoiseAuthenticatedCentral(authCentral, to: oldPeer)
+        ble._test_bindPeripheral(unauthPeripheral, to: oldPeer)
+        ble._test_bindCentral(unauthCentral, to: oldPeer)
+
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let signerA = makeNoiseService()
+        let peerA = PeerID(publicKey: signerA.getStaticPublicKeyData())
+        let announceA = try makeSignedDirectAnnounce(
+            signer: signerA,
+            nickname: "dave",
+            timestamp: nowMs
+        )
+        ble._test_ingestFrame(announceA, link: .peripheral(unauthPeripheral))
+        await ble._test_drainAllPipelines()
+
+        #expect(ble._test_linkBinding(.peripheral(unauthPeripheral)) == oldPeer)
+        #expect(ble._test_linkBinding(.central(authCentral)) == oldPeer)
+        #expect(ble._test_isNoiseAuthenticatedCentral(authCentral, for: oldPeer))
+        #expect(ble.isPeerConnected(oldPeer))
+        #expect(!ble.isPeerConnected(peerA))
+
+        let signerB = makeNoiseService()
+        let peerB = PeerID(publicKey: signerB.getStaticPublicKeyData())
+        let announceB = try makeSignedDirectAnnounce(
+            signer: signerB,
+            nickname: "erin",
+            timestamp: nowMs + 1
+        )
+        ble._test_ingestFrame(announceB, link: .central(unauthCentral))
+        await ble._test_drainAllPipelines()
+
+        #expect(ble._test_linkBinding(.central(unauthCentral)) == oldPeer)
+        #expect(ble._test_linkBinding(.central(authCentral)) == oldPeer)
+        #expect(ble._test_isNoiseAuthenticatedCentral(authCentral, for: oldPeer))
+        #expect(ble.isPeerConnected(oldPeer))
+        #expect(!ble.isPeerConnected(peerB))
+    }
+
+    @Test
+    func dualRoleRotationHealsWhenUnauthenticatedSiblingArrivesBeforeAuthenticatedLink() async throws {
+        let ble = makeService(engineScheduler: BLEEngineManualScheduler())
+        let oldPeer = PeerID(str: "33445566778899aa")
+        let authCentral = "central-rotation-auth"
+        let unauthPeripheral = "peripheral-rotation-unauth"
+        ble._test_seedConnectedPeer(oldPeer, nickname: "bob")
+        ble._test_bindCentral(authCentral, to: oldPeer)
+        ble._test_markNoiseAuthenticatedCentral(authCentral, to: oldPeer)
+        ble._test_bindPeripheral(unauthPeripheral, to: oldPeer)
+
+        let rotatedSigner = makeNoiseService()
+        let newPeer = PeerID(publicKey: rotatedSigner.getStaticPublicKeyData())
+        let rotatedAnnounce = try makeSignedDirectAnnounce(
+            signer: rotatedSigner,
+            nickname: "bob",
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000)
+        )
+
+        // First copy arrives on the unauthenticated sibling: must be refused
+        // without disrupting the Noise-authenticated link or retiring oldPeer.
+        ble._test_ingestFrame(rotatedAnnounce, link: .peripheral(unauthPeripheral))
+        await ble._test_drainAllPipelines()
+
+        #expect(ble._test_linkBinding(.peripheral(unauthPeripheral)) == oldPeer)
+        #expect(ble._test_linkBinding(.central(authCentral)) == oldPeer)
+        #expect(ble._test_isNoiseAuthenticatedCentral(authCentral, for: oldPeer))
+        #expect(ble.isPeerConnected(oldPeer))
+        #expect(!ble.isPeerConnected(newPeer))
+
+        // Duplicate copy of the exact same announce arrives on the
+        // Noise-authenticated link: heals the rotation immediately.
+        ble._test_ingestFrame(rotatedAnnounce, link: .central(authCentral))
+        await ble._test_drainAllPipelines()
+
+        #expect(ble._test_linkBinding(.central(authCentral)) == newPeer)
+        #expect(!ble._test_isNoiseAuthenticatedCentral(authCentral, for: oldPeer))
+        #expect(ble._test_linkBinding(.peripheral(unauthPeripheral)) == nil)
+        #expect(ble.isPeerConnected(newPeer))
+        #expect(!ble._test_knownPeerIDs().contains(oldPeer))
+    }
+
+    @Test
+    func dualRoleRotationHealsAfterIngressRecordExpiresWhileAnnounceRemainsDeduplicated() async throws {
+        let ble = makeService(engineScheduler: BLEEngineManualScheduler())
+        let oldPeer = PeerID(str: "33445566778899ab")
+        let authCentral = "central-rotation-aged-auth"
+        let unauthPeripheral = "peripheral-rotation-aged-unauth"
+        ble._test_seedConnectedPeer(oldPeer, nickname: "bob")
+        ble._test_bindCentral(authCentral, to: oldPeer)
+        ble._test_markNoiseAuthenticatedCentral(authCentral, to: oldPeer)
+        ble._test_bindPeripheral(unauthPeripheral, to: oldPeer)
+
+        let rotatedSigner = makeNoiseService()
+        let newPeer = PeerID(publicKey: rotatedSigner.getStaticPublicKeyData())
+        let rotatedAnnounce = try makeSignedDirectAnnounce(
+            signer: rotatedSigner,
+            nickname: "bob",
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000)
+        )
+
+        ble._test_ingestFrame(rotatedAnnounce, link: .peripheral(unauthPeripheral))
+        await ble._test_drainAllPipelines()
+
+        #expect(ble._test_linkBinding(.peripheral(unauthPeripheral)) == oldPeer)
+        #expect(ble._test_linkBinding(.central(authCentral)) == oldPeer)
+        #expect(ble.isPeerConnected(oldPeer))
+        #expect(!ble.isPeerConnected(newPeer))
+
+        // Simulate `ingressLinks` expiring (>3s) while `messageDeduplicator`
+        // (5m) and `verifiedDirectAnnounceOwners` (60s) still retain the announce.
+        ble._test_clearIngressLinks()
+
+        ble._test_ingestFrame(rotatedAnnounce, link: .central(authCentral))
+        await ble._test_drainAllPipelines()
+
+        #expect(ble._test_linkBinding(.central(authCentral)) == newPeer)
+        #expect(!ble._test_isNoiseAuthenticatedCentral(authCentral, for: oldPeer))
+        #expect(ble._test_linkBinding(.peripheral(unauthPeripheral)) == nil)
+        #expect(ble.isPeerConnected(newPeer))
+        #expect(!ble._test_knownPeerIDs().contains(oldPeer))
+    }
+
+    @Test
+    func authenticatedSingleLinkRotationSucceedsAndDuplicateCopyRespectsLiveIdentityContainment() async throws {
+        let ble = makeService(engineScheduler: BLEEngineManualScheduler())
+        let oldPeer = PeerID(str: "445566778899aabb")
+        let authLink = "central-single-auth"
+        ble._test_seedConnectedPeer(oldPeer, nickname: "alice")
+        ble._test_bindCentral(authLink, to: oldPeer)
+        ble._test_markNoiseAuthenticatedCentral(authLink, to: oldPeer)
+
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let rotatedSigner = makeNoiseService()
+        let newPeer = PeerID(publicKey: rotatedSigner.getStaticPublicKeyData())
+        let rotatedAnnounce = try makeSignedDirectAnnounce(
+            signer: rotatedSigner,
+            nickname: "alice",
+            timestamp: nowMs
+        )
+        ble._test_ingestFrame(rotatedAnnounce, link: .central(authLink))
+        await ble._test_drainAllPipelines()
+
+        #expect(ble._test_linkBinding(.central(authLink)) == newPeer)
+        #expect(!ble._test_isNoiseAuthenticatedCentral(authLink, for: oldPeer))
+        #expect(ble.isPeerConnected(newPeer))
+        #expect(!ble._test_knownPeerIDs().contains(oldPeer))
+
+        // Duplicate-copy rebind must still refuse stealing an identity that
+        // already owns a live link.
+        let otherPeer = PeerID(str: "5566778899aabbcc")
+        let otherLink = "central-other-live"
+        ble._test_seedConnectedPeer(otherPeer, nickname: "eve")
+        ble._test_bindCentral(otherLink, to: otherPeer)
+
+        ble._test_ingestFrame(rotatedAnnounce, link: .central(otherLink))
+        await ble._test_drainAllPipelines()
+
+        #expect(ble._test_linkBinding(.central(otherLink)) == otherPeer)
+        #expect(ble._test_linkBinding(.central(authLink)) == newPeer)
+        #expect(ble.isPeerConnected(otherPeer))
+        #expect(ble.isPeerConnected(newPeer))
+    }
+
+    @Test
+    func staleDuplicateAnnounceOfRetiredOrDepartedPeerCannotReverseRotationOrBindGhostLink() async throws {
+        let ble = makeService(engineScheduler: BLEEngineManualScheduler())
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+
+        // Part 1: Post-rotation stale duplicate announce must not reverse
+        // rotation, evict the new identity, or bind an unbound link to a ghost.
+        let oldSigner = makeNoiseService()
+        let oldPeer = PeerID(publicKey: oldSigner.getStaticPublicKeyData())
+        let authCentral = "central-stale-rot-auth"
+        let siblingCentral = "central-stale-rot-sibling"
+        let unboundCentral = "central-stale-rot-unbound"
+
+        let oldAnnounce = try makeSignedDirectAnnounce(
+            signer: oldSigner,
+            nickname: "bob",
+            timestamp: nowMs
+        )
+        ble._test_ingestFrame(oldAnnounce, link: .central(authCentral))
+        await ble._test_drainAllPipelines()
+        ble._test_markNoiseAuthenticatedCentral(authCentral, to: oldPeer)
+        ble._test_bindCentral(siblingCentral, to: oldPeer)
+
+        let newSigner = makeNoiseService()
+        let newPeer = PeerID(publicKey: newSigner.getStaticPublicKeyData())
+        let newAnnounce = try makeSignedDirectAnnounce(
+            signer: newSigner,
+            nickname: "bob",
+            timestamp: nowMs + 1
+        )
+        ble._test_ingestFrame(newAnnounce, link: .central(authCentral))
+        ble._test_ingestFrame(newAnnounce, link: .central(siblingCentral))
+        await ble._test_drainAllPipelines()
+
+        #expect(ble._test_linkBinding(.central(authCentral)) == newPeer)
+        #expect(ble._test_linkBinding(.central(siblingCentral)) == newPeer)
+        #expect(ble.isPeerConnected(newPeer))
+        #expect(!ble._test_knownPeerIDs().contains(oldPeer))
+
+        // Delayed copy within 3s ingress window, then again after ingress expiry (>3s).
+        ble._test_ingestFrame(oldAnnounce, link: .central(siblingCentral))
+        await ble._test_drainAllPipelines()
+        ble._test_clearIngressLinks()
+        ble._test_ingestFrame(oldAnnounce, link: .central(siblingCentral))
+        ble._test_ingestFrame(oldAnnounce, link: .central(unboundCentral))
+        await ble._test_drainAllPipelines()
+
+        #expect(ble._test_linkBinding(.central(authCentral)) == newPeer)
+        #expect(ble._test_linkBinding(.central(siblingCentral)) == newPeer)
+        #expect(ble._test_linkBinding(.central(unboundCentral)) == nil)
+        #expect(ble.isPeerConnected(newPeer))
+        #expect(!ble._test_knownPeerIDs().contains(oldPeer))
+
+        // Part 2: Post-leave duplicate announce must not evict an unrelated
+        // unauthenticated peer or bind an unbound link to the departed peer.
+        let departingSigner = makeNoiseService()
+        let departingPeer = PeerID(publicKey: departingSigner.getStaticPublicKeyData())
+        let departingLink = "central-departing-peer"
+        let departingAnnounce = try makeSignedDirectAnnounce(
+            signer: departingSigner,
+            nickname: "carol",
+            timestamp: nowMs + 2
+        )
+        ble._test_ingestFrame(departingAnnounce, link: .central(departingLink))
+        await ble._test_drainAllPipelines()
+        #expect(ble._test_linkBinding(.central(departingLink)) == departingPeer)
+
+        let unsignedLeave = makeLeavePacket(sender: departingPeer, marker: "bye")
+        let signedLeave = try #require(departingSigner.signPacket(unsignedLeave))
+        ble._test_ingestFrame(signedLeave, link: .central(departingLink))
+        ble.emitLinkEvent(.centralLinkEnded(centralUUID: departingLink))
+        await ble._test_drainAllPipelines()
+        #expect(!ble._test_knownPeerIDs().contains(departingPeer))
+
+        let livePeer = PeerID(str: "66778899aabbccdd")
+        let liveLink = "central-live-unauth"
+        ble._test_seedConnectedPeer(livePeer, nickname: "dave")
+        ble._test_bindCentral(liveLink, to: livePeer)
+
+        ble._test_ingestFrame(departingAnnounce, link: .central(liveLink))
+        await ble._test_drainAllPipelines()
+        ble._test_clearIngressLinks()
+        ble._test_ingestFrame(departingAnnounce, link: .central(liveLink))
+        ble._test_ingestFrame(departingAnnounce, link: .central(unboundCentral))
+        await ble._test_drainAllPipelines()
+
+        #expect(ble._test_linkBinding(.central(liveLink)) == livePeer)
+        #expect(ble._test_linkBinding(.central(unboundCentral)) == nil)
+        #expect(ble.isPeerConnected(livePeer))
+        #expect(!ble._test_knownPeerIDs().contains(departingPeer))
+
+        // Even if a relayed earlier announce re-inserts the departed peer into
+        // `peerRegistry` as disconnected, the pre-leave cached direct announce
+        // was purged on `handleLeave` and still cannot rebind or promote it.
+        let relayedEarlierAnnounce = try makeSignedDirectAnnounce(
+            signer: departingSigner,
+            nickname: "carol",
+            timestamp: nowMs - 5_000,
+            ttl: TransportConfig.messageTTLDefault - 1
+        )
+        ble._test_ingestFrame(relayedEarlierAnnounce, link: .central(liveLink))
+        await ble._test_drainAllPipelines()
+        #expect(ble._test_knownPeerIDs().contains(departingPeer))
+        #expect(!ble.isPeerConnected(departingPeer))
+
+        ble._test_ingestFrame(departingAnnounce, link: .central(liveLink))
+        await ble._test_drainAllPipelines()
+        ble._test_clearIngressLinks()
+        ble._test_ingestFrame(departingAnnounce, link: .central(liveLink))
+        ble._test_ingestFrame(departingAnnounce, link: .central(unboundCentral))
+        await ble._test_drainAllPipelines()
+
+        #expect(ble._test_linkBinding(.central(liveLink)) == livePeer)
+        #expect(ble._test_linkBinding(.central(unboundCentral)) == nil)
+        #expect(ble.isPeerConnected(livePeer))
+        #expect(!ble.isPeerConnected(departingPeer))
+    }
 }
 
 /// Thread-safe capture of packets leaving the service under test.
@@ -1865,6 +2263,32 @@ private func makeLeavePacket(sender: PeerID, marker: String) -> BitchatPacket {
         signature: nil,
         ttl: TransportConfig.messageTTLDefault
     )
+}
+
+private func makeSignedDirectAnnounce(
+    signer: NoiseEncryptionService,
+    nickname: String,
+    timestamp: UInt64,
+    ttl: UInt8 = TransportConfig.messageTTLDefault
+) throws -> BitchatPacket {
+    let announcement = AnnouncementPacket(
+        nickname: nickname,
+        noisePublicKey: signer.getStaticPublicKeyData(),
+        signingPublicKey: signer.getSigningPublicKeyData(),
+        directNeighbors: nil
+    )
+    let payload = try #require(announcement.encode(), "Failed to encode announcement")
+    let senderPeerID = PeerID(publicKey: announcement.noisePublicKey)
+    let unsigned = BitchatPacket(
+        type: MessageType.announce.rawValue,
+        senderID: Data(hexString: senderPeerID.id) ?? Data(),
+        recipientID: nil,
+        timestamp: timestamp,
+        payload: payload,
+        signature: nil,
+        ttl: ttl
+    )
+    return try #require(signer.signPacket(unsigned), "Failed to sign announce packet")
 }
 
 private final class PublicCaptureDelegate: TransportEventDelegate, @unchecked Sendable {
