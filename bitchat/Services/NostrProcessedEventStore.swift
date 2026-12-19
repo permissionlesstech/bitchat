@@ -8,6 +8,7 @@
 
 import BitLogger
 import Foundation
+import os
 
 /// Disk persistence for processed private-envelope event IDs. BitChat
 /// randomizes envelope timestamps, so DM subscriptions must look back
@@ -19,13 +20,17 @@ import Foundation
 /// Contents are event IDs already visible to every relay, so
 /// until-first-unlock file protection is the right at-rest posture — the
 /// file must also load during a locked-background restoration relaunch.
-/// Wiped on panic via the dedup service's clear paths.
+/// Persistence is suppressed and any on-disk file is scrubbed in Stealth
+/// Mode or when private history is set to RAM-only. Wiped on panic via
+/// the dedup service's clear paths.
 final class NostrProcessedEventStore: @unchecked Sendable {
     private enum LoadResult {
         case loaded([String])
         case transientError
     }
 
+    private let defaults: UserDefaults
+    let notificationCenter: NotificationCenter
     private let fileStore: AppSupportFileStore
     private let saveEventIDs: (([String]) throws -> Void)?
     private let readData: (URL) throws -> Data
@@ -42,12 +47,23 @@ final class NostrProcessedEventStore: @unchecked Sendable {
     /// and how many total lines have been written so compaction runs only at `2 * cap`.
     private var isAppendLogOnDisk = false
     private var onDiskLineCount = 0
+    private var fileScrubPending = false
+    private var lastPersistenceEnabled = true
+    private var observers: [NSObjectProtocol] = []
+    private let ramOnlyEpoch = OSAllocatedUnfairLock(initialState: UInt64(0))
+
+    var isPersistenceEnabled: Bool { PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) }
+    var currentRamOnlyEpoch: UInt64 { ramOnlyEpoch.withLock { $0 } }
 
     init(
         fileURL: URL? = nil,
         saveEventIDs: (([String]) throws -> Void)? = nil,
-        readData: @escaping (URL) throws -> Data = { try Data(contentsOf: $0) }
+        readData: @escaping (URL) throws -> Data = { try Data(contentsOf: $0) },
+        defaults: UserDefaults = .standard,
+        notificationCenter: NotificationCenter = .default
     ) {
+        self.defaults = defaults
+        self.notificationCenter = notificationCenter
         self.fileStore = AppSupportFileStore(
             fileURL: fileURL,
             subdirectory: "nostr",
@@ -56,6 +72,33 @@ final class NostrProcessedEventStore: @unchecked Sendable {
         )
         self.saveEventIDs = saveEventIDs
         self.readData = readData
+        ioQueue.suspend()
+        observers = [
+            notificationCenter.addObserver(forName: PrivacyModeSettings.didChangeNotification, object: nil, queue: nil) { [weak self] _ in
+                guard let self else { return }
+                let persistenceEnabled = self.isPersistenceEnabled
+                if !persistenceEnabled {
+                    self.ramOnlyEpoch.withLock { $0 &+= 1 }
+                }
+                self.ioQueue.async { self.handlePrivacyModeChangedLocked(persistenceEnabled: persistenceEnabled) }
+            },
+            notificationCenter.addObserver(forName: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil, queue: nil) { [weak self] _ in
+                guard let self else { return }
+                self.ioQueue.async { self.handleProtectedDataAvailableLocked() }
+            }
+        ]
+        let initialPersistenceEnabled = PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+        self.lastPersistenceEnabled = initialPersistenceEnabled
+        if !initialPersistenceEnabled {
+            ioQueue.async { [self] in scrubForRamOnlyModeLocked() }
+        }
+        ioQueue.resume()
+    }
+
+    deinit {
+        for observer in observers {
+            notificationCenter.removeObserver(observer)
+        }
     }
 
     struct AsyncLoadResult: Sendable {
@@ -92,9 +135,18 @@ final class NostrProcessedEventStore: @unchecked Sendable {
     /// the front past `cap`. Append-merge (not snapshot-overwrite) so the
     /// in-memory cache being cleared transiently (channel switches) can
     /// never shrink the on-disk record.
-    func append(_ newIDs: [String], cap: Int) {
+    func append(_ newIDs: [String], cap: Int, expectedRamOnlyEpoch: UInt64? = nil) {
         guard !newIDs.isEmpty, cap > 0 else { return }
         ioQueue.async { [self] in
+            if let expectedRamOnlyEpoch, currentRamOnlyEpoch != expectedRamOnlyEpoch {
+                if !isPersistenceEnabled { handleRamOnlyModeLocked() }
+                return
+            }
+            guard isPersistenceEnabled else {
+                handleRamOnlyModeLocked()
+                return
+            }
+            lastPersistenceEnabled = true
             switch loadBaseLocked() {
             case .transientError:
                 // Never overwrite an unreadable durable file with an empty
@@ -106,15 +158,95 @@ final class NostrProcessedEventStore: @unchecked Sendable {
         }
     }
 
+    func scrubIfPersistenceDisabled() {
+        ioQueue.async { [self] in
+            guard !isPersistenceEnabled else { return }
+            handleRamOnlyModeLocked()
+        }
+    }
+
     func wipe() {
         ioQueue.sync {
-            cachedIDs = []
-            cachedKnown.removeAll()
-            isAppendLogOnDisk = false
-            onDiskLineCount = 0
-            clearDeferredLocked()
-            fileStore.removeIgnoringErrors()
+            lastPersistenceEnabled = isPersistenceEnabled
+            resetInMemoryStateLocked()
+            removeDurableFileLocked()
         }
+    }
+
+    private func resetInMemoryStateLocked() {
+        cachedIDs = []
+        cachedKnown.removeAll()
+        isAppendLogOnDisk = false
+        onDiskLineCount = 0
+        clearDeferredLocked()
+    }
+
+    private func scrubForRamOnlyModeLocked() {
+        lastPersistenceEnabled = false
+        resetInMemoryStateLocked()
+        removeDurableFileLocked()
+    }
+
+    private func handleRamOnlyModeLocked() {
+        if lastPersistenceEnabled || cachedIDs?.isEmpty != true || !deferredIDs.isEmpty || isAppendLogOnDisk {
+            scrubForRamOnlyModeLocked()
+        } else if fileScrubPending {
+            removeDurableFileLocked()
+        }
+    }
+
+    private func handlePrivacyModeChangedLocked(persistenceEnabled: Bool) {
+        guard persistenceEnabled, isPersistenceEnabled else {
+            scrubForRamOnlyModeLocked()
+            return
+        }
+        lastPersistenceEnabled = true
+        retryPendingWorkLocked(flushCleanDeferred: false)
+    }
+
+    private func handleProtectedDataAvailableLocked() {
+        guard isPersistenceEnabled else {
+            if fileScrubPending { removeDurableFileLocked() }
+            return
+        }
+        retryPendingWorkLocked(flushCleanDeferred: true)
+    }
+
+    private func retryPendingWorkLocked(flushCleanDeferred: Bool) {
+        if fileScrubPending {
+            if !deferredIDs.isEmpty {
+                _ = loadAndFlushOutcomeLocked()
+            } else if (cachedIDs ?? []).isEmpty {
+                removeDurableFileLocked()
+            }
+        } else if flushCleanDeferred, !deferredIDs.isEmpty {
+            _ = loadAndFlushOutcomeLocked()
+        }
+    }
+
+    private func removeDurableFileLocked() {
+        guard let fileURL = fileStore.fileURL else {
+            fileScrubPending = false
+            return
+        }
+        fileStore.drainPendingWrites()
+        do {
+            try FileManager.default.removeItem(at: fileURL)
+            fileScrubPending = false
+        } catch {
+            let isMissing = Self.isMissingFileOnRemove(error)
+            fileScrubPending = !isMissing
+            if !isMissing {
+                SecureLogger.warning("Failed to scrub processed Nostr events: \(error)", category: .nostr)
+            }
+        }
+    }
+
+    private static func isMissingFileOnRemove(_ error: Error) -> Bool {
+        if AppSupportFileStore.isMissingFileError(error) { return true }
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileNoSuchFileError { return true }
+        return (nsError.userInfo[NSUnderlyingErrorKey] as? Error).map(isMissingFileOnRemove) ?? false
     }
 
     private func clearDeferredLocked() {
@@ -133,6 +265,11 @@ final class NostrProcessedEventStore: @unchecked Sendable {
     }
 
     private func loadAndFlushOutcomeLocked() -> AsyncLoadResult {
+        guard isPersistenceEnabled else {
+            scrubForRamOnlyModeLocked()
+            return AsyncLoadResult(eventIDs: [], didFailTransiently: false)
+        }
+        lastPersistenceEnabled = true
         switch loadBaseLocked() {
         case .loaded(let ids):
             guard !deferredIDs.isEmpty else {
@@ -188,6 +325,10 @@ final class NostrProcessedEventStore: @unchecked Sendable {
     }
 
     private func loadBaseLocked() -> LoadResult {
+        if fileScrubPending {
+            if (cachedIDs ?? []).isEmpty { removeDurableFileLocked() }
+            return .loaded(cachedIDs ?? [])
+        }
         if let cachedIDs {
             return .loaded(cachedIDs)
         }
@@ -255,10 +396,12 @@ final class NostrProcessedEventStore: @unchecked Sendable {
         do {
             if let saveEventIDs {
                 try saveEventIDs(eventIDs)
+                fileScrubPending = false
                 return true
             }
             guard let fileURL = fileStore.fileURL else { return true }
             let canAppendOnly = isAppendLogOnDisk
+                && !fileScrubPending
                 && !newlyAdded.isEmpty
                 && (onDiskLineCount + newlyAdded.count) <= max(cap * 2, cap + 64)
                 && newlyAdded.allSatisfy({ !$0.contains("\n") && !$0.contains("\r") })
@@ -285,11 +428,14 @@ final class NostrProcessedEventStore: @unchecked Sendable {
                 try fileStore.writeRaw(payload)
                 isAppendLogOnDisk = true
                 onDiskLineCount = eventIDs.count
+                fileScrubPending = false
                 return true
             }
-            try fileStore.saveJSON(eventIDs, isEmpty: false)
+            let encoded = try JSONEncoder().encode(eventIDs)
+            try fileStore.writeRaw(encoded)
             isAppendLogOnDisk = false
             onDiskLineCount = eventIDs.count
+            fileScrubPending = false
             return true
         } catch {
             SecureLogger.error("Failed to persist processed Nostr events: \(error)", category: .nostr)
