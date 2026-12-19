@@ -126,6 +126,26 @@ extension BLEService {
         return hasOtherAuthenticatedLink(for: boundPeerID, excluding: link)
     }
 
+    /// Returns whether `packet` is a direct rotation candidate arriving on a
+    /// Noise-authenticated link for a different, currently unbound peer ID
+    /// that has not already passed direct-announce verification in this window.
+    /// Engine-confined.
+    func isAuthenticatedLinkRotationAnnounce(
+        _ packet: BitchatPacket,
+        messageID: String,
+        link: BLEIngressLinkID,
+        claimedSenderID: PeerID
+    ) -> Bool {
+        guard let boundPeerID = linkBindings.boundPeer(for: link),
+              boundPeerID != claimedSenderID,
+              BLEIngressLinkRegistry.isDirectAnnounce(packet, directAnnounceTTL: messageTTL),
+              linkAuth.isAuthenticated(link, for: boundPeerID),
+              verifiedDirectAnnounceOwners.value(for: messageID, now: Date()) != claimedSenderID else {
+            return false
+        }
+        return linkBindings.links(to: claimedSenderID).isEmpty
+    }
+
     /// Binds a previously unbound link only after the direct announce it
     /// carried passed full signature and trust-policy verification. Refuses to
     /// overwrite `preferredPeripheral` when `peerID` already owns a different
@@ -168,7 +188,7 @@ extension BLEService {
     /// half-applied rotation. Only the physical connection cancels hop to
     /// bleQueue.
     func rebindLinkAfterVerifiedDirectAnnounce(_ packet: BitchatPacket, to peerID: PeerID) {
-        guard let link = ingressLinks.link(for: packet) else { return }
+        guard let link = activePacketIngressLink ?? ingressLinks.link(for: packet) else { return }
         let linkUUID: String
         let previousPeerID: PeerID?
         switch link {
@@ -381,7 +401,7 @@ extension BLEService {
     /// retirement per peer per cooldown window, and the peer keeps a live
     /// link either way.
     func retireRedundantPeripheralLinks(_ packet: BitchatPacket, to peerID: PeerID) {
-        let ingressLink = ingressLinks.link(for: packet)
+        let ingressLink = activePacketIngressLink ?? ingressLinks.link(for: packet)
         var ingressPeripheralUUID: String?
         if case .peripheral(let uuid) = ingressLink {
             ingressPeripheralUUID = uuid
@@ -552,7 +572,7 @@ extension BLEService {
                 // connected. See the caller in BLEAnnounceHandler for why the
                 // residual forged-presence window this leaves is accepted.
                 guard let self else { return false }
-                guard let link = self.ingressLinks.link(for: packet) else { return false }
+                guard let link = self.activePacketIngressLink ?? self.ingressLinks.link(for: packet) else { return false }
                 guard let boundPeerID = self.linkBindings.boundPeer(for: link) else { return false }
                 return boundPeerID != peerID
             },

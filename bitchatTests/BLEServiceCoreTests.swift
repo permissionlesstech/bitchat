@@ -2042,6 +2042,217 @@ struct BLEServiceCoreTests {
         #expect(decide(ingress: "p2", preferred: "p1", links: [link("p1", connectedAt: t0), link("p2", connectedAt: t1)], auth: []) == .retireOthers(keeping: "p2", repairPreferredIfCooldownActive: false))
         #expect(decide(ingress: "p1", preferred: "p1", links: [link("p1", connectedAt: t0)], auth: []) == .none)
     }
+
+    @Test
+    func authenticatedRotationStillCompletesAfterRelayedCopyWithinIngressWindow() async throws {
+        let scheduler = BLEEngineManualScheduler()
+        let ble = makeService(engineScheduler: scheduler)
+        let authLink = "central-auth-relay-race"
+        let dupLink = "central-dup-relay-race"
+        let relayLink = "central-relay-intervening"
+        let relayPeer = PeerID(str: "aabbccdd11223344")
+        let (_, peer1) = try makeEstablishedPeer(
+            on: ble, nickname: "alice",
+            authenticatedCentral: authLink, unauthenticatedDuplicateCentral: dupLink
+        )
+        ble._test_seedConnectedPeer(relayPeer, nickname: "relay")
+        ble._test_bindCentral(relayLink, to: relayPeer)
+
+        let rotatedSigner = makeNoiseService()
+        let (peer2, rotationAnnounce) = try makeSignedAnnounce(signer: rotatedSigner, nickname: "alice-v2")
+        var relayedCopy = rotationAnnounce
+        relayedCopy.ttl = TransportConfig.messageTTLDefault - 1
+        let messageID = BLEIngressLinkRegistry.messageID(for: rotationAnnounce)
+        #expect(BLEIngressLinkRegistry.messageID(for: relayedCopy) == messageID)
+
+        // 1. Unauthenticated duplicate arrives first and is refused without poisoning dedup.
+        ble._test_ingestFrame(rotationAnnounce, link: .central(dupLink))
+        await ble._test_drainAllPipelines()
+        #expect(ble._test_centralBinding(dupLink) == peer1)
+
+        // 2. Relayed copy arrives next and populates both ingressLinks (relayLink) and dedup.
+        let outbound = OutboundPacketTap()
+        ble._test_onOutboundPacket = outbound.record
+        ble._test_ingestFrame(relayedCopy, link: .central(relayLink))
+        await ble._test_drainAllPipelines()
+        #expect(ble.onEngine { ble.ingressLinks.record(forMessageID: messageID)?.link == .central(relayLink) })
+        #expect(ble.messageDeduplicator.contains(messageID))
+        #expect(ble.isPeerConnected(peer1))
+        #expect(!ble.isPeerConnected(peer2))
+        let pendingBeforeAuth = scheduler.pendingCount
+
+        // 3. Delayed direct copy on the authenticated link still rotates authLink
+        //    (never mistaking relayLink for authLink) and does not re-relay.
+        ble._test_ingestFrame(rotationAnnounce, link: .central(authLink))
+        await ble._test_drainAllPipelines()
+        #expect(ble._test_centralBinding(authLink) == peer2)
+        #expect(ble.isPeerConnected(peer2))
+        #expect(ble._test_centralBinding(dupLink) == nil)
+        #expect(ble._test_centralBinding(relayLink) == relayPeer)
+        #expect(!ble._test_knownPeerIDs().contains(peer1))
+        #expect(!ble._test_isNoiseAuthenticatedCentral(authLink, for: peer1))
+        #expect(scheduler.pendingCount == pendingBeforeAuth)
+        #expect(!outbound.snapshot().contains {
+            $0.type == MessageType.announce.rawValue && $0.senderID == peer2.routingData
+        })
+    }
+
+    @Test
+    func authenticatedRotationStillCompletesWhenOnlyDedupRetainsRelayedMessageID() async throws {
+        let ble = makeService()
+        let authLink = "central-auth-dedup-only"
+        let dupLink = "central-dup-dedup-only"
+        let relayLink = "central-relay-dedup-only"
+        let relayPeer = PeerID(str: "aabbccdd55667788")
+        let (_, peer1) = try makeEstablishedPeer(
+            on: ble, nickname: "alice",
+            authenticatedCentral: authLink, unauthenticatedDuplicateCentral: dupLink
+        )
+        ble._test_seedConnectedPeer(relayPeer, nickname: "relay")
+        ble._test_bindCentral(relayLink, to: relayPeer)
+
+        let rotatedSigner = makeNoiseService()
+        let (peer2, rotationAnnounce) = try makeSignedAnnounce(signer: rotatedSigner, nickname: "alice-v2")
+        var relayedCopy = rotationAnnounce
+        relayedCopy.ttl = TransportConfig.messageTTLDefault - 1
+        let messageID = BLEIngressLinkRegistry.messageID(for: rotationAnnounce)
+
+        ble._test_ingestFrame(rotationAnnounce, link: .central(dupLink))
+        ble._test_ingestFrame(relayedCopy, link: .central(relayLink))
+        await ble._test_drainAllPipelines()
+        #expect(ble.messageDeduplicator.contains(messageID))
+
+        // Simulate ingressLinks expiring at 3s while messageDeduplicator (300s) retains messageID.
+        ble.onEngine { ble.ingressLinks.removeAll() }
+        ble._test_ingestFrame(rotationAnnounce, link: .central(authLink))
+        await ble._test_drainAllPipelines()
+        #expect(ble._test_centralBinding(authLink) == peer2)
+        #expect(ble.isPeerConnected(peer2))
+        #expect(ble._test_centralBinding(dupLink) == nil)
+        #expect(ble._test_centralBinding(relayLink) == relayPeer)
+        #expect(!ble._test_knownPeerIDs().contains(peer1))
+    }
+
+    @Test
+    func forgedDirectCopySharingRelayedMessageIDCannotRotateAuthenticatedLink() async throws {
+        let ble = makeService()
+        let authLink = "central-auth-forged-dup"
+        let relayLink = "central-relay-forged-dup"
+        let relayPeer = PeerID(str: "aabbccdd9900aabb")
+        let (_, peer1) = try makeEstablishedPeer(
+            on: ble, nickname: "alice", authenticatedCentral: authLink
+        )
+        ble._test_seedConnectedPeer(relayPeer, nickname: "relay")
+        ble._test_bindCentral(relayLink, to: relayPeer)
+
+        let rotatedSigner = makeNoiseService()
+        let (peer2, rotationAnnounce) = try makeSignedAnnounce(signer: rotatedSigner, nickname: "alice-v2")
+        var relayedCopy = rotationAnnounce
+        relayedCopy.ttl = TransportConfig.messageTTLDefault - 1
+        ble._test_ingestFrame(relayedCopy, link: .central(relayLink))
+        await ble._test_drainAllPipelines()
+
+        // Signature is excluded from messageID; tampering must still fail verification.
+        var forged = rotationAnnounce
+        var badSig = try #require(forged.signature)
+        badSig[0] ^= 0xFF
+        forged.signature = badSig
+        #expect(BLEIngressLinkRegistry.messageID(for: forged) == BLEIngressLinkRegistry.messageID(for: rotationAnnounce))
+
+        ble._test_ingestFrame(forged, link: .central(authLink))
+        await ble._test_drainAllPipelines()
+        #expect(ble._test_centralBinding(authLink) == peer1)
+        #expect(ble._test_isNoiseAuthenticatedCentral(authLink, for: peer1))
+        #expect(ble.isPeerConnected(peer1))
+        #expect(!ble.isPeerConnected(peer2))
+
+        // Positive control: the genuinely signed copy still completes rotation afterward.
+        ble._test_ingestFrame(rotationAnnounce, link: .central(authLink))
+        await ble._test_drainAllPipelines()
+        #expect(ble._test_centralBinding(authLink) == peer2)
+        #expect(ble.isPeerConnected(peer2))
+        #expect(!ble._test_knownPeerIDs().contains(peer1))
+    }
+
+    @Test
+    func externalMeshPacketCannotBorrowAuthenticatedBLELinkOnDuplicateRotation() async throws {
+        let ble = makeService()
+        let authLink = "central-auth-lora-spoof"
+        let (_, peer1) = try makeEstablishedPeer(
+            on: ble, nickname: "alice", authenticatedCentral: authLink
+        )
+        let externalSigner = makeNoiseService()
+        let (peerX, externalDirect) = try makeSignedAnnounce(signer: externalSigner, nickname: "lora-peer")
+        var relayedByPeer1 = externalDirect
+        relayedByPeer1.ttl = TransportConfig.messageTTLDefault - 1
+        let messageID = BLEIngressLinkRegistry.messageID(for: externalDirect)
+
+        // authLink relays peerX's announce, so ingressLinks maps messageID -> authLink.
+        ble._test_ingestFrame(relayedByPeer1, link: .central(authLink))
+        await ble._test_drainAllPipelines()
+        #expect(ble.onEngine { ble.ingressLinks.record(forMessageID: messageID)?.link == .central(authLink) })
+        #expect(ble.messageDeduplicator.contains(messageID))
+
+        // An external packet (ingressLink == nil) with direct TTL must never borrow authLink.
+        ble.injectExternalMeshPacket(externalDirect)
+        await ble._test_drainAllPipelines()
+        #expect(ble._test_centralBinding(authLink) == peer1)
+        #expect(ble._test_isNoiseAuthenticatedCentral(authLink, for: peer1))
+        #expect(ble.isPeerConnected(peer1))
+        #expect(!ble.isPeerConnected(peerX))
+    }
+
+    @Test
+    func authenticatedDuplicateRotationDuringCooldownDoesNotReenterAnnounceHandler() async throws {
+        final class PeerConnectedCounter: TransportEventDelegate, @unchecked Sendable {
+            private let lock = NSLock()
+            private var peers: [PeerID] = []
+            @MainActor func didReceiveTransportEvent(_ event: TransportEvent) {
+                guard case .peerConnected(let peerID) = event else { return }
+                lock.withLock { peers.append(peerID) }
+            }
+            func count(for peerID: PeerID) -> Int {
+                lock.withLock { peers.filter { $0 == peerID }.count }
+            }
+        }
+
+        let ble = makeService()
+        let counter = PeerConnectedCounter()
+        ble.eventDelegate = counter
+        let authLink = "central-auth-cooldown-dup"
+        let (_, peer0) = try makeEstablishedPeer(
+            on: ble, nickname: "alice-0", authenticatedCentral: authLink
+        )
+        let signer1 = makeNoiseService()
+        let (peer1, rotateTo1) = try makeSignedAnnounce(signer: signer1, nickname: "alice-1")
+        ble._test_ingestFrame(rotateTo1, link: .central(authLink))
+        await ble._test_drainAllPipelines()
+        #expect(ble._test_centralBinding(authLink) == peer1)
+        #expect(!ble._test_knownPeerIDs().contains(peer0))
+        ble._test_markNoiseAuthenticatedCentral(authLink, to: peer1)
+
+        // First direct copy of peer2 verifies, records verifiedDirectAnnounceOwners, and hits cooldown.
+        let signer2 = makeNoiseService()
+        let (peer2, rotateTo2) = try makeSignedAnnounce(signer: signer2, nickname: "alice-2")
+        let messageID = BLEIngressLinkRegistry.messageID(for: rotateTo2)
+        ble._test_ingestFrame(rotateTo2, link: .central(authLink))
+        await ble._test_drainAllPipelines()
+        #expect(ble._test_centralBinding(authLink) == peer1)
+        #expect(ble._test_isNoiseAuthenticatedCentral(authLink, for: peer1))
+        #expect(ble.onEngine {
+            !ble.isAuthenticatedLinkRotationAnnounce(
+                rotateTo2, messageID: messageID, link: .central(authLink), claimedSenderID: peer2
+            )
+        })
+
+        // Duplicate copy of the same messageID during cooldown must not re-enter handleAnnounce.
+        let connectedBefore = counter.count(for: peer2)
+        ble._test_ingestFrame(rotateTo2, link: .central(authLink))
+        await ble._test_drainAllPipelines()
+        #expect(counter.count(for: peer2) == connectedBefore)
+        #expect(ble._test_centralBinding(authLink) == peer1)
+        #expect(ble._test_isNoiseAuthenticatedCentral(authLink, for: peer1))
+    }
 }
 
 /// Thread-safe capture of packets leaving the service under test.

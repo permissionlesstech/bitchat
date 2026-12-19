@@ -932,6 +932,14 @@ extension BLEService {
                BLEReceivePipeline.shouldCancelScheduledRelayForDuplicate(connectedPeerCount: peerRegistry.connectedCount) {
                 scheduledRelays.cancel(messageID: messageID)
             }
+            if isAuthenticatedLinkRotationAnnounce(
+                packet, messageID: messageID, link: link, claimedSenderID: claimedSenderID
+            ) {
+                handleReceivedPacket(
+                    packet, from: context.receivedFromPeerID,
+                    precomputedMessageID: messageID, boundPeerID: linkBoundPeerID, ingressLink: link
+                )
+            }
             return
         }
 
@@ -1051,7 +1059,17 @@ extension BLEService {
             context: context,
             messageID: messageID,
             isBroadcast: BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID)
-        ) { return }
+        ) {
+            // Require explicit BLE ingressLink so injected external packets
+            // (ingressLink == nil) can never borrow a prior BLE link from ingressLinks.
+            if let ingressLink,
+               isAuthenticatedLinkRotationAnnounce(
+                   packet, messageID: messageID, link: ingressLink, claimedSenderID: senderID
+               ) {
+                _ = handleAnnounce(packet, from: senderID)
+            }
+            return
+        }
         
         // Update peer info without verbose logging - update the peer we received from, not the original sender
         updatePeerLastSeen(peerID)
