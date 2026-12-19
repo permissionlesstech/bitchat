@@ -766,6 +766,9 @@ extension BLEService {
         case let .centralLinkEnded(centralUUID):
             linkAuth.retireLink(.central(centralUUID))
             guard let peerID = linkBindings.centralRemoved(centralUUID) else { return }
+            if !hasAuthenticatedCentral(for: peerID) {
+                linkBindings.clearSuppressedDuplicateCentrals(for: peerID)
+            }
             // Only the peer's last link disconnecting counts.
             let hasRemainingLink = !linkBindings.links(to: peerID).isEmpty
             SecureLogger.info(

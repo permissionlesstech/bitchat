@@ -122,6 +122,7 @@ extension BLEService {
             )
         case .central(let centralUUID):
             guard !hasOtherAuthenticatedSameRoleLink(for: link, peerID: peerID) else {
+                linkBindings.suppressDuplicateCentral(centralUUID, for: peerID)
                 SecureLogger.warning(
                     "🚫 Refusing unbound central bind to \(peerID.id.prefix(8))…: peer already owns a Noise-authenticated central link",
                     category: .security
@@ -303,6 +304,7 @@ extension BLEService {
                 _ = linkBindings.centralRemoved(centralUUID)
             }
         }
+        linkBindings.clearSuppressedDuplicateCentrals(for: peerID)
     }
 
     /// After a restore relaunch the same phone can reappear under a fresh
@@ -422,6 +424,7 @@ extension BLEService {
     /// retention window.
     func retireRotatedPeer(_ peerID: PeerID) {
         removeVerifiedDirectAnnounceOwners(for: peerID)
+        linkBindings.clearSuppressedDuplicateCentrals(for: peerID)
         let removed = peerRegistry.mutate { $0.remove(peerID) != nil }
         guard removed else { return }
         gossipSyncManager?.removeAnnouncementForPeer(peerID)

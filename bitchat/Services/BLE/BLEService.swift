@@ -707,6 +707,7 @@ final class BLEService: NSObject, @unchecked Sendable {
             ingressLinks.removeAll()
             verifiedDirectAnnounceOwners.removeAll()
             linkAuth.removeAll()
+            linkBindings.clearSuppressedDuplicateCentrals()
             privateMediaSessions.panicReset()
             lastPrekeyBundleSentAt = nil
             noiseService.clearEphemeralStateForPanic()
@@ -764,6 +765,7 @@ final class BLEService: NSObject, @unchecked Sendable {
             // rebind/retirement cooldowns deliberately survive (see
             // BLELinkAuthState.removeAll).
             linkAuth.removeAll()
+            linkBindings.clearSuppressedDuplicateCentrals()
             // The new identity owes no announce-throttle debt: without this,
             // a panic within the forced minimum interval of the last
             // announce swallows the rotation announce and the new identity

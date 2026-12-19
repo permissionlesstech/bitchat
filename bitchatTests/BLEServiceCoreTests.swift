@@ -2093,6 +2093,341 @@ struct BLEServiceCoreTests {
         #expect(ble.isPeerConnected(livePeer))
         #expect(!ble.isPeerConnected(departingPeer))
     }
+
+    private func makeSuppressedDuplicateCentralFixture() async throws -> (
+        ble: BLEService,
+        peerSigner: NoiseEncryptionService,
+        peerID: PeerID,
+        authCentral: String,
+        duplicateCentral: String,
+        nowMs: UInt64
+    ) {
+        let ble = makeService(engineScheduler: BLEEngineManualScheduler())
+        let peerSigner = makeNoiseService()
+        let peerID = PeerID(publicKey: peerSigner.getStaticPublicKeyData())
+        let authCentral = "central-auth-primary"
+        let duplicateCentral = "central-dup-rejected"
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+
+        ble._test_seedConnectedPeer(peerID, nickname: "alice")
+        ble._test_bindCentral(authCentral, to: peerID)
+        ble._test_markNoiseAuthenticatedCentral(authCentral, to: peerID)
+
+        let directAnnounce = try makeSignedDirectAnnounce(
+            signer: peerSigner,
+            nickname: "alice",
+            timestamp: nowMs
+        )
+        ble._test_ingestFrame(directAnnounce, link: .central(duplicateCentral))
+        await ble._test_drainAllPipelines()
+
+        #expect(ble._test_linkBinding(.central(authCentral)) == peerID)
+        #expect(ble._test_isNoiseAuthenticatedCentral(authCentral, for: peerID))
+        #expect(ble._test_linkBinding(.central(duplicateCentral)) == nil)
+        #expect(ble._test_suppressedDuplicateCentralPeers() == [duplicateCentral: peerID])
+        return (ble, peerSigner, peerID, authCentral, duplicateCentral, nowMs)
+    }
+
+    @Test
+    func rejectedDuplicateCentralIsExcludedFromOrdinaryFanoutAndFragmentSizingButReceivesDirectAnnounce() async throws {
+        let fixture = try await makeSuppressedDuplicateCentralFixture()
+        let centralIDs = [fixture.authCentral, fixture.duplicateCentral]
+        let liveCentralIDs = Set(centralIDs)
+        let centralBindings = fixture.ble._test_centralPeerBindings()
+        let senderData = Data(hexString: fixture.ble.myPeerID.id) ?? Data()
+
+        let ordinaryTypes: [MessageType] = [.voiceFrame, .message, .nostrCarrier, .fragment]
+        for type in ordinaryTypes {
+            let packet = BitchatPacket(
+                type: type.rawValue,
+                senderID: senderData,
+                recipientID: nil,
+                timestamp: fixture.nowMs,
+                payload: Data(repeating: 0x42, count: 16),
+                signature: nil,
+                ttl: TransportConfig.messageTTLDefault
+            )
+            let excluded = fixture.ble._test_suppressedDuplicateCentralLinks(
+                for: packet,
+                dataCount: 100,
+                centralIDs: centralIDs,
+                centralNotifyLimits: [200, 64]
+            )
+            #expect(excluded == [.central(fixture.duplicateCentral)])
+
+            let plan = BLEOutboundLinkPlanner.plan(
+                packet: packet,
+                dataCount: 100,
+                peripheralIDs: [],
+                peripheralWriteLimits: [],
+                centralIDs: centralIDs,
+                centralNotifyLimits: [200, 64],
+                ingressRecord: nil,
+                excludedLinks: excluded,
+                centralPeerBindings: centralBindings,
+                directedOnlyPeer: nil
+            )
+            #expect(plan.selectedLinks.centralIDs == Set([fixture.authCentral]))
+            #expect(plan.fragmentChunkSize == nil)
+        }
+
+        // Relayed and RSR announces stay in ordinary fanout and exclude the duplicate.
+        let relayedAnnounce = BitchatPacket(
+            type: MessageType.announce.rawValue,
+            senderID: senderData,
+            recipientID: nil,
+            timestamp: fixture.nowMs,
+            payload: Data([0x01]),
+            signature: nil,
+            ttl: TransportConfig.messageTTLDefault - 1
+        )
+        #expect(
+            fixture.ble._test_suppressedDuplicateCentralLinks(
+                for: relayedAnnounce,
+                dataCount: 64,
+                centralIDs: centralIDs,
+                centralNotifyLimits: [200, 200]
+            ) == [.central(fixture.duplicateCentral)]
+        )
+
+        var rsrAnnounce = relayedAnnounce
+        rsrAnnounce.ttl = TransportConfig.messageTTLDefault
+        rsrAnnounce.isRSR = true
+        #expect(
+            fixture.ble._test_suppressedDuplicateCentralLinks(
+                for: rsrAnnounce,
+                dataCount: 64,
+                centralIDs: centralIDs,
+                centralNotifyLimits: [200, 200]
+            ) == [.central(fixture.duplicateCentral)]
+        )
+
+        // Direct announces bypass suppression when they fit without fragmenting,
+        // and exclude a lower-MTU duplicate so it cannot trigger announce fragmentation.
+        let directAnnounce = BitchatPacket(
+            type: MessageType.announce.rawValue,
+            senderID: senderData,
+            recipientID: nil,
+            timestamp: fixture.nowMs,
+            payload: Data([0x01]),
+            signature: nil,
+            ttl: TransportConfig.messageTTLDefault
+        )
+        let fittingExcluded = fixture.ble._test_suppressedDuplicateCentralLinks(
+            for: directAnnounce,
+            dataCount: 190,
+            centralIDs: centralIDs,
+            centralNotifyLimits: [244, 200]
+        )
+        #expect(fittingExcluded.isEmpty)
+        let directPlan = BLEOutboundLinkPlanner.plan(
+            packet: directAnnounce,
+            dataCount: 190,
+            peripheralIDs: [],
+            peripheralWriteLimits: [],
+            centralIDs: centralIDs,
+            centralNotifyLimits: [244, 200],
+            ingressRecord: nil,
+            excludedLinks: fittingExcluded,
+            centralPeerBindings: centralBindings,
+            directedOnlyPeer: nil
+        )
+        #expect(directPlan.selectedLinks.centralIDs == liveCentralIDs)
+        #expect(directPlan.fragmentChunkSize == nil)
+
+        let undersizedExcluded = fixture.ble._test_suppressedDuplicateCentralLinks(
+            for: directAnnounce,
+            dataCount: 190,
+            centralIDs: centralIDs,
+            centralNotifyLimits: [244, 182]
+        )
+        #expect(undersizedExcluded == [.central(fixture.duplicateCentral)])
+        let undersizedPlan = BLEOutboundLinkPlanner.plan(
+            packet: directAnnounce,
+            dataCount: 190,
+            peripheralIDs: [],
+            peripheralWriteLimits: [],
+            centralIDs: centralIDs,
+            centralNotifyLimits: [244, 182],
+            ingressRecord: nil,
+            excludedLinks: undersizedExcluded,
+            centralPeerBindings: centralBindings,
+            directedOnlyPeer: nil
+        )
+        #expect(undersizedPlan.selectedLinks.centralIDs == Set([fixture.authCentral]))
+        #expect(undersizedPlan.fragmentChunkSize == nil)
+
+        // A broadcast received on authCentral must not echo back on duplicateCentral.
+        let voicePacket = BitchatPacket(
+            type: MessageType.voiceFrame.rawValue,
+            senderID: Data(hexString: fixture.peerID.id) ?? Data(),
+            recipientID: nil,
+            timestamp: fixture.nowMs,
+            payload: Data([0x01]),
+            signature: nil,
+            ttl: TransportConfig.messageTTLDefault
+        )
+        let echoExcluded = fixture.ble._test_suppressedDuplicateCentralLinks(
+            for: voicePacket,
+            dataCount: 64,
+            centralIDs: centralIDs,
+            centralNotifyLimits: [200, 200]
+        ).union([.central(fixture.authCentral)])
+        let echoPlan = BLEOutboundLinkPlanner.plan(
+            packet: voicePacket,
+            dataCount: 64,
+            peripheralIDs: [],
+            peripheralWriteLimits: [],
+            centralIDs: centralIDs,
+            centralNotifyLimits: [200, 200],
+            ingressRecord: nil,
+            excludedLinks: echoExcluded,
+            centralPeerBindings: centralBindings,
+            directedOnlyPeer: nil
+        )
+        #expect(echoPlan.selectedLinks.centralIDs.isEmpty)
+    }
+
+    @Test
+    func rejectedDuplicateCentralSuppressionClearsOnLinkEndBindOrTransientDrop() async throws {
+        let fixture = try await makeSuppressedDuplicateCentralFixture()
+        let voicePacket = BitchatPacket(
+            type: MessageType.voiceFrame.rawValue,
+            senderID: Data(hexString: fixture.ble.myPeerID.id) ?? Data(),
+            recipientID: nil,
+            timestamp: fixture.nowMs,
+            payload: Data([0x01]),
+            signature: nil,
+            ttl: TransportConfig.messageTTLDefault
+        )
+
+        // Disconnecting the suppressed duplicate clears its entry without dropping peerID.
+        fixture.ble.emitLinkEvent(.centralLinkEnded(centralUUID: fixture.duplicateCentral))
+        await fixture.ble._test_drainAllPipelines()
+        #expect(fixture.ble._test_suppressedDuplicateCentralPeers().isEmpty)
+        #expect(fixture.ble.isPeerConnected(fixture.peerID))
+
+        // Re-suppress, then simulate authCentral disappearing physically before centralLinkEnded.
+        let repeatAnnounce = try makeSignedDirectAnnounce(
+            signer: fixture.peerSigner,
+            nickname: "alice",
+            timestamp: fixture.nowMs + 1
+        )
+        fixture.ble._test_ingestFrame(repeatAnnounce, link: .central(fixture.duplicateCentral))
+        await fixture.ble._test_drainAllPipelines()
+        #expect(fixture.ble._test_suppressedDuplicateCentralPeers() == [fixture.duplicateCentral: fixture.peerID])
+        #expect(
+            fixture.ble._test_suppressedDuplicateCentralLinks(
+                for: voicePacket,
+                dataCount: 64,
+                centralIDs: [fixture.duplicateCentral],
+                centralNotifyLimits: [200]
+            ).isEmpty
+        )
+        #expect(fixture.ble._test_suppressedDuplicateCentralPeers().isEmpty)
+
+        // Re-suppress, then bind duplicateCentral to a different peer.
+        let thirdAnnounce = try makeSignedDirectAnnounce(
+            signer: fixture.peerSigner,
+            nickname: "alice",
+            timestamp: fixture.nowMs + 2
+        )
+        fixture.ble._test_ingestFrame(thirdAnnounce, link: .central(fixture.duplicateCentral))
+        await fixture.ble._test_drainAllPipelines()
+        let otherSigner = makeNoiseService()
+        let otherPeer = PeerID(publicKey: otherSigner.getStaticPublicKeyData())
+        let otherAnnounce = try makeSignedDirectAnnounce(
+            signer: otherSigner,
+            nickname: "carol",
+            timestamp: fixture.nowMs + 3
+        )
+        fixture.ble._test_ingestFrame(otherAnnounce, link: .central(fixture.duplicateCentral))
+        await fixture.ble._test_drainAllPipelines()
+        #expect(fixture.ble._test_linkBinding(.central(fixture.duplicateCentral)) == otherPeer)
+        #expect(fixture.ble._test_suppressedDuplicateCentralPeers().isEmpty)
+        #expect(fixture.ble._test_isNoiseAuthenticatedCentral(fixture.authCentral, for: fixture.peerID))
+
+        // Disconnecting authCentral clears suppression even when peerID keeps an authenticated peripheral.
+        let secondDup = "central-dup-after-periph"
+        let authPeriph = "peripheral-auth-survivor"
+        fixture.ble._test_bindPeripheral(authPeriph, to: fixture.peerID)
+        fixture.ble._test_markNoiseAuthenticatedPeripheral(authPeriph, to: fixture.peerID)
+        let fourthAnnounce = try makeSignedDirectAnnounce(
+            signer: fixture.peerSigner,
+            nickname: "alice",
+            timestamp: fixture.nowMs + 4
+        )
+        fixture.ble._test_ingestFrame(fourthAnnounce, link: .central(secondDup))
+        await fixture.ble._test_drainAllPipelines()
+        #expect(fixture.ble._test_suppressedDuplicateCentralPeers() == [secondDup: fixture.peerID])
+
+        fixture.ble.emitLinkEvent(.centralLinkEnded(centralUUID: fixture.authCentral))
+        await fixture.ble._test_drainAllPipelines()
+        #expect(fixture.ble._test_suppressedDuplicateCentralPeers().isEmpty)
+        #expect(fixture.ble._test_isNoiseAuthenticatedPeripheral(authPeriph, for: fixture.peerID))
+
+        // Bulk central teardown (e.g. unauthorized) also clears suppression.
+        let newAuthCentral = "central-auth-rebound"
+        let thirdDup = "central-dup-bulk-clear"
+        fixture.ble._test_bindCentral(newAuthCentral, to: fixture.peerID)
+        fixture.ble._test_markNoiseAuthenticatedCentral(newAuthCentral, to: fixture.peerID)
+        let fifthAnnounce = try makeSignedDirectAnnounce(
+            signer: fixture.peerSigner,
+            nickname: "alice",
+            timestamp: fixture.nowMs + 5
+        )
+        fixture.ble._test_ingestFrame(fifthAnnounce, link: .central(thirdDup))
+        await fixture.ble._test_drainAllPipelines()
+        #expect(fixture.ble._test_suppressedDuplicateCentralPeers() == [thirdDup: fixture.peerID])
+
+        fixture.ble.emitLinkEvent(.allCentralLinksEnded(centralUUIDs: [], retireProofsAndNotify: false))
+        await fixture.ble._test_drainAllPipelines()
+        #expect(fixture.ble._test_suppressedDuplicateCentralPeers().isEmpty)
+    }
+
+    @Test
+    func rejectedDuplicateCentralSuppressionClearsOnRotationLeaveAndIdentityResets() async throws {
+        // Rotation on authCentral clears suppression for the rotated-away peer.
+        let rotFixture = try await makeSuppressedDuplicateCentralFixture()
+        let rotatedSigner = makeNoiseService()
+        let rotatedPeer = PeerID(publicKey: rotatedSigner.getStaticPublicKeyData())
+        let rotatedAnnounce = try makeSignedDirectAnnounce(
+            signer: rotatedSigner,
+            nickname: "alice",
+            timestamp: rotFixture.nowMs + 1
+        )
+        rotFixture.ble._test_ingestFrame(rotatedAnnounce, link: .central(rotFixture.authCentral))
+        await rotFixture.ble._test_drainAllPipelines()
+        #expect(rotFixture.ble._test_linkBinding(.central(rotFixture.authCentral)) == rotatedPeer)
+        #expect(rotFixture.ble._test_suppressedDuplicateCentralPeers().isEmpty)
+
+        // Signed leave retires linkAuth and clears suppression for that peer.
+        let leaveFixture = try await makeSuppressedDuplicateCentralFixture()
+        let signedLeave = try #require(
+            leaveFixture.peerSigner.signPacket(makeLeavePacket(sender: leaveFixture.peerID, marker: "bye"))
+        )
+        leaveFixture.ble._test_ingestFrame(signedLeave, link: .central(leaveFixture.authCentral))
+        await leaveFixture.ble._test_drainAllPipelines()
+        #expect(leaveFixture.ble._test_suppressedDuplicateCentralPeers().isEmpty)
+
+        // Identity reload, panic reset, and emergency state clear all drop suppression.
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let reloadFixture = try await makeSuppressedDuplicateCentralFixture()
+            await MainActor.run { reloadFixture.ble.reloadIdentityFromKeychain() }
+            await reloadFixture.ble._test_drainAllPipelines()
+            #expect(reloadFixture.ble._test_suppressedDuplicateCentralPeers().isEmpty)
+        }
+
+        let panicFixture = try await makeSuppressedDuplicateCentralFixture()
+        panicFixture.ble.resetIdentityForPanic(currentNickname: "anon", restartServices: false)
+        await panicFixture.ble._test_drainAllPipelines()
+        #expect(panicFixture.ble._test_suppressedDuplicateCentralPeers().isEmpty)
+
+        let emergencyFixture = try await makeSuppressedDuplicateCentralFixture()
+        emergencyFixture.ble.clearEmergencySessionState()
+        await emergencyFixture.ble._test_drainAllPipelines()
+        #expect(emergencyFixture.ble._test_suppressedDuplicateCentralPeers().isEmpty)
+    }
 }
 
 /// Thread-safe capture of packets leaving the service under test.

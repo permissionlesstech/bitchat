@@ -789,6 +789,7 @@ extension BLEService {
         // canDeliverSecurely could remain true for a peer we just removed.
         clearNoiseSession(for: peerID)
         _ = linkAuth.retireLinks(ownedBy: peerID)
+        linkBindings.clearSuppressedDuplicateCentrals(for: peerID)
         removeVerifiedDirectAnnounceOwners(for: peerID)
         // Remove the peer when they leave
         peerRegistry.mutate { _ = $0.remove(peerID) }

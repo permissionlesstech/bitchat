@@ -194,6 +194,30 @@ extension BLEService {
         onEngine { linkBindings.boundPeer(for: link) }
     }
 
+    func _test_centralPeerBindings() -> [String: PeerID] {
+        onEngine { linkBindings.centralPeersByUUID }
+    }
+
+    func _test_suppressedDuplicateCentralPeers() -> [String: PeerID] {
+        onEngine { linkBindings.suppressedDuplicateCentralPeersByUUID }
+    }
+
+    func _test_suppressedDuplicateCentralLinks(
+        for packet: BitchatPacket,
+        dataCount: Int = 64,
+        centralIDs: [String],
+        centralNotifyLimits: [Int]
+    ) -> Set<BLEIngressLinkID> {
+        onEngine {
+            activeSuppressedDuplicateCentralLinks(
+                for: packet,
+                dataCount: dataCount,
+                centralIDs: centralIDs,
+                centralNotifyLimits: centralNotifyLimits
+            )
+        }
+    }
+
     func _test_knownPeerIDs() -> [PeerID] {
         peerRegistry.peerIDs
     }
