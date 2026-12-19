@@ -613,6 +613,54 @@ struct GroupStoreTests {
         #expect(store.key(forGroupID: overflowID) == nil)
     }
 
+    @Test(arguments: [true, false])
+    func unsolicitedInviteQuotaCountsByInviterAcrossInstances(loadSynchronously: Bool) async throws {
+        let keychain = MockKeychain()
+        let fileURL = tempFileURL()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+
+        let me = makeMember(seed: 0x0E, nickname: "me")
+        let friend = makeMember(seed: 0xC1, nickname: "friend")
+        let stranger = makeMember(seed: 0xEE, nickname: "stranger")
+        let key = Data(repeating: 0x77, count: BitchatGroup.keyLength)
+        // Every group names `friend` as creator and lists `stranger` as co-admin.
+        func group(_ index: UInt8) -> BitchatGroup {
+            BitchatGroup(
+                groupID: Data(repeating: index, count: BitchatGroup.groupIDLength),
+                name: "group-\(index)",
+                epoch: 1,
+                members: [friend, stranger, me],
+                creatorFingerprint: friend.fingerprint,
+                adminFingerprints: [friend.fingerprint, stranger.fingerprint]
+            )
+        }
+
+        let initial = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        for index in 0..<BitchatGroup.maxUnsolicitedGroupsPerCreator {
+            #expect(initial.upsert(group(UInt8(0x20 + index)), key: key, isUnsolicitedInvite: true, inviterFingerprint: stranger.fingerprint))
+        }
+        #expect(!initial.upsert(group(0x10), key: key, isUnsolicitedInvite: true, inviterFingerprint: stranger.fingerprint))
+        AppSupportFileStore.drainPendingWrites()
+
+        // The sender of each invite is kept, so a relaunch does not move the
+        // stranger's groups onto the quota of the creator they name.
+        let reloaded = GroupStore(
+            keychain: keychain,
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
+            loadSynchronously: loadSynchronously
+        )
+        #expect(await TestHelpers.waitUntil({ reloaded.hasCompleteRosterState }, timeout: TestConstants.longTimeout))
+        #expect(reloaded.groups.count == BitchatGroup.maxUnsolicitedGroupsPerCreator)
+        #expect(!reloaded.upsert(group(0x11), key: key, isUnsolicitedInvite: true, inviterFingerprint: stranger.fingerprint))
+        #expect(reloaded.upsert(group(0x12), key: key, isUnsolicitedInvite: true, inviterFingerprint: friend.fingerprint))
+    }
+
     @Test func retriesUnavailableLoadOnMutationAfterKeychainUnlocks() throws {
         let keychain = MockKeychain()
         let fileURL = tempFileURL()

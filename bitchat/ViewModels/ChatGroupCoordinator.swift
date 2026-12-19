@@ -704,7 +704,8 @@ private extension ChatGroupCoordinator {
         guard context.groupStore.upsert(
             sanitizedGroup,
             key: state.key,
-            isUnsolicitedInvite: isUnsolicitedInvite
+            isUnsolicitedInvite: isUnsolicitedInvite,
+            inviterFingerprint: senderFingerprint
         ) else {
             SecureLogger.error("Failed to store group state for \(trimmedName)", category: .session)
             return
