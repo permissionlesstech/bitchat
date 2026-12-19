@@ -12,15 +12,12 @@ This document provides Apple App Review with concise technical context for capab
 
 ---
 
-## 2. User-Generated Content Moderation (Guideline 1.2)
+## 2. Decentralized Content Controls
 
-bitchat is a decentralized peer-to-peer mesh and Nostr client with no central content server operated by Permissionless Tech. To provide immediate, effective user protection across every public surface:
+bitchat is a decentralized peer-to-peer mesh and Nostr client with no central content server operated by Permissionless Tech:
 
-- **Zero-tolerance notice & Privacy Policy:** Shown on onboarding (`OnboardingSheetView`) and permanently accessible under **Settings → About** (`AppInfoAboutPane`), including a clickable link to the public Privacy Policy (`https://github.com/permissionlesstech/bitchat/blob/main/PRIVACY_POLICY.md`).
-- **Report & Hide + Block Author on every public surface:**
-  - **Place Feed, Place Threads, Home Feed, and Offline Mesh Board Notices:** Every post and reply exposes a `…` menu with **Report & Hide** (choosing *Spam*, *Harassment or Abuse*, or *Illegal or Objectionable Content*, with an option to **Hide Only** or **Hide & Block Author**) and **Block**.
-  - **Public Mesh & Geohash Chat:** Long-pressing any message from another user offers **Report & Hide** and **Block**.
-- **Immediate on-device enforcement:** Reported posts vanish from feeds and timelines immediately, and blocked Nostr pubkeys, mesh peers, and offline mesh board signing keys are filtered across all views (`ContentModerationStore` and `SecureIdentityStateManager`).
+- **Blocking:** Users can block any mesh peer or Nostr author directly from chat messages, Place Feed, Place Threads, Home Feed, or via `/block`. Blocked peers and Nostr pubkeys are filtered locally across views and suppressed on-device in notifications.
+- **Privacy Policy:** Permanently accessible under **Settings → About** (`AppInfoAboutPane`) with a direct link to `https://github.com/permissionlesstech/bitchat/blob/main/PRIVACY_POLICY.md`.
 
 ---
 

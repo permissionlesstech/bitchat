@@ -13,7 +13,6 @@ import SwiftUI
 struct NoticesView: View {
     let senderNickname: String
     @ObservedObject var board: BoardManager
-    @ObservedObject private var moderationStore = ContentModerationStore.shared
 
     @ThemedPalette private var palette
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -57,27 +56,11 @@ struct NoticesView: View {
     }
 
     var body: some View {
-        let visibleItems = board.posts(forGeohash: "")
-            .map(NoticeItem.init(post:))
-            .filter { item in
-                guard !moderationStore.isContentHidden(item.id) else { return false }
-                if let authorKey = item.boardAuthorSigningKeyHex,
-                   moderationStore.isBoardAuthorBlocked(authorKey) {
-                    return false
-                }
-                return true
-            }
         VStack(spacing: 0) {
             headerSection
             NoticesList(
-                items: visibleItems,
-                board: board,
-                onReportNotice: { item, reason in
-                    moderationStore.reportAndHideContent(id: item.id, reason: reason)
-                },
-                onBlockAuthor: { authorKey in
-                    moderationStore.blockBoardAuthor(signingKeyHex: authorKey)
-                }
+                items: board.posts(forGeohash: "").map(NoticeItem.init(post:)),
+                board: board
             )
             NoticesComposerBar(
                 maxDraftLines: maxDraftLines,
@@ -224,13 +207,8 @@ private struct NoticesComposerBar: View {
 private struct NoticesList: View {
     let items: [NoticeItem]
     let board: BoardManager
-    let onReportNotice: (NoticeItem, ContentReportReason) -> Void
-    let onBlockAuthor: (String) -> Void
 
     @ThemedPalette private var palette
-    @State private var noticePendingReport: NoticeItem?
-    @State private var pendingReportReason: ContentReportReason?
-    @State private var noticePendingBlock: NoticeItem?
 
     private typealias Strings = NoticesView.Strings
 
@@ -267,92 +245,6 @@ private struct NoticesList: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .alert(
-            String(
-                format: String(localized: "contact.detail.block_confirm_title", defaultValue: "Block %@?", comment: "Confirmation dialog title before blocking a contact"),
-                locale: .current,
-                noticePendingBlock?.author ?? ""
-            ),
-            isPresented: Binding(
-                get: { noticePendingBlock != nil },
-                set: { if !$0 { noticePendingBlock = nil } }
-            )
-        ) {
-            Button(
-                String(localized: "content.actions.block", defaultValue: "Block", comment: "Destructive action to block a peer"),
-                role: .destructive
-            ) {
-                if let key = noticePendingBlock?.boardAuthorSigningKeyHex {
-                    onBlockAuthor(key)
-                }
-                noticePendingBlock = nil
-            }
-            Button(String(localized: "common.cancel"), role: .cancel) {
-                noticePendingBlock = nil
-            }
-        }
-        .confirmationDialog(
-            String(localized: "moderation.report.title", defaultValue: "Report & Hide Content", comment: "Confirmation dialog title when reporting and hiding content"),
-            isPresented: Binding(
-                get: { noticePendingReport != nil && pendingReportReason == nil },
-                set: { if !$0 && pendingReportReason == nil { noticePendingReport = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            ForEach(ContentReportReason.allCases) { reason in
-                Button(reason.localizedTitle) {
-                    pendingReportReason = reason
-                }
-            }
-            Button(String(localized: "common.cancel"), role: .cancel) {
-                noticePendingReport = nil
-            }
-        } message: {
-            Text(String(localized: "moderation.report.message", defaultValue: "This hides the content on your device immediately. You can also block the author so their future posts stay hidden.", comment: "Explanation in report and hide content confirmation"))
-        }
-        .confirmationDialog(
-            String(localized: "moderation.report.title", defaultValue: "Report & Hide Content", comment: "Confirmation dialog title when reporting and hiding content"),
-            isPresented: Binding(
-                get: { noticePendingReport != nil && pendingReportReason != nil },
-                set: {
-                    if !$0 {
-                        pendingReportReason = nil
-                        noticePendingReport = nil
-                    }
-                }
-            ),
-            titleVisibility: .visible
-        ) {
-            Button(
-                String(localized: "moderation.report.hide_only", defaultValue: "Report & Hide", comment: "Button to report and hide a single post or message"),
-                role: .destructive
-            ) {
-                if let item = noticePendingReport, let reason = pendingReportReason {
-                    onReportNotice(item, reason)
-                }
-                pendingReportReason = nil
-                noticePendingReport = nil
-            }
-            if let key = noticePendingReport?.boardAuthorSigningKeyHex {
-                Button(
-                    String(localized: "moderation.report.hide_and_block", defaultValue: "Hide & Block Author", comment: "Button to hide the reported content and block its author"),
-                    role: .destructive
-                ) {
-                    if let item = noticePendingReport, let reason = pendingReportReason {
-                        onReportNotice(item, reason)
-                    }
-                    onBlockAuthor(key)
-                    pendingReportReason = nil
-                    noticePendingReport = nil
-                }
-            }
-            Button(String(localized: "common.cancel"), role: .cancel) {
-                pendingReportReason = nil
-                noticePendingReport = nil
-            }
-        } message: {
-            Text(String(localized: "moderation.report.message", defaultValue: "This hides the content on your device immediately. You can also block the author so their future posts stay hidden.", comment: "Explanation in report and hide content confirmation"))
-        }
     }
 
     private func canDelete(_ item: NoticeItem) -> Bool {
@@ -408,36 +300,6 @@ private struct NoticesList: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(Strings.deleteAction)
-                } else {
-                    Menu {
-                        Button {
-                            noticePendingReport = item
-                        } label: {
-                            Label(
-                                String(localized: "content.actions.report", defaultValue: "Report & Hide", comment: "Action to report and hide objectionable content"),
-                                systemImage: "flag"
-                            )
-                        }
-                        if item.boardAuthorSigningKeyHex != nil {
-                            Button(role: .destructive) {
-                                noticePendingBlock = item
-                            } label: {
-                                Label(
-                                    String(localized: "content.actions.block"),
-                                    systemImage: "hand.raised.slash"
-                                )
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(palette.secondary)
-                            .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .accessibilityLabel(String(localized: "content.actions.title"))
                 }
             }
             Text(item.content)

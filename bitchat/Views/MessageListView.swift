@@ -50,7 +50,6 @@ private struct TimelineSignature: Equatable {
 struct PublicMessageListView: View {
     @Environment(PublicChatModel.self) private var publicChatModel
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
-    @ObservedObject private var moderationStore = ContentModerationStore.shared
 
     @Binding var isAtBottom: Bool
     @Binding var windowCountPublic: Int
@@ -61,18 +60,11 @@ struct PublicMessageListView: View {
     var highlightedMessageID: String? = nil
     var jumpRequestID: Int = 0
 
-    private var visibleMessages: [BitchatMessage] {
-        let all = publicChatModel.messages
-        guard !moderationStore.reportedContentIDs.isEmpty else { return all }
-        return all.filter { !moderationStore.isContentHidden($0.id) }
-    }
-
     var body: some View {
-        let messages = visibleMessages
         MessageListContentView(
             privatePeer: nil,
-            messages: messages,
-            timelineRevision: publicChatModel.timelineRevision &+ moderationStore.revision,
+            messages: publicChatModel.messages,
+            timelineRevision: publicChatModel.timelineRevision,
             contextKey: publicChatModel.activeChannel.contextKey,
             selectedPublicChannel: locationChannelsModel.selectedChannel,
             topContentInset: topContentInset,
@@ -81,11 +73,7 @@ struct PublicMessageListView: View {
             jumpRequestID: jumpRequestID,
             unreadAnchorMessageID: nil,
             landingRequestToken: publicChatModel.landingRequestToken,
-            liveMessages: { _ in
-                let all = publicChatModel.messages
-                guard !moderationStore.reportedContentIDs.isEmpty else { return all }
-                return all.filter { !moderationStore.isContentHidden($0.id) }
-            },
+            liveMessages: { _ in publicChatModel.messages },
             liveContextKey: { _ in publicChatModel.activeChannel.contextKey },
             liveWindowCount: { _ in windowCountPublic },
             setWindowCount: { count, _ in windowCountPublic = count },

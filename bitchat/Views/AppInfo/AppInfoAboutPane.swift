@@ -84,13 +84,6 @@ extension AppInfoView {
                     FeatureRow(info: Strings.Privacy.noTracking)
                     Divider().opacity(0.35)
                     FeatureRow(info: Strings.Privacy.panic)
-                    Divider().opacity(0.35)
-                    infoGuideRow(
-                        icon: "hand.raised.fill",
-                        tint: palette.accent,
-                        title: String(localized: "app_info.guidelines.title", defaultValue: "Community Guidelines", comment: "Title for community safety guidelines row in About pane"),
-                        detail: String(localized: "app_info.guidelines.description", defaultValue: "Abuse, harassment, illegal content, and spam are not tolerated in public channels or feeds. You can report and hide any post or block its author at any time.", comment: "Description of zero-tolerance community guidelines and local moderation tools")
-                    )
                     if let policyURL = Self.privacyPolicyURL {
                         Divider().opacity(0.35)
                         Link(destination: policyURL) {
