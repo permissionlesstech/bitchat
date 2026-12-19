@@ -7,7 +7,6 @@
 //
 
 import BitFoundation
-import CryptoKit
 import Foundation
 import Testing
 @testable import bitchat
@@ -371,7 +370,7 @@ struct AutoListenAndMuteCanonicalKeyTests {
         }
     }
 
-    @Test("Deleting a linked account DM row keeps the contact's Noise chats, pin, favorite, and route")
+    @Test("Deleting a linked account DM row keeps the contact's Noise chats, settings, favorite, and route")
     func deleteAccountDMRowKeepsBoundContact() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
             try await withIsolatedSharedDefaults {
@@ -413,7 +412,10 @@ struct AutoListenAndMuteCanonicalKeyTests {
                     )
                 }
                 InboxPinnedChats.toggle(fingerprint)
-                InboxMutedChats.toggle(fingerprint)
+                for key in [fingerprint, account.id] {
+                    InboxMutedChats.toggle(key)
+                    PTTSettings.setChatAutoListenPolicy(.never, for: key)
+                }
 
                 harness.vm.deleteInboxConversation(peerID: account, pinKey: account.id, isGroup: false)
 
@@ -421,7 +423,10 @@ struct AutoListenAndMuteCanonicalKeyTests {
                 #expect(harness.conversations.conversationsByID[.directPeer(stable)]?.messages.count == 1)
                 #expect(harness.conversations.conversationsByID[.directPeer(short)]?.messages.count == 1)
                 #expect(InboxPinnedChats.isPinned(fingerprint))
-                #expect(!InboxMutedChats.isMuted(fingerprint))
+                #expect(InboxMutedChats.isMuted(fingerprint))
+                #expect(PTTSettings.chatAutoListenPolicy(for: fingerprint) == .never)
+                #expect(!InboxMutedChats.isMuted(account.id))
+                #expect(PTTSettings.chatAutoListenPolicy(for: account.id) == .automatic)
                 #expect(FavoritesPersistenceService.shared.isFavorite(noiseKey))
                 #expect(harness.vm.nostrPeerRouteStore.route(forFingerprint: fingerprint) != nil)
 
@@ -431,137 +436,19 @@ struct AutoListenAndMuteCanonicalKeyTests {
                 #expect(harness.conversations.conversationsByID[.directPeer(stable)] == nil)
                 #expect(harness.conversations.conversationsByID[.directPeer(short)] == nil)
                 #expect(!InboxPinnedChats.isPinned(fingerprint))
+                #expect(!InboxMutedChats.isMuted(fingerprint))
+                #expect(PTTSettings.chatAutoListenPolicy(for: fingerprint) == .automatic)
                 #expect(!FavoritesPersistenceService.shared.isFavorite(noiseKey))
                 #expect(harness.vm.nostrPeerRouteStore.route(forFingerprint: fingerprint) == nil)
             }
         }
     }
 
-    @Test("deleteInboxConversation cleans up bound Noise policies and mutes for account DMs while preserving contacts on non-Noise prefixed IDs")
-    func deleteInboxConversationCleansAccountDMBoundNoiseKeysAndProtectsNonNoisePrefixes() async throws {
+    @Test("Deleting a row with a non-Noise prefixed 64-hex ID keeps the real contact's favorite, mute, and auto-listen policy")
+    func deleteNonNoisePrefixedRowKeepsContact() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
             try await withIsolatedSharedDefaults {
-                let harness = makeHarness(useRealIdentityManager: true)
-                defer { harness.cleanup() }
-
-                // 1. Unconsolidated account DM (`nostr_<16hex>`) bound via NostrPeerRouteStore:
-                // deleting the account-DM row clears canonical fingerprint + legacy Noise policies and mute.
-                let routeNostr = try NostrIdentity.generate()
-                let routeAccountPeer = PeerID(nostr_: routeNostr.publicKeyHex)
-                let routeNoiseKey = TestHelpers.generateRandomData(length: 32)
-                let routeStable = PeerID(hexData: routeNoiseKey)
-                let routeShort = PeerID(publicKey: routeNoiseKey)
-                let routeFP = routeNoiseKey.sha256Fingerprint()
-
-                harness.vm.registerNostrKeyMapping(routeNostr.publicKeyHex, for: routeAccountPeer)
-                NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: routeNostr.publicKeyHex)
-                harness.vm.nostrPeerRouteStore.upsert(
-                    noisePublicKey: routeNoiseKey,
-                    nostrPubkey: routeNostr.publicKeyHex,
-                    nickname: "RouteCarol"
-                )
-                PTTSettings.setChatAutoListenPolicy(.never, for: routeFP)
-                PTTSettings.setChatAutoListenPolicy(.never, for: routeStable.id)
-                PTTSettings.setChatAutoListenPolicy(.never, for: "noise:\(routeStable.id)")
-                PTTSettings.setChatAutoListenPolicy(.never, for: routeShort.id)
-                InboxMutedChats.toggle(routeFP)
-                InboxMutedChats.toggle("noise:\(routeStable.id)")
-
-                harness.vm.deleteInboxConversation(peerID: routeAccountPeer, pinKey: routeAccountPeer.id, isGroup: false)
-                #expect(PTTSettings.chatAutoListenPolicy(for: routeFP) == .automatic)
-                #expect(PTTSettings.chatAutoListenPolicy(for: routeStable.id) == .automatic)
-                #expect(PTTSettings.chatAutoListenPolicy(for: "noise:\(routeStable.id)") == .automatic)
-                #expect(PTTSettings.chatAutoListenPolicy(for: routeShort.id) == .automatic)
-                #expect(!InboxMutedChats.isMuted(routeFP))
-                #expect(!InboxMutedChats.isMuted("noise:\(routeStable.id)"))
-
-                // 2. Unconsolidated account DM (`nostr_<16hex>`) bound ONLY via a shared group member's
-                // verified SignedNostrBinding (`accountDMNoiseKey(for:)`, with no favorite or route entry).
-                let creatorNoise = Curve25519.KeyAgreement.PrivateKey()
-                let creatorSigning = Curve25519.Signing.PrivateKey()
-                let creatorFP = creatorNoise.publicKey.rawRepresentation.sha256Fingerprint()
-                let creatorFull = PeerID(hexData: creatorNoise.publicKey.rawRepresentation)
-
-                let aliceNoise = Curve25519.KeyAgreement.PrivateKey()
-                let aliceSigning = Curve25519.Signing.PrivateKey()
-                let aliceNoiseKey = aliceNoise.publicKey.rawRepresentation
-                let aliceFP = aliceNoiseKey.sha256Fingerprint()
-                let aliceStable = PeerID(hexData: aliceNoiseKey)
-                let aliceShort = PeerID(publicKey: aliceNoiseKey)
-                let aliceNostr = try NostrIdentity.generate()
-                let aliceAccount = PeerID(nostr_: aliceNostr.publicKeyHex)
-
-                harness.identityManager.upsertCryptographicIdentity(
-                    fingerprint: creatorFP,
-                    noisePublicKey: creatorNoise.publicKey.rawRepresentation,
-                    signingPublicKey: creatorSigning.publicKey.rawRepresentation,
-                    claimedNickname: "Creator"
-                )
-                harness.identityManager.upsertCryptographicIdentity(
-                    fingerprint: aliceFP,
-                    noisePublicKey: aliceNoiseKey,
-                    signingPublicKey: aliceSigning.publicKey.rawRepresentation,
-                    claimedNickname: "Alice"
-                )
-
-                let groupID = TestHelpers.generateRandomData(length: 16)
-                let groupKey = TestHelpers.generateRandomData(length: 32)
-                let group = BitchatGroup(
-                    groupID: groupID,
-                    name: "Ops",
-                    epoch: 1,
-                    members: [
-                        GroupMember(fingerprint: creatorFP, signingKey: creatorSigning.publicKey.rawRepresentation, nickname: "Creator"),
-                        GroupMember(fingerprint: aliceFP, signingKey: aliceSigning.publicKey.rawRepresentation, nickname: "Alice"),
-                        GroupMember(fingerprint: harness.vm.myNoiseFingerprint(), signingKey: harness.vm.mySigningPublicKey(), nickname: "Me")
-                    ],
-                    creatorFingerprint: creatorFP
-                )
-                let inviteBytes = try #require(GroupStatePayload.makeSigned(
-                    group: group,
-                    key: groupKey,
-                    sign: { try? creatorSigning.signature(for: $0) }
-                )?.encode())
-                harness.vm.groupCoordinator.handleGroupInvitePayload(from: creatorFull, payload: inviteBytes)
-
-                let aliceBinding = try #require(GroupCrypto.makeSignedNostrBinding(
-                    senderSigningKey: aliceSigning.publicKey.rawRepresentation,
-                    nostrIdentity: aliceNostr,
-                    signWithEd25519: { try? aliceSigning.signature(for: $0) }
-                ))
-                let aliceGroupMsg = try GroupCrypto.sealMessage(
-                    content: "binding msg",
-                    messageID: "alice-bind-delete-1",
-                    senderNickname: "Alice",
-                    senderSigningKey: aliceSigning.publicKey.rawRepresentation,
-                    senderNostrBinding: aliceBinding,
-                    timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
-                    groupID: groupID,
-                    epoch: 1,
-                    key: groupKey,
-                    sign: { try? aliceSigning.signature(for: $0) }
-                )
-                harness.vm.groupCoordinator.handleGroupMessagePayload(aliceGroupMsg, timestamp: Date())
-                harness.vm.registerNostrKeyMapping(aliceNostr.publicKeyHex, for: aliceAccount)
-                NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: aliceNostr.publicKeyHex)
-
-                #expect(FavoritesPersistenceService.shared.noisePublicKey(forNostrPubkey: aliceNostr.publicKeyHex) == nil)
-                #expect(harness.vm.nostrPeerRouteStore.route(forFingerprint: aliceFP) == nil)
-                #expect(harness.vm.accountDMNoiseKey(for: aliceAccount) == aliceNoiseKey)
-
-                PTTSettings.setChatAutoListenPolicy(.never, for: aliceFP)
-                PTTSettings.setChatAutoListenPolicy(.never, for: "noise:\(aliceStable.id)")
-                PTTSettings.setChatAutoListenPolicy(.never, for: aliceShort.id)
-                InboxMutedChats.toggle(aliceFP)
-
-                harness.vm.deleteInboxConversation(peerID: aliceAccount, pinKey: aliceAccount.id, isGroup: false)
-                #expect(PTTSettings.chatAutoListenPolicy(for: aliceFP) == .automatic)
-                #expect(PTTSettings.chatAutoListenPolicy(for: "noise:\(aliceStable.id)") == .automatic)
-                #expect(PTTSettings.chatAutoListenPolicy(for: aliceShort.id) == .automatic)
-                #expect(!InboxMutedChats.isMuted(aliceFP))
-
-                // 3. Deleting a non-Noise prefixed 64-char PeerID (`mesh:<64-hex>`) on real BLEService
-                // must NOT delete a real contact's favorite, mute, or auto-listen policy.
+                // `mesh:<64-hex>` on a real BLEService, whose registry knows the contact.
                 let favNoiseKey = TestHelpers.generateRandomData(length: 32)
                 defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: favNoiseKey) }
                 let favShort = PeerID(publicKey: favNoiseKey)

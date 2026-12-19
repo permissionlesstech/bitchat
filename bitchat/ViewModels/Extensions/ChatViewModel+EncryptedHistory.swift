@@ -285,20 +285,6 @@ extension ChatViewModel {
         let mappedNostrPubkeyHex = nostrKeyMapping[peerID].flatMap {
             FavoritesPersistenceService.nostrPubkeyHex(from: $0)
         }
-        let boundAccountNoiseKey: Data? = {
-            guard isAccountDM else { return nil }
-            if let key = accountDMNoiseKey(for: peerID),
-               key.count == FavoritesPersistenceService.expectedNoiseKeyLength {
-                return key
-            }
-            if let nostrHex = mappedNostrPubkeyHex,
-               let key = nostrPeerRouteStore.noisePublicKey(forNostrPubkey: nostrHex)
-                   ?? FavoritesPersistenceService.shared.noisePublicKey(forNostrPubkey: nostrHex),
-               key.count == FavoritesPersistenceService.expectedNoiseKeyLength {
-                return key
-            }
-            return nil
-        }()
         let pinKeyFingerprint: String? = {
             guard pinKey != peerID.id, isEligibleNoisePeer || isAccountDM else { return nil }
             let candidate = PeerID(str: pinKey)
@@ -319,6 +305,8 @@ extension ChatViewModel {
             return nil
         }()
 
+        // An account-DM row covers only its own thread. The contact it is bound to
+        // keeps its chats, settings, favorite, and route.
         let targetFingerprint: String? = isEligibleNoisePeer && policyKeys.canonicalKey != peerID.id
             ? policyKeys.canonicalKey
             : pinKeyFingerprint
@@ -417,22 +405,12 @@ extension ChatViewModel {
         for id in peerIDsToRemove {
             keysToClearPrefs.insert(id.id)
         }
-        // Deleting an account-DM row clears the bound contact's mute and auto-listen
-        // policies, but keeps the contact: its Noise chats, pin, favorite, and route.
-        var policyKeysToClear = keysToClearPrefs
-        if let boundAccountNoiseKey {
-            let boundKeys = peerIdentityCoordinator.conversationPolicyKeys(for: PeerID(hexData: boundAccountNoiseKey))
-            policyKeysToClear.insert(boundKeys.canonicalKey)
-            policyKeysToClear.formUnion(boundKeys.legacyAliasKeys)
-        }
         for key in keysToClearPrefs {
             InboxPinnedChats.unpin(key)
-        }
-        for key in policyKeysToClear {
             InboxMutedChats.unmute(key)
         }
         PTTSettings.clearChatAutoListenPolicies(
-            forKeys: Array(policyKeysToClear) + [autoListenPolicyKey(for: peerID)] + autoListenPolicyFallbackKeys(for: peerID)
+            forKeys: Array(keysToClearPrefs) + [autoListenPolicyKey(for: peerID)] + autoListenPolicyFallbackKeys(for: peerID)
         )
 
         if let selected = selectedPrivateChatPeer, peerIDsToRemove.contains(selected) {
