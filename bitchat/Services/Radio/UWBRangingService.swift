@@ -606,6 +606,15 @@ final class UWBRangingService: ObservableObject {
                 || (isPeerAuthorizedForProximityVerify?(shortPeer) ?? false)
             guard hasAuthorizedExistingSession || hasExplicitUIAuthorization else {
                 SecureLogger.warning("UWB: dropped unsolicited proximityVerify handshake from \(shortPeer.id.prefix(8))…", category: .security)
+                // Answer `.stop` so the initiator does not stay in
+                // `.awaitingToken` holding a half-open session.
+                if let stopPayload = UWBHandshakePayload(
+                    purpose: .stop,
+                    discoveryTokenData: Data(),
+                    timestampMs: UInt64(max(0, now().timeIntervalSince1970) * 1000)
+                ) {
+                    sendHandshakePayload?(stopPayload.encode(), shortPeer)
+                }
                 return
             }
         case .stop:
