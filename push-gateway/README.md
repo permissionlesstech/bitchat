@@ -86,6 +86,17 @@ PORT=8787 \
 swift run --package-path push-gateway
 ```
 
+## Rolling Back
+
+The gateway appends new registrations and delivered-event markers to `registrations.json.wal`, next to `PUSH_DATA_PATH` (`/data/registrations.json.wal` with the shipped `fly.toml`). It writes them into `registrations.json` later: from time to time while it runs, and on a clean stop. Builds from before #2677 read only `registrations.json`, so after a rollback they run without the records that are only in the `.wal` file.
+
+Before you roll back to such a build:
+
+1. Stop the gateway with `SIGINT` or `SIGTERM` and let it exit by itself. It then writes the content of the `.wal` file into a full `registrations.json` and deletes the `.wal` file. A `SIGKILL`, a crash, or a stop that reaches the platform's kill timeout skips this. The shipped `fly.toml` sets no `kill_signal` or `kill_timeout`, so Fly's defaults apply.
+2. Check that `registrations.json.wal` is gone or empty. If it still has content, start the current build again and stop it cleanly: it replays the file at startup. Do not delete the file by hand, because it holds the records that are not in `registrations.json` yet.
+
+An older build neither reads nor deletes a leftover `.wal` file. The next build that has the log replays it at startup and keeps the newer entry for each device token.
+
 ## Tests
 
 ```sh
