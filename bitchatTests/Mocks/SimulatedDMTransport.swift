@@ -27,6 +27,9 @@ final class SimulatedDMTransport: PendingPrivateMessageTransport {
     func isPeerConnected(_ peerID: PeerID) -> Bool { service.isPeerConnected(peerID) }
     func isPeerReachable(_ peerID: PeerID) -> Bool { service.isPeerReachable(peerID) }
     func canDeliverSecurely(to peerID: PeerID) -> Bool { service.canDeliverSecurely(to: peerID) }
+    func privateMessageSessionGeneration(for peerID: PeerID) -> UUID? {
+        service.privateMessageSessionGeneration(for: peerID)
+    }
     func noiseSessionPublicKeyData(for peerID: PeerID) -> Data? { service.noiseSessionPublicKeyData(for: peerID) }
     func installNoiseSessionCallbacks(
         onPeerAuthenticated: @escaping (PeerID, String) -> Void,
@@ -37,8 +40,10 @@ final class SimulatedDMTransport: PendingPrivateMessageTransport {
     func sendPrivateMessage(_ content: String, to peerID: PeerID, recipientNickname: String, messageID: String) {
         service.sendPrivateMessage(content, to: peerID, recipientNickname: recipientNickname, messageID: messageID)
     }
-    func sendPrivateMessage(_ content: String, to peerID: PeerID, messageID: String, expiresAt: Date) {
-        service.sendPrivateMessage(content, to: peerID, messageID: messageID, expiresAt: expiresAt)
+    func sendPrivateMessage(
+        _ content: String, to peerID: PeerID, messageID: String, expiresAt: Date, handoff: PrivateMessageHandoff?
+    ) {
+        service.sendPrivateMessage(content, to: peerID, messageID: messageID, expiresAt: expiresAt, handoff: handoff)
     }
     func cancelPendingPrivateMessage(_ messageID: String, for peerID: PeerID) {
         service.cancelPendingPrivateMessage(messageID, for: peerID)

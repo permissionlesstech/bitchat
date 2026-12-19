@@ -272,6 +272,7 @@ extension BLEService {
             // the parked queues here would lose them silently. The restore's
             // mandatory convergence retry — or any later handshake — re-enters
             // with a fresh generation and drains them under keys both sides hold.
+            pendingNoiseSessionQueues.rateLimitedDrains.removeValue(forKey: peerID)
             privateMediaSessions.setOutboundDeferredUntilConvergence(peerID)
             #if DEBUG
             _test_onPrivateMediaSessionReconciled?(peerID)

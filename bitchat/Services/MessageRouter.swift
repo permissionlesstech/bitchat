@@ -614,14 +614,19 @@ final class MessageRouter {
         // waits for a receipt. Recheck ownership on every mesh handoff so
         // only BLE retries a copy it queued for a new handshake.
         if !(transport is NostrTransport) {
-            attempts[key, default: .init()].sentOverSecureSession = transport.canDeliverSecurely(to: sendPeerID)
+            attempts[key, default: .init()].meshHandoff = PrivateMessageHandoff(
+                secure: transport.canDeliverSecurely(to: sendPeerID)
+            ) { [weak self] in
+                self?.retryMeshMessages(for: [peerID], evictedOnly: true)
+            }
         }
         if let pending = transport as? PendingPrivateMessageTransport {
             pending.sendPrivateMessage(
                 message.content,
                 to: sendPeerID,
                 messageID: message.messageID,
-                expiresAt: message.timestamp.addingTimeInterval(Self.messageTTLSeconds)
+                expiresAt: message.timestamp.addingTimeInterval(Self.messageTTLSeconds),
+                handoff: attempts[key]?.meshHandoff
             )
             return
         }
@@ -703,38 +708,56 @@ final class MessageRouter {
         }
     }
 
-    /// Retries only messages that the router previously transmitted through
-    /// an already-established secure session and that still await an ack.
+    /// Retry offline mail, stale secure sends and handoffs BLE had to evict.
     ///
     /// A peer restart can leave that local session looking usable until the
     /// replacement handshake arrives; the first ciphertext is then
     /// undecryptable remotely. BLE drains normal pre-handshake sends
     /// when authentication completes.
     func retrySecurePrivateMessagesAfterAuthentication(for peerIDAliases: [PeerID]) {
+        retryMeshMessages(for: peerIDAliases, evictedOnly: false)
+    }
+
+    private func retryMeshMessages(for peerIDAliases: [PeerID], evictedOnly: Bool) {
         var retriedMessageIDs = Set<String>()
         var outboxChanged = false
         let currentDate = now()
 
-        let expandedAliases = outbox.expandedAliases(for: peerIDAliases)
-        let candidates = outbox.entries(for: expandedAliases) { peerID, message in
+        func needsRetry(_ peerID: PeerID, _ message: QueuedMessage) -> Bool {
             let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
-            // Retry messages sent over a now-replaced secure session, plus
-            // offline-queued messages (sendAttempts == 0) that BLE never
-            // received before authentication. Connected pre-handshake sends
-            // have sendAttempts == 1 and BLE drains those itself.
-            return attempts[key]?.sentOverSecureSession == true || message.sendAttempts == 0
+            if evictedOnly { return attempts[key]?.meshHandoff?.state == .evicted }
+            return attempts[key]?.needsAuthenticationRetry == true || message.sendAttempts == 0
         }
+        let expandedAliases = outbox.expandedAliases(for: peerIDAliases)
+        let candidates = outbox.entries(for: expandedAliases, where: needsRetry)
 
         for candidate in candidates {
             let peerID = candidate.peerID
             let message = candidate.message
             let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
+            let attempt = attempts[key]
             guard retriedMessageIDs.insert(message.messageID).inserted,
-                  attempts[key]?.sentOverSecureSession == true || message.sendAttempts == 0,
-                  outbox.message(message.messageID, for: peerID) != nil,
-                  let (transport, sendPeerID) = routes.connectedTarget(
-                      for: peerID, fallbackAliases: peerIDAliases, content: message.content, requireSecure: true
-                  ) else {
+                  needsRetry(peerID, message),
+                  outbox.message(message.messageID, for: peerID) != nil else { continue }
+
+            let target: MessageRoutes.Target?
+            if attempt?.meshHandoff?.state == .evicted {
+                // The handoff can also have come from an indirect mesh route.
+                target = routes.promptReachableTargets(for: peerID, fallbackPeerID: peerID.toShort()).first {
+                    $0.transport is PendingPrivateMessageTransport && $0.transport.canDeliverSecurely(to: $0.peerID)
+                        && routes.canTransportCarry($0.transport, content: message.content)
+                }
+            } else {
+                target = routes.connectedTarget(
+                    for: peerID, fallbackAliases: peerIDAliases, content: message.content, requireSecure: true
+                )
+            }
+            guard let (transport, sendPeerID) = target else { continue }
+            // A timed drain has already sent this copy. Only a replacement
+            // session should retry it, even if authentication arrived late.
+            if case .drained(let generation) = attempt?.meshHandoff?.state,
+               let pending = transport as? PendingPrivateMessageTransport,
+               pending.privateMessageSessionGeneration(for: sendPeerID) == generation {
                 continue
             }
 
@@ -996,7 +1019,7 @@ final class MessageRouter {
             return true
         }
         let key = PeerMessageKey(peerID: peerID, messageID: messageID)
-        attempts[key]?.sentOverSecureSession = false
+        attempts[key]?.meshHandoff = nil
         attempts[key]?.cancelFailover()
         let confirmed = targets.contains { $0.0.confirmsPrivateSendImmediately(to: $0.1) }
         for (transport, sendPeerID) in targets {
