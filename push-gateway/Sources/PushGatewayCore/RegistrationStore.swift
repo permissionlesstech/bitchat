@@ -2597,7 +2597,13 @@ public final class RegistrationStore: @unchecked Sendable {
     }
 
     private func recordWALLocked(_ record: WALRecord) {
-        guard persistenceURL != nil, hasBaseSnapshotOnDisk, !needsFullSnapshot else { return }
+        guard persistenceURL != nil else { return }
+        guard hasBaseSnapshotOnDisk, !needsFullSnapshot else {
+            // This change is not logged, so only a full snapshot can save it. Ask for
+            // one: a first snapshot that is being written now was captured before the change.
+            markNeedsFullSnapshotLocked()
+            return
+        }
         pendingWALRecords.append(record)
         if pendingWALRecords.count >= Self.walCompactionRecordThreshold {
             markNeedsFullSnapshotLocked()
