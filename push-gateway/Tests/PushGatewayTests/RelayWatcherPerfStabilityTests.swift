@@ -649,6 +649,48 @@ struct RelayWatcherPerfStabilityTests {
         #expect(budget.takeDropReport(now: start.addingTimeInterval(61)) == 1)
     }
 
+    @Test("RelayWatcher bounds the queued frame count when a relay floods empty or tiny frames")
+    func relayWatcherBoundsQueuedTinyFrames() throws {
+        let start = Date(timeIntervalSince1970: 1_750_000_000)
+        let watcher = RelayWatcher(
+            relayURLs: [],
+            store: RegistrationStore(now: { start }),
+            apns: try makeTestAPNS(),
+            now: { start }
+        )
+        let overhead = RelayWatcher.inboundFrameOverheadBytes
+        let maxBytes = 64 * 1024
+        let reserve = 4 * 1024
+        let budget = RelayWatcher.RelayIngressBudget(maxQueuedBytes: maxBytes, controlReserveBytes: reserve)
+        let queue = DispatchQueue(label: "chat.bitchat.push-gateway.test.flooded-relay-in")
+        let floodCount = 10_000
+        let flood: (String) -> Int = { frame in
+            (0..<floodCount).filter { _ in
+                watcher.enqueueInboundFrame(frame, fromRelay: "wss://flood.example", queue: queue, budget: budget)
+            }.count
+        }
+
+        // The blocked queue keeps every accepted frame in the budget.
+        queue.suspend()
+        // An empty frame has no bytes, so only the fixed charge limits it.
+        let emptyAccepted = flood("")
+        #expect(emptyAccepted == maxBytes / overhead)
+        // Control frames can also use the reserve, and they pay the same charge.
+        let eose = #"["EOSE","s"]"#
+        let controlAccepted = flood(eose)
+        #expect(controlAccepted == reserve / (eose.utf8.count + overhead))
+        #expect(emptyAccepted + controlAccepted <= (maxBytes + reserve) / overhead)
+        #expect(budget.totalDroppedFrames == 2 * floodCount - emptyAccepted - controlAccepted)
+
+        // A drained queue gives the whole charge back.
+        queue.resume()
+        queue.sync {}
+        queue.suspend()
+        #expect(flood("x") == maxBytes / (1 + overhead))
+        queue.resume()
+        queue.sync {}
+    }
+
     @Test("G7: snapshotPage binary search, incremental chunk refresh, and append-only WAL compaction")
     func g7SnapshotPagePaginationIncrementalChunksAndWAL() async throws {
         let baseDate = Date(timeIntervalSince1970: 1_750_000_000)

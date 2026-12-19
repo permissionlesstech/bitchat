@@ -75,6 +75,12 @@ public final class RelayWatcher: @unchecked Sendable {
     /// Maximum aggregate UTF-8 bytes of unprocessed inbound relay text frames buffered
     /// per relay serial queue before shedding excess `EVENT` frames.
     public static let defaultMaxQueuedInboundBytesPerRelay = 2 * 1024 * 1024
+    /// Fixed charge added to the bytes of each queued inbound frame. A queued frame holds
+    /// its closure, the Dispatch block and continuation (160 bytes measured on macOS) and
+    /// a string buffer header (32 bytes); 256 rounds that up. Without the charge a relay
+    /// could queue empty frames without limit. With it, one relay can queue at most
+    /// (byte budget + control reserve) / 256 frames, about 8,400 at the defaults.
+    internal static let inboundFrameOverheadBytes = 256
 
     private struct ChunkSlot {
         let slotID: Int
@@ -475,7 +481,11 @@ public final class RelayWatcher: @unchecked Sendable {
         self.maxPubkeysPerSubscription = max(1, maxPubkeysPerSubscription)
         let clampedInboundFrameBytes = max(1024, maxInboundFrameBytes)
         self.maxInboundFrameBytes = clampedInboundFrameBytes
-        self.maxQueuedInboundBytesPerRelay = max(clampedInboundFrameBytes, maxQueuedInboundBytesPerRelay)
+        // One frame of the largest size must still fit with its fixed charge.
+        self.maxQueuedInboundBytesPerRelay = max(
+            clampedInboundFrameBytes + Self.inboundFrameOverheadBytes,
+            maxQueuedInboundBytesPerRelay
+        )
         self.incrementalChunkRefresh = incrementalChunkRefresh
         self.transientRetryDelays = transientRetryDelays.prefix(4).map { max(0, $0) }
         self.pingIntervalSeconds = max(1.0, pingIntervalSeconds)
@@ -742,14 +752,16 @@ public final class RelayWatcher: @unchecked Sendable {
         let byteCount = text.utf8.count
         guard byteCount <= maxInboundFrameBytes else { return false }
         let isControl = Self.isSmallControlFrame(text, utf8Count: byteCount)
-        guard budget.tryReserve(byteCount: byteCount, isControlFrame: isControl) else {
+        // The fixed charge bounds the number of queued frames, not only their bytes.
+        let charge = byteCount + Self.inboundFrameOverheadBytes
+        guard budget.tryReserve(byteCount: charge, isControlFrame: isControl) else {
             if let dropped = budget.takeDropReport(now: clock()) {
                 Self.logWarning("inbound budget full for \(Self.relayHostLabel(relayKey)) (dropped_frames=\(dropped))")
             }
             return false
         }
         queue.async { [weak self] in
-            defer { budget.release(byteCount: byteCount) }
+            defer { budget.release(byteCount: charge) }
             self?.handleRelayMessage(text, fromRelay: relayKey)
         }
         return true
