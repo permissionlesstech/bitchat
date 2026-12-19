@@ -120,6 +120,10 @@ public struct BinaryProtocol {
         case incomplete
         case invalid
         case length(Int)
+        /// The header is whole and gives the frame's length, but the frame can
+        /// never decode: its compressed payload is too short to hold the
+        /// original-size field. A stream reader can skip exactly this frame.
+        case undecodable(Int)
     }
 
     /// Inspects a wire-format buffer prefix and computes the expected total
@@ -158,9 +162,7 @@ public struct BinaryProtocol {
             payloadLength = Int(b0 | b1)
         }
 
-        if isCompressed, payloadLength < lengthFieldSize(for: version) {
-            return .invalid
-        }
+        let isUndecodable = isCompressed && payloadLength < lengthFieldSize(for: version)
 
         var required = framePrefix + (hasRecipient ? recipientIDSize : 0)
         if hasRoute {
@@ -172,7 +174,7 @@ public struct BinaryProtocol {
         guard !payloadOverflow else { return .invalid }
         let (total, sigOverflow) = withPayload.addingReportingOverflow(hasSignature ? signatureSize : 0)
         guard !sigOverflow, total > 0 else { return .invalid }
-        return .length(total)
+        return isUndecodable ? .undecodable(total) : .length(total)
     }
 
     private static func lengthFieldSize(for version: UInt8) -> Int {

@@ -94,6 +94,7 @@ struct NotificationStreamAssembler {
 
             let activeSlice = buffer[start..<buffer.endIndex]
             let frameLength: Int
+            var isUndecodable = false
             switch BinaryProtocol.expectedFrameLength(for: activeSlice) {
             case .incomplete:
                 break loop
@@ -104,6 +105,11 @@ struct NotificationStreamAssembler {
                 break loop
             case .length(let expected):
                 frameLength = expected
+            case .undecodable(let expected):
+                // The header is whole, so this frame's end is known: skip just
+                // this frame instead of resetting and losing the frames behind it.
+                frameLength = expected
+                isUndecodable = true
             }
 
             guard frameLength > 0, frameLength <= maxFrameLength else {
@@ -134,6 +140,13 @@ struct NotificationStreamAssembler {
 
             pendingFrameStartedAt = nil
             pendingFrameExpectedLength = 0
+
+            if isUndecodable {
+                SecureLogger.warning("⚠️ Skipping undecodable notification frame (\(frameLength)B)", category: .ble)
+                readOffset &+= frameLength
+                _ = discardLeadingPaddingIfPresent()
+                continue
+            }
 
             if readOffset == 0 && frameLength == buffer.count {
                 frames.append(buffer)
