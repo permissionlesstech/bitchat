@@ -298,4 +298,50 @@ struct AccountThreadIdentityTests {
         #expect(result.geoDMGeohashByPeerID == [moved.id: "u4pru"])
         #expect(result.deletedBeforeByKey == [moved.id: Date(timeIntervalSince1970: 1_010)])
     }
+
+    /// Left on the old key, these records would be dropped: READ would go out
+    /// again, or for a read that was withheld, and a deleted message could
+    /// come back.
+    @Test
+    func storedLegacyLocationThreadKeepsItsReadAndDeleteRecords() {
+        let locationPubkey = String(repeating: "f6", count: 32)
+        let accountPubkey = String(repeating: "07", count: 32)
+        let legacy = PeerID(nostr_: locationPubkey)
+        let moved = PeerID(nostr_: locationPubkey, geohash: "u4pru")
+        let account = PeerID(nostr_: accountPubkey)
+        let snapshot = EncryptedHistoryStore.Snapshot(
+            messagesByPeerID: [
+                legacy.id: [row("sent", legacy, at: 1_001), row("held", legacy, at: 1_002)],
+                account.id: [row("sent", account, at: 1_003)]
+            ],
+            unreadPeerIDs: [legacy.id],
+            firstUnreadMessageIDByPeerID: [legacy.id: "held"],
+            nostrKeyMapping: [legacy.id: locationPubkey, account.id: accountPubkey],
+            geoDMGeohashByPeerID: [legacy.id: "u4pru"],
+            scopedReadReceipts: [
+                ScopedReadReceipt(threadID: legacy.id, messageID: "sent"),
+                ScopedReadReceipt(threadID: legacy.id, messageID: "held"),
+                ScopedReadReceipt(threadID: account.id, messageID: "sent")
+            ],
+            scopedWithheldReadReceipts: [ScopedReadReceipt(threadID: legacy.id, messageID: "held")],
+            deletedThreadMessages: [
+                .init(threadID: legacy.id, messageID: "gone"),
+                .init(threadID: account.id, messageID: "gone")
+            ]
+        )
+
+        let result = snapshot.movingLocationThreadsToGeohashKeys()
+
+        #expect(Set(result.scopedReadReceipts) == [
+            ScopedReadReceipt(threadID: moved.id, messageID: "sent"),
+            ScopedReadReceipt(threadID: moved.id, messageID: "held"),
+            ScopedReadReceipt(threadID: account.id, messageID: "sent")
+        ])
+        #expect(result.scopedWithheldReadReceipts == [ScopedReadReceipt(threadID: moved.id, messageID: "held")])
+        #expect(result.deletedThreadMessages == [
+            .init(threadID: moved.id, messageID: "gone"),
+            .init(threadID: account.id, messageID: "gone")
+        ])
+        #expect(result.firstUnreadMessageIDByPeerID == [moved.id: "held"])
+    }
 }

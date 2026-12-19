@@ -1508,6 +1508,22 @@ extension EncryptedHistoryStore.Snapshot {
             unreadPeerIDs.removeAll { $0 == old || $0 == new }
             unreadPeerIDs.append(new)
         }
+        if let anchor = firstUnreadMessageIDByPeerID.removeValue(forKey: old),
+           firstUnreadMessageIDByPeerID[new] == nil {
+            firstUnreadMessageIDByPeerID[new] = anchor
+        }
+        // These records name their thread. Left on the old key, READ would go
+        // out again and a deleted message could come back.
+        func moving(_ records: [ScopedReadReceipt]) -> [ScopedReadReceipt] {
+            ScopedReadReceipt.sorted(Set(records.map {
+                $0.threadID == old ? ScopedReadReceipt(threadID: new, messageID: $0.messageID) : $0
+            }))
+        }
+        scopedReadReceipts = moving(scopedReadReceipts)
+        scopedWithheldReadReceipts = moving(scopedWithheldReadReceipts)
+        deletedThreadMessages = deletedThreadMessages.map {
+            $0.threadID == old ? .init(threadID: new, messageID: $0.messageID) : $0
+        }
         nostrKeyMapping[new] = nostrKeyMapping.removeValue(forKey: old)
         geoDMGeohashByPeerID[new] = geoDMGeohashByPeerID.removeValue(forKey: old)
         if let cutoff = deletedBeforeByKey.removeValue(forKey: old) {
