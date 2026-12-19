@@ -672,4 +672,46 @@ extension PerformanceBaselineTests {
 
         reportThroughput("palette.rebuildAtScale", samples: samples, operations: rebuildsPerPass, unit: "rebuilds")
     }
+
+    func testSpamFilterSteadyStateCheck() {
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let messagesPerPass = 600
+        let words = [
+            "amber", "beacon", "canyon", "delta", "ember", "forest", "glacier", "harbor",
+            "island", "jasper", "kestrel", "lantern", "meadow", "nebula", "orchard", "prairie",
+            "quartz", "ripple", "summit", "timber", "uplift", "valley", "willow", "zephyr",
+            "anchor", "bridge", "clover", "drift", "echo", "falcon", "granite", "horizon"
+        ]
+        var state: UInt64 = 0x9E37_79B9_7F4A_7C15
+        func nextWord() -> String {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return words[Int((state >> 33) % UInt64(words.count))]
+        }
+        let contents: [String] = (0..<messagesPerPass).map { i in
+            let body = (0..<12).map { _ in nextWord() }.joined(separator: " ")
+            return "Msg \(i): \(body)!"
+        }
+        var samples: [TimeInterval] = []
+
+        measure {
+            let filter = SpamFilter(clock: { baseDate })
+            let start = Date()
+            var allowed = 0
+            for i in 0..<messagesPerPass {
+                let verdict = filter.check(
+                    senderKey: "peer-\(i)",
+                    messageID: "spam-perf-\(i)",
+                    content: contents[i],
+                    timestamp: baseDate
+                )
+                if verdict == .allowed {
+                    allowed += 1
+                }
+            }
+            samples.append(Date().timeIntervalSince(start))
+            XCTAssertEqual(allowed, messagesPerPass)
+        }
+
+        reportThroughput("spam.steadyStateCheck", samples: samples, operations: messagesPerPass, unit: "checks")
+    }
 }

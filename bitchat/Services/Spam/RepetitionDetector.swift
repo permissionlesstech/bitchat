@@ -20,16 +20,33 @@ enum RepetitionDetector {
     /// are dropped, whitespace runs become one space and the result is
     /// lowercased and capped to `maxLength` scalars.
     static func normalize(_ text: String, maxLength: Int) -> [Int] {
+        guard maxLength > 0 else { return [] }
+        if let ascii = normalizeASCIIFastPath(text, maxLength: maxLength) {
+            return ascii
+        }
         // Disguises add at most a few scalars per visible character; bound the work up front.
-        let scalars = text.unicodeScalars
-        let head = scalars.count > maxLength * 4
-            ? String(String.UnicodeScalarView(scalars.prefix(maxLength * 4)))
-            : text
+        let scalarLimit = maxLength > Int.max / 4 ? Int.max : maxLength * 4
+        let head: String
+        if text.utf8.count > scalarLimit {
+            let scalars = text.unicodeScalars
+            if scalars.count > scalarLimit {
+                head = String(String.UnicodeScalarView(scalars.prefix(scalarLimit)))
+            } else {
+                head = text
+            }
+        } else {
+            head = text
+        }
         var out: [Int] = []
-        out.reserveCapacity(min(maxLength, head.unicodeScalars.count))
+        out.reserveCapacity(min(maxLength, head.utf8.count))
         var pendingSpace = false
         for scalar in head.decomposedStringWithCompatibilityMapping.unicodeScalars {
             if out.count >= maxLength { break }
+            let value = scalar.value
+            if value < 0x80 {
+                appendNormalizedASCII(UInt8(value), maxLength: maxLength, out: &out, pendingSpace: &pendingSpace)
+                continue
+            }
             if isMark(scalar) || isInvisible(scalar) { continue }
             if isWhitespace(scalar) {
                 pendingSpace = !out.isEmpty
@@ -40,6 +57,43 @@ enum RepetitionDetector {
             out.append(lowercase(scalar))
         }
         return out
+    }
+
+    /// Single-pass UTF-8 normalization for pure-ASCII prefixes, avoiding
+    /// `decomposedStringWithCompatibilityMapping` NSString bridging and
+    /// per-character `lowercaseMapping` String allocations.
+    private static func normalizeASCIIFastPath(_ text: String, maxLength: Int) -> [Int]? {
+        text.utf8.withContiguousStorageIfAvailable { bytes -> [Int]? in
+            let scanLimit = maxLength > Int.max / 4 ? bytes.count : min(bytes.count, maxLength * 4)
+            var out: [Int] = []
+            out.reserveCapacity(min(maxLength, scanLimit))
+            var pendingSpace = false
+            var i = 0
+            while i < scanLimit {
+                if out.count >= maxLength { break }
+                let b = bytes[i]
+                if b >= 0x80 { return nil }
+                appendNormalizedASCII(b, maxLength: maxLength, out: &out, pendingSpace: &pendingSpace)
+                i &+= 1
+            }
+            return out
+        } ?? nil
+    }
+
+    @inline(__always)
+    private static func appendNormalizedASCII(
+        _ b: UInt8,
+        maxLength: Int,
+        out: inout [Int],
+        pendingSpace: inout Bool
+    ) {
+        if b > 0x20 && b < 0x7F {
+            if pendingSpace && out.count < maxLength - 1 { out.append(0x20) }
+            pendingSpace = false
+            out.append(Int((b >= 0x41 && b <= 0x5A) ? (b &+ 32) : b))
+        } else if b == 0x20 || (b >= 0x09 && b <= 0x0D) {
+            pendingSpace = !out.isEmpty
+        }
     }
 
     private static func isWhitespace(_ scalar: Unicode.Scalar) -> Bool {
@@ -209,6 +263,51 @@ enum RepetitionDetector {
         return gain
     }
 
+    /// Flat character-position index for `alignmentUpperBound`.
+    /// ASCII scalars (`0..<128`) use a direct lookup table over one packed
+    /// `flatIndices` array (avoiding per-character dictionary hashing);
+    /// non-ASCII scalars use `nonASCII`.
+    struct PositionIndex {
+        let flatIndices: [Int]
+        let asciiStarts: [Int]
+        let asciiEnds: [Int]
+        let nonASCII: [Int: [Int]]
+
+        init(_ text: [Int]) {
+            var counts = [Int](repeating: 0, count: 128)
+            var extra: [Int: [Int]] = [:]
+            for (j, point) in text.enumerated() {
+                if point >= 0 && point < 128 {
+                    counts[point] &+= 1
+                } else {
+                    extra[point, default: []].append(j)
+                }
+            }
+            var starts = [Int](repeating: 0, count: 128)
+            var ends = [Int](repeating: 0, count: 128)
+            var total = 0
+            for c in 0..<128 where counts[c] > 0 {
+                starts[c] = total
+                ends[c] = total
+                total &+= counts[c]
+            }
+            var packed = [Int](repeating: 0, count: total)
+            if total > 0 {
+                packed.withUnsafeMutableBufferPointer { dst in
+                    for (j, point) in text.enumerated() where point >= 0 && point < 128 {
+                        let pos = ends[point]
+                        dst[pos] = j
+                        ends[point] = pos &+ 1
+                    }
+                }
+            }
+            self.flatIndices = packed
+            self.asciiStarts = starts
+            self.asciiEnds = ends
+            self.nonASCII = extra
+        }
+    }
+
     /// Where each character occurs in a text, for `alignmentUpperBound`.
     static func positions(_ text: [Int]) -> [Int: [Int]] {
         var positions: [Int: [Int]] = [:]
@@ -235,16 +334,109 @@ enum RepetitionDetector {
                 for j in matches { counts[i - j + offset] += 1 }
             }
         }
-        var top = [Int](repeating: 0, count: max(1, maxPeaks))
-        for count in diagonals where count > top[top.count - 1] {
-            var k = top.count - 1
-            while k > 0 && top[k - 1] < count {
-                top[k] = top[k - 1]
-                k -= 1
+        return sumTopDiagonals(diagonals, count: diagonals.count, maxPeaks: maxPeaks, limit: min(a.count, b.count))
+    }
+
+    /// Fast-path `alignmentUpperBound` using a prebuilt flat `PositionIndex`
+    /// and a caller-owned `diagonals` scratch buffer.
+    static func alignmentUpperBound(
+        _ a: [Int],
+        _ b: [Int],
+        positionIndex: PositionIndex,
+        maxPeaks: Int,
+        diagonals: inout [Int]
+    ) -> Int {
+        guard !a.isEmpty, !b.isEmpty else { return 0 }
+        let diagCount = a.count + b.count - 1
+        if diagonals.count < diagCount {
+            diagonals = [Int](repeating: 0, count: diagCount)
+        } else {
+            diagonals.withUnsafeMutableBufferPointer { buf in
+                buf.baseAddress?.initialize(repeating: 0, count: diagCount)
             }
-            top[k] = count
         }
-        return min(top.reduce(0, +), min(a.count, b.count))
+        let offset = b.count - 1
+        let hasNonASCII = !positionIndex.nonASCII.isEmpty
+        diagonals.withUnsafeMutableBufferPointer { countsBuf in
+            let counts = countsBuf.baseAddress!
+            positionIndex.flatIndices.withUnsafeBufferPointer { flatBuf in
+                let flat = flatBuf.baseAddress
+                positionIndex.asciiStarts.withUnsafeBufferPointer { startsBuf in
+                    positionIndex.asciiEnds.withUnsafeBufferPointer { endsBuf in
+                        let starts = startsBuf.baseAddress!
+                        let ends = endsBuf.baseAddress!
+                        a.withUnsafeBufferPointer { aBuf in
+                            let aPtr = aBuf.baseAddress!
+                            let aCount = aBuf.count
+                            var i = 0
+                            while i < aCount {
+                                let point = aPtr[i]
+                                if point >= 0 && point < 128 {
+                                    var k = starts[point]
+                                    let end = ends[point]
+                                    if k < end, let flat {
+                                        let base = i + offset
+                                        while k < end {
+                                            counts[base - flat[k]] &+= 1
+                                            k &+= 1
+                                        }
+                                    }
+                                } else if hasNonASCII, let matches = positionIndex.nonASCII[point] {
+                                    for j in matches {
+                                        counts[i - j + offset] &+= 1
+                                    }
+                                }
+                                i &+= 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return sumTopDiagonals(diagonals, count: diagCount, maxPeaks: maxPeaks, limit: min(a.count, b.count))
+    }
+
+    private static func sumTopDiagonals(_ diagonals: [Int], count: Int, maxPeaks: Int, limit: Int) -> Int {
+        let peaks = max(1, maxPeaks)
+        if peaks == 3 {
+            var t0 = 0
+            var t1 = 0
+            var t2 = 0
+            diagonals.withUnsafeBufferPointer { buf in
+                let ptr = buf.baseAddress!
+                var i = 0
+                while i < count {
+                    let c = ptr[i]
+                    if c > t2 {
+                        if c > t0 {
+                            t2 = t1
+                            t1 = t0
+                            t0 = c
+                        } else if c > t1 {
+                            t2 = t1
+                            t1 = c
+                        } else {
+                            t2 = c
+                        }
+                    }
+                    i &+= 1
+                }
+            }
+            return min(t0 + t1 + t2, limit)
+        }
+        var top = [Int](repeating: 0, count: peaks)
+        for i in 0..<count {
+            let value = diagonals[i]
+            if value > top[peaks - 1] {
+                var k = peaks - 1
+                while k > 0 && top[k - 1] < value {
+                    top[k] = top[k - 1]
+                    k -= 1
+                }
+                top[k] = value
+            }
+        }
+        return min(top.reduce(0, +), limit)
     }
 
     /// Distinct character trigrams as sorted hashes, for a cheap pre-check before `align`.

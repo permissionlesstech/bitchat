@@ -19,6 +19,18 @@ enum LinkCounter {
 
     static func count(_ text: String) -> Int {
         guard let link else { return 0 }
+        // Every branch of `link` (`https?://`, `www.`, or `<host>.<tld>`)
+        // requires either `.` or `:`. Skip regex and NSString bridging when
+        // neither ASCII byte appears in UTF-8.
+        let hasCandidateByte = text.utf8.withContiguousStorageIfAvailable { bytes in
+            for b in bytes {
+                if b == UInt8(ascii: ".") || b == UInt8(ascii: ":") {
+                    return true
+                }
+            }
+            return false
+        } ?? (text.utf8.contains(UInt8(ascii: ".")) || text.utf8.contains(UInt8(ascii: ":")))
+        guard hasCandidateByte else { return 0 }
         return link.numberOfMatches(in: text, range: NSRange(text.startIndex..., in: text))
     }
 }

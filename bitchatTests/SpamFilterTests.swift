@@ -803,6 +803,130 @@ import Testing
             #expect(h.send(payload, sender: "spoof-\(idx)-s3") == .repeatedAcrossUsers)
         }
     }
+
+    // MARK: - Fast-path equivalence and ring compaction
+
+    @Test func asciiFastPathMatchesUnicodeNormalizationAcrossAllBytesAndBounds() {
+        func referenceNormalize(_ text: String, maxLength: Int) -> [Int] {
+            guard maxLength > 0 else { return [] }
+            let scalars = text.unicodeScalars
+            let head = scalars.count > maxLength * 4
+                ? String(String.UnicodeScalarView(scalars.prefix(maxLength * 4)))
+                : text
+            var out: [Int] = []
+            var pendingSpace = false
+            for scalar in head.decomposedStringWithCompatibilityMapping.unicodeScalars {
+                if out.count >= maxLength { break }
+                let isMark = switch scalar.properties.generalCategory {
+                case .nonspacingMark, .spacingMark, .enclosingMark: true
+                default: false
+                }
+                let isWhitespace = scalar.properties.isWhitespace
+                let isInvisible = switch scalar.properties.generalCategory {
+                case .format: true
+                case .control: !isWhitespace
+                default: false
+                }
+                if isMark || isInvisible { continue }
+                if isWhitespace {
+                    pendingSpace = !out.isEmpty
+                    continue
+                }
+                if pendingSpace && out.count < maxLength - 1 { out.append(0x20) }
+                pendingSpace = false
+                let mapped = scalar.properties.lowercaseMapping.unicodeScalars
+                let lower = (mapped.count == 1 ? mapped.first?.value : nil) ?? scalar.value
+                out.append(Int(lower))
+            }
+            return out
+        }
+
+        // Every ASCII scalar 0x00...0x7F wrapped in spaces and letters.
+        for code in UInt8(0)...UInt8(127) {
+            let scalar = Unicode.Scalar(code)
+            let sample = "  A\(scalar)B\t\(scalar)Z  "
+            for maxLen in [0, 1, 2, 3, 4, 8, 32] {
+                #expect(
+                    RepetitionDetector.normalize(sample, maxLength: maxLen) == referenceNormalize(sample, maxLength: maxLen),
+                    "ASCII byte \(code) maxLength=\(maxLen)"
+                )
+            }
+        }
+
+        // Non-contiguous NSString-backed String + ASCII prefix before non-ASCII.
+        let bridged = ("  Hello\t\tWORLD\u{0007}  " as NSString) as String
+        #expect(RepetitionDetector.normalize(bridged, maxLength: 100) == referenceNormalize(bridged, maxLength: 100))
+
+        let mixedBoundary = "abcdef\u{0301}ghij café"
+        for maxLen in [3, 5, 6, 7, 20] {
+            #expect(RepetitionDetector.normalize(mixedBoundary, maxLength: maxLen) == referenceNormalize(mixedBoundary, maxLength: maxLen))
+        }
+    }
+
+    @Test func linkCounterFastPathPreservesBoundaryCases() {
+        #expect(LinkCounter.count("just plain chat without dots or colons") == 0)
+        #expect(LinkCounter.count("time is 12:30 and someone@example") == 0)
+        #expect(LinkCounter.count("https://localhost/api and http://intranet:8080/v1") == 2)
+        #expect(LinkCounter.count("visit www.example.org and example.net/path") == 2)
+        let bridged = ("see https://example.org/test today" as NSString) as String
+        #expect(LinkCounter.count(bridged) == 1)
+    }
+
+    @Test func positionIndexUpperBoundMatchesDictionaryUpperBound() {
+        let pairs: [(String, String)] = [
+            ("free sats for everyone now", "free sats for everyone!! now"),
+            ("Café au lait crème brûlée", "cafe au lait creme brulee 😀🎉"),
+            ("", "nonempty"),
+            ("alpha beta gamma delta epsilon", "zeta eta theta iota kappa"),
+            ("abababababababababab", "babababababababababa")
+        ]
+        var scratch: [Int] = []
+        for (rawA, rawB) in pairs {
+            let a = RepetitionDetector.normalize(rawA, maxLength: 280)
+            let b = RepetitionDetector.normalize(rawB, maxLength: 280)
+            let dict = RepetitionDetector.positions(b)
+            let index = RepetitionDetector.PositionIndex(b)
+            for maxPeaks in [1, 2, 3, 5] {
+                let expected = RepetitionDetector.alignmentUpperBound(a, b, positionsInB: dict, maxPeaks: maxPeaks)
+                let actual = RepetitionDetector.alignmentUpperBound(
+                    a,
+                    b,
+                    positionIndex: index,
+                    maxPeaks: maxPeaks,
+                    diagonals: &scratch
+                )
+                #expect(actual == expected, "maxPeaks=\(maxPeaks) rawA=\(rawA)")
+            }
+        }
+    }
+
+    @Test func crossUserHistoryCompactsRingAndTrigramPostingsAcrossEvictions() {
+        var config = SpamFilterConfig()
+        config.repetition.crossUserHistorySize = 8
+        config.repetition.crossUserAllowedRepeats = 1
+        let h = Harness()
+        h.filter.config = config
+
+        // First copy of target enters the ring.
+        let target = "meet near the old harbor gate at dusk"
+        #expect(h.send(target, sender: "u0") == .allowed)
+
+        // Push > 40 distinct messages sharing a common trigram ("the ") so
+        // both `recentTextsHead` and `TrigramPostings.head` compact repeatedly.
+        for i in 1...40 {
+            let filler = "the " + h.prose(48)
+            #expect(h.send(filler, sender: "u\(i)") == .allowed)
+        }
+
+        // `target` was evicted, so two more users can post it (`crossUserAllowedRepeats = 1`)
+        // before the third triggers `.repeatedAcrossUsers`.
+        #expect(h.send(target, sender: "v1") == .allowed)
+        #expect(h.send(target, sender: "v2") == .allowed)
+        #expect(h.send(target, sender: "v3") == .repeatedAcrossUsers)
+
+        h.filter.reset()
+        #expect(h.send(target, sender: "v4") == .allowed)
+    }
 }
 
 @Suite struct SpamFilterSettingsTests {

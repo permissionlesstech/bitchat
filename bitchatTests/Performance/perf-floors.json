@@ -109,7 +109,8 @@
     "locationNotes.dedupAndReactions": 30000,
     "cashu.exactChangeSelection": 4000,
     "nse.metadataRoundTrip": 250,
-    "palette.rebuildAtScale": 160
+    "palette.rebuildAtScale": 160,
+    "spam.steadyStateCheck": 300
   },
   "_slowest_observed_ci_numbers_2026_06": {
     "nostrInbound.fresh": 918,
