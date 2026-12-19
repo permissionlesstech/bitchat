@@ -75,6 +75,10 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             torAwaitReady: { _ in true }
         )
         deps.torIsReady = { torIsReady }
+        // The live default writes `TorManager.shared`, which suites running
+        // in parallel read. A runtime launched backgrounded from here would
+        // leave that singleton in background for the rest of the process.
+        deps.setTorAppForeground = { _ in }
         deps.notificationCenter = NotificationCenter()
         deps.shouldRequestNotificationsAtStart = { false }
         deps.registerNotificationCategories = {}
