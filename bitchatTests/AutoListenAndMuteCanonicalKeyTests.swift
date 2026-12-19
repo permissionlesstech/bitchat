@@ -371,6 +371,72 @@ struct AutoListenAndMuteCanonicalKeyTests {
         }
     }
 
+    @Test("Deleting a linked account DM row keeps the contact's Noise chats, pin, favorite, and route")
+    func deleteAccountDMRowKeepsBoundContact() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            try await withIsolatedSharedDefaults {
+                let harness = makeHarness(useRealIdentityManager: true)
+                defer { harness.cleanup() }
+
+                let nostr = try NostrIdentity.generate()
+                let account = PeerID(nostr_: nostr.publicKeyHex)
+                let noiseKey = TestHelpers.generateRandomData(length: 32)
+                let stable = PeerID(hexData: noiseKey)
+                let short = PeerID(publicKey: noiseKey)
+                let fingerprint = noiseKey.sha256Fingerprint()
+                defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey) }
+
+                FavoritesPersistenceService.shared.establishMutualFavorite(
+                    peerNoisePublicKey: noiseKey,
+                    peerNostrPublicKey: nostr.npub,
+                    peerNickname: "Carol"
+                )
+                harness.vm.nostrPeerRouteStore.upsert(
+                    noisePublicKey: noiseKey,
+                    nostrPubkey: nostr.publicKeyHex,
+                    nickname: "Carol"
+                )
+                harness.vm.registerNostrKeyMapping(nostr.publicKeyHex, for: account)
+                NostrPeerInteropStore.shared.recordMode(.bitchatNIP44v2, forPubkeyHex: nostr.publicKeyHex)
+                for peerID in [account, stable, short] {
+                    _ = harness.conversations.append(
+                        BitchatMessage(
+                            id: "message-\(peerID.id)",
+                            sender: "Carol",
+                            content: "hello",
+                            timestamp: Date(),
+                            isRelay: false,
+                            isPrivate: true,
+                            senderPeerID: peerID
+                        ),
+                        to: .directPeer(peerID)
+                    )
+                }
+                InboxPinnedChats.toggle(fingerprint)
+                InboxMutedChats.toggle(fingerprint)
+
+                harness.vm.deleteInboxConversation(peerID: account, pinKey: account.id, isGroup: false)
+
+                #expect(harness.conversations.conversationsByID[.directPeer(account)] == nil)
+                #expect(harness.conversations.conversationsByID[.directPeer(stable)]?.messages.count == 1)
+                #expect(harness.conversations.conversationsByID[.directPeer(short)]?.messages.count == 1)
+                #expect(InboxPinnedChats.isPinned(fingerprint))
+                #expect(!InboxMutedChats.isMuted(fingerprint))
+                #expect(FavoritesPersistenceService.shared.isFavorite(noiseKey))
+                #expect(harness.vm.nostrPeerRouteStore.route(forFingerprint: fingerprint) != nil)
+
+                // Deleting the contact row still removes the whole contact.
+                harness.vm.deleteInboxConversation(peerID: stable, pinKey: fingerprint, isGroup: false)
+
+                #expect(harness.conversations.conversationsByID[.directPeer(stable)] == nil)
+                #expect(harness.conversations.conversationsByID[.directPeer(short)] == nil)
+                #expect(!InboxPinnedChats.isPinned(fingerprint))
+                #expect(!FavoritesPersistenceService.shared.isFavorite(noiseKey))
+                #expect(harness.vm.nostrPeerRouteStore.route(forFingerprint: fingerprint) == nil)
+            }
+        }
+    }
+
     @Test("deleteInboxConversation cleans up bound Noise policies and mutes for account DMs while preserving contacts on non-Noise prefixed IDs")
     func deleteInboxConversationCleansAccountDMBoundNoiseKeysAndProtectsNonNoisePrefixes() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
