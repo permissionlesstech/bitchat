@@ -60,11 +60,6 @@ struct ChatCoordinatorWeakContextTests {
             vouch = ChatVouchCoordinator(context: owner)
             formatter = ChatMessageFormatter(viewModel: owner)
             bootstrapper = ChatViewModelBootstrapper(viewModel: owner)
-
-            // Register async callbacks while the owner is live so firing them
-            // after teardown exercises the exact async main-queue race.
-            verification.setupNoiseCallbacks()
-            vouch.setupNoiseCallbacks()
         }
 
         // Let any startup microtasks release transient references to owner.

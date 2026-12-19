@@ -1153,6 +1153,38 @@ struct ChatLiveVoiceCoordinatorTests {
         #expect(try Data(contentsOf: fallbackURL) == ADTSFramer.frame(frame))
     }
 
+    @Test func idleTimeoutFinalizesBurstAfterContextDeallocates() async throws {
+        let (store, _, cleanup) = try makeTempStore()
+        defer { cleanup() }
+
+        weak var weakContext: MockChatLiveVoiceContext?
+        let coordinator: ChatLiveVoiceCoordinator
+        let bubble: BitchatMessage
+
+        do {
+            let context = MockChatLiveVoiceContext()
+            weakContext = context
+            coordinator = ChatLiveVoiceCoordinator(
+                context: context,
+                fileStore: store,
+                sweepsOnInit: false,
+                idleTimeoutSeconds: 0.05
+            )
+            coordinator.liveVoiceEnabled = { true }
+            let frames = VoiceBurstPacket.Kind.frames([Data(repeating: 0x0A, count: 40)])
+            send(try #require(VoiceBurstPacket(burstID: makeBurstID(0x94), seq: 1, kind: frames)), to: coordinator, from: peer)
+            bubble = try #require(context.handledPrivateMessages.first)
+            #expect(coordinator.isLiveVoiceMessage(bubble))
+        }
+
+        #expect(weakContext == nil)
+        let finalized = await TestHelpers.waitUntil(
+            { !coordinator.isLiveVoiceMessage(bubble) },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(finalized)
+    }
+
     @Test func rescheduleIdleTimeoutExtendsMonotonicDeadlineAndFinalizesAllFrames() async throws {
         let (store, incoming, cleanup) = try makeTempStore()
         defer { cleanup() }
@@ -1254,7 +1286,7 @@ struct ChatLiveVoiceCoordinatorTests {
             to: try #require(coordinator),
             from: peer
         )
-        // Let idleTask enter Task.sleep, then drop coordinator and its unowned context.
+        // Let idleTask enter Task.sleep, then drop coordinator and its context.
         await Task.yield()
         coordinator = nil
         context = nil
