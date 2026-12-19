@@ -78,8 +78,11 @@ struct CashuWalletSheetView: View {
 
     static func spendableBalancesByUnit(from wallet: CashuWalletStore) -> [String: Int] {
         let lockedIDs = wallet.pendingSwapInputIDs
+        let lockedSecrets = wallet.pendingSwapInputSecrets
         var totals: [String: Int] = [:]
-        for entry in wallet.proofs where entry.status == .unspent && !lockedIDs.contains(entry.id) {
+        for entry in wallet.proofs
+            where entry.status == .unspent
+                && !wallet.isProofLocked(entry, lockedIDs: lockedIDs, lockedSecrets: lockedSecrets) {
             totals[entry.unit, default: 0] += entry.proof.amount
         }
         return totals

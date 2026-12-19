@@ -213,10 +213,21 @@ final class CashuWalletStore: ObservableObject {
     var reservedProofIDs: Set<String> = [] {
         didSet { invalidateClaimLookupCache() }
     }
+    /// In-flight swap input `(canonicalMintURL, secret)` keys reserved alongside
+    /// `reservedProofIDs` so short NUT-02 v2 keyset IDs and their 66-hex full
+    /// counterparts cannot both reserve and submit the same underlying proof.
+    var reservedProofSecrets: Set<String> = [] {
+        didSet { invalidateClaimLookupCache() }
+    }
     /// In-flight claim proof IDs reserved synchronously across ALL mint entries of a
     /// `claimToken` call before any network `await` so concurrent multi-mint claims
     /// cannot race on later entries while earlier mints are mid-swap.
     var inFlightClaimProofIDs: Set<String> = [] {
+        didSet { invalidateClaimLookupCache() }
+    }
+    /// In-flight claim `(canonicalMintURL, secret)` keys populated directly alongside
+    /// `inFlightClaimProofIDs` without reparsing untrusted pipe-delimited proof IDs.
+    var inFlightClaimProofSecrets: Set<String> = [] {
         didSet { invalidateClaimLookupCache() }
     }
     /// IDs of `PendingSwapIntent` entries currently owned by a live `swapProofsWithMint`
@@ -328,6 +339,26 @@ final class CashuWalletStore: ObservableObject {
         return ids
     }
 
+    var pendingSwapInputSecrets: Set<String> {
+        var secrets = reservedProofSecrets
+        for intent in pendingSwaps {
+            let canonicalMint = CashuProtocol.canonicalMintURL(intent.mintURL)
+            for proof in intent.inputProofs {
+                secrets.insert(Self.proofSecretKey(canonicalMintURL: canonicalMint, secret: proof.secret))
+            }
+        }
+        return secrets
+    }
+
+    func isProofLocked(
+        _ entry: StoredCashuProof,
+        lockedIDs: Set<String>,
+        lockedSecrets: Set<String>
+    ) -> Bool {
+        lockedIDs.contains(entry.id)
+            || lockedSecrets.contains(Self.proofSecretKey(canonicalMintURL: entry.mintURL, secret: entry.proof.secret))
+    }
+
     /// Offline-claimed proofs waiting for an online mint swap.
     var pendingClaimBalancesByUnit: [String: Int] {
         var totals: [String: Int] = [:]
@@ -340,11 +371,12 @@ final class CashuWalletStore: ObservableObject {
     /// Total spendable balance for a given unit (and optional mint).
     func spendableBalance(unit: String = "sat", mintURL: String? = nil) -> Int {
         let lockedIDs = pendingSwapInputIDs
+        let lockedSecrets = pendingSwapInputSecrets
         let canonicalFilterMint = mintURL.map(CashuProtocol.canonicalMintURL)
         return proofs
             .filter {
                 $0.status == .unspent
-                    && !lockedIDs.contains($0.id)
+                    && !isProofLocked($0, lockedIDs: lockedIDs, lockedSecrets: lockedSecrets)
                     && $0.unit == unit
                     && (canonicalFilterMint == nil || $0.mintURL == canonicalFilterMint)
             }
@@ -410,11 +442,7 @@ final class CashuWalletStore: ObservableObject {
             }
         }
         known.formUnion(inFlightClaimProofIDs)
-        for pid in inFlightClaimProofIDs {
-            if let secretKey = Self.proofSecretKey(fromProofID: pid) {
-                knownSecrets.insert(secretKey)
-            }
-        }
+        knownSecrets.formUnion(inFlightClaimProofSecrets)
         var received = Set<String>()
         var pendingOffline = Set<String>()
         for tx in transactions {
@@ -511,7 +539,7 @@ final class CashuWalletStore: ObservableObject {
         // incoming token). Unlocked outbound `.pendingSend` proofs are intentionally NOT
         // pre-inserted into `knownIDs` so pasting back an unsent outbound token self-reclaims it.
         let lockedIDs = pendingSwapInputIDs.union(inFlightClaimProofIDs)
-        let lockedSecrets = Set(lockedIDs.compactMap(Self.proofSecretKey(fromProofID:)))
+        let lockedSecrets = pendingSwapInputSecrets.union(inFlightClaimProofSecrets)
         let claimedInputSet = Set(claimedInputProofIDs)
         let claimedInputSecrets = Set(claimedInputProofIDs.compactMap(Self.proofSecretKey(fromProofID:)))
         var knownIDs = Set<String>()
@@ -599,13 +627,22 @@ final class CashuWalletStore: ObservableObject {
         let claimReservationIDs: [String] = entriesToClaim.flatMap { item in
             item.newProofs.map { StoredCashuProof.makeID(canonicalMintURL: item.token.mintURL, keysetID: $0.id, secret: $0.secret) }
         }
+        let claimReservationSecrets: [String] = entriesToClaim.flatMap { item in
+            item.newProofs.map { Self.proofSecretKey(canonicalMintURL: item.token.mintURL, secret: $0.secret) }
+        }
         for pid in claimReservationIDs {
             inFlightClaimProofIDs.insert(pid)
+        }
+        for secretKey in claimReservationSecrets {
+            inFlightClaimProofSecrets.insert(secretKey)
         }
         defer {
             if wipeGeneration == gen {
                 for pid in claimReservationIDs {
                     inFlightClaimProofIDs.remove(pid)
+                }
+                for secretKey in claimReservationSecrets {
+                    inFlightClaimProofSecrets.remove(secretKey)
                 }
             }
         }
@@ -913,9 +950,10 @@ final class CashuWalletStore: ObservableObject {
         }
 
         let lockedIDs = pendingSwapInputIDs
+        let lockedSecrets = pendingSwapInputSecrets
         let mintProofIndices = proofs.indices.filter {
             proofs[$0].status == .unspent
-                && !lockedIDs.contains(proofs[$0].id)
+                && !isProofLocked(proofs[$0], lockedIDs: lockedIDs, lockedSecrets: lockedSecrets)
                 && proofs[$0].unit == unit
                 && proofs[$0].mintURL == targetMint
         }
@@ -986,9 +1024,10 @@ final class CashuWalletStore: ObservableObject {
                     throw CashuWalletError.mintSwapFailed(error.localizedDescription)
                 }
                 let refreshedLocked = pendingSwapInputIDs
+                let refreshedLockedSecrets = pendingSwapInputSecrets
                 activeIndices = proofs.indices.filter {
                     proofs[$0].status == .unspent
-                        && !refreshedLocked.contains(proofs[$0].id)
+                        && !isProofLocked(proofs[$0], lockedIDs: refreshedLocked, lockedSecrets: refreshedLockedSecrets)
                         && proofs[$0].unit == unit
                         && proofs[$0].mintURL == targetMint
                 }
@@ -1212,7 +1251,10 @@ final class CashuWalletStore: ObservableObject {
         //    rejected proofs first so one double-spent bearer token never blocks
         //    legitimate offline claims from settling.
         let lockedIDs = pendingSwapInputIDs.union(inFlightClaimProofIDs)
-        let pendingClaims = proofs.filter { $0.status == .pendingClaim && !lockedIDs.contains($0.id) }
+        let lockedSecrets = pendingSwapInputSecrets.union(inFlightClaimProofSecrets)
+        let pendingClaims = proofs.filter {
+            $0.status == .pendingClaim && !isProofLocked($0, lockedIDs: lockedIDs, lockedSecrets: lockedSecrets)
+        }
         let groupedClaims = Dictionary(grouping: pendingClaims) { "\($0.mintURL)|\($0.unit)" }
         for (_, entries) in groupedClaims {
             guard wipeGeneration == gen, let first = entries.first else { return }
@@ -1237,6 +1279,7 @@ final class CashuWalletStore: ObservableObject {
                 guard wipeGeneration == gen else { return }
                 let states = CashuMintClient.normalizeCheckStates(rawStates)
                 let activeLockedClaimIDs = pendingSwapInputIDs.union(inFlightClaimProofIDs)
+                let activeLockedClaimSecrets = pendingSwapInputSecrets.union(inFlightClaimProofSecrets)
                 var spentIDs = Set<String>()
                 var pendingAtMintIDs = Set<String>()
                 for (yHex, state) in states {
@@ -1252,7 +1295,7 @@ final class CashuWalletStore: ObservableObject {
                     for i in proofs.indices
                         where spentIDs.contains(proofs[i].id)
                             && proofs[i].status == .pendingClaim
-                            && !activeLockedClaimIDs.contains(proofs[i].id) {
+                            && !isProofLocked(proofs[i], lockedIDs: activeLockedClaimIDs, lockedSecrets: activeLockedClaimSecrets) {
                         spentEntries.append(proofs[i])
                         proofs[i].status = .spent
                     }
@@ -1269,7 +1312,10 @@ final class CashuWalletStore: ObservableObject {
                     }
                 }
                 let livePendingClaimIDs = Set(
-                    proofs.filter { $0.status == .pendingClaim && !activeLockedClaimIDs.contains($0.id) }.map(\.id)
+                    proofs.filter {
+                        $0.status == .pendingClaim
+                            && !isProofLocked($0, lockedIDs: activeLockedClaimIDs, lockedSecrets: activeLockedClaimSecrets)
+                    }.map(\.id)
                 )
                 candidates = entries.filter {
                     livePendingClaimIDs.contains($0.id)
@@ -1301,7 +1347,10 @@ final class CashuWalletStore: ObservableObject {
 
         // 2. Refresh pendingSend states via NUT-07 (skip proofs locked by an active or unresolved reclaim swap)
         let sendLockedIDs = pendingSwapInputIDs.union(inFlightClaimProofIDs)
-        let pendingSends = proofs.filter { $0.status == .pendingSend && !sendLockedIDs.contains($0.id) }
+        let sendLockedSecrets = pendingSwapInputSecrets.union(inFlightClaimProofSecrets)
+        let pendingSends = proofs.filter {
+            $0.status == .pendingSend && !isProofLocked($0, lockedIDs: sendLockedIDs, lockedSecrets: sendLockedSecrets)
+        }
         let groupedSends = Dictionary(grouping: pendingSends, by: \.mintURL)
         for (mintURL, entries) in groupedSends {
             guard wipeGeneration == gen else { return }
@@ -1323,6 +1372,7 @@ final class CashuWalletStore: ObservableObject {
                 guard wipeGeneration == gen else { return }
                 let states = CashuMintClient.normalizeCheckStates(rawStates)
                 let activeLockedSendIDs = pendingSwapInputIDs.union(inFlightClaimProofIDs)
+                let activeLockedSendSecrets = pendingSwapInputSecrets.union(inFlightClaimProofSecrets)
                 // Build O(1) index over live `.pendingSend` proofs once per mint batch
                 // instead of scanning `proofs` inside the per-spent-proof loop.
                 var pendingSendIndexByID: [String: Int] = [:]
@@ -1334,9 +1384,9 @@ final class CashuWalletStore: ObservableObject {
                 var touchedTxIDs = Set<String>()
                 for (yHex, state) in states where state == .spent {
                     if let pid = yToProofID[yHex],
-                       !activeLockedSendIDs.contains(pid),
                        let idx = pendingSendIndexByID[pid],
-                       proofs[idx].status == .pendingSend {
+                       proofs[idx].status == .pendingSend,
+                       !isProofLocked(proofs[idx], lockedIDs: activeLockedSendIDs, lockedSecrets: activeLockedSendSecrets) {
                         proofs[idx].status = .spent
                         if let txID = proofs[idx].sentTokenID {
                             touchedTxIDs.insert(txID)
@@ -1378,6 +1428,13 @@ final class CashuWalletStore: ObservableObject {
         let gen = wipeGeneration
         let entries = proofs.filter { $0.status == .pendingSend && $0.sentTokenID == txID }
         guard let first = entries.first else {
+            throw CashuWalletError.transactionNotReclaimable
+        }
+        // Reject reclaim synchronously if any proof (or its short/full v2 keyset alias
+        // for the same mint and secret) is currently locked by an in-flight claim or swap.
+        let activeLockedIDs = reservedProofIDs.union(inFlightClaimProofIDs)
+        let activeLockedSecrets = reservedProofSecrets.union(inFlightClaimProofSecrets)
+        guard !entries.contains(where: { isProofLocked($0, lockedIDs: activeLockedIDs, lockedSecrets: activeLockedSecrets) }) else {
             throw CashuWalletError.transactionNotReclaimable
         }
         let inputs = entries.map(\.proof)
@@ -1450,7 +1507,9 @@ final class CashuWalletStore: ObservableObject {
         pendingSwaps.removeAll(keepingCapacity: false)
         claimedInputProofIDs.removeAll(keepingCapacity: false)
         reservedProofIDs.removeAll(keepingCapacity: false)
+        reservedProofSecrets.removeAll(keepingCapacity: false)
         inFlightClaimProofIDs.removeAll(keepingCapacity: false)
+        inFlightClaimProofSecrets.removeAll(keepingCapacity: false)
         activeSwapIntentIDs.removeAll(keepingCapacity: false)
         swapRecoveryBackoff.removeAll(keepingCapacity: false)
         cachedKeysets.removeAll(keepingCapacity: false)

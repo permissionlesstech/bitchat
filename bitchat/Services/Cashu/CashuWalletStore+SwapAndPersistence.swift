@@ -90,11 +90,12 @@ extension CashuWalletStore {
                 guard wipeGeneration == gen else { return true }
                 if !spentIDs.isEmpty {
                     let activeLockedIDs = pendingSwapInputIDs.union(inFlightClaimProofIDs)
+                    let activeLockedSecrets = pendingSwapInputSecrets.union(inFlightClaimProofSecrets)
                     var quarantinedEntries: [StoredCashuProof] = []
                     for i in proofs.indices
                         where spentIDs.contains(proofs[i].id)
                             && proofs[i].status == .pendingClaim
-                            && !activeLockedIDs.contains(proofs[i].id) {
+                            && !isProofLocked(proofs[i], lockedIDs: activeLockedIDs, lockedSecrets: activeLockedSecrets) {
                         quarantinedEntries.append(proofs[i])
                         proofs[i].status = .spent
                     }
@@ -123,9 +124,12 @@ extension CashuWalletStore {
         if activeSwapIntentIDs.contains(intent.id) {
             return true
         }
+        let canonicalMint = CashuProtocol.canonicalMintURL(intent.mintURL)
         let activeIDs = reservedProofIDs.union(inFlightClaimProofIDs)
+        let activeSecrets = reservedProofSecrets.union(inFlightClaimProofSecrets)
         return intent.inputProofs.contains {
-            activeIDs.contains(StoredCashuProof.makeID(mintURL: intent.mintURL, keysetID: $0.id, secret: $0.secret))
+            activeIDs.contains(StoredCashuProof.makeID(mintURL: canonicalMint, keysetID: $0.id, secret: $0.secret))
+                || activeSecrets.contains(Self.proofSecretKey(canonicalMintURL: canonicalMint, secret: $0.secret))
         }
     }
 
@@ -272,9 +276,14 @@ extension CashuWalletStore {
     }
 
     func hasPendingReclaimWork(forTxID txID: String) -> Bool {
-        let txProofIDs = Set(proofs.filter { $0.sentTokenID == txID }.map(\.id))
+        let txEntries = proofs.filter { $0.sentTokenID == txID }
+        let txProofIDs = Set(txEntries.map(\.id))
+        let txProofSecrets = Set(txEntries.map {
+            Self.proofSecretKey(canonicalMintURL: $0.mintURL, secret: $0.proof.secret)
+        })
         let activeIDs = reservedProofIDs.union(inFlightClaimProofIDs)
-        if !txProofIDs.isDisjoint(with: activeIDs) {
+        let activeSecrets = reservedProofSecrets.union(inFlightClaimProofSecrets)
+        if !txProofIDs.isDisjoint(with: activeIDs) || !txProofSecrets.isDisjoint(with: activeSecrets) {
             return true
         }
         return pendingSwaps.contains { intent in
@@ -284,6 +293,7 @@ extension CashuWalletStore {
             let canonicalMint = CashuProtocol.canonicalMintURL(intent.mintURL)
             return intent.inputProofs.contains { p in
                 txProofIDs.contains(StoredCashuProof.makeID(mintURL: canonicalMint, keysetID: p.id, secret: p.secret))
+                    || txProofSecrets.contains(Self.proofSecretKey(canonicalMintURL: canonicalMint, secret: p.secret))
             }
         }
     }
@@ -321,18 +331,40 @@ extension CashuWalletStore {
         return merged
     }
 
+    private func buildProofIndexes() -> (byID: [String: Int], bySecret: [String: Int]) {
+        var byID: [String: Int] = [:]
+        var bySecret: [String: Int] = [:]
+        byID.reserveCapacity(proofs.count)
+        bySecret.reserveCapacity(proofs.count)
+        for (idx, entry) in proofs.enumerated() {
+            byID[entry.id] = idx
+            let secretKey = Self.proofSecretKey(canonicalMintURL: entry.mintURL, secret: entry.proof.secret)
+            if let existing = bySecret[secretKey] {
+                if proofs[existing].status == .spent && entry.status != .spent {
+                    bySecret[secretKey] = idx
+                }
+            } else {
+                bySecret[secretKey] = idx
+            }
+        }
+        return (byID, bySecret)
+    }
+
     private func unlockUnspentInputs(
         _ unspentInputs: [CashuProof],
         canonicalMint: String,
         intent: PendingSwapIntent,
         isClaim: Bool,
         claimedSet: Set<String>,
-        indexByID: inout [String: Int]
+        claimedSecrets: Set<String>,
+        indexByID: inout [String: Int],
+        indexBySecret: inout [String: Int]
     ) {
         let canRestoreUntracked = isClaim || intent.origin == nil
         for p in unspentInputs {
             let pid = StoredCashuProof.makeID(mintURL: canonicalMint, keysetID: p.id, secret: p.secret)
-            if let idx = indexByID[pid] {
+            let secretKey = Self.proofSecretKey(canonicalMintURL: canonicalMint, secret: p.secret)
+            if let idx = indexByID[pid] ?? indexBySecret[secretKey] {
                 if proofs[idx].status == .spent {
                     if proofs[idx].sentTokenID != nil {
                         proofs[idx].status = .pendingSend
@@ -342,8 +374,10 @@ extension CashuWalletStore {
                         proofs[idx].status = .unspent
                     }
                 }
-            } else if canRestoreUntracked && !claimedSet.contains(pid) {
-                indexByID[pid] = proofs.count
+            } else if canRestoreUntracked && !claimedSet.contains(pid) && !claimedSecrets.contains(secretKey) {
+                let newIdx = proofs.count
+                indexByID[pid] = newIdx
+                indexBySecret[secretKey] = newIdx
                 proofs.append(StoredCashuProof(
                     mintURL: canonicalMint,
                     unit: intent.unit,
@@ -470,7 +504,13 @@ extension CashuWalletStore {
                         let inputIDs = Set(intent.inputProofs.map {
                             StoredCashuProof.makeID(mintURL: canonicalMint, keysetID: $0.id, secret: $0.secret)
                         })
-                        let matchedInputs = proofs.filter { inputIDs.contains($0.id) }
+                        let inputSecrets = Set(intent.inputProofs.map {
+                            Self.proofSecretKey(canonicalMintURL: canonicalMint, secret: $0.secret)
+                        })
+                        let matchedInputs = proofs.filter {
+                            inputIDs.contains($0.id)
+                                || inputSecrets.contains(Self.proofSecretKey(canonicalMintURL: $0.mintURL, secret: $0.proof.secret))
+                        }
                         var settledClaimTxIDs = Set<String>()
                         var hasLegacyClaimInput = false
                         if let explicitClaimTxID = intent.claimTransactionID {
@@ -480,7 +520,9 @@ extension CashuWalletStore {
                         if let explicitReclaimTxID = intent.reclaimTransactionID {
                             reclaimTxIDs.insert(explicitReclaimTxID)
                         }
-                        for i in proofs.indices where inputIDs.contains(proofs[i].id) {
+                        for i in proofs.indices
+                            where inputIDs.contains(proofs[i].id)
+                                || inputSecrets.contains(Self.proofSecretKey(canonicalMintURL: proofs[i].mintURL, secret: proofs[i].proof.secret)) {
                             if let claimTxID = proofs[i].claimTransactionID {
                                 settledClaimTxIDs.insert(claimTxID)
                             } else if proofs[i].status == .pendingClaim {
@@ -625,21 +667,22 @@ extension CashuWalletStore {
 
                 let isClaim = isClaimOriginIntent(intent)
                 let claimedSet = Set(claimedInputProofIDs)
+                let claimedSecrets = Set(claimedInputProofIDs.compactMap(Self.proofSecretKey(fromProofID:)))
 
                 if spentInputs.isEmpty {
                     // Every input is `.unspent` (and none `.pending`): the mint definitely never
                     // executed this swap (safe even when `/v1/restore` was unavailable). Unlock
                     // inputs, restore untracked claim inputs as `.pendingClaim`, and remove intent.
-                    var indexByID = Dictionary(
-                        uniqueKeysWithValues: proofs.enumerated().map { ($0.element.id, $0.offset) }
-                    )
+                    var (indexByID, indexBySecret) = buildProofIndexes()
                     unlockUnspentInputs(
                         intent.inputProofs,
                         canonicalMint: canonicalMint,
                         intent: intent,
                         isClaim: isClaim,
                         claimedSet: claimedSet,
-                        indexByID: &indexByID
+                        claimedSecrets: claimedSecrets,
+                        indexByID: &indexByID,
+                        indexBySecret: &indexBySecret
                     )
                     pendingSwaps.removeAll { $0.id == intent.id }
                     persistToDisk()
@@ -655,16 +698,16 @@ extension CashuWalletStore {
                     }
                     if !unspentInputs.isEmpty,
                        let intentIdx = pendingSwaps.firstIndex(where: { $0.id == intent.id }) {
-                        var indexByID = Dictionary(
-                            uniqueKeysWithValues: proofs.enumerated().map { ($0.element.id, $0.offset) }
-                        )
+                        var (indexByID, indexBySecret) = buildProofIndexes()
                         unlockUnspentInputs(
                             unspentInputs,
                             canonicalMint: canonicalMint,
                             intent: intent,
                             isClaim: isClaim,
                             claimedSet: claimedSet,
-                            indexByID: &indexByID
+                            claimedSecrets: claimedSecrets,
+                            indexByID: &indexByID,
+                            indexBySecret: &indexBySecret
                         )
                         pendingSwaps[intentIdx] = PendingSwapIntent(
                             id: intent.id,
@@ -688,16 +731,16 @@ extension CashuWalletStore {
                     // because `spentInputs` were spent elsewhere.
                     // First restore/unlock any co-batched genuinely `.unspent` inputs so transaction
                     // reconciliation sees remaining unspent/pending proofs accurately.
-                    var indexByID = Dictionary(
-                        uniqueKeysWithValues: proofs.enumerated().map { ($0.element.id, $0.offset) }
-                    )
+                    var (indexByID, indexBySecret) = buildProofIndexes()
                     unlockUnspentInputs(
                         unspentInputs,
                         canonicalMint: canonicalMint,
                         intent: intent,
                         isClaim: isClaim,
                         claimedSet: claimedSet,
-                        indexByID: &indexByID
+                        claimedSecrets: claimedSecrets,
+                        indexByID: &indexByID,
+                        indexBySecret: &indexBySecret
                     )
 
                     // Mark `.spent` input proofs as `.spent` without recording externally double-spent
@@ -709,7 +752,8 @@ extension CashuWalletStore {
                     }
                     for p in spentInputs {
                         let pid = StoredCashuProof.makeID(mintURL: canonicalMint, keysetID: p.id, secret: p.secret)
-                        if let idx = indexByID[pid] {
+                        let secretKey = Self.proofSecretKey(canonicalMintURL: canonicalMint, secret: p.secret)
+                        if let idx = indexByID[pid] ?? indexBySecret[secretKey] {
                             let previous = proofs[idx]
                             proofs[idx].status = .spent
                             if previous.status == .pendingClaim {
@@ -718,7 +762,7 @@ extension CashuWalletStore {
                                       let txID = previous.sentTokenID {
                                 touchedSentTxIDs.insert(txID)
                             }
-                        } else if !claimedSet.contains(pid) {
+                        } else if !claimedSet.contains(pid) && !claimedSecrets.contains(secretKey) {
                             let spentEntry = StoredCashuProof(
                                 mintURL: canonicalMint,
                                 unit: intent.unit,
@@ -729,7 +773,9 @@ extension CashuWalletStore {
                                 sentTokenID: nil,
                                 claimTransactionID: intent.claimTransactionID
                             )
-                            indexByID[pid] = proofs.count
+                            let newIdx = proofs.count
+                            indexByID[pid] = newIdx
+                            indexBySecret[secretKey] = newIdx
                             proofs.append(spentEntry)
                             if isClaim || intent.origin == nil {
                                 failedClaimEntries.append(spentEntry)
@@ -791,12 +837,17 @@ extension CashuWalletStore {
             throw CashuWalletError.storageUnavailable
         }
         let mintURL = CashuProtocol.canonicalMintURL(rawMintURL)
-        // Synchronously reserve all selected input proofs BEFORE any network `await`
-        // so concurrent `/pay` or reclaim calls cannot double-spend them while we
-        // fetch keysets/keys or wait on the mint.
+        // Synchronously reserve all selected input proofs by BOTH proof ID and
+        // `(canonicalMintURL, secret)` BEFORE any network `await` so concurrent
+        // `/pay`, reclaim, or short-vs-full v2 keyset alias swaps cannot double-submit
+        // the same underlying proof while we fetch keysets/keys or wait on the mint.
         let reservedIDs = inputProofs.map { StoredCashuProof.makeID(mintURL: mintURL, keysetID: $0.id, secret: $0.secret) }
+        let reservedSecrets = inputProofs.map { Self.proofSecretKey(canonicalMintURL: mintURL, secret: $0.secret) }
         let inputTotal = inputProofs.reduce(0) { $0 + $1.amount }
-        guard reservedIDs.allSatisfy({ !reservedProofIDs.contains($0) }) else {
+        guard Set(reservedIDs).count == reservedIDs.count,
+              Set(reservedSecrets).count == reservedSecrets.count,
+              reservedIDs.allSatisfy({ !reservedProofIDs.contains($0) }),
+              reservedSecrets.allSatisfy({ !reservedProofSecrets.contains($0) }) else {
             throw CashuWalletError.insufficientBalance(
                 available: spendableBalance(unit: unit, mintURL: mintURL),
                 requested: inputTotal
@@ -805,10 +856,16 @@ extension CashuWalletStore {
         for pid in reservedIDs {
             reservedProofIDs.insert(pid)
         }
+        for secretKey in reservedSecrets {
+            reservedProofSecrets.insert(secretKey)
+        }
         defer {
             if wipeGeneration == gen {
                 for pid in reservedIDs {
                     reservedProofIDs.remove(pid)
+                }
+                for secretKey in reservedSecrets {
+                    reservedProofSecrets.remove(secretKey)
                 }
             }
         }
@@ -1106,8 +1163,13 @@ extension CashuWalletStore {
 
     func selectMintForSend(amount: Int, unit: String) -> String? {
         let lockedIDs = pendingSwapInputIDs
+        let lockedSecrets = pendingSwapInputSecrets
         let grouped = Dictionary(
-            grouping: proofs.filter { $0.status == .unspent && !lockedIDs.contains($0.id) && $0.unit == unit },
+            grouping: proofs.filter {
+                $0.status == .unspent
+                    && !isProofLocked($0, lockedIDs: lockedIDs, lockedSecrets: lockedSecrets)
+                    && $0.unit == unit
+            },
             by: { CashuProtocol.canonicalMintURL($0.mintURL) }
         )
         // Prefer a mint that can satisfy the amount offline with an exact subset
