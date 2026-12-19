@@ -470,14 +470,12 @@ final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerD
     @Published private(set) var progress: Double = 0
 
     /// Internal lifecycle visibility for deterministic session-acquisition tests.
-    var isPlaybackStartPending: Bool { sessionAcquireInFlight }
+    var isPlaybackStartPending: Bool { playbackSession.isPending }
 
     private nonisolated(unsafe) var player: AVAudioPlayer?
     private nonisolated(unsafe) var timer: Timer?
-    private nonisolated(unsafe) var sessionToken: AudioSessionCoordinator.Token?
-    private let sessionCoordinatorOverride: AudioSessionCoordinator?
+    private let playbackSession: VoiceNotePlaybackSession
     private let exclusivity: VoiceNotePlaybackCoordinator
-    private var sessionAcquireInFlight = false
     private let data: Data
 
     init(
@@ -486,23 +484,30 @@ final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerD
         exclusivity: VoiceNotePlaybackCoordinator? = nil
     ) {
         self.data = data
-        self.sessionCoordinatorOverride = sessionCoordinator
+        self.playbackSession = VoiceNotePlaybackSession(coordinator: sessionCoordinator)
         self.exclusivity = exclusivity ?? .shared
         super.init()
-        if let p = try? AVAudioPlayer(data: data) {
-            p.delegate = self
-            self.player = p
-            self.duration = p.duration.isFinite ? max(0, p.duration) : 0
-        }
+    }
+
+    /// Parses container duration off the main thread when a RAM-only voice note
+    /// row enters the viewport, avoiding synchronous CoreAudio decode stalls
+    /// during SwiftUI `StateObject` initialization while scrolling.
+    func loadDurationIfNeeded() async {
+        guard duration <= 0, player == nil else { return }
+        let payload = data
+        let parsedDuration: TimeInterval = await Task.detached(priority: .utility) {
+            guard let probe = try? AVAudioPlayer(data: payload), probe.duration.isFinite else {
+                return 0
+            }
+            return max(0, probe.duration)
+        }.value
+        guard !Task.isCancelled, duration <= 0, parsedDuration > 0 else { return }
+        duration = parsedDuration
     }
 
     deinit {
         timer?.invalidate()
         player?.stop()
-        if let token = sessionToken {
-            (sessionCoordinatorOverride ?? .shared).release(token)
-            sessionToken = nil
-        }
     }
 
     var formattedLabel: String {
@@ -517,11 +522,10 @@ final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerD
     }
 
     func play() {
+        guard !isPlaying else { return }
         if player == nil {
             do {
-                let decoded = try AVAudioPlayer(data: data)
-                decoded.delegate = self
-                player = decoded
+                player = try AVAudioPlayer(data: data)
             } catch {
                 SecureLogger.error("Failed to decode ephemeral voice note: \(error)", category: .voice)
                 stop()
@@ -534,9 +538,25 @@ final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerD
         }
         duration = player.duration.isFinite ? max(0, player.duration) : 0
         exclusivity.activate(self)
+        self.player = nil
         isPlaying = true
-        startTimer()
-        startPlayerAfterAcquiringSession()
+        playbackSession.start(player, onInterrupted: { [weak self] in
+            self?.stop()
+        }) { [weak self] prepared in
+            guard let self else { return }
+            guard let prepared else {
+                self.stop()
+                return
+            }
+            self.player = prepared
+            prepared.delegate = self
+            guard prepared.play() else {
+                SecureLogger.error("Ephemeral voice note player refused to start", category: .voice)
+                self.stop()
+                return
+            }
+            self.startTimer()
+        }
     }
 
     func stop() {
@@ -546,7 +566,7 @@ final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerD
         player?.currentTime = 0
         progress = 0
         isPlaying = false
-        releaseSession()
+        playbackSession.release()
         exclusivity.deactivate(self)
     }
 
@@ -575,59 +595,6 @@ final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerD
             }
             self.stop()
         }
-    }
-
-    /// Acquires a `.playback` session token off the main thread before starting
-    /// `AVAudioPlayer`, mirroring `VoiceNotePlaybackController.startPlayerAfterAcquiringSession()`.
-    private func startPlayerAfterAcquiringSession() {
-        if sessionToken != nil {
-            startPreparedPlayer()
-            return
-        }
-        guard !sessionAcquireInFlight else { return }
-        sessionAcquireInFlight = true
-        let coordinator = sessionCoordinatorOverride ?? AudioSessionCoordinator.shared
-        Task { @MainActor [weak self] in
-            var token: AudioSessionCoordinator.Token?
-            do {
-                token = try await coordinator.acquire(.playback) { [weak self] in
-                    self?.stop()
-                }
-            } catch {
-                SecureLogger.error("Failed to activate audio session for ephemeral voice note: \(error)", category: .voice)
-            }
-            guard let self else {
-                token.map(coordinator.release)
-                return
-            }
-            self.sessionAcquireInFlight = false
-            guard self.isPlaying else {
-                token.map(coordinator.release)
-                return
-            }
-            guard let token else {
-                self.stop()
-                return
-            }
-            self.sessionToken = token
-            self.startPreparedPlayer()
-        }
-    }
-
-    private func startPreparedPlayer() {
-        guard let player,
-              player.prepareToPlay(),
-              player.play()
-        else {
-            SecureLogger.error("Ephemeral voice note player refused to start", category: .voice)
-            stop()
-            return
-        }
-    }
-
-    private func releaseSession() {
-        sessionToken.map((sessionCoordinatorOverride ?? .shared).release)
-        sessionToken = nil
     }
 
     private func startTimer() {
@@ -684,6 +651,9 @@ private struct EphemeralDataVoiceNoteView: View {
             RoundedRectangle(cornerRadius: 14)
                 .stroke(colorScheme == .dark ? palette.accent.opacity(0.3) : palette.accent.opacity(0.2), lineWidth: 1)
         )
+        .task {
+            await player.loadDurationIfNeeded()
+        }
         .onDisappear {
             player.stop()
         }

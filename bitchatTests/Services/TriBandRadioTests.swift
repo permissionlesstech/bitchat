@@ -650,9 +650,11 @@ struct UWBRangingServiceTests {
         alice.localFingerprintProvider = { aliceFP }
         alice.peerFingerprintProvider = { _ in bobFP }
         alice.hasEstablishedNoiseSession = { _ in true }
+        alice.isPeerAuthorizedForCrewRanging = { _, _ in true }
         bob.localFingerprintProvider = { bobFP }
         bob.peerFingerprintProvider = { _ in aliceFP }
         bob.hasEstablishedNoiseSession = { _ in true }
+        bob.isPeerAuthorizedForCrewRanging = { _, _ in true }
 
         var aToBCount = 0
         var bToACount = 0
@@ -824,6 +826,7 @@ struct WiFiBulkTransferServiceTests {
         sender.sendOfferPayload = { offerBytes, _ in
             receiver.handleInboundOfferPayload(offerBytes, from: alice)
         }
+        receiver.isPeerAuthorizedForAutoAccept = { _ in true }
         receiver.sendAcceptPayload = { acceptBytes, _ in
             sender.handleInboundAcceptPayload(acceptBytes, from: bob)
         }
@@ -924,6 +927,7 @@ struct WiFiBulkTransferServiceTests {
             userDefaults: defaults,
             transferTimeoutSeconds: 0.08
         )
+        receiver.isPeerAuthorizedForAutoAccept = { _ in true }
 
         var acceptReplies: [WiFiBulkAcceptPayload] = []
         receiver.sendAcceptPayload = { raw, _ in
@@ -969,6 +973,7 @@ struct WiFiBulkTransferServiceTests {
             userDefaults: defaults,
             transferTimeoutSeconds: 30.0
         )
+        longReceiver.isPeerAuthorizedForAutoAccept = { _ in true }
         longReceiver.handleInboundOfferPayload(makeOffer("disconnect-inbound"), from: alice)
         #expect(longReceiver.activeTransferCount == 1)
         longReceiver.handlePeerDisconnected(alice)
@@ -1106,6 +1111,7 @@ struct WiFiBulkTransferServiceTests {
 
         // Legitimate Noise-authenticated peer now connects with the valid HMAC proof
         // and receives the intact media burst cleanly.
+        receiver.isPeerAuthorizedForAutoAccept = { _ in true }
         receiver.handleInboundOfferPayload(offerData, from: alice)
         for _ in 0..<30 where receivedFile == nil || !senderSucceeded {
             try await Task.sleep(nanoseconds: 10_000_000)

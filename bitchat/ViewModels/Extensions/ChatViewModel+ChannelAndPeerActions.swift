@@ -72,8 +72,10 @@ extension ChatViewModel {
     /// - Parameter content: The message content to send
     /// - Note: Automatically handles command processing if content starts with '/'
     ///         Routes to private chat if one is selected, otherwise broadcasts
+    /// - Returns: Whether the outgoing coordinator accepted the message for processing.
+    @discardableResult
     @MainActor
-    func sendMessage(_ content: String) {
+    func sendMessage(_ content: String) -> Bool {
         outgoingCoordinator.sendMessage(content)
     }
 
@@ -365,10 +367,17 @@ extension ChatViewModel {
         }
 
         // 3. Peers known through the account mailbox without a Noise identity.
-        for (peerID, rawPubkey) in nostrKeyMapping where peerID.isGeoDM && geoDMGeohashByPeerID[peerID] == nil {
-            guard let pubkeyHex = FavoritesPersistenceService.nostrPubkeyHex(from: rawPubkey),
-                  !identityManager.isNostrBlocked(pubkeyHexLowercased: pubkeyHex),
-                  NostrPeerInteropStore.shared.accountDMMode(for: peerID, mappedPubkey: pubkeyHex, geohash: nil) != nil else {
+        // Iterate only interop-tracked pubkeys instead of scanning the full
+        // `nostrKeyMapping` dictionary (which also holds ephemeral geohash speakers).
+        for (rawPubkey, _) in NostrPeerInteropStore.shared.allModes() {
+            guard let pubkeyHex = FavoritesPersistenceService.nostrPubkeyHex(from: rawPubkey) else {
+                continue
+            }
+            let peerID = PeerID(nostr_: pubkeyHex)
+            guard geoDMGeohashByPeerID[peerID] == nil,
+                  let mappedRaw = nostrKeyMapping[peerID],
+                  FavoritesPersistenceService.nostrPubkeyHex(from: mappedRaw) == pubkeyHex,
+                  !identityManager.isNostrBlocked(pubkeyHexLowercased: pubkeyHex) else {
                 continue
             }
             if routes[peerID] == nil {

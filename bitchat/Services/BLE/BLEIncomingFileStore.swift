@@ -504,10 +504,57 @@ struct BLEIncomingFileStore: @unchecked Sendable {
     /// Public arrivals (`isPrivate == false`) can never evict committed private
     /// media received from contacts; private arrivals evict public files first
     /// before touching older private files.
+    /// Allocation-free POSIX directory scan that sums the live `st_size` of
+    /// every non-hidden regular file across `incomingSubdirectories`. Avoids
+    /// Foundation `URL` / `resourceValues` bridging overhead on the common
+    /// under-cap path while remaining exact even under concurrent or in-place
+    /// file writes (which do not update parent directory mtimes).
+    private static func incomingUsageBytesFast(base: URL) -> Int64? {
+        var total: Int64 = 0
+        for subdirectory in incomingSubdirectories {
+            let dirPath = base.appendingPathComponent(subdirectory, isDirectory: true).path
+            guard let dir = opendir(dirPath) else {
+                if errno == ENOENT { continue }
+                return nil
+            }
+            defer { closedir(dir) }
+            let fd = dirfd(dir)
+            guard fd >= 0 else { return nil }
+            while let entry = readdir(dir) {
+                // Skip ".", "..", and hidden files (matches `.skipsHiddenFiles`).
+                if entry.pointee.d_name.0 == 0x2E { continue }
+                var st = stat()
+                let rc: Int32 = withUnsafePointer(to: entry.pointee.d_name) { namePtr in
+                    namePtr.withMemoryRebound(
+                        to: CChar.self,
+                        capacity: MemoryLayout.size(ofValue: entry.pointee.d_name)
+                    ) { cstr in
+                        fstatat(fd, cstr, &st, 0)
+                    }
+                }
+                guard rc == 0 else { continue }
+                if (st.st_mode & S_IFMT) == S_IFREG {
+                    total += Int64(st.st_size)
+                }
+            }
+        }
+        return total
+    }
+
     func enforceQuota(reservingBytes: Int, isPrivate: Bool = false) {
         storageLock.lock.withLock {
             do {
                 let base = try filesDirectory()
+                let targetUsage = quotaBytes - Int64(reservingBytes)
+                // Fast path: check live byte usage without Foundation URL/attribute
+                // allocations or receipt-ledger I/O when under quota. Skip when a
+                // custom `FileManager` subclass is injected (e.g. test doubles).
+                if type(of: fileManager) == FileManager.self,
+                   let fastUsage = Self.incomingUsageBytesFast(base: base),
+                   fastUsage <= targetUsage {
+                    return
+                }
+
                 var rawFiles: [(url: URL, relativePath: String, size: Int64, modified: Date)] = []
                 var currentUsage: Int64 = 0
 
@@ -531,7 +578,6 @@ struct BLEIncomingFileStore: @unchecked Sendable {
                     }
                 }
 
-                let targetUsage = quotaBytes - Int64(reservingBytes)
                 // Fast path: when under quota, skip loading/scanning the receipt ledger completely.
                 guard currentUsage > targetUsage else { return }
 
@@ -632,6 +678,39 @@ struct BLEIncomingFileStore: @unchecked Sendable {
                     category: .security
                 )
             }
+            return removed
+        }
+    }
+
+    /// Removes all resident managed local BLE media and the private-media receipt ledger
+    /// when switching to Stealth / RAM-only mode or leaving a RAM-only session, while
+    /// skipping active `voice_live_*` captures and paths currently awaiting UI delivery.
+    @discardableResult
+    func purgeManagedMediaForPrivacyMode() -> Int {
+        storageLock.lock.withLock {
+            let protectedPaths = pendingDeliveryTracker.pendingDeliveryPathsSnapshot()
+            var removed = 0
+            if let base = try? filesDirectory() {
+                for subdirectory in Self.mediaSubdirectories {
+                    let dir = base.appendingPathComponent(subdirectory, isDirectory: true)
+                    guard fileManager.fileExists(atPath: dir.path),
+                          let contents = try? fileManager.contentsOfDirectory(
+                              at: dir,
+                              includingPropertiesForKeys: nil,
+                              options: [.skipsHiddenFiles]
+                          ) else { continue }
+                    for fileURL in contents {
+                        guard !fileURL.lastPathComponent.hasPrefix(Self.liveCapturePrefix),
+                              !protectedPaths.contains(fileURL.standardizedFileURL.path) else {
+                            continue
+                        }
+                        if (try? fileManager.removeItem(at: fileURL)) != nil {
+                            removed += 1
+                        }
+                    }
+                }
+            }
+            privateMediaReceipts.resetForPanic()
             return removed
         }
     }

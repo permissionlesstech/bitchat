@@ -692,7 +692,7 @@ extension ChatViewModel: ChatMediaTransferContext {
         }
     }
 
-    private func isIncomingPrivateMessage(
+    func isIncomingPrivateMessage(
         _ message: BitchatMessage
     ) -> Bool {
         if let senderPeerID = message.senderPeerID {

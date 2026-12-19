@@ -327,7 +327,12 @@ final class CrewRadarStore: ObservableObject {
             cancelExpiryTimer()
             return
         }
-        if scheduledDeadline == earliest, expiryTask != nil {
+        // Only cancel and respawn when no timer is active or the new earliest
+        // deadline is strictly earlier than what is already scheduled. When an
+        // incoming sample extends expiry later, the running task will wake at
+        // `scheduledDeadline`, prune anything expired, and loop to pick up the
+        // updated `nextOverallExpiryDate()` automatically.
+        if let scheduledDeadline, expiryTask != nil, earliest >= scheduledDeadline {
             return
         }
         cancelExpiryTimer()
