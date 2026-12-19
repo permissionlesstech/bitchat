@@ -690,7 +690,7 @@ extension BLEService {
             self.pendingNoiseSessionQueues.rateLimitedDrains.removeValue(forKey: peerID)
             guard !self.isPanicSuspended, self.noiseService.sessionGeneration(for: peerID) == generation,
                   self.noiseService.hasEstablishedSession(with: peerID) else { return }
-            self.drainPendingPrivateMessages(for: peerID)
+            self.drainPendingPrivateMessages(for: peerID, rateWindowGeneration: generation)
             guard let retry = drain.retryEvicted else { return }
             if self.pendingNoiseSessionQueues.rateLimitedDrains[peerID] != nil {
                 self.pendingNoiseSessionQueues.rateLimitedDrains[peerID]?.retryEvicted = retry
@@ -700,7 +700,7 @@ extension BLEService {
         }
     }
 
-    private func drainPendingPrivateMessages(for peerID: PeerID) {
+    private func drainPendingPrivateMessages(for peerID: PeerID, rateWindowGeneration: UUID? = nil) {
         let pendingMessages = pendingNoiseSessionQueues.takePrivateMessages(for: peerID)
 
         guard !pendingMessages.isEmpty else { return }
@@ -722,6 +722,9 @@ extension BLEService {
 
                 // We're already on messageQueue from the callback
                 broadcastPacket(try makeEncryptedNoisePacket(messagePayload, to: peerID))
+                if let rateWindowGeneration {
+                    message.handoff?.markDrained(in: rateWindowGeneration)
+                }
 
                 // Notify delegate that message was sent
                 notifyUI { [weak self] in

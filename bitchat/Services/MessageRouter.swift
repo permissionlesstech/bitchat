@@ -753,6 +753,13 @@ final class MessageRouter {
                 )
             }
             guard let (transport, sendPeerID) = target else { continue }
+            // A timed drain has already sent this copy. Only a replacement
+            // session should retry it, even if authentication arrived late.
+            if case .drained(let generation) = attempt?.meshHandoff?.state,
+               let pending = transport as? PendingPrivateMessageTransport,
+               pending.privateMessageSessionGeneration(for: sendPeerID) == generation {
+                continue
+            }
 
             if dropIfExpiredOrAtAttemptCap(
                 message,

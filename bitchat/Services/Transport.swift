@@ -142,8 +142,9 @@ enum PrivateMessageRetention {
 /// authentication. Each handoff reports its own outcome, so a late eviction
 /// cannot revive a retired message or affect a replacement with the same ID.
 final class PrivateMessageHandoff: Sendable, Equatable {
-    enum State: Sendable {
+    enum State: Sendable, Equatable {
         case secure, queued, evicted
+        case drained(UUID)
     }
 
     private let outcome: OSAllocatedUnfairLock<State>
@@ -157,6 +158,7 @@ final class PrivateMessageHandoff: Sendable, Equatable {
     var state: State { outcome.withLock { $0 } }
     func markQueued() { outcome.withLock { $0 = .queued } }
     func markEvicted() { outcome.withLock { $0 = .evicted } }
+    func markDrained(in generation: UUID) { outcome.withLock { $0 = .drained(generation) } }
 
     static func == (lhs: PrivateMessageHandoff, rhs: PrivateMessageHandoff) -> Bool { lhs === rhs }
 }
@@ -164,6 +166,7 @@ final class PrivateMessageHandoff: Sendable, Equatable {
 /// A transport that keeps a second copy while establishing a session must
 /// honor the original deadline and allow the outbox to retire that copy.
 protocol PendingPrivateMessageTransport: Transport {
+    func privateMessageSessionGeneration(for peerID: PeerID) -> UUID?
     func sendPrivateMessage(
         _ content: String, to peerID: PeerID, messageID: String, expiresAt: Date, handoff: PrivateMessageHandoff?
     )
@@ -330,7 +333,11 @@ protocol TransportPeerEventsDelegate: AnyObject {
     @MainActor func didUpdatePeerSnapshots(_: [TransportPeerSnapshot])
 }
 
-extension BLEService: PendingPrivateMessageTransport {}
+extension BLEService: PendingPrivateMessageTransport {
+    func privateMessageSessionGeneration(for peerID: PeerID) -> UUID? {
+        noiseService.sessionGeneration(for: peerID.toShort())
+    }
+}
 extension BLEService: MeshFileTransferring {}
 extension BLEService: MeshVoiceStreaming {}
 extension BLEService: MeshCourierTransporting {}

@@ -27,6 +27,9 @@ final class SimulatedDMTransport: PendingPrivateMessageTransport {
     func isPeerConnected(_ peerID: PeerID) -> Bool { service.isPeerConnected(peerID) }
     func isPeerReachable(_ peerID: PeerID) -> Bool { service.isPeerReachable(peerID) }
     func canDeliverSecurely(to peerID: PeerID) -> Bool { service.canDeliverSecurely(to: peerID) }
+    func privateMessageSessionGeneration(for peerID: PeerID) -> UUID? {
+        service.privateMessageSessionGeneration(for: peerID)
+    }
     func noiseSessionPublicKeyData(for peerID: PeerID) -> Data? { service.noiseSessionPublicKeyData(for: peerID) }
     func installNoiseSessionCallbacks(
         onPeerAuthenticated: @escaping (PeerID, String) -> Void,

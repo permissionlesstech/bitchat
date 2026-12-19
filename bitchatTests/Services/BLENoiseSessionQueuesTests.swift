@@ -307,6 +307,77 @@ struct BLEPendingDeliveryTests {
     }
 
     @Test(arguments: [false, true])
+    func secureSendRetriesAfterSessionReplacement(rateLimited: Bool) async throws {
+        let mesh = SimulatedMesh()
+        let node = mesh.addNode(nickname: "Sender")
+        let sender = node.service
+        let receiver = mesh.addNode(nickname: "Receiver").service
+        let peer = receiver.myPeerID
+        let recorder = SendRecorder()
+        sender.eventDelegate = recorder
+        let router = MessageRouter(
+            transports: [sender],
+            courierDirectory: CourierDirectory(noiseKey: { _ in nil }, isTrustedCourier: { _ in false })
+        )
+        sender._test_seedConnectedPeer(peer, nickname: "Receiver")
+        func handshake() async throws {
+            let one = try receiver._test_noiseInitiateHandshake(with: sender.myPeerID)
+            let two = try #require(try sender._test_noiseProcessHandshakeMessage(from: peer, message: one))
+            let three = try #require(try receiver._test_noiseProcessHandshakeMessage(from: sender.myPeerID, message: two))
+            _ = try sender._test_noiseProcessHandshakeMessage(from: peer, message: three)
+            await sender._test_drainAllPipelines()
+            try #require(sender.canDeliverSecurely(to: peer))
+        }
+        try await handshake()
+        let first = try #require(sender.noiseService.sessionGeneration(for: peer))
+        if rateLimited {
+            // Use the real per-peer budget without sending any extra DMs.
+            for _ in 0..<NoiseSecurityConstants.maxMessagesPerSecond {
+                do { _ = try sender._test_makeEncryptedNoisePacket(Data([0x01]), to: peer) }
+                catch NoiseSecurityError.rateLimitExceeded { break }
+            }
+        }
+        let id = "unacknowledged"
+        router.sendPrivate("hello", to: peer, recipientNickname: "Receiver", messageID: id)
+        await sender._test_drainAllPipelines()
+        let parked = sender.onEngine { sender.pendingNoiseSessionQueues.rateLimitedDrains[peer] != nil }
+        try #require(parked == rateLimited)
+        func queueIsEmpty() -> Bool {
+            sender.onEngine {
+                var copy = sender.pendingNoiseSessionQueues
+                return copy.takePrivateMessages(for: peer).isEmpty
+            }
+        }
+        // The sliding rate window can also defer the replacement session's send.
+        func waitForSends(_ count: Int) async -> Bool {
+            await TestHelpers.waitUntil({
+                node.scheduler.advance(by: NoiseSecurityConstants.messageRateLimitWindow)
+                return recorder.sentIDs.count >= count
+            }, pollInterval: 0.1)
+        }
+        try #require(await waitForSends(1))
+        try #require(recorder.sentIDs == [id])
+        try #require(queueIsEmpty())
+        if rateLimited {
+            // A delayed callback from the same authentication must not duplicate the drain.
+            router.retrySecurePrivateMessagesAfterAuthentication(for: [peer])
+            await sender._test_drainAllPipelines()
+            #expect(recorder.sentIDs == [id])
+            #expect(queueIsEmpty())
+        }
+        // The receiver starts a new handshake in place. No reconnect, ACK or flush.
+        receiver.clearNoiseSession(for: sender.myPeerID)
+        try await handshake()
+        let second = try #require(sender.noiseService.sessionGeneration(for: peer))
+        try #require(second != first && sender.isPeerConnected(peer))
+        router.retrySecurePrivateMessagesAfterAuthentication(for: [peer])
+        try #require(await waitForSends(2))
+        await sender._test_drainAllPipelines()
+        #expect(recorder.sentIDs == [id, id])
+        #expect(queueIsEmpty())
+    }
+
+    @Test(arguments: [false, true])
     func repeatedFlushBeforeHandshake(acknowledged: Bool) async throws {
         let mesh = SimulatedMesh()
         let sender = mesh.addNode(nickname: "Sender").service
