@@ -77,15 +77,35 @@ enum CashuMintError: Error, Equatable, LocalizedError {
     }
 }
 
+struct CashuVerifiedKeysetMetadata: Sendable, Equatable {
+    let id: String
+    let unit: String?
+    let inputFeePPK: Int?
+    let finalExpiry: Int?
+    let keys: [Int: String]
+}
+
 protocol CashuMintClientProtocol: Sendable {
     func fetchKeysets(mintURL: String) async throws -> [CashuKeysetInfo]
     func fetchKeys(mintURL: String, keysetID: String) async throws -> [Int: String]
+    func fetchVerifiedKeyset(mintURL: String, keysetID: String) async throws -> CashuVerifiedKeysetMetadata
     func swap(mintURL: String, inputs: [CashuProof], outputs: [CashuBlindedMessage]) async throws -> [CashuBlindSignature]
     func checkStates(mintURL: String, ys: [String]) async throws -> [String: CashuProofState]
     func restore(mintURL: String, outputs: [CashuBlindedMessage]) async throws -> [(CashuBlindedMessage, CashuBlindSignature)]
 }
 
 extension CashuMintClientProtocol {
+    func fetchVerifiedKeyset(mintURL: String, keysetID: String) async throws -> CashuVerifiedKeysetMetadata {
+        let keys = try await fetchKeys(mintURL: mintURL, keysetID: keysetID)
+        return CashuVerifiedKeysetMetadata(
+            id: keysetID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            unit: nil,
+            inputFeePPK: nil,
+            finalExpiry: nil,
+            keys: keys
+        )
+    }
+
     func restore(mintURL: String, outputs: [CashuBlindedMessage]) async throws -> [(CashuBlindedMessage, CashuBlindSignature)] {
         []
     }
@@ -282,10 +302,14 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
     }
 
     func fetchKeys(mintURL: String, keysetID: String) async throws -> [Int: String] {
+        try await fetchVerifiedKeyset(mintURL: mintURL, keysetID: keysetID).keys
+    }
+
+    func fetchVerifiedKeyset(mintURL: String, keysetID: String) async throws -> CashuVerifiedKeysetMetadata {
         let trimmedID = keysetID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedID.isEmpty,
               trimmedID.count <= 128,
-              trimmedID.allSatisfy(\.isHexDigit) else {
+              trimmedID.allSatisfy({ $0.isASCII && $0.isHexDigit }) else {
             throw CashuMintError.invalidResponse
         }
         let normalizedID = trimmedID.lowercased()
@@ -331,6 +355,13 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
                   Self.deriveNUT02V1KeysetID(from: result) == normalizedID else {
                 throw CashuMintError.invalidResponse
             }
+            return CashuVerifiedKeysetMetadata(
+                id: normalizedID,
+                unit: entry.unit?.lowercased(),
+                inputFeePPK: entry.inputFeePPK.map { max(0, $0) },
+                finalExpiry: entry.finalExpiry,
+                keys: result
+            )
         } else if normalizedID.hasPrefix("01") {
             guard normalizedID.count == 66,
                   let unit = entry.unit,
@@ -342,10 +373,16 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
                   ) == normalizedID else {
                 throw CashuMintError.invalidResponse
             }
+            return CashuVerifiedKeysetMetadata(
+                id: normalizedID,
+                unit: unit.lowercased(),
+                inputFeePPK: max(0, entry.inputFeePPK ?? 0),
+                finalExpiry: entry.finalExpiry,
+                keys: result
+            )
         } else {
             throw CashuMintError.invalidResponse
         }
-        return result
     }
 
     /// Encodes a NUT-03 `/v1/swap` request body, stripping NUT-12 `dleq` fields

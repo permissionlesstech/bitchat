@@ -6,6 +6,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import BitSecp256k1
 import Foundation
 import Testing
 @testable import bitchat
@@ -367,6 +368,64 @@ struct CashuMintClientTests {
             _ = try await client.checkStates(mintURL: "https://mint.example.com", ys: [yHex])
         }
         #expect(called.value == 0)
+    }
+
+    @Test("fetchVerifiedKeyset validates NUT-02 v2 commitment and returns unit and input_fee_ppk")
+    func fetchVerifiedKeysetValidatesNUT02V2CommitmentAndReturnsMetadata() async throws {
+        let priv = try BitSecp256k1.SchnorrPrivateKey()
+        let pubHex = try BitSecp256k1.publicKeyFromPrivateKey(priv.dataRepresentation).hexEncodedString().lowercased()
+        let keys = [1: pubHex]
+        let validV2ID = try #require(
+            CashuMintClient.deriveNUT02V2KeysetID(from: keys, unit: "sat", inputFeePPK: 100, finalExpiry: nil)
+        )
+        let forgedV2ID = String(validV2ID.prefix(16)) + String(repeating: "a", count: 50)
+
+        let validClient = CashuMintClient(
+            dependencies: CashuMintClient.Dependencies(
+                isNetworkActivationAllowed: { true },
+                isTorEnabled: { false },
+                awaitTorReady: { true },
+                performRequest: { req in
+                    let body = try JSONSerialization.data(withJSONObject: [
+                        "keysets": [[
+                            "id": validV2ID,
+                            "unit": "sat",
+                            "input_fee_ppk": 100,
+                            "keys": ["1": pubHex]
+                        ]]
+                    ])
+                    return (body, self.makeHTTPResponse(url: req.url!, statusCode: 200))
+                }
+            )
+        )
+        let meta = try await validClient.fetchVerifiedKeyset(mintURL: "https://mint.example.com", keysetID: validV2ID)
+        #expect(meta.id == validV2ID)
+        #expect(meta.unit == "sat")
+        #expect(meta.inputFeePPK == 100)
+        #expect(meta.keys == keys)
+
+        // Forged 50-hex suffix must fail NUT-02 v2 commitment check with .invalidResponse.
+        let forgedClient = CashuMintClient(
+            dependencies: CashuMintClient.Dependencies(
+                isNetworkActivationAllowed: { true },
+                isTorEnabled: { false },
+                awaitTorReady: { true },
+                performRequest: { req in
+                    let body = try JSONSerialization.data(withJSONObject: [
+                        "keysets": [[
+                            "id": forgedV2ID,
+                            "unit": "sat",
+                            "input_fee_ppk": 100,
+                            "keys": ["1": pubHex]
+                        ]]
+                    ])
+                    return (body, self.makeHTTPResponse(url: req.url!, statusCode: 200))
+                }
+            )
+        )
+        await #expect(throws: CashuMintError.invalidResponse) {
+            _ = try await forgedClient.fetchVerifiedKeyset(mintURL: "https://mint.example.com", keysetID: forgedV2ID)
+        }
     }
 }
 
