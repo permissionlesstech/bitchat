@@ -174,13 +174,25 @@ final class LocalPrekeyStore {
     /// Exports the current serialized `prekeysV1` store for identity backup or
     /// multi-device linking, optionally minting the initial batch first so
     /// primary and linked devices start from the exact same prekey set.
+    ///
+    /// `decodeValidated` refuses more than `maxSerializedRecords`, and a burst
+    /// of mail can leave more consumed keys than that in their grace window.
+    /// The snapshot then keeps every unconsumed key and the most recently
+    /// consumed ones; this device keeps them all.
     func exportSerialized(mintIfNeeded: Bool = true) -> Data? {
         queue.sync {
             guard loadLocked() else { return nil }
             if mintIfNeeded {
                 _ = replenishLocked()
             }
-            let persisted = Persisted(records: records, nextID: nextID, generatedAt: generatedAt)
+            let newestFirst = records.sorted {
+                ($0.consumedAt ?? .distantFuture) > ($1.consumedAt ?? .distantFuture)
+            }
+            let persisted = Persisted(
+                records: Array(newestFirst.prefix(Policy.maxSerializedRecords)),
+                nextID: nextID,
+                generatedAt: generatedAt
+            )
             return try? JSONEncoder().encode(persisted)
         }
     }
