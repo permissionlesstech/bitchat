@@ -475,8 +475,13 @@ final class GroupStore: ObservableObject {
     }
 
     /// Batch-restores groups from an identity recovery backup, persisting the
-    /// sealed group envelope once instead of once per group.
-    func restoreFromBackupBatch(_ items: [(group: BitchatGroup, key: Data)]) {
+    /// sealed group envelope once instead of once per group. A group in
+    /// `participatedGroupIDs` keeps its local participation, so it does not
+    /// count as an unsolicited invite after the restore.
+    func restoreFromBackupBatch(
+        _ items: [(group: BitchatGroup, key: Data)],
+        participatedGroupIDs: Set<Data> = []
+    ) {
         guard !items.isEmpty else { return }
         if (isInitialLoadPending || loadUnavailable) && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
             loadFromDisk()
@@ -486,8 +491,12 @@ final class GroupStore: ObservableObject {
             if let current = self.group(withID: item.group.groupID), current.epoch > item.group.epoch {
                 continue
             }
+            let newlyParticipated = participatedGroupIDs.contains(item.group.groupID)
+                && locallyParticipatedGroupIDs.insert(item.group.groupID).inserted
             if upsert(item.group, key: item.key, shouldPersist: false) {
                 restoredAny = true
+            } else if newlyParticipated {
+                locallyParticipatedGroupIDs.remove(item.group.groupID)
             }
         }
         if restoredAny {
