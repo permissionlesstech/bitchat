@@ -2671,4 +2671,117 @@ struct AppArchitectureTests {
         try sendPublicBurst(0x07)
         #expect(playerCalls == 3)
     }
+
+    @Test("Public #mesh live voice visibility tracks the active window across multi-window focus and close transitions")
+    @MainActor
+    func publicMeshLiveVoiceVisibilityTracksActiveWindowAcrossFocusAndClose() throws {
+        let suiteName = "AppArchitectureTests.publicMeshMultiWindow.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let locationManager = makeArchitectureLocationManager()
+        let deps = AppRuntimeDependencies(
+            locationManager: { locationManager },
+            boardArrivals: { Empty().eraseToAnyPublisher() },
+            boardWipes: { Empty().eraseToAnyPublisher() },
+            prefetchGeoRelays: {},
+            attachNotificationDelegate: { _ in },
+            configureVerification: { _ in },
+            buildMyQRString: { _, _ in nil },
+            startNetworkActivation: {},
+            startGeohashPresence: {},
+            activationAllowedPublisher: { Just(true).eraseToAnyPublisher() },
+            nostrIsConnectedPublisher: { Empty().eraseToAnyPublisher() },
+            torEnforced: { false },
+            torIsAutoStartAllowed: { false },
+            performMediaMaintenance: {},
+            registerNotificationCategories: {},
+            requestNotificationAuthorization: {},
+            shouldRequestNotificationsAtStart: { false },
+            clearDeliveredNotifications: { _ in }
+        )
+
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            sharedContentStore: nil,
+            dependencies: deps,
+            transport: MockTransport(),
+            userDefaults: defaults
+        )
+
+        var playerCalls = 0
+        let liveVoice = runtime.chatViewModel.liveVoiceCoordinator
+        liveVoice.liveVoiceEnabled = { true }
+        liveVoice.publicAutoPlayEnabled = { true }
+        liveVoice.isAppActiveForAutoPlay = { true }
+        liveVoice.makeBurstPlayer = {
+            playerCalls += 1
+            return nil
+        }
+
+        let speaker = PeerID(str: "bbbbccccdddd0002")
+        func sendPublicBurst(_ tag: UInt8) throws {
+            let burstID = Data(repeating: tag, count: VoiceBurstPacket.burstIDSize)
+            let start = try #require(VoiceBurstPacket(burstID: burstID, seq: 0, kind: .start(codec: .aacLC16kMono)))
+            let cancel = try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .canceled))
+            liveVoice.handlePublicVoiceFramePayload(from: speaker, nickname: "bob", payload: start.encode(), timestamp: Date())
+            liveVoice.handlePublicVoiceFramePayload(from: speaker, nickname: "bob", payload: cancel.encode(), timestamp: Date())
+        }
+
+        let nearbyWindow = UUID()
+        let chatsWindow = UUID()
+
+        // Window A is focused on Nearby: auto-play allowed.
+        runtime.publicChatModel.setViewingNearbyMesh(true, for: nearbyWindow, isActiveWindow: true)
+        #expect(runtime.chatViewModel.isViewingPublicMeshTimeline)
+        try sendPublicBurst(0x11)
+        #expect(playerCalls == 1)
+
+        // Window A resigns active before Window B takes focus (also covers app-inactive /
+        // scenePhase != .active where no window is active): Nearby gate must close immediately.
+        runtime.publicChatModel.setViewingNearbyMesh(true, for: nearbyWindow, isActiveWindow: false)
+        #expect(!runtime.chatViewModel.isViewingPublicMeshTimeline)
+        try sendPublicBurst(0x18)
+        #expect(playerCalls == 1)
+
+        // Window B (Chats/Settings) then takes focus: Nearby gate stays closed.
+        runtime.publicChatModel.setViewingNearbyMesh(false, for: chatsWindow, isActiveWindow: true)
+        #expect(!runtime.chatViewModel.isViewingPublicMeshTimeline)
+        try sendPublicBurst(0x12)
+        #expect(playerCalls == 1)
+
+        // Inactive Window A mutating its state while Window B is active must not re-enable Nearby.
+        runtime.publicChatModel.setViewingNearbyMesh(true, for: nearbyWindow, isActiveWindow: false)
+        #expect(!runtime.chatViewModel.isViewingPublicMeshTimeline)
+        try sendPublicBurst(0x13)
+        #expect(playerCalls == 1)
+
+        // Focus returns to Window A — focus-before-resign order (B's resign arrives second).
+        runtime.publicChatModel.setViewingNearbyMesh(true, for: nearbyWindow, isActiveWindow: true)
+        runtime.publicChatModel.setViewingNearbyMesh(false, for: chatsWindow, isActiveWindow: false)
+        #expect(runtime.chatViewModel.isViewingPublicMeshTimeline)
+        try sendPublicBurst(0x14)
+        #expect(playerCalls == 2)
+
+        // Focus moves back to Window B — focus-before-resign order (A's resign arrives second).
+        runtime.publicChatModel.setViewingNearbyMesh(false, for: chatsWindow, isActiveWindow: true)
+        runtime.publicChatModel.setViewingNearbyMesh(true, for: nearbyWindow, isActiveWindow: false)
+        #expect(!runtime.chatViewModel.isViewingPublicMeshTimeline)
+        try sendPublicBurst(0x15)
+        #expect(playerCalls == 2)
+
+        // Refocus Window A and close sibling Window B: Window A stays active on Nearby.
+        runtime.publicChatModel.setViewingNearbyMesh(true, for: nearbyWindow, isActiveWindow: true)
+        runtime.publicChatModel.clearViewingNearbyMesh(for: chatsWindow)
+        #expect(runtime.chatViewModel.isViewingPublicMeshTimeline)
+        try sendPublicBurst(0x16)
+        #expect(playerCalls == 3)
+
+        // Closing the active Nearby window disables public #mesh auto-play.
+        runtime.publicChatModel.clearViewingNearbyMesh(for: nearbyWindow)
+        #expect(!runtime.chatViewModel.isViewingPublicMeshTimeline)
+        try sendPublicBurst(0x17)
+        #expect(playerCalls == 3)
+    }
 }

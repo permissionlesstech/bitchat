@@ -47,6 +47,8 @@ final class PublicChatModel {
     @ObservationIgnored private var activeConversationCancellable: AnyCancellable?
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
     @ObservationIgnored private(set) var isViewingNearbyMesh: Bool
+    @ObservationIgnored private var viewingNearbyByWindow: [UUID: Bool] = [:]
+    @ObservationIgnored private var activeWindowID: UUID?
 
     static let lastViewedMeshTimestampKey = "bitchat.publicChat.lastViewedMeshTimestamp"
 
@@ -94,6 +96,41 @@ final class PublicChatModel {
     /// Tracks whether the user is currently looking at the Nearby (`#mesh`)
     /// timeline. Switching to Nearby immediately clears any unread badge.
     func setViewingNearbyMesh(_ viewing: Bool, now: Date = Date()) {
+        viewingNearbyByWindow.removeAll(keepingCapacity: false)
+        activeWindowID = nil
+        applyViewingNearbyMesh(viewing, now: now)
+    }
+
+    /// Per-window variant used by `ContentView` so multi-window scenes (e.g.
+    /// macOS `WindowGroup`) reflect only the active window's Nearby tab state.
+    func setViewingNearbyMesh(
+        _ viewing: Bool,
+        for windowID: UUID,
+        isActiveWindow: Bool = true,
+        now: Date = Date()
+    ) {
+        viewingNearbyByWindow[windowID] = viewing
+        if isActiveWindow {
+            activeWindowID = windowID
+        } else if activeWindowID == windowID {
+            activeWindowID = nil
+        }
+        let effectiveViewing = activeWindowID.flatMap { viewingNearbyByWindow[$0] } ?? false
+        applyViewingNearbyMesh(effectiveViewing, now: now)
+    }
+
+    /// Removes a closing window from Nearby visibility tracking without
+    /// clearing an active sibling window's state.
+    func clearViewingNearbyMesh(for windowID: UUID, now: Date = Date()) {
+        viewingNearbyByWindow.removeValue(forKey: windowID)
+        if activeWindowID == windowID {
+            activeWindowID = nil
+        }
+        let effectiveViewing = activeWindowID.flatMap { viewingNearbyByWindow[$0] } ?? false
+        applyViewingNearbyMesh(effectiveViewing, now: now)
+    }
+
+    private func applyViewingNearbyMesh(_ viewing: Bool, now: Date) {
         let wasViewing = isViewingNearbyMesh
         isViewingNearbyMesh = viewing
         onViewingNearbyMeshChanged?(viewing)

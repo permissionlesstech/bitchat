@@ -66,6 +66,9 @@ struct ContentView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var appTheme
     @Environment(\.scenePhase) private var scenePhase
+    #if os(macOS)
+    @Environment(\.controlActiveState) private var controlActiveState
+    #endif
     #if os(iOS)
     @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -182,6 +185,9 @@ struct ContentView: View {
             #if os(macOS)
             .frame(minWidth: 600, minHeight: 400)
             .focusedSceneValue(\.selectBitchatTab, selectRootTab)
+            .onChange(of: controlActiveState) { _, _ in
+                syncNearbyViewingState()
+            }
             #endif
             .onChange(of: selectedPrivatePeerID) { oldValue, newValue in
                 if newValue == nil && !sheets.showSidebar {
@@ -273,6 +279,7 @@ struct ContentView: View {
                     // next switch back into this conversation.
                     draftModel.saveCurrentDraft()
                 }
+                syncNearbyViewingState()
             }
             .modifier(ContentPresentationModifier(
                 sheets: $sheets,
@@ -292,6 +299,7 @@ struct ContentView: View {
                 draftModel.cancelAutocompleteDebounce()
                 appEnvironmentModels?.composerAutocompleteModel.dismissAutocomplete(ownerID: draftModel.id)
                 appChromeModel.setPanicPreparation(nil, id: draftModel.id)
+                publicChatModel.clearViewingNearbyMesh(for: draftModel.id)
             }
     }
 
@@ -351,7 +359,16 @@ struct ContentView: View {
     }
 
     private func syncNearbyViewingState() {
-        publicChatModel.setViewingNearbyMesh(selectedTab == .nearby && selectedPrivatePeerID == nil)
+        #if os(macOS)
+        let isActiveWindow = controlActiveState != .inactive
+        #else
+        let isActiveWindow = scenePhase == .active
+        #endif
+        publicChatModel.setViewingNearbyMesh(
+            selectedTab == .nearby && selectedPrivatePeerID == nil,
+            for: draftModel.id,
+            isActiveWindow: isActiveWindow
+        )
         let isViewingPlaceChat: Bool = {
             guard selectedTab == .places else { return false }
             if isSplitLayout {
