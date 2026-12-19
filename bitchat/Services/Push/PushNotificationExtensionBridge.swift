@@ -249,13 +249,30 @@ enum PushNotificationExtensionBridge {
         qos: .utility
     )
 
-    private struct PendingSeenState {
+    struct PendingSeenState: Sendable {
         var ids: [String] = []
         var idSet: Set<String> = []
         var flushScheduled = false
         var generation: UInt64 = 0
     }
-    private static let pendingSeenState = OSAllocatedUnfairLock(initialState: PendingSeenState())
+    private static let appPendingSeenState = OSAllocatedUnfairLock(initialState: PendingSeenState())
+    /// Tests bind their own state, so suites that run in parallel and wipe the
+    /// default container do not share pending IDs.
+    @TaskLocal static var pendingSeenStateOverride: OSAllocatedUnfairLock<PendingSeenState>?
+    private static var pendingSeenState: OSAllocatedUnfairLock<PendingSeenState> {
+        pendingSeenStateOverride ?? appPendingSeenState
+    }
+
+    /// Keeps the app from being suspended until the returned closure runs.
+    /// Does nothing off iOS, off the main thread, and in tests.
+    private static func holdBackgroundTime() -> @Sendable () -> Void {
+        #if os(iOS)
+        let token = beginBackgroundTaskIfOnMain()
+        return { token?.end() }
+        #else
+        return {}
+        #endif
+    }
 
     private static func runProtectedOnBridgeQueue(
         synchronous: Bool,
@@ -338,12 +355,7 @@ enum PushNotificationExtensionBridge {
     ) {
         let isDefaultContainer = defaults == nil
         if isDefaultContainer {
-            pendingSeenState.withLock { state in
-                state.ids.removeAll(keepingCapacity: false)
-                state.idSet.removeAll(keepingCapacity: false)
-                state.flushScheduled = false
-                state.generation &+= 1
-            }
+            // Pending seen IDs stay: a sync is not a wipe. Only `clearAll` drops them.
             #if DEBUG
             if TestEnvironment.isRunningTests { return }
             #endif
@@ -805,20 +817,35 @@ enum PushNotificationExtensionBridge {
     /// Records event/message IDs already processed by the main app into the shared
     /// App Group ring buffer so `bitchatNotificationServiceExtension` suppresses
     /// duplicate alerts if a relay/gateway delivers the same DM late.
+    ///
+    /// On the default container the first record of a quiet period is written
+    /// before this returns, because the caller decides right after it whether
+    /// to post its own alert. Records that follow within 150 ms, as in a relay
+    /// replay burst, wait for one trailing write.
+    ///
+    /// `scheduleFlush` is for tests: it takes the same path on an explicit
+    /// store and hands the trailing write to the test.
     static func recordSeenEventIDs(
         _ eventIDs: [String],
         in defaults: UserDefaults? = nil,
-        lockFileURL: URL? = nil
+        lockFileURL: URL? = nil,
+        scheduleFlush: ((@escaping @Sendable () -> Void) -> Void)? = nil
     ) {
         let nonEmpty = eventIDs.filter { !$0.isEmpty }
         guard !nonEmpty.isEmpty else { return }
         let isDefaultContainer = defaults == nil
-        if isDefaultContainer {
-            guard PushWakeupSettings.isEnabled() else { return }
-            guard let resolvedStore = sharedDefaults else { return }
+        if isDefaultContainer || scheduleFlush != nil {
+            guard !isDefaultContainer || PushWakeupSettings.isEnabled() else { return }
+            guard let resolvedStore = defaults ?? sharedDefaults else { return }
             let storeBox = SendableDefaultsBox(defaults: resolvedStore)
-            let resolvedLockURL = resolvedLockFileURL(for: nil, explicitLockFileURL: lockFileURL)
-            let scheduleInfo: (shouldSchedule: Bool, generation: UInt64) = pendingSeenState.withLock { state in
+            let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
+            let pending = pendingSeenState
+            let scheduleInfo: (shouldSchedule: Bool, generation: UInt64) = pending.withLock { state in
+                // The first record of a quiet period opens the window and is not buffered.
+                guard state.flushScheduled else {
+                    state.flushScheduled = true
+                    return (true, state.generation)
+                }
                 for id in nonEmpty where state.idSet.insert(id).inserted {
                     state.ids.append(id)
                 }
@@ -830,16 +857,16 @@ enum PushNotificationExtensionBridge {
                         state.idSet.remove(id)
                     }
                 }
-                guard !state.flushScheduled else {
-                    return (false, state.generation)
-                }
-                state.flushScheduled = true
-                return (true, state.generation)
+                return (false, state.generation)
             }
             guard scheduleInfo.shouldSchedule else { return }
+            writeSeenEventIDsLocked(nonEmpty, to: resolvedStore, lockFileURL: resolvedLockURL, checkPushEnabled: isDefaultContainer)
             let expectedGeneration = scheduleInfo.generation
-            bridgeQueue.asyncAfter(deadline: .now() + .milliseconds(150)) {
-                let batch: [String] = pendingSeenState.withLock { state in
+            // A suspended app would hold the pending IDs back until it runs again.
+            let releaseBackgroundTime = holdBackgroundTime()
+            let flush: @Sendable () -> Void = {
+                defer { releaseBackgroundTime() }
+                let batch: [String] = pending.withLock { state in
                     state.flushScheduled = false
                     guard state.generation == expectedGeneration else { return [] }
                     let drained = state.ids
@@ -848,9 +875,14 @@ enum PushNotificationExtensionBridge {
                     return drained
                 }
                 guard !batch.isEmpty,
-                      PushWakeupSettings.isEnabled(),
+                      !isDefaultContainer || PushWakeupSettings.isEnabled(),
                       let store = storeBox.defaults else { return }
-                Self.writeSeenEventIDsLocked(batch, to: store, lockFileURL: resolvedLockURL, checkPushEnabled: true)
+                Self.writeSeenEventIDsLocked(batch, to: store, lockFileURL: resolvedLockURL, checkPushEnabled: isDefaultContainer)
+            }
+            if let scheduleFlush {
+                scheduleFlush(flush)
+            } else {
+                bridgeQueue.asyncAfter(deadline: .now() + .milliseconds(150), execute: flush)
             }
             return
         }
