@@ -1488,6 +1488,37 @@ struct BLEServiceCoreTests {
         #expect(delegate.evictedMessageIDsSnapshot() == ["read-0"])
     }
 
+    /// The Tri-Band coordinator installs and clears the LoRa bridge sink on
+    /// the main actor while the engine reads it for every outbound packet.
+    @Test
+    func outboundBridgeSink_canBeSwappedWhileTheSendPathReadsIt() {
+        let ble = makeService()
+        // A leave packet is never bridged, so the send path only reads the sink.
+        let packet = makeLeavePacket(sender: PeerID(str: "aabbccdd00112233"), marker: "bridge-sink")
+        let iterations = 50_000
+        let readerDone = DispatchSemaphore(value: 0)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            for _ in 0..<iterations {
+                ble.forwardPacketToLoRaBridgeIfEligible(packet)
+            }
+            readerDone.signal()
+        }
+        for index in 0..<iterations {
+            // Each sink owns a heap context, so a torn read would touch freed memory.
+            let marker = "sink-\(index)"
+            if index.isMultiple(of: 2) {
+                ble.onOutboundMeshPacketForBridge = { _ in _ = marker }
+            } else {
+                ble.onOutboundMeshPacketForBridge = nil
+            }
+        }
+        readerDone.wait()
+
+        ble.onOutboundMeshPacketForBridge = nil
+        #expect(ble.onOutboundMeshPacketForBridge == nil)
+    }
+
     @Test
     func modifiedServices_rediscoverWhenBitChatServiceIsInvalidated() async throws {
         let otherService = CBUUID(string: "0000180F-0000-1000-8000-00805F9B34FB")

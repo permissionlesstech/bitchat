@@ -118,8 +118,13 @@ final class BLEService: NSObject, @unchecked Sendable {
     var onNostrCarrierPacket: (@MainActor (_ payload: Data, _ from: PeerID, _ directedToUs: Bool) -> Void)?
     /// Tri-Band Radio bridge hook: called on the main actor when an eligible
     /// local or relayed packet leaves the mesh so an attached LoRa radio can
-    /// relay it long-range.
-    var onOutboundMeshPacketForBridge: (@MainActor @Sendable (_ packet: BitchatPacket) -> Void)?
+    /// relay it long-range. Lock-backed: the main actor installs and clears
+    /// it at runtime while the send path reads it for every outbound packet.
+    private var _onOutboundMeshPacketForBridge: (@MainActor @Sendable (_ packet: BitchatPacket) -> Void)?
+    var onOutboundMeshPacketForBridge: (@MainActor @Sendable (_ packet: BitchatPacket) -> Void)? {
+        get { serviceRefsLock.withLock { _onOutboundMeshPacketForBridge } }
+        set { serviceRefsLock.withLock { _onOutboundMeshPacketForBridge = newValue } }
+    }
     /// Fired (off-main) when a signature-verified announce is processed —
     /// the bridge courier watch refreshes its tag set on new arrivals.
     var onVerifiedPeerAnnounce: ((_ peerID: PeerID) -> Void)?
