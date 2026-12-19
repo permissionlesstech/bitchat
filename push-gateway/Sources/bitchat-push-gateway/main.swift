@@ -79,11 +79,11 @@ let ttlDays = max(1, Int(env["PUSH_TTL_DAYS"] ?? "30") ?? 30)
 let registrationTTL = TimeInterval(ttlDays) * 24 * 60 * 60
 let region = env["FLY_REGION"]?.trimmingCharacters(in: .whitespacesAndNewlines)
 let relays: [String] = {
-    let parsed = env["NOSTR_RELAYS"]?
-        .split(separator: ",")
-        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        .filter { $0.hasPrefix("wss://") } ?? []
-    return parsed.isEmpty ? RelayWatcher.defaultRelays : parsed
+    let raw = env["NOSTR_RELAYS"]
+    guard let parsed = RelayWatcher.relays(fromEnvironmentValue: raw) else {
+        fail("Invalid NOSTR_RELAYS '\(raw ?? "")': it lists no wss:// relay URL. Fix it, or unset it to use the default relays.")
+    }
+    return parsed
 }()
 let configuredOrigins: Set<String> = {
     let raw = env["PUBLIC_ORIGINS"] ?? env["PUBLIC_ORIGIN"] ?? ""
