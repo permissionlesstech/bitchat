@@ -3,6 +3,12 @@ import BitLogger
 import CoreBluetooth
 import Foundation
 
+enum BLERedundantPeripheralDecision: Equatable {
+    case none
+    case repairPreferred(String)
+    case retireOthers(keeping: String, repairPreferredIfCooldownActive: Bool)
+}
+
 extension BLEService {
     func handleAnnounce(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
         guard let result = announceHandler.handle(packet, from: peerID),
@@ -88,18 +94,58 @@ extension BLEService {
         return true
     }
 
-    /// When a peer relaunches it rotates its ephemeral peer ID, but an
-    /// already-open BLE connection keeps its old peripheral/central→peerID
-    /// binding. Until that binding heals, the rotated peer shows up twice in
-    /// the peer list and its directed traffic on this link is dropped as
-    /// spoofed. A signature-verified direct announce proves the claimed
-    /// sender owns the link it arrived on, so rebind the link to the new ID
-    /// and retire the old identity.
-    /// Engine-confined: the whole rebind — containment checks, proof
-    /// retirement, binding flip, reconnect decision, and rotated-identity
-    /// retirement — is one engine slot, so no observer can see a
-    /// half-applied rotation. Only the physical connection cancels hop to
-    /// bleQueue.
+    /// Returns whether `peerID` already owns a live Noise-authenticated link
+    /// other than `link` (optionally restricted to peripheral links).
+    /// Engine-confined.
+    func hasOtherAuthenticatedLink(
+        for peerID: PeerID,
+        excluding link: BLEIngressLinkID,
+        peripheralsOnly: Bool = false
+    ) -> Bool {
+        currentNoiseAuthenticatedLinks(to: peerID).contains { existingLink in
+            guard existingLink != link else { return false }
+            if case .central = existingLink {
+                return !peripheralsOnly
+            }
+            return true
+        }
+    }
+
+    /// Refuses rebinding an unauthenticated link away from `boundPeerID` when
+    /// `boundPeerID` already owns another live Noise-authenticated link.
+    /// Allows rotation when `link` itself is authenticated (avoiding deadlock
+    /// on dual-authenticated links) or when no link is authenticated yet.
+    /// Engine-confined.
+    func isRebindRefusedByAuthenticatedPeerLink(
+        link: BLEIngressLinkID,
+        boundPeerID: PeerID,
+        claimedSenderID: PeerID
+    ) -> Bool {
+        guard boundPeerID != claimedSenderID else { return false }
+        guard !linkAuth.isAuthenticated(link, for: boundPeerID) else { return false }
+        return hasOtherAuthenticatedLink(for: boundPeerID, excluding: link)
+    }
+
+    /// Returns whether `packet` is a direct rotation candidate arriving on a
+    /// Noise-authenticated link for a different, currently unbound peer ID
+    /// that has not already passed direct-announce verification in this window.
+    /// Engine-confined.
+    func isAuthenticatedLinkRotationAnnounce(
+        _ packet: BitchatPacket,
+        messageID: String,
+        link: BLEIngressLinkID,
+        claimedSenderID: PeerID
+    ) -> Bool {
+        guard let boundPeerID = linkBindings.boundPeer(for: link),
+              boundPeerID != claimedSenderID,
+              BLEIngressLinkRegistry.isDirectAnnounce(packet, directAnnounceTTL: messageTTL),
+              linkAuth.isAuthenticated(link, for: boundPeerID),
+              verifiedDirectAnnounceOwners.value(for: messageID, now: Date()) != claimedSenderID else {
+            return false
+        }
+        return linkBindings.links(to: claimedSenderID).isEmpty
+    }
+
     /// Binds a previously unbound link only after the direct announce it
     /// carried passed full signature and trust-policy verification. Refuses to
     /// overwrite `preferredPeripheral` when `peerID` already owns a different
@@ -107,13 +153,7 @@ extension BLEService {
     func bindUnboundLinkAfterVerifiedDirectAnnounce(_ link: BLEIngressLinkID, to peerID: PeerID) {
         switch link {
         case .peripheral(let peripheralUUID):
-            let hasOtherAuthenticatedPeripheral = linkAuth.links(ownedBy: peerID).contains { existingLink in
-                guard case .peripheral(let existingUUID) = existingLink, existingUUID != peripheralUUID else {
-                    return false
-                }
-                return linkBindings.peer(forPeripheralID: existingUUID) == peerID
-            }
-            guard !hasOtherAuthenticatedPeripheral else {
+            guard !hasOtherAuthenticatedLink(for: peerID, excluding: link, peripheralsOnly: true) else {
                 SecureLogger.warning(
                     "🚫 Refusing unbound peripheral bind to \(peerID.id.prefix(8))…: peer already owns a Noise-authenticated peripheral link",
                     category: .security
@@ -135,8 +175,20 @@ extension BLEService {
         refreshLocalTopology()
     }
 
+    /// When a peer relaunches it rotates its ephemeral peer ID, but an
+    /// already-open BLE connection keeps its old peripheral/central→peerID
+    /// binding. Until that binding heals, the rotated peer shows up twice in
+    /// the peer list and its directed traffic on this link is dropped as
+    /// spoofed. A signature-verified direct announce proves the claimed
+    /// sender owns the link it arrived on, so rebind the link to the new ID
+    /// and retire the old identity.
+    /// Engine-confined: the whole rebind — containment checks, proof
+    /// retirement, binding flip, reconnect decision, and rotated-identity
+    /// retirement — is one engine slot, so no observer can see a
+    /// half-applied rotation. Only the physical connection cancels hop to
+    /// bleQueue.
     func rebindLinkAfterVerifiedDirectAnnounce(_ packet: BitchatPacket, to peerID: PeerID) {
-        guard let link = ingressLinks.link(for: packet) else { return }
+        guard let link = activePacketIngressLink ?? ingressLinks.link(for: packet) else { return }
         let linkUUID: String
         let previousPeerID: PeerID?
         switch link {
@@ -170,6 +222,17 @@ extension BLEService {
         // never steal an identity another live link already owns, and
         // allow at most one rebind per link per cooldown window so two
         // identities can't fight over a link in a replay flip-flop.
+        guard !isRebindRefusedByAuthenticatedPeerLink(
+            link: link,
+            boundPeerID: previousPeerID,
+            claimedSenderID: peerID
+        ) else {
+            SecureLogger.warning(
+                "🚫 Refusing link rebind from \(previousPeerID.id.prefix(8))… to \(peerID.id.prefix(8))…: previous peer owns another Noise-authenticated link",
+                category: .security
+            )
+            return
+        }
         guard linkBindings.links(to: peerID).isEmpty else {
             SecureLogger.warning("🚫 Refusing link rebind to \(peerID.id.prefix(8))…: identity already owns another live link", category: .security)
             return
@@ -269,6 +332,57 @@ extension BLEService {
         }
     }
 
+    /// Chooses whether redundant-link consolidation should do nothing, repair
+    /// `preferredPeripheral` onto a live Noise-authenticated peripheral link
+    /// without cancelling duplicates or consuming retirement cooldown, or run
+    /// normal consolidation.
+    static func redundantPeripheralDecision(
+        ingressPeripheralUUID: String?,
+        preferredPeripheralUUID: String?,
+        links: [BLERedundantLinkPolicy.PeripheralLink],
+        authenticatedPeripheralUUIDs: Set<String>,
+        peerID: PeerID
+    ) -> BLERedundantPeripheralDecision {
+        let authenticatedConnected = links.filter {
+            $0.peerID == peerID && $0.isConnected && authenticatedPeripheralUUIDs.contains($0.uuid)
+        }
+        let keptUUID = BLERedundantLinkPolicy.keptPeripheralUUID(
+            ingressPeripheralUUID: ingressPeripheralUUID,
+            mostRecentlyBoundUUID: preferredPeripheralUUID,
+            links: links,
+            peerID: peerID
+        )
+
+        guard !authenticatedConnected.isEmpty else {
+            return keptUUID.map {
+                .retireOthers(keeping: $0, repairPreferredIfCooldownActive: false)
+            } ?? .none
+        }
+
+        let writable = authenticatedConnected.filter(\.hasCharacteristic)
+        let candidates = writable.isEmpty ? authenticatedConnected : writable
+        let preferredIsUsableAuthenticated = preferredPeripheralUUID.map { preferred in
+            candidates.contains(where: { $0.uuid == preferred })
+        } ?? false
+        if let keptUUID, authenticatedPeripheralUUIDs.contains(keptUUID) {
+            return .retireOthers(
+                keeping: keptUUID,
+                repairPreferredIfCooldownActive: !preferredIsUsableAuthenticated
+            )
+        }
+        if preferredIsUsableAuthenticated {
+            return .none
+        }
+
+        let chosen: String?
+        if let newestDate = candidates.compactMap(\.lastConnectedAt).max() {
+            chosen = candidates.filter { $0.lastConnectedAt == newestDate }.map(\.uuid).min()
+        } else {
+            chosen = candidates.map(\.uuid).min()
+        }
+        return chosen.map(BLERedundantPeripheralDecision.repairPreferred) ?? .none
+    }
+
     /// After a restore relaunch the same phone can reappear under a fresh
     /// peripheral UUID while its restored connection lives on, leaving
     /// several live central-role connections to one peer that each carry
@@ -287,29 +401,47 @@ extension BLEService {
     /// retirement per peer per cooldown window, and the peer keeps a live
     /// link either way.
     func retireRedundantPeripheralLinks(_ packet: BitchatPacket, to peerID: PeerID) {
-        let ingressLink = ingressLinks.link(for: packet)
-        let now = Date()
+        let ingressLink = activePacketIngressLink ?? ingressLinks.link(for: packet)
         var ingressPeripheralUUID: String?
         if case .peripheral(let uuid) = ingressLink {
             ingressPeripheralUUID = uuid
         }
-        guard let keptUUID = BLERedundantLinkPolicy.keptPeripheralUUID(
-            ingressPeripheralUUID: ingressPeripheralUUID,
-            mostRecentlyBoundUUID: linkBindings.preferredPeripheralUUID(for: peerID),
-            links: peripheralLinkPolicySnapshot(),
-            peerID: peerID
-        ) else { return }
+        let links = peripheralLinkPolicySnapshot()
+        let authenticatedPeripheralUUIDs = Set(currentNoiseAuthenticatedLinks(to: peerID).compactMap { link -> String? in
+            guard case .peripheral(let uuid) = link else { return nil }
+            return uuid
+        })
 
-        guard linkAuth.permitRedundantRetirement(
-            peerID: peerID,
-            now: now,
-            cooldown: TransportConfig.bleLinkRebindCooldownSeconds
-        ) else { return }
-        // The survivor becomes the peer's reverse-mapped link so directed
-        // sends follow the consolidation.
-        bindPeripheralLink(keptUUID, to: peerID)
-        cancelBoundPeripheralLinks(to: peerID, keeping: keptUUID)
-        refreshLocalTopology()
+        switch Self.redundantPeripheralDecision(
+            ingressPeripheralUUID: ingressPeripheralUUID,
+            preferredPeripheralUUID: linkBindings.preferredPeripheralUUID(for: peerID),
+            links: links,
+            authenticatedPeripheralUUIDs: authenticatedPeripheralUUIDs,
+            peerID: peerID
+        ) {
+        case .none:
+            return
+        case .repairPreferred(let authUUID):
+            bindPeripheralLink(authUUID, to: peerID)
+            refreshLocalTopology()
+        case .retireOthers(let keptUUID, let repairPreferredIfCooldownActive):
+            guard linkAuth.permitRedundantRetirement(
+                peerID: peerID,
+                now: Date(),
+                cooldown: TransportConfig.bleLinkRebindCooldownSeconds
+            ) else {
+                if repairPreferredIfCooldownActive {
+                    bindPeripheralLink(keptUUID, to: peerID)
+                    refreshLocalTopology()
+                }
+                return
+            }
+            // The survivor becomes the peer's reverse-mapped link so directed
+            // sends follow the consolidation.
+            bindPeripheralLink(keptUUID, to: peerID)
+            cancelBoundPeripheralLinks(to: peerID, keeping: keptUUID)
+            refreshLocalTopology()
+        }
     }
 
     /// Cancels our central-role connections whose link is bound to `peerID`,
@@ -440,7 +572,7 @@ extension BLEService {
                 // connected. See the caller in BLEAnnounceHandler for why the
                 // residual forged-presence window this leaves is accepted.
                 guard let self else { return false }
-                guard let link = self.ingressLinks.link(for: packet) else { return false }
+                guard let link = self.activePacketIngressLink ?? self.ingressLinks.link(for: packet) else { return false }
                 guard let boundPeerID = self.linkBindings.boundPeer(for: link) else { return false }
                 return boundPeerID != peerID
             },
