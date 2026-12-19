@@ -264,6 +264,8 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     }
 
     var geoDMConfirmDecision: Bool = true
+    var deferGeoDMConfirmation = false
+    private(set) var pendingGeoDMConfirmations: [@MainActor (Bool) -> Void] = []
 
     func sendGeohashPrivateMessage(_ content: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, messageID: String) {
         geoPrivateMessages.append((content, recipientHex, messageID))
@@ -277,7 +279,11 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
         completion: @escaping @MainActor (Bool) -> Void
     ) {
         geoPrivateMessages.append((content, recipientHex, messageID))
-        completion(geoDMConfirmDecision)
+        if deferGeoDMConfirmation {
+            pendingGeoDMConfirmations.append(completion)
+        } else {
+            completion(geoDMConfirmDecision)
+        }
     }
 
     func sendGeohashDeliveryAck(for messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity) {
@@ -2264,6 +2270,31 @@ struct ChatPrivateConversationCoordinatorContextTests {
         if case .failed = finalStatus {} else {
             Issue.record("Expected terminal failure after 8 rejected GeoDM attempts")
         }
+    }
+
+    @Test(arguments: [true, false]) @MainActor
+    func geoDMRelayConfirmation_noOpsAfterContextDeallocates(accepted: Bool) throws {
+        weak var weakContext: MockChatPrivateConversationContext?
+        let coordinator: ChatPrivateConversationCoordinator
+        let confirm: @MainActor (Bool) -> Void
+
+        do {
+            let context = MockChatPrivateConversationContext()
+            weakContext = context
+            coordinator = ChatPrivateConversationCoordinator(context: context)
+            let recipientHex = try NostrIdentity.generate().publicKeyHex
+            let peerID = PeerID(nostr_: recipientHex)
+            context.nostrKeyMapping[peerID] = recipientHex
+            context.geohashesByGeoDM[peerID] = "u4pru"
+            context.nostrRelayConnected = true
+            context.deferGeoDMConfirmation = true
+            coordinator.sendGeohashDM("late confirmation", to: peerID)
+            confirm = try #require(context.pendingGeoDMConfirmations.first)
+        }
+
+        #expect(weakContext == nil)
+        confirm(accepted)
+        _ = coordinator
     }
 
     @Test @MainActor

@@ -318,6 +318,24 @@ struct ChatPeerIdentityCoordinatorContextTests {
     }
 
     @Test @MainActor
+    func favoriteStatusChange_noOpsAfterContextDeallocates() async {
+        weak var weakContext: MockChatPeerIdentityContext?
+        let coordinator: ChatPeerIdentityCoordinator
+
+        do {
+            let context = MockChatPeerIdentityContext()
+            weakContext = context
+            coordinator = ChatPeerIdentityCoordinator(context: context)
+            coordinator.handleFavoriteStatusChanged(Notification(name: Notification.Name("test")))
+        }
+
+        #expect(weakContext == nil)
+        // The update runs in its own main-actor task, so let that task run.
+        for _ in 0..<10 { await Task.yield() }
+        _ = coordinator
+    }
+
+    @Test @MainActor
     func startPrivateChat_offlineNoiseKeyPeerRetainsFingerprintAndMigratesOnBLEConnect() async {
         let context = MockChatPeerIdentityContext()
         let coordinator = ChatPeerIdentityCoordinator(context: context)
