@@ -99,7 +99,7 @@ extension ChatLiveVoiceContext {
 
 extension ChatViewModel: ChatLiveVoiceContext {
     var isViewingPublicMeshTimeline: Bool {
-        selectedPrivateChatPeer == nil && activeChannel == .mesh
+        isViewingNearbyMesh && selectedPrivateChatPeer == nil && activeChannel == .mesh
     }
 
     func appendPublicMeshMessage(_ message: BitchatMessage) {
@@ -284,6 +284,12 @@ final class ChatLiveVoiceCoordinator {
     /// suites through the shared UserDefaults-backed preference (which now
     /// defaults OFF).
     var liveVoiceEnabled: () -> Bool = { PTTSettings.liveVoiceEnabled }
+    /// Injectable so tests exercise public `#mesh` auto-play gating without
+    /// mutating shared `UserDefaults.standard`.
+    var publicAutoPlayEnabled: () -> Bool = { PTTSettings.publicAutoPlayEnabled }
+    /// Injectable so tests exercise foreground auto-play gating on headless
+    /// runners where `NSApplication.shared.isActive` is false.
+    var isAppActiveForAutoPlay: () -> Bool = { PTTSettings.isAppActive }
     /// Injectable so tests exercise Stealth Mode fetch gating without mutating
     /// shared `UserDefaults.standard`.
     var isStealthMode: () -> Bool = { PrivacyModeSettings.mode == .stealth }
@@ -993,10 +999,11 @@ final class ChatLiveVoiceCoordinator {
                 chatKey: nil,
                 isChatMuted: false,
                 liveEnabled: liveVoiceEnabled(),
+                publicAutoPlay: publicAutoPlayEnabled(),
                 isSpeakerMuted: PTTSettings.isAutoListenMuted
             )
         }
-        if policyAllowsAutoPlay, PTTSettings.isAppActive, isViewing {
+        if policyAllowsAutoPlay, isAppActiveForAutoPlay(), isViewing {
             assembly.player = makeBurstPlayer()
             if assembly.player != nil {
                 WalkieFeedback.incomingBurstStarted()

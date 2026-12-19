@@ -38,6 +38,7 @@ final class PublicChatModel {
 
     @ObservationIgnored private let conversations: ConversationStore
     @ObservationIgnored private let myPeerIDProvider: () -> PeerID?
+    @ObservationIgnored private let onViewingNearbyMeshChanged: ((Bool) -> Void)?
     @ObservationIgnored private let defaults: UserDefaults?
     @ObservationIgnored private var lastViewedMeshTimestamp: Date?
     @ObservationIgnored private var lastPersistedMeshTimestamp: Date?
@@ -56,11 +57,13 @@ final class PublicChatModel {
     init(
         conversations: ConversationStore,
         myPeerIDProvider: @escaping () -> PeerID? = { nil },
-        defaults: UserDefaults? = nil
+        defaults: UserDefaults? = nil,
+        onViewingNearbyMeshChanged: ((Bool) -> Void)? = nil
     ) {
         let channel = conversations.activeChannel
         self.conversations = conversations
         self.myPeerIDProvider = myPeerIDProvider
+        self.onViewingNearbyMeshChanged = onViewingNearbyMeshChanged
         let resolvedDefaults: UserDefaults?
         if let defaults {
             resolvedDefaults = defaults
@@ -93,6 +96,7 @@ final class PublicChatModel {
     func setViewingNearbyMesh(_ viewing: Bool, now: Date = Date()) {
         let wasViewing = isViewingNearbyMesh
         isViewingNearbyMesh = viewing
+        onViewingNearbyMeshChanged?(viewing)
         if viewing {
             let latestMessageTime = conversations.conversationsByID[.mesh]?.messages.map(\.timestamp).max()
             let watermark = max(now, latestMessageTime ?? now)

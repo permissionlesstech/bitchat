@@ -152,6 +152,9 @@ final class AppRuntime {
             conversations: conversations,
             myPeerIDProvider: { [weak chatVMForPublicModel] in
                 chatVMForPublicModel?.meshService.myPeerID
+            },
+            onViewingNearbyMeshChanged: { [weak chatVMForPublicModel] viewing in
+                chatVMForPublicModel?.setViewingNearbyMesh(viewing)
             }
         )
         self.privateInboxModel = PrivateInboxModel(conversations: conversations)

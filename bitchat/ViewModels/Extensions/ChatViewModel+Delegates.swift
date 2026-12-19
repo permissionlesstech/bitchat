@@ -29,6 +29,11 @@ extension ChatViewModel {
     }
 
     @MainActor
+    func setViewingNearbyMesh(_ viewing: Bool) {
+        isViewingNearbyMesh = viewing
+    }
+
+    @MainActor
     func handleDidBecomeActive() {
         isAppActive = true
         lifecycleCoordinator.handleDidBecomeActive()

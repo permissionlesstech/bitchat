@@ -1317,4 +1317,12 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     /// locked. Defaults to `true` for headless tests and foreground launch.
     var isAppActive: Bool = true
 
+    /// Tracks whether the Nearby (`#mesh`) timeline is currently visible on
+    /// screen (Nearby tab active with no private chat covering it). Kept in
+    /// sync with `PublicChatModel.setViewingNearbyMesh(_:)` by `AppRuntime`
+    /// so `#mesh` live voice does not auto-play while Chats, Settings, or
+    /// Places is shown. Defaults to `false` (fail-closed) until the tab shell
+    /// confirms Nearby is on screen.
+    var isViewingNearbyMesh: Bool = false
+
 }

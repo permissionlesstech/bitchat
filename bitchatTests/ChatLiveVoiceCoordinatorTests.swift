@@ -2172,4 +2172,66 @@ struct ChatLiveVoiceCoordinatorTests {
             }
         }
     }
+
+    @Test func publicMeshAutoPlayRespectsViewingTimelineGate() throws {
+        let (store, _, cleanup) = try makeTempStore()
+        defer { cleanup() }
+
+        let context = MockChatLiveVoiceContext()
+        let bob = PeerID(str: "bbbbccccdddd0002")
+        var playerCalls = 0
+
+        let coordinator = ChatLiveVoiceCoordinator(
+            context: context,
+            fileStore: store,
+            sweepsOnInit: false,
+            idleTimeoutSeconds: 60
+        )
+        coordinator.liveVoiceEnabled = { true }
+        coordinator.publicAutoPlayEnabled = { true }
+        coordinator.isAppActiveForAutoPlay = { true }
+        coordinator.makeBurstPlayer = {
+            playerCalls += 1
+            return nil
+        }
+
+        // Away from Nearby: the #mesh burst still records its bubble and talker
+        // indicator, but must not start live speaker playback.
+        context.isViewingPublicMeshTimeline = false
+        let awayBurstID = makeBurstID(0xE1)
+        coordinator.handlePublicVoiceFramePayload(
+            from: bob,
+            nickname: "bob",
+            payload: try #require(VoiceBurstPacket(burstID: awayBurstID, seq: 0, kind: .start(codec: .aacLC16kMono))).encode(),
+            timestamp: Date()
+        )
+        #expect(playerCalls == 0)
+        #expect(context.appendedPublicMessages.count == 1)
+        #expect(context.talkerUpdates.last == "bob")
+        coordinator.handlePublicVoiceFramePayload(
+            from: bob,
+            nickname: "bob",
+            payload: try #require(VoiceBurstPacket(burstID: awayBurstID, seq: 1, kind: .canceled)).encode(),
+            timestamp: Date()
+        )
+        #expect(context.talkerUpdates.last == .some(nil))
+
+        // Viewing Nearby: auto-play starts when a public #mesh burst arrives.
+        context.isViewingPublicMeshTimeline = true
+        let viewingBurstID = makeBurstID(0xE2)
+        coordinator.handlePublicVoiceFramePayload(
+            from: bob,
+            nickname: "bob",
+            payload: try #require(VoiceBurstPacket(burstID: viewingBurstID, seq: 0, kind: .start(codec: .aacLC16kMono))).encode(),
+            timestamp: Date()
+        )
+        #expect(playerCalls == 1)
+        #expect(context.talkerUpdates.last == "bob")
+        coordinator.handlePublicVoiceFramePayload(
+            from: bob,
+            nickname: "bob",
+            payload: try #require(VoiceBurstPacket(burstID: viewingBurstID, seq: 1, kind: .canceled)).encode(),
+            timestamp: Date()
+        )
+    }
 }
