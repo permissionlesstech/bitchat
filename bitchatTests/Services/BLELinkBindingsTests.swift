@@ -108,42 +108,4 @@ struct BLELinkBindingsTests {
         #expect(bindings.preferredPeripheralUUID(for: peerID) == nil)
         #expect(bindings.links(to: peerID).isEmpty)
     }
-
-    @Test
-    func suppressedDuplicateCentralClearsOnBindRemovalAndGuardsBoundLinks() {
-        var bindings = BLELinkBindings()
-        bindings.bindCentral("central-auth", to: peerID)
-
-        bindings.suppressDuplicateCentral("central-auth", for: peerID)
-        #expect(bindings.suppressedDuplicateCentralPeersByUUID.isEmpty)
-
-        bindings.suppressDuplicateCentral("central-dup", for: peerID)
-        #expect(bindings.suppressedDuplicateCentralPeersByUUID == ["central-dup": peerID])
-        #expect(bindings.peer(forCentralUUID: "central-dup") == nil)
-
-        bindings.bindCentral("central-dup", to: otherPeerID)
-        #expect(bindings.suppressedDuplicateCentralPeersByUUID.isEmpty)
-        #expect(bindings.peer(forCentralUUID: "central-dup") == otherPeerID)
-
-        bindings.suppressDuplicateCentral("central-dup-2", for: peerID)
-        #expect(bindings.centralRemoved("central-dup-2") == nil)
-        #expect(bindings.suppressedDuplicateCentralPeersByUUID.isEmpty)
-    }
-
-    @Test
-    func clearSuppressedDuplicateCentralsSupportsPerPeerAndBulkClear() {
-        var bindings = BLELinkBindings()
-        bindings.suppressDuplicateCentral("central-a", for: peerID)
-        bindings.suppressDuplicateCentral("central-b", for: otherPeerID)
-
-        bindings.clearSuppressedDuplicateCentrals(for: peerID)
-        #expect(bindings.suppressedDuplicateCentralPeersByUUID == ["central-b": otherPeerID])
-
-        _ = bindings.clearCentrals()
-        #expect(bindings.suppressedDuplicateCentralPeersByUUID.isEmpty)
-
-        bindings.suppressDuplicateCentral("central-c", for: peerID)
-        bindings.removeAll()
-        #expect(bindings.suppressedDuplicateCentralPeersByUUID.isEmpty)
-    }
 }

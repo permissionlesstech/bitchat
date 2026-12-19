@@ -766,9 +766,6 @@ extension BLEService {
         case let .centralLinkEnded(centralUUID):
             linkAuth.retireLink(.central(centralUUID))
             guard let peerID = linkBindings.centralRemoved(centralUUID) else { return }
-            if !hasAuthenticatedCentral(for: peerID) {
-                linkBindings.clearSuppressedDuplicateCentrals(for: peerID)
-            }
             // Only the peer's last link disconnecting counts.
             let hasRemainingLink = !linkBindings.links(to: peerID).isEmpty
             SecureLogger.info(
@@ -871,9 +868,8 @@ extension BLEService {
 
     /// Engine-confined attribution: resolves the link's bound owner,
     /// admits or rejects the claimed sender, lets a duplicate copy of an
-    /// already verified direct announce bind an unbound link or complete a
-    /// guarded rotation rebind on a bound link (the first copy runs in
-    /// `handleAnnounce` after verification —
+    /// already verified direct announce bind an unbound link (the first
+    /// copy binds in `handleAnnounce` after verification —
     /// `rebindLinkAfterVerifiedDirectAnnounce`), records ingress, and
     /// hands the packet to the handler pipeline.
     func attributeAndHandlePacket(
@@ -891,6 +887,20 @@ extension BLEService {
         )
         guard let context else { return }
 
+        if let linkBoundPeerID,
+           BLEIngressLinkRegistry.isDirectAnnounce(packet, directAnnounceTTL: messageTTL),
+           isRebindRefusedByAuthenticatedPeerLink(
+               link: link,
+               boundPeerID: linkBoundPeerID,
+               claimedSenderID: claimedSenderID
+           ) {
+            SecureLogger.warning(
+                "🚫 Refusing direct announce rebind from \(linkBoundPeerID.id.prefix(8))… to \(claimedSenderID.id.prefix(8))… on \(linkDescription): previous peer owns another Noise-authenticated link",
+                category: .security
+            )
+            return
+        }
+
         if packet.type != MessageType.announce.rawValue {
             SecureLogger.debug("📦 Decoded packet type: \(packet.type) from sender: \(claimedSenderID.id.prefix(8))… (\(linkDescription))", category: .ble)
         }
@@ -898,12 +908,16 @@ extension BLEService {
         let messageID = BLEIngressLinkRegistry.messageID(for: packet)
         let priorIngressPeers = ingressLinks.allPeerIDs(forMessageID: messageID)
         guard recordIngressIfNew(messageID: messageID, link: link, peerID: context.receivedFromPeerID) else {
-            rebindVerifiedDirectAnnounceDuplicateIfNeeded(
-                packet: packet,
-                messageID: messageID,
-                claimedSenderID: claimedSenderID,
-                link: link
-            )
+            // A duplicate copy of an already signature-verified direct announce
+            // arriving on a second unbound link (e.g. dual links to one phone)
+            // may bind that unbound link safely; unverified announces never
+            // enter `verifiedDirectAnnounceOwners` and never bind any link.
+            if packet.type == MessageType.announce.rawValue,
+               packet.ttl == messageTTL,
+               linkBindings.boundPeer(for: link) == nil,
+               verifiedDirectAnnounceOwners.value(for: messageID, now: Date()) == claimedSenderID {
+                bindUnboundLinkAfterVerifiedDirectAnnounce(link, to: claimedSenderID)
+            }
             // Broadcast duplicate suppression: if a distinct neighbor already
             // relayed this broadcast while our own relay is waiting in its
             // jitter window, cancel our scheduled relay in dense graphs.
@@ -921,53 +935,13 @@ extension BLEService {
             return
         }
 
-        // If `ingressLinks` aged out (3s) while `messageDeduplicator` (5m)
-        // still remembers this packet, `handleReceivedPacket` will drop it as a
-        // duplicate before `handleAnnounce` runs. Still allow a duplicate copy
-        // of an already signature-verified direct announce to bind or rebind
-        // this link within `verifiedDirectAnnounceOwners`'s TTL.
-        if packet.type == MessageType.announce.rawValue,
-           messageDeduplicator.contains(messageID) {
-            rebindVerifiedDirectAnnounceDuplicateIfNeeded(
-                packet: packet,
-                messageID: messageID,
-                claimedSenderID: claimedSenderID,
-                link: link
-            )
-        }
-
         handleReceivedPacket(
             packet,
             from: context.receivedFromPeerID,
             precomputedMessageID: messageID,
-            boundPeerID: linkBindings.boundPeer(for: link),
+            boundPeerID: linkBoundPeerID,
             ingressLink: link
         )
-    }
-
-    private func rebindVerifiedDirectAnnounceDuplicateIfNeeded(
-        packet: BitchatPacket,
-        messageID: String,
-        claimedSenderID: PeerID,
-        link: BLEIngressLinkID
-    ) {
-        // A duplicate copy of an already signature-verified direct announce
-        // arriving on a second link (e.g. dual links to one phone) may bind
-        // an unbound link or complete a guarded rotation rebind if an
-        // unauthenticated sibling won the arrival race; unverified announces
-        // never enter `verifiedDirectAnnounceOwners` and never bind or
-        // rebind any link. Require `claimedSenderID` to still be present in
-        // `peerRegistry` so a deduplicated announce of a retired or departed
-        // peer cannot bind a link to a ghost identity or evict a live peer.
-        guard packet.type == MessageType.announce.rawValue,
-              packet.ttl == messageTTL,
-              !packet.isRSR,
-              linkBindings.boundPeer(for: link) != claimedSenderID,
-              peerRegistry.info(for: claimedSenderID) != nil,
-              verifiedDirectAnnounceOwners.value(for: messageID, now: Date()) == claimedSenderID else {
-            return
-        }
-        rebindLinkAfterVerifiedDirectAnnounce(link, to: claimedSenderID)
     }
 
     func handleReceivedPacket(

@@ -383,62 +383,6 @@ extension BLEService {
         }
     }
 
-    /// Returns unbound duplicate centrals to exclude from ordinary fanout while
-    /// the peer that rejected their bind still holds a live Noise-authenticated
-    /// central. Direct announces bypass this filter only when they fit within
-    /// the duplicate central's notify limit without fragmenting (fragmented
-    /// announces drop the duplicate on every fragment and zero `ttl` on
-    /// reassembly). Engine-confined.
-    func activeSuppressedDuplicateCentralLinks(
-        for packet: BitchatPacket,
-        dataCount: Int,
-        centralIDs: [String],
-        centralNotifyLimits: [Int]
-    ) -> Set<BLEIngressLinkID> {
-        let suppressed = linkBindings.suppressedDuplicateCentralPeersByUUID
-        guard !suppressed.isEmpty else { return [] }
-        let isDirectAnnounce = packet.type == MessageType.announce.rawValue
-            && packet.ttl == messageTTL
-            && !packet.isRSR
-        let liveCentralIDs = Set(centralIDs)
-        let notifyLimits = Dictionary(
-            zip(centralIDs, centralNotifyLimits),
-            uniquingKeysWith: { min($0, $1) }
-        )
-
-        var livePeers: Set<PeerID> = []
-        var stalePeers: Set<PeerID> = []
-        var excluded: Set<BLEIngressLinkID> = []
-        for (centralUUID, owner) in suppressed {
-            if !livePeers.contains(owner) && !stalePeers.contains(owner) {
-                if hasAuthenticatedCentral(for: owner, liveCentralIDs: liveCentralIDs) {
-                    livePeers.insert(owner)
-                } else {
-                    stalePeers.insert(owner)
-                }
-            }
-            guard livePeers.contains(owner) else { continue }
-            if isDirectAnnounce,
-               let limit = notifyLimits[centralUUID],
-               dataCount <= limit {
-                continue
-            }
-            excluded.insert(.central(centralUUID))
-        }
-        stalePeers.forEach { linkBindings.clearSuppressedDuplicateCentrals(for: $0) }
-        return excluded
-    }
-
-    func hasAuthenticatedCentral(
-        for peerID: PeerID,
-        liveCentralIDs: Set<String>? = nil
-    ) -> Bool {
-        currentNoiseAuthenticatedLinks(to: peerID).contains {
-            guard case .central(let uuid) = $0 else { return false }
-            return liveCentralIDs?.contains(uuid) ?? true
-        }
-    }
-
     /// Returns true only when the packet was accepted by at least one current
     /// physical link (including its link-specific backpressure queue). A
     /// process-local directed spool is deliberately not success: callers
@@ -516,16 +460,6 @@ extension BLEService {
         if let extraExcludedPeerID {
             excludedPeerLinks.formUnion(links(to: extraExcludedPeerID))
         }
-        let centralIDs = subscribedCentrals.map { $0.identifier.uuidString }
-        let centralNotifyLimits = subscribedCentrals.map { $0.maximumUpdateValueLength }
-        excludedPeerLinks.formUnion(
-            activeSuppressedDuplicateCentralLinks(
-                for: packet,
-                dataCount: data.count,
-                centralIDs: centralIDs,
-                centralNotifyLimits: centralNotifyLimits
-            )
-        )
         if requireNoiseAuthenticatedPeerLink {
             guard let directedOnlyPeer else { return false }
             let boundLinks = links(to: directedOnlyPeer)
@@ -536,6 +470,7 @@ extension BLEService {
         let outboundPriority = BLEOutboundPacketPolicy.priority(for: packet, data: data)
 
         let connectedPeripheralIDs = connectedStates.map { $0.peripheral.identifier.uuidString }
+        let centralIDs = subscribedCentrals.map { $0.identifier.uuidString }
         let peripheralPeerBindings = Dictionary(uniqueKeysWithValues: connectedStates.compactMap { state -> (String, PeerID)? in
             let uuid = state.peripheral.identifier.uuidString
             return linkBindings.peer(forPeripheralID: uuid).map { (uuid, $0) }
@@ -546,7 +481,7 @@ extension BLEService {
             peripheralIDs: connectedPeripheralIDs,
             peripheralWriteLimits: connectedStates.map { $0.peripheral.maximumWriteValueLength(for: .withoutResponse) },
             centralIDs: centralIDs,
-            centralNotifyLimits: centralNotifyLimits,
+            centralNotifyLimits: subscribedCentrals.map { $0.maximumUpdateValueLength },
             ingressRecord: ingressRecord,
             excludedLinks: excludedPeerLinks,
             peripheralPeerBindings: peripheralPeerBindings,

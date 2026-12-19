@@ -23,11 +23,6 @@ struct BLELinkBindings {
     /// The peer's most recently bound peripheral link, kept so duplicate-
     /// link fanout collapse stays deterministic (see BLEFanoutSelector).
     private var preferredPeripheral: [PeerID: String] = [:]
-    /// Unbound central subscriptions rejected because the claimed peer already
-    /// owned another live Noise-authenticated central link. Excluded from
-    /// ordinary fanout while that central remains authenticated, while direct
-    /// announces still reach them so the remote peer can consolidate.
-    private var suppressedDuplicateCentrals: [String: PeerID] = [:]
 
     // MARK: - Queries
 
@@ -83,30 +78,10 @@ struct BLELinkBindings {
         centralPeers
     }
 
-    /// Unbound duplicate central UUIDs mapped to the peer whose authenticated
-    /// central link caused their bind to be rejected.
-    var suppressedDuplicateCentralPeersByUUID: [String: PeerID] {
-        suppressedDuplicateCentrals
-    }
-
     // MARK: - Binding transitions
 
     mutating func bindCentral(_ centralUUID: String, to peerID: PeerID) {
-        suppressedDuplicateCentrals.removeValue(forKey: centralUUID)
         centralPeers[centralUUID] = peerID
-    }
-
-    mutating func suppressDuplicateCentral(_ centralUUID: String, for peerID: PeerID) {
-        guard centralPeers[centralUUID] == nil else { return }
-        suppressedDuplicateCentrals[centralUUID] = peerID
-    }
-
-    mutating func clearSuppressedDuplicateCentrals(for peerID: PeerID? = nil) {
-        guard let peerID else {
-            suppressedDuplicateCentrals.removeAll()
-            return
-        }
-        suppressedDuplicateCentrals = suppressedDuplicateCentrals.filter { $0.value != peerID }
     }
 
     mutating func bindPeripheral(_ peripheralUUID: String, to peerID: PeerID) {
@@ -151,8 +126,7 @@ struct BLELinkBindings {
     }
 
     mutating func centralRemoved(_ centralUUID: String) -> PeerID? {
-        suppressedDuplicateCentrals.removeValue(forKey: centralUUID)
-        return centralPeers.removeValue(forKey: centralUUID)
+        centralPeers.removeValue(forKey: centralUUID)
     }
 
     /// Drops every peripheral binding; returns the peers that held one.
@@ -167,7 +141,6 @@ struct BLELinkBindings {
     mutating func clearCentrals() -> [PeerID] {
         let peerIDs = Array(centralPeers.values)
         centralPeers.removeAll()
-        suppressedDuplicateCentrals.removeAll()
         return peerIDs
     }
 
@@ -175,6 +148,5 @@ struct BLELinkBindings {
         peripheralPeers.removeAll()
         centralPeers.removeAll()
         preferredPeripheral.removeAll()
-        suppressedDuplicateCentrals.removeAll()
     }
 }

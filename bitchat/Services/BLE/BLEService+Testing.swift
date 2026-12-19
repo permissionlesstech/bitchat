@@ -174,16 +174,8 @@ extension BLEService {
         )
     }
 
-    func _test_clearIngressLinks() {
-        onEngine { ingressLinks.removeAll() }
-    }
-
     func _test_bindCentral(_ centralUUID: String, to peerID: PeerID) {
         onEngine { linkBindings.bindCentral(centralUUID, to: peerID) }
-    }
-
-    func _test_bindPeripheral(_ peripheralUUID: String, to peerID: PeerID) {
-        onEngine { linkBindings.bindPeripheral(peripheralUUID, to: peerID) }
     }
 
     func _test_centralBinding(_ centralUUID: String) -> PeerID? {
@@ -192,30 +184,6 @@ extension BLEService {
 
     func _test_linkBinding(_ link: BLEIngressLinkID) -> PeerID? {
         onEngine { linkBindings.boundPeer(for: link) }
-    }
-
-    func _test_centralPeerBindings() -> [String: PeerID] {
-        onEngine { linkBindings.centralPeersByUUID }
-    }
-
-    func _test_suppressedDuplicateCentralPeers() -> [String: PeerID] {
-        onEngine { linkBindings.suppressedDuplicateCentralPeersByUUID }
-    }
-
-    func _test_suppressedDuplicateCentralLinks(
-        for packet: BitchatPacket,
-        dataCount: Int = 64,
-        centralIDs: [String],
-        centralNotifyLimits: [Int]
-    ) -> Set<BLEIngressLinkID> {
-        onEngine {
-            activeSuppressedDuplicateCentralLinks(
-                for: packet,
-                dataCount: dataCount,
-                centralIDs: centralIDs,
-                centralNotifyLimits: centralNotifyLimits
-            )
-        }
     }
 
     func _test_knownPeerIDs() -> [PeerID] {
@@ -232,19 +200,6 @@ extension BLEService {
     func _test_isNoiseAuthenticatedCentral(_ centralUUID: String, for peerID: PeerID) -> Bool {
         onEngine {
             linkAuth.isAuthenticated(.central(centralUUID), for: peerID)
-        }
-    }
-
-    func _test_markNoiseAuthenticatedPeripheral(_ peripheralUUID: String, to peerID: PeerID) {
-        onEngine {
-            guard linkBindings.peer(forPeripheralID: peripheralUUID) == peerID else { return }
-            linkAuth.markAuthenticated(.peripheral(peripheralUUID), owner: peerID)
-        }
-    }
-
-    func _test_isNoiseAuthenticatedPeripheral(_ peripheralUUID: String, for peerID: PeerID) -> Bool {
-        onEngine {
-            linkAuth.isAuthenticated(.peripheral(peripheralUUID), for: peerID)
         }
     }
 
