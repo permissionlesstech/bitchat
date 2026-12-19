@@ -754,11 +754,11 @@ struct RelayWatcherPerfStabilityTests {
         for i in 0..<5_000 {
             initial[String(format: "1%063x", i)] = [makeDevice(String(format: "a%063x", i), updatedAt: baseDate)]
         }
-        let store = RegistrationStore(persistenceURL: persistURL, persistDebounceInterval: 0.5, now: { baseDate })
+        let store = RegistrationStore(persistenceURL: persistURL, persistDebounceInterval: 0.05, now: { baseDate })
         _ = store.merge(snapshot: RegistrationSnapshot(devicesByPubkey: initial), now: baseDate)
         #expect(!FileManager.default.fileExists(atPath: persistURL.path))
 
-        // Register without a pause from before the first write until after it. Some
+        // Register once per millisecond from before the first write until after it. Some
         // registrations then fall between the capture of the snapshot and its completion.
         let flushDone = LockedValue(false)
         DispatchQueue.global().async {
@@ -771,17 +771,22 @@ struct RelayWatcherPerfStabilityTests {
             _ = store.register(pubkeyHex: pubkey, device: makeDevice(String(format: "b%063x", registered), updatedAt: baseDate), now: baseDate)
             registered += 1
         }
-        while !flushDone.value && registered < 40_000 {
+        while !flushDone.value && registered < 5_000 {
             registerNext()
+            try await Task.sleep(for: .milliseconds(1))
         }
-        try await waitUntil(timeout: 5.0) { flushDone.value }
+        try await waitUntil(timeout: 10.0) { flushDone.value }
         #expect(flushDone.value)
         // The snapshot is on disk now, so this one goes to the WAL.
         registerNext()
         #expect(store.pubkeyCount == 5_000 + registered)
 
-        // The debounced write runs. Then the process "dies": no flush().
-        try await waitUntil(timeout: 5.0) { store.diskWriteCount >= 2 }
+        // The debounced writes run. A write captured before the last registration can
+        // still be in flight, so wait for the store to report nothing left to write, not
+        // for a write count. Then the process "dies": no flush().
+        try await waitUntil(timeout: 10.0) { store.hasWrittenAllChanges() }
+        #expect(store.hasWrittenAllChanges())
+        #expect(store.diskWriteCount >= 2)
         let reloaded = RegistrationStore(persistenceURL: persistURL, now: { baseDate })
         #expect(reloaded.pubkeyCount == 5_000 + registered)
     }

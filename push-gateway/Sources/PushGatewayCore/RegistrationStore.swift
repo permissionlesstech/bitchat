@@ -573,6 +573,16 @@ public final class RegistrationStore: @unchecked Sendable {
         lock.withLock { completedDiskWrites }
     }
 
+    /// True when every change made so far is on disk. It waits for a write in flight
+    /// but does not start one, so a test can see what an unclean stop would leave;
+    /// `flush()` would force a full snapshot.
+    internal func hasWrittenAllChanges() -> Bool {
+        guard persistenceURL != nil else { return true }
+        return ioQueue.sync {
+            lock.withLock { !isDirty && scheduledPersistWorkItem == nil }
+        }
+    }
+
     internal func currentTime() -> Date {
         clock()
     }
