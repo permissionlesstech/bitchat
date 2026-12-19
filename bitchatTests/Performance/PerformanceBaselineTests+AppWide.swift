@@ -464,7 +464,8 @@ extension PerformanceBaselineTests {
                 sender: "peer\(i % 20)",
                 content: "Regular chat message #\(i) with zero reactions attached",
                 timestamp: baseDate.addingTimeInterval(Double(i)),
-                isRelay: false
+                isRelay: false,
+                senderPeerID: PeerID(str: String(format: "%016x", 0xFEED_0000 + i % 20))
             )
         }
         let passes = 40

@@ -103,13 +103,13 @@
     "search.matchingMessageIDs": 41000,
     "globe.cullAndRingContains": 440,
     "media.quotaUnderCap": 180,
-    "ble.fragmentAssembly": 100000,
-    "ble.inboundWriteCoW": 90000,
-    "reactions.zeroReactionRebuild": 800000,
-    "locationNotes.dedupAndReactions": 30000,
-    "cashu.exactChangeSelection": 4000,
-    "nse.metadataRoundTrip": 250,
-    "palette.rebuildAtScale": 160
+    "ble.fragmentAssembly": 150000,
+    "ble.inboundWriteCoW": 120000,
+    "reactions.zeroReactionRebuild": 1600000,
+    "locationNotes.dedupAndReactions": 69000,
+    "cashu.exactChangeSelection": 5500,
+    "nse.metadataRoundTrip": 260,
+    "palette.rebuildAtScale": 200
   },
   "_slowest_observed_ci_numbers_2026_06": {
     "nostrInbound.fresh": 918,
@@ -144,6 +144,13 @@
     "feed.mergeAndOrganizeTop": 91,
     "search.matchingMessageIDs": 82190,
     "globe.cullAndRingContains": 895,
-    "media.quotaUnderCap": 368
+    "media.quotaUnderCap": 368,
+    "ble.fragmentAssembly": 319484,
+    "ble.inboundWriteCoW": 258588,
+    "reactions.zeroReactionRebuild": 3342481,
+    "locationNotes.dedupAndReactions": 138360,
+    "cashu.exactChangeSelection": 11102,
+    "nse.metadataRoundTrip": 538,
+    "palette.rebuildAtScale": 412
   }
 }
