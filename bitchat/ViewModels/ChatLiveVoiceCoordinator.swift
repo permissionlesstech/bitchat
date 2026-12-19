@@ -147,81 +147,16 @@ extension ChatViewModel: ChatLiveVoiceContext {
         }
     }
 
-    private func isAutoListenEligibleNoisePeer(_ peerID: PeerID) -> Bool {
-        guard !peerID.isGroup,
-              peerID.prefix == .empty || peerID.prefix == .noise else {
-            return false
-        }
-        // Reject malformed 64-byte strings (for example "0x...") before
-        // `PeerID.noiseKey` / `toShort()` can strip prefixes or decode partial bytes.
-        return peerID.bare.utf8.count != 64 || peerID.isNoiseKeyHex
-    }
-
-    private func resolvedAutoListenNoiseKey(for peerID: PeerID) -> Data? {
-        guard isAutoListenEligibleNoisePeer(peerID) else { return nil }
-        if peerID.isNoiseKeyHex,
-           let directKey = peerID.noiseKey,
-           directKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
-            return directKey
-        }
-        if let liveKey = noisePublicKey(for: peerID),
-           liveKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
-            return liveKey
-        }
-        guard peerID.prefix == .empty, peerID.isShort else { return nil }
-        if let cached = cachedStablePeerID(for: peerID),
-           cached.prefix == .empty || cached.prefix == .noise,
-           cached.isNoiseKeyHex,
-           let cachedKey = cached.noiseKey,
-           cachedKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
-            return cachedKey
-        }
-        var uniqueOfflineKeys: Set<Data> = []
-        for identity in identityManager.getCryptoIdentitiesByPeerIDPrefix(peerID)
-        where identity.publicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
-            uniqueOfflineKeys.insert(identity.publicKey)
-        }
-        for noiseKey in FavoritesPersistenceService.shared.favorites.keys
-        where noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength
-            && PeerID(publicKey: noiseKey) == peerID {
-            uniqueOfflineKeys.insert(noiseKey)
-        }
-        for noiseKey in nostrPeerRouteStore.routes.keys
-        where noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength
-            && PeerID(publicKey: noiseKey) == peerID {
-            uniqueOfflineKeys.insert(noiseKey)
-        }
-        return uniqueOfflineKeys.count == 1 ? uniqueOfflineKeys.first : nil
+    func autoListenPolicyLookupKeys(for peerID: PeerID) -> (canonicalKey: String, legacyAliasKeys: [String]) {
+        peerIdentityCoordinator.conversationPolicyKeys(for: peerID)
     }
 
     func autoListenPolicyKey(for peerID: PeerID) -> String {
-        guard isAutoListenEligibleNoisePeer(peerID) else {
-            return peerID.id
-        }
-        if peerID.isNoiseKeyHex,
-           let directKey = peerID.noiseKey,
-           directKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
-            return directKey.sha256Fingerprint()
-        }
-        return getFingerprint(for: peerID)
-            ?? resolvedAutoListenNoiseKey(for: peerID)?.sha256Fingerprint()
-            ?? peerID.id
+        peerIdentityCoordinator.conversationPolicyKeys(for: peerID).canonicalKey
     }
 
     func autoListenPolicyFallbackKeys(for peerID: PeerID) -> [String] {
-        guard isAutoListenEligibleNoisePeer(peerID) else { return [] }
-        let canonicalKey = autoListenPolicyKey(for: peerID)
-        var candidates: [String] = []
-        func appendIfDistinct(_ key: String) {
-            guard !key.isEmpty, key != canonicalKey, !candidates.contains(key) else { return }
-            candidates.append(key)
-        }
-        appendIfDistinct(peerID.id)
-        if let noiseKey = resolvedAutoListenNoiseKey(for: peerID) {
-            appendIfDistinct(PeerID(hexData: noiseKey).id)
-            appendIfDistinct(PeerID(publicKey: noiseKey).id)
-        }
-        return candidates
+        peerIdentityCoordinator.conversationPolicyKeys(for: peerID).legacyAliasKeys
     }
 
     func isConversationMutedForLiveVoice(_ peerID: PeerID) -> Bool {

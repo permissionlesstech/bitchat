@@ -262,15 +262,23 @@ extension ChatViewModel: ChatPrivateConversationContext {
     }
 
     func noisePublicKey(for peerID: PeerID) -> Data? {
-        if let sessionKey = meshService.noiseSessionPublicKeyData(for: peerID.toShort()),
-           sessionKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
-            return sessionKey
+        guard peerIdentityCoordinator.isMeshOrNoisePeerID(peerID) else {
+            return nil
+        }
+        if peerID.isNoiseKeyHex,
+           let directKey = peerID.noiseKey,
+           directKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            return directKey
+        }
+        if let meshKey = meshService.noisePublicKeyData(for: peerID.toShort()),
+           meshKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+            return meshKey
         }
         if let unifiedKey = unifiedPeerService.getPeer(by: peerID)?.noisePublicKey,
            unifiedKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
             return unifiedKey
         }
-        return peerID.noiseKey
+        return nil
     }
 
     func offlineStablePeerID(for shortPeerID: PeerID) -> PeerID? {
