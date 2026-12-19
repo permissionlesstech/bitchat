@@ -2387,7 +2387,10 @@ public final class RegistrationStore: @unchecked Sendable {
         let newline: UInt8 = 0x0A
         var lineStart = data.startIndex
         var validEndOffset = data.startIndex
-        var hadCorruptTail = false
+        // Bad lines with no valid record after them yet: a torn tail unless one follows.
+        var trailingCorruptLines = 0
+        // Bad lines that sit before a later valid record.
+        var skippedCorruptLines = 0
         var hadUnterminatedLine = false
         while lineStart < data.endIndex {
             let lineEnd = data[lineStart...].firstIndex(of: newline) ?? data.endIndex
@@ -2396,16 +2399,19 @@ public final class RegistrationStore: @unchecked Sendable {
             let slice = data[lineStart..<lineEnd]
             lineStart = nextLineStart
             guard !slice.isEmpty else {
-                if hasNewline {
+                if hasNewline, trailingCorruptLines == 0 {
                     validEndOffset = nextLineStart
                 }
                 continue
             }
             guard let record = try? decoder.decode(WALRecord.self, from: Data(slice)) else {
-                // Stop cleanly at any partial/corrupt trailing line from an unclean crash.
-                hadCorruptTail = true
-                break
+                // A partial/corrupt line from an unclean crash. Keep reading: only a
+                // bad line at the end is a torn tail.
+                trailingCorruptLines += 1
+                continue
             }
+            skippedCorruptLines += trailingCorruptLines
+            trailingCorruptLines = 0
             switch record {
             case .upsertDevice(let pubkey, let device):
                 let normalizedPubkey = pubkey.lowercased()
@@ -2442,7 +2448,13 @@ public final class RegistrationStore: @unchecked Sendable {
                 hadUnterminatedLine = true
             }
         }
-        if hadCorruptTail {
+        if skippedCorruptLines > 0 {
+            // Truncating at a bad line in the middle would delete the valid records after
+            // it. Keep them, and compact via full snapshot so the bad line does not stay.
+            Self.logError("skipped \(skippedCorruptLines) corrupt WAL line(s) before later valid records; compacting")
+            return (replayed, data.count, true)
+        }
+        if trailingCorruptLines > 0 {
             let validByteCount = data.distance(from: data.startIndex, to: validEndOffset)
             if Self.truncateWAL(at: walURL, toBytes: validByteCount) {
                 Self.logError("truncated corrupt WAL tail from \(data.count) to \(validByteCount) bytes")

@@ -823,4 +823,102 @@ struct RelayWatcherPerfStabilityTests {
         #expect(afterCompactReload.pubkeyCount == 3)
         #expect(afterCompactReload.hasDelivered(eventID: "wal-post-repair", deviceToken: tok3, now: baseDate.addingTimeInterval(6)))
     }
+
+    @Test("A corrupt WAL line between valid records is skipped, and the later records are kept and compacted")
+    func corruptMiddleWALLineKeepsLaterRecords() async throws {
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-wal-middle-\(UUID().uuidString)", isDirectory: true)
+        let persistURL = tempDir.appendingPathComponent("registrations.json")
+        let walURL = tempDir.appendingPathComponent("registrations.json.wal")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pk1 = String(format: "1%063x", 1)
+        let tok1 = String(format: "a%063x", 1)
+        let pk2 = String(format: "2%063x", 2)
+        let tok2 = String(format: "b%063x", 2)
+        let pk3 = String(format: "3%063x", 3)
+        let tok3 = String(format: "c%063x", 3)
+
+        // 1. Base snapshot, then one valid WAL batch.
+        let store1 = RegistrationStore(persistenceURL: persistURL, persistDebounceInterval: 0.02, now: { baseDate })
+        _ = store1.register(pubkeyHex: pk1, device: makeDevice(tok1, updatedAt: baseDate), now: baseDate)
+        store1.flush()
+        _ = store1.register(pubkeyHex: pk2, device: makeDevice(tok2, updatedAt: baseDate.addingTimeInterval(1)), now: baseDate.addingTimeInterval(1))
+        store1.markDelivered(eventID: "wal-before-bad", deviceToken: tok2, now: baseDate.addingTimeInterval(1))
+        try await waitUntil(timeout: 2.0) { store1.diskWriteCount >= 2 }
+
+        // 2. A bad line, then a second valid batch after it.
+        let handle = try FileHandle(forWritingTo: walURL)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data((#"{"upsertDevice":{"pubkey":"deadbeef"# + "\n").utf8))
+        try handle.close()
+        _ = store1.register(pubkeyHex: pk3, device: makeDevice(tok3, updatedAt: baseDate.addingTimeInterval(2)), now: baseDate.addingTimeInterval(2))
+        store1.markDelivered(eventID: "wal-after-bad", deviceToken: tok3, now: baseDate.addingTimeInterval(2))
+        try await waitUntil(timeout: 2.0) { store1.diskWriteCount >= 3 }
+        let walLines = try String(contentsOf: walURL, encoding: .utf8).split(separator: "\n")
+        #expect(walLines.count == 5)
+        #expect(walLines.dropFirst(2).first == #"{"upsertDevice":{"pubkey":"deadbeef"#)
+
+        // 3. Reloading keeps the records on both sides of the bad line.
+        let recovered = RegistrationStore(
+            persistenceURL: persistURL,
+            persistDebounceInterval: 0.02,
+            now: { baseDate.addingTimeInterval(3) }
+        )
+        #expect(recovered.pubkeyCount == 3)
+        #expect(recovered.hasDelivered(eventID: "wal-before-bad", deviceToken: tok2, now: baseDate.addingTimeInterval(3)))
+        #expect(recovered.hasDelivered(eventID: "wal-after-bad", deviceToken: tok3, now: baseDate.addingTimeInterval(3)))
+
+        // 4. A full snapshot replaces the WAL, so the bad line does not stay on disk.
+        try await waitUntil(timeout: 2.0) { recovered.diskWriteCount >= 1 }
+        #expect(!FileManager.default.fileExists(atPath: walURL.path))
+        let afterCompactReload = RegistrationStore(
+            persistenceURL: persistURL,
+            now: { baseDate.addingTimeInterval(4) }
+        )
+        #expect(afterCompactReload.pubkeyCount == 3)
+        #expect(afterCompactReload.hasDelivered(eventID: "wal-after-bad", deviceToken: tok3, now: baseDate.addingTimeInterval(4)))
+    }
+
+    @Test("Corrupt WAL lines with no valid record after them are still truncated as a torn tail")
+    func corruptTrailingWALLinesAreTruncated() async throws {
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-wal-tail-\(UUID().uuidString)", isDirectory: true)
+        let persistURL = tempDir.appendingPathComponent("registrations.json")
+        let walURL = tempDir.appendingPathComponent("registrations.json.wal")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pk1 = String(format: "1%063x", 1)
+        let tok1 = String(format: "a%063x", 1)
+        let pk2 = String(format: "2%063x", 2)
+        let tok2 = String(format: "b%063x", 2)
+
+        let store1 = RegistrationStore(persistenceURL: persistURL, persistDebounceInterval: 0.02, now: { baseDate })
+        _ = store1.register(pubkeyHex: pk1, device: makeDevice(tok1, updatedAt: baseDate), now: baseDate)
+        store1.flush()
+        _ = store1.register(pubkeyHex: pk2, device: makeDevice(tok2, updatedAt: baseDate.addingTimeInterval(1)), now: baseDate.addingTimeInterval(1))
+        try await waitUntil(timeout: 2.0) { store1.diskWriteCount >= 2 }
+        let validWALSize = try Data(contentsOf: walURL).count
+        #expect(validWALSize > 0)
+
+        // A bad line, an empty line, and a second bad line without a newline.
+        let handle = try FileHandle(forWritingTo: walURL)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data((#"{"upsertDevice":{"pubkey":"deadbeef"# + "\n\n" + #"{"seenEvent":{"key""#).utf8))
+        try handle.close()
+
+        let recovered = RegistrationStore(
+            persistenceURL: persistURL,
+            persistDebounceInterval: 0.02,
+            now: { baseDate.addingTimeInterval(2) }
+        )
+        #expect(recovered.pubkeyCount == 2)
+        // The WAL is cut back to the last valid record. No full snapshot replaces it.
+        #expect(try Data(contentsOf: walURL).count == validWALSize)
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(recovered.diskWriteCount == 0)
+        #expect(try Data(contentsOf: walURL).count == validWALSize)
+    }
 }
