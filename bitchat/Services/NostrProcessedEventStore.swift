@@ -232,6 +232,9 @@ final class NostrProcessedEventStore: @unchecked Sendable {
         var ids: [String] = []
         var known = Set<String>()
         var rawLines = 0
+        // An append that was cut short leaves no final newline, and the next
+        // append would run into the partial record.
+        var isDamaged = data.last.map { $0 != 0x0A } ?? false
         if !data.isEmpty, let text = String(bytes: data, encoding: .utf8) {
             for rawLine in text.split(separator: "\n", omittingEmptySubsequences: true) {
                 rawLines += 1
@@ -242,10 +245,22 @@ final class NostrProcessedEventStore: @unchecked Sendable {
                     ids.append(id)
                 }
             }
+        } else if !data.isEmpty {
+            // Some bytes are not valid UTF-8. Each record ends at a newline,
+            // so decode line by line and keep every record that is intact.
+            isDamaged = true
+            for rawLine in data.split(separator: 0x0A, omittingEmptySubsequences: true) {
+                rawLines += 1
+                guard let id = String(bytes: rawLine, encoding: .utf8) else { continue }
+                if known.insert(id).inserted {
+                    ids.append(id)
+                }
+            }
         }
         cachedIDs = ids
         cachedKnown = known
-        isAppendLogOnDisk = true
+        // Never append to a damaged log: the next save rewrites the whole file.
+        isAppendLogOnDisk = !isDamaged
         onDiskLineCount = rawLines
         return .loaded(ids)
     }
