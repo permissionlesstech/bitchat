@@ -357,6 +357,7 @@ final class MessageRouter {
         for peerID: PeerID,
         recipientKey: Data
     ) {
+        guard routes.isNostrDeliveryAllowed?() ?? true else { return }
         let inFlightKey = PeerMessageKey(peerID: peerID, messageID: message.messageID)
         guard !message.bridgeAccepted, let bridgeCourierDeposit,
               let token = attempts[inFlightKey, default: .init()].beginBridgeDeposit() else { return }
@@ -585,8 +586,18 @@ final class MessageRouter {
         favorites.removeAll()
     }
 
-    func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {
-        favorites.send(to: peerID, isFavorite: isFavorite)
+    func sendFavoriteNotification(
+        to peerID: PeerID,
+        isFavorite: Bool,
+        recipientNpubHint: String? = nil,
+        customFavoritePayload: String? = nil
+    ) {
+        favorites.send(
+            to: peerID,
+            isFavorite: isFavorite,
+            recipientNpubHint: recipientNpubHint,
+            customFavoritePayload: customFavoritePayload
+        )
     }
 
     private func canTransmit(

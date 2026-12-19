@@ -89,12 +89,25 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
     @Published private(set) var latestCrewCoordinate: CLLocationCoordinate2D?
     @Published private(set) var latestCrewAccuracyMeters: Double?
     @Published private(set) var latestCrewFixTimestamp: Date?
-    private var crewCoordinateCaptureEnabled = false
+
+    /// Whether Offline Crew Mode coordinate capture is currently enabled.
+    var isCrewCoordinateCaptureEnabled: Bool {
+        fenceLock.withLock { $0.crewCoordinateCaptureEnabled }
+    }
 
     func setCrewCoordinateCaptureEnabled(_ enabled: Bool) {
-        crewCoordinateCaptureEnabled = enabled && PrivacyModeSettings.currentMode(in: storage) != .stealth
-        if !crewCoordinateCaptureEnabled {
+        let allowCapture = enabled && PrivacyModeSettings.currentMode(in: storage) != .stealth
+        let shouldClear = fenceLock.withLock { fence -> Bool in
+            let wasEnabled = fence.crewCoordinateCaptureEnabled
+            fence.crewCoordinateCaptureEnabled = allowCapture
+            if !allowCapture || !wasEnabled {
+                fence.crewCaptureGeneration &+= 1
+            }
+            return !allowCapture
+        }
+        if shouldClear {
             Task { @MainActor in
+                guard !self.isCrewCoordinateCaptureEnabled else { return }
                 self.latestCrewCoordinate = nil
                 self.latestCrewAccuracyMeters = nil
                 self.latestCrewFixTimestamp = nil
@@ -108,7 +121,9 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
         maxAge: TimeInterval = maxCrewFixAgeSeconds,
         now: Date = Date()
     ) -> (coordinate: CLLocationCoordinate2D, accuracyMeters: Double)? {
-        guard let coord = latestCrewCoordinate,
+        guard isCrewCoordinateCaptureEnabled,
+              PrivacyModeSettings.currentMode(in: storage) != .stealth,
+              let coord = latestCrewCoordinate,
               let fixTime = latestCrewFixTimestamp,
               now.timeIntervalSince(fixTime) <= maxAge else {
             return nil
@@ -142,12 +157,15 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
     private var isBookmarkGeocodeRunning = false
     private let storage: UserDefaults
 
-    /// Monotonic counters fencing async fix and reverse-geocode commits across
-    /// permission revocations, panic wipes, and overlapping lookups.
+    /// Monotonic counters fencing async fix, reverse-geocode, and Crew capture
+    /// commits across permission revocations, sharing stops, panic wipes, and
+    /// overlapping lookups.
     private struct AuthorizationFence {
         var authorizationEpoch: UInt64 = 0
         var geocodeGeneration: UInt64 = 0
         var panicGeneration: UInt64 = 0
+        var crewCoordinateCaptureEnabled = false
+        var crewCaptureGeneration: UInt64 = 0
     }
     private let fenceLock = OSAllocatedUnfairLock(initialState: AuthorizationFence())
 
@@ -300,6 +318,13 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
             cl.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
             cl.distanceFilter = TransportConfig.locationDistanceFilterLiveMeters
             cl.startUpdatingLocation()
+        } else {
+            // requestLocation() does nothing while updates run, and the
+            // distance filter holds back fixes on a still device. A stop
+            // before the start makes CoreLocation send a new first fix, so
+            // Crew Radar "Update Pin" does not wait for a 10 m move.
+            cl.stopUpdatingLocation()
+            cl.startUpdatingLocation()
         }
         requestOneShotLocation()
     }
@@ -428,15 +453,23 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
         // A fix CoreLocation queued before a revocation can still arrive
         // after it. It must not refill the channels the revocation cleared,
         // nor go out for geocoding.
-        let authEpoch = fenceLock.withLock { $0.authorizationEpoch }
+        let (authEpoch, captureEnabled, captureGeneration) = fenceLock.withLock {
+            ($0.authorizationEpoch, $0.crewCoordinateCaptureEnabled, $0.crewCaptureGeneration)
+        }
         guard isAuthorizedNow, let loc = locations.last else { return }
-        if crewCoordinateCaptureEnabled && PrivacyModeSettings.currentMode(in: storage) != .stealth {
+        if captureEnabled && PrivacyModeSettings.currentMode(in: storage) != .stealth {
             let coord = loc.coordinate
             let accuracy = loc.horizontalAccuracy > 0 ? loc.horizontalAccuracy : 15
             let fixTimestamp = loc.timestamp
             Task { @MainActor in
+                let isValid = self.fenceLock.withLock { fence in
+                    fence.authorizationEpoch == authEpoch
+                        && fence.crewCoordinateCaptureEnabled
+                        && fence.crewCaptureGeneration == captureGeneration
+                }
                 guard self.permissionState == .authorized,
-                      self.fenceLock.withLock({ $0.authorizationEpoch }) == authEpoch else { return }
+                      isValid,
+                      PrivacyModeSettings.currentMode(in: self.storage) != .stealth else { return }
                 self.latestCrewCoordinate = coord
                 self.latestCrewAccuracyMeters = accuracy
                 self.latestCrewFixTimestamp = fixTimestamp
@@ -863,11 +896,12 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
             fence.authorizationEpoch &+= 1
             fence.geocodeGeneration &+= 1
             fence.panicGeneration &+= 1
+            fence.crewCoordinateCaptureEnabled = false
+            fence.crewCaptureGeneration &+= 1
         }
         endLiveRefresh(force: true)
         geocoder.cancelGeocode()
         bookmarkGeocoder.cancelGeocode()
-        crewCoordinateCaptureEnabled = false
         bookmarkGeocodeQueue.removeAll()
         isBookmarkGeocodeRunning = false
         storage.removeObject(forKey: selectedChannelKey)
