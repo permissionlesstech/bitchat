@@ -380,11 +380,16 @@ extension ChatViewModel {
             return
         }
 
-        let targetFingerprint: String? = getFingerprint(for: peerID)
+        // The sender's pubkey is shared with the account and other location threads.
+        // Delete and tombstone this thread by its own conversation key only.
+        let isLocationThread = peerID.isGeoDM && geoDMGeohashByPeerID[peerID] != nil
+        let targetFingerprint: String? = isLocationThread ? nil : (
+            getFingerprint(for: peerID)
             ?? peerID.noiseKey?.sha256Fingerprint()
             ?? (pinKey != peerID.id ? pinKey : nil)
             ?? (peerID.isShort ? FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: peerID)?.peerNoisePublicKey.sha256Fingerprint() : nil)
             ?? nostrPeerRouteStore.route(forPeerID: peerID)?.peerNoisePublicKey.sha256Fingerprint()
+        )
 
         var matchingNoiseKeys: Set<Data> = []
         if let directNoiseKey = peerID.noiseKey,
@@ -412,7 +417,7 @@ extension ChatViewModel {
                 }
             }
         }
-        if let mapped = nostrKeyMapping[peerID],
+        if !isLocationThread, let mapped = nostrKeyMapping[peerID],
            let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: mapped) {
             knownNostrPubkeyHexes.insert(nostrHex)
         }
@@ -472,7 +477,7 @@ extension ChatViewModel {
         var deletedIDs: [String] = []
         var plainDeletedIDs: [String] = []
         var deletedThreadMessages: [EncryptedHistoryStore.ThreadTombstone] = []
-        var deletedKeys: Set<String> = [peerID.id, pinKey]
+        var deletedKeys: Set<String> = isLocationThread ? [peerID.id] : [peerID.id, pinKey]
         if let targetFingerprint {
             deletedKeys.insert(targetFingerprint)
         }
@@ -498,7 +503,7 @@ extension ChatViewModel {
                 }
             }
             deletedKeys.insert(id.id)
-            if let mappedNostr = nostrKeyMapping[id] {
+            if !isLocationThread, let mappedNostr = nostrKeyMapping[id] {
                 deletedKeys.insert(mappedNostr)
                 if let normalized = FavoritesPersistenceService.nostrPubkeyHex(from: mappedNostr) {
                     deletedKeys.insert(normalized)

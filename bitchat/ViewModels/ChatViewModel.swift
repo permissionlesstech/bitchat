@@ -634,6 +634,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     }
 
     /// Binds a GeoDM conversation key to the geohash whose derived identity owns it.
+    /// The first binding stays: another geohash would sign the thread's next
+    /// reply with a different location identity.
     @MainActor
     func registerGeoDMGeohash(_ geohash: String, for peerID: PeerID) {
         registerGeoDMGeohash(geohash, for: peerID, syncRoutes: true)
@@ -641,7 +643,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
 
     @MainActor
     func registerGeoDMGeohash(_ geohash: String, for peerID: PeerID, syncRoutes: Bool) {
-        guard peerID.isGeoDM, !geohash.isEmpty else { return }
+        guard peerID.isGeoDM, !geohash.isEmpty, geoDMGeohashByPeerID[peerID] == nil else { return }
         geoDMGeohashByPeerID[peerID] = geohash
         if syncRoutes,
            let pubkey = nostrKeyMapping[peerID],
