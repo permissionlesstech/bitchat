@@ -13,6 +13,53 @@ protocol BluetoothStateReporting: AnyObject {
     func getCurrentBluetoothState() -> CBManagerState
 }
 
+/// A completed empty-mesh interval recorded synchronously by the transport when
+/// connected peer count dropped to 0 and later returned to >= 1.
+struct MeshEmptyInterval: Equatable, Sendable {
+    let disconnectedAt: Date
+    let reconnectedAt: Date
+
+    var duration: TimeInterval {
+        reconnectedAt.timeIntervalSince(disconnectedAt)
+    }
+}
+
+/// Background discovery, state-restoration, and termination hooks for
+/// transports backed by an OS-managed local radio (CoreBluetooth on iOS).
+protocol MeshBackgroundLifecycleControlling: AnyObject {
+    /// Wall-clock timestamp when the mesh last transitioned from >=1 connected
+    /// peer to 0 connected peers, or `nil` while at least one peer is connected
+    /// (or before any peer connected). Recorded synchronously at the transport
+    /// layer so suspended-app notification resets still fire even if iOS paused
+    /// the process before a MainActor disconnect task executed.
+    var lastAllPeersDisconnectedAt: Date? { get }
+
+    /// Most recent completed empty-mesh interval (`>0 -> 0 -> >0`), preserved
+    /// after `lastAllPeersDisconnectedAt` clears on reconnect so a MainActor
+    /// wake that missed the disconnect still sees how long the mesh was empty.
+    var lastCompletedEmptyInterval: MeshEmptyInterval? { get }
+
+    #if os(iOS)
+    /// Prepares for OS termination on iOS without cancelling CoreBluetooth
+    /// scans, advertising, or pending connections so state restoration can
+    /// relaunch the app on the next peer encounter.
+    func prepareForSystemTerminationPreservingRestoration()
+
+    /// Records a cold CoreBluetooth background restoration launch and acquires
+    /// a bounded background wake lease immediately.
+    func noteBackgroundRestorationLaunch(
+        centralIdentifiers: [String],
+        peripheralIdentifiers: [String]
+    )
+    #endif
+
+    /// Heals background BLE discovery during periodic `BGAppRefreshTask` wakes
+    /// (prunes expired pending connects, adopts OS-connected peripherals,
+    /// verifies peripheral advertising, refreshes the central scan duplicate
+    /// filter, and reconciles peer connectivity).
+    func performBackgroundMeshHealthRefresh()
+}
+
 /// Panic-mode lifecycle for transports that own durable identity state.
 /// A transport implementing this owns its own restart sequencing:
 /// `completePanicReset` decides whether services come back, so generic
@@ -112,10 +159,12 @@ protocol MeshGroupMessaging: AnyObject {
     func sendGroupKeyUpdate(_ statePayload: Data, to peerID: PeerID)
     func broadcastGroupMessage(_ envelope: Data)
     func sendNostrRouteExchange(_ payload: Data, to peerID: PeerID)
+    func discardPendingNostrRouteExchanges()
 }
 
 extension MeshGroupMessaging {
     func sendNostrRouteExchange(_ payload: Data, to peerID: PeerID) {}
+    func discardPendingNostrRouteExchanges() {}
 }
 
 /// Bulletin board: broadcast a pre-signed board payload (post or
@@ -214,6 +263,8 @@ protocol MeshTriBandTransporting: AnyObject {
     func sendUWBHandshake(_ payload: Data, to peerID: PeerID)
     func sendWiFiBulkOffer(_ payload: Data, to peerID: PeerID)
     func sendWiFiBulkAccept(_ payload: Data, to peerID: PeerID)
+    /// Drops any queued pre-handshake Tri-Band control payloads for a blocked peer.
+    func cancelPendingTriBandPayloads(for peerID: PeerID)
 
     /// Delivers a verified private file received over P2P Wi-Fi directly into
     /// the mesh transport's private media admission & receipt pipeline.

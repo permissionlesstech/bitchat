@@ -599,10 +599,6 @@ final class CourierStore: @unchecked Sendable {
 
     private func loadFromDiskLocked() {
         guard let fileURL = fileStore.fileURL else { return }
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            diskLoadDeferred = false
-            return
-        }
         do {
             let data = try readData(fileURL)
             do {
@@ -617,6 +613,8 @@ final class CourierStore: @unchecked Sendable {
                 diskLoadDeferred = false
                 SecureLogger.error("Failed to decode courier store: \(error)", category: .courier)
             }
+        } catch where AppSupportFileStore.isMissingFileError(error) {
+            diskLoadDeferred = false
         } catch {
             diskLoadDeferred = true
             SecureLogger.warning("Courier store unavailable; deferring load until protected data is available: \(error)", category: .courier)
@@ -626,10 +624,6 @@ final class CourierStore: @unchecked Sendable {
     /// Must be called on `queue`.
     private func resolveDeferredLoadLocked() -> Bool {
         guard diskLoadDeferred, let fileURL = fileStore.fileURL else { return true }
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            diskLoadDeferred = false
-            return true
-        }
         do {
             let data = try readData(fileURL)
             let durable = try JSONDecoder().decode([StoredEnvelope].self, from: data)
@@ -638,6 +632,9 @@ final class CourierStore: @unchecked Sendable {
             pruneExpiredLocked(at: now())
             publishCountLocked()
             fileStore.migrateProtectionIfNeeded(logContext: "courier store")
+            return true
+        } catch where AppSupportFileStore.isMissingFileError(error) {
+            diskLoadDeferred = false
             return true
         } catch let error as DecodingError {
             // Readability returned but the snapshot is corrupt. Do not pin

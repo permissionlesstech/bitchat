@@ -74,7 +74,7 @@ enum LoRaRegionPreset: String, Codable, CaseIterable, Equatable, Sendable {
 enum LoRaHardwareUUIDs {
     // Meshtastic BLE GATT service & characteristics (official Meshtastic spec)
     static let meshtasticService = "6BA1B218-15A8-461F-9FA8-5DCAE273EAFD"
-    static let meshtasticToRadio = "F75C1083-7FA2-4AF3-A8FD-E7E01151B6EE"
+    static let meshtasticToRadio = "F75C76D2-129E-4DAD-A1DD-7866124401E7"
     static let meshtasticFromRadio = "2C55E69E-4993-11ED-B878-0242AC120002"
     static let meshtasticFromNum = "ED9DA18C-A800-4F66-A670-AA7547E34453"
 

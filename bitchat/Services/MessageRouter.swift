@@ -69,6 +69,7 @@ final class MessageRouter {
             (transport as? MeshCourierTransporting)?.flushCarriedCourierEnvelopesToExternalRadio()
         }
         let currentDate = now()
+        var depositedAny = false
         for (peerID, queue) in outbox.snapshot {
             guard courierDirectory.noiseKey(peerID) != nil else { continue }
             guard routes.promptTransport(for: peerID) == nil else { continue }
@@ -76,8 +77,13 @@ final class MessageRouter {
             where currentDate.timeIntervalSince(message.timestamp) <= Self.messageTTLSeconds
                 && PrivateMessagePacket.contentFitsOnWire(message.content)
                 && !routes.isAcceptedByCurrentNostrRoute(message, for: peerID) {
-                attemptCourierDeposit(messageID: message.messageID, for: peerID)
+                if attemptCourierDeposit(messageID: message.messageID, for: peerID, persist: false) {
+                    depositedAny = true
+                }
             }
+        }
+        if depositedAny {
+            persistOutbox()
         }
     }
 
@@ -117,6 +123,9 @@ final class MessageRouter {
         get { routes.isNostrDeliveryAllowed }
         set { routes.isNostrDeliveryAllowed = newValue }
     }
+    /// Per-conversation persistence predicate. When `false` (e.g., `.ephemeral`
+    /// RAM-only chat), queued messages stay in RAM and are excluded from disk persistence.
+    var shouldPersistOutboxForPeer: (@MainActor (PeerID) -> Bool)?
 
     private nonisolated(unsafe) var favoritesObserver: NSObjectProtocol?
 
@@ -272,14 +281,16 @@ final class MessageRouter {
     /// crowd without favorites can still carry mail (envelopes are opaque
     /// either way). The queued copy stays retained, so direct delivery still
     /// wins if the peer reappears first (receivers dedup by message ID).
-    private func attemptCourierDeposit(messageID: String, for peerID: PeerID) {
+    @discardableResult
+    private func attemptCourierDeposit(messageID: String, for peerID: PeerID, persist: Bool = true) -> Bool {
         guard let recipientKey = courierDirectory.noiseKey(peerID),
               let entry = outbox.message(messageID, for: peerID),
-              PrivateMessagePacket.contentFitsOnWire(entry.content) else { return }
+              PrivateMessagePacket.contentFitsOnWire(entry.content) else { return false }
         // The bridge drop needs no connected courier — only the recipient
         // key — so it runs before the courier-slot bookkeeping.
         requestBridgeCourierDeposit(entry, for: peerID, recipientKey: recipientKey)
         let remainingSlots = Self.maxCouriersPerMessage - entry.depositedCourierKeys.count
+        var depositedToCourier = false
         if remainingSlots > 0 {
             for transport in routes.transports {
                 guard let courierTransport = transport as? MeshCourierTransporting else { continue }
@@ -292,8 +303,9 @@ final class MessageRouter {
                 guard !couriers.isEmpty else { continue }
                 if courierTransport.sendCourierMessage(entry.content, messageID: messageID, recipientNoiseKey: recipientKey, via: couriers.map(\.peerID)) {
                     SecureLogger.info("📦 PM \(messageID.prefix(8))… handed to \(couriers.count) courier(s) for \(peerID.id.prefix(8))…", category: .routing)
-                    recordCourierDeposit(messageID: messageID, for: peerID, courierKeys: couriers.map(\.noiseKey))
+                    recordCourierDeposit(messageID: messageID, for: peerID, courierKeys: couriers.map(\.noiseKey), persist: persist)
                     onMessageCarried?(messageID, peerID)
+                    depositedToCourier = true
                     break
                 }
             }
@@ -329,6 +341,7 @@ final class MessageRouter {
                 _ = attempts[attemptKey]?.finishExternalRadioBridge(token, transmitted: false)
             }
         }
+        return depositedToCourier
     }
 
     /// A courier candidate just connected: hand them any queued mail they are
@@ -380,6 +393,7 @@ final class MessageRouter {
         for peerID: PeerID,
         recipientKey: Data
     ) {
+        guard routes.isNostrDeliveryAllowed?() ?? true else { return }
         let inFlightKey = PeerMessageKey(peerID: peerID, messageID: message.messageID)
         guard !message.bridgeAccepted, let bridgeCourierDeposit,
               let token = attempts[inFlightKey, default: .init()].beginBridgeDeposit() else { return }
@@ -428,6 +442,39 @@ final class MessageRouter {
         let peerIDs = Set(peerAliases)
         guard !peerIDs.isEmpty else { return false }
         return clearRetainedMessage(messageID, for: peerIDs)
+    }
+
+    /// Batch version of `markDelivered(_:for:)` for conversation deletion so
+    /// clearing hundreds of messages triggers at most one outbox seal/write.
+    @discardableResult
+    func markDelivered(_ messageIDs: [String], for peerAliases: [PeerID]) -> Bool {
+        let peerIDs = Set(peerAliases)
+        guard !messageIDs.isEmpty, !peerIDs.isEmpty else { return false }
+        var clearedAny = false
+        var needsPersist = false
+        let hasDeferred = outboxStore?.hasDeferredDiskState ?? false
+        for messageID in messageIDs {
+            var cleared = false
+            for peerID in peerIDs {
+                guard outbox.remove(messageID, for: peerID) else { continue }
+                cancelPendingHandoff(messageID, for: peerID)
+                cleared = true
+            }
+            for peerID in peerIDs {
+                retireAttempts(messageID, for: peerID)
+            }
+            if cleared {
+                clearedAny = true
+            }
+            if cleared || hasDeferred {
+                outboxStore?.recordRemoval(messageID: messageID, for: peerIDs)
+                needsPersist = true
+            }
+        }
+        if needsPersist {
+            persistOutbox()
+        }
+        return clearedAny
     }
 
     private func cancelPendingHandoff(_ messageID: String, for peerID: PeerID) {
@@ -500,8 +547,18 @@ final class MessageRouter {
         }
     }
 
+    func refreshOutboxPersistence() {
+        persistOutbox()
+    }
+
     private func persistOutbox() {
-        outboxStore?.save(outbox.snapshot)
+        guard let outboxStore else { return }
+        if let predicate = shouldPersistOutboxForPeer {
+            let filtered = outbox.snapshot.filter { peerID, _ in predicate(peerID) }
+            outboxStore.save(filtered)
+        } else {
+            outboxStore.save(outbox.snapshot)
+        }
     }
 
     /// A cold BLE restoration can launch before protected files are readable.
@@ -565,8 +622,18 @@ final class MessageRouter {
         favorites.removeAll()
     }
 
-    func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {
-        favorites.send(to: peerID, isFavorite: isFavorite)
+    func sendFavoriteNotification(
+        to peerID: PeerID,
+        isFavorite: Bool,
+        recipientNpubHint: String? = nil,
+        customFavoritePayload: String? = nil
+    ) {
+        favorites.send(
+            to: peerID,
+            isFavorite: isFavorite,
+            recipientNpubHint: recipientNpubHint,
+            customFavoritePayload: customFavoritePayload
+        )
     }
 
     private func canTransmit(

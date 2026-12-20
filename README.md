@@ -34,7 +34,7 @@ This project is released into the public domain. See the [LICENSE](LICENSE) file
 - **Blossom End-to-End Encrypted Media**: Photos and voice notes in remote 1:1 DMs (and voice notes in private groups; group photo attachments are not yet enabled in the composer) are encrypted locally with per-file AES-256-GCM keys before uploading ciphertext to Blossom servers over Tor
 - **Push-to-Talk / Walkie-Talkie**: Live hold-to-talk audio over Bluetooth mesh
 - **Cashu Ecash Wallet**: Optional Chaumian ecash wallet (NUT-01/02/03/07/09/12) routed over Tor
-- **Backup & Device Linking**: Passphrase-encrypted portable identity backups (`IdentityRecoveryKit`) and short-lived copy/paste encrypted device-linking codes with a 6-digit PIN (`DeviceLinkingService`)
+- **Backup & Device Linking**: Passphrase-encrypted portable identity backups (`IdentityRecoveryKit`) and short-lived copy/paste encrypted device-linking codes protected by a 24-character pairing code (`DeviceLinkingService`)
 - **Opt-In Background Push Notifications**: Zero-knowledge APNs wake-ups (Everyday Mode only, off by default) decrypted locally on-device by the Notification Service Extension
 - **IRC-Style Commands**: Familiar `/slap`, `/msg`, `/who` style interface
 - **Universal App**: Native support for iOS and macOS (including adaptive two-column master-detail split layout and keyboard shortcuts on wide macOS windows)
@@ -126,7 +126,7 @@ the example team ID with your Apple Developer Team ID:
 cp Configs/Local.xcconfig.example Configs/Local.xcconfig
 ```
 
-`Local.xcconfig.example` configures `DEVELOPMENT_TEAM`, `PRODUCT_BUNDLE_IDENTIFIER`, `APP_GROUP_ID`, and `PUSH_KEYCHAIN_GROUP` from that team ID. The entitlement files already reference these build settings (`$(APP_GROUP_ID)` and `$(PUSH_KEYCHAIN_GROUP)`), so tracked project or entitlement files do not need to be edited.
+`Local.xcconfig.example` configures `DEVELOPMENT_TEAM`, `PRODUCT_BUNDLE_IDENTIFIER`, `APP_GROUP_ID`, and `PUSH_KEYCHAIN_GROUP` from that team ID, and switches the Notification Service Extension to the non-filtering entitlements file (`NSE_CODE_SIGN_ENTITLEMENTS` / `NSE_NOTIFICATION_FILTERING_ENTITLED = NO`) since `com.apple.developer.usernotifications.filtering` is an Apple-managed capability scoped to `chat.bitchat.NotificationServiceExtension`. The entitlement files already reference these build settings (`$(APP_GROUP_ID)` and `$(PUSH_KEYCHAIN_GROUP)`), so tracked project or entitlement files do not need to be edited.
 
 Useful command-line checks from the repository root:
 

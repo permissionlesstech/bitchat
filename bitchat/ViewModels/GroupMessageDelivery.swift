@@ -15,6 +15,7 @@ final class GroupMessageDelivery {
 
     private weak var context: (any ChatGroupContext)?
     private let scheduleRetry: ChatGroupCoordinator.RetryScheduler
+    private let crewRadarStore: CrewRadarStore
     private let requestFlush: @MainActor (Date) -> Void
     private var inFlightDeliveries: Set<DeliveryID> = []
     private var retryTask: Task<Void, Never>?
@@ -26,10 +27,12 @@ final class GroupMessageDelivery {
     init(
         context: (any ChatGroupContext)?,
         scheduleRetry: @escaping ChatGroupCoordinator.RetryScheduler,
+        crewRadarStore: CrewRadarStore = .shared,
         requestFlush: @escaping @MainActor (Date) -> Void
     ) {
         self.context = context
         self.scheduleRetry = scheduleRetry
+        self.crewRadarStore = crewRadarStore
         self.requestFlush = requestFlush
     }
 
@@ -174,7 +177,7 @@ final class GroupMessageDelivery {
         let myFingerprint = context.myNoiseFingerprint()
 
         context.groupStore.markLocallyParticipated(groupID: group.groupID)
-        CrewRadarStore.shared.recordTelemetry(
+        crewRadarStore.recordTelemetry(
             groupID: group.groupID,
             memberFingerprint: myFingerprint,
             nickname: context.nickname,
@@ -250,7 +253,7 @@ final class GroupMessageDelivery {
             )
         }
 
-        CrewRadarStore.shared.recordTelemetry(
+        crewRadarStore.recordTelemetry(
             groupID: group.groupID,
             memberFingerprint: myFingerprint,
             nickname: context.nickname,
@@ -354,13 +357,37 @@ final class GroupMessageDelivery {
 
         let generation = wipeGeneration
         let snapshot = outboxStore.entries
+        // Resolve each (group, memberFingerprint) -> Nostr pubkey ONCE per flush
+        // instead of scanning `group.members` and querying Keychain/favorites per message.
+        var groupCache: [Data: BitchatGroup] = [:]
+        var memberPubkeysByGroupID: [Data: [String: String?]] = [:]
         for entry in snapshot {
-            guard let group = context.groupStore.group(withID: entry.groupID),
-                  now.timeIntervalSince(entry.createdAt) <= GroupOutboxStore.messageTTLSeconds,
+            let group: BitchatGroup
+            if let cached = groupCache[entry.groupID] {
+                group = cached
+            } else if let fetched = context.groupStore.group(withID: entry.groupID) {
+                groupCache[entry.groupID] = fetched
+                group = fetched
+            } else {
+                continue
+            }
+            guard now.timeIntervalSince(entry.createdAt) <= GroupOutboxStore.messageTTLSeconds,
                   entry.epoch == group.epoch else { continue }
+            var pubkeysByFP: [String: String?]
+            if let cachedMap = memberPubkeysByGroupID[entry.groupID] {
+                pubkeysByFP = cachedMap
+            } else {
+                var built: [String: String?] = [:]
+                built.reserveCapacity(group.members.count)
+                for member in group.members {
+                    built[member.fingerprint] = context.resolvedNostrPubkeyHex(for: member)
+                }
+                memberPubkeysByGroupID[entry.groupID] = built
+                pubkeysByFP = built
+            }
             for memberFingerprint in entry.pendingMemberFingerprints {
-                guard let member = group.members.first(where: { $0.fingerprint == memberFingerprint }),
-                      let pubkeyHex = context.resolvedNostrPubkeyHex(for: member) else {
+                guard let resolved = pubkeysByFP[memberFingerprint],
+                      let pubkeyHex = resolved else {
                     continue
                 }
                 let deliveryKey = DeliveryID(groupID: entry.groupID, messageID: entry.messageID, fingerprint: memberFingerprint)
