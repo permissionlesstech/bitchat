@@ -2541,7 +2541,64 @@ struct LoRaBridgeServiceTests {
         #expect(backend.didDisconnect)
     }
 
-    @Test func readingAirtimeUtilizationNeverPublishesObjectWillChange() {
+    @Test func stealthModeKeepsBridgeOffWhileUpdatingStoredPreference() {
+        let defaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.stealth, in: defaults)
+        let bridge = LoRaBridgeService(backend: MockLoRaBackend(), userDefaults: defaults)
+
+        bridge.setEnabled(true)
+        #expect(TriBandRadioSettings.storedLoRaBridgeEnabled(in: defaults))
+        #expect(!bridge.isEnabled)
+
+        bridge.setEnabled(false)
+        #expect(!TriBandRadioSettings.storedLoRaBridgeEnabled(in: defaults))
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        bridge.refreshForPrivacyMode()
+        #expect(!bridge.isEnabled)
+    }
+
+    @Test func airtimeWindowExpiresInStagesWithAnEmptyQueue() throws {
+        var now = Date(timeIntervalSince1970: 1_800_700_000)
+        let bridge = LoRaBridgeService(backend: MockLoRaBackend(), now: { now }, userDefaults: makeIsolatedDefaults())
+        var wake: (delay: TimeInterval, fire: @MainActor () -> Void)?
+        bridge.scheduleDrain = { delay, action in wake = (delay, action) }
+        bridge.setEnabled(true)
+        bridge.connectToRadio(deviceID: "radio-1")
+
+        for index in 0..<2 {
+            if index == 1 { now.addTimeInterval(15) }
+            let packet = BitchatPacket(
+                type: MessageType.message.rawValue,
+                senderID: Data(repeating: 1, count: 8),
+                recipientID: nil,
+                timestamp: UInt64(1_800_700_000_000 + index),
+                payload: Data("chat-\(index)".utf8),
+                signature: nil,
+                ttl: 5
+            )
+            #expect(bridge.enqueueForLoRaBridge(packet))
+        }
+        #expect(bridge.pendingOutboundCount == 0)
+        #expect(bridge.recentFramesInLastMinute == 2)
+
+        let first = try #require(wake)
+        #expect((45...46).contains(first.delay))
+        wake = nil
+        now.addTimeInterval(first.delay)
+        first.fire()
+        #expect(bridge.recentFramesInLastMinute == 1)
+
+        bridge.disconnectRadio()
+        let last = try #require(wake)
+        #expect((14...16).contains(last.delay))
+        wake = nil
+        now.addTimeInterval(last.delay)
+        last.fire()
+        #expect(bridge.recentFramesInLastMinute == 0)
+        #expect(wake == nil)
+    }
+
+    @Test func readingAirtimeBudgetNeverPublishesObjectWillChange() {
         let defaults = makeIsolatedDefaults()
         var currentNow = Date(timeIntervalSince1970: 1_800_700_000)
         let backend = MockLoRaBackend()
@@ -2566,7 +2623,7 @@ struct LoRaBridgeServiceTests {
 
         // Reading view-facing computed properties must NEVER publish objectWillChange
         // (doing so inside SwiftUI `body` causes an infinite redraw freeze).
-        #expect(bridge.airtimeUtilizationFraction == 0.0)
+        #expect(bridge.airtimeBudgetSnapshot.utilizationFraction == 0.0)
         #expect(TriBandRadioSheetView.activeBandsSummary(for: coordinator).contains("LoRa"))
         #expect(bridgeEmissions == 0)
         #expect(coordinatorEmissions == 0)
@@ -2586,9 +2643,13 @@ struct LoRaBridgeServiceTests {
         bridgeEmissions = 0
         coordinatorEmissions = 0
 
-        #expect(bridge.airtimeUtilizationFraction > 0.0)
+        let active = bridge.airtimeBudgetSnapshot
+        #expect(active.usedFrames == 1)
+        #expect(active.utilizationFraction == 1.0 / Double(active.maxFrames))
         currentNow = currentNow.addingTimeInterval(65.0)
-        #expect(bridge.airtimeUtilizationFraction == 0.0)
+        let expired = bridge.airtimeBudgetSnapshot
+        #expect(expired.usedFrames == 0)
+        #expect(expired.utilizationFraction == 0.0)
         #expect(bridgeEmissions == 0)
         #expect(coordinatorEmissions == 0)
 
