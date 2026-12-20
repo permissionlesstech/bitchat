@@ -57,6 +57,11 @@ final class NoiseSessionManager: @unchecked Sendable {
     /// All per-peer session, timer, quarantine, and handshake-recovery state
     /// consolidated into one value so cleanup and teardown never leave
     /// orphaned entries across parallel tables.
+    ///
+    /// Timers are armed, cancelled and run only on the serial manager queue.
+    /// So a cancelled work item never starts, and `cancel()` is the only guard
+    /// that a stale timer needs. Always cancel an item before you replace it
+    /// or clear it.
     private struct PeerSessionSlot {
         var session: NoiseSession?
         /// Opaque identity for `session`, created and cleared on the serial
@@ -67,10 +72,8 @@ final class NoiseSessionManager: @unchecked Sendable {
         /// leaving after an inbound collision changed this peer's role.
         var ordinaryInitiationID: UUID?
         var ordinaryInitiatorTimeout: DispatchWorkItem?
-        var ordinaryInitiatorTimeoutID: UUID?
         var ordinaryInitiatorRetryNotification = false
         var ordinaryResponderTimeout: DispatchWorkItem?
-        var ordinaryResponderTimeoutID: UUID?
         var ordinaryResponderDeadline: DispatchTime?
         var ordinaryResponderRetryNotification = false
         var ordinaryResponderCreatedByYield = false
@@ -80,9 +83,7 @@ final class NoiseSessionManager: @unchecked Sendable {
         var quarantinedTransport: QuarantinedTransport?
         var quarantineRollbackCooldownUntil: Date?
         var suppressedInitiationRecoveryTimeout: DispatchWorkItem?
-        var suppressedInitiationRecoveryTimeoutID: UUID?
         var delayedHandshakeRecoveryWorkItem: DispatchWorkItem?
-        var handshakeRecoveryCallbackID: UUID?
         var pendingHandshakeRecoveryID: UUID?
 
         var isEmpty: Bool {
@@ -90,10 +91,8 @@ final class NoiseSessionManager: @unchecked Sendable {
                 && generation == nil
                 && ordinaryInitiationID == nil
                 && ordinaryInitiatorTimeout == nil
-                && ordinaryInitiatorTimeoutID == nil
                 && !ordinaryInitiatorRetryNotification
                 && ordinaryResponderTimeout == nil
-                && ordinaryResponderTimeoutID == nil
                 && ordinaryResponderDeadline == nil
                 && !ordinaryResponderRetryNotification
                 && !ordinaryResponderCreatedByYield
@@ -101,23 +100,19 @@ final class NoiseSessionManager: @unchecked Sendable {
                 && quarantinedTransport == nil
                 && quarantineRollbackCooldownUntil == nil
                 && suppressedInitiationRecoveryTimeout == nil
-                && suppressedInitiationRecoveryTimeoutID == nil
                 && delayedHandshakeRecoveryWorkItem == nil
-                && handshakeRecoveryCallbackID == nil
                 && pendingHandshakeRecoveryID == nil
         }
 
         mutating func cancelOrdinaryInitiatorTimeout() {
             ordinaryInitiatorTimeout?.cancel()
             ordinaryInitiatorTimeout = nil
-            ordinaryInitiatorTimeoutID = nil
             ordinaryInitiatorRetryNotification = false
         }
 
         mutating func cancelOrdinaryResponderTimeout(preserveDeadline: Bool = false) {
             ordinaryResponderTimeout?.cancel()
             ordinaryResponderTimeout = nil
-            ordinaryResponderTimeoutID = nil
             if !preserveDeadline {
                 ordinaryResponderDeadline = nil
             }
@@ -128,13 +123,11 @@ final class NoiseSessionManager: @unchecked Sendable {
         mutating func cancelSuppressedInitiationRecovery() {
             suppressedInitiationRecoveryTimeout?.cancel()
             suppressedInitiationRecoveryTimeout = nil
-            suppressedInitiationRecoveryTimeoutID = nil
         }
 
         mutating func cancelDelayedHandshakeRecovery() {
             delayedHandshakeRecoveryWorkItem?.cancel()
             delayedHandshakeRecoveryWorkItem = nil
-            handshakeRecoveryCallbackID = nil
             pendingHandshakeRecoveryID = nil
         }
 
@@ -934,19 +927,13 @@ final class NoiseSessionManager: @unchecked Sendable {
         for peerID: PeerID,
         notifyOnTimeout: Bool
     ) {
-        let timeoutID = UUID()
         let timeout = DispatchWorkItem { [weak self, weak session] in
             guard let self, let session else { return }
-            self.fireOrdinaryInitiatorTimeoutLocked(
-                session,
-                for: peerID,
-                expectedTimeoutID: timeoutID
-            )
+            self.fireOrdinaryInitiatorTimeoutLocked(session, for: peerID)
         }
         mutateSlot(for: peerID) { slot in
             slot.cancelOrdinaryInitiatorTimeout()
             slot.ordinaryInitiatorRetryNotification = notifyOnTimeout
-            slot.ordinaryInitiatorTimeoutID = timeoutID
             slot.ordinaryInitiatorTimeout = timeout
         }
         managerQueue.asyncAfter(
@@ -957,15 +944,9 @@ final class NoiseSessionManager: @unchecked Sendable {
 
     private func fireOrdinaryInitiatorTimeoutLocked(
         _ session: NoiseSession,
-        for peerID: PeerID,
-        expectedTimeoutID: UUID
+        for peerID: PeerID
     ) {
-        guard let slot = slots[peerID],
-              slot.ordinaryInitiatorTimeoutID == expectedTimeoutID,
-              slot.ordinaryInitiatorTimeout?.isCancelled == false else {
-            return
-        }
-        guard let current = slot.session,
+        guard let current = slots[peerID]?.session,
               current === session,
               current.role == .initiator,
               current.getState() == .handshaking else {
@@ -1009,21 +990,15 @@ final class NoiseSessionManager: @unchecked Sendable {
             deadline = .now() + ordinaryResponderHandshakeTimeout
         }
 
-        let timeoutID = UUID()
         let timeout = DispatchWorkItem { [weak self, weak session] in
             guard let self, let session else { return }
-            self.fireOrdinaryResponderTimeoutLocked(
-                session,
-                for: peerID,
-                expectedTimeoutID: timeoutID
-            )
+            self.fireOrdinaryResponderTimeoutLocked(session, for: peerID)
         }
         mutateSlot(for: peerID) { slot in
             slot.cancelOrdinaryResponderTimeout(preserveDeadline: true)
             slot.ordinaryResponderRetryNotification = notifyOnTimeout
             slot.ordinaryResponderCreatedByYield = createdByYield
             slot.ordinaryResponderDeadline = deadline
-            slot.ordinaryResponderTimeoutID = timeoutID
             slot.ordinaryResponderTimeout = timeout
         }
         managerQueue.asyncAfter(deadline: deadline, execute: timeout)
@@ -1031,15 +1006,9 @@ final class NoiseSessionManager: @unchecked Sendable {
 
     private func fireOrdinaryResponderTimeoutLocked(
         _ session: NoiseSession,
-        for peerID: PeerID,
-        expectedTimeoutID: UUID
+        for peerID: PeerID
     ) {
-        guard let slot = slots[peerID],
-              slot.ordinaryResponderTimeoutID == expectedTimeoutID,
-              slot.ordinaryResponderTimeout?.isCancelled == false else {
-            return
-        }
-        guard let current = slot.session,
+        guard let current = slots[peerID]?.session,
               current === session,
               current.role == .responder,
               current.getState() == .handshaking else {
@@ -1109,18 +1078,12 @@ final class NoiseSessionManager: @unchecked Sendable {
             0,
             recentInitiatorCompletionGracePeriod - elapsed
         )
-        let timeoutID = UUID()
         let timeout = DispatchWorkItem { [weak self, weak establishedSession] in
             guard let self, let establishedSession else { return }
-            self.fireSuppressedInitiationRecoveryLocked(
-                establishedSession,
-                for: peerID,
-                expectedTimeoutID: timeoutID
-            )
+            self.fireSuppressedInitiationRecoveryLocked(establishedSession, for: peerID)
         }
         mutateSlot(for: peerID) { slot in
             slot.cancelSuppressedInitiationRecovery()
-            slot.suppressedInitiationRecoveryTimeoutID = timeoutID
             slot.suppressedInitiationRecoveryTimeout = timeout
         }
         managerQueue.asyncAfter(
@@ -1131,14 +1094,8 @@ final class NoiseSessionManager: @unchecked Sendable {
 
     private func fireSuppressedInitiationRecoveryLocked(
         _ establishedSession: NoiseSession,
-        for peerID: PeerID,
-        expectedTimeoutID: UUID
+        for peerID: PeerID
     ) {
-        guard let slot = slots[peerID],
-              slot.suppressedInitiationRecoveryTimeoutID == expectedTimeoutID,
-              slot.suppressedInitiationRecoveryTimeout?.isCancelled == false else {
-            return
-        }
         mutateSlot(for: peerID) { $0.cancelSuppressedInitiationRecovery() }
         guard let current = slots[peerID]?.session,
               current === establishedSession,
@@ -1149,23 +1106,28 @@ final class NoiseSessionManager: @unchecked Sendable {
     }
 
     #if DEBUG
+    /// Runs the scheduled work item itself, so the hook exercises exactly
+    /// what the timer runs, then cancels it so the real deadline cannot run
+    /// it a second time.
     private func firePendingTimer(
         for peerID: PeerID,
-        workItem workItemKeyPath: KeyPath<PeerSessionSlot, DispatchWorkItem?>,
-        id idKeyPath: KeyPath<PeerSessionSlot, UUID?>,
-        fire: (NoiseSession, UUID) -> Void
+        workItem: KeyPath<PeerSessionSlot, DispatchWorkItem?>
     ) -> Bool {
         managerQueue.sync {
-            guard let slot = slots[peerID],
-                  let pending = slot[keyPath: workItemKeyPath],
-                  !pending.isCancelled,
-                  let timeoutID = slot[keyPath: idKeyPath],
-                  let session = slot.session else {
+            guard let pending = slots[peerID]?[keyPath: workItem] else {
                 return false
             }
-            defer { pending.cancel() }
-            fire(session, timeoutID)
+            pending.perform()
+            pending.cancel()
             return true
+        }
+    }
+
+    /// The work item of the pending ordinary initiator timeout, so a test can
+    /// check that re-arming the timeout cancels the earlier item.
+    func _test_ordinaryInitiatorTimeoutWorkItem(for peerID: PeerID) -> DispatchWorkItem? {
+        managerQueue.sync {
+            slots[peerID]?.ordinaryInitiatorTimeout
         }
     }
 
@@ -1174,17 +1136,7 @@ final class NoiseSessionManager: @unchecked Sendable {
     /// period too large to lose against a starved runner and still exercise
     /// the recovery path deterministically.
     func _test_fireSuppressedInitiationRecovery(for peerID: PeerID) {
-        _ = firePendingTimer(
-            for: peerID,
-            workItem: \.suppressedInitiationRecoveryTimeout,
-            id: \.suppressedInitiationRecoveryTimeoutID
-        ) { session, timeoutID in
-            fireSuppressedInitiationRecoveryLocked(
-                session,
-                for: peerID,
-                expectedTimeoutID: timeoutID
-            )
-        }
+        _ = firePendingTimer(for: peerID, workItem: \.suppressedInitiationRecoveryTimeout)
     }
 
     /// Fires a pending ordinary initiator handshake timeout immediately
@@ -1196,33 +1148,13 @@ final class NoiseSessionManager: @unchecked Sendable {
     /// Returns whether a timeout was armed, so a test can also assert that
     /// none is.
     func _test_fireOrdinaryInitiatorTimeout(for peerID: PeerID) -> Bool {
-        firePendingTimer(
-            for: peerID,
-            workItem: \.ordinaryInitiatorTimeout,
-            id: \.ordinaryInitiatorTimeoutID
-        ) { session, timeoutID in
-            fireOrdinaryInitiatorTimeoutLocked(
-                session,
-                for: peerID,
-                expectedTimeoutID: timeoutID
-            )
-        }
+        firePendingTimer(for: peerID, workItem: \.ordinaryInitiatorTimeout)
     }
 
     /// Responder counterpart of `_test_fireOrdinaryInitiatorTimeout`. Also
     /// expires the rollback quarantine, which shares the responder deadline.
     func _test_fireOrdinaryResponderTimeout(for peerID: PeerID) -> Bool {
-        firePendingTimer(
-            for: peerID,
-            workItem: \.ordinaryResponderTimeout,
-            id: \.ordinaryResponderTimeoutID
-        ) { session, timeoutID in
-            fireOrdinaryResponderTimeoutLocked(
-                session,
-                for: peerID,
-                expectedTimeoutID: timeoutID
-            )
-        }
+        firePendingTimer(for: peerID, workItem: \.ordinaryResponderTimeout)
     }
 
     /// The deadline the pending ordinary responder timeout is scheduled for,
@@ -1278,16 +1210,11 @@ final class NoiseSessionManager: @unchecked Sendable {
             return
         }
 
-        let callbackID = UUID()
         let callback = DispatchWorkItem { [weak self] in
-            self?.deliverHandshakeRecoveryCallbackLocked(
-                request,
-                expectedCallbackID: callbackID
-            )
+            self?.deliverHandshakeRecoveryCallbackLocked(request)
         }
         mutateSlot(for: peerID) { slot in
             slot.delayedHandshakeRecoveryWorkItem?.cancel()
-            slot.handshakeRecoveryCallbackID = callbackID
             slot.delayedHandshakeRecoveryWorkItem = callback
         }
         managerQueue.asyncAfter(
@@ -1297,20 +1224,13 @@ final class NoiseSessionManager: @unchecked Sendable {
     }
 
     private func deliverHandshakeRecoveryCallbackLocked(
-        _ request: NoiseHandshakeRecoveryRequest,
-        expectedCallbackID: UUID
+        _ request: NoiseHandshakeRecoveryRequest
     ) {
         let peerID = request.peerID
-        guard let slot = slots[peerID],
-              slot.pendingHandshakeRecoveryID == request.recoveryID,
-              slot.handshakeRecoveryCallbackID == expectedCallbackID,
-              slot.delayedHandshakeRecoveryWorkItem?.isCancelled == false else {
+        guard slots[peerID]?.pendingHandshakeRecoveryID == request.recoveryID else {
             return
         }
-        mutateSlot(for: peerID) { slot in
-            slot.delayedHandshakeRecoveryWorkItem = nil
-            slot.handshakeRecoveryCallbackID = nil
-        }
+        mutateSlot(for: peerID) { $0.delayedHandshakeRecoveryWorkItem = nil }
         let handler = onHandshakeRecoveryRequired
         callbackQueue.async {
             handler?(request)

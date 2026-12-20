@@ -321,6 +321,30 @@ struct NoiseSessionConcurrencyTests {
         }
     }
 
+    /// The claim re-arms the timeout for the same session, so only the
+    /// cancelled work item stops the first timer from ending the handshake
+    /// before the peer has its full response window.
+    @Test func rearmedInitiatorTimeoutCancelsTheEarlierTimer() throws {
+        let (manager, _, _) = makeManager()
+        let peerID = makeManager().peerID
+        let attempt = try #require(
+            try manager.initiateHandshakeIfAbsent(with: peerID, notifyOnTimeout: true, authorize: {})
+        )
+        let first = try #require(manager._test_ordinaryInitiatorTimeoutWorkItem(for: peerID))
+        #expect(manager.claimHandshakeInitiation(attempt, for: peerID) != nil)
+        let second = try #require(manager._test_ordinaryInitiatorTimeoutWorkItem(for: peerID))
+
+        #expect(first !== second)
+        #expect(first.isCancelled)
+        #expect(!second.isCancelled)
+
+        // Safe outside the manager queue: a cancelled item returns at once.
+        first.perform()
+        #expect(manager.getSession(for: peerID)?.getState() == .handshaking)
+        #expect(manager._test_fireOrdinaryInitiatorTimeout(for: peerID))
+        #expect(manager.getSession(for: peerID) == nil)
+    }
+
     @Test func debugTimeoutHooksFireSynchronously() async throws {
         let recorder = ManagerCallbackRecorder()
         let first = makeManager()
