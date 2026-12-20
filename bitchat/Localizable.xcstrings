@@ -162939,6 +162939,378 @@
         }
       }
     },
+    "crew.radar.permission_denied": {
+      "comment": "Notice in Crew Radar when location permission is denied, shown above an Open Settings button",
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "የአካባቢ ፈቃድ ተከልክሏል። ፒንዎን ለማጋራት በቅንብሮች ውስጥ ያብሩት።"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تم رفض إذن الموقع. فعّله في الإعدادات لمشاركة دبوسك."
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Məkan icazəsi rədd edilib. İşarənizi paylaşmaq üçün onu Parametrlərdən aktivləşdirin."
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Доступ да геалакацыі забаронены. Уключыце яго ў Наладах, каб дзяліцца сваёй пазнакай."
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Достъпът до местоположение е отказан. Включете го в Настройки, за да споделите своя маркер."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "লোকেশন অনুমতি অস্বীকৃত। আপনার পিন শেয়ার করতে সেটিংসে সক্রিয় করুন।"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "مۆڵەتی شوێن ڕەتکرایەوە. بۆ هاوبەشکردنی پینەکەت لە ڕێکخستنەکاندا چالاکی بکە."
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Přístup k poloze byl odepřen. Pro sdílení svého špendlíku jej povolte v Nastavení."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lokalitetstilladelse nægtet. Slå den til i Indstillinger for at dele din pin."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Standortberechtigung verweigert. Aktiviere sie in den Einstellungen, um deinen Pin zu teilen."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Η άδεια τοποθεσίας απορρίφθηκε. Ενεργοποιήστε την στις Ρυθμίσεις για να κοινοποιήσετε την πινέζα σας."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Location permission denied. Enable it in Settings to share your pin."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permiso de ubicación denegado. Actívalo en Ajustes para compartir tu pin."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permiso de ubicación denegado. Actívalo en Configuración para compartir tu pin."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "دسترسی موقعیت رد شد. برای اشتراک‌گذاری پین خود، آن را در تنظیمات فعال کنید."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sijaintilupa evätty. Ota se käyttöön Asetuksissa jakaaksesi sijaintimerkkisi."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tinanggihan ang pahintulot sa lokasyon. I-enable sa settings para maibahagi ang iyong pin."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Autorisation de localisation refusée. Active-la dans réglages pour partager ton repère."
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "લોકેશનની પરવાનગી નકારવામાં આવી. તમારો પિન શેર કરવા સેટિંગ્સમાં તેને ચાલુ કરો."
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "An hana izinin wuri. Kunna shi a cikin Saituna don raba alamar wurinka."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "הרשאת מיקום נדחתה. אפשר בהגדרות כדי לשתף את הנעץ שלך."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "लोकेशन अनुमति अस्वीकृत। अपना पिन साझा करने के लिए सेटिंग्स में सक्षम करें।"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dopuštenje za lokaciju je odbijeno. Omogućite ga u Postavkama za dijeljenje svoje oznake."
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A helyhozzáférés megtagadva. A jelölőd megosztásához engedélyezd a Beállításokban."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Izin lokasi ditolak. Aktifkan di pengaturan untuk membagikan pin Anda."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Autorizzazione posizione negata. Abilitala nelle impostazioni per condividere la tua posizione."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "位置情報の許可が拒否されました。ピンを共有するには設定で許可してください。"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "მდებარეობის ნებართვა უარყოფილია. თქვენი ნიშნულის გასაზიარებლად ჩართეთ ის პარამეტრებში."
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Орналасу рұқсаты берілмеді. Белгіңізбен бөлісу үшін оны «Баптауларда» қосыңыз."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "សិទ្ធិទីតាំងត្រូវបានបដិសេធ។ សូមបើកវាក្នុងការកំណត់ដើម្បីចែករំលែកទីតាំងខ្ទាស់របស់អ្នក។"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಸ್ಥಳದ ಅನುಮತಿ ನಿರಾಕರಿಸಲಾಗಿದೆ. ನಿಮ್ಮ ಪಿನ್ ಹಂಚಿಕೊಳ್ಳಲು ಸೆಟ್ಟಿಂಗ್‌ಗಳಲ್ಲಿ ಅದನ್ನು ಸಕ್ರಿಯಗೊಳಿಸಿ."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "위치 권한이 거부되었습니다. 핀을 공유하려면 설정에서 활성화하세요."
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ലൊക്കേഷൻ അനുമതി നിഷേധിച്ചു. നിങ്ങളുടെ പിൻ പങ്കിടാൻ ക്രമീകരണങ്ങളിൽ അത് ഓൺ ചെയ്യുക."
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "लोकेशन परवानगी नाकारली. तुमचा पिन शेअर करण्यासाठी सेटिंग्जमध्ये ती सुरू करा."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kebenaran lokasi ditolak. Aktifkan dalam Tetapan untuk berkongsi pin anda."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "တည်နေရာခွင့်ပြုချက် ငြင်းပယ်ခံထားရသည်။ သင့်တည်နေရာပင်ကို မျှဝေရန် ဆက်တင်များတွင် ဖွင့်ပေးပါ။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stedstilgang avslått. Aktiver det i Innstillinger for å dele markøren din."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "स्थान अनुमति अस्वीकार। आफ्नो पिन साझा गर्न सेटिङमा सक्षम गर।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Locatierechten geweigerd. Schakel dit in instellingen in om je pin te delen."
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਟਿਕਾਣੇ ਦੀ ਇਜਾਜ਼ਤ ਅਸਵੀਕਾਰ ਕੀਤੀ ਗਈ। ਆਪਣਾ ਪਿੰਨ ਸਾਂਝਾ ਕਰਨ ਲਈ ਇਸ ਨੂੰ ਸੈਟਿੰਗਾਂ ਵਿੱਚ ਚਾਲੂ ਕਰੋ।"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Odmówiono dostępu do lokalizacji. Włącz w ustawieniach, aby udostępniać swoją pinezkę."
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "د موقعیت اجازه رد شوه. د خپل پین شریکولو لپاره یې په تنظیماتو کې فعال کړئ."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permissão de localização negada. Habilite em ajustes para compartilhar seu pin."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permissão de localização negada. Ativa nas definições para partilhar o teu marcador."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permisiunea de localizare a fost refuzată. Activeaz-o din Configurări pentru a-ți partaja reperul."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Доступ к локации запрещён. Включи разрешение в настройках, чтобы делиться своей меткой."
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ස්ථාන අවසරය ප්‍රතික්ෂේප කර ඇත. ඔබේ ස්ථාන සලකුණ බෙදාගැනීමට සැකසුම් තුළ එය සක්‍රිය කරන්න."
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Дозвола за локацију је одбијена. Омогућите је у Подешавањима да бисте делили своју ознаку."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Platsbehörighet nekad. Aktivera i inställningar för att dela din nål."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ruhusa ya eneo imekataliwa. Iwashe katika Mipangilio ili kushiriki pini yako."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "இட அனுமதி மறுக்கப்பட்டது. உங்கள் பின்னைப் பகிர அமைப்பில் இயக்கவும்."
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "లొకేషన్ అనుమతి నిరాకరించబడింది. మీ పిన్‌ను షేర్ చేయడానికి సెట్టింగ్‌లలో దీన్ని ప్రారంభించండి."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ปฏิเสธการเข้าถึงตำแหน่ง เปิดในตั้งค่าเพื่อแชร์หมุดของคุณ"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Konum izni reddedildi. Pininizi paylaşmak için ayarlardan etkinleştirin."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Доступ до локації заборонено. Увімкни дозвіл у налаштуваннях, щоб ділитися своєю міткою."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "لوکیشن کی اجازت مسترد کر دی گئی۔ اپنا پن شیئر کرنے کیلئے سیٹنگز میں فعال کریں۔"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Joylashuv ruxsati berilmagan. Belgingizni ulashish uchun uni Sozlamalarda yoqing."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bị từ chối quyền vị trí. Hãy bật trong cài đặt để chia sẻ ghim của bạn."
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "位置權限遭拒。請在「設定」中啟用以分享你的圖釘。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "位置权限被拒。请在设置中启用以共享你的位置标记。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "位置權限被拒。請在設定中啟用以分享你的圖釘。"
+          }
+        }
+      }
+    },
     "crew.radar.pin_sent": {
       "comment": "Confirmation after broadcasting an encrypted location pin",
       "extractionState": "manual",

@@ -1017,8 +1017,8 @@ final class LocationStateManagerTests: XCTestCase {
         let groupA = Data(repeating: 0x1A, count: 16)
         let groupB = Data(repeating: 0x2B, count: 16)
 
-        CrewRadarSheetView.applyLocationSharingToggle(true, for: groupA, radarStore: radarStore, locationManager: manager)
-        CrewRadarSheetView.applyLocationSharingToggle(true, for: groupB, radarStore: radarStore, locationManager: manager)
+        radarStore.setLocationSharing(true, for: groupA)
+        radarStore.setLocationSharing(true, for: groupB)
         XCTAssertTrue(manager.isCrewCoordinateCaptureEnabled)
 
         let baseTime = Date(timeIntervalSince1970: 1_800_000_100)
@@ -1034,7 +1034,7 @@ final class LocationStateManagerTests: XCTestCase {
         XCTAssertTrue(firstCaptured)
 
         // Turning off Group A must NOT disable coordinate capture or wipe the fix while Group B still shares.
-        CrewRadarSheetView.applyLocationSharingToggle(false, for: groupA, radarStore: radarStore, locationManager: manager)
+        radarStore.setLocationSharing(false, for: groupA)
         XCTAssertFalse(radarStore.isSharingLocation(for: groupA))
         XCTAssertTrue(radarStore.isSharingLocation(for: groupB))
         XCTAssertTrue(manager.isCrewCoordinateCaptureEnabled)
@@ -1055,7 +1055,7 @@ final class LocationStateManagerTests: XCTestCase {
         XCTAssertTrue(secondCaptured)
 
         // Turning off Group B (the last sharing group) clears coordinates and stops capture.
-        CrewRadarSheetView.applyLocationSharingToggle(false, for: groupB, radarStore: radarStore, locationManager: manager)
+        radarStore.setLocationSharing(false, for: groupB)
         XCTAssertTrue(radarStore.sharingGroupIDs.isEmpty)
         XCTAssertFalse(manager.isCrewCoordinateCaptureEnabled)
         XCTAssertNil(manager.freshCrewCoordinate(maxAge: 120, now: secondTime.addingTimeInterval(5)))
