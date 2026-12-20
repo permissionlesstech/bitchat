@@ -719,4 +719,48 @@ struct GatewayServiceTests {
         fixture.service.flushQueuedUplinks()
         #expect(fixture.published.isEmpty)
     }
+
+    @Test("rejects uplinkViaMesh when geohash is invalid")
+    func uplinkViaMeshRejectsInvalidGeohash() throws {
+        let fixture = Fixture()
+        fixture.relaysConnected = false
+        fixture.networkActivationAllowed = false
+        fixture.gatewayPeers = [PeerID(str: "aabbccdd00112233")]
+
+        let badNote = try NostrProtocol.createGeohashTextNote(
+            content: "bad cell post",
+            geohash: "!!!",
+            senderIdentity: try NostrIdentity.generate()
+        )
+        let sent = fixture.service.uplinkViaMesh(
+            event: badNote,
+            geohash: "!!!",
+            mirrorToDefaultRelays: true
+        )
+
+        #expect(!sent)
+        #expect(fixture.uplinkSends.isEmpty)
+        #expect(fixture.service.heldOwnUplinks.isEmpty)
+
+        let kelvinSent = fixture.service.uplinkViaMesh(
+            event: badNote,
+            geohash: "9q8yy\u{212A}",
+            mirrorToDefaultRelays: true
+        )
+        #expect(!kelvinSent)
+        #expect(fixture.uplinkSends.isEmpty)
+
+        let upperNote = try NostrProtocol.createGeohashTextNote(
+            content: "upper cell post",
+            geohash: "9q8yyk",
+            senderIdentity: try NostrIdentity.generate()
+        )
+        let upperSent = fixture.service.uplinkViaMesh(
+            event: upperNote,
+            geohash: "9Q8YYK",
+            mirrorToDefaultRelays: false
+        )
+        #expect(upperSent)
+        #expect(fixture.service.heldOwnUplinks.map(\.geohash) == ["9q8yyk"])
+    }
 }

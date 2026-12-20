@@ -100,7 +100,7 @@ final class LocationChannelsModel {
     }
 
     /// Resolves the header title for a place room without letting the user's
-    /// own GPS location names bleed into teleported or popular regions.
+    /// own GPS location names bleed into teleported or quick-join regions.
     nonisolated static func resolveDisplayTitle(
         for channel: GeohashChannel,
         availableChannels: [GeohashChannel],
@@ -151,9 +151,11 @@ final class LocationChannelsModel {
     /// keeping saved teleport state intact when no current regional fix is
     /// loaded (for example after location permission is revoked).
     func selectPlaceChannel(_ channel: GeohashChannel) {
-        if !availableChannels.isEmpty {
-            let isRegional = availableChannels.contains { $0.geohash == channel.geohash }
-            markTeleported(for: channel.geohash, !isRegional)
+        // Only set the mark: select(_:) clears it when the manager's own current
+        // fix covers the cell, while this mirror can lag the manager by a hop.
+        if !availableChannels.isEmpty,
+           !availableChannels.contains(where: { $0.geohash == channel.geohash }) {
+            markTeleported(for: channel.geohash, true)
         }
         select(.location(channel))
     }
@@ -177,6 +179,8 @@ final class LocationChannelsModel {
             return nil
         }
         let channel = GeohashChannel(level: GeohashCoverage.level(forLength: normalized.count), geohash: normalized)
+        // Always mark: select(_:) clears the mark when the manager's own current
+        // fix covers the cell, while this mirror can lag the manager by a hop.
         markTeleported(for: normalized, true)
         select(.location(channel))
         return channel
