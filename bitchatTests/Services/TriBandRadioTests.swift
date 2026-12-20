@@ -115,6 +115,11 @@ private actor ListenerStartGate {
         waiters.forEach { $0.resume() }
         waiters.removeAll()
     }
+
+    /// Makes the next listener start wait again.
+    func close() {
+        isOpen = false
+    }
 }
 
 private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable {
@@ -1816,7 +1821,8 @@ struct WiFiBulkTransferServiceTests {
         let senderDefaults = makeIsolatedDefaults()
         PrivacyModeSettings.setMode(.everyday, in: senderDefaults)
         let senderBackend = LoopbackWiFiBulkBackend()
-        senderBackend.delayListenerStartNanoseconds = 60_000_000
+        let listenerGate = ListenerStartGate()
+        senderBackend.listenerStartGate = listenerGate
         let progressManager = TransferProgressManager()
         let sender = WiFiBulkTransferService(
             backend: senderBackend,
@@ -1896,6 +1902,8 @@ struct WiFiBulkTransferServiceTests {
         #expect(bobProgressCancelled)
         #expect(progressManager.snapshot(id: "outbound-carol") != nil)
 
+        // Both listeners return now. Only Carol may get an offer.
+        await listenerGate.open()
         let carolOfferSent = await TestHelpers.waitUntil({
             sentOffers.contains { $0.1 == carol }
         })
@@ -1908,6 +1916,7 @@ struct WiFiBulkTransferServiceTests {
         // Verify Gate 2 async `isPeerBlocked` check cancels without BLE fallback and notifies callback.
         let dave = PeerID(str: "4444444444444444")
         var daveFallback = false
+        await listenerGate.close()
         #expect(sender.startBulkSend(
             packet,
             to: dave,
@@ -1919,6 +1928,7 @@ struct WiFiBulkTransferServiceTests {
         })
         #expect(daveListenerStarted)
         blockedPeers.insert(dave)
+        await listenerGate.open()
         let daveCancelledAtGate2 = await TestHelpers.waitUntil({
             blockedCancelledCallbackIDs.contains("outbound-dave-gate2")
                 && progressManager.snapshot(id: "outbound-dave-gate2") == nil
