@@ -267,6 +267,77 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
         XCTAssertEqual(reloaded.noisePublicKey(forNostrPubkey: pubkey), noise)
     }
 
+    func test_nostrPeerRouteStore_returnToSavingDeletesOldKeyWithoutRoutes() {
+        let keychain = MockKeychain()
+        let center = NotificationCenter()
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let keyName = "nostrPeerRoutesEncryptionKey"
+        var savesHistory = true
+        let store = NostrPeerRouteStore(
+            keychain: keychain, notificationCenter: center,
+            fileURL: dir.appendingPathComponent("peer_routes.sealed"),
+            persistenceEnabledProvider: { savesHistory }
+        )
+        XCTAssertTrue(store.upsert(
+            noisePublicKey: Data(repeating: 0x11, count: 32), nostrPubkey: String(repeating: "a", count: 64), nickname: "alice"
+        ))
+        XCTAssertNotNil(keychain.getIdentityKey(forKey: keyName))
+
+        // Entering Stealth also wipes the routes in RAM.
+        keychain.simulatedIdentityDeleteFailure = true
+        savesHistory = false
+        center.post(name: PrivacyModeSettings.didChangeNotification, object: nil)
+        store.wipe()
+        XCTAssertNotNil(keychain.getIdentityKey(forKey: keyName))
+
+        keychain.simulatedIdentityDeleteFailure = false
+        savesHistory = true
+        center.post(name: PrivacyModeSettings.didChangeNotification, object: nil)
+        XCTAssertNil(keychain.getIdentityKey(forKey: keyName))
+    }
+
+    func test_nostrPeerRouteStore_savesUnderNewKeyOnlyAfterOldKeyIsDeleted() throws {
+        let keychain = MockKeychain()
+        let center = NotificationCenter()
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("peer_routes.sealed")
+        let keyName = "nostrPeerRoutesEncryptionKey"
+        let noise = Data(repeating: 0x11, count: 32)
+        let pubkey = String(repeating: "a", count: 64)
+        var savesHistory = true
+        let store = NostrPeerRouteStore(
+            keychain: keychain, notificationCenter: center, fileURL: url,
+            persistenceEnabledProvider: { savesHistory }
+        )
+        XCTAssertTrue(store.upsert(noisePublicKey: noise, nostrPubkey: pubkey, nickname: "alice"))
+        AppSupportFileStore.drainPendingWrites()
+        let oldKey = try XCTUnwrap(keychain.getIdentityKey(forKey: keyName))
+
+        // Turning saving off and on again keeps the routes in RAM.
+        keychain.simulatedIdentityDeleteFailure = true
+        for enabled in [false, true] {
+            savesHistory = enabled
+            center.post(name: PrivacyModeSettings.didChangeNotification, object: nil)
+        }
+        AppSupportFileStore.drainPendingWrites()
+        XCTAssertEqual(keychain.getIdentityKey(forKey: keyName), oldKey)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        // The routes in RAM are complete, so invites must still work.
+        XCTAssertTrue(store.hasCompleteRouteState)
+
+        keychain.simulatedIdentityDeleteFailure = false
+        let laterNoise = Data(repeating: 0x22, count: 32)
+        let laterPubkey = String(repeating: "b", count: 64)
+        XCTAssertTrue(store.upsert(noisePublicKey: laterNoise, nostrPubkey: laterPubkey, nickname: "bob"))
+        AppSupportFileStore.drainPendingWrites()
+        XCTAssertNotEqual(try XCTUnwrap(keychain.getIdentityKey(forKey: keyName)), oldKey)
+        let reloaded = NostrPeerRouteStore(keychain: keychain, fileURL: url, persistenceEnabledProvider: { true })
+        XCTAssertEqual(reloaded.nostrPubkeyHex(forNoiseKey: noise), pubkey)
+        XCTAssertEqual(reloaded.nostrPubkeyHex(forNoiseKey: laterNoise), laterPubkey)
+    }
+
     func test_groupOutboxStore_asyncLoadPreservesDiskEntriesAndBlocksWipeResurrection() async {
         let keychain = MockKeychain()
         let dir = makeTempDir()
