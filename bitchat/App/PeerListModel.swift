@@ -1278,7 +1278,9 @@ private struct ContactBlockLookup {
             }
         }
 
-        for (noiseKey, rel) in favorites {
+        // `appendBinding` keeps the first owner of a Nostr key, so visit the
+        // owner that DM routing uses first.
+        for (noiseKey, rel) in FavoritesPersistenceService.inNostrKeyOwnerOrder(favorites).reversed() {
             guard noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength,
                   let hex = FavoritesPersistenceService.nostrPubkeyHex(from: rel.peerNostrPublicKey) else {
                 continue

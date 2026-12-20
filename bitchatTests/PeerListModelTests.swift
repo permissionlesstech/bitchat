@@ -1875,6 +1875,92 @@ struct PeerListModelTests {
         }
     }
 
+    /// Two favorites can share one Nostr key. The block check must use the
+    /// same owner as DM routing: the mutual favorite, else the newer one.
+    /// Several pairs, because dictionary order can give the right owner by luck.
+    @Test func sharedNostrKeyBlockCheckUsesTheOwnerThatRoutingUses() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let keychain = MockKeychain()
+            let (storage, locationManager) = makeIsolatedStorageAndLocationManager()
+            let identityManager = SecureIdentityStateManager(keychain)
+            let viewModel = ChatViewModel(
+                keychain: keychain,
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                identityManager: identityManager,
+                transport: MockTransport(),
+                locationManager: locationManager,
+                userDefaults: storage,
+                panicMediaWipe: {}
+            )
+            defer { NostrPeerInteropStore.shared.resetForPanic() }
+            let now = Date()
+            var favorites: [Data: FavoritesPersistenceService.FavoriteRelationship] = [:]
+            var pairs: [(owner: Data, other: Data, peerID: PeerID)] = []
+
+            for index in 0..<8 {
+                let owner = TestHelpers.generateRandomData(length: 32)
+                let other = TestHelpers.generateRandomData(length: 32)
+                let nostr = try NostrIdentity.generate()
+                // Even pairs: the owner is mutual but older. Odd pairs: both
+                // are mutual and the owner is newer.
+                let ownerIsOnlyMutual = index.isMultiple(of: 2)
+                for (noiseKey, isOwner) in [(owner, true), (other, false)] {
+                    favorites[noiseKey] = FavoritesPersistenceService.FavoriteRelationship(
+                        peerNoisePublicKey: noiseKey,
+                        peerNostrPublicKey: nostr.npub,
+                        peerNickname: "Shared\(index)",
+                        isFavorite: true,
+                        theyFavoritedUs: isOwner || !ownerIsOnlyMutual,
+                        favoritedAt: now,
+                        lastUpdated: isOwner == ownerIsOnlyMutual ? now.addingTimeInterval(-60) : now
+                    )
+                }
+                let peerID = PeerID(nostr_: nostr.publicKeyHex)
+                NostrPeerInteropStore.shared.recordMode(.bitchatNIP44v2, forPubkeyHex: nostr.publicKeyHex)
+                viewModel.registerNostrKeyMapping(nostr.publicKeyHex, for: peerID)
+                _ = viewModel.conversations.append(
+                    BitchatMessage(
+                        id: "shared-\(index)",
+                        sender: "Shared\(index)",
+                        content: "account dm",
+                        timestamp: now,
+                        isRelay: false,
+                        isPrivate: true,
+                        senderPeerID: peerID
+                    ),
+                    to: .directPeer(peerID)
+                )
+                pairs.append((owner, other, peerID))
+            }
+
+            let model = PeerListModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                locationChannelsModel: LocationChannelsModel(manager: locationManager),
+                favoritesProvider: { favorites }
+            )
+
+            // Only the contact that does not own the chat is blocked.
+            for pair in pairs {
+                identityManager.setBlocked(pair.other.sha256Fingerprint(), isBlocked: true)
+            }
+            model.refreshNow()
+            for pair in pairs {
+                #expect(model.inboxRows.contains { $0.peerID == pair.peerID })
+            }
+
+            // Only the owner is blocked.
+            for pair in pairs {
+                identityManager.setBlocked(pair.other.sha256Fingerprint(), isBlocked: false)
+                identityManager.setBlocked(pair.owner.sha256Fingerprint(), isBlocked: true)
+            }
+            model.refreshNow()
+            for pair in pairs {
+                #expect(!model.inboxRows.contains { $0.peerID == pair.peerID })
+            }
+        }
+    }
+
     /// Ordinary external NIP-17 chats are `nostr_` account DMs with no
     /// favorite, route or group binding. Their block check must use the
     /// lookup table that each refresh builds once. It must not scan every
