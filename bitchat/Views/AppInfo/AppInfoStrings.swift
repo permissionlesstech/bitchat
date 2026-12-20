@@ -120,7 +120,7 @@ extension AppInfoView {
                 ("antenna.radiowaves.left.and.right", nil, String(localized: "app_info.legend.mesh_connected")),
                 ("point.3.filled.connected.trianglepath.dotted", nil, String(localized: "app_info.legend.mesh_relayed")),
                 ("globe", nil, String(localized: "app_info.legend.nostr")),
-                ("network", Color.cyan, String(localized: "app_info.legend.bridged", defaultValue: "message arrived across a mesh bridge", comment: "Symbols legend entry for the cyan network glyph shown on messages carried across a mesh bridge")),
+                ("network", Color.cyan, String(localized: "app_info.legend.bridged", defaultValue: "message arrived across a mesh bridge; in the composer, the same globe means the next public message can also cross that bridge", comment: "Symbols legend entry for the cyan network glyph shown on bridged messages and the compose scope toggle")),
                 ("antenna.radiowaves.left.and.right.slash", nil, String(localized: "app_info.legend.offline")),
                 ("mappin.and.ellipse", nil, String(localized: "app_info.legend.location_nearby")),
                 ("face.dashed", nil, String(localized: "app_info.legend.teleported")),

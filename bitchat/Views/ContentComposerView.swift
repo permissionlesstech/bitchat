@@ -81,6 +81,8 @@ struct ContentComposerView: View {
     @State private var micOwnerID = UUID()
     @State private var pressStartedHold = false
     @State private var pressFinishedNormally = false
+    @State private var bridgeScopeHint: String?
+    @State private var bridgeScopeHintTask: Task<Void, Never>?
     @GestureState private var isMicPressed = false
 
     var body: some View {
@@ -128,6 +130,8 @@ struct ContentComposerView: View {
             if voiceRecordingVM.state.isActive {
                 recordingIndicator
             } else if let hint = voiceRecordingVM.briefHint {
+                briefVoiceHintPill(hint)
+            } else if let hint = bridgeScopeHint {
                 briefVoiceHintPill(hint)
             }
 
@@ -313,8 +317,9 @@ private extension ContentComposerView {
     enum Strings {
         static let nearbyOnlyOnA11y = String(localized: "content.accessibility.nearby_only_on", defaultValue: "Nearby only: messages stay within radio range", comment: "Accessibility label for the compose scope toggle when messages stay local")
         static let nearbyOnlyOffA11y = String(localized: "content.accessibility.nearby_only_off", defaultValue: "Bridged: messages also reach people across the bridge", comment: "Accessibility label for the compose scope toggle when messages cross the mesh bridge")
-        static let nearbyOnlyOnHelp = String(localized: "content.composer.nearby_only_on", defaultValue: "Nearby only — this message won't cross the bridge", comment: "Tooltip for the compose scope toggle when messages stay local")
-        static let nearbyOnlyOffHelp = String(localized: "content.composer.nearby_only_off", defaultValue: "Bridged — reaches people beyond radio range in this area", comment: "Tooltip for the compose scope toggle when messages cross the mesh bridge")
+        static let nearbyOnlyOnHelp = String(localized: "content.composer.nearby_only_on", defaultValue: "Nearby only — this message stays on Bluetooth and won't cross the bridge", comment: "Tooltip for the compose scope toggle when messages stay local")
+        static let nearbyOnlyOffHelp = String(localized: "content.composer.nearby_only_off", defaultValue: "Bridged — this message can reach people beyond Bluetooth range in this area", comment: "Tooltip for the compose scope toggle when messages cross the mesh bridge")
+        static let nearbyOnlyHint = String(localized: "content.accessibility.nearby_only_hint", defaultValue: "Switches whether this public message stays nearby or also crosses the mesh bridge", comment: "Accessibility hint for the compose scope toggle")
         static let placeholderMesh = String(localized: "content.input.placeholder.mesh", comment: "Composer placeholder for the public mesh channel")
         static let placeholderPrivateFormat = String(localized: "content.input.placeholder.private", comment: "Composer placeholder inside a private chat, naming the conversation partner")
         static let placeholderLocationFormat = String(localized: "content.input.placeholder.location", comment: "Composer placeholder for a public geohash channel, naming it")
@@ -349,7 +354,10 @@ private extension ContentComposerView {
     /// other islands in this area) vs nearby-only (radio range, no internet
     /// copy exists for any gateway to carry).
     var nearbyOnlyToggle: some View {
-        Button(action: { bridgeService.nearbyOnly.toggle() }) {
+        Button(action: {
+            bridgeService.nearbyOnly.toggle()
+            showBridgeScopeHint()
+        }) {
             Image(systemName: bridgeService.nearbyOnly ? "antenna.radiowaves.left.and.right" : "network")
                 .font(.bitchatSystem(size: 16))
                 .foregroundColor(bridgeService.nearbyOnly ? palette.secondary : Color.cyan.opacity(0.9))
@@ -358,7 +366,20 @@ private extension ContentComposerView {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(bridgeService.nearbyOnly ? Strings.nearbyOnlyOnA11y : Strings.nearbyOnlyOffA11y)
+        .accessibilityHint(Strings.nearbyOnlyHint)
         .help(bridgeService.nearbyOnly ? Strings.nearbyOnlyOnHelp : Strings.nearbyOnlyOffHelp)
+    }
+
+    /// iOS has no hover, so tapping the globe/antenna toggle also shows the
+    /// same explanation macOS puts in the tooltip.
+    func showBridgeScopeHint() {
+        bridgeScopeHint = bridgeService.nearbyOnly ? Strings.nearbyOnlyOnHelp : Strings.nearbyOnlyOffHelp
+        bridgeScopeHintTask?.cancel()
+        bridgeScopeHintTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.5))
+            guard !Task.isCancelled else { return }
+            bridgeScopeHint = nil
+        }
     }
 
     /// States where a message will land: the DM partner's name for private
