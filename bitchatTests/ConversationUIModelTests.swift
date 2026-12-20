@@ -168,7 +168,7 @@ struct ConversationUIModelTests {
             // (BLEPeerSenderDisplayName.collisionResolvedName)...
             row("alice#\(Self.peerID.id.prefix(4))", Self.peerID),
             // ...and by its bare signed name otherwise
-            // (BLEService.signedSenderDisplayName).
+            // (BLESignedSenderVerifier).
             row("alice", Self.peerID),
             // A DM; received DMs keep the default .sending status.
             row("alice", Self.peerID, isPrivate: true),

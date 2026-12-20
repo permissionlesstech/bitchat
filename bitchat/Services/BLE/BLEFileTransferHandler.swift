@@ -14,12 +14,8 @@ struct BLEFileTransferHandlerEnvironment: @unchecked Sendable {
     let localNickname: () -> String
     /// Snapshot of known peers keyed by ID (registry read).
     let peersSnapshot: () -> [PeerID: BLEPeerInfo]
-    /// Verifies a packet's signature against a candidate signing key (registry path).
-    let verifyPacketSignature: (_ packet: BitchatPacket, _ signingPublicKey: Data) -> Bool
-    /// Local signing key used to authenticate our own gossip-sync replays.
-    let localSigningPublicKey: () -> Data
-    /// Resolves a display name from a verified packet signature for peers missing from the registry.
-    let signedSenderDisplayName: (_ packet: BitchatPacket, _ peerID: PeerID) -> String?
+    /// Returns the sender if the claimed peer signed the packet, else `nil`.
+    let verifySignedSender: (_ packet: BitchatPacket, _ peerID: PeerID) -> SignedSender?
     /// Tracks the broadcast file packet for gossip sync.
     let trackPacketSeen: (BitchatPacket) -> Void
     /// Enforces the incoming-media storage quota before saving (BCH-01-002).
@@ -164,14 +160,9 @@ final class BLEFileTransferHandler {
             return false
         }
 
-        let peersSnapshot = env.peersSnapshot()
-
-        guard let senderNickname = authenticatedRawSenderNickname(
-            packet: packet,
-            from: peerID,
-            peers: peersSnapshot,
-            env: env
-        ) else {
+        // Every raw file transfer is signed, whether it is broadcast, addressed
+        // to us, or only passing through.
+        guard let sender = env.verifySignedSender(packet, peerID) else {
             SecureLogger.warning("🚫 Dropping raw file transfer with missing/invalid signature from \(peerID.id.prefix(8))…", category: .security)
             return false
         }
@@ -200,7 +191,7 @@ final class BLEFileTransferHandler {
         _ = storeIncomingFile(
             acceptance,
             from: peerID,
-            senderNickname: senderNickname,
+            senderNickname: sender.displayName,
             timestamp: Date(timeIntervalSince1970: Double(packet.timestamp) / 1000),
             isPrivate: deliveryPlan.isPrivateMessage,
             usesDurableReceipts: false,
@@ -523,40 +514,5 @@ final class BLEFileTransferHandler {
         default:
             return fallback
         }
-    }
-
-    /// Every remaining raw file transfer is signed, regardless of whether it
-    /// is broadcast, addressed to us, or merely passing through. Registry
-    /// signing keys are preferred; persisted identities cover peers that have
-    /// rotated or are not currently present in the registry.
-    private func authenticatedRawSenderNickname(
-        packet: BitchatPacket,
-        from peerID: PeerID,
-        peers: [PeerID: BLEPeerInfo],
-        env: BLEFileTransferHandlerEnvironment
-    ) -> String? {
-        guard packet.signature != nil else { return nil }
-
-        let localPeerID = env.localPeerID()
-        let candidateKey = peerID == localPeerID
-            ? env.localSigningPublicKey()
-            : peers[peerID]?.signingPublicKey
-        let verifiedWithKnownKey = candidateKey.map {
-            env.verifyPacketSignature(packet, $0)
-        } ?? false
-        let signedDisplayName = verifiedWithKnownKey
-            ? nil
-            : env.signedSenderDisplayName(packet, peerID)
-        guard verifiedWithKnownKey || signedDisplayName != nil else { return nil }
-
-        return BLEPeerSenderDisplayName.resolveKnownPeer(
-            peerID: peerID,
-            localPeerID: localPeerID,
-            localNickname: env.localNickname(),
-            peers: peers,
-            // The packet signature authenticates the announced peer; the old
-            // connected-but-unsigned leniency is not involved.
-            allowConnectedUnverified: true
-        ) ?? signedDisplayName ?? BLEPeerSenderDisplayName.anonymousNickname(for: peerID)
     }
 }

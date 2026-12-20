@@ -410,6 +410,36 @@ struct BLEServiceHandlersAndCourierTests {
         #expect(delivered?.2 == audioPayload)
     }
 
+    @Test("Our own messages and files pass when gossip sync replays them, and forged copies do not")
+    func ownSyncReplaysNeedOurSignature() throws {
+        let ble = makeService()
+        let mallory = makeService()
+
+        func replay(_ type: MessageType, payload: Data, signedBy signer: BLEService) throws -> BitchatPacket {
+            var packet = try #require(signer.signPacketForTest(BitchatPacket(
+                type: type.rawValue,
+                senderID: ble.myPeerIDData,
+                recipientID: nil,
+                timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+                payload: payload,
+                signature: nil,
+                ttl: 0
+            )))
+            packet.isRSR = true
+            return packet
+        }
+
+        let text = Data("mine".utf8)
+        #expect(ble.handleMessage(try replay(.message, payload: text, signedBy: ble), from: ble.myPeerID))
+        #expect(!ble.handleMessage(try replay(.message, payload: text, signedBy: mallory), from: ble.myPeerID))
+
+        // An undecodable file still returns `true` once its sender is accepted,
+        // so this checks the sender without a disk write.
+        let file = Data([0x01, 0x02, 0x03])
+        #expect(ble.handleFileTransfer(try replay(.fileTransfer, payload: file, signedBy: ble), from: ble.myPeerID))
+        #expect(!ble.handleFileTransfer(try replay(.fileTransfer, payload: file, signedBy: mallory), from: ble.myPeerID))
+    }
+
     @Test("nostrCarrier verifies uplink signatures, forwards broadcasts, and checks gateway reachability on send")
     @MainActor
     func nostrCarrierSendBroadcastAndReceive() async throws {

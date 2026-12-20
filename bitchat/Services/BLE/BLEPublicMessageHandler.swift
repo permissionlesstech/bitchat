@@ -10,18 +10,10 @@ import Foundation
 struct BLEPublicMessageHandlerEnvironment {
     /// Local peer identity at the time the message is handled.
     let localPeerID: () -> PeerID
-    /// Local Ed25519 signing public key used to authenticate self-authored sync replays.
-    let localSigningPublicKey: () -> Data?
-    /// Local nickname used for sender resolution and collision checks.
-    let localNickname: () -> String
     /// Current time source.
     let now: () -> Date
-    /// Snapshot of known peers keyed by ID (registry read).
-    let peersSnapshot: () -> [PeerID: BLEPeerInfo]
-    /// Verifies a packet's signature against a known signing public key.
-    let verifyPacketSignature: (_ packet: BitchatPacket, _ signingPublicKey: Data) -> Bool
-    /// Resolves a display name from a verified packet signature for peers missing from the registry.
-    let signedSenderDisplayName: (_ packet: BitchatPacket, _ peerID: PeerID) -> String?
+    /// Returns the sender if the claimed peer signed the packet, else `nil`.
+    let verifySignedSender: (_ packet: BitchatPacket, _ peerID: PeerID) -> SignedSender?
     /// Tracks the broadcast message packet for gossip sync.
     let trackPacketSeen: (BitchatPacket) -> Void
     /// Resolves and consumes the original message ID for our own re-broadcast.
@@ -70,46 +62,13 @@ final class BLEPublicMessageHandler {
             return false
         }
 
-        // Snapshot peers to avoid concurrent mutation while iterating during nickname collision checks.
-        let peersSnapshot = env.peersSnapshot()
-
-        // Public messages are always signed by their sender. `senderID` is
-        // attacker-controlled, so registry membership alone is NOT proof of
-        // identity — a peer in the registry as "verified" could be impersonated
-        // by anyone spoofing their senderID. Require a valid packet signature
-        // from the claimed sender (our own echoes are exempt; they are matched
-        // by self-broadcast tracking below).
-        //
-        // Verify against the signing key already in the (synchronously-updated)
-        // peer registry first: identity-cache persistence is asynchronous, so a
-        // message arriving right after a verified announce would otherwise be
-        // dropped because `signedSenderDisplayName` only searches the persisted
-        // cache. Fall back to that persisted-identity lookup for peers not (yet)
-        // in the registry.
-        let isSelf = peerID == env.localPeerID()
-        let verifiedSelf = isSelf
-            && (env.localSigningPublicKey().map { env.verifyPacketSignature(packet, $0) } ?? false)
-        let registrySigningKey = peersSnapshot[peerID]?.signingPublicKey
-        let verifiedViaRegistry = !isSelf
-            && (registrySigningKey.map { env.verifyPacketSignature(packet, $0) } ?? false)
-        let signedDisplayName = (isSelf || verifiedViaRegistry) ? nil : env.signedSenderDisplayName(packet, peerID)
-        guard verifiedSelf || verifiedViaRegistry || signedDisplayName != nil else {
+        // Public messages are always signed by their sender, and `senderID` is
+        // attacker-controlled.
+        guard let sender = env.verifySignedSender(packet, peerID) else {
             SecureLogger.warning("🚫 Dropping public message with missing/invalid signature for claimed sender \(peerID.id.prefix(8))…", category: .security)
             return false
         }
-
-        // Authenticity is established; prefer the registry's collision-resolved
-        // display name, then the signature-derived name.
-        guard let senderNickname = BLEPeerSenderDisplayName.resolveKnownPeer(
-            peerID: peerID,
-            localPeerID: env.localPeerID(),
-            localNickname: env.localNickname(),
-            peers: peersSnapshot,
-            allowConnectedUnverified: false
-        ) ?? signedDisplayName else {
-            SecureLogger.warning("🚫 Dropping public message from unknown peer \(peerID.id.prefix(8))…", category: .security)
-            return false
-        }
+        let senderNickname = sender.displayName
 
         if messagePolicy.shouldTrackForSync {
             env.trackPacketSeen(packet)

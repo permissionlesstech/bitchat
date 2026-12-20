@@ -511,29 +511,6 @@ extension BLEService {
         )
     }
 
-    func signedSenderDisplayName(for packet: BitchatPacket, from peerID: PeerID) -> String? {
-        guard let signature = packet.signature else {
-            return nil
-        }
-        let preimages = packet.signingPreimagesForVerification()
-
-        let candidates = identityManager.getCryptoIdentitiesByPeerIDPrefix(peerID)
-        for candidate in candidates {
-            guard let signingKey = candidate.signingPublicKey,
-                  preimages.contains(where: { noiseService.verifySignature(signature, for: $0, publicKey: signingKey) }) else {
-                continue
-            }
-
-            if let social = identityManager.getSocialIdentity(for: candidate.fingerprint) {
-                return social.localPetname ?? social.claimedNickname
-            }
-
-            return BLEPeerSenderDisplayName.anonymousNickname(for: peerID)
-        }
-
-        return nil
-    }
-
     // MARK: - Archived public messages ("heard here earlier")
 
     func purgeArchivedPublicMessages(from peerID: PeerID) {
@@ -594,7 +571,7 @@ extension BLEService {
         // Archived senders are usually long gone, so the signature-derived
         // identity is the best shot at a name; a live registry entry is
         // next; anonymous fallback matches the live path.
-        let nickname = signedSenderDisplayName(for: packet, from: senderPeerID)
+        let nickname = signedSenderVerifier.savedIdentityName(for: packet, claimedSender: senderPeerID)
             ?? BLEPeerSenderDisplayName.resolveKnownPeer(
                 peerID: senderPeerID,
                 localPeerID: myPeerID,
@@ -631,14 +608,8 @@ extension BLEService {
                 guard let self = self else { return [:] }
                 return self.peerRegistry.snapshotByID
             },
-            verifyPacketSignature: { [weak self] packet, signingPublicKey in
-                self?.noiseService.verifyPacketSignature(packet, publicKey: signingPublicKey) ?? false
-            },
-            localSigningPublicKey: { [weak self] in
-                self?.noiseService.getSigningPublicKeyData() ?? Data()
-            },
-            signedSenderDisplayName: { [weak self] packet, peerID in
-                self?.signedSenderDisplayName(for: packet, from: peerID)
+            verifySignedSender: { [weak self] packet, peerID in
+                self?.signedSenderVerifier.verify(packet, claimedSender: peerID, level: .liveKeyOrSavedIdentity)
             },
             trackPacketSeen: { [weak self] packet in
                 self?.gossipSyncManager?.onPublicPacketSeen(packet)
@@ -763,22 +734,6 @@ extension BLEService {
         )
     }
 
-    /// Verifies a packet's signature against the claimed sender's live
-    /// registry signing key or persisted identity cache.
-    func verifyKnownPeerSignature(
-        for packet: BitchatPacket,
-        peerID: PeerID,
-        peersSnapshot: [PeerID: BLEPeerInfo]? = nil
-    ) -> (verifiedViaRegistry: Bool, signedDisplayName: String?) {
-        let registrySigningKey = peersSnapshot?[peerID]?.signingPublicKey
-            ?? peerRegistry.info(for: peerID)?.signingPublicKey
-        if let registrySigningKey,
-           noiseService.verifyPacketSignature(packet, publicKey: registrySigningKey) {
-            return (true, nil)
-        }
-        return (false, signedSenderDisplayName(for: packet, from: peerID))
-    }
-
     /// Accept a leave only when the claimed sender proves possession of the
     /// signing key bound by a verified announce. The persisted identity cache
     /// keeps delayed/relayed leaves verifiable after the live registry entry
@@ -791,8 +746,11 @@ extension BLEService {
             )
             return false
         }
-        let auth = verifyKnownPeerSignature(for: packet, peerID: peerID)
-        guard auth.verifiedViaRegistry || auth.signedDisplayName != nil else {
+        guard signedSenderVerifier.verify(
+            packet,
+            claimedSender: peerID,
+            level: .liveKeyOrSavedIdentity
+        ) != nil else {
             SecureLogger.warning(
                 "🚫 Dropping leave with missing/invalid signature for claimed sender \(peerID.id.prefix(8))…",
                 category: .security

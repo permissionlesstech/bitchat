@@ -96,22 +96,9 @@ extension BLEService {
             localPeerID: { [weak self] in
                 self?.myPeerID ?? PeerID(str: "")
             },
-            localSigningPublicKey: { [weak self] in
-                self?.noiseService.getSigningPublicKeyData()
-            },
-            localNickname: { [weak self] in
-                self?.myNickname ?? ""
-            },
             now: { Date() },
-            peersSnapshot: { [weak self] in
-                guard let self = self else { return [:] }
-                return self.peerRegistry.snapshotByID
-            },
-            verifyPacketSignature: { [weak self] packet, signingPublicKey in
-                self?.noiseService.verifyPacketSignature(packet, publicKey: signingPublicKey) ?? false
-            },
-            signedSenderDisplayName: { [weak self] packet, peerID in
-                self?.signedSenderDisplayName(for: packet, from: peerID)
+            verifySignedSender: { [weak self] packet, peerID in
+                self?.signedSenderVerifier.verify(packet, claimedSender: peerID, level: .liveKeyOrSavedIdentity)
             },
             trackPacketSeen: { [weak self] packet in
                 self?.gossipSyncManager?.onPublicPacketSeen(packet)
@@ -180,21 +167,15 @@ extension BLEService {
             maxAgeSeconds: TransportConfig.pttPublicFrameMaxAgeSeconds
         ) else { return false }
 
-        let peersSnapshot = peerRegistry.snapshotByID
-        let auth = verifyKnownPeerSignature(for: packet, peerID: peerID, peersSnapshot: peersSnapshot)
-        guard auth.verifiedViaRegistry || auth.signedDisplayName != nil else {
+        guard let sender = signedSenderVerifier.verify(
+            packet,
+            claimedSender: peerID,
+            level: .liveKeyOrSavedIdentity
+        ) else {
             SecureLogger.warning("🚫 Dropping voice frame with missing/invalid signature for claimed sender \(peerID.id.prefix(8))…", category: .security)
             return false
         }
-        guard let senderNickname = BLEPeerSenderDisplayName.resolveKnownPeer(
-            peerID: peerID,
-            localPeerID: myPeerID,
-            localNickname: myNickname,
-            peers: peersSnapshot,
-            allowConnectedUnverified: false
-        ) ?? auth.signedDisplayName else {
-            return false
-        }
+        let senderNickname = sender.displayName
 
         let payload = packet.payload
         let timestamp = Date(timeIntervalSince1970: TimeInterval(packet.timestamp) / 1000)

@@ -326,6 +326,13 @@ final class BLEService: NSObject, @unchecked Sendable {
     var pendingDirectedRelays = BLEDirectedRelaySpool()
     // Debounce for 'reconnected' logs
     var reconnectLogDebouncer = BLEPeerEventDebouncer()
+    // Checks that the claimed sender of a received packet signed it
+    lazy var signedSenderVerifier = BLESignedSenderVerifier(
+        peers: peerRegistry,
+        identities: identityManager,
+        localIdentity: localIdentityState,
+        currentNoiseService: { [weak self] in self?.noiseService }
+    )
     // Announce-packet orchestration (queue hops stay in the environment closures)
     lazy var announceHandler = BLEAnnounceHandler(environment: makeAnnounceHandlerEnvironment())
     // Public-message orchestration (queue hops stay in the environment closures)
