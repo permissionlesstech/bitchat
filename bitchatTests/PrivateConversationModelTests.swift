@@ -2788,7 +2788,7 @@ struct PrivateConversationModelTests {
         let voiceVM = VoiceRecordingViewModel()
         voiceVM.sessionProvider = { session }
         let handlerID = UUID()
-        uiModel.setVoiceCapturePanicHandler({ [weak voiceVM] in voiceVM?.panicWipe() }, id: handlerID)
+        uiModel.setVoiceCaptureRecorder(voiceVM, id: handlerID)
 
         voiceVM.start(shouldShow: true, target: target, owner: "locked-mic")
         #expect(await TestHelpers.waitUntil(
@@ -2873,7 +2873,7 @@ struct PrivateConversationModelTests {
                         uiModel: uiModel,
                         target: .privateChat(harness.remoteDMNoisePeer)
                     )
-                    defer { uiModel.setVoiceCapturePanicHandler(nil, id: lockedCapture.handlerID) }
+                    defer { uiModel.setVoiceCaptureRecorder(nil, id: lockedCapture.handlerID) }
 
                     let finalizingURL = harness.tempRoot.appendingPathComponent("finalizing-persona-a.m4a")
                     try Data("persona-a-voice-note".utf8).write(to: finalizingURL)
@@ -2887,11 +2887,8 @@ struct PrivateConversationModelTests {
                     finalizingVM.now = { captureNow }
                     finalizingVM.sessionProvider = { finalizingSession }
                     let finalizingHandlerID = UUID()
-                    uiModel.setVoiceCapturePanicHandler(
-                        { [weak finalizingVM] in finalizingVM?.panicWipe() },
-                        id: finalizingHandlerID
-                    )
-                    defer { uiModel.setVoiceCapturePanicHandler(nil, id: finalizingHandlerID) }
+                    uiModel.setVoiceCaptureRecorder(finalizingVM, id: finalizingHandlerID)
+                    defer { uiModel.setVoiceCaptureRecorder(nil, id: finalizingHandlerID) }
 
                     finalizingVM.start(
                         shouldShow: true,
@@ -3030,7 +3027,7 @@ struct PrivateConversationModelTests {
                         uiModel: uiModel,
                         target: .privateChat(harness.remoteDMNoisePeer)
                     )
-                    defer { uiModel.setVoiceCapturePanicHandler(nil, id: lockedCapture.handlerID) }
+                    defer { uiModel.setVoiceCaptureRecorder(nil, id: lockedCapture.handlerID) }
 
                     #if os(iOS) && canImport(PushToTalk)
                     let pttChannel = try #require(harness.pttManager.activeChannel)

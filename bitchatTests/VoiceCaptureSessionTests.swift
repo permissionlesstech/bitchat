@@ -491,6 +491,50 @@ struct VoiceCaptureSessionTests {
         #expect(viewModel.state == .idle)
     }
 
+    @Test func abortCapturesStopsOnlyTheNamedConversation() async throws {
+        let finalizing = GatedVoiceCaptureSession()
+        let active = GatedVoiceCaptureSession()
+        var sessions = [finalizing, active]
+        let viewModel = VoiceRecordingViewModel()
+        viewModel.sessionProvider = { sessions.removeFirst() }
+        var now = Date()
+        viewModel.now = { now }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("voice-abort-\(UUID().uuidString).m4a")
+        try Data([0x01]).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let group = VoiceNoteTarget.privateChat(
+            PeerID(groupID: Data(repeating: 0x21, count: BitchatGroup.groupIDLength))
+        )
+        let alice = VoiceNoteTarget.privateChat(PeerID(str: "a1a1a1a1a1a1a1a1"))
+        var delivered = false
+
+        // The group note is long enough to send, but still finalizing.
+        viewModel.start(shouldShow: true, target: group)
+        await waitUntil { self.isRecording(viewModel.state) }
+        now = now.addingTimeInterval(2)
+        viewModel.finish { _, _ in delivered = true }
+        await waitUntil { finalizing.finishStarted }
+        viewModel.start(shouldShow: true, target: alice, owner: "mic")
+        await waitUntil { self.isRecording(viewModel.state) }
+
+        viewModel.abortCaptures(for: group)
+        #expect(finalizing.panicCancelCount == 1)
+        #expect(active.panicCancelCount == 0)
+        #expect(isRecording(viewModel.state))
+
+        finalizing.resolveFinish(with: url)
+        await waitUntil { !FileManager.default.fileExists(atPath: url.path) }
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        #expect(!delivered)
+        #expect(isRecording(viewModel.state))
+
+        viewModel.abortCaptures(for: alice)
+        #expect(active.panicCancelCount == 1)
+        #expect(viewModel.state == .idle)
+        #expect(viewModel.holdOwner == nil)
+    }
+
     @Test func holdStartTargetPreservedAcrossAsyncFinalize() async throws {
         let session = GatedVoiceCaptureSession()
         let viewModel = VoiceRecordingViewModel()
