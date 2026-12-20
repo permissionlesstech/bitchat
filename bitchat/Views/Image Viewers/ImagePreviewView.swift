@@ -57,6 +57,7 @@ extension EnvironmentValues {
 }
 
 private struct ImagePreviewHostModifier: ViewModifier {
+    @Environment(AppChromeModel.self) private var appChromeModel: AppChromeModel?
     var isPresented: Binding<Bool>?
     @State private var presentedImage: PresentedImagePreview?
 
@@ -72,6 +73,7 @@ private struct ImagePreviewHostModifier: ViewModifier {
                 )
                 #endif
                 presentedImage = PresentedImagePreview(url: url)
+                isPresented?.wrappedValue = true
             })
             .onChange(of: presentedImage != nil) { _, newValue in
                 isPresented?.wrappedValue = newValue
@@ -81,7 +83,10 @@ private struct ImagePreviewHostModifier: ViewModifier {
                     presentedImage = nil
                 }
             }
-            .onDisappear {
+            .onChange(of: appChromeModel?.panicResetToken) { _, _ in
+                if presentedImage != nil {
+                    presentedImage = nil
+                }
                 if isPresented?.wrappedValue == true {
                     isPresented?.wrappedValue = false
                 }
@@ -93,13 +98,27 @@ private struct ImagePreviewHostModifier: ViewModifier {
                 // host view.
                 #if os(iOS)
                 Color.clear
-                    .fullScreenCover(item: $presentedImage) { item in
+                    .fullScreenCover(
+                        item: $presentedImage,
+                        onDismiss: {
+                            if presentedImage == nil {
+                                isPresented?.wrappedValue = false
+                            }
+                        }
+                    ) { item in
                         ImagePreviewView(url: item.url)
                             .presentationBackground(.clear)
                     }
                 #else
                 Color.clear
-                    .sheet(item: $presentedImage) { item in
+                    .sheet(
+                        item: $presentedImage,
+                        onDismiss: {
+                            if presentedImage == nil {
+                                isPresented?.wrappedValue = false
+                            }
+                        }
+                    ) { item in
                         ImagePreviewView(url: item.url)
                     }
                 #endif
@@ -197,6 +216,31 @@ enum ImagePreviewZoomPolicy {
         let progress = min(1.0, dragHeight / 300.0)
         return 1.0 - (progress * 0.14)
     }
+
+    static func isActiveDismissDrag(translation: CGSize) -> Bool {
+        translation.height > 0 && translation.height.isFinite && translation.width.isFinite
+    }
+
+    static func activeDismissOffset(for translation: CGSize) -> CGSize {
+        guard isActiveDismissDrag(translation: translation) else { return .zero }
+        return CGSize(
+            width: translation.width * 0.35,
+            height: translation.height
+        )
+    }
+
+    static func isSameFile(_ destination: URL, as source: URL) -> Bool {
+        let canonicalDestination = destination.resolvingSymlinksInPath().standardizedFileURL
+        let canonicalSource = source.resolvingSymlinksInPath().standardizedFileURL
+        if canonicalDestination == canonicalSource {
+            return true
+        }
+        if let destID = try? destination.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier,
+           let srcID = try? source.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier {
+            return destID.isEqual(srcID)
+        }
+        return false
+    }
 }
 
 /// Validates that a preview URL points to an existing, readable regular file
@@ -232,6 +276,7 @@ struct ImagePreviewView: View {
     #endif
     @State private var isExportableFile: Bool
     @State private var loadFailed = false
+    @State private var loadGeneration: Int = 0
     @State private var isChromeVisible = true
     @State private var lastZoomScale: CGFloat = ImagePreviewZoomPolicy.minScale
     @State private var lastPanOffset: CGSize = .zero
@@ -274,10 +319,7 @@ struct ImagePreviewView: View {
 
     private var effectiveDismissOffset: CGSize {
         guard isDismissDragActive, !isPinchActive else { return .zero }
-        return CGSize(
-            width: activeDismissTranslation.width * 0.35,
-            height: max(0, activeDismissTranslation.height)
-        )
+        return ImagePreviewZoomPolicy.activeDismissOffset(for: activeDismissTranslation)
     }
 
     private var backdropOpacity: Double {
@@ -408,15 +450,13 @@ struct ImagePreviewView: View {
                         .updating($isDismissDragActive) { value, state, _ in
                             #if os(iOS)
                             guard !isPinchActive, lastZoomScale <= ImagePreviewZoomPolicy.zoomedThreshold else { return }
-                            if state || (value.translation.height > 0 && abs(value.translation.height) >= abs(value.translation.width) * 0.8) {
-                                state = true
-                            }
+                            state = ImagePreviewZoomPolicy.isActiveDismissDrag(translation: value.translation)
                             #endif
                         }
                         .updating($activeDismissTranslation) { value, state, _ in
                             #if os(iOS)
                             guard !isPinchActive, lastZoomScale <= ImagePreviewZoomPolicy.zoomedThreshold else { return }
-                            if value.translation.height > 0 && abs(value.translation.height) >= abs(value.translation.width) * 0.8 || state != .zero {
+                            if ImagePreviewZoomPolicy.isActiveDismissDrag(translation: value.translation) {
                                 state = value.translation
                             }
                             #endif
@@ -436,12 +476,10 @@ struct ImagePreviewView: View {
                                 )
                             } else {
                                 #if os(iOS)
-                                if value.translation.height > 0,
-                                   abs(value.translation.height) >= abs(value.translation.width) * 0.8,
-                                   ImagePreviewZoomPolicy.shouldDismiss(
-                                       translation: value.translation,
-                                       predictedEndTranslation: value.predictedEndTranslation
-                                   ) {
+                                if ImagePreviewZoomPolicy.shouldDismiss(
+                                    translation: value.translation,
+                                    predictedEndTranslation: value.predictedEndTranslation
+                                ) {
                                     dismiss()
                                 }
                                 #endif
@@ -468,6 +506,9 @@ struct ImagePreviewView: View {
         .frame(minWidth: 520, idealWidth: 760, minHeight: 420, idealHeight: 580)
         #endif
         .onAppear(perform: loadImage)
+        .onChange(of: url) { _, _ in
+            loadImage()
+        }
         #if os(iOS)
         .sheet(isPresented: $showExporter) {
             FileExportWrapper(url: url) {
@@ -656,16 +697,36 @@ struct ImagePreviewView: View {
         lastPanOffset = .zero
     }
 
+    static func resolvedReloadState(
+        decodedFullScreenImage: ImageDownsampler.PlatformImage?
+    ) -> (image: ImageDownsampler.PlatformImage?, loadFailed: Bool) {
+        if let decodedFullScreenImage {
+            return (decodedFullScreenImage, false)
+        }
+        return (nil, true)
+    }
+
     private func loadImage() {
+        loadGeneration &+= 1
+        let expectedGeneration = loadGeneration
         let imageURL = url
         isExportableFile = ImagePreviewExportPolicy.isExportableFile(at: imageURL)
         if let cached = ImageDownsampler.cachedImage(
             for: imageURL,
-            maxPixelSize: ImageDownsampler.fullScreenMaxPixelSize
+            maxPixelSizes: [
+                ImageDownsampler.fullScreenMaxPixelSize,
+                ImageDownsampler.inlineMaxPixelSize,
+                ImageDownsampler.contactThumbnailMaxPixelSize
+            ]
         ) {
-            self.platformImage = cached
+            self.platformImage = cached.image
             self.loadFailed = false
-            return
+            if cached.maxPixelSize >= ImageDownsampler.fullScreenMaxPixelSize {
+                return
+            }
+        } else {
+            self.platformImage = nil
+            self.loadFailed = false
         }
         DispatchQueue.global(qos: .userInitiated).async {
             let image = ImageDownsampler.loadDownsampledImage(
@@ -674,13 +735,11 @@ struct ImagePreviewView: View {
             )
             let fileExportable = ImagePreviewExportPolicy.isExportableFile(at: imageURL)
             DispatchQueue.main.async {
+                guard self.loadGeneration == expectedGeneration else { return }
                 self.isExportableFile = fileExportable
-                if let image {
-                    self.platformImage = image
-                    self.loadFailed = false
-                } else if self.platformImage == nil {
-                    self.loadFailed = true
-                }
+                let resolved = Self.resolvedReloadState(decodedFullScreenImage: image)
+                self.platformImage = resolved.image
+                self.loadFailed = resolved.loadFailed
             }
         }
     }
@@ -705,7 +764,7 @@ struct ImagePreviewView: View {
                     SecureLogger.warning("Skipping image export because backing file disappeared before copy", category: .media)
                     return
                 }
-                guard destination.standardizedFileURL != url.standardizedFileURL else {
+                guard !ImagePreviewZoomPolicy.isSameFile(destination, as: url) else {
                     return
                 }
                 do {
