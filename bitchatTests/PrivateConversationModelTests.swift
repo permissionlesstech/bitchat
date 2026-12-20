@@ -2517,8 +2517,8 @@ struct PrivateConversationModelTests {
             }
         )
 
-        let pendingClearCount = RestoreCounterBox()
-        let deliveredClearCount = RestoreCounterBox()
+        let pendingClearCount = ObservationCounter()
+        let deliveredClearCount = ObservationCounter()
         let postGen = NotificationPostGeneration()
         let nearbyGen = NotificationPostGeneration()
         var notifDeps = NotificationService.Dependencies.noop
@@ -2541,7 +2541,7 @@ struct PrivateConversationModelTests {
         try Data("remote-blossom-voice".utf8).write(to: blossomSourceURL, options: .atomic)
         try Data("ble-reconnect-voice".utf8).write(to: bleSourceURL, options: .atomic)
 
-        let blossomHarness = RestoreBlossomUploadHarness(failOnCancel: failBlossomOnCancel)
+        let blossomHarness = SuspendedBlossomUploadHarness(failOnCancel: failBlossomOnCancel)
         let blossomService = blossomHarness.makeService(defaults: storage)
 
         let remoteNoiseKey = TestHelpers.generateRandomData(length: 32)
@@ -2805,7 +2805,7 @@ struct PrivateConversationModelTests {
         on pttManager: SystemPTTChannelManager,
         uiModel: ConversationUIModel,
         channel: SystemPTTChannelInfo,
-        endedCounter: RestoreCounterBox? = nil
+        endedCounter: ObservationCounter? = nil
     ) async -> (vm: VoiceRecordingViewModel, session: RestoreVoiceCaptureSession) {
         let session = RestoreVoiceCaptureSession()
         let voiceVM = VoiceRecordingViewModel()
@@ -2841,7 +2841,7 @@ struct PrivateConversationModelTests {
         try await SharedStateTestGate.shared.withExclusiveAccess {
             try await withIsolatedRestoreStandardPrefs {
                 let harness = try makeRestoreCrossPersonaHarness(failBlossomOnCancel: false)
-                let mutedNotificationCount = RestoreCounterBox()
+                let mutedNotificationCount = ObservationCounter()
                 let mutedObserver = NotificationCenter.default.addObserver(
                     forName: InboxMutedChats.didChangeNotification,
                     object: nil,
@@ -2913,7 +2913,7 @@ struct PrivateConversationModelTests {
 
                     #if os(iOS) && canImport(PushToTalk)
                     let pttChannel = try #require(harness.pttManager.activeChannel)
-                    let systemTransmitEndedCount = RestoreCounterBox()
+                    let systemTransmitEndedCount = ObservationCounter()
                     let pttCapture = await seedSystemPTTRestoreCapture(
                         on: harness.pttManager,
                         uiModel: uiModel,
@@ -2965,8 +2965,10 @@ struct PrivateConversationModelTests {
 
                     // Resuming the suspended Blossom upload or authenticating the BLE peer must not transmit under Persona B.
                     harness.blossomHarness.resumeNext(urlString: "https://nostr.download/persona-a-secret.bin")
-                    await Task.yield()
-                    await Task.yield()
+                    try #require(await TestHelpers.waitUntil(
+                        { harness.vm.mediaTransferCoordinator.activeAsyncTransferTaskCount == 0 },
+                        timeout: TestConstants.longTimeout
+                    ))
                     #expect(harness.conversations.conversationsByID.isEmpty)
                     #expect(mockTransport.sentPrivateMessages.isEmpty)
                     #expect(harness.sentNostrEvents.get().isEmpty)
@@ -3187,8 +3189,10 @@ struct PrivateConversationModelTests {
                     harness.model.reloadIdentityAfterRestore(previousNostrIdentity: previous)
 
                     harness.blossomHarness.resumeNext(urlString: "https://nostr.download/noise-swap-cancelled.bin")
-                    await Task.yield()
-                    await Task.yield()
+                    try #require(await TestHelpers.waitUntil(
+                        { harness.vm.mediaTransferCoordinator.activeAsyncTransferTaskCount == 0 },
+                        timeout: TestConstants.longTimeout
+                    ))
 
                     #expect(harness.vm.mediaTransferCoordinator.activeRemoteUploadCount == 0)
                     #expect(harness.blossomHarness.cancelledCount == 1)
@@ -3225,7 +3229,7 @@ private struct RestoreCrossPersonaHarness {
     let pushService: PushWakeupService
     let vm: ChatViewModel
     let model: PrivateConversationModel
-    let blossomHarness: RestoreBlossomUploadHarness
+    let blossomHarness: SuspendedBlossomUploadHarness
     let blossomCacheDir: URL
     let tempRoot: URL
     let blossomSourceURL: URL
@@ -3235,8 +3239,8 @@ private struct RestoreCrossPersonaHarness {
     let remoteDMNoisePeer: PeerID
     let remotePeerNostr: NostrIdentity
     let sentNostrEvents: RestoreValueBox<[NostrEvent]>
-    let pendingClearCount: RestoreCounterBox
-    let deliveredClearCount: RestoreCounterBox
+    let pendingClearCount: ObservationCounter
+    let deliveredClearCount: ObservationCounter
     let postGen: NotificationPostGeneration
     let nearbyGen: NotificationPostGeneration
     let syncedPayloads: RestoreValueBox<[PushWakeupService.ExtensionBridgeSyncPayload]>
@@ -3254,19 +3258,6 @@ private struct RestoreCrossPersonaHarness {
     }
 }
 
-private final class RestoreCounterBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var count = 0
-
-    var value: Int {
-        lock.withLock { count }
-    }
-
-    func increment() {
-        lock.withLock { count += 1 }
-    }
-}
-
 private final class RestoreValueBox<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private var storage: Value
@@ -3281,75 +3272,6 @@ private final class RestoreValueBox<Value>: @unchecked Sendable {
 
     func mutate(_ transform: (inout Value) -> Void) {
         lock.withLock { transform(&storage) }
-    }
-}
-
-private final class RestoreBlossomUploadHarness: @unchecked Sendable {
-    typealias Continuation = CheckedContinuation<(Data, Int), Error>
-    private let lock = NSLock()
-    private let failOnCancel: Bool
-    private var entries: [(id: UUID, continuation: Continuation)] = []
-    private var started = 0
-    private var cancelled = 0
-
-    init(failOnCancel: Bool = true) {
-        self.failOnCancel = failOnCancel
-    }
-
-    var startedCount: Int {
-        lock.withLock { started }
-    }
-
-    var cancelledCount: Int {
-        lock.withLock { cancelled }
-    }
-
-    func performRequest() async throws -> (Data, Int) {
-        let id = UUID()
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                lock.lock()
-                started += 1
-                entries.append((id: id, continuation: continuation))
-                lock.unlock()
-            }
-        } onCancel: {
-            self.lock.lock()
-            self.cancelled += 1
-            if self.failOnCancel,
-               let index = self.entries.firstIndex(where: { $0.id == id }) {
-                let entry = self.entries.remove(at: index)
-                self.lock.unlock()
-                entry.continuation.resume(throwing: CancellationError())
-            } else {
-                self.lock.unlock()
-            }
-        }
-    }
-
-    func resumeNext(urlString: String) {
-        lock.lock()
-        guard !entries.isEmpty else {
-            lock.unlock()
-            return
-        }
-        let entry = entries.removeFirst()
-        lock.unlock()
-        let json = "{\"url\":\"\(urlString)\"}"
-        entry.continuation.resume(returning: (Data(json.utf8), 200))
-    }
-
-    @MainActor
-    func makeService(defaults: UserDefaults) -> BlossomMediaService {
-        BlossomMediaService(
-            defaults: defaults,
-            dependencies: BlossomMediaDependencies(
-                awaitTorReady: { true },
-                isNetworkActivationAllowed: { true },
-                performRequest: { _, _ in try await self.performRequest() },
-                now: { Date() }
-            )
-        )
     }
 }
 
