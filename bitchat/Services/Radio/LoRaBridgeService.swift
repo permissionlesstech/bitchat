@@ -740,10 +740,12 @@ final class LoRaBridgeService: ObservableObject {
     /// Injectable drain scheduler for deterministic tests.
     var scheduleDrain: (@MainActor (_ delay: TimeInterval, _ action: @escaping @MainActor @Sendable () -> Void) -> Void)?
 
-    /// Advertise `.loraBridge` on BLE mesh only when enabled AND an external
-    /// LoRa radio is actively connected.
+    /// Advertise `.loraBridge` on BLE mesh only when enabled, Stealth Mode is
+    /// off, AND an external LoRa radio is actively connected.
     var shouldAdvertiseCapability: Bool {
-        isEnabled && connectionState.isConnected
+        isEnabled
+            && connectionState.isConnected
+            && PrivacyModeSettings.currentMode(in: userDefaults) != .stealth
     }
 
     /// Pure read-only airtime utilization fraction in `[0, 1]`. Safe to read
@@ -789,14 +791,30 @@ final class LoRaBridgeService: ObservableObject {
     // MARK: - Controls
 
     func setEnabled(_ enabled: Bool) {
+        let effective = enabled && PrivacyModeSettings.currentMode(in: userDefaults) != .stealth
         TriBandRadioSettings.setLoRaBridgeEnabled(enabled, in: userDefaults)
-        if isEnabled != enabled {
-            isEnabled = enabled
+        if isEnabled != effective {
+            isEnabled = effective
         }
-        if !enabled {
+        if !effective {
             disconnectRadio()
             clearQueues()
         } else {
+            pruneAirtimeWindow()
+        }
+        onAvailabilityChanged?(shouldAdvertiseCapability)
+    }
+
+    func refreshForPrivacyMode() {
+        let effective = TriBandRadioSettings.isLoRaBridgeEnabled(in: userDefaults)
+        if !effective {
+            if isEnabled {
+                isEnabled = false
+            }
+            disconnectRadio()
+            clearQueues()
+        } else if !isEnabled {
+            isEnabled = true
             pruneAirtimeWindow()
         }
         onAvailabilityChanged?(shouldAdvertiseCapability)
@@ -974,7 +992,17 @@ final class LoRaBridgeService: ObservableObject {
         onInboundMeshPacket?(packet)
     }
 
-    // MARK: - Panic Wipe
+    // MARK: - Identity Replacement & Panic Wipe
+
+    /// Clears queued frames, reassembly buffers, and packet-ID history from a
+    /// replaced local identity without altering the user's radio preference.
+    func resetForIdentityChange() {
+        clearQueues()
+        seenPacketIDs.removeAll(keepingCapacity: false)
+        seenPacketIDSet.removeAll(keepingCapacity: false)
+        packetsBridgedOutbound = 0
+        packetsBridgedInbound = 0
+    }
 
     func resetForPanic() {
         drainTask?.cancel()

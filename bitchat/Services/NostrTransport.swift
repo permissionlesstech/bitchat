@@ -30,6 +30,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
         /// Paces outbound acks. Defaults to an isolated pacer so tests don't
         /// serialize behind each other; `live` passes the process-wide one.
         let ackPacer: AckPacer
+        /// Tracks per-pubkey wire modes. Defaults to an isolated store so tests
+        /// don't race on `.shared`; `live` passes the process-wide one.
         let peerInteropStore: NostrPeerInteropStore
 
         init(
@@ -44,7 +46,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
             scheduleAfter: @escaping @Sendable (TimeInterval, @escaping @Sendable () -> Void) -> Void,
             relayConnectivity: @escaping @MainActor () -> AnyPublisher<Bool, Never>,
             ackPacer: AckPacer? = nil,
-            peerInteropStore: NostrPeerInteropStore = .shared,
+            peerInteropStore: NostrPeerInteropStore = NostrPeerInteropStore(),
             sendEventIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext) -> Void)? = nil,
             sendEventImmediatelyIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext, @escaping @MainActor (Bool) -> Void) -> Void)? = nil,
             geohashForIdentity: (@MainActor (NostrIdentity) -> String?)? = nil
@@ -111,6 +113,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 },
                 relayConnectivity: { NostrRelayManager.shared.$isDMRelayConnected.eraseToAnyPublisher() },
                 ackPacer: NostrTransport.sharedAckPacer,
+                peerInteropStore: .shared,
                 sendEventIsolated: { event, context in
                     NostrRelayManager.shared.sendEvent(event, isolationContext: context)
                 },
@@ -148,7 +151,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
     private var storedSenderPeerID = PeerID(str: "")
     /// Preserves the original kind-14 rumor `created_at` per outgoing NIP-17
     /// `messageID` across retries so recipients deduplicate retries as the same rumor ID.
-    private var nip17RumorCreatedAtByKey: [String: Date] = [:]
+    private var nip17RumorCreatedAtByKey = BoundedCache<String, Date>(capacity: 256)
     private var nip17RumorCacheGeneration: UInt64 = 0
     private var _senderPeerIDProvider: (@Sendable () -> PeerID)?
     var senderPeerIDProvider: (@Sendable () -> PeerID)? {
@@ -174,21 +177,18 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 nip17RumorCreatedAtByKey.removeAll(keepingCapacity: false)
                 nip17RumorCacheGeneration = expectedGeneration
             }
-            if let cached = nip17RumorCreatedAtByKey[rumorKey] {
+            if let cached = nip17RumorCreatedAtByKey.value(for: rumorKey) {
                 return cached
             }
             let now = Date()
-            if nip17RumorCreatedAtByKey.count >= 256 {
-                nip17RumorCreatedAtByKey.removeAll(keepingCapacity: true)
-            }
-            nip17RumorCreatedAtByKey[rumorKey] = now
+            nip17RumorCreatedAtByKey.set(rumorKey, value: now, refreshOrder: false)
             return now
         }
     }
 
     private func clearNIP17RumorCreatedAt(for rumorKey: String) {
         stateLock.withLock {
-            _ = nip17RumorCreatedAtByKey.removeValue(forKey: rumorKey)
+            _ = nip17RumorCreatedAtByKey.remove(rumorKey)
         }
     }
 
@@ -414,10 +414,11 @@ final class NostrTransport: Transport, @unchecked Sendable {
     /// Invoked on the main actor when a 1:1 Nostr DM send settles with NIP-01
     /// `OK` confirmation (`accepted == true`) or failure/offline drop (`false`).
     var onPrivateMessageSendResult: (@MainActor (_ messageID: String, _ peerID: PeerID, _ accepted: Bool) -> Void)?
-    /// Hook enabled when multi-device linking has at least one linked device;
+    /// Hook enabled when multi-device linking has at least one linked device
+    /// and the destination conversation permits persistent multi-device sync;
     /// publishes a standard NIP-17 self-copy to our own pubkey so Mac ↔ iPhone
     /// timelines stay synchronized over Nostr.
-    var shouldPublishMultiDeviceSelfCopies: (@MainActor () -> Bool)?
+    var shouldPublishMultiDeviceSelfCopies: (@MainActor (PeerID) -> Bool)?
     private let queue = DispatchQueue(label: "nostr.transport.state", attributes: .concurrent)
 
     @MainActor
@@ -645,6 +646,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
                     content: content,
                     messageID: messageID,
                     timestamp: timestamp,
+                    peerID: peerID,
                     recipientHex: recipientHex,
                     senderIdentity: senderIdentity,
                     expectedGeneration: generation
@@ -677,6 +679,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
                     self?.sendMultiDeviceSelfCopyIfLinked(
                         content: content,
                         messageID: messageID,
+                        peerID: peerID,
                         peerRecipientHex: recipientHex,
                         senderIdentity: senderIdentity,
                         peerWireMode: wireMode ?? .bitchatLegacyV2,
@@ -727,7 +730,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
         to peerID: PeerID,
         isFavorite: Bool,
         recipientNpubOverride: String?,
-        expectedSenderPubkeyHex: String? = nil
+        expectedSenderPubkeyHex: String? = nil,
+        customFavoritePayload: String? = nil
     ) {
         let generation = dependencies.ackPacer.fastGeneration()
         // Snapshot the recipient npub synchronously BEFORE any caller removes
@@ -756,7 +760,12 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 SecureLogger.warning("NostrTransport: dropping favorite notification after identity change", category: .nostr)
                 return
             }
-            let content = isFavorite ? "[FAVORITED]:\(senderIdentity.npub)" : "[UNFAVORITED]:\(senderIdentity.npub)"
+            let content: String
+            if isFavorite, let customFavoritePayload, !customFavoritePayload.isEmpty {
+                content = customFavoritePayload
+            } else {
+                content = isFavorite ? "[FAVORITED]:\(senderIdentity.npub)" : "[UNFAVORITED]:\(senderIdentity.npub)"
+            }
             SecureLogger.debug("NostrTransport: preparing FAVORITE(\(isFavorite)) to \(recipientNpub.prefix(16))…", category: .nostr)
             guard let embedded = NostrEmbeddedBitChat.encodePMForNostr(content: content, messageID: UUID().uuidString, recipientPeerID: peerID, senderPeerID: senderPeerID) else {
                 SecureLogger.error("NostrTransport: failed to embed favorite notification", category: .nostr)
@@ -1122,12 +1131,13 @@ extension NostrTransport {
 
     /// Sends a standard NIP-17 / NIP-44 v2 plaintext DM to an interoperable
     /// Nostr client (Damus, Amethyst, Primal, etc.) and also dispatches a
-    /// NIP-17 self-copy when linked devices are present.
+    /// NIP-17 self-copy when multi-device sync is permitted for the chat.
     @MainActor
     private func sendNIP17PlaintextConfirmed(
         content: String,
         messageID: String,
         timestamp: Date?,
+        peerID: PeerID,
         recipientHex: String,
         senderIdentity: NostrIdentity,
         expectedGeneration: UInt64,
@@ -1165,6 +1175,7 @@ extension NostrTransport {
                         self?.sendMultiDeviceSelfCopyIfLinked(
                             content: content,
                             messageID: messageID,
+                            peerID: peerID,
                             peerRecipientHex: recipientHex,
                             senderIdentity: senderIdentity,
                             peerWireMode: .standardNIP17Plaintext,
@@ -1181,16 +1192,17 @@ extension NostrTransport {
     private func sendMultiDeviceSelfCopyIfLinked(
         content: String,
         messageID: String,
+        peerID: PeerID,
         peerRecipientHex: String,
         senderIdentity: NostrIdentity,
         peerWireMode: NostrPeerWireMode,
         rumorCreatedAt: Date,
         expectedGeneration: UInt64
     ) {
-        guard shouldPublishMultiDeviceSelfCopies?() == true else { return }
+        guard shouldPublishMultiDeviceSelfCopies?(peerID) == true else { return }
         let dependencies = self.dependencies
         let keyCacheGeneration = NostrProtocol.currentSharedKeyCacheGeneration()
-        Task.detached(priority: .utility) {
+        Task.detached(priority: .utility) { [weak self] in
             guard let selfCopy = try? NostrProtocol.createNIP17SelfCopy(
                 content: content,
                 peerRecipientPubkey: peerRecipientHex,
@@ -1200,8 +1212,12 @@ extension NostrTransport {
                 rumorCreatedAt: rumorCreatedAt,
                 sharedKeyCacheGeneration: keyCacheGeneration
             ) else { return }
-            await MainActor.run {
-                guard dependencies.ackPacer.fastGeneration() == expectedGeneration else { return }
+            await MainActor.run { [weak self] in
+                // Re-check policy after off-main sealing in case privacy mode or
+                // disappearing timer tightened while the gift wrap was built.
+                guard let self,
+                      dependencies.ackPacer.fastGeneration() == expectedGeneration,
+                      self.shouldPublishMultiDeviceSelfCopies?(peerID) == true else { return }
                 dependencies.registerPendingGiftWrap(selfCopy.id)
                 dependencies.dispatchEvent(selfCopy, isolationContext: .nostrDM)
             }

@@ -26,11 +26,6 @@ extension ChatViewModel {
     }
 
     @MainActor
-    func handleGiftWrap(_ giftWrap: NostrEvent, id: NostrIdentity) {
-        nostrCoordinator.inbound.handleGiftWrap(giftWrap, id: id)
-    }
-
-    @MainActor
     func sendGeohash(context: GeoOutgoingContext) {
         nostrCoordinator.subscriptions.sendGeohash(context: context)
     }
@@ -66,17 +61,13 @@ extension ChatViewModel {
     }
 
     @MainActor
-    func sendFavoriteNotificationViaNostr(noisePublicKey: Data, isFavorite: Bool) {
-        nostrCoordinator.sendFavoriteNotificationViaNostr(noisePublicKey: noisePublicKey, isFavorite: isFavorite)
-    }
-
-    @MainActor
     func nostrPubkeyForDisplayName(_ name: String) -> String? {
         nostrCoordinator.nostrPubkeyForDisplayName(name)
     }
 
     @MainActor
     func geohashBlockListDidChange() {
+        privateConversationCoordinator.pruneBlockedPendingGeohashDMs()
         participantTracker.refresh()
     }
 

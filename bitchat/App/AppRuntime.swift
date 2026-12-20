@@ -71,14 +71,13 @@ final class AppRuntime {
             if PrivacyModeSettings.currentMode(in: userDefaults) == .stealth {
                 NotificationService.shared.clearNearbyNotificationsForStealth()
             }
-            ChatViewModelBootstrapper.deleteRetiredMeshSightingsData(from: .standard)
+            ChatViewModelBootstrapper.deleteRetiredUserDefaults(from: .standard)
         }
-        if Self.shouldManageEncryptedMediaCacheForCurrentRuntime(),
-           !PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) {
-            BlossomMediaService.clearEncryptedRemoteMediaCache()
-            if !TestEnvironment.isRunningTests {
-                BLEIncomingFileStore.shared.purgeManagedMediaForPrivacyMode()
+        if !PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) {
+            if Self.shouldManageEncryptedMediaCacheForCurrentRuntime() {
+                BlossomMediaService.clearEncryptedRemoteMediaCache()
             }
+            BLEIncomingFileStore.activeForLifecycle?.clearAllMedia()
         }
         let dependencies = dependencies ?? .live()
         self.dependencies = dependencies
@@ -160,7 +159,8 @@ final class AppRuntime {
             chatViewModel: self.chatViewModel,
             conversations: conversations,
             locationChannelsModel: self.locationChannelsModel,
-            peerIdentityStore: peerIdentityStore
+            peerIdentityStore: peerIdentityStore,
+            hasLinkedDevicesProvider: dependencies.hasLinkedDevices
         )
         self.verificationModel = VerificationModel(
             chatViewModel: self.chatViewModel,
@@ -239,6 +239,9 @@ final class AppRuntime {
                 addCrewInviteFavorite: dependencies.addCrewInviteFavorite
             )
         )
+        appChromeModel.acceptCrewInvite = { [weak routes = self.routes] crewInvite in
+            routes?.acceptCrewInvite(crewInvite)
+        }
         bindRuntimeObservers()
         dependencies.attachNotificationDelegate(self)
         dependencies.registerNotificationCategories()
@@ -282,8 +285,8 @@ final class AppRuntime {
         #endif
     }
 
-    func handleOpenURL(_ url: URL) {
-        routes.handleOpenURL(url)
+    func handleOpenURL(_ url: URL, inviteSceneID: UUID? = nil) {
+        routes.handleOpenURL(url, inviteSceneID: inviteSceneID)
     }
 
     func handleNotificationResponse(
@@ -292,11 +295,53 @@ final class AppRuntime {
         userInfo: [AnyHashable: Any],
         isRemote: Bool = false
     ) {
+        handleSettledNotificationResponse(
+            identifier: identifier,
+            actionIdentifier: actionIdentifier,
+            payload: NotificationPayload(userInfo: userInfo),
+            isRemote: isRemote
+        )
+    }
+
+    func handleNotificationResponse(
+        identifier: String,
+        actionIdentifier: String = UNNotificationDefaultActionIdentifier,
+        payload: NotificationPayload,
+        isRemote: Bool = false
+    ) async {
+        guard chatViewModel.networkActivationAllowed else { return }
+        if actionIdentifier != NotificationService.waveActionID,
+           (payload.isWakeup || payload.handoffID != nil),
+           !chatViewModel.backgroundWakeStoresAreReady {
+            // Cold-launched push taps can run before persisted Noise/Nostr
+            // bindings settle; wait so `accountDMConversationKey` opens the
+            // canonical 64-hex Noise thread instead of a split `nostr_` alias.
+            let ready = await chatViewModel.waitForBackgroundWakeStoresReady(
+                timeoutSeconds: dependencies.pushHandoffStoreWaitTimeout()
+            )
+            // A handoff is one-shot. Leave it on disk if startup used up the
+            // wait budget; a later foreground drain or tap can retry safely.
+            guard ready, !Task.isCancelled else { return }
+        }
+        handleSettledNotificationResponse(
+            identifier: identifier,
+            actionIdentifier: actionIdentifier,
+            payload: payload,
+            isRemote: isRemote
+        )
+    }
+
+    private func handleSettledNotificationResponse(
+        identifier: String,
+        actionIdentifier: String,
+        payload: NotificationPayload,
+        isRemote: Bool
+    ) {
         guard chatViewModel.networkActivationAllowed,
               let route = NotificationResponseRoute(
                   identifier: identifier,
                   actionIdentifier: actionIdentifier,
-                  userInfo: userInfo,
+                  payload: payload,
                   isRemote: isRemote
               ) else { return }
         routes.handle(route)
@@ -309,6 +354,13 @@ final class AppRuntime {
         routes.presentationOptions(forNotificationIdentifier: identifier, userInfo: userInfo)
     }
 
+    func presentationOptions(
+        forNotificationIdentifier identifier: String,
+        payload: NotificationPayload
+    ) async -> UNNotificationPresentationOptions {
+        routes.presentationOptions(forNotificationIdentifier: identifier, payload: payload)
+    }
+
     func handleDidBecomeActiveNotification() {
         if !dependencies.isApplicationBackgrounded() && (didEnterBackground || !chatViewModel.isAppActive) {
             restoreForegroundFromBackground(includeActiveNotifications: false)
@@ -319,10 +371,7 @@ final class AppRuntime {
         routes.clearSuppressedExtensionNotifications()
         flushDeferredBackgroundGeoWorkIfNeeded()
         routes.checkForSharedContent()
-        let hasLinked = dependencies.hasLinkedDevices
-        chatViewModel.messageRouter.nostrTransport?.shouldPublishMultiDeviceSelfCopies = {
-            hasLinked()
-        }
+        chatViewModel.installMultiDeviceSelfCopyPolicy(hasLinkedDevices: dependencies.hasLinkedDevices)
         let syncCashu = dependencies.syncPendingCashuWithMints
         let refreshPush = dependencies.refreshPushRegistrationIfNeeded
         Task { await syncCashu() }
@@ -657,8 +706,10 @@ final class AppRuntime {
             backgroundWakeOwnsTorForeground = false
             hasRebuiltTorSessionForBackgroundWake = false
             chatViewModel.flushPersistedPrivateHistorySynchronously()
+            let shouldPersistPrivateHistory =
+                PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults)
             if Self.shouldManageEncryptedMediaCacheForCurrentRuntime() {
-                if !PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) {
+                if !shouldPersistPrivateHistory {
                     BlossomMediaService.clearEncryptedRemoteMediaCache()
                     if !TestEnvironment.isRunningTests {
                         BLEIncomingFileStore.shared.purgeManagedMediaForPrivacyMode()
@@ -666,6 +717,9 @@ final class AppRuntime {
                 } else {
                     chatViewModel.cleanupUnpersistedEphemeralBLEMedia()
                 }
+            }
+            if shouldPersistPrivateHistory {
+                BLEIncomingFileStore.activeForLifecycle?.flushPersistedReceiptsIfNeeded()
             }
             chatViewModel.setAppActive(false)
             dependencies.setTorAppForeground(false)
@@ -730,8 +784,10 @@ final class AppRuntime {
     func applicationWillTerminate() {
         cancelForegroundTorReconnectTask()
         chatViewModel.flushPersistedPrivateHistorySynchronously()
+        let shouldPersistPrivateHistory =
+            PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults)
         if Self.shouldManageEncryptedMediaCacheForCurrentRuntime() {
-            if !PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults) {
+            if !shouldPersistPrivateHistory {
                 BlossomMediaService.clearEncryptedRemoteMediaCache()
                 if !TestEnvironment.isRunningTests {
                     BLEIncomingFileStore.shared.purgeManagedMediaForPrivacyMode()
@@ -742,6 +798,19 @@ final class AppRuntime {
             }
         }
         chatViewModel.applicationWillTerminate()
+        if let localMediaStore = BLEIncomingFileStore.activeForLifecycle {
+            if !shouldPersistPrivateHistory {
+                (chatViewModel.meshService as? PanicResettingTransport)?
+                    .suspendForPanicReset()
+                chatViewModel.mediaTransferCoordinator.resetForPanic()
+                chatViewModel.liveVoiceCoordinator.cancelActiveBurstsForMediaWipe()
+                chatViewModel.prepareForLocalMediaWipe()
+                VoiceNotePlaybackCoordinator.shared.stopAllForPanic()
+                localMediaStore.clearAllMedia()
+            } else {
+                localMediaStore.flushPersistedReceiptsIfNeeded()
+            }
+        }
     }
 }
 
