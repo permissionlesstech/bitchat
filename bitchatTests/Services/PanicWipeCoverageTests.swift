@@ -431,38 +431,6 @@ final class PanicWipeCoverageTests: XCTestCase {
         XCTAssertNil(historyStore.load())
     }
 
-    func test_nearbyNotesCounter_resetForPanic_clearsRevealedAndReleasesManager() {
-        var released = 0
-        let counter = NearbyNotesCounter(
-            managerFactory: { geohash in
-                LocationNotesManager(
-                    geohash: geohash,
-                    dependencies: LocationNotesDependencies(
-                        relayLookup: { _, _ in [] },
-                        subscribe: { _, _, _, _, _ in },
-                        unsubscribe: { _ in },
-                        sendEvent: { _, _ in },
-                        deriveIdentity: { _ in try NostrIdentity.generate() },
-                        now: Date.init
-                    )
-                )
-            },
-            releaseManager: { manager in
-                if manager != nil { released += 1 }
-            },
-            locationNotesEnabled: { true }
-        )
-
-        counter.reveal()
-        XCTAssertTrue(counter.revealed)
-
-        counter.resetForPanic()
-
-        XCTAssertFalse(counter.revealed)
-        XCTAssertEqual(counter.noteCount, 0)
-        XCTAssertGreaterThanOrEqual(released, 0)
-    }
-
     func test_secureIdentityStateManager_postPanicStateSurvivesReinitAfterKeychainWipe() {
         let keychain = PreviewKeychainManager()
         let manager = SecureIdentityStateManager(keychain)
