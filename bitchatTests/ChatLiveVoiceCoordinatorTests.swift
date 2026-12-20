@@ -942,7 +942,12 @@ struct ChatLiveVoiceCoordinatorTests {
         _ = try store.incomingDirectory(subdirectory: "voicenotes/incoming")
 
         let context = MockChatLiveVoiceContext()
-        let coordinator = ChatLiveVoiceCoordinator(context: context, fileStore: store, sweepsOnInit: false)
+        let coordinator = ChatLiveVoiceCoordinator(
+            context: context,
+            fileStore: store,
+            sweepsOnInit: false,
+            leaveSystemPTTChannel: {}
+        )
         coordinator.liveVoiceEnabled = { true }
 
         // Start burst 1 so its quota scan is actively in flight on quotaQueue.
@@ -1677,7 +1682,8 @@ struct ChatLiveVoiceCoordinatorTests {
             sweepsOnInit: false,
             idleTimeoutSeconds: 60,
             pinnedSystemPTTTarget: { .privateChat(alice) },
-            reportSystemPTTRemoteSpeaker: { reportedSpeakers.append($0) }
+            reportSystemPTTRemoteSpeaker: { reportedSpeakers.append($0) },
+            leaveSystemPTTChannel: {}
         )
         coordinator.liveVoiceEnabled = { true }
 
