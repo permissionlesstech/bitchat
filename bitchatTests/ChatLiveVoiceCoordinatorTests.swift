@@ -917,9 +917,9 @@ struct ChatLiveVoiceCoordinatorTests {
     }
 
     @Test func resetForPanicDrainsInFlightAndFencesQueuedQuotaEnforcement() async throws {
-        final class BlockingQuotaFileManager: FileManager, @unchecked Sendable {
+        final class BlockingQuotaFileManager: FileManager {
             private let lock = NSLock()
-            private let allowFirstScanExit = DispatchSemaphore(value: 0)
+            let allowFirstScanExit = DispatchSemaphore(value: 0)
             private var _scanCount = 0
             private var _firstScanStarted = false
             private var _firstScanFinished = false
@@ -927,10 +927,6 @@ struct ChatLiveVoiceCoordinatorTests {
             var scanCount: Int { lock.withLock { _scanCount } }
             var firstScanStarted: Bool { lock.withLock { _firstScanStarted } }
             var firstScanFinished: Bool { lock.withLock { _firstScanFinished } }
-
-            func allowFirstScanToFinish() {
-                allowFirstScanExit.signal()
-            }
 
             override func contentsOfDirectory(
                 at url: URL,
@@ -960,15 +956,20 @@ struct ChatLiveVoiceCoordinatorTests {
         let base = FileManager.default.temporaryDirectory
             .appendingPathComponent("ptt-panic-quota-\(UUID().uuidString)", isDirectory: true)
         let fileManager = BlockingQuotaFileManager()
+        let allowFirstScanExit = fileManager.allowFirstScanExit
         defer {
-            fileManager.allowFirstScanToFinish()
+            allowFirstScanExit.signal()
             try? FileManager.default.removeItem(at: base)
         }
         let store = BLEIncomingFileStore(fileManager: fileManager, baseDirectory: base)
         _ = try store.incomingDirectory(subdirectory: "voicenotes/incoming")
 
         let context = MockChatLiveVoiceContext()
-        let coordinator = ChatLiveVoiceCoordinator(context: context, fileStore: store, sweepsOnInit: false)
+        let coordinator = ChatLiveVoiceCoordinator(
+            context: context,
+            fileStore: store,
+            sweepsOnInit: false
+        )
         coordinator.liveVoiceEnabled = { true }
 
         // Start burst 1 so its quota scan is actively in flight on quotaQueue.
@@ -988,7 +989,7 @@ struct ChatLiveVoiceCoordinatorTests {
             released = true
             DispatchQueue.global().async {
                 Thread.sleep(forTimeInterval: 0.05)
-                fileManager.allowFirstScanToFinish()
+                allowFirstScanExit.signal()
             }
         }
 
