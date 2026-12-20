@@ -4,6 +4,165 @@ import Foundation
 /// A single raw socket frame awaiting off-main parse + Schnorr verification.
 struct InboundFrame: Sendable {
     let message: URLSessionWebSocketTask.Message
+
+    var estimatedByteCount: Int {
+        switch message {
+        case .string(let text):
+            return text.utf8.count
+        case .data(let data):
+            return data.count
+        @unknown default:
+            return 0
+        }
+    }
+}
+
+/// Bounded per-relay frame queue enforcing both frame-count and total-byte caps
+/// with newest-wins shedding so a flooding relay cannot accumulate 100+ MiB in RAM.
+private final class BoundedRelayFrameQueue: @unchecked Sendable {
+    private let lock = NSLock()
+    private let maxFrames: Int
+    private let maxBytes: Int
+    private var entries: [(frame: InboundFrame, bytes: Int)?] = []
+    private var head = 0
+    private var bufferedBytes = 0
+    private var isFinished = false
+    private var waiter: CheckedContinuation<InboundFrame?, Never>?
+
+    init(maxFrames: Int, maxBytes: Int) {
+        self.maxFrames = max(1, maxFrames)
+        self.maxBytes = max(1, maxBytes)
+    }
+
+    func yield(_ frame: InboundFrame, bytes: Int) {
+        lock.lock()
+        guard !isFinished else {
+            lock.unlock()
+            return
+        }
+        if let activeWaiter = waiter {
+            waiter = nil
+            lock.unlock()
+            activeWaiter.resume(returning: frame)
+            return
+        }
+        entries.append((frame: frame, bytes: bytes))
+        bufferedBytes += bytes
+        while (entries.count - head) > maxFrames
+            || ((entries.count - head) > 1 && bufferedBytes > maxBytes) {
+            if let shed = entries[head] {
+                bufferedBytes -= shed.bytes
+                entries[head] = nil
+            }
+            head += 1
+        }
+        compactIfNeededLocked()
+        lock.unlock()
+    }
+
+    func finish(dropBuffered: Bool = false) {
+        lock.lock()
+        isFinished = true
+        if dropBuffered {
+            entries.removeAll(keepingCapacity: false)
+            head = 0
+            bufferedBytes = 0
+        }
+        let activeWaiter = waiter
+        waiter = nil
+        lock.unlock()
+        activeWaiter?.resume(returning: nil)
+    }
+
+    func next() async -> InboundFrame? {
+        if let immediate = popBufferedLocked() {
+            return immediate
+        }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                if let frame = popNextEntryLocked() {
+                    lock.unlock()
+                    continuation.resume(returning: frame)
+                    return
+                }
+                if isFinished || Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(returning: nil)
+                    return
+                }
+                waiter = continuation
+                lock.unlock()
+            }
+        } onCancel: {
+            finish(dropBuffered: true)
+        }
+    }
+
+    func nextBatch(maxCount: Int = 64) async -> [InboundFrame] {
+        let cap = max(1, maxCount)
+        if let immediate = popBatchLocked(maxCount: cap) {
+            return immediate
+        }
+        guard let first = await next() else { return [] }
+        var batch: [InboundFrame] = [first]
+        if cap > 1, let extra = popBatchLocked(maxCount: cap - 1) {
+            batch.append(contentsOf: extra)
+        }
+        return batch
+    }
+
+    private func popBatchLocked(maxCount: Int) -> [InboundFrame]? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard head < entries.count else { return nil }
+        let available = min(maxCount, entries.count - head)
+        var batch: [InboundFrame] = []
+        batch.reserveCapacity(available)
+        for _ in 0..<available {
+            if let frame = popNextEntryNoCompactLocked() {
+                batch.append(frame)
+            }
+        }
+        compactIfNeededLocked()
+        return batch.isEmpty ? nil : batch
+    }
+
+    private func popBufferedLocked() -> InboundFrame? {
+        lock.lock()
+        defer { lock.unlock() }
+        return popNextEntryLocked()
+    }
+
+    private func popNextEntryNoCompactLocked() -> InboundFrame? {
+        guard head < entries.count else { return nil }
+        let item = entries[head]
+        entries[head] = nil
+        head += 1
+        if let item {
+            bufferedBytes -= item.bytes
+        }
+        return item?.frame
+    }
+
+    private func popNextEntryLocked() -> InboundFrame? {
+        let frame = popNextEntryNoCompactLocked()
+        if frame != nil {
+            compactIfNeededLocked()
+        }
+        return frame
+    }
+
+    private func compactIfNeededLocked() {
+        if head == entries.count {
+            entries.removeAll(keepingCapacity: entries.capacity <= maxFrames * 2)
+            head = 0
+            bufferedBytes = 0
+        } else if head > 64 && head * 2 >= entries.count {
+            entries.removeFirst(head)
+            head = 0
+        }
+    }
 }
 
 /// Lock-guarded registry of per-relay inbound streams.
@@ -107,8 +266,11 @@ final class InboundFrameRouter: @unchecked Sendable {
         case duplicate(totalDrops: Int, subscriptionDrops: Int)
     }
 
+    private static let maxBufferedBytesPerRelay = 4 * 1024 * 1024
+    private static let maxTrackedDuplicateSubscriptions = 2048
+
     private let lock = NSLock()
-    private var continuations: [String: AsyncStream<InboundFrame>.Continuation] = [:]
+    private var queues: [String: BoundedRelayFrameQueue] = [:]
     private var tasks: [String: Task<Void, Never>] = [:]
     private var activeConnections: [String: ObjectIdentifier] = [:]
     private var inFlightVerifications: [VerificationFingerprint: [CheckedContinuation<Bool, Never>]] = [:]
@@ -119,8 +281,9 @@ final class InboundFrameRouter: @unchecked Sendable {
     private let recentInboundEventKeyLimit = TransportConfig.nostrInboundEventDedupCap
     private let recentInboundEventKeyTrimTarget = TransportConfig.nostrInboundEventDedupTrimTarget
     private var messagesReceivedByRelay: [String: Int] = [:]
-    private var recentInboundEventKeys = Set<InboundEventKey>()
-    private var recentInboundEventKeyOrder: [InboundEventKey] = []
+    private var recentInboundEventKeys: [InboundEventKey: UInt64] = [:]
+    private var recentInboundEventKeyOrder: [(key: InboundEventKey, sequence: UInt64)] = []
+    private var nextInboundEventSequence: UInt64 = 0
     private var recentInboundEventKeyHead = 0
     private var recentInboundEventKeysBySubscription: [String: Set<InboundEventKey>] = [:]
     private var subscriptionGenerations: [String: UInt64] = [:]
@@ -132,7 +295,10 @@ final class InboundFrameRouter: @unchecked Sendable {
     /// are rejected on commit.
     private var resetEpoch: UInt64 = 0
     private var duplicateInboundEventDropCount = 0
-    private var duplicateInboundEventDropCountBySubscription: [String: Int] = [:]
+    private var duplicateInboundEventDropCountBySubscription: [String: (count: Int, generation: UInt64)] = [:]
+    private var duplicateInboundEventDropOrder: [(subscriptionID: String, generation: UInt64)] = []
+    private var duplicateInboundEventDropOrderHead = 0
+    private var nextDuplicateDropGeneration: UInt64 = 0
 
     /// Start a relay's stream + consumer if one does not already exist.
     /// Returns true when a new pipeline was created. The bounded
@@ -148,11 +314,41 @@ final class InboundFrameRouter: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         activeConnections[relayUrl] = connectionID
-        if continuations[relayUrl] != nil { return false }
-        let (stream, continuation) = AsyncStream<InboundFrame>.makeStream(
-            bufferingPolicy: .bufferingNewest(TransportConfig.nostrInboundPerRelayBufferCap)
+        if queues[relayUrl] != nil { return false }
+        let queue = BoundedRelayFrameQueue(
+            maxFrames: TransportConfig.nostrInboundPerRelayBufferCap,
+            maxBytes: Self.maxBufferedBytesPerRelay
         )
-        continuations[relayUrl] = continuation
+        let stream = AsyncStream<InboundFrame> {
+            await queue.next()
+        }
+        queues[relayUrl] = queue
+        tasks[relayUrl] = makeConsumer(stream)
+        return true
+    }
+
+    /// Batched variant of `startPipeline` that yields up to `maxBatchSize`
+    /// already-buffered socket frames per consumer iteration, amortizing
+    /// downstream `@MainActor` delivery hops during relay backfill bursts.
+    func startBatchedPipeline(
+        for relayUrl: String,
+        connectionID: ObjectIdentifier,
+        maxBatchSize: Int = 64,
+        makeConsumer: (AsyncStream<[InboundFrame]>) -> Task<Void, Never>
+    ) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        activeConnections[relayUrl] = connectionID
+        if queues[relayUrl] != nil { return false }
+        let queue = BoundedRelayFrameQueue(
+            maxFrames: TransportConfig.nostrInboundPerRelayBufferCap,
+            maxBytes: Self.maxBufferedBytesPerRelay
+        )
+        let stream = AsyncStream<[InboundFrame]> {
+            let batch = await queue.nextBatch(maxCount: maxBatchSize)
+            return batch.isEmpty ? nil : batch
+        }
+        queues[relayUrl] = queue
         tasks[relayUrl] = makeConsumer(stream)
         return true
     }
@@ -161,14 +357,20 @@ final class InboundFrameRouter: @unchecked Sendable {
     /// socket for `relayUrl`. Returns whether the caller should re-arm receive.
     @discardableResult
     func yield(_ frame: InboundFrame, to relayUrl: String, from connectionID: ObjectIdentifier) -> Bool {
+        let frameBytes = frame.estimatedByteCount
         lock.lock()
         guard activeConnections[relayUrl] == connectionID,
-              let continuation = continuations[relayUrl] else {
+              let queue = queues[relayUrl] else {
             lock.unlock()
             return false
         }
         lock.unlock()
-        continuation.yield(frame)
+        // Drop frames exceeding the parser's inbound byte cap BEFORE buffering
+        // so oversized 256-512 KiB socket frames never sit in per-relay queues.
+        guard frameBytes <= TransportConfig.nostrMaxInboundMessageBytes else {
+            return true
+        }
+        queue.yield(frame, bytes: frameBytes)
         return true
     }
 
@@ -220,22 +422,22 @@ final class InboundFrameRouter: @unchecked Sendable {
     func finishPipeline(for relayUrl: String) {
         lock.lock()
         activeConnections.removeValue(forKey: relayUrl)
-        let continuation = continuations.removeValue(forKey: relayUrl)
+        let queue = queues.removeValue(forKey: relayUrl)
         tasks.removeValue(forKey: relayUrl)
         lock.unlock()
-        continuation?.finish()
+        queue?.finish()
     }
 
     func finishAll(cancelTasks: Bool = false) {
         lock.lock()
-        let allContinuations = continuations
+        let allQueues = queues
         let allTasks = tasks
         activeConnections.removeAll()
-        continuations.removeAll()
+        queues.removeAll()
         tasks.removeAll()
         lock.unlock()
-        for continuation in allContinuations.values {
-            continuation.finish()
+        for queue in allQueues.values {
+            queue.finish(dropBuffered: cancelTasks)
         }
         if cancelTasks {
             for task in allTasks.values {
@@ -264,7 +466,7 @@ final class InboundFrameRouter: @unchecked Sendable {
             return .proceed(resetEpoch: epoch, subscriptionGeneration: generation)
         }
         let key = InboundEventKey(subscriptionID: subscriptionID, eventID: eventID)
-        if recentInboundEventKeys.contains(key) {
+        if recentInboundEventKeys[key] != nil {
             let counts = incrementDuplicateCountsLocked(for: subscriptionID)
             return .duplicate(totalDrops: counts.total, subscriptionDrops: counts.subscription)
         }
@@ -292,12 +494,15 @@ final class InboundFrameRouter: @unchecked Sendable {
             return .recorded
         }
         let key = InboundEventKey(subscriptionID: subscriptionID, eventID: eventID)
-        guard recentInboundEventKeys.insert(key).inserted else {
+        if recentInboundEventKeys[key] != nil {
             let counts = incrementDuplicateCountsLocked(for: subscriptionID)
             return .duplicate(totalDrops: counts.total, subscriptionDrops: counts.subscription)
         }
+        nextInboundEventSequence &+= 1
+        let sequence = nextInboundEventSequence
+        recentInboundEventKeys[key] = sequence
         recentInboundEventKeysBySubscription[subscriptionID, default: []].insert(key)
-        recentInboundEventKeyOrder.append(key)
+        recentInboundEventKeyOrder.append((key: key, sequence: sequence))
         trimInboundEventCacheIfNeededLocked()
         return .recorded
     }
@@ -334,13 +539,18 @@ final class InboundFrameRouter: @unchecked Sendable {
             return
         }
         for key in removedKeys {
-            recentInboundEventKeys.remove(key)
+            recentInboundEventKeys.removeValue(forKey: key)
         }
-        // If this ID records the same event again, a stale order entry would
-        // later trim the new key early.
-        recentInboundEventKeyOrder = recentInboundEventKeyOrder[recentInboundEventKeyHead...]
-            .filter { !removedKeys.contains($0) }
-        recentInboundEventKeyHead = 0
+        // Entries in `recentInboundEventKeyOrder` carry monotonic sequences, so
+        // removed keys become O(1) lazy tombstones without scanning the ring
+        // under lock; re-inserting the same key gets a newer sequence and can
+        // never be prematurely trimmed by a stale order entry.
+    }
+
+    func currentResetEpoch() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return resetEpoch
     }
 
     func resetInboundTracking(clearReceivedCounts: Bool) {
@@ -356,6 +566,8 @@ final class InboundFrameRouter: @unchecked Sendable {
         subscriptionGenerationHead = 0
         duplicateInboundEventDropCount = 0
         duplicateInboundEventDropCountBySubscription.removeAll()
+        duplicateInboundEventDropOrder.removeAll(keepingCapacity: false)
+        duplicateInboundEventDropOrderHead = 0
         if clearReceivedCounts {
             messagesReceivedByRelay.removeAll()
         }
@@ -386,15 +598,48 @@ final class InboundFrameRouter: @unchecked Sendable {
     func duplicateInboundEventDropCount(forSubscriptionID subscriptionID: String) -> Int {
         lock.lock()
         defer { lock.unlock() }
-        return duplicateInboundEventDropCountBySubscription[subscriptionID] ?? 0
+        return duplicateInboundEventDropCountBySubscription[subscriptionID]?.count ?? 0
     }
     #endif
 
     private func incrementDuplicateCountsLocked(for subscriptionID: String) -> (total: Int, subscription: Int) {
         duplicateInboundEventDropCount += 1
-        let subscriptionCount = (duplicateInboundEventDropCountBySubscription[subscriptionID] ?? 0) + 1
-        duplicateInboundEventDropCountBySubscription[subscriptionID] = subscriptionCount
-        return (duplicateInboundEventDropCount, subscriptionCount)
+        if var existing = duplicateInboundEventDropCountBySubscription[subscriptionID] {
+            existing.count += 1
+            duplicateInboundEventDropCountBySubscription[subscriptionID] = existing
+            return (duplicateInboundEventDropCount, existing.count)
+        }
+        while duplicateInboundEventDropCountBySubscription.count >= Self.maxTrackedDuplicateSubscriptions,
+              duplicateInboundEventDropOrderHead < duplicateInboundEventDropOrder.count {
+            let oldest = duplicateInboundEventDropOrder[duplicateInboundEventDropOrderHead]
+            duplicateInboundEventDropOrderHead += 1
+            if duplicateInboundEventDropCountBySubscription[oldest.subscriptionID]?.generation == oldest.generation {
+                duplicateInboundEventDropCountBySubscription.removeValue(forKey: oldest.subscriptionID)
+            }
+        }
+        compactDuplicateDropOrderIfNeededLocked()
+        nextDuplicateDropGeneration &+= 1
+        let generation = nextDuplicateDropGeneration
+        duplicateInboundEventDropCountBySubscription[subscriptionID] = (count: 1, generation: generation)
+        duplicateInboundEventDropOrder.append((subscriptionID: subscriptionID, generation: generation))
+        return (duplicateInboundEventDropCount, 1)
+    }
+
+    private func compactDuplicateDropOrderIfNeededLocked() {
+        let shouldCompact = (duplicateInboundEventDropOrderHead >= 512
+            && duplicateInboundEventDropOrderHead * 2 >= duplicateInboundEventDropOrder.count)
+            || duplicateInboundEventDropOrder.count > Self.maxTrackedDuplicateSubscriptions * 2
+        guard shouldCompact else { return }
+        var compacted: [(subscriptionID: String, generation: UInt64)] = []
+        compacted.reserveCapacity(duplicateInboundEventDropCountBySubscription.count)
+        for idx in duplicateInboundEventDropOrderHead..<duplicateInboundEventDropOrder.count {
+            let entry = duplicateInboundEventDropOrder[idx]
+            if duplicateInboundEventDropCountBySubscription[entry.subscriptionID]?.generation == entry.generation {
+                compacted.append(entry)
+            }
+        }
+        duplicateInboundEventDropOrder = compacted
+        duplicateInboundEventDropOrderHead = 0
     }
 
     private func trimInboundEventCacheIfNeededLocked() {
@@ -404,10 +649,15 @@ final class InboundFrameRouter: @unchecked Sendable {
                   recentInboundEventKeyHead < recentInboundEventKeyOrder.count {
                 let oldest = recentInboundEventKeyOrder[recentInboundEventKeyHead]
                 recentInboundEventKeyHead += 1
-                if recentInboundEventKeys.remove(oldest) != nil {
-                    recentInboundEventKeysBySubscription[oldest.subscriptionID]?.remove(oldest)
-                    if recentInboundEventKeysBySubscription[oldest.subscriptionID]?.isEmpty == true {
-                        recentInboundEventKeysBySubscription.removeValue(forKey: oldest.subscriptionID)
+                guard recentInboundEventKeys[oldest.key] == oldest.sequence else {
+                    continue
+                }
+                recentInboundEventKeys.removeValue(forKey: oldest.key)
+                recentInboundEventKeysBySubscription[oldest.key.subscriptionID]?.remove(oldest.key)
+                if recentInboundEventKeysBySubscription[oldest.key.subscriptionID]?.isEmpty == true {
+                    recentInboundEventKeysBySubscription.removeValue(forKey: oldest.key.subscriptionID)
+                    if duplicateInboundEventDropCountBySubscription.count > Self.maxTrackedDuplicateSubscriptions / 2 {
+                        duplicateInboundEventDropCountBySubscription.removeValue(forKey: oldest.key.subscriptionID)
                     }
                 }
             }
@@ -419,11 +669,11 @@ final class InboundFrameRouter: @unchecked Sendable {
         let compactThreshold = max(recentInboundEventKeyTrimTarget, recentInboundEventKeyLimit)
         if recentInboundEventKeyHead >= compactThreshold
             || recentInboundEventKeyOrder.count > recentInboundEventKeyLimit * 2 {
-            var compacted: [InboundEventKey] = []
+            var compacted: [(key: InboundEventKey, sequence: UInt64)] = []
             compacted.reserveCapacity(recentInboundEventKeys.count)
             for idx in recentInboundEventKeyHead..<recentInboundEventKeyOrder.count {
                 let candidate = recentInboundEventKeyOrder[idx]
-                if recentInboundEventKeys.contains(candidate) {
+                if recentInboundEventKeys[candidate.key] == candidate.sequence {
                     compacted.append(candidate)
                 }
             }
