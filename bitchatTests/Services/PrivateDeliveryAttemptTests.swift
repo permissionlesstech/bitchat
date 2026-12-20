@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import bitchat
 
@@ -7,10 +8,10 @@ struct PrivateDeliveryAttemptTests {
         var attempt = PrivateDeliveryAttempt()
         let directToken = attempt.beginRelayPublish()
         let direct = try #require(directToken)
-        let bridgeToken = attempt.beginBridgeDeposit()
+        let bridgeToken = attempt.beginBridgeDeposit(to: Data())
         let bridge = try #require(bridgeToken)
         #expect(attempt.beginRelayPublish() == nil)
-        #expect(attempt.beginBridgeDeposit() == nil)
+        #expect(attempt.beginBridgeDeposit(to: Data()) == nil)
         let wrongBridge = attempt.finishBridgeDeposit(direct)
         #expect(!wrongBridge)
         let wrongRelay = attempt.finishRelayPublish(bridge, accepted: true)
@@ -41,12 +42,12 @@ struct PrivateDeliveryAttemptTests {
         var attempt = PrivateDeliveryAttempt()
         let directToken = attempt.beginRelayPublish()
         let direct = try #require(directToken)
-        let bridgeToken = attempt.beginBridgeDeposit()
+        let bridgeToken = attempt.beginBridgeDeposit(to: Data())
         let bridge = try #require(bridgeToken)
         attempt = PrivateDeliveryAttempt()
         let newDirectToken = attempt.beginRelayPublish()
         let newDirect = try #require(newDirectToken)
-        let newBridgeToken = attempt.beginBridgeDeposit()
+        let newBridgeToken = attempt.beginBridgeDeposit(to: Data())
         let newBridge = try #require(newBridgeToken)
         let staleDirect = attempt.finishRelayPublish(direct, accepted: false)
         #expect(!staleDirect)

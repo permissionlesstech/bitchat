@@ -824,6 +824,39 @@ struct MessageRouterTests {
         #expect(carried.isEmpty)
     }
 
+    @Test("A block during an open bridge deposit keeps the relay's answer and stops every retry", arguments: [true, false])
+    @MainActor
+    func blockDuringBridgeDeposit_keepsTheAnswerAndStopsRetries(relayAccepts: Bool) throws {
+        let recipient = PeerID(str: "00000000000000bb")
+        let router = MessageRouter(
+            transports: [MockTransport()],
+            courierDirectory: Self.directory(recipient: recipient, recipientKey: Data(repeating: 0xBB, count: 32))
+        )
+        var completions: [@MainActor (Bool) -> Void] = []
+        router.bridgeCourierDeposit = { _, _, _, completion in completions.append(completion) }
+        router.cancelQueuedBridgeDeposit = { _, _ in false }
+        var isBlocked = false
+        router.isRecipientBlocked = { _ in isBlocked }
+        var sent: [String] = []
+        var dropped: [String] = []
+        router.onMessageSent = { messageID, _ in sent.append(messageID) }
+        router.onMessageDropped = { messageID, _ in dropped.append(messageID) }
+
+        router.sendPrivate("Hello", to: recipient, recipientNickname: "Peer", messageID: "open-deposit")
+        let answer = try #require(completions.first)
+        isBlocked = true
+        router.dropMessagesToBlockedPeers()
+        #expect(dropped.isEmpty)
+
+        answer(relayAccepts)
+        #expect(sent == (relayAccepts ? ["open-deposit"] : []))
+        #expect(dropped == (relayAccepts ? [] : ["open-deposit"]))
+
+        isBlocked = false
+        router.retryBridgeCourierDeposits()
+        #expect(completions.count == 1)
+    }
+
     @Test @MainActor
     func bridgeDepositsScopeCollidingMessageIDsByRecipient() async {
         let firstRecipient = PeerID(str: "00000000000000b1")

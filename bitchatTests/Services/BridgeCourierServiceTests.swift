@@ -487,6 +487,52 @@ struct BridgeCourierServiceTests {
         #expect(fixture.service.pendingDrops.isEmpty)
     }
 
+    @Test("A drop that still waits for a relay is not published after a block or a clear", arguments: [true, false])
+    func withdrawnMessageCancelsItsQueuedDrop(byBlock: Bool) {
+        let fixture = Fixture()
+        fixture.relaysConnected = false
+        let key = Fixture.randomKey()
+        let recipient = PeerID(hexData: key)
+        fixture.sealResult = makeEnvelope(recipientKey: key)
+        let router = MessageRouter(
+            transports: [MockTransport()],
+            courierDirectory: CourierDirectory(
+                noiseKey: { $0 == recipient ? key : nil },
+                isTrustedCourier: { _ in false }
+            )
+        )
+        router.bridgeCourierDeposit = { content, messageID, recipientKey, completion in
+            fixture.service.depositDrop(
+                content: content,
+                messageID: messageID,
+                recipientNoiseKey: recipientKey,
+                completion: completion
+            )
+        }
+        router.cancelQueuedBridgeDeposit = { messageID, recipientKey in
+            fixture.service.cancelQueuedDrop(messageID: messageID, recipientNoiseKey: recipientKey)
+        }
+        var isBlocked = false
+        router.isRecipientBlocked = { _ in isBlocked }
+        var dropped: [String] = []
+        router.onMessageDropped = { messageID, _ in dropped.append(messageID) }
+
+        router.sendPrivate("secret", to: recipient, recipientNickname: "Mallory", messageID: "queued-drop")
+        #expect(fixture.service.pendingDrops.count == 1)
+
+        if byBlock {
+            isBlocked = true
+            router.dropMessagesToBlockedPeers()
+            #expect(dropped == ["queued-drop"])
+        } else {
+            router.markDelivered(["queued-drop"], for: [recipient])
+        }
+
+        fixture.relaysConnected = true
+        fixture.service.flushPendingDrops()
+        #expect(fixture.publishedEvents.isEmpty)
+    }
+
     @Test func evictedPendingDropStaysRetryable() {
         // Regression: a drop queued while relays are down but then evicted
         // (oldest-out at capacity) before it ever published must release its

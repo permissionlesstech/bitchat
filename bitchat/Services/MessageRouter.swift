@@ -52,6 +52,10 @@ final class MessageRouter {
         _ completion: @escaping @MainActor (Bool) -> Void
     ) -> Void)?
 
+    /// Cancels a bridge deposit that no relay has received yet. Returns `false`
+    /// when it is too late for that; the deposit's completion then follows.
+    var cancelQueuedBridgeDeposit: ((_ messageID: String, _ recipientNoiseKey: Data) -> Bool)?
+
     /// Re-attempts courier deposits (both internet bridge drops and already-connected
     /// physical BLE couriers) for retained messages whose recipient no transport can
     /// promptly reach anymore. Covers sends that raced the BLE reachability
@@ -363,9 +367,11 @@ final class MessageRouter {
         guard routes.isNostrDeliveryAllowed?() ?? true else { return }
         let inFlightKey = PeerMessageKey(peerID: peerID, messageID: message.messageID)
         guard !message.bridgeAccepted, let bridgeCourierDeposit,
-              let token = attempts[inFlightKey, default: .init()].beginBridgeDeposit() else { return }
+              let token = attempts[inFlightKey, default: .init()].beginBridgeDeposit(to: recipientKey) else { return }
         bridgeCourierDeposit(message.content, message.messageID, recipientKey) { [weak self] succeeded in
             guard let self, self.attempts[inFlightKey]?.finishBridgeDeposit(token) == true else { return }
+            // The user may have blocked the peer while the relay answer was open.
+            defer { self.dropMessagesToBlockedPeers() }
             // A direct delivery may have cleared the outbox while the relay
             // confirmation was in flight; do not regress its UI state.
             // A relay-accepted drop traveled over the internet, not with a
@@ -450,10 +456,21 @@ final class MessageRouter {
         }
     }
 
-    /// Retire the timers and callbacks for exactly one peer's message.
+    /// Retire the timers, callbacks and queued bridge copy for exactly one
+    /// peer's message.
     private func retireAttempts(_ messageID: String, for peerID: PeerID) {
         let key = PeerMessageKey(peerID: peerID, messageID: messageID)
+        _ = cancelQueuedBridgeCopy(key)
         attempts.removeValue(forKey: key)?.failover?.cancel()
+    }
+
+    /// Returns `false` when a relay already has the bridge copy and its answer
+    /// is still open.
+    private func cancelQueuedBridgeCopy(_ key: PeerMessageKey) -> Bool {
+        guard let recipientKey = attempts[key]?.bridgeRecipientKey else { return true }
+        guard cancelQueuedBridgeDeposit?(key.messageID, recipientKey) == true else { return false }
+        attempts[key]?.cancelBridgeDeposit()
+        return true
     }
 
     private func clearRetainedMessage(_ messageID: String, for peerIDs: Set<PeerID>?) -> Bool {
@@ -521,7 +538,8 @@ final class MessageRouter {
         guard let isRecipientBlocked else { return }
         for (peerID, queue) in outbox.snapshot where isRecipientBlocked(peerID) {
             let dropped = queue.filter { message in
-                attempts[PeerMessageKey(peerID: peerID, messageID: message.messageID)]?.isPublishing != true
+                let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
+                return cancelQueuedBridgeCopy(key) && attempts[key]?.isPublishing != true
             }
             markDelivered(dropped.map(\.messageID), for: [peerID])
             finishDrops(dropped.map { (peerID, $0) })
