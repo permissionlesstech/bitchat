@@ -208934,6 +208934,750 @@
         }
       }
     },
+    "identity.link.confirmed": {
+      "comment": "Confirmation after the user confirms a linked device",
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "የተገናኘው መሣሪያ ተረጋግጧል።"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "تم تأكيد الجهاز المرتبط."
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Əlaqəli cihaz təsdiqləndi."
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Звязаная прылада пацверджана."
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Свързаното устройство е потвърдено."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "লিঙ্ক করা ডিভাইস নিশ্চিত করা হয়েছে।"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ئامێری بەستراو پشتڕاستکرایەوە."
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Propojené zařízení bylo potvrzeno."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tilknyttet enhed bekræftet."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verknüpftes Gerät bestätigt."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Η συνδεδεμένη συσκευή επιβεβαιώθηκε."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Linked device confirmed."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dispositivo vinculado confirmado."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dispositivo vinculado confirmado."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "دستگاه پیوندخورده تأیید شد."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Linkitetty laite vahvistettu."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nakumpirma ang naka-link na device."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Appareil associé confirmé."
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "લિંક કરેલા ડિવાઇસની પુષ્ટિ થઈ."
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "An tabbatar da na'urar da aka haɗa."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "המכשיר המקושר אושר."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "लिंक किए गए डिवाइस की पुष्टि हो गई।"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Povezani uređaj je potvrđen."
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Az összekapcsolt eszköz megerősítve."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Perangkat tertaut dikonfirmasi."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dispositivo collegato confermato."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リンク済みデバイスを確認しました。"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "დაკავშირებული მოწყობილობა დადასტურებულია."
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Байланыстырылған құрылғы расталды."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "បានបញ្ជាក់ឧបករណ៍ដែលបានភ្ជាប់។"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಲಿಂಕ್ ಮಾಡಿದ ಸಾಧನವನ್ನು ದೃಢೀಕರಿಸಲಾಗಿದೆ."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "연결된 기기가 확인되었습니다."
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ലിങ്ക് ചെയ്ത ഉപകരണം സ്ഥിരീകരിച്ചു."
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "लिंक केलेल्या डिव्हाइसची पुष्टी झाली."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peranti terpaut disahkan."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ချိတ်ဆက်ထားသော စက်ကို အတည်ပြုပြီးပါပြီ။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tilkoblet enhet bekreftet."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "लिङ्क गरिएको उपकरण पुष्टि भयो।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gekoppeld apparaat bevestigd."
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਲਿੰਕ ਕੀਤੇ ਡਿਵਾਈਸ ਦੀ ਪੁਸ਼ਟੀ ਹੋ ਗਈ।"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Połączone urządzenie zostało potwierdzone."
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "وصل شوې وسیله تایید شوه."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dispositivo vinculado confirmado."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dispositivo associado confirmado."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dispozitivul asociat a fost confirmat."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Связанное устройство подтверждено."
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "සම්බන්ධ කළ උපාංගය තහවුරු කරන ලදී."
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Повезани уређај је потврђен."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Länkad enhet bekräftad."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kifaa kilichounganishwa kimethibitishwa."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "இணைக்கப்பட்ட சாதனம் உறுதிப்படுத்தப்பட்டது."
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "లింక్ చేసిన పరికరం నిర్ధారించబడింది."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ยืนยันอุปกรณ์ที่เชื่อมโยงแล้ว"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bağlı cihaz onaylandı."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Прив’язаний пристрій підтверджено."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "منسلک ڈیوائس کی تصدیق ہو گئی۔"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bog‘langan qurilma tasdiqlandi."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Đã xác nhận thiết bị liên kết."
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已確認連結的裝置。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已确认关联设备。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已確認連結的裝置。"
+          }
+        }
+      }
+    },
+    "identity.link.copy_limits": {
+      "comment": "Note in the linked devices list: when sent messages are not copied to linked devices",
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "በስውር ሁነታ፣ የውይይት ታሪክ ሲጠፋ ወይም የሚጠፉ መልዕክቶች በበሩባቸው ውይይቶች የሚልኳቸው መልዕክቶች ወደ የተገናኙ መሣሪያዎችዎ አይቀዱም።"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "الرسائل التي ترسلها في الوضع المتخفي، أو أثناء إيقاف سجل الدردشة، أو في الدردشات ذات الرسائل ذاتية الاختفاء لا تُنسخ إلى أجهزتك المرتبطة."
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gizli rejimdə, çat tarixçəsi söndürülü olduqda və ya yoxa çıxan mesajların aktiv olduğu çatlarda göndərdiyiniz mesajlar əlaqələndirilmiş cihazlarınıza kopyalanmır."
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Паведамленні, якія вы адпраўляеце ў Скрытным рэжыме, пры выключанай гісторыі чатаў або ў чатах са знікальнымі паведамленнямі, не капіруюцца на звязаныя прылады."
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Съобщенията, които изпращате в Скрит режим, при изключена история на чатовете или в чатове с изчезващи съобщения, не се копират на свързаните ви устройства."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "স্টেলথ মোডে, চ্যাট ইতিহাস বন্ধ থাকলে বা অদৃশ্য হওয়া বার্তা চালু থাকা চ্যাটে আপনি যে বার্তা পাঠান তা আপনার লিংক করা ডিভাইসে কপি হয় না।"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ئەو پەیامانەی لە دۆخی نهێنیدا، یان کاتێک مێژووی چات ناچالاکە، یان لە چاتەکانی پەیامی خۆسڕەوەدا دەیاننێریت، بۆ ئامێرە بەستراوەکانت کۆپی ناکرێن."
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zprávy, které odešlete ve skrytém režimu, při vypnuté historii chatu nebo v chatech s mizejícími zprávami, se nekopírují do propojených zařízení."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Beskeder, du sender i Stealth-tilstand, mens chathistorik er slået fra, eller i chats med forsvindende beskeder, kopieres ikke til dine tilknyttede enheder."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nachrichten, die du im Tarnmodus, bei ausgeschaltetem Chatverlauf oder in Chats mit verschwindenden Nachrichten sendest, werden nicht auf deine verknüpften Geräte kopiert."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Τα μηνύματα που στέλνετε στην Αφανή λειτουργία, με ανενεργό ιστορικό συνομιλιών ή σε συνομιλίες με μηνύματα που εξαφανίζονται δεν αντιγράφονται στις συνδεδεμένες συσκευές σας."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Messages you send in Stealth Mode, with chat history off, or in chats with disappearing messages on are not copied to your linked devices."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Los mensajes que envías en modo Sigilo, con el historial de chat desactivado o en chats con mensajes temporales no se copian a tus dispositivos vinculados."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Los mensajes que envías en modo Sigilo, con el historial de chat desactivado o en chats con mensajes temporales no se copian a tus dispositivos vinculados."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "پیام‌هایی که در حالت مخفی، هنگام خاموش بودن تاریخچه گفتگو یا در گفتگوهای دارای پیام‌های ناپدیدشونده می‌فرستید، در دستگاه‌های پیوندخورده شما کپی نمی‌شوند."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Viestejä, jotka lähetät häivetilassa, keskusteluhistorian ollessa pois päältä tai keskusteluissa, joissa on katoavat viestit, ei kopioida linkitettyihin laitteisiisi."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ang mga mensaheng ipinapadala mo sa Patagong Mode, habang naka-off ang history ng chat, o sa mga chat na may mga nawawalang mensahe ay hindi kinokopya sa mga naka-link mong device."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les messages que vous envoyez en mode Furtif, lorsque l’historique de discussion est désactivé ou dans les discussions avec messages éphémères ne sont pas copiés sur vos appareils associés."
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "સ્ટીલ્થ મોડમાં, ચેટ ઇતિહાસ બંધ હોય ત્યારે અથવા અદૃશ્ય થતા મેસેજવાળી ચેટમાં તમે મોકલો છો તે મેસેજ તમારા લિંક કરેલા ડિવાઇસ પર કૉપિ થતા નથી."
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saƙonnin da kuke aikawa a Yanayin Ɓoye, lokacin da tarihin hira yake kashe, ko a hirarrakin da ke da saƙonni masu ɓacewa ba a kwafa su zuwa na'urorinku da aka haɗa."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "הודעות שנשלחות במצב חמקן, כשהיסטוריית הצ'אט כבויה או בצ'אטים עם הודעות נעלמות אינן מועתקות למכשירים המקושרים שלך."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "स्टेल्थ मोड में, चैट इतिहास बंद होने पर या गायब होने वाले संदेशों वाली चैट में आपके भेजे गए संदेश आपके लिंक किए गए डिवाइस पर कॉपी नहीं होते।"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Poruke koje pošaljete u prikrivenom načinu, dok je povijest razgovora isključena ili u razgovorima s nestajućim porukama ne kopiraju se na vaše povezane uređaje."
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A Lopakodó módban, kikapcsolt csevegési előzmények mellett vagy eltűnő üzeneteket használó csevegésekben küldött üzenetek nem másolódnak át az összekapcsolt eszközeidre."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pesan yang Anda kirim dalam Mode Senyap, saat riwayat obrolan mati, atau di obrolan dengan pesan sementara tidak disalin ke perangkat tertaut Anda."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I messaggi che invii in modalità Furtivo, con la cronologia chat disattivata o nelle chat con messaggi effimeri non vengono copiati sui tuoi dispositivi collegati."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ステルスモード中、チャット履歴がオフのとき、または消えるメッセージがオンのチャットで送信したメッセージは、リンク済みデバイスにコピーされません。"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "შეტყობინებები, რომლებსაც აგზავნით ფარულ რეჟიმში, ჩატის ისტორიის გამორთვისას ან გაქრობადი შეტყობინებების მქონე ჩატებში, არ კოპირდება თქვენს დაკავშირებულ მოწყობილობებზე."
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Жасырын режимде, чат тарихы өшірулі кезде немесе жойылатын хабарламалары бар чаттарда жіберген хабарламаларыңыз байланыстырылған құрылғыларыңызға көшірілмейді."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "សារដែលអ្នកផ្ញើក្នុងមុខងារលាក់កំបាំង ពេលប្រវត្តិជជែកត្រូវបានបិទ ឬក្នុងការជជែកដែលមានសារបាត់ដោយស្វ័យប្រវត្តិ មិនត្រូវបានចម្លងទៅឧបករណ៍ដែលបានភ្ជាប់របស់អ្នកទេ។"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ಸ್ಟೆಲ್ತ್ ಮೋಡ್‌ನಲ್ಲಿ, ಚಾಟ್ ಇತಿಹಾಸ ಆಫ್ ಆಗಿರುವಾಗ ಅಥವಾ ಕಣ್ಮರೆಯಾಗುವ ಸಂದೇಶಗಳಿರುವ ಚಾಟ್‌ಗಳಲ್ಲಿ ನೀವು ಕಳುಹಿಸುವ ಸಂದೇಶಗಳು ನಿಮ್ಮ ಲಿಂಕ್ ಮಾಡಿದ ಸಾಧನಗಳಿಗೆ ನಕಲಾಗುವುದಿಲ್ಲ."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "스텔스 모드에서, 채팅 기록이 꺼져 있을 때 또는 사라지는 메시지가 켜진 채팅에서 보낸 메시지는 연결된 기기로 복사되지 않습니다."
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "സ്റ്റെൽത്ത് മോഡിലോ ചാറ്റ് ചരിത്രം ഓഫായിരിക്കുമ്പോഴോ അപ്രത്യക്ഷമാകുന്ന സന്ദേശങ്ങളുള്ള ചാറ്റുകളിലോ നിങ്ങൾ അയയ്ക്കുന്ന സന്ദേശങ്ങൾ നിങ്ങളുടെ ലിങ്ക് ചെയ്ത ഉപകരണങ്ങളിലേക്ക് പകർത്തില്ല."
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "स्टेल्थ मोडमध्ये, चॅट इतिहास बंद असताना किंवा अदृश्य होणारे संदेश असलेल्या चॅटमध्ये तुम्ही पाठवलेले संदेश तुमच्या लिंक केलेल्या डिव्हाइसेसवर कॉपी होत नाहीत."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mesej yang anda hantar dalam Mod Senyap, semasa sejarah sembang dimatikan atau dalam sembang dengan mesej sementara tidak disalin ke peranti terpaut anda."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ကိုယ်ပျောက်မုဒ်တွင်၊ ချတ်မှတ်တမ်း ပိတ်ထားစဉ် သို့မဟုတ် ပျောက်ကွယ်မည့် မက်ဆေ့ချ်များ ဖွင့်ထားသော ချတ်များတွင် သင်ပို့သော မက်ဆေ့ချ်များကို သင်၏ ချိတ်ဆက်ထားသော စက်များသို့ ကူးယူမည်မဟုတ်ပါ။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Meldinger du sender i Skjult modus, mens chathistorikk er av, eller i chatter med meldinger som forsvinner, kopieres ikke til de tilkoblede enhetene dine."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "गोप्य मोडमा, च्याट इतिहास बन्द हुँदा वा हराउने सन्देशहरू भएका च्याटमा तपाईंले पठाएका सन्देशहरू तपाईंका लिङ्क गरिएका उपकरणहरूमा प्रतिलिपि हुँदैनन्।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Berichten die je verstuurt in Onzichtbare modus, terwijl chatgeschiedenis uitstaat of in chats met verdwijnende berichten worden niet naar je gekoppelde apparaten gekopieerd."
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਸਟੈਲਥ ਮੋਡ ਵਿੱਚ, ਚੈਟ ਇਤਿਹਾਸ ਬੰਦ ਹੋਣ 'ਤੇ ਜਾਂ ਗਾਇਬ ਹੋਣ ਵਾਲੇ ਸੁਨੇਹਿਆਂ ਵਾਲੀਆਂ ਚੈਟਾਂ ਵਿੱਚ ਤੁਹਾਡੇ ਭੇਜੇ ਸੁਨੇਹੇ ਤੁਹਾਡੇ ਲਿੰਕ ਕੀਤੇ ਡਿਵਾਈਸਾਂ 'ਤੇ ਕਾਪੀ ਨਹੀਂ ਹੁੰਦੇ।"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wiadomości wysyłane w trybie Ukrytym, przy wyłączonej historii czatu lub w czatach ze znikającymi wiadomościami nie są kopiowane na połączone urządzenia."
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "هغه پیغامونه چې تاسو یې په پټ حالت کې، د چټ تاریخچې د بندېدو پر مهال یا په هغو چټونو کې لېږئ چې ورکېدونکي پیغامونه لري، ستاسو وصل شوو وسیلو ته نه کاپي کېږي."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "As mensagens que você envia no Modo Furtivo, com o histórico de conversas desativado ou em conversas com mensagens temporárias não são copiadas para seus dispositivos vinculados."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "As mensagens que envia no Modo Furtivo, com o histórico de conversas desativado ou em conversas com mensagens temporárias não são copiadas para os seus dispositivos associados."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mesajele trimise în Modul Stealth, cu istoricul chaturilor oprit sau în chaturi cu mesaje care dispar nu sunt copiate pe dispozitivele tale asociate."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сообщения, которые вы отправляете в режиме «Скрытный», при отключённой истории чатов или в чатах с исчезающими сообщениями, не копируются на связанные устройства."
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "අප්‍රකට ප්‍රකාරයේදී, කතාබස් ඉතිහාසය අක්‍රියව තිබියදී හෝ අතුරුදන් වන පණිවිඩ සහිත කතාබස්වලදී ඔබ යවන පණිවිඩ ඔබගේ සම්බන්ධ කළ උපාංගවලට පිටපත් නොවේ."
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Поруке које пошаљете у Невидљивом режиму, док је историја ћаскања искључена или у ћаскањима са нестајућим порукама не копирају се на ваше повезане уређаје."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Meddelanden som du skickar i Smygläge, när chatthistoriken är av eller i chattar med försvinnande meddelanden kopieras inte till dina länkade enheter."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ujumbe unaotuma katika Hali ya Kujificha, historia ya gumzo ikiwa imezimwa, au katika gumzo zenye ujumbe unaotoweka haunakiliwi kwenye vifaa vyako vilivyounganishwa."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "மறைநிலை பயன்முறையில், அரட்டை வரலாறு அணைக்கப்பட்டுள்ளபோது அல்லது மறையும் செய்திகள் உள்ள அரட்டைகளில் நீங்கள் அனுப்பும் செய்திகள் உங்கள் இணைக்கப்பட்ட சாதனங்களுக்கு நகலெடுக்கப்படாது."
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "స్టెల్త్ మోడ్‌లో, చాట్ చరిత్ర ఆఫ్‌లో ఉన్నప్పుడు లేదా అదృశ్యమయ్యే సందేశాలు ఉన్న చాట్‌లలో మీరు పంపే సందేశాలు మీ లింక్ చేసిన పరికరాలకు కాపీ కావు."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ข้อความที่คุณส่งในโหมดซ่อนตัว ขณะปิดประวัติแชท หรือในแชทที่มีข้อความที่หายไปอัตโนมัติ จะไม่ถูกคัดลอกไปยังอุปกรณ์ที่เชื่อมโยงของคุณ"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gizli Modda, sohbet geçmişi kapalıyken veya kaybolan mesajların açık olduğu sohbetlerde gönderdiğiniz mesajlar bağlı cihazlarınıza kopyalanmaz."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Повідомлення, які ви надсилаєте в режимі «Прихований», з вимкненою історією чатів або в чатах зі зникаючими повідомленнями, не копіюються на прив’язані пристрої."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "خفیہ موڈ میں، چیٹ ہسٹری بند ہونے پر یا غائب ہونے والے پیغامات والی چیٹس میں آپ کے بھیجے گئے پیغامات آپ کی منسلک ڈیوائسز پر کاپی نہیں ہوتے۔"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yashirin rejimda, chat tarixi o‘chiq bo‘lganda yoki yo‘qoluvchi xabarlar yoqilgan chatlarda yuborgan xabarlaringiz bog‘langan qurilmalaringizga nusxalanmaydi."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tin nhắn bạn gửi ở chế độ Ẩn danh, khi lịch sử trò chuyện đang tắt hoặc trong các cuộc trò chuyện có tin nhắn tự hủy sẽ không được sao chép sang các thiết bị đã liên kết của bạn."
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你在隱身模式下、關閉聊天記錄時，或在已開啟限時消失訊息的聊天中傳送的訊息，不會複製到已連結的裝置。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你在隐身模式下、关闭聊天记录时，或在已开启限时消失消息的聊天中发送的消息，不会复制到已关联设备。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你在隱身模式下、關閉聊天記錄時，或在已開啟限時消失訊息的聊天中傳送的訊息，不會複製到已連結的裝置。"
+          }
+        }
+      }
+    },
     "identity.link.generate": {
       "comment": "Button to generate a short-lived device link code and PIN",
       "extractionState": "manual",

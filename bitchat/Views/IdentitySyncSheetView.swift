@@ -348,6 +348,10 @@ struct IdentitySyncSheetView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text(String(localized: "identity.link.devices_header", defaultValue: "Linked Devices", comment: "Header for the list of linked devices"))
                     .bitchatFont(size: 13, weight: .semibold)
+                Text(String(localized: "identity.link.copy_limits", defaultValue: "Messages you send in Stealth Mode, with chat history off, or in chats with disappearing messages on are not copied to your linked devices.", comment: "Note in the linked devices list: when sent messages are not copied to linked devices"))
+                    .bitchatFont(size: 11)
+                    .foregroundColor(palette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 ForEach(linkingService.linkedDevices) { device in
                     HStack {
@@ -512,7 +516,7 @@ struct IdentitySyncSheetView: View {
         )
         activeOffer = nil
         if confirmed {
-            statusBanner = "Linked device confirmed — multi-device message sync enabled."
+            statusBanner = String(localized: "identity.link.confirmed", defaultValue: "Linked device confirmed.", comment: "Confirmation after the user confirms a linked device")
         } else {
             errorBanner = DeviceLinkError.expired.localizedDescription
         }
