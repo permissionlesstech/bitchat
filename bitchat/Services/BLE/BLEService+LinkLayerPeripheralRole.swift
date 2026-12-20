@@ -33,7 +33,7 @@ extension BLEService: CBPeripheralManagerDelegate {
 
             switch BLEService.peripheralPoweredOnAction(
                 hasPublishedCharacteristic: characteristic != nil,
-                isAdvertising: peripheral.isAdvertising,
+                isAdvertising: peripheral.isAdvertising && !peripheralRestoredNeedsAdvertisingRestart,
                 subscribedCentralCount: linkStateStore.subscribedCentralCount
             ) {
             case let .reusePublishedService(shouldStartAdvertising, shouldAnnounceToSubscribedCentrals):
@@ -42,6 +42,7 @@ extension BLEService: CBPeripheralManagerDelegate {
                 // the GATT database and firing redundant Service Changed
                 // indications to already-connected peers.
                 if shouldStartAdvertising {
+                    peripheralRestoredNeedsAdvertisingRestart = false
                     peripheral.startAdvertising(BLERadioController.advertisementData())
                 }
                 SecureLogger.debug(
@@ -57,6 +58,7 @@ extension BLEService: CBPeripheralManagerDelegate {
                 }
 
             case .rebuildAndAddService:
+                peripheralRestoredNeedsAdvertisingRestart = false
                 // Remove any stale services first to ensure a clean GATT database
                 peripheral.removeAllServices()
 
@@ -132,9 +134,13 @@ extension BLEService: CBPeripheralManagerDelegate {
         }
         let restoredServices = (dict[CBPeripheralManagerRestoredStateServicesKey] as? [CBMutableService]) ?? []
         let restoredAdvertisement = (dict[CBPeripheralManagerRestoredStateAdvertisementDataKey] as? [String: Any]) ?? [:]
+        extendBackgroundWakeIfNeeded(reason: "peripheral-restore")
+
+        let restoredServiceUUIDs = restoredAdvertisement[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]
+        peripheralRestoredNeedsAdvertisingRestart = !(restoredServiceUUIDs?.contains(BLEService.serviceUUID) ?? false)
 
         SecureLogger.info(
-            "♻️ Peripheral restore: services=\(restoredServices.count) advertisingDataKeys=\(Array(restoredAdvertisement.keys))",
+            "♻️ Peripheral restore: services=\(restoredServices.count) advertisingDataKeys=\(Array(restoredAdvertisement.keys)) needsAdRestart=\(peripheralRestoredNeedsAdvertisingRestart)",
             category: .ble
         )
 
@@ -154,7 +160,8 @@ extension BLEService: CBPeripheralManagerDelegate {
         // Via the sampler for a fresh background budget (see central-restore).
         logBluetoothStatus("peripheral-restore")
 
-        if characteristic != nil && peripheral.state == .poweredOn && !peripheral.isAdvertising {
+        if characteristic != nil && peripheral.state == .poweredOn && (!peripheral.isAdvertising || peripheralRestoredNeedsAdvertisingRestart) {
+            peripheralRestoredNeedsAdvertisingRestart = false
             peripheral.startAdvertising(BLERadioController.advertisementData())
         }
     }
@@ -174,18 +181,56 @@ extension BLEService: CBPeripheralManagerDelegate {
         SecureLogger.debug("✅ Service added successfully, starting advertising", category: .ble)
         
         // Start advertising after service is confirmed added
+        peripheralRestoredNeedsAdvertisingRestart = false
         let adData = BLERadioController.advertisementData()
         peripheral.startAdvertising(adData)
         
         SecureLogger.debug("📡 Started advertising (LocalName: \((adData[CBAdvertisementDataLocalNameKey] as? String) != nil ? "on" : "off"), ID: \(myPeerID.id.prefix(8))…)", category: .ble)
     }
+
+    func peripheralManagerDidStartAdvertising(_ peripheral: CBPeripheralManager, error: Error?) {
+        guard !isPanicSuspended else {
+            peripheral.stopAdvertising()
+            return
+        }
+        if let error {
+            peripheralAdvertisingRetryCount += 1
+            let attempt = peripheralAdvertisingRetryCount
+            SecureLogger.warning("⚠️ Failed to start advertising (attempt \(attempt)): \(error.localizedDescription)", category: .ble)
+            guard attempt <= Self.maxPeripheralAdvertisingRetries else {
+                return
+            }
+            let delay = 0.5 * pow(2.0, Double(attempt - 1))
+            bleQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self,
+                      !self.isPanicSuspended,
+                      let pm = self.peripheralManager,
+                      pm.state == .poweredOn,
+                      !pm.isAdvertising else { return }
+                pm.startAdvertising(BLERadioController.advertisementData())
+            }
+        } else {
+            peripheralAdvertisingRetryCount = 0
+            peripheralRestoredNeedsAdvertisingRestart = false
+        }
+    }
     
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didSubscribeTo characteristic: CBCharacteristic) {
         guard !isPanicSuspended else { return }
+        extendBackgroundWakeIfNeeded(reason: "central-subscribe")
         let centralUUID = central.identifier.uuidString
         SecureLogger.info("📥 Central subscribed link=c:\(centralUUID.prefix(8))…", category: .ble)
         linkStateStore.addSubscribedCentral(central)
         wakeMaintenanceCadenceIfNeeded()
+        drainPendingNotificationsIfPossible()
+
+        #if os(iOS)
+        let announceDelay = isAppActive
+            ? TransportConfig.blePostAnnounceDelaySeconds
+            : TransportConfig.bleBackgroundPostSubscribePeripheralAnnounceDelaySeconds
+        #else
+        let announceDelay = TransportConfig.blePostAnnounceDelaySeconds
+        #endif
 
         // BCH-01-004: Rate-limit subscription-triggered announces to prevent enumeration attacks
         let now = ContinuousClock.now
@@ -200,14 +245,16 @@ extension BLEService: CBPeripheralManagerDelegate {
             }
 
             // Still flush directed packets for legitimate mesh operation
-            engineScheduler.schedule(after: TransportConfig.blePostAnnounceDelaySeconds) { [weak self] in
+            engineScheduler.schedule(after: announceDelay) { [weak self] in
                 self?.flushDirectedSpool()
             }
             return
         }
 
-        // Send announce to the newly subscribed central after a small delay
-        engineScheduler.schedule(after: TransportConfig.blePostAnnounceDelaySeconds) { [weak self] in
+        // Send announce to the newly subscribed central promptly (especially
+        // when backgrounded so the full handshake finishes within the brief
+        // CoreBluetooth wake window).
+        engineScheduler.schedule(after: announceDelay) { [weak self] in
             self?.sendAnnounce(forceSend: true)
             // Flush any spooled directed packets now that we have a central subscribed
             self?.flushDirectedSpool()
@@ -215,6 +262,7 @@ extension BLEService: CBPeripheralManagerDelegate {
     }
     
     func peripheralManager(_ peripheral: CBPeripheralManager, central: CBCentral, didUnsubscribeFrom characteristic: CBCharacteristic) {
+        extendBackgroundWakeIfNeeded(reason: "central-unsubscribe")
         let centralID = central.identifier.uuidString
         SecureLogger.info("📤 Central unsubscribed link=c:\(centralID.prefix(8))…", category: .ble)
         // bleQueue: physical retirement now.
@@ -223,10 +271,7 @@ extension BLEService: CBPeripheralManagerDelegate {
         linkStateStore.removeSubscribedCentral(central)
 
         // Ensure we're still advertising for other devices to find us
-        if !isPanicSuspended, peripheral.isAdvertising == false {
-            SecureLogger.debug("📡 Restarting advertising after central unsubscribed", category: .ble)
-            peripheral.startAdvertising(BLERadioController.advertisementData())
-        }
+        ensurePeripheralAdvertisingIfPoweredOn()
 
         // Identity retirement and peer-disconnect bookkeeping ride the
         // link-event port.
@@ -252,18 +297,31 @@ extension BLEService: CBPeripheralManagerDelegate {
                   let characteristic = self.characteristic,
                   !self.pendingNotifications.isEmpty else { return }
 
-            let sentCount = self.pendingNotifications.drain { notification in
-                self.peripheralManager?.updateValue(
-                    notification.data,
-                    for: characteristic,
-                    onSubscribedCentrals: notification.targets
-                ) ?? false
+            var totalSent = 0
+            while true {
+                _ = self.pendingNotifications.promoteOverflow(
+                    capCount: TransportConfig.blePendingNotificationsCapCount
+                )
+                let sentCount = self.pendingNotifications.drain { notification in
+                    self.peripheralManager?.updateValue(
+                        notification.data,
+                        for: characteristic,
+                        onSubscribedCentrals: notification.targets
+                    ) ?? false
+                }
+                totalSent += sentCount
+                if sentCount == 0 || self.pendingNotifications.overflowCount == 0 {
+                    break
+                }
             }
+            _ = self.pendingNotifications.promoteOverflow(
+                capCount: TransportConfig.blePendingNotificationsCapCount
+            )
 
             if !self.pendingNotifications.isEmpty {
-                self.logBackpressureSampled("⚠️ Notification queue still full after \(sentCount) sent, \(self.pendingNotifications.count) still pending")
-            } else if sentCount > 0 {
-                self.logBackpressureSampled("\(logPrefix) \(sentCount) pending notifications from retry queue (0 still pending)")
+                self.logBackpressureSampled("⚠️ Notification queue still full after \(totalSent) sent, \(self.pendingNotifications.count) pending, \(self.pendingNotifications.overflowCount) overflow")
+            } else if totalSent > 0 {
+                self.logBackpressureSampled("\(logPrefix) \(totalSent) pending notifications from retry queue (0 still pending)")
             }
         }
         if isOnBLEQueue {
@@ -285,6 +343,7 @@ extension BLEService: CBPeripheralManagerDelegate {
             peripheral.respond(to: request, withResult: .success)
         }
         guard !isPanicSuspended, !requests.isEmpty else { return }
+        extendBackgroundWakeIfNeeded(reason: "rx-write")
 
         // Fast path for the ~99% single-request case (avoids Dictionary(grouping:) + sort allocations)
         if requests.count == 1 {

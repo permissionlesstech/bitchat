@@ -48,6 +48,7 @@ struct RecentChatList: View {
 
         if !filteredChats.isEmpty {
             let lastID = filteredChats.last?.id
+            let now = Date()
             VStack(alignment: .leading, spacing: 8) {
                 PeopleSectionHeader(
                     icon: "bubble.left.and.bubble.right",
@@ -56,11 +57,12 @@ struct RecentChatList: View {
                     count: filteredChats.count
                 )
 
-                ThemedCard(padding: 0, spacing: 0) {
+                ThemedLazyCard {
                     ForEach(filteredChats) { chat in
                         let (base, suffix) = chat.displayName.splitSuffix()
                         let avatarTint = peerListModel?.colorForPeer(id: chat.peerID, isDark: colorScheme == .dark)
                             ?? palette.accent
+                        let relativeTime = Self.relativeFormatter.localizedString(for: chat.lastActivity, relativeTo: now)
                         Button {
                             onTapChat(chat.peerID)
                         } label: {
@@ -85,7 +87,7 @@ struct RecentChatList: View {
                                         }
                                     }
 
-                                    Text(verbatim: Self.relativeFormatter.localizedString(for: chat.lastActivity, relativeTo: Date()))
+                                    Text(verbatim: relativeTime)
                                         .bitchatFont(size: 12)
                                         .foregroundColor(palette.secondary)
                                         .lineLimit(1)
@@ -112,7 +114,7 @@ struct RecentChatList: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityElement(children: .ignore)
-                        .accessibilityLabel(accessibilityDescription(for: chat))
+                        .accessibilityLabel(accessibilityDescription(for: chat, relativeTime: relativeTime))
                         .accessibilityAddTraits(.isButton)
                         .accessibilityHint(Strings.openChatHint)
 
@@ -125,10 +127,10 @@ struct RecentChatList: View {
         }
     }
 
-    private func accessibilityDescription(for chat: RecentChatRow) -> String {
+    private func accessibilityDescription(for chat: RecentChatRow, relativeTime: String) -> String {
         var parts: [String] = [
             chat.displayName,
-            Self.relativeFormatter.localizedString(for: chat.lastActivity, relativeTo: Date())
+            relativeTime
         ]
         if chat.hasUnread { parts.append(Strings.unread) }
         return parts.joined(separator: ", ")
