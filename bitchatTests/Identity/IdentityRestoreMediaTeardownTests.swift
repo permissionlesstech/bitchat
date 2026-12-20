@@ -834,7 +834,11 @@ struct IdentityRestoreMediaTeardownTests {
                 userDefaults: storage,
                 panicMediaWipe: {}
             )
-            _ = vm
+
+            // The view model reads the radio state once, 0.1 s after it starts.
+            // Let that read land now, so it cannot overwrite the state in step 5.
+            vm.bluetoothState = .resetting
+            #expect(await TestHelpers.waitUntil({ vm.bluetoothState != .resetting }))
 
             let senderPeer = PeerID(str: "fedcba9876543210")
 
