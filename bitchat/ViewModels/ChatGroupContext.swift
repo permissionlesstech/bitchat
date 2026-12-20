@@ -4,9 +4,10 @@ import Foundation
 
 /// The narrow surface `ChatGroupCoordinator` needs from its owner.
 ///
-/// Follows the `ChatDeliveryContext` exemplar: the coordinator depends on the
-/// minimal context it actually uses instead of holding an `unowned` back-ref
-/// to the whole `ChatViewModel`. Group chats are keyed like direct chats
+/// Follows the `ChatDeliveryContext` / `ChatMediaTransferContext` exemplar:
+/// the coordinator depends on the minimal context it actually uses instead of
+/// holding an `unowned` back-ref to the whole `ChatViewModel`. Held `weak` so
+/// owner teardown can never trap. Group chats are keyed like direct chats
 /// (virtual "group_" peer IDs), so the conversation intents below reuse the
 /// private-chat store operations.
 @MainActor
@@ -79,6 +80,7 @@ protocol ChatGroupContext: AnyObject {
     func setPrivateMessageDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String)
     func markPrivateChatUnread(_ peerID: PeerID)
     func markPrivateChatUnread(_ peerID: PeerID, firstUnreadMessageID: String?)
+    func cancelOutgoingMediaSends(forPeerID peerID: PeerID)
     func removePrivateChat(_ peerID: PeerID)
     func startPrivateChat(with peerID: PeerID)
     func endPrivateChat()
@@ -93,6 +95,17 @@ protocol ChatGroupContext: AnyObject {
 }
 
 extension ChatGroupContext {
+    /// Resolves the best Nostr x-only pubkey (64-hex) for a group member:
+    /// local favorites first, then creator-distributed or message-learned
+    /// `member.nostrPubkeyHex`. Shared by sending and transport-status UI so
+    /// both always agree on whether a member is Nostr-routable.
+    func resolvedNostrPubkeyHex(for member: GroupMember) -> String? {
+        if let known = nostrPubkeyHex(forFingerprint: member.fingerprint) {
+            return known
+        }
+        return FavoritesPersistenceService.nostrPubkeyHex(from: member.nostrPubkeyHex)
+    }
+
     func markPrivateChatUnread(_ peerID: PeerID, firstUnreadMessageID: String?) {
         markPrivateChatUnread(peerID)
     }
@@ -259,17 +272,6 @@ extension ChatViewModel: ChatGroupContext {
         return fallbackHex
     }
 
-    /// Resolves the best Nostr x-only pubkey (64-hex) for a group member:
-    /// local favorites first, then creator-distributed or message-learned
-    /// `member.nostrPubkeyHex`. Shared by sending and transport-status UI so
-    /// both always agree on whether a member is Nostr-routable.
-    func resolvedNostrPubkeyHex(for member: GroupMember) -> String? {
-        if let known = nostrPubkeyHex(forFingerprint: member.fingerprint) {
-            return known
-        }
-        return FavoritesPersistenceService.nostrPubkeyHex(from: member.nostrPubkeyHex)
-    }
-
     func senderNostrPubkeyHex(for peerID: PeerID) -> String? {
         fullNostrHex(forSenderPeerID: peerID)
     }
@@ -305,7 +307,9 @@ extension ChatViewModel: ChatGroupContext {
         to member: GroupMember,
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
-        guard let transport = messageRouter.nostrTransport,
+        guard networkActivationAllowed,
+              isNostrActivationAllowed(),
+              let transport = messageRouter.nostrTransport,
               let recipientHex = resolvedNostrPubkeyHex(for: member) else {
             completion(false)
             return
@@ -314,18 +318,22 @@ extension ChatViewModel: ChatGroupContext {
     }
 
     func sendGroupKeyUpdateViaNostr(_ payload: Data, to peerID: PeerID) {
+        guard networkActivationAllowed, isNostrActivationAllowed() else { return }
         messageRouter.nostrTransport?.sendGroupKeyUpdate(payload, to: peerID)
     }
 
     func sendGroupKeyUpdateViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {
+        guard networkActivationAllowed, isNostrActivationAllowed() else { return }
         messageRouter.nostrTransport?.sendGroupKeyUpdate(payload, toPubkeyHex: pubkeyHex)
     }
 
     func sendGroupMessageViaNostr(_ payload: Data, to peerID: PeerID) {
+        guard networkActivationAllowed, isNostrActivationAllowed() else { return }
         messageRouter.nostrTransport?.sendGroupMessage(payload, to: peerID)
     }
 
     func sendGroupMessageViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {
+        guard networkActivationAllowed, isNostrActivationAllowed() else { return }
         messageRouter.nostrTransport?.sendGroupMessage(payload, toPubkeyHex: pubkeyHex)
     }
 
@@ -334,7 +342,9 @@ extension ChatViewModel: ChatGroupContext {
         toPubkeyHex pubkeyHex: String,
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
-        guard let nostrTransport = messageRouter.nostrTransport else {
+        guard networkActivationAllowed,
+              isNostrActivationAllowed(),
+              let nostrTransport = messageRouter.nostrTransport else {
             completion(false)
             return
         }
@@ -343,6 +353,14 @@ extension ChatViewModel: ChatGroupContext {
 
     func setPrivateMessageDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String) {
         _ = conversations.setDeliveryStatus(status, forMessageID: messageID)
+    }
+
+    func cancelOutgoingMediaSends(forPeerID peerID: PeerID) {
+        mediaTransferCoordinator.cancelPendingImagePreparations(forPeerID: peerID)
+        for message in outgoingMediaMessages(in: privateMessages(for: peerID)) {
+            mediaTransferCoordinator.cancelMediaTransferForConversationClear(messageID: message.id)
+            mediaTransferCoordinator.cleanupOutgoingLocalFile(forMessage: message)
+        }
     }
 
     func absorbFinalizedGroupVoiceNote(_ message: BitchatMessage, in groupPeerID: PeerID) -> Bool {
