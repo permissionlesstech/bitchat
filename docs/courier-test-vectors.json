@@ -3,6 +3,8 @@
     "Golden vectors for the bitchat courier wire format. Generated from the iOS",
     "implementation and asserted by CourierVectorTests in the BitFoundation test",
     "target, so these cannot drift from the code without a test failing.",
+    "The seal section is asserted by CourierSealVectorTests in the app test",
+    "target (bitchatTests), where the Noise code lives.",
     "All hex is lowercase. All multi-byte integers are big-endian.",
     "",
     "These exist because three courier encoding mistakes fail SILENTLY — the",
@@ -133,5 +135,59 @@
     "signatureLength": 64,
     "deterministic": false,
     "verify": "Ed25519 verify(publicKey, signature, packetSigning.signingPreimage) must succeed"
+  },
+
+  "seal": {
+    "_comment": [
+      "The courier ciphertext itself: one Noise handshake message,",
+      "Noise_X_25519_ChaChaPoly_SHA256, from the sender's static key to a key of",
+      "the recipient's, with no reply. The two variants differ only in that key",
+      "and in the prologue:",
+      "  staticKey: the recipient's Noise static key,",
+      "             prologue = ASCII \"bitchat-courier-v1\"",
+      "  prekey:    one of the recipient's one-time prekeys,",
+      "             prologue = ASCII \"bitchat-prekey-v1\" || BE32(prekeyID)",
+      "prekeyID is the envelope's 0x05 value (the same 287454020 as envelopeTLV",
+      "above), so a ciphertext cannot be opened against a different prekey.",
+      "",
+      "Pre-message: the recipient's key. Message tokens: e, es, s, ss.",
+      "sealed = e.public (32) || sender static, encrypted (32 + 16)",
+      "         || payload, encrypted (n + 16).",
+      "Both encryptions use nonce 0: each MixKey (es, then ss) installs a new",
+      "key and resets the counter, so the 96-bit ChaCha20-Poly1305 nonce is all",
+      "zeros in this message.",
+      "",
+      "The ephemeral key is fixed here ONLY so the bytes can be reproduced. A",
+      "sender MUST generate a fresh ephemeral key for every envelope. Private",
+      "keys are raw 32-byte X25519 scalars, clamped as RFC 7748 specifies.",
+      "",
+      "Opening: run the same handshake as responder with the recipient's private",
+      "key. It yields the payload and the sender's static public key, which the",
+      "ss DH authenticates."
+    ],
+    "senderStaticPrivate": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+    "senderStaticPublic": "79a631eede1bf9c98f12032cdeadd0e7a079398fc786b88cc846ec89af85a51a",
+    "payloadUTF8": "courier-seal-vector-payload-0001",
+    "payload": "636f75726965722d7365616c2d766563746f722d7061796c6f61642d30303031",
+    "staticKey": {
+      "prologueUTF8": "bitchat-courier-v1",
+      "prologue": "626974636861742d636f75726965722d7631",
+      "recipientPrivate": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+      "recipientPublic": "675dd574ed7789310b3d2e7681f3790b466c773b1521fecf36577958371ea52f",
+      "ephemeralPrivate": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+      "ephemeralPublic": "493e82fc74464a59268817623d2053c5eb8e2cc4a988b4fee179ec6b010d531d",
+      "sealedLength": 128,
+      "sealed": "493e82fc74464a59268817623d2053c5eb8e2cc4a988b4fee179ec6b010d531d77db504b26ca3d64101b05f6e7d1a08c922f4aa07e176b3860c9ebab3703ae80befa1db8cfedd84e68a905eeb1a875a20977b5f7ebc6f991b2540e35507cd1f7c26e7366235022afb45193d4fb6f8d2030aa15b435df9908b763f327e7ea93f8"
+    },
+    "prekey": {
+      "prekeyID": 287454020,
+      "prologue": "626974636861742d7072656b65792d763111223344",
+      "recipientPrivate": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf",
+      "recipientPublic": "dc2cca31e8e43bbd91dff7e475cca3347eb478107d5bd765aba4ae4a30c35d44",
+      "ephemeralPrivate": "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+      "ephemeralPublic": "736845d54e87de09d6bb114aa7042c50a4a015bd9901d1a0026f5956533a1519",
+      "sealedLength": 128,
+      "sealed": "736845d54e87de09d6bb114aa7042c50a4a015bd9901d1a0026f5956533a1519c8070629ca5c9e5313c676c1c9ca3438f5403de2e72ab6bd07544251188a7706e4602b77c4ef3cfc7fa31fff1fa5d17da40f980572b660eefb112bf3f2fa64e24fad8d600401d379df42e867c0e884afd7d62d54d105ccd3a90e1bdc5b5c4dae"
+    }
   }
 }
