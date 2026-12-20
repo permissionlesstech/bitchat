@@ -353,8 +353,9 @@ final class UWBRangingService: ObservableObject {
     /// Checks whether the peer is blocked.
     var isPeerBlocked: (@MainActor (_ peerID: PeerID) -> Bool)?
     /// Fail-closed authorization gate for inbound `.crewRadar` handshakes: verifies
-    /// the peer is a member of `groupID` and Crew Mode is enabled on that group.
-    var isPeerAuthorizedForCrewRanging: (@MainActor (_ peerID: PeerID, _ groupID: Data) -> Bool)?
+    /// the peer is a member of `groupID` and this user agreed to range with the group.
+    /// `isReply` is true when we sent the peer a crew request and wait for its token.
+    var isPeerAuthorizedForCrewRanging: (@MainActor (_ peerID: PeerID, _ groupID: Data, _ isReply: Bool) -> Bool)?
     /// Optional explicit authorization hook for inbound `.proximityVerify` handshakes.
     var isPeerAuthorizedForProximityVerify: (@MainActor (_ peerID: PeerID) -> Bool)?
     /// Fired when `isEnabled` or capability advertisement state changes.
@@ -698,8 +699,9 @@ final class UWBRangingService: ObservableObject {
 
         switch payload.purpose {
         case .crewRadar:
+            let isReply = sessions[shortPeer].map { $0.purpose == .crewRadar && $0.remoteTokenData == nil } ?? false
             guard let groupID = payload.groupID,
-                  isPeerAuthorizedForCrewRanging?(shortPeer, groupID) == true else {
+                  isPeerAuthorizedForCrewRanging?(shortPeer, groupID, isReply) == true else {
                 SecureLogger.warning("UWB: dropped unauthorized crewRadar handshake from \(shortPeer.id.prefix(8))…", category: .security)
                 return
             }

@@ -922,14 +922,8 @@ private extension ChatViewModelBootstrapper {
             isPeerBlocked: { [weak viewModel] peerID in
                 viewModel?.isPeerBlocked(peerID) ?? false
             },
-            isPeerAuthorizedForCrewRanging: { [weak viewModel] peerID, groupID in
-                guard let viewModel,
-                      let fp = viewModel.getFingerprint(for: peerID),
-                      let group = viewModel.groupStore.group(withID: groupID),
-                      group.crewModeEnabled else {
-                    return false
-                }
-                return group.members.contains { $0.fingerprint == fp }
+            isPeerAuthorizedForCrewRanging: { [weak viewModel] peerID, groupID, isReply in
+                viewModel?.isAuthorizedForCrewRanging(peerID, groupID: groupID, isReply: isReply) ?? false
             },
             isPeerAuthorizedForWiFiBulk: { [weak viewModel] peerID in
                 guard let viewModel else { return false }
