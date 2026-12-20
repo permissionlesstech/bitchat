@@ -119,7 +119,20 @@ final class MessageOutboxStore: @unchecked Sendable {
     private let writeData: (Data, URL, Data.WritingOptions) throws -> Void
     private let beforeRecoveryNotification: () -> Void
     private let lock = NSLock()
-    private var keyScrubPending = false
+    // Reopening the store in Everyday Mode must not make an old key usable
+    // again. Keep only the outstanding deletion flag alongside the privacy
+    // preference. The key and deferred messages never enter UserDefaults.
+    private static let keyScrubPendingKey = "chat.bitchat.outbox.keyScrubPending"
+    private var keyScrubPending: Bool {
+        get { defaults.bool(forKey: Self.keyScrubPendingKey) }
+        set {
+            if newValue {
+                defaults.set(true, forKey: Self.keyScrubPendingKey)
+            } else {
+                defaults.removeObject(forKey: Self.keyScrubPendingKey)
+            }
+        }
+    }
     private var lastPersistenceEnabled: Bool
     private var privacyModeObserver: NSObjectProtocol?
     private var diskState: DiskState = .unknown

@@ -346,6 +346,42 @@ struct MessageOutboxStoreTests {
         keychain.load(key: "outbox-encryption-key", service: "chat.bitchat.outbox")
     }
 
+    @Test func failedKeyScrubSurvivesReopeningInEverydayMode() throws {
+        let fileURL = makeTempURL()
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let (defaults, suiteName, center) = try makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let keychain = MockKeychain()
+        let peer = PeerID(str: "0000000000000001")
+        func open() throws -> MessageOutboxStore {
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            return MessageOutboxStore(keychain: keychain, fileURL: fileURL,
+                               defaults: defaults, notificationCenter: center)
+        }
+        let oldKey: Data
+        do {
+            let store = try open()
+            defer { withExtendedLifetime(store) {} }
+            store.save([peer: [makeMessage("old")]])
+            oldKey = try #require(storedKey(in: keychain))
+            keychain.simulatedGenericDeleteFailure = true
+            PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: center)
+            PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults, notificationCenter: center)
+            store.save([peer: [makeMessage("held")]])
+            try #require(store.hasDeferredDiskState)
+            try #require(!FileManager.default.fileExists(atPath: fileURL.path))
+        }
+        keychain.simulatedGenericDeleteFailure = false
+        let reopened = try open()
+        try #require(reopened.load().isEmpty)
+        reopened.save([peer: [makeMessage("new")]])
+        let newKey = try #require(storedKey(in: keychain))
+        #expect(newKey != oldKey)
+        let finalStore = try open()
+        #expect(finalStore.load()[peer]?.map(\.messageID) == ["new"])
+        #expect(storedKey(in: keychain) == newKey)
+    }
+
     /// A RAM-only scrub with a locked keychain leaves the old key behind.
     /// Back in Everyday Mode, new mail must not be sealed with that key.
     @Test func returningToEverydayAfterFailedKeyScrubSealsWithFreshKey() throws {
