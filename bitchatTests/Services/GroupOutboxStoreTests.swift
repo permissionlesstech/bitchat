@@ -9,6 +9,11 @@
 import BitFoundation
 import Foundation
 import Testing
+#if os(iOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 @testable import bitchat
 
 @MainActor
@@ -415,6 +420,86 @@ struct GroupOutboxStoreTests {
 
         #expect(keychain.getIdentityKey(forKey: Self.encryptionKeychainKey) != nil)
         #expect(FileManager.default.fileExists(atPath: fileURL.path))
+    }
+
+    @Test func returnToEverydayModeWithEmptyOutboxStillScrubsPreStealthKey() async {
+        let keychain = MockKeychain()
+        let fileURL = makeTempFileURL()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+
+        let everyday = GroupOutboxStore(
+            keychain: keychain,
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: NotificationCenter(),
+            loadSynchronously: true
+        )
+        _ = everyday.enqueue(makeEntry(messageID: "old-entry"))
+        AppSupportFileStore.drainPendingWrites()
+        #expect(keychain.getIdentityKey(forKey: Self.encryptionKeychainKey) != nil)
+
+        PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: NotificationCenter())
+        keychain.simulatedIdentityDeleteFailure = true
+        let store = GroupOutboxStore(
+            keychain: keychain,
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
+            loadSynchronously: true
+        )
+        #expect(store.entries.isEmpty)
+        #expect(keychain.getIdentityKey(forKey: Self.encryptionKeychainKey) != nil)
+
+        keychain.simulatedIdentityDeleteFailure = false
+        PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: notificationCenter)
+
+        let deleted = await TestHelpers.waitUntil {
+            keychain.getIdentityKey(forKey: Self.encryptionKeychainKey) == nil
+        }
+        #expect(deleted)
+    }
+
+    @Test func appActivationRetriesFailedKeyScrubWithoutProtectedDataNotification() async {
+        let keychain = MockKeychain()
+        let fileURL = makeTempFileURL()
+        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
+        }
+
+        let store = GroupOutboxStore(
+            keychain: keychain,
+            fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
+            loadSynchronously: true
+        )
+        _ = store.enqueue(makeEntry(messageID: "live-entry"))
+        AppSupportFileStore.drainPendingWrites()
+
+        keychain.simulatedIdentityDeleteFailure = true
+        PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: notificationCenter)
+        await flushMainActorObservers()
+        #expect(keychain.getIdentityKey(forKey: Self.encryptionKeychainKey) != nil)
+
+        keychain.simulatedIdentityDeleteFailure = false
+        #if os(iOS)
+        let activeNotification = UIApplication.didBecomeActiveNotification
+        #elseif os(macOS)
+        let activeNotification = NSApplication.didBecomeActiveNotification
+        #endif
+        notificationCenter.post(name: activeNotification, object: nil)
+
+        let deleted = await TestHelpers.waitUntil {
+            keychain.getIdentityKey(forKey: Self.encryptionKeychainKey) == nil
+        }
+        #expect(deleted)
+        #expect(store.entries.count == 1)
     }
 
     @Test func switchToStealthClearsUnavailableLoadAndScrubsExistingArtifacts() async {

@@ -14,6 +14,7 @@ import BitFoundation
 import BitLogger
 import CryptoKit
 import Foundation
+import os
 import Security
 
 @MainActor
@@ -116,7 +117,7 @@ final class GroupOutboxStore {
     private let defaults: UserDefaults
     private let notificationCenter: NotificationCenter
     private nonisolated(unsafe) var privacyModeObserver: NSObjectProtocol?
-    private nonisolated(unsafe) var protectedDataObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var keyScrubRecoveryObservers: [NSObjectProtocol] = []
     /// True when a RAM-only key scrub failed (keychain locked or blocked).
     /// See `retryKeyScrubIfPending()`.
     private var keyScrubPending = false
@@ -185,13 +186,19 @@ final class GroupOutboxStore {
                     self?.handlePrivacyModeChanged()
                 }
             }
-            protectedDataObserver = notificationCenter.addObserver(
-                forName: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.retryKeyScrubIfPending()
+            keyScrubRecoveryObservers = GroupStore.keyScrubRecoveryNotifications.map { name in
+                notificationCenter.addObserver(
+                    forName: name,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        if name == EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification {
+                            self?.handleProtectedDataAvailable()
+                        } else {
+                            self?.retryKeyScrubIfPending()
+                        }
+                    }
                 }
             }
             if !persistenceEnabled {
@@ -210,8 +217,8 @@ final class GroupOutboxStore {
         if let privacyModeObserver {
             notificationCenter.removeObserver(privacyModeObserver)
         }
-        if let protectedDataObserver {
-            notificationCenter.removeObserver(protectedDataObserver)
+        for observer in keyScrubRecoveryObservers {
+            notificationCenter.removeObserver(observer)
         }
     }
 
@@ -410,8 +417,9 @@ final class GroupOutboxStore {
         }
         guard persistenceEnabled != lastPersistenceEnabled else { return }
         lastPersistenceEnabled = true
-        keyScrubPending = false
-        if !entries.isEmpty {
+        if keyScrubPending {
+            retryKeyScrubIfPending()
+        } else if !entries.isEmpty {
             persist()
         }
     }
@@ -434,12 +442,17 @@ final class GroupOutboxStore {
         keyScrubPending = !keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
     }
 
-    /// Runs on every save and when protected data becomes available. Only in
-    /// RAM-only mode: in Everyday Mode new entries are sealed with a key again.
-    private func retryKeyScrubIfPending() {
-        guard keyScrubPending,
-              !PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) else { return }
+    /// Finishes a failed RAM-only key scrub once the keychain unlocks. If the
+    /// store has returned to Everyday Mode with live entries, `persist()` mints
+    /// a fresh key after the stale pre-Stealth key is deleted.
+    private func retryKeyScrubIfPending(repersistEverydayState: Bool = true) {
+        guard keyScrubPending else { return }
+        cachedKey = nil
         scrubDurableKeys()
+        guard !keyScrubPending else { return }
+        if repersistEverydayState, shouldPersistToDisk, !entries.isEmpty {
+            persist()
+        }
     }
 
     private func loadOrCreateEncryptionKey() -> SymmetricKey? {
@@ -487,13 +500,12 @@ final class GroupOutboxStore {
             fileStore.removeIgnoringErrors()
             return
         }
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            loadUnavailable = false
-            return
-        }
         let sealedData: Data
         do {
             sealedData = try Data(contentsOf: fileURL)
+        } catch where AppSupportFileStore.isMissingFileError(error) {
+            loadUnavailable = false
+            return
         } catch {
             loadUnavailable = true
             SecureLogger.warning("⚠️ Group outbox disk read unavailable at launch; deferring writes", category: .security)
@@ -527,6 +539,13 @@ final class GroupOutboxStore {
         case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
             loadUnavailable = true
             SecureLogger.warning("⚠️ Group outbox key unavailable at launch; deferring writes", category: .security)
+        }
+    }
+
+    private func handleProtectedDataAvailable() {
+        retryKeyScrubIfPending()
+        if loadUnavailable && !isInitialLoadPending && shouldPersistToDisk {
+            loadFromDiskAsync()
         }
     }
 
@@ -620,31 +639,45 @@ final class GroupOutboxStore {
         }
     }
 
+    private let writeGate = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+
     private func persist() {
         guard fileStore.fileURL != nil else { return }
-        retryKeyScrubIfPending()
+        retryKeyScrubIfPending(repersistEverydayState: false)
         guard shouldPersistToDisk else {
             if hasActivePersistenceState {
                 scrubForRamOnlyMode()
             }
             return
         }
-        guard !loadUnavailable else { return }
+        guard !keyScrubPending else { return }
+        guard !loadUnavailable else {
+            needsPersistAfterLoad = true
+            return
+        }
         if isInitialLoadPending {
             needsPersistAfterLoad = true
             return
         }
+        let expectedWrite = writeGate.withLock { state -> UInt64 in
+            state &+= 1
+            return state
+        }
+        let gate = writeGate
         if entries.isEmpty {
-            fileStore.removeOffMain()
+            fileStore.removeOffMain(shouldExecute: { gate.withLock { $0 == expectedWrite } })
             return
         }
         guard let key = loadOrCreateEncryptionKey() else { return }
         let snapshot = entries
         let store = fileStore
         AppSupportFileStore.performOffMain {
+            guard gate.withLock({ $0 == expectedWrite }) else { return }
             do {
                 let plaintext = try JSONEncoder().encode(snapshot)
+                guard gate.withLock({ $0 == expectedWrite }) else { return }
                 let sealed = try ChaChaPoly.seal(plaintext, using: key).combined
+                guard gate.withLock({ $0 == expectedWrite }) else { return }
                 try store.writeRaw(sealed)
             } catch {
                 SecureLogger.error("Failed to persist group outbox: \(error)", category: .session)
