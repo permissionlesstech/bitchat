@@ -156,6 +156,26 @@ final class MeshTopologyTracker {
         observedVersions = observedVersions.filter { $0.value.seenAt >= deadline }
     }
 
+    /// True when each of `peers` has a confirmed, fresh edge to at least one
+    /// of `holders`. A missing, stale or one-sided neighbor list counts as no
+    /// edge, so incomplete topology gives `false`.
+    func isEachPeer(_ peers: [Data], linkedToAnyOf holders: [Data], now: Date = Date()) -> Bool {
+        let holderIDs = holders.compactMap { sanitize($0) }
+        return queue.sync {
+            let freshnessDeadline = now.addingTimeInterval(-Self.routeFreshnessThreshold)
+            func freshClaims(of node: RoutingID) -> Set<RoutingID>? {
+                guard let seenAt = lastSeen[node], seenAt > freshnessDeadline else { return nil }
+                return claims[node]
+            }
+            return peers.allSatisfy { peerData in
+                guard let peer = sanitize(peerData), let peerClaims = freshClaims(of: peer) else { return false }
+                return holderIDs.contains { holder in
+                    peerClaims.contains(holder) && freshClaims(of: holder)?.contains(peer) == true
+                }
+            }
+        }
+    }
+
     /// BFS over confirmed, fresh edges. When `requiringVersion` is set, every
     /// node on the path except the source (i.e. all intermediate hops and the
     /// target) must have been observed speaking at least that protocol

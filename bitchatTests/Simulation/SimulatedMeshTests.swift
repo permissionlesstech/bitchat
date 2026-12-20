@@ -417,9 +417,10 @@ struct SimulatedMeshTests {
         mesh.connect(0, 1)
         mesh.connect(0, 2)
         mesh.connect(0, 3)
+        // Dave has a second link, so he does not depend on the hub's relay.
+        mesh.connect(2, 3)
 
-        mesh.announceAll()
-        mesh.advanceTime(by: 2)
+        settleNeighborLists(mesh)
         #expect(hub.service.getConnectedPeers().count == 3)
 
         // Silence hub's outbound forwarding during injection so we can deliver
@@ -475,6 +476,55 @@ struct SimulatedMeshTests {
         }
         #expect(afterSamePeerDup.count == 1)
         _ = carol
+    }
+
+    @Test
+    func bridgeNodeRelaysToAPeerThatOnlyItCanReach() async {
+        // Alice, Carol and the hub are one group. Dave is linked to the hub
+        // only. Carol relays before the hub does, but her copy cannot reach
+        // Dave, so the hub must still relay.
+        let mesh = SimulatedMesh()
+        let hub = mesh.addNode(nickname: "hub")
+        let alice = mesh.addNode(nickname: "alice")
+        let carol = mesh.addNode(nickname: "carol")
+        let dave = mesh.addNode(nickname: "dave")
+        mesh.connect(0, 1)
+        mesh.connect(0, 2)
+        mesh.connect(1, 2)
+        mesh.connect(0, 3)
+
+        settleNeighborLists(mesh)
+        #expect(hub.service.getConnectedPeers().count == 3)
+        let capture = TransportEventCapture()
+        dave.service.eventDelegate = capture
+
+        let content = "reach-the-other-side"
+        func relays(from index: Int) -> Int {
+            mesh.emittedPackets(from: index).filter {
+                $0.type == MessageType.message.rawValue && !$0.isRSR
+                    && $0.senderID == alice.service.myPeerIDData
+            }.count
+        }
+        alice.service.sendMessage(content, mentions: [])
+        mesh.pump()
+        // Only Carol's relay timer fires, so the hub hears a duplicate first.
+        carol.scheduler.advance(by: 1)
+        mesh.pump()
+        #expect(relays(from: 2) == 1)
+        #expect(relays(from: 0) == 0)
+
+        mesh.advanceTime(by: 1)
+        #expect(relays(from: 0) == 1)
+        #expect(await capture.drainedPublicMessageCount(content: content) == 1)
+    }
+
+    /// Two announce rounds: the first connects the peers, the second carries
+    /// the neighbor lists that name them.
+    private func settleNeighborLists(_ mesh: SimulatedMesh) {
+        for _ in 0..<2 {
+            mesh.announceAll()
+            mesh.advanceTime(by: 2)
+        }
     }
 
     @Test

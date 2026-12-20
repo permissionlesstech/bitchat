@@ -11,6 +11,10 @@ struct BLEScheduledRelayStore {
         relays.isEmpty
     }
 
+    func contains(messageID: String) -> Bool {
+        relays[messageID] != nil
+    }
+
     mutating func schedule(_ workItem: DispatchWorkItem, messageID: String) {
         relays[messageID] = workItem
     }
