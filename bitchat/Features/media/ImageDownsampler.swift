@@ -85,8 +85,9 @@ enum ImageDownsampler {
         // callbacks invoked synchronously inside NSCache never re-enter `lock`.
         private let keysLock = NSLock()
         private var wipeGeneration: UInt64 = 0
-        private var generationByPath: [String: UInt64] = [:]
-        private var generationOrder: [String] = []
+        private var generationByPath = BoundedCache<String, UInt64>(
+            capacity: ImageDownsampler.maxTrackedPathGenerations
+        )
         private var nextEntryToken: UInt64 = 0
         private var keysByPath: [String: Set<NSString>] = [:]
         private var activeTokenByKey: [NSString: UInt64] = [:]
@@ -244,7 +245,6 @@ enum ImageDownsampler {
             defer { lock.unlock() }
             wipeGeneration &+= 1
             generationByPath.removeAll(keepingCapacity: false)
-            generationOrder.removeAll(keepingCapacity: false)
             keysLock.lock()
             keysByPath.removeAll(keepingCapacity: false)
             activeTokenByKey.removeAll(keepingCapacity: false)
@@ -260,7 +260,7 @@ enum ImageDownsampler {
             lock.lock()
             defer { lock.unlock() }
             purgeStaleEntriesLocked(forPath: standardizedPath, matching: currentIdentity)
-            let pathGen = generationByPath[standardizedPath] ?? 0
+            let pathGen = generationByPath.value(for: standardizedPath) ?? 0
             guard let entry = storage.object(forKey: key),
                   entry.fileIdentity == currentIdentity else {
                 return (nil, wipeGeneration, pathGen)
@@ -280,7 +280,7 @@ enum ImageDownsampler {
             lock.lock()
             defer { lock.unlock() }
             guard wipeGeneration == expectedGeneration,
-                  (generationByPath[standardizedPath] ?? 0) == expectedPathGeneration else {
+                  (generationByPath.value(for: standardizedPath) ?? 0) == expectedPathGeneration else {
                 return
             }
             purgeStaleEntriesLocked(forPath: standardizedPath, matching: fileIdentity)
@@ -305,15 +305,8 @@ enum ImageDownsampler {
         private func purge(standardizedPath: String) {
             lock.lock()
             defer { lock.unlock() }
-            if generationByPath[standardizedPath] == nil {
-                while generationByPath.count >= ImageDownsampler.maxTrackedPathGenerations,
-                      !generationOrder.isEmpty {
-                    let oldestPath = generationOrder.removeFirst()
-                    generationByPath.removeValue(forKey: oldestPath)
-                }
-                generationOrder.append(standardizedPath)
-            }
-            generationByPath[standardizedPath, default: 0] &+= 1
+            let nextGeneration = (generationByPath.value(for: standardizedPath) ?? 0) &+ 1
+            generationByPath.set(standardizedPath, value: nextGeneration, refreshOrder: false)
             keysLock.lock()
             let keys = keysByPath.removeValue(forKey: standardizedPath)
             if let keys {

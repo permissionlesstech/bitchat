@@ -52,31 +52,16 @@ enum GroupCrypto {
     private struct VerifiedBindingKey: Hashable, Sendable {
         let senderSigningKey: Data
         let binding: SignedNostrBinding
-
-        static func == (lhs: VerifiedBindingKey, rhs: VerifiedBindingKey) -> Bool {
-            lhs.senderSigningKey == rhs.senderSigningKey && lhs.binding == rhs.binding
-        }
-
-        func hash(into hasher: inout Hasher) {
-            hasher.combine(senderSigningKey)
-            hasher.combine(binding)
-        }
-    }
-
-    private struct VerifiedBindingCacheState {
-        var keys: Set<VerifiedBindingKey> = []
-        var order: [VerifiedBindingKey] = []
-        var head = 0
     }
 
     private static let maxCachedVerifiedBindings = 256
-    private static let verifiedBindingCache = OSAllocatedUnfairLock(initialState: VerifiedBindingCacheState())
+    private static let verifiedBindingCache = OSAllocatedUnfairLock(
+        initialState: BoundedCache<VerifiedBindingKey, Void>(capacity: maxCachedVerifiedBindings)
+    )
 
     static func clearVerifiedBindingCacheForPanic() {
-        verifiedBindingCache.withLock { state in
-            state.keys.removeAll(keepingCapacity: false)
-            state.order.removeAll(keepingCapacity: false)
-            state.head = 0
+        verifiedBindingCache.withLock { cache in
+            cache.removeAll(keepingCapacity: false)
         }
     }
 
@@ -187,7 +172,7 @@ enum GroupCrypto {
             return false
         }
         let cacheKey = VerifiedBindingKey(senderSigningKey: senderSigningKey, binding: binding)
-        if verifiedBindingCache.withLock({ $0.keys.contains(cacheKey) }) {
+        if verifiedBindingCache.withLock({ $0.contains(cacheKey) }) {
             return true
         }
         let bindingContent = nostrBindingContent(
@@ -204,19 +189,8 @@ enum GroupCrypto {
             xonlyPublicKey: binding.nostrPubkey
         )
         if valid {
-            verifiedBindingCache.withLock { state in
-                guard state.keys.insert(cacheKey).inserted else { return }
-                state.order.append(cacheKey)
-                while state.keys.count > Self.maxCachedVerifiedBindings,
-                      state.head < state.order.count {
-                    let evicted = state.order[state.head]
-                    state.head += 1
-                    state.keys.remove(evicted)
-                }
-                if state.head >= 64 && state.head * 2 >= state.order.count {
-                    state.order.removeFirst(state.head)
-                    state.head = 0
-                }
+            verifiedBindingCache.withLock { cache in
+                _ = cache.set(cacheKey, value: (), refreshOrder: false)
             }
         }
         return valid
