@@ -81,11 +81,7 @@ struct BridgeCourierServiceTests {
             let resolvedCenter = notificationCenter ?? NotificationCenter()
             self.ownedSuiteName = ownedSuite
             let resolvedStore = dedupStore ?? fileURL.map {
-                BridgeDropDedupStore(
-                    fileURL: $0,
-                    defaults: resolvedDefaults,
-                    notificationCenter: resolvedCenter
-                )
+                BridgeDropDedupStore(fileURL: $0, defaults: resolvedDefaults)
             }
             service = BridgeCourierService(
                 now: now,
@@ -365,11 +361,7 @@ struct BridgeCourierServiceTests {
         var date = Date()
         let messageID = "legacy-wildcard"
         let recipientKey = Fixture.randomKey()
-        let store = BridgeDropDedupStore(
-            fileURL: fileURL,
-            defaults: defaults,
-            notificationCenter: notificationCenter
-        )
+        let store = BridgeDropDedupStore(fileURL: fileURL, defaults: defaults)
         store.save(BridgeDropDedupStore.Snapshot(
             publishedDropKeys: [messageID: date],
             seenDropEventIDs: [:]
@@ -401,11 +393,7 @@ struct BridgeCourierServiceTests {
         #expect(fixture.publishedEvents.count == 1)
         fixture.service.flushDedupSnapshot()
 
-        let snapshot = BridgeDropDedupStore(
-            fileURL: fileURL,
-            defaults: defaults,
-            notificationCenter: notificationCenter
-        ).load()
+        let snapshot = BridgeDropDedupStore(fileURL: fileURL, defaults: defaults).load()
         #expect(snapshot.publishedDropKeys[messageID] == nil)
         #expect(snapshot.publishedDropKeys.count == 1)
     }

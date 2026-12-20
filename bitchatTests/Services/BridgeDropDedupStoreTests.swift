@@ -11,6 +11,7 @@ import Testing
 @testable import bitchat
 
 @Suite("Bridge drop dedup persistence")
+@MainActor
 struct BridgeDropDedupStoreTests {
 
     // MARK: - ExpiringIDSet
@@ -87,28 +88,20 @@ struct BridgeDropDedupStoreTests {
     @Test func snapshotRoundTripsThroughDisk() {
         let fileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("bridge-dedup-store-\(UUID().uuidString).json")
-        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        let (defaults, suiteName, _) = makeIsolatedDefaults()
         defer {
             defaults.removePersistentDomain(forName: suiteName)
             try? FileManager.default.removeItem(at: fileURL)
         }
         let recorded = Date(timeIntervalSince1970: 1_700_000_000)
 
-        let store = BridgeDropDedupStore(
-            fileURL: fileURL,
-            defaults: defaults,
-            notificationCenter: notificationCenter
-        )
+        let store = BridgeDropDedupStore(fileURL: fileURL, defaults: defaults)
         store.save(BridgeDropDedupStore.Snapshot(
             publishedDropKeys: ["msg-1": recorded],
             seenDropEventIDs: ["event-1": recorded]
         ))
 
-        let reloaded = BridgeDropDedupStore(
-            fileURL: fileURL,
-            defaults: defaults,
-            notificationCenter: notificationCenter
-        ).load()
+        let reloaded = BridgeDropDedupStore(fileURL: fileURL, defaults: defaults).load()
         #expect(reloaded.publishedDropKeys["msg-1"] == recorded)
         #expect(reloaded.seenDropEventIDs["event-1"] == recorded)
     }
@@ -116,28 +109,20 @@ struct BridgeDropDedupStoreTests {
     @Test func wipeRemovesTheRecord() {
         let fileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("bridge-dedup-store-\(UUID().uuidString).json")
-        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
+        let (defaults, suiteName, _) = makeIsolatedDefaults()
         defer {
             defaults.removePersistentDomain(forName: suiteName)
             try? FileManager.default.removeItem(at: fileURL)
         }
 
-        let store = BridgeDropDedupStore(
-            fileURL: fileURL,
-            defaults: defaults,
-            notificationCenter: notificationCenter
-        )
+        let store = BridgeDropDedupStore(fileURL: fileURL, defaults: defaults)
         store.save(BridgeDropDedupStore.Snapshot(
             publishedDropKeys: ["msg-1": Date()],
             seenDropEventIDs: [:]
         ))
         store.wipe()
 
-        let reloaded = BridgeDropDedupStore(
-            fileURL: fileURL,
-            defaults: defaults,
-            notificationCenter: notificationCenter
-        ).load()
+        let reloaded = BridgeDropDedupStore(fileURL: fileURL, defaults: defaults).load()
         #expect(reloaded.publishedDropKeys.isEmpty)
         #expect(reloaded.seenDropEventIDs.isEmpty)
     }
@@ -161,7 +146,7 @@ struct BridgeDropDedupStoreTests {
         }
         let recorded = Date(timeIntervalSince1970: 1_700_000_000)
         func makeStore() -> BridgeDropDedupStore {
-            BridgeDropDedupStore(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+            BridgeDropDedupStore(fileURL: fileURL, defaults: defaults)
         }
 
         PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: notificationCenter)
@@ -191,11 +176,7 @@ struct BridgeDropDedupStoreTests {
             try? FileManager.default.removeItem(at: parentDir)
         }
 
-        let seeder = BridgeDropDedupStore(
-            fileURL: fileURL,
-            defaults: defaults,
-            notificationCenter: NotificationCenter()
-        )
+        let seeder = BridgeDropDedupStore(fileURL: fileURL, defaults: defaults)
         seeder.save(
             BridgeDropDedupStore.Snapshot(
                 publishedDropKeys: ["stale-key": Date()],
@@ -205,12 +186,8 @@ struct BridgeDropDedupStoreTests {
         )
         #expect(FileManager.default.fileExists(atPath: fileURL.path))
 
-        PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: NotificationCenter())
-        let stealthStore = BridgeDropDedupStore(
-            fileURL: fileURL,
-            defaults: defaults,
-            notificationCenter: notificationCenter
-        )
+        PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: notificationCenter)
+        let stealthStore = BridgeDropDedupStore(fileURL: fileURL, defaults: defaults)
         #expect(stealthStore.load().publishedDropKeys.isEmpty)
         #expect(stealthStore.load().seenDropEventIDs.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: fileURL.path))
@@ -226,12 +203,7 @@ struct BridgeDropDedupStoreTests {
 
         // Fresh launch in Stealth with no directory yet never creates the courier folder.
         try? FileManager.default.removeItem(at: parentDir)
-        PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: NotificationCenter())
-        let freshStealth = BridgeDropDedupStore(
-            fileURL: fileURL,
-            defaults: defaults,
-            notificationCenter: notificationCenter
-        )
+        let freshStealth = BridgeDropDedupStore(fileURL: fileURL, defaults: defaults)
         _ = freshStealth.load()
         freshStealth.save(
             BridgeDropDedupStore.Snapshot(publishedDropKeys: ["k": Date()], seenDropEventIDs: [:]),
@@ -240,7 +212,7 @@ struct BridgeDropDedupStoreTests {
         #expect(!FileManager.default.fileExists(atPath: nestedDir.path))
     }
 
-    @Test @MainActor func runtimeSwitchesInvalidateQueuedWriteAndRemoveWhatMayNotStay() {
+    @Test func saveAfterASwitchReplacesTheQueuedWriteAndRemovesWhatMayNotStay() {
         let fileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("bridge-dedup-queued-\(UUID().uuidString).json")
         let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
@@ -249,18 +221,16 @@ struct BridgeDropDedupStoreTests {
             try? FileManager.default.removeItem(at: fileURL)
         }
 
-        let store = BridgeDropDedupStore(
-            fileURL: fileURL,
-            defaults: defaults,
-            notificationCenter: notificationCenter
-        )
-        // Queue an async off-main write, then immediately flip to Stealth before draining.
-        store.save(BridgeDropDedupStore.Snapshot(
+        let store = BridgeDropDedupStore(fileURL: fileURL, defaults: defaults)
+        // Queue a background write, then switch to Stealth and save again, as
+        // the service does. The queued write must not bring the file back.
+        let queued = BridgeDropDedupStore.Snapshot(
             publishedDropKeys: ["queued-stealth": Date()],
             seenDropEventIDs: ["queued-event": Date()]
-        ))
+        )
+        store.save(queued)
         PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: notificationCenter)
-        AppSupportFileStore.drainPendingWrites()
+        store.save(queued, synchronous: true)
         #expect(!FileManager.default.fileExists(atPath: fileURL.path))
 
         // Switch back to Everyday: nothing stale was persisted or resurrected.
@@ -285,36 +255,7 @@ struct BridgeDropDedupStoreTests {
         #expect(Set(afterHistoryOff.seenDropEventIDs.keys) == ["handled"])
     }
 
-    @Test func deinitRemovesPrivacyModeObserverWithoutRetainCycle() {
-        let fileURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("bridge-dedup-deinit-\(UUID().uuidString).json")
-        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
-        defer {
-            defaults.removePersistentDomain(forName: suiteName)
-            try? FileManager.default.removeItem(at: fileURL)
-        }
-
-        weak var weakStore: BridgeDropDedupStore?
-        do {
-            let store = BridgeDropDedupStore(
-                fileURL: fileURL,
-                defaults: defaults,
-                notificationCenter: notificationCenter
-            )
-            weakStore = store
-            store.save(
-                BridgeDropDedupStore.Snapshot(publishedDropKeys: ["k": Date()], seenDropEventIDs: [:]),
-                synchronous: true
-            )
-        }
-        #expect(weakStore == nil)
-
-        // Posting after deinit must not crash or touch the removed observer.
-        PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: notificationCenter)
-        #expect(FileManager.default.fileExists(atPath: fileURL.path))
-    }
-
-    @Test @MainActor func defaultStandardStoreHonorsStealthWithSharedStateGate() async {
+    @Test func defaultStandardStoreHonorsStealthWithSharedStateGate() async {
         await SharedStateTestGate.shared.withExclusiveAccess {
             let fileURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("bridge-dedup-standard-\(UUID().uuidString).json")
@@ -345,47 +286,7 @@ struct BridgeDropDedupStoreTests {
             #expect(FileManager.default.fileExists(atPath: fileURL.path))
 
             PrivacyModeSettings.setMode(.stealth, in: defaults)
-            AppSupportFileStore.drainPendingWrites()
-            #expect(!FileManager.default.fileExists(atPath: fileURL.path))
-        }
-    }
-
-    @Test func concurrentOffMainSaveRacingScrubCannotResurrectFile() async {
-        let fileURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("bridge-dedup-offmain-race-\(UUID().uuidString).json")
-        let (defaults, suiteName, notificationCenter) = makeIsolatedDefaults()
-        defer {
-            defaults.removePersistentDomain(forName: suiteName)
-            try? FileManager.default.removeItem(at: fileURL)
-        }
-
-        for iteration in 0..<25 {
-            PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: notificationCenter)
-            let store = BridgeDropDedupStore(
-                fileURL: fileURL,
-                defaults: defaults,
-                notificationCenter: notificationCenter
-            )
-            let snapshot = BridgeDropDedupStore.Snapshot(
-                publishedDropKeys: ["msg-\(iteration)": Date()],
-                seenDropEventIDs: ["ev-\(iteration)": Date()]
-            )
-
-            let suite = suiteName
-            await withTaskGroup(of: Void.self) { group in
-                group.addTask {
-                    for _ in 0..<10 {
-                        store.save(snapshot)
-                    }
-                }
-                group.addTask {
-                    if let taskDefaults = UserDefaults(suiteName: suite) {
-                        PrivacyModeSettings.setMode(.stealth, in: taskDefaults, notificationCenter: NotificationCenter())
-                    }
-                    store.scrub()
-                }
-            }
-            AppSupportFileStore.drainPendingWrites()
+            #expect(store.load().publishedDropKeys.isEmpty)
             #expect(!FileManager.default.fileExists(atPath: fileURL.path))
         }
     }

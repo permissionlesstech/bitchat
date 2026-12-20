@@ -210,8 +210,7 @@ final class BridgeCourierService: ObservableObject {
         self.notificationCenter = notificationCenter
         let resolvedStore = dedupStore ?? BridgeDropDedupStore(
             persistsToDisk: !TestEnvironment.isRunningTests,
-            defaults: defaults,
-            notificationCenter: notificationCenter
+            defaults: defaults
         )
         self.dedupStore = resolvedStore
         self.lastDedupPolicy = BridgeDropDedupStore.Policy.current(in: defaults)
