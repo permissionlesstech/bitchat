@@ -273,6 +273,27 @@ final class Conversation: ObservableObject, Identifiable {
         return .appended(trimmedMessageIDs: result.trimmedMessageIDs)
     }
 
+    /// Rewrites `senderPeerID` from `sourcePeerID` to `destinationPeerID` in
+    /// one pass (single `@Published` emission) during alias consolidation.
+    /// Returns the ID of the last rewritten message, or `nil` if none matched.
+    fileprivate func rewriteSenderPeerID(from sourcePeerID: PeerID, to destinationPeerID: PeerID) -> String? {
+        guard sourcePeerID != destinationPeerID else { return nil }
+        var rewrittenIndices: [Int] = []
+        for idx in messages.indices where messages[idx].senderPeerID == sourcePeerID {
+            rewrittenIndices.append(idx)
+        }
+        guard !rewrittenIndices.isEmpty else { return nil }
+        var updated = messages
+        var lastID: String?
+        for idx in rewrittenIndices {
+            let rewritten = updated[idx].withSenderPeerID(destinationPeerID)
+            updated[idx] = rewritten
+            lastID = rewritten.id
+        }
+        messages = updated
+        return lastID
+    }
+
     /// Applies a delivery status keyed by message ID, honoring the
     /// no-downgrade rule (the SOLE enforcement point — every delivery
     /// update flows through the store): equal statuses are skipped, and
@@ -321,13 +342,19 @@ final class Conversation: ObservableObject, Identifiable {
     @discardableResult
     fileprivate func setUnread(_ unread: Bool, firstUnreadMessageID candidateID: String? = nil) -> Bool {
         if !unread {
-            let changed = isUnread || firstUnreadMessageID != nil
-            isUnread = false
-            firstUnreadMessageID = nil
-            return changed
+            guard isUnread || firstUnreadMessageID != nil else { return false }
+            if isUnread {
+                isUnread = false
+            }
+            if firstUnreadMessageID != nil {
+                firstUnreadMessageID = nil
+            }
+            return true
         }
         let wasUnread = isUnread
-        isUnread = true
+        if !wasUnread {
+            isUnread = true
+        }
         let resolvedAnchor = earlierMessageID(firstUnreadMessageID, candidateID)
         if firstUnreadMessageID != resolvedAnchor {
             firstUnreadMessageID = resolvedAnchor
@@ -438,24 +465,24 @@ final class Conversation: ObservableObject, Identifiable {
         if current == new { return true }
 
         // Never downgrade to a weaker delivery state. Ordering of certainty:
-        // sending < sent < carried < delivered < read. A late `.sent` write
-        // (e.g. the optimistic stamp after routing) must not clobber the
-        // `.carried` the router already set when it handed a copy to a
-        // courier/bridge, nor a `.delivered`/`.read` ack. A late asynchronous
-        // failure is weaker than a confirmed recipient receipt too, so it may
-        // not replace `.delivered`/`.read`. Same for the
-        // `.sending` stamp a pre-handshake resend emits asynchronously: it
-        // can land after the message already reached `.sent`, and "Sent" was
-        // already truthful. (`.failed` → `.sending` stays allowed so a real
-        // failure retry is visible.)
+        // sending < carried < sent < delivered < read. A physical courier
+        // handoff (`.carried`) is an offline best-effort fallback, so once a
+        // live transport or Nostr relay accepts the message (`.sent`), `.sent`
+        // supersedes `.carried` and a late courier callback must not downgrade
+        // `.sent` back to `.carried`. A late asynchronous failure is weaker
+        // than a confirmed recipient receipt too, so it may not replace
+        // `.delivered`/`.read`. Same for the `.sending` stamp a pre-handshake
+        // resend emits asynchronously: it can land after the message already
+        // reached `.carried`/`.sent`, and those were already truthful.
+        // (`.failed` → `.sending` stays allowed so a real failure retry is visible.)
         switch (current, new) {
-        case (.read, .delivered), (.read, .carried), (.read, .sent), (.read, .sending), (.read, .failed):
+        case (.read, .delivered), (.read, .sent), (.read, .carried), (.read, .sending), (.read, .failed):
             return true
-        case (.delivered, .carried), (.delivered, .sent), (.delivered, .sending), (.delivered, .failed):
+        case (.delivered, .sent), (.delivered, .carried), (.delivered, .sending), (.delivered, .failed):
             return true
-        case (.carried, .sent), (.carried, .sending):
+        case (.sent, .carried), (.sent, .sending):
             return true
-        case (.sent, .sending):
+        case (.carried, .sending):
             return true
         case (_, .notSentYet):
             // .notSentYet is the pre-transport initial state; once a message
@@ -651,6 +678,16 @@ final class ConversationStore: ObservableObject {
         }
     }
 
+    /// Rewrites every message in `id` whose `senderPeerID == sourcePeerID` to
+    /// `destinationPeerID` in a single array mutation and single change event.
+    func rewriteSenderPeerID(from sourcePeerID: PeerID, to destinationPeerID: PeerID, in id: ConversationID) {
+        guard let conversation = conversationsByID[id],
+              let lastRewrittenID = conversation.rewriteSenderPeerID(from: sourcePeerID, to: destinationPeerID) else {
+            return
+        }
+        changes.send(.updated(id, messageID: lastRewrittenID))
+    }
+
     /// Applies a delivery status keyed by message ID. Returns `false` when
     /// the message is unknown or the update would downgrade the status
     /// (read beats delivered beats sent).
@@ -768,7 +805,9 @@ final class ConversationStore: ObservableObject {
             mergeSessionUnreadAnchor(anchorID, for: id)
         }
         let wasUnread = unreadConversations.contains(id)
-        unreadConversations.remove(id)
+        if wasUnread {
+            unreadConversations.remove(id)
+        }
         conversationsByID[id]?.setUnread(false)
         guard wasUnread else { return }
         changes.send(.unreadChanged(id, isUnread: false))
@@ -777,7 +816,9 @@ final class ConversationStore: ObservableObject {
     func markUnread(_ id: ConversationID, firstUnreadMessageID: String? = nil) {
         let conversation = conversation(for: id)
         let becameUnread = !unreadConversations.contains(id)
-        unreadConversations.insert(id)
+        if becameUnread {
+            unreadConversations.insert(id)
+        }
         conversation.setUnread(true, firstUnreadMessageID: firstUnreadMessageID)
         guard becameUnread else { return }
         changes.send(.unreadChanged(id, isUnread: true))
@@ -1202,21 +1243,14 @@ extension ConversationStore {
         return peerIDs
     }
 
-    /// `true` when any direct conversation contains a message with `messageID`
-    /// (O(1) via the store-level message-ID → conversation map).
-    func directConversationsContainMessage(withID messageID: String) -> Bool {
-        conversationIDs(forMessageID: messageID).contains { id in
-            if case .direct = id { return true }
-            return false
-        }
-    }
-
-    /// Message IDs across all direct conversations (read-receipt pruning
-    /// keeps only receipts whose messages still exist).
+    /// Message IDs across the direct mesh and Noise-key conversations: the
+    /// threads that use the plain read-receipt records. Pruning keeps a plain
+    /// record only while one of these threads holds its message; `nostr_`
+    /// threads keep their own records (`ScopedReadReceipt`).
     func directMessageIDs() -> Set<String> {
         var messageIDs = Set<String>()
         for (id, conversation) in conversationsByID {
-            guard case .direct = id else { continue }
+            guard case .direct(let handle) = id, !handle.routingPeerID.isGeoDM else { continue }
             messageIDs.formUnion(conversation.messageIDs)
         }
         return messageIDs

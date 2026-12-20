@@ -203,7 +203,14 @@ struct ContentComposerView: View {
 }
 
 extension ContentComposerView {
-    static func shouldDisableAutocorrection(for text: String, at insertionPoint: String.Index? = nil) -> Bool {
+    static func shouldDisableAutocorrection(
+        for text: String,
+        at insertionPoint: String.Index? = nil,
+        isPrivacyAutocorrectionDisabled: Bool = false
+    ) -> Bool {
+        if isPrivacyAutocorrectionDisabled {
+            return true
+        }
         if text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") {
             return true
         }
@@ -227,6 +234,20 @@ extension ContentComposerView {
         let nicknameEnd = token.distance(from: token.startIndex, to: hashIndex)
         return AutocompleteService.mentionPrefix(in: token, cursorPosition: nicknameEnd)?.isEmpty == false
     }
+
+    @MainActor
+    static func activeCancelOwner(
+        in voiceRecordingVM: VoiceRecordingViewModel,
+        micOwnerID: UUID
+    ) -> AnyHashable? {
+        if voiceRecordingVM.isOwned(by: micOwnerID) {
+            return micOwnerID
+        }
+        if voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad) {
+            return WalkieTalkieOwner.pad
+        }
+        return nil
+    }
 }
 
 @available(iOS 18.0, macOS 15.0, *)
@@ -234,12 +255,19 @@ private struct ComposerTextField: View {
     @Bindable var draftModel: ComposerDraftModel
     let prompt: Text
     var focus: FocusState<Bool>.Binding
+    let isPrivacyAutocorrectionDisabled: Bool
 
     var body: some View {
         let text = draftModel.messageText
         TextField("", text: $draftModel.messageText, selection: $draftModel.textSelection, prompt: prompt)
             .focused(focus)
-            .autocorrectionDisabled(ContentComposerView.shouldDisableAutocorrection(for: text, at: insertionPoint(in: text)))
+            .privacyAutocorrectionDisabled(
+                ContentComposerView.shouldDisableAutocorrection(
+                    for: text,
+                    at: insertionPoint(in: text),
+                    isPrivacyAutocorrectionDisabled: isPrivacyAutocorrectionDisabled
+                )
+            )
     }
 
     private func insertionPoint(in text: String) -> String.Index? {
@@ -251,16 +279,32 @@ private struct ComposerTextField: View {
 }
 
 private extension ContentComposerView {
+    var isRAMOnlyConversation: Bool {
+        guard let peerID = privateConversationModel.selectedPeerID else { return false }
+        return !privateConversationModel.allowsEncryptedMediaDiskCache(for: peerID)
+    }
+
     @ViewBuilder
     var messageTextField: some View {
         let prompt = Text(placeholderText).foregroundColor(palette.secondary.opacity(0.6))
+        let isRAMOnlyChat = isRAMOnlyConversation
         if #available(iOS 18.0, macOS 15.0, *) {
-            ComposerTextField(draftModel: draftModel, prompt: prompt, focus: isTextFieldFocused)
+            ComposerTextField(
+                draftModel: draftModel,
+                prompt: prompt,
+                focus: isTextFieldFocused,
+                isPrivacyAutocorrectionDisabled: isRAMOnlyChat
+            )
         } else {
             // Older SwiftUI text fields expose the draft text without the selection.
             TextField("", text: $draftModel.messageText, prompt: prompt)
                 .focused(isTextFieldFocused)
-                .autocorrectionDisabled(Self.shouldDisableAutocorrection(for: draftModel.messageText))
+                .privacyAutocorrectionDisabled(
+                    Self.shouldDisableAutocorrection(
+                        for: draftModel.messageText,
+                        isPrivacyAutocorrectionDisabled: isRAMOnlyChat
+                    )
+                )
         }
     }
 
@@ -529,7 +573,8 @@ private extension ContentComposerView {
                 }
             }
             Spacer(minLength: 4)
-            if !isSlideCanceling {
+            let cancelOwner = Self.activeCancelOwner(in: voiceRecordingVM, micOwnerID: micOwnerID)
+            if !isSlideCanceling && voiceRecordingVM.isOwned(by: micOwnerID) {
                 Text(
                     verbatim: VoiceSlideCancelGesture.directionalHint(
                         String(
@@ -544,13 +589,15 @@ private extension ContentComposerView {
                 .foregroundColor(palette.secondary)
                 .lineLimit(1)
             }
-            Button(action: { voiceRecordingVM.cancel() }) {
-                Label(Strings.cancel, systemImage: "xmark.circle")
-                    .labelStyle(.iconOnly)
-                    .font(.bitchatSystem(size: 18))
-                    .foregroundColor(tint)
+            if let cancelOwner {
+                Button(action: { voiceRecordingVM.cancel(owner: cancelOwner) }) {
+                    Label(Strings.cancel, systemImage: "xmark.circle")
+                        .labelStyle(.iconOnly)
+                        .font(.bitchatSystem(size: 18))
+                        .foregroundColor(tint)
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
         }
         .padding(10)
         .background(
@@ -685,7 +732,7 @@ private extension ContentComposerView {
                                     owner: micOwnerID
                                 )
                             }
-                            if voiceRecordingVM.state.isActive {
+                            if voiceRecordingVM.state.isActive && voiceRecordingVM.isOwned(by: micOwnerID) {
                                 micDragOffsetX = VoiceSlideCancelGesture.visualDragOffsetX(
                                     translationWidth: value.translation.width,
                                     damping: 0.35,

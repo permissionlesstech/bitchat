@@ -4,12 +4,11 @@ import Foundation
 
 /// The narrow surface `ChatDeliveryCoordinator` needs from its owner.
 ///
-/// Coordinators should depend on the minimal context they actually use rather
-/// than holding an `unowned` back-reference to the whole `ChatViewModel`. This
-/// keeps the coordinator independently testable (see
-/// `ChatDeliveryCoordinatorContextTests`) and makes its true dependencies
-/// explicit. This protocol is the exemplar for migrating the other
-/// coordinators off their `unowned let viewModel: ChatViewModel` back-refs.
+/// Coordinators depend on the minimal context they actually use and hold it
+/// `weak` rather than keeping an `unowned` back-reference to `ChatViewModel`.
+/// This keeps the coordinator independently testable (see
+/// `ChatDeliveryCoordinatorContextTests`), makes its true dependencies
+/// explicit, and prevents teardown traps.
 @MainActor
 protocol ChatDeliveryContext: AnyObject {
     var isStartupPhase: Bool { get }
@@ -31,7 +30,8 @@ protocol ChatDeliveryContext: AnyObject {
     ) -> Bool
     /// Current delivery status of the message in whichever conversation holds it.
     func deliveryStatus(forMessageID messageID: String) -> DeliveryStatus?
-    /// Message IDs across all direct conversations (read-receipt pruning).
+    /// Message IDs across the direct mesh and Noise-key conversations, whose
+    /// reads use the plain records (read-receipt pruning).
     func privateMessageIDs() -> Set<String>
     /// Drops every recorded read receipt whose message ID is not in `validMessageIDs`.
     /// Returns the number of receipts removed. (Single mutation path for the
@@ -111,21 +111,24 @@ extension ChatViewModel: ChatDeliveryContext {
     }
 
     func pruneStaleSentReadReceipts() -> Int {
-        guard !sentReadReceipts.isEmpty else { return 0 }
+        let threadRecordsRemoved = pruneStaleThreadReadRecords()
+        guard !sentReadReceipts.isEmpty else { return threadRecordsRemoved }
         var stale: [String] = []
         for id in sentReadReceipts {
             let convIDs = conversations.conversationIDs(forMessageID: id)
-            let isInDirect = convIDs.contains {
-                if case .direct = $0 { return true }
+            // A plain record belongs to mesh and Noise-key threads only; a
+            // `nostr_` copy of the ID keeps its own record.
+            let isInPlainDirect = convIDs.contains {
+                if case .direct(let handle) = $0 { return !handle.routingPeerID.isGeoDM }
                 return false
             }
-            if !isInDirect {
+            if !isInPlainDirect {
                 stale.append(id)
             }
         }
-        guard !stale.isEmpty else { return 0 }
+        guard !stale.isEmpty else { return threadRecordsRemoved }
         removeReadReceipts(stale)
-        return stale.count
+        return stale.count + threadRecordsRemoved
     }
 }
 
@@ -140,7 +143,7 @@ extension ChatDeliveryContext {
 /// retention cleanup. The store's message-ID → conversation map replaces the
 /// positional `messageLocationIndex` this coordinator used to maintain.
 final class ChatDeliveryCoordinator {
-    private unowned let context: any ChatDeliveryContext
+    private weak var context: (any ChatDeliveryContext)?
 
     init(context: any ChatDeliveryContext) {
         self.context = context
@@ -148,7 +151,7 @@ final class ChatDeliveryCoordinator {
 
     @MainActor
     func cleanupOldReadReceipts() {
-        guard !context.isStartupPhase else { return }
+        guard let context, !context.isStartupPhase else { return }
 
         let removedCount = context.pruneStaleSentReadReceipts()
         if removedCount > 0 {
@@ -163,13 +166,14 @@ final class ChatDeliveryCoordinator {
 
     @MainActor
     func deliveryStatus(for messageID: String) -> DeliveryStatus? {
-        context.deliveryStatus(forMessageID: messageID)
+        context?.deliveryStatus(forMessageID: messageID)
     }
 
     @MainActor
     @discardableResult
     func updateMessageDeliveryStatus(_ messageID: String, status: DeliveryStatus) -> Bool {
-        guard context.setDeliveryStatus(status, forMessageID: messageID) else {
+        guard let context,
+              context.setDeliveryStatus(status, forMessageID: messageID) else {
             return false
         }
         switch status {
@@ -207,7 +211,7 @@ final class ChatDeliveryCoordinator {
         default:
             return false
         }
-        guard !peerIDAliases.isEmpty else { return false }
+        guard !peerIDAliases.isEmpty, let context else { return false }
         context.markMessageDelivered(messageID, from: peerIDAliases)
         guard context.isOutgoingPrivateMessage(messageID, toAny: peerIDAliases),
               context.setDeliveryStatus(

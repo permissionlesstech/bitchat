@@ -16,7 +16,13 @@ import BitLogger
 import Combine
 import CryptoKit
 import Foundation
+import os
 import Security
+#if os(iOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 
 @MainActor
 final class GroupStore: ObservableObject {
@@ -98,9 +104,24 @@ final class GroupStore: ObservableObject {
 
     private nonisolated static let sealedMagic = Data("BCGS1\0".utf8)
     private nonisolated static let encryptionKeychainKey = "groupStoreEncryptionKey"
+    /// Start of every per-group key name; see `keychainKey(for:)`.
+    private nonisolated static let groupKeyPrefix = "groupKey-"
+
+    nonisolated static var keyScrubRecoveryNotifications: [Notification.Name] {
+        var names: [Notification.Name] = [EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification]
+        #if os(iOS)
+        names.append(UIApplication.willEnterForegroundNotification)
+        names.append(UIApplication.didBecomeActiveNotification)
+        #elseif os(macOS)
+        names.append(NSApplication.didBecomeActiveNotification)
+        #endif
+        return names
+    }
 
     /// All groups this device is a member of, in creation/join order.
-    @Published private(set) var groups: [BitchatGroup] = []
+    @Published private(set) var groups: [BitchatGroup] = [] {
+        didSet { verifiedMemberIndexDirty = true }
+    }
 
     private let keychain: KeychainManagerProtocol
     private let fileStore: AppSupportFileStore
@@ -109,10 +130,23 @@ final class GroupStore: ObservableObject {
     private let defaults: UserDefaults
     private let notificationCenter: NotificationCenter
     private nonisolated(unsafe) var privacyModeObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var keyScrubRecoveryObservers: [NSObjectProtocol] = []
+    /// True when a key scrub (RAM-only switch or `wipe()`) failed because the
+    /// keychain was locked or blocked. See `retryKeyScrubIfPending()`.
+    private var keyScrubPending = false
     private var lastPersistenceEnabled: Bool
     private var cachedEncryptionKey: SymmetricKey?
     private var keyCache: [Data: Data] = [:]
-    private var verifiedMemberBindingsByGroupID: [Data: [String: VerifiedMemberNostrBinding]] = [:]
+    private var verifiedMemberBindingsByGroupID: [Data: [String: VerifiedMemberNostrBinding]] = [:] {
+        didSet { verifiedMemberIndexDirty = true }
+    }
+    /// Reverse index (`lowercasedNostrPubkeyHex -> [(group, member)]`) rebuilt
+    /// lazily on read whenever `groups` or `verifiedMemberBindingsByGroupID` mutates.
+    private var verifiedMemberIndexDirty = true
+    private var verifiedMembersByNostrPubkey: [String: [(group: BitchatGroup, member: GroupMember)]] = [:]
+    /// Latest-wins write coalescing gate so bursty group mutations skip stale
+    /// queued JSON + ChaChaPoly off-main writes without stalling callers.
+    private let writeGate = OSAllocatedUnfairLock<UInt64>(initialState: 0)
     private var locallyParticipatedGroupIDs: Set<Data> = []
     private var pendingKeyDeliveriesByGroupID: [Data: [String: PendingKeyDelivery]] = [:]
     private var removedMemberships: [RemovedMembership] = []
@@ -120,8 +154,8 @@ final class GroupStore: ObservableObject {
     /// True when initial disk or keychain load failed with a transient error
     /// (such as locked background boot). Prevents `persist()` from overwriting
     /// durable group metadata on disk with a truncated in-memory roster.
-    private var loadUnavailable = false
-    private var isInitialLoadPending = false
+    @Published private var loadUnavailable = false
+    @Published private var isInitialLoadPending = false
     private nonisolated(unsafe) var rosterWaiters: [CheckedContinuation<Bool, Never>] = []
     private var needsPersistAfterLoad = false
     /// Group IDs explicitly removed while `loadUnavailable` or initial async
@@ -181,6 +215,21 @@ final class GroupStore: ObservableObject {
                     self?.handlePrivacyModeChanged()
                 }
             }
+            keyScrubRecoveryObservers = Self.keyScrubRecoveryNotifications.map { name in
+                notificationCenter.addObserver(
+                    forName: name,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        if name == EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification {
+                            self?.handleProtectedDataAvailable()
+                        } else {
+                            self?.retryKeyScrubIfPending()
+                        }
+                    }
+                }
+            }
         }
         if !PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
             // Stealth / RAM-only mode: never restore durable disk history and
@@ -190,7 +239,7 @@ final class GroupStore: ObservableObject {
                     Self.secureDeleteFile(at: diskURL)
                 }
             }
-            _ = keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
+            scrubDurableKeys()
         } else if loadSynchronously {
             loadFromDisk()
         } else {
@@ -204,6 +253,9 @@ final class GroupStore: ObservableObject {
         }
         if let privacyModeObserver {
             notificationCenter.removeObserver(privacyModeObserver)
+        }
+        for observer in keyScrubRecoveryObservers {
+            notificationCenter.removeObserver(observer)
         }
     }
 
@@ -260,6 +312,33 @@ final class GroupStore: ObservableObject {
             return nil
         }
         return binding.nostrPubkeyHex
+    }
+
+    /// O(1) reverse lookup of every `(group, member)` whose verified Nostr binding
+    /// matches `normalizedHex` (64-hex lowercased). Callers still apply live trust
+    /// and block checks on the matched candidates.
+    func verifiedMembers(forNostrPubkeyHex normalizedHex: String) -> [(group: BitchatGroup, member: GroupMember)] {
+        if verifiedMemberIndexDirty {
+            rebuildVerifiedMemberNostrIndex()
+        }
+        return verifiedMembersByNostrPubkey[normalizedHex] ?? []
+    }
+
+    private func rebuildVerifiedMemberNostrIndex() {
+        verifiedMemberIndexDirty = false
+        verifiedMembersByNostrPubkey.removeAll(keepingCapacity: true)
+        guard !verifiedMemberBindingsByGroupID.isEmpty, !groups.isEmpty else { return }
+        for group in groups {
+            guard let bindings = verifiedMemberBindingsByGroupID[group.groupID], !bindings.isEmpty else {
+                continue
+            }
+            for member in group.members {
+                if let binding = bindings[member.fingerprint],
+                   binding.signingKey == member.signingKey {
+                    verifiedMembersByNostrPubkey[binding.nostrPubkeyHex, default: []].append((group, member))
+                }
+            }
+        }
     }
 
     /// True when the local user created, managed, or sent messages in `groupID`.
@@ -324,26 +403,51 @@ final class GroupStore: ObservableObject {
         kind: PendingKeyDelivery.Kind,
         epoch: UInt32
     ) {
-        guard let group = group(withID: groupID),
-              group.isMember(fingerprint: memberFingerprint) else {
-            return
+        recordPendingKeyDeliveries(
+            groupID: groupID,
+            entries: [(memberFingerprint: memberFingerprint, kind: kind, epoch: epoch)]
+        )
+    }
+
+    func recordPendingKeyDeliveries(
+        groupID: Data,
+        entries: [(memberFingerprint: String, kind: PendingKeyDelivery.Kind, epoch: UInt32)]
+    ) {
+        guard !entries.isEmpty, let group = group(withID: groupID) else { return }
+        var changed = false
+        for item in entries {
+            guard group.isMember(fingerprint: item.memberFingerprint) else { continue }
+            let existing = pendingKeyDeliveriesByGroupID[groupID]?[item.memberFingerprint]
+            // Keep `.invite` sticky if the member never received their initial invite
+            // before a subsequent rotation bumped the epoch.
+            let effectiveKind: PendingKeyDelivery.Kind = (existing?.kind == .invite) ? .invite : item.kind
+            let effectiveEpoch = max(existing?.epoch ?? 0, item.epoch)
+            let next = PendingKeyDelivery(kind: effectiveKind, epoch: effectiveEpoch)
+            guard existing != next else { continue }
+            pendingKeyDeliveriesByGroupID[groupID, default: [:]][item.memberFingerprint] = next
+            changed = true
         }
-        let existing = pendingKeyDeliveriesByGroupID[groupID]?[memberFingerprint]
-        // Keep `.invite` sticky if the member never received their initial invite
-        // before a subsequent rotation bumped the epoch.
-        let effectiveKind: PendingKeyDelivery.Kind = (existing?.kind == .invite) ? .invite : kind
-        let effectiveEpoch = max(existing?.epoch ?? 0, epoch)
-        let next = PendingKeyDelivery(kind: effectiveKind, epoch: effectiveEpoch)
-        guard existing != next else { return }
-        pendingKeyDeliveriesByGroupID[groupID, default: [:]][memberFingerprint] = next
-        persist()
+        if changed {
+            persist()
+        }
     }
 
     func clearPendingKeyDelivery(groupID: Data, memberFingerprint: String) {
-        guard var groupPending = pendingKeyDeliveriesByGroupID[groupID],
-              groupPending.removeValue(forKey: memberFingerprint) != nil else {
+        clearPendingKeyDeliveries(groupID: groupID, memberFingerprints: [memberFingerprint])
+    }
+
+    func clearPendingKeyDeliveries(groupID: Data, memberFingerprints: [String]) {
+        guard !memberFingerprints.isEmpty,
+              var groupPending = pendingKeyDeliveriesByGroupID[groupID] else {
             return
         }
+        var changed = false
+        for fp in memberFingerprints {
+            if groupPending.removeValue(forKey: fp) != nil {
+                changed = true
+            }
+        }
+        guard changed else { return }
         if groupPending.isEmpty {
             pendingKeyDeliveriesByGroupID.removeValue(forKey: groupID)
         } else {
@@ -380,13 +484,44 @@ final class GroupStore: ObservableObject {
         return group
     }
 
+    /// Batch-restores groups from an identity recovery backup, persisting the
+    /// sealed group envelope once instead of once per group.
+    func restoreFromBackupBatch(_ items: [(group: BitchatGroup, key: Data)]) {
+        guard !items.isEmpty else { return }
+        if (isInitialLoadPending || loadUnavailable) && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
+            loadFromDisk()
+        }
+        var restoredAny = false
+        for item in items {
+            if let current = self.group(withID: item.group.groupID), current.epoch > item.group.epoch {
+                continue
+            }
+            if upsert(item.group, key: item.key, shouldPersist: false) {
+                restoredAny = true
+            }
+        }
+        if restoredAny {
+            persist()
+        }
+    }
+
     /// Inserts or replaces a group and its current key. Rejects rosters over
     /// the hard cap, groups whose creator is missing from the roster, new
     /// groups beyond the store cap, and any change to the creator (fingerprint
     /// or signing key) of a group already held, so no caller can hand a known
     /// groupID to a different creator.
     @discardableResult
-    func upsert(_ group: BitchatGroup, key: Data) -> Bool {
+    func upsert(_ group: BitchatGroup, key: Data, isUnsolicitedInvite: Bool = false) -> Bool {
+        upsert(group, key: key, isUnsolicitedInvite: isUnsolicitedInvite, shouldPersist: true)
+    }
+
+    @discardableResult
+    private func upsert(
+        _ group: BitchatGroup,
+        key: Data,
+        isUnsolicitedInvite: Bool = false,
+        shouldPersist: Bool
+    ) -> Bool {
         guard key.count == BitchatGroup.keyLength,
               Self.isWellFormed(group) else { return false }
         if loadUnavailable && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
@@ -404,15 +539,39 @@ final class GroupStore: ObservableObject {
                 )
                 return false
             }
-        } else if groups.count >= BitchatGroup.maxGroups {
-            SecureLogger.warning(
-                "Refusing new group \(group.groupID.hexEncodedString().prefix(8))…: group store at cap (\(BitchatGroup.maxGroups))",
-                category: .security
-            )
-            return false
+        } else {
+            if isUnsolicitedInvite {
+                let unsolicitedGroups = groups.filter { !locallyParticipatedGroupIDs.contains($0.groupID) }
+                let fromCreatorCount = unsolicitedGroups.filter { $0.creatorFingerprint == group.creatorFingerprint }.count
+                if fromCreatorCount >= BitchatGroup.maxUnsolicitedGroupsPerCreator {
+                    SecureLogger.warning(
+                        "Refusing unsolicited group invite from \(group.creatorFingerprint.prefix(8))…: per-creator quota (\(BitchatGroup.maxUnsolicitedGroupsPerCreator)) reached",
+                        category: .security
+                    )
+                    return false
+                }
+                if unsolicitedGroups.count >= BitchatGroup.maxTotalUnsolicitedGroups {
+                    SecureLogger.warning(
+                        "Refusing unsolicited group invite \(group.groupID.hexEncodedString().prefix(8))…: unsolicited group quota (\(BitchatGroup.maxTotalUnsolicitedGroups)) reached",
+                        category: .security
+                    )
+                    return false
+                }
+            }
+            if groups.count >= BitchatGroup.maxGroups {
+                SecureLogger.warning(
+                    "Refusing new group \(group.groupID.hexEncodedString().prefix(8))…: group store at cap (\(BitchatGroup.maxGroups))",
+                    category: .security
+                )
+                return false
+            }
         }
         if PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
-            guard keychain.saveIdentityKey(key, forKey: Self.keychainKey(for: group.groupID)) else {
+            retryKeyScrubIfPending(repersistEverydayState: false)
+            // While the scrub is pending, keep the key in RAM only. The retry
+            // saves it after the stale keys are deleted.
+            if !keyScrubPending,
+               !keychain.saveIdentityKey(key, forKey: Self.keychainKey(for: group.groupID)) {
                 SecureLogger.error("Failed to store group key in keychain", category: .security)
                 return false
             }
@@ -427,7 +586,9 @@ final class GroupStore: ObservableObject {
         } else {
             groups.append(sanitized)
         }
-        persist()
+        if shouldPersist {
+            persist()
+        }
         return true
     }
 
@@ -555,9 +716,10 @@ final class GroupStore: ObservableObject {
         crewModeEnabled: Bool? = nil
     ) -> (group: BitchatGroup, key: Data)? {
         guard let existing = group(withID: groupID),
+              existing.epoch < BitchatGroup.maxEpoch,
               let newKey = Self.randomBytes(BitchatGroup.keyLength) else { return nil }
         var rotated = existing
-        rotated.epoch = existing.epoch &+ 1
+        rotated.epoch = existing.epoch + 1
         rotated.members = members
         let memberFPs = Set(members.map(\.fingerprint))
         let nextAdmins = (adminFingerprints ?? existing.adminFingerprints).filter { memberFPs.contains($0) }
@@ -593,15 +755,17 @@ final class GroupStore: ObservableObject {
     /// here keeps the store safe to wipe on its own.)
     func wipe() {
         lifecycleGeneration &+= 1
+        _ = writeGate.withLock { $0 &+= 1; return $0 }
         finishRosterWaiters(ready: false)
         isInitialLoadPending = false
         needsPersistAfterLoad = false
         loadUnavailable = false
         removedGroupIDsWhileUnavailable.removeAll()
+        // Delete by prefix: groups with a pending or failed load are not in `groups`.
+        scrubDurableKeys()
         for group in groups {
             _ = keychain.deleteIdentityKey(forKey: Self.keychainKey(for: group.groupID))
         }
-        _ = keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
         cachedEncryptionKey = nil
         groups.removeAll()
         keyCache.removeAll()
@@ -619,7 +783,7 @@ final class GroupStore: ObservableObject {
     // MARK: - Internals
 
     private nonisolated static func keychainKey(for groupID: Data) -> String {
-        "groupKey-\(groupID.hexEncodedString())"
+        "\(groupKeyPrefix)\(groupID.hexEncodedString())"
     }
 
     /// Structural invariants every stored group satisfies: a well-sized ID,
@@ -628,6 +792,7 @@ final class GroupStore: ObservableObject {
     private nonisolated static func isWellFormed(_ group: BitchatGroup) -> Bool {
         let trimmedName = group.name.trimmingCharacters(in: .whitespacesAndNewlines)
         return group.groupID.count == BitchatGroup.groupIDLength
+            && group.epoch <= BitchatGroup.maxEpoch
             && !trimmedName.isEmpty
             && trimmedName.count <= BitchatGroup.maxNameLength
             && group.name.utf8.count <= BitchatGroup.maxNameUTF8Bytes
@@ -722,7 +887,8 @@ final class GroupStore: ObservableObject {
             needsPersistAfterLoad = false
             loadUnavailable = false
             cachedEncryptionKey = nil
-            _ = keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
+            // Delete by prefix: groups with a pending or failed load are not in `groups`.
+            scrubDurableKeys()
             for group in groups {
                 _ = keychain.deleteIdentityKey(forKey: Self.keychainKey(for: group.groupID))
             }
@@ -731,14 +897,44 @@ final class GroupStore: ObservableObject {
                     Self.secureDeleteFile(at: fileURL)
                 }
             }
+        } else if keyScrubPending {
+            retryKeyScrubIfPending()
         } else if !groups.isEmpty || !removedMemberships.isEmpty {
             // Re-entering persistent Everyday Mode: seal current in-memory groups.
-            for group in groups {
-                if let key = keyCache[group.groupID] {
-                    _ = keychain.saveIdentityKey(key, forKey: Self.keychainKey(for: group.groupID))
-                }
-            }
+            saveCachedGroupKeys()
             persist()
+        }
+    }
+
+    private func saveCachedGroupKeys() {
+        for group in groups {
+            if let key = keyCache[group.groupID] {
+                _ = keychain.saveIdentityKey(key, forKey: Self.keychainKey(for: group.groupID))
+            }
+        }
+    }
+
+    /// Deletes the store key and the key of every group. The deletion goes by
+    /// name prefix, because the IDs of unloaded groups were only in the deleted
+    /// file. A failure stays pending for `retryKeyScrubIfPending()`.
+    private func scrubDurableKeys() {
+        let storeKeyDeleted = keychain.deleteIdentityKey(forKey: Self.encryptionKeychainKey)
+        let groupKeysDeleted = keychain.deleteIdentityKeys(withPrefix: Self.groupKeyPrefix)
+        keyScrubPending = !(storeKeyDeleted && groupKeysDeleted)
+    }
+
+    /// Finishes a failed key scrub once the keychain unlocks. In Everyday Mode,
+    /// live in-memory group keys are saved again after the stale keys are deleted.
+    private func retryKeyScrubIfPending(repersistEverydayState: Bool = true) {
+        guard keyScrubPending else { return }
+        cachedEncryptionKey = nil
+        scrubDurableKeys()
+        guard !keyScrubPending else { return }
+        if PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
+            saveCachedGroupKeys()
+            if repersistEverydayState, !groups.isEmpty || !removedMemberships.isEmpty {
+                persist()
+            }
         }
     }
 
@@ -812,11 +1008,22 @@ final class GroupStore: ObservableObject {
     }
 
     private func persist() {
+        retryKeyScrubIfPending(repersistEverydayState: false)
         guard let fileURL = fileStore.fileURL else { return }
+        let expectedWrite = writeGate.withLock { state -> UInt64 in
+            state &+= 1
+            return state
+        }
+        let gate = writeGate
         if !shouldPersistToDisk {
             AppSupportFileStore.performOffMain {
+                guard gate.withLock({ $0 == expectedWrite }) else { return }
                 Self.secureDeleteFile(at: fileURL)
             }
+            return
+        }
+        guard !keyScrubPending else {
+            SecureLogger.warning("⚠️ Skipping group store save while a key scrub is pending", category: .security)
             return
         }
         if isInitialLoadPending {
@@ -827,11 +1034,13 @@ final class GroupStore: ObservableObject {
             loadFromDisk()
         }
         guard !loadUnavailable else {
+            needsPersistAfterLoad = true
             SecureLogger.warning("⚠️ Skipping group store save while prior disk/keychain load was unavailable", category: .security)
             return
         }
         if groups.isEmpty && removedMemberships.isEmpty {
             AppSupportFileStore.performOffMain {
+                guard gate.withLock({ $0 == expectedWrite }) else { return }
                 Self.secureDeleteFile(at: fileURL)
             }
             return
@@ -843,12 +1052,21 @@ final class GroupStore: ObservableObject {
         let envelope = makePersistedEnvelope()
         let store = fileStore
         AppSupportFileStore.performOffMain {
+            guard gate.withLock({ $0 == expectedWrite }) else { return }
             do {
                 let sealed = try Self.sealEnvelope(envelope, using: encryptionKey)
+                guard gate.withLock({ $0 == expectedWrite }) else { return }
                 try store.writeRaw(sealed)
             } catch {
                 SecureLogger.error("Failed to persist sealed group store: \(error)", category: .session)
             }
+        }
+    }
+
+    private func handleProtectedDataAvailable() {
+        retryKeyScrubIfPending()
+        if loadUnavailable && !isInitialLoadPending && shouldPersistToDisk {
+            loadFromDiskAsync()
         }
     }
 
@@ -866,11 +1084,6 @@ final class GroupStore: ObservableObject {
             loadUnavailable = false
             removedGroupIDsWhileUnavailable.removeAll()
             Self.secureDeleteFile(at: fileURL)
-            return
-        }
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            loadUnavailable = false
-            removedGroupIDsWhileUnavailable.removeAll()
             return
         }
 

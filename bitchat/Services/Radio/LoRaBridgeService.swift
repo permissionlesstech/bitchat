@@ -70,32 +70,46 @@ enum LoRaRelayPolicy {
     static let maxBridgedInboundTTL: UInt8 = 3
 
     /// Determines whether `packet` is eligible to cross a slow sub-GHz LoRa
-    /// link and assigns its queue priority. Returns `nil` for ineligible types
-    /// (voice, media, fragments, sync, announces, handshakes, pings).
+    /// link and assigns its queue priority. Checks TTL and packet type BEFORE
+    /// encoding/compressing so ineligible types (fragments, file transfers,
+    /// voice, announces, handshakes, pings, sync) never pay `BinaryProtocol.encode`.
     static func admissionPriority(for packet: BitchatPacket) -> LoRaTrafficPriority? {
-        guard packet.ttl > 0 else { return nil }
-        guard let rawBytes = packet.toBinaryData(padding: false),
-              !rawBytes.isEmpty,
-              rawBytes.count <= LoRaChunkFrame.maxEncodedPacketBytes else {
-            return nil
-        }
+        admittedPacket(for: packet)?.priority
+    }
 
+    /// Evaluates eligibility and returns both the assigned priority and the
+    /// unpadded wire encoding so callers avoid re-encoding the packet.
+    static func admittedPacket(for packet: BitchatPacket) -> (priority: LoRaTrafficPriority, rawBytes: Data)? {
+        guard packet.ttl > 0 else { return nil }
         guard let type = MessageType(rawValue: packet.type) else { return nil }
+        let priority: LoRaTrafficPriority
+        let maxEncodedBytes: Int
         switch type {
         case .groupMessage:
-            return rawBytes.count <= maxGroupPayloadBytes ? .critical : nil
+            priority = .critical
+            maxEncodedBytes = min(maxGroupPayloadBytes, LoRaChunkFrame.maxEncodedPacketBytes)
         case .courierEnvelope:
-            return rawBytes.count <= maxCourierPayloadBytes ? .high : nil
+            priority = .high
+            maxEncodedBytes = min(maxCourierPayloadBytes, LoRaChunkFrame.maxEncodedPacketBytes)
         case .noiseEncrypted:
             // Compact encrypted text/receipts only; reject padded media chunks.
-            return rawBytes.count <= maxCompactMessageBytes ? .high : nil
+            priority = .high
+            maxEncodedBytes = min(maxCompactMessageBytes, LoRaChunkFrame.maxEncodedPacketBytes)
         case .message, .boardPost:
-            return rawBytes.count <= maxCompactMessageBytes ? .normal : nil
+            priority = .normal
+            maxEncodedBytes = min(maxCompactMessageBytes, LoRaChunkFrame.maxEncodedPacketBytes)
         case .announce, .announceV2, .leave, .requestSync, .noiseHandshake,
              .fragment, .fileTransfer, .prekeyBundle, .ping, .pong,
              .nostrCarrier, .voiceFrame:
             return nil
         }
+
+        guard let rawBytes = packet.toBinaryData(padding: false),
+              !rawBytes.isEmpty,
+              rawBytes.count <= maxEncodedBytes else {
+            return nil
+        }
+        return (priority, rawBytes)
     }
 }
 
@@ -261,7 +275,11 @@ final class LiveCoreBluetoothLoRaBackend: NSObject, LoRaRadioBackend {
                 )
             }
         } else if manager.state == .unauthorized || manager.state == .unsupported {
-            onConnectionStateChanged?(.unavailable(reason: "Bluetooth unavailable for LoRa radio."))
+            onConnectionStateChanged?(.unavailable(reason: String(
+                localized: "tri_band.lora.error.bluetooth_unavailable",
+                defaultValue: "Bluetooth unavailable for LoRa radio.",
+                comment: "Error status when Bluetooth is unavailable for the LoRa bridge"
+            )))
         } else {
             pendingScanAfterPowerOn = true
             onConnectionStateChanged?(.scanning)
@@ -467,11 +485,23 @@ extension LiveCoreBluetoothLoRaBackend: CBCentralManagerDelegate, CBPeripheralDe
                 }
             case .poweredOff:
                 self.disconnect()
-                self.onConnectionStateChanged?(.unavailable(reason: "Bluetooth is powered off."))
+                self.onConnectionStateChanged?(.unavailable(reason: String(
+                    localized: "tri_band.lora.error.bluetooth_off",
+                    defaultValue: "Bluetooth is powered off.",
+                    comment: "Error status when Bluetooth is powered off while scanning for LoRa radios"
+                )))
             case .unauthorized:
-                self.onConnectionStateChanged?(.unavailable(reason: "Bluetooth permission denied."))
+                self.onConnectionStateChanged?(.unavailable(reason: String(
+                    localized: "tri_band.lora.error.bluetooth_denied",
+                    defaultValue: "Bluetooth permission denied.",
+                    comment: "Error status when Bluetooth permission is denied for LoRa radio scanning"
+                )))
             case .unsupported:
-                self.onConnectionStateChanged?(.unavailable(reason: "Bluetooth LE unsupported."))
+                self.onConnectionStateChanged?(.unavailable(reason: String(
+                    localized: "tri_band.lora.error.bluetooth_unsupported",
+                    defaultValue: "Bluetooth LE unsupported.",
+                    comment: "Error status when Bluetooth LE is unsupported on the device"
+                )))
             default:
                 break
             }
@@ -710,10 +740,12 @@ final class LoRaBridgeService: ObservableObject {
     /// Injectable drain scheduler for deterministic tests.
     var scheduleDrain: (@MainActor (_ delay: TimeInterval, _ action: @escaping @MainActor @Sendable () -> Void) -> Void)?
 
-    /// Advertise `.loraBridge` on BLE mesh only when enabled AND an external
-    /// LoRa radio is actively connected.
+    /// Advertise `.loraBridge` on BLE mesh only when enabled, Stealth Mode is
+    /// off, AND an external LoRa radio is actively connected.
     var shouldAdvertiseCapability: Bool {
-        isEnabled && connectionState.isConnected
+        isEnabled
+            && connectionState.isConnected
+            && PrivacyModeSettings.currentMode(in: userDefaults) != .stealth
     }
 
     /// Pure read-only airtime utilization fraction in `[0, 1]`. Safe to read
@@ -759,14 +791,30 @@ final class LoRaBridgeService: ObservableObject {
     // MARK: - Controls
 
     func setEnabled(_ enabled: Bool) {
+        let effective = enabled && PrivacyModeSettings.currentMode(in: userDefaults) != .stealth
         TriBandRadioSettings.setLoRaBridgeEnabled(enabled, in: userDefaults)
-        if isEnabled != enabled {
-            isEnabled = enabled
+        if isEnabled != effective {
+            isEnabled = effective
         }
-        if !enabled {
+        if !effective {
             disconnectRadio()
             clearQueues()
         } else {
+            pruneAirtimeWindow()
+        }
+        onAvailabilityChanged?(shouldAdvertiseCapability)
+    }
+
+    func refreshForPrivacyMode() {
+        let effective = TriBandRadioSettings.isLoRaBridgeEnabled(in: userDefaults)
+        if !effective {
+            if isEnabled {
+                isEnabled = false
+            }
+            disconnectRadio()
+            clearQueues()
+        } else if !isEnabled {
+            isEnabled = true
             pruneAirtimeWindow()
         }
         onAvailabilityChanged?(shouldAdvertiseCapability)
@@ -813,17 +861,20 @@ final class LoRaBridgeService: ObservableObject {
     @discardableResult
     func enqueueForLoRaBridge(_ packet: BitchatPacket) -> Bool {
         guard isEnabled, connectionState.isConnected else { return false }
-        guard let priority = LoRaRelayPolicy.admissionPriority(for: packet) else {
+        guard let admitted = LoRaRelayPolicy.admittedPacket(for: packet) else {
             return false
         }
-        guard let frames = LoRaFrameCodec.encodePacket(packet, preset: regionPreset),
-              let firstFrame = frames.first else {
-            return false
-        }
-
-        let packetID = firstFrame.packetID
+        let packetID = LoRaFrameCodec.stablePacketID(for: packet)
         // Loop prevention: never re-transmit a packet we already bridged in or out.
         guard !seenPacketIDSet.contains(packetID) else { return false }
+        guard let frames = LoRaFrameCodec.encodeRawPayload(
+            admitted.rawBytes,
+            maxAirFrameBytes: regionPreset.maxAirFrameBytes,
+            packetIDOverride: packetID
+        ), !frames.isEmpty else {
+            return false
+        }
+        let priority = admitted.priority
         recordSeenPacketID(packetID)
 
         let entry = OutboundQueueEntry(
@@ -941,7 +992,17 @@ final class LoRaBridgeService: ObservableObject {
         onInboundMeshPacket?(packet)
     }
 
-    // MARK: - Panic Wipe
+    // MARK: - Identity Replacement & Panic Wipe
+
+    /// Clears queued frames, reassembly buffers, and packet-ID history from a
+    /// replaced local identity without altering the user's radio preference.
+    func resetForIdentityChange() {
+        clearQueues()
+        seenPacketIDs.removeAll(keepingCapacity: false)
+        seenPacketIDSet.removeAll(keepingCapacity: false)
+        packetsBridgedOutbound = 0
+        packetsBridgedInbound = 0
+    }
 
     func resetForPanic() {
         drainTask?.cancel()

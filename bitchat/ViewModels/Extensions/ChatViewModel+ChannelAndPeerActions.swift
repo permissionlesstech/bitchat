@@ -78,8 +78,10 @@ extension ChatViewModel {
     /// - Parameter content: The message content to send
     /// - Note: Automatically handles command processing if content starts with '/'
     ///         Routes to private chat if one is selected, otherwise broadcasts
+    /// - Returns: Whether the outgoing coordinator accepted the message for processing.
+    @discardableResult
     @MainActor
-    func sendMessage(_ content: String) {
+    func sendMessage(_ content: String) -> Bool {
         outgoingCoordinator.sendMessage(content)
     }
 
@@ -218,6 +220,7 @@ extension ChatViewModel {
         }
         if blocked {
             nostrPeerRouteStore.removeRoute(forFingerprint: fingerprint)
+            handleTriBandPeerBlocked(peerID)
         }
         syncDirectNostrRoutes()
         addCommandOutput(
@@ -230,6 +233,24 @@ extension ChatViewModel {
                 displayName
             )
         )
+    }
+
+    @MainActor
+    func handleTriBandPeerBlocked(_ peerID: PeerID) {
+        let cancelledWiFiTransferIDs = TriBandRadioCoordinator.shared.handlePeerBlocked(peerID)
+        failBlockedWiFiMediaTransfers(cancelledWiFiTransferIDs)
+    }
+
+    @MainActor
+    func failBlockedWiFiMediaTransfers(_ transferIDs: [String]) {
+        for transferID in transferIDs {
+            for messageID in mediaTransferCoordinator.transferIdToMessageIDs[transferID] ?? [] {
+                mediaTransferCoordinator.handleMediaSendFailure(
+                    messageID: messageID,
+                    reason: mediaTransferCoordinator.privateMediaNotDeliveredReason
+                )
+            }
+        }
     }
 
     func displayNameForNostrPubkey(_ pubkeyHex: String) -> String {
@@ -249,6 +270,7 @@ extension ChatViewModel {
     /// Add a local system message to a private chat (no network send)
     @MainActor
     func addLocalPrivateSystemMessage(_ content: String, to peerID: PeerID) {
+        guard !isPanicResetting else { return }
         let systemMessage = BitchatMessage(
             sender: "system",
             content: content,
@@ -344,12 +366,14 @@ extension ChatViewModel {
         var routes: [PeerID: String] = [:]
 
         // 1. Learned mutual-DM Nostr routes (cryptographically bound over Noise).
-        for (noiseKey, route) in nostrPeerRouteStore.routes {
-            let fingerprint = noiseKey.sha256Fingerprint()
-            guard !identityManager.isBlocked(fingerprint: fingerprint),
-                  !identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) else { continue }
-            routes[PeerID(hexData: noiseKey)] = route.nostrPubkeyHex
-            routes[PeerID(publicKey: noiseKey)] = route.nostrPubkeyHex
+        if !isStealthMode {
+            for (noiseKey, route) in nostrPeerRouteStore.routes {
+                let fingerprint = noiseKey.sha256Fingerprint()
+                guard !identityManager.isBlocked(fingerprint: fingerprint),
+                      !identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) else { continue }
+                routes[PeerID(hexData: noiseKey)] = route.nostrPubkeyHex
+                routes[PeerID(publicKey: noiseKey)] = route.nostrPubkeyHex
+            }
         }
 
         // 2. Shared encrypted private-group members whose Nostr pubkeys were
@@ -371,10 +395,17 @@ extension ChatViewModel {
         }
 
         // 3. Peers known through the account mailbox without a Noise identity.
-        for (peerID, rawPubkey) in nostrKeyMapping where peerID.isGeoDM && geoDMGeohashByPeerID[peerID] == nil {
-            guard let pubkeyHex = FavoritesPersistenceService.nostrPubkeyHex(from: rawPubkey),
-                  !identityManager.isNostrBlocked(pubkeyHexLowercased: pubkeyHex),
-                  NostrPeerInteropStore.shared.accountDMMode(for: peerID, mappedPubkey: pubkeyHex, geohash: nil) != nil else {
+        // Iterate only interop-tracked pubkeys instead of scanning the full
+        // `nostrKeyMapping` dictionary (which also holds ephemeral geohash speakers).
+        for (rawPubkey, _) in NostrPeerInteropStore.shared.allModes() {
+            guard let pubkeyHex = FavoritesPersistenceService.nostrPubkeyHex(from: rawPubkey) else {
+                continue
+            }
+            let peerID = PeerID(nostr_: pubkeyHex)
+            guard geoDMGeohashByPeerID[peerID] == nil,
+                  let mappedRaw = nostrKeyMapping[peerID],
+                  FavoritesPersistenceService.nostrPubkeyHex(from: mappedRaw) == pubkeyHex,
+                  !identityManager.isNostrBlocked(pubkeyHexLowercased: pubkeyHex) else {
                 continue
             }
             if routes[peerID] == nil {
@@ -406,7 +437,7 @@ extension ChatViewModel {
                fav.relationship.isFavorite {
                 return true
             }
-            if nostrPeerRouteStore.route(forFingerprint: creatorFP) != nil {
+            if !isStealthMode, nostrPeerRouteStore.route(forFingerprint: creatorFP) != nil {
                 return true
             }
             return false

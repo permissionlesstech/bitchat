@@ -10,6 +10,7 @@ import BitFoundation
 import BitSecp256k1
 import CryptoKit
 import Foundation
+import os
 import Security
 
 // MARK: - Crypto
@@ -34,13 +35,48 @@ enum GroupCrypto {
     ///   into a decrypted message.
     /// - `schnorrSignature` (by `nostrPubkey`): stops a malicious member from
     ///   claiming another user's Nostr public key under their own signing key.
-    struct SignedNostrBinding: Equatable {
+    struct SignedNostrBinding: Equatable, Hashable, Sendable {
         let nostrPubkey: Data
         let ed25519Signature: Data
         let schnorrSignature: Data
 
         var nostrPubkeyHex: String {
             nostrPubkey.hexEncodedString().lowercased()
+        }
+    }
+
+    /// Bounded memoization cache for complete, already-verified `(senderSigningKey,
+    /// SignedNostrBinding)` proofs. Keying on all 192 proof bytes makes a cache hit
+    /// cryptographically equivalent to re-verifying Ed25519 + BIP-340 Schnorr while
+    /// avoiding repeated elliptic-curve verifications for repeat group senders.
+    private struct VerifiedBindingKey: Hashable, Sendable {
+        let senderSigningKey: Data
+        let binding: SignedNostrBinding
+
+        static func == (lhs: VerifiedBindingKey, rhs: VerifiedBindingKey) -> Bool {
+            lhs.senderSigningKey == rhs.senderSigningKey && lhs.binding == rhs.binding
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(senderSigningKey)
+            hasher.combine(binding)
+        }
+    }
+
+    private struct VerifiedBindingCacheState {
+        var keys: Set<VerifiedBindingKey> = []
+        var order: [VerifiedBindingKey] = []
+        var head = 0
+    }
+
+    private static let maxCachedVerifiedBindings = 256
+    private static let verifiedBindingCache = OSAllocatedUnfairLock(initialState: VerifiedBindingCacheState())
+
+    static func clearVerifiedBindingCacheForPanic() {
+        verifiedBindingCache.withLock { state in
+            state.keys.removeAll(keepingCapacity: false)
+            state.order.removeAll(keepingCapacity: false)
+            state.head = 0
         }
     }
 
@@ -150,6 +186,10 @@ enum GroupCrypto {
               binding.schnorrSignature.count == 64 else {
             return false
         }
+        let cacheKey = VerifiedBindingKey(senderSigningKey: senderSigningKey, binding: binding)
+        if verifiedBindingCache.withLock({ $0.keys.contains(cacheKey) }) {
+            return true
+        }
         let bindingContent = nostrBindingContent(
             senderSigningKey: senderSigningKey,
             nostrPubkey: binding.nostrPubkey
@@ -158,11 +198,28 @@ enum GroupCrypto {
             return false
         }
         let digest = Data(SHA256.hash(data: bindingContent))
-        return BitSecp256k1.verifySchnorr(
+        let valid = BitSecp256k1.verifySchnorr(
             signature: binding.schnorrSignature,
             message: Array(digest),
             xonlyPublicKey: binding.nostrPubkey
         )
+        if valid {
+            verifiedBindingCache.withLock { state in
+                guard state.keys.insert(cacheKey).inserted else { return }
+                state.order.append(cacheKey)
+                while state.keys.count > Self.maxCachedVerifiedBindings,
+                      state.head < state.order.count {
+                    let evicted = state.order[state.head]
+                    state.head += 1
+                    state.keys.remove(evicted)
+                }
+                if state.head >= 64 && state.head * 2 >= state.order.count {
+                    state.order.removeFirst(state.head)
+                    state.head = 0
+                }
+            }
+        }
+        return valid
     }
 
     /// Legacy v1 message signing bytes (retained for backward-compatible verification).
@@ -227,6 +284,10 @@ enum GroupCrypto {
         key: Data,
         sign: (Data) -> Data?
     ) throws -> Data {
+        guard !messageID.isEmpty,
+              !messageID.utf8.contains(where: { $0 < 0x20 || $0 == 0x7F }) else {
+            throw GroupCryptoError.malformedPayload
+        }
         let legacySigningContent = messageSigningContent(
             groupID: groupID,
             epoch: epoch,
@@ -375,11 +436,13 @@ enum GroupCrypto {
             }
         }
         guard let messageID, !messageID.isEmpty,
+              !messageID.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }),
               let senderSigningKey,
               let senderNickname,
               let timestampMs,
               let content,
-              let signature else { throw GroupCryptoError.malformedPayload }
+              let signature,
+              let signatureV2 else { throw GroupCryptoError.malformedPayload }
 
         let signingContentV1 = messageSigningContent(
             groupID: envelope.groupID,
@@ -391,18 +454,16 @@ enum GroupCrypto {
         guard verify(signature: signature, for: signingContentV1, publicKey: senderSigningKey) else {
             throw GroupCryptoError.badSenderSignature
         }
-        if let signatureV2 {
-            let signingContentV2 = messageSigningContentV2(
-                groupID: envelope.groupID,
-                epoch: envelope.epoch,
-                messageID: messageID,
-                senderNickname: senderNickname,
-                timestampMs: timestampMs,
-                content: content
-            )
-            guard verify(signature: signatureV2, for: signingContentV2, publicKey: senderSigningKey) else {
-                throw GroupCryptoError.badSenderSignature
-            }
+        let signingContentV2 = messageSigningContentV2(
+            groupID: envelope.groupID,
+            epoch: envelope.epoch,
+            messageID: messageID,
+            senderNickname: senderNickname,
+            timestampMs: timestampMs,
+            content: content
+        )
+        guard verify(signature: signatureV2, for: signingContentV2, publicKey: senderSigningKey) else {
+            throw GroupCryptoError.badSenderSignature
         }
 
         // Verify sender's Ed25519 telemetry signature before trusting location or check-in pins.
