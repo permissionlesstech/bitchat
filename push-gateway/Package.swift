@@ -57,7 +57,10 @@ let package = Package(
         ),
         .testTarget(
             name: "PushGatewayTests",
-            dependencies: testDependencies
+            dependencies: testDependencies,
+            swiftSettings: [
+                .enableExperimentalFeature("StrictConcurrency")
+            ]
         )
     ]
 )

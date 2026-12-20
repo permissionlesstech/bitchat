@@ -15,6 +15,11 @@ struct BLEInboundWriteAppendMetadata: Equatable {
 
 struct BLEInboundWriteBuffer {
     static let defaultMaxTrackedCentrals = 64
+    /// Maximum sparse zero-fill gap permitted beyond the current accumulated length.
+    /// Prevents a 1-byte write at a large offset from allocating `capBytes` of zeros.
+    static let defaultMaxSparseGapBytes = 4096
+    /// Abandoned partial writes older than this window are discarded when new data arrives.
+    static let defaultStallTimeoutSeconds: TimeInterval = 10.0
 
     enum AppendResult {
         case decoded(packet: BitchatPacket, metadata: BLEInboundWriteAppendMetadata)
@@ -22,7 +27,12 @@ struct BLEInboundWriteBuffer {
         case oversized(metadata: BLEInboundWriteAppendMetadata)
     }
 
-    private var buffersByCentralID: [String: Data] = [:]
+    private struct Entry {
+        var data: Data
+        var lastUpdated: Date
+    }
+
+    private var buffersByCentralID: [String: Entry] = [:]
     private var centralOrder: [String] = []
 
     mutating func removeAll() {
@@ -39,20 +49,38 @@ struct BLEInboundWriteBuffer {
         chunks: [BLEInboundWriteChunk],
         for centralID: String,
         capBytes: Int,
-        maxTrackedCentrals: Int = BLEInboundWriteBuffer.defaultMaxTrackedCentrals
+        maxTrackedCentrals: Int = BLEInboundWriteBuffer.defaultMaxTrackedCentrals,
+        now: Date = Date(),
+        stallTimeoutSeconds: TimeInterval = BLEInboundWriteBuffer.defaultStallTimeoutSeconds,
+        maxSparseGapBytes: Int = BLEInboundWriteBuffer.defaultMaxSparseGapBytes
     ) -> AppendResult {
-        // Remove before mutating so `combined` stays uniquely referenced (no O(N²) COW copies).
-        let existed = buffersByCentralID[centralID] != nil
-        var combined = buffersByCentralID.removeValue(forKey: centralID) ?? Data()
+        // Remove and consume before mutating so `combined` stays uniquely referenced (no O(K²) COW copies).
+        let existed: Bool
+        var combined: Data
+        if let existingEntry = buffersByCentralID.removeValue(forKey: centralID) {
+            existed = true
+            let isFresh = now.timeIntervalSince(existingEntry.lastUpdated) <= stallTimeoutSeconds
+            combined = isFresh ? (consume existingEntry).data : Data()
+        } else {
+            existed = false
+            combined = Data()
+        }
         var appendedBytes = 0
         var offsets: [Int] = []
         offsets.reserveCapacity(chunks.count)
 
         for chunk in chunks where !chunk.data.isEmpty {
             offsets.append(chunk.offset)
+            // A fresh write starting at offset 0 replaces any abandoned/corrupted
+            // partial write so stale tail bytes from a longer failed write cannot
+            // poison shorter subsequent packets indefinitely.
+            if chunk.offset == 0 && appendedBytes == 0 && !combined.isEmpty {
+                combined = Data()
+            }
             let (end, overflow) = chunk.offset.addingReportingOverflow(chunk.data.count)
+            let sparseGap = chunk.offset > combined.count ? (chunk.offset - combined.count) : 0
 
-            guard chunk.offset >= 0, !overflow, end <= capBytes else {
+            guard chunk.offset >= 0, !overflow, end <= capBytes, sparseGap <= maxSparseGapBytes else {
                 if existed {
                     centralOrder.removeAll { $0 == centralID }
                 }
@@ -115,7 +143,7 @@ struct BLEInboundWriteBuffer {
             }
             centralOrder.append(centralID)
         }
-        buffersByCentralID[centralID] = combined
+        buffersByCentralID[centralID] = Entry(data: combined, lastUpdated: now)
         return .waiting(metadata: metadata)
     }
 
