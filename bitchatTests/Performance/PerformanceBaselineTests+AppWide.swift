@@ -365,4 +365,311 @@ extension PerformanceBaselineTests {
 
         reportThroughput("media.quotaUnderCap", samples: samples, operations: passes, unit: "checks")
     }
+
+    // MARK: - Phase 7: 10x Audit Regression Guards (BLE CoW, Reactions, Feeds, Cashu, NSE, Palette)
+
+    func testBLEFragmentAssemblyZeroCoW() {
+        let totalFragments = 128
+        let chunkData = Data(repeating: 0xAB, count: 480)
+        let key = BLEFragmentKey(sender: 0x0102_0304_0506_0708, id: 0xCAFE_BABE_1234_5678)
+        let headers: [BLEFragmentHeader] = (0..<totalFragments).map { idx in
+            BLEFragmentHeader(
+                key: key,
+                index: idx,
+                total: totalFragments,
+                originalType: MessageType.fileTransfer.rawValue,
+                fragmentData: chunkData,
+                isBroadcastFragment: false
+            )
+        }
+        let now = ContinuousClock.now
+        let passes = 20
+        var samples: [TimeInterval] = []
+
+        measure {
+            var completed = 0
+            let start = Date()
+            for _ in 0..<passes {
+                var buffer = BLEFragmentAssemblyBuffer()
+                for header in headers {
+                    if case .complete(_, let reassembledData, _) = buffer.append(
+                        header,
+                        maxInFlightAssemblies: 32,
+                        now: now
+                    ) {
+                        XCTAssertEqual(reassembledData.count, totalFragments * chunkData.count)
+                        completed += 1
+                    }
+                }
+            }
+            samples.append(Date().timeIntervalSince(start))
+            XCTAssertEqual(completed, passes)
+        }
+
+        reportThroughput("ble.fragmentAssembly", samples: samples, operations: passes * totalFragments, unit: "fragments")
+    }
+
+    func testBLEInboundWriteBufferZeroCoW() throws {
+        let packet = BitchatPacket(
+            type: MessageType.fileTransfer.rawValue,
+            senderID: Data(repeating: 0x11, count: 8),
+            recipientID: Data(repeating: 0x22, count: 8),
+            timestamp: 1_700_000_000_000,
+            payload: Data(repeating: 0x5A, count: 48 * 1024),
+            signature: nil,
+            ttl: 7
+        )
+        let wire = try XCTUnwrap(packet.toBinaryData(padding: false))
+        let chunkSize = 200
+        var chunks: [BLEInboundWriteChunk] = []
+        var offset = 0
+        while offset < wire.count {
+            let end = min(offset + chunkSize, wire.count)
+            chunks.append(BLEInboundWriteChunk(offset: offset, data: Data(wire[offset..<end])))
+            offset = end
+        }
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let passes = 10
+        var samples: [TimeInterval] = []
+
+        measure {
+            var decodedCount = 0
+            let start = Date()
+            for _ in 0..<passes {
+                var buffer = BLEInboundWriteBuffer()
+                for chunk in chunks {
+                    if case .decoded(let decoded, _) = buffer.append(
+                        chunks: [chunk],
+                        for: "central-perf",
+                        capBytes: 128 * 1024,
+                        now: now
+                    ) {
+                        XCTAssertEqual(decoded.payload.count, packet.payload.count)
+                        decodedCount += 1
+                    }
+                }
+            }
+            samples.append(Date().timeIntervalSince(start))
+            XCTAssertEqual(decodedCount, passes)
+        }
+
+        reportThroughput("ble.inboundWriteCoW", samples: samples, operations: passes * chunks.count, unit: "chunks")
+    }
+
+    func testReactionSummaryZeroReactionColdRebuild() {
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let messages: [BitchatMessage] = (0..<500).map { i in
+            BitchatMessage(
+                id: "react-perf-\(i)",
+                sender: "peer\(i % 20)",
+                content: "Regular chat message #\(i) with zero reactions attached",
+                timestamp: baseDate.addingTimeInterval(Double(i)),
+                isRelay: false
+            )
+        }
+        let passes = 40
+        var samples: [TimeInterval] = []
+
+        measure {
+            var consumed = 0
+            let start = Date()
+            for pass in 0..<passes {
+                let cache = MessageReactionSummaryCache()
+                let summary = cache.summary(
+                    contextKey: "room-\(pass)",
+                    messages: messages,
+                    isCurrentUser: { _ in false }
+                )
+                consumed += summary.consumedControlMessageIDs.count
+            }
+            samples.append(Date().timeIntervalSince(start))
+            XCTAssertEqual(consumed, 0)
+        }
+
+        reportThroughput("reactions.zeroReactionRebuild", samples: samples, operations: passes * messages.count, unit: "messages")
+    }
+
+    func testLocationNotesDedupAndReactionsAtScale() throws {
+        let ownIdentity = try NostrIdentity.generate()
+        let baseNow = Date(timeIntervalSince1970: 1_700_000_000)
+        let deps = LocationNotesDependencies(
+            relayLookup: { _, _ in ["wss://perf.local"] },
+            subscribe: { _, _, _, _, _ in },
+            unsubscribe: { _ in },
+            sendEvent: { _, _ in },
+            deriveIdentity: { _ in ownIdentity },
+            now: { baseNow }
+        )
+
+        // Pre-seed 400 roots + 2,100 replies (= 2,500 live IDs, exceeding the legacy
+        // `maxNotesInMemory * 4 = 2000` rebuild cliff!) plus 200 reaction targets.
+        let manager = LocationNotesManager(geohash: "9q8yyk", dependencies: deps)
+        for r in 0..<400 {
+            let rootID = String(format: "%064x", r + 1)
+            manager.recordNoteID(rootID)
+            manager.insertNoteSorted(LocationNotesManager.Note(
+                id: rootID,
+                pubkey: String(format: "%064x", (r % 50) + 10),
+                content: "Root note \(r)",
+                createdAt: baseNow.addingTimeInterval(Double(r)),
+                nickname: "user\(r % 50)",
+                geohash: "9q8yyk"
+            ))
+            for k in 0..<5 {
+                let replyID = String(format: "%064x", 10_000 + r * 10 + k)
+                manager.recordNoteID(replyID)
+                manager.insertReplySorted(LocationNotesManager.Note(
+                    id: replyID,
+                    pubkey: String(format: "%064x", (k % 20) + 100),
+                    content: "Reply \(k) on \(r)",
+                    createdAt: baseNow.addingTimeInterval(Double(r) + Double(k + 1)),
+                    nickname: "replier\(k)",
+                    geohash: "9q8yyk",
+                    rootEventID: rootID
+                ), forRootID: rootID)
+            }
+        }
+        // Push total live IDs cleanly above 2,000.
+        let extraRoot = String(format: "%064x", 1)
+        for k in 0..<100 {
+            let replyID = String(format: "%064x", 90_000 + k)
+            manager.recordNoteID(replyID)
+            manager.insertReplySorted(LocationNotesManager.Note(
+                id: replyID,
+                pubkey: String(format: "%064x", k + 500),
+                content: "Extra reply \(k)",
+                createdAt: baseNow.addingTimeInterval(Double(1000 + k)),
+                nickname: "extra",
+                geohash: "9q8yyk",
+                rootEventID: extraRoot
+            ), forRootID: extraRoot)
+        }
+
+        let targetID = String(format: "%064x", 1)
+        let batchSize = 400
+        let actorPubkeys = (0..<batchSize).map { String(format: "%064x", 0xA000_0000 + $0) }
+        var passCounter = 0
+        var samples: [TimeInterval] = []
+
+        measure {
+            let passBase = passCounter * batchSize
+            passCounter += 1
+            let start = Date()
+            for i in 0..<batchSize {
+                let id = String(format: "%064x", 0xB000_0000 + passBase + i)
+                manager.recordNoteID(id)
+                manager.applyReaction(
+                    targetID: targetID,
+                    emoji: "🔥",
+                    actorPubkey: actorPubkeys[i],
+                    eventID: id
+                )
+            }
+            samples.append(Date().timeIntervalSince(start))
+            XCTAssertGreaterThanOrEqual(manager.reactions(forNoteID: targetID).first?.count ?? 0, batchSize)
+        }
+
+        reportThroughput("locationNotes.dedupAndReactions", samples: samples, operations: batchSize * 2, unit: "ops")
+    }
+
+    func testCashuExactChangePowerOfTwoMiss() {
+        // 64 canonical power-of-2 proofs [2, 2, 4, 4, ..., 1024] with no 1-sat proof;
+        // targeting an odd sum guarantees greedy fails and tests the O(N log N) early exit.
+        var proofAmounts: [Int] = []
+        proofAmounts.reserveCapacity(64)
+        for i in 0..<64 {
+            proofAmounts.append(1 << (1 + (i % 10))) // 2..1024 (all even powers of 2)
+        }
+        let indices = Array(proofAmounts.indices)
+        let lookupsPerPass = 500
+        var samples: [TimeInterval] = []
+
+        measure {
+            var misses = 0
+            let start = Date()
+            for i in 0..<lookupsPerPass {
+                let target = 1 + (i % 500) * 2 // odd target, impossible from even proofs
+                if CashuWalletStore.selectExactSubset(
+                    indices: indices,
+                    amounts: { proofAmounts[$0] },
+                    target: target
+                ) == nil {
+                    misses += 1
+                }
+            }
+            samples.append(Date().timeIntervalSince(start))
+            XCTAssertEqual(misses, lookupsPerPass)
+        }
+
+        reportThroughput("cashu.exactChangeSelection", samples: samples, operations: lookupsPerPass, unit: "selections")
+    }
+
+    func testNotificationServiceMetadataRoundTrip() {
+        let privKey = Data((0..<32).map { UInt8(truncatingIfNeeded: $0 &* 17 &+ 9) })
+        var peerNames: [String: String] = [:]
+        var peerIDs: [String: String] = [:]
+        var blocked: [String] = []
+        var muted: [String] = []
+        var ephemeral: [String] = []
+        for i in 0..<250 {
+            let pub = String(format: "%064x", 0xC000_0000 + i)
+            peerNames[pub] = "Contact_\(i)"
+            peerIDs[pub] = String(format: "%016x", i + 1)
+            if i % 10 == 0 { blocked.append(pub) }
+            if i % 7 == 0 { muted.append(pub) }
+            if i % 15 == 0 { ephemeral.append(pub) }
+        }
+        let metadata = NotificationServiceProcessor.SealedExtensionMetadata(
+            peerNames: peerNames,
+            peerIDs: peerIDs,
+            blockedPubkeys: blocked,
+            mutedPubkeys: muted,
+            ephemeralPubkeys: ephemeral
+        )
+        let rounds = 40
+        var samples: [TimeInterval] = []
+
+        measure {
+            var ok = 0
+            let start = Date()
+            for _ in 0..<rounds {
+                if let sealed = NotificationServiceProcessor.sealMetadata(metadata, nostrPrivateKey: privKey),
+                   let opened = NotificationServiceProcessor.openMetadata(sealed, nostrPrivateKey: privKey),
+                   opened.peerNames.count == metadata.peerNames.count {
+                    ok += 1
+                }
+            }
+            samples.append(Date().timeIntervalSince(start))
+            XCTAssertEqual(ok, rounds)
+        }
+
+        reportThroughput("nse.metadataRoundTrip", samples: samples, operations: rounds, unit: "roundtrips")
+    }
+
+    func testMinimalDistancePaletteRebuildAtScale() {
+        var seedsA: [String: String] = [:]
+        var seedsB: [String: String] = [:]
+        seedsA.reserveCapacity(200)
+        seedsB.reserveCapacity(200)
+        for i in 0..<200 {
+            let id = String(format: "%064x", 0xE000_0000 + i)
+            seedsA[id] = "seed-a-\(i)"
+            seedsB[id] = "seed-b-\(i)"
+        }
+        let palette = MinimalDistancePalette(config: .mesh)
+        let rebuildsPerPass = 50
+        var samples: [TimeInterval] = []
+
+        measure {
+            let start = Date()
+            for i in 0..<rebuildsPerPass {
+                palette.reset()
+                palette.ensurePalette(for: (i & 1) == 0 ? seedsA : seedsB)
+            }
+            samples.append(Date().timeIntervalSince(start))
+            XCTAssertNotNil(palette.color(for: String(format: "%064x", 0xE000_0000), isDark: true))
+        }
+
+        reportThroughput("palette.rebuildAtScale", samples: samples, operations: rebuildsPerPass, unit: "rebuilds")
+    }
 }

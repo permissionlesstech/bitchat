@@ -19,7 +19,6 @@ extension BLEService {
         let plan = BLEMaintenancePolicy.plan(
             cycle: maintenanceCounter,
             connectedCount: connectedCount,
-            peerRegistryIsEmpty: hasNoPeers,
             elapsedSinceLastAnnounce: elapsed,
             hasRecentTraffic: recentSeen
         )
@@ -33,10 +32,11 @@ extension BLEService {
 
         if plan.shouldEnsureAdvertising {
             // Ensure we're advertising as peripheral
-            if let pm = peripheralManager, pm.state == .poweredOn && !pm.isAdvertising {
-                pm.startAdvertising(BLERadioController.advertisementData())
-            }
+            ensurePeripheralAdvertisingIfPoweredOn()
         }
+
+        // Prune expired background pending connects before scanning/queueing.
+        radio.pruneExpiredPendingConnects(now: now)
         
         // Update scanning duty-cycle based on connectivity
         radio.updateScanningDutyCycle(connectedCount: connectedCount)
@@ -185,6 +185,7 @@ extension BLEService {
             }
 
             self.sourceRouteFailures.prune()
+            self.pendingNoiseSessionQueues.pruneExpiredPrivateMessages(now: now)
             self.scheduledRelays.removeAllIfOverCapacity(512)
 
             if !self.ingressLinks.isEmpty {
