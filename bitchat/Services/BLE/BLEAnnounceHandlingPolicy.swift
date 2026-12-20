@@ -143,7 +143,10 @@ enum BLEAnnounceResponsePolicy {
         return BLEAnnounceResponsePlan(
             shouldNotifyPeerConnected: shouldNotifyPeerConnected,
             shouldScheduleInitialSync: shouldNotifyPeerConnected,
-            shouldSendAnnounceBack: shouldSendAnnounceBack,
+            // Always reciprocate when a direct peer just newly connected or
+            // reconnected so re-encounters within the 5-minute dedup window
+            // still converge symmetrically on both phones.
+            shouldSendAnnounceBack: shouldSendAnnounceBack || shouldNotifyPeerConnected,
             shouldScheduleAfterglow: isNewPeer
         )
     }

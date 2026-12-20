@@ -283,7 +283,17 @@ struct BLEAnnounceHandlingPolicyTests {
         )
         #expect(directNew.shouldNotifyPeerConnected)
         #expect(directNew.shouldScheduleInitialSync)
+        #expect(directNew.shouldSendAnnounceBack)
         #expect(directNew.shouldScheduleAfterglow)
+
+        let directReconnected = BLEAnnounceResponsePolicy.plan(
+            isDirectAnnounce: true,
+            isNewPeer: false,
+            isReconnectedPeer: true,
+            shouldSendAnnounceBack: false
+        )
+        #expect(directReconnected.shouldNotifyPeerConnected)
+        #expect(directReconnected.shouldSendAnnounceBack)
 
         let relayedNew = BLEAnnounceResponsePolicy.plan(
             isDirectAnnounce: false,
@@ -304,6 +314,7 @@ struct BLEAnnounceHandlingPolicyTests {
         )
         #expect(!directExisting.shouldNotifyPeerConnected)
         #expect(!directExisting.shouldScheduleInitialSync)
+        #expect(!directExisting.shouldSendAnnounceBack)
         #expect(!directExisting.shouldScheduleAfterglow)
     }
 
