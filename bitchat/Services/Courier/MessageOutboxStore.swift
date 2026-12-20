@@ -13,6 +13,8 @@ import Foundation
 import Security
 #if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
 #endif
 
 /// Disk persistence for the MessageRouter outbox, so private messages queued
@@ -161,9 +163,7 @@ final class MessageOutboxStore: @unchecked Sendable {
     /// Invalidates recovery callbacks already queued onto the main actor when
     /// panic wipe begins.
     private var lifecycleGeneration: UInt64 = 0
-    #if os(iOS)
-    private var protectedDataObserver: NSObjectProtocol?
-    #endif
+    private var recoveryObserver: NSObjectProtocol?
 
     init(
         keychain: KeychainManagerProtocol,
@@ -199,12 +199,19 @@ final class MessageOutboxStore: @unchecked Sendable {
             self?.handlePrivacyModeChanged()
         }
         #if os(iOS)
-        protectedDataObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+        let recoveryNotification = UIApplication.protectedDataDidBecomeAvailableNotification
+        #elseif os(macOS)
+        // A locked Keychain can defer the first Everyday save after a RAM-only scrub.
+        // Retry on activation even if the router is offline and no other save occurs.
+        let recoveryNotification = NSApplication.didBecomeActiveNotification
+        #endif
+        #if os(iOS) || os(macOS)
+        recoveryObserver = notificationCenter.addObserver(
+            forName: recoveryNotification,
             object: nil,
             queue: nil
         ) { [weak self] _ in
-            self?.handleProtectedDataDidBecomeAvailable()
+            self?.retryPendingPersistence()
         }
         #endif
         if !persistenceEnabled {
@@ -216,27 +223,19 @@ final class MessageOutboxStore: @unchecked Sendable {
         if let privacyModeObserver {
             notificationCenter.removeObserver(privacyModeObserver)
         }
-        #if os(iOS)
-        if let protectedDataObserver {
-            NotificationCenter.default.removeObserver(protectedDataObserver)
+        if let recoveryObserver {
+            notificationCenter.removeObserver(recoveryObserver)
         }
-        #endif
     }
 
-    #if os(iOS)
-    private var shouldPersistToDisk: Bool {
-        fileStore.fileURL != nil && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
-    }
-
-    private func handleProtectedDataDidBecomeAvailable() {
+    private func retryPendingPersistence() {
         lock.lock()
-        finishPendingKeyScrubLocked()
+        let ready = finishPendingKeyScrubLocked()
         lock.unlock()
-        if shouldPersistToDisk {
+        if ready, fileURL != nil, PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
             retryDeferredLoad()
         }
     }
-    #endif
 
     func handlePrivacyModeChanged() {
         lock.lock()

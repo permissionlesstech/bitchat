@@ -6,6 +6,9 @@
 //
 
 import Testing
+#if os(macOS)
+import AppKit
+#endif
 import Foundation
 import BitFoundation
 @testable import bitchat
@@ -381,6 +384,55 @@ struct MessageOutboxStoreTests {
         ).load()
         #expect(reloaded[peerID]?.map(\.messageID) == ["after-return"])
     }
+
+    #if os(macOS)
+    @MainActor @Test(arguments: [false, true])
+    func macActivationRetriesDeferredMailOnlyWhilePersistenceIsEnabled(disableAgain: Bool) throws {
+        let fileURL = makeTempURL()
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let (defaults, suiteName, center) = try makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let keychain = MockKeychain()
+        let peer = PeerID(str: "0000000000000001")
+        let store = MessageOutboxStore(keychain: keychain, fileURL: fileURL,
+                                       defaults: defaults, notificationCenter: center)
+        store.save([peer: [makeMessage("old")]])
+        let oldKey = try #require(storedKey(in: keychain))
+        keychain.simulatedGenericDeleteFailure = true
+        PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: center)
+        store.save([:]) // No earlier mail can expire and cause an incidental save.
+        PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults, notificationCenter: center)
+        let router = MessageRouter(transports: [],
+            courierDirectory: CourierDirectory(noiseKey: { _ in nil }, isTrustedCourier: { _ in false }),
+            outboxStore: store)
+        router.sendPrivate("hello", to: peer, recipientNickname: "Peer", messageID: "held")
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        try #require(store.hasDeferredDiskState)
+        try #require(storedKey(in: keychain) == oldKey)
+        try #require(!FileManager.default.fileExists(atPath: fileURL.path))
+
+        if disableAgain {
+            PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: center)
+        }
+        keychain.simulatedGenericDeleteFailure = false
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        if disableAgain {
+            #expect(storedKey(in: keychain) == nil)
+            #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+            return
+        }
+        func reopenedIDs() -> [String] {
+            MessageOutboxStore(keychain: keychain, fileURL: fileURL, defaults: defaults,
+                               notificationCenter: NotificationCenter()).load()[peer]?.map(\.messageID) ?? []
+        }
+        #expect(!store.hasDeferredDiskState)
+        #expect(reopenedIDs() == ["held"])
+        let newKey = try #require(storedKey(in: keychain))
+        #expect(newKey != oldKey)
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        #expect(storedKey(in: keychain) == newKey)
+    }
+    #endif
 
     /// While the old key still cannot be deleted, Everyday saves wait instead
     /// of sealing with it. The first save after the delete works uses a new key.
