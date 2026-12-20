@@ -235,7 +235,6 @@ extension ChatPrivateConversationContext {
     func storeNostrPeerRoute(noiseKey: Data, nostrPubkey: String, nickname: String, authenticatedOverNoise: Bool) {}
     func hasStoredNostrPeerRoute(forNoiseKey noiseKey: Data) -> Bool { false }
     func hybridSenderNickname(for peerID: PeerID, noiseKey: Data?) -> String? { nil }
-    func hasDirectNostrRoute(for peerID: PeerID) -> Bool { false }
     func isDeletedPrivateMessage(
         messageID: String,
         peerID: PeerID,
@@ -379,6 +378,11 @@ extension ChatViewModel: ChatPrivateConversationContext {
 
     func hasStoredNostrPeerRoute(forNoiseKey noiseKey: Data) -> Bool {
         nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: noiseKey) != nil
+    }
+
+    // The version with a default parameter does not satisfy the protocol.
+    func hasDirectNostrRoute(for peerID: PeerID) -> Bool {
+        hasDirectNostrRoute(for: peerID, precomputedGroupShortIDs: nil)
     }
 
     func boundAccountNostrThreads(forNoiseKey noiseKey: Data) -> [PeerID] {

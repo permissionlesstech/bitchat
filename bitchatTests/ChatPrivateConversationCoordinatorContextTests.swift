@@ -231,6 +231,7 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     func hasStoredNostrPeerRoute(forNoiseKey noiseKey: Data) -> Bool {
         storedNostrPeerRoutes.contains { $0.noiseKey == noiseKey }
     }
+    func hasDirectNostrRoute(for _: PeerID) -> Bool { false }
     func storedNostrPubkeyDiffers(forNoiseKey _: Data, from _: String) -> Bool { false }
     var nostrBindingStoresLoaded: Bool { true }
     func waitForNostrBindingStores() async -> Bool { true }
