@@ -13,11 +13,17 @@ struct TorURLSessionTests {
             .nostrGeo("9q8yy"),
             .nostrGeo("u4pruyd")
         ]
-        #expect(TorURLSession.IsolationContext.allCases.count == 8)
+        #expect(TorURLSession.IsolationContext.allCases.count == 13)
         #expect(TorURLSession.IsolationContext.nostr.socksUsername == "nostr")
         #expect(TorURLSession.IsolationContext.nostrDM.socksUsername == "nostr-dm")
+        #expect(TorURLSession.IsolationContext.nostrFeed.socksUsername == "nostr-feed")
         #expect(TorURLSession.IsolationContext.nostrGeo("9q8yy").socksUsername == "nostr-geo:9q8yy")
         #expect(TorURLSession.IsolationContext.nostrCourier.socksUsername == "nostr-courier")
+        #expect(TorURLSession.IsolationContext.blossom.socksUsername == "blossom")
+        #expect(TorURLSession.IsolationContext.blossomPublicUpload.socksUsername == "blossom-public-upload")
+        #expect(TorURLSession.IsolationContext.blossomPublicDownload.socksUsername == "blossom-public-download")
+        #expect(TorURLSession.IsolationContext.blossomDMUpload.socksUsername == "blossom-dm-upload")
+        #expect(TorURLSession.IsolationContext.blossomDMDownload.socksUsername == "blossom-dm-download")
         #expect(TorURLSession.IsolationContext.nostrGeo(" 9Q8YY ") == .nostrGeo("9q8yy"))
 
         var seen: [ObjectIdentifier] = []
@@ -144,6 +150,10 @@ struct TorURLSessionTests {
         let initialGeo = manager.session(for: .nostrGeo("9q8yy"))
         let initialCourier = manager.session(for: .nostrCourier)
         let initialBlossom = manager.session(for: .blossom)
+        let initialBlossomPublicUpload = manager.session(for: .blossomPublicUpload)
+        let initialBlossomPublicDownload = manager.session(for: .blossomPublicDownload)
+        let initialBlossomDMUpload = manager.session(for: .blossomDMUpload)
+        let initialBlossomDMDownload = manager.session(for: .blossomDMDownload)
         #expect(manager.cachedGeohashSessionCount == 1)
 
         manager.rebuild()
@@ -154,12 +164,20 @@ struct TorURLSessionTests {
         let rebuiltGeo = manager.session(for: .nostrGeo("9q8yy"))
         let rebuiltCourier = manager.session(for: .nostrCourier)
         let rebuiltBlossom = manager.session(for: .blossom)
+        let rebuiltBlossomPublicUpload = manager.session(for: .blossomPublicUpload)
+        let rebuiltBlossomPublicDownload = manager.session(for: .blossomPublicDownload)
+        let rebuiltBlossomDMUpload = manager.session(for: .blossomDMUpload)
+        let rebuiltBlossomDMDownload = manager.session(for: .blossomDMDownload)
 
         #expect(rotatedEpoch != initialEpoch)
         #expect(rebuiltDM !== initialDM)
         #expect(rebuiltGeo !== initialGeo)
         #expect(rebuiltCourier !== initialCourier)
         #expect(rebuiltBlossom !== initialBlossom)
+        #expect(rebuiltBlossomPublicUpload !== initialBlossomPublicUpload)
+        #expect(rebuiltBlossomPublicDownload !== initialBlossomPublicDownload)
+        #expect(rebuiltBlossomDMUpload !== initialBlossomDMUpload)
+        #expect(rebuiltBlossomDMDownload !== initialBlossomDMDownload)
     }
 
     @Test func togglingProxyModeRebuildsAndRotatesEpoch() {
@@ -384,6 +402,50 @@ struct TorURLSessionTests {
         #expect(recovered)
         #expect(box.snapshot().startCalls == 1)
     }
+
+    @Test @MainActor func restartWaitsForReapingAndKeepsRemediationForRetry() async throws {
+        final class Reaper: @unchecked Sendable {
+            private let lock = NSLock()
+            private var running = false
+            private var stopBlocked = true
+            private var starts = 0
+
+            func start() -> Int32 { lock.withLock { starts += 1; running = true; return 0 } }
+            func stop() -> Int32 { lock.withLock { if !stopBlocked { running = false }; return 0 } }
+            func finishReaping() { lock.withLock { stopBlocked = false; running = false } }
+            var isRunning: Bool { lock.withLock { running } }
+            var startCount: Int { lock.withLock { starts } }
+        }
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let marker = root.appendingPathComponent("old-state")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data([1]).write(to: marker)
+        let reaper = Reaper()
+        let runtime = ArtiRuntime(
+            start: { _, _ in reaper.start() }, stop: { reaper.stop() },
+            isRunning: { reaper.isRunning ? 1 : 0 }, bootstrapProgress: { 100 },
+            bootstrapSummary: { "Ready" }, probeSocks: { _ in true },
+            dataDirectoryURL: { root }, bootstrapTimeout: 0.1, socksProbeTimeout: 0.1,
+            pollIntervalNanoseconds: 1_000_000, stopPollIntervalNanoseconds: 1_000_000
+        )
+        let manager = TorManager(runtime: runtime, notificationCenter: NotificationCenter())
+        manager.setAutoStartAllowed(true)
+        manager.startIfNeeded()
+        try #require(await waitUntilMainActor { manager.isReady })
+        manager.retryBootstrap(clearState: true)
+        try #require(await waitUntilMainActor { manager.bootstrapDidStall && !manager.isStarting })
+        #expect(reaper.startCount == 1)
+        #expect(FileManager.default.fileExists(atPath: marker.path))
+
+        reaper.finishReaping()
+        manager.retryBootstrap()
+        try #require(await waitUntilMainActor { manager.isReady && reaper.startCount == 2 })
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
+        manager.shutdownCompletely()
+    }
+
 }
 
 @MainActor
