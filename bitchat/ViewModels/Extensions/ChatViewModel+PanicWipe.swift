@@ -52,12 +52,14 @@ extension ChatViewModel {
         // Invalidate detached media preparation, in-flight geohash PoW mining,
         // uncommitted public timeline batches, and close live capture file
         // handles before clearing state or removing the media directory.
+        commandProcessor.resetForPanic()
         outgoingCoordinator.resetForPanic()
         publicMessagePipeline.reset()
         mediaTransferCoordinator.resetForPanic()
         liveVoiceCoordinator.resetForPanic()
         lifecycleCoordinator.resetForPanic()
         privateChatClearGeneration &+= 1
+        cachedMyFriendInvite = nil
         queuedPrivateChatClears.removeAll(keepingCapacity: false)
         privateChatClearInFlight = false
 
@@ -151,7 +153,7 @@ extension ChatViewModel {
         // legacy persisted activity keys
         GeohashChatActivityTracker.shared.clear()
         UserDefaults.standard.removeObject(forKey: "chat.bitchat.storeAndForwardMetrics")
-        ChatViewModelBootstrapper.deleteRetiredMeshSightingsData(from: .standard)
+        ChatViewModelBootstrapper.deleteRetiredUserDefaults(from: .standard)
         MeshEchoSettings.reset()
         NotificationPrivacySettings.reset()
         // The spam filter keeps recent message text and sender keys for its repeat checks
@@ -251,6 +253,7 @@ extension ChatViewModel {
         // decrypt spawned just before the wipe still holds a pre-wipe key and
         // ciphertext; bump the pipeline's wipe generation so its result is
         // dropped at the main-actor delivery hop instead of landing here.
+        nostrCoordinator.subscriptions.resetForPanic()
         nostrCoordinator.inbound.invalidateInFlightDecrypts()
         nostrRelayManager = nil
         geohashNostrTransportStorage = nil

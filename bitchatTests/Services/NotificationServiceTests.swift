@@ -145,6 +145,7 @@ final class NotificationServiceTests: XCTestCase {
         XCTAssertFalse(request?.content.title.contains("Alice") ?? true)
         XCTAssertFalse(request?.content.body.contains("hi") ?? true)
         XCTAssertFalse(request?.content.title.isEmpty ?? true)
+        XCTAssertEqual(request?.content.threadIdentifier, NotificationService.redactedPrivateThreadID)
         XCTAssertEqual(request?.content.userInfo["peerID"] as? String, peerID.id)
         XCTAssertEqual(request?.content.userInfo.count, 1)
     }
@@ -156,6 +157,7 @@ final class NotificationServiceTests: XCTestCase {
         let service = NotificationService(
             isRunningTestsProvider: { false },
             dependencies: deps,
+            hidePreviewsProvider: { false },
             isStealthModeProvider: { false }
         )
 
@@ -384,6 +386,7 @@ final class NotificationServiceTests: XCTestCase {
         XCTAssertFalse(requests[2].content.title.contains("Alice"))
         XCTAssertFalse(requests[2].content.title.contains("Squad"))
         XCTAssertFalse(requests[2].content.body.contains("secret"))
+        XCTAssertEqual(requests[2].content.threadIdentifier, NotificationService.redactedPrivateThreadID)
     }
 
     func test_mentionNotifications_attachChannelRoutingAndTimeSensitiveLevel() {
@@ -517,6 +520,37 @@ final class NotificationServiceTests: XCTestCase {
         XCTAssertEqual(req?.identifier, "network-available")
         XCTAssertEqual(req?.content.threadIdentifier, NotificationService.nearbyThreadID)
         XCTAssertEqual(req?.content.body, "1 person around")
+    }
+
+    func test_sendNetworkAvailableNotification_clearsPriorBannerBeforeDeliveringFreshRequest() {
+        var events: [String] = []
+        var deps = NotificationService.Dependencies.noop
+        deps.removeNotificationsByIDs = { ids in
+            events.append("remove:\(ids.joined(separator: ","))")
+        }
+        deps.deliver = { req in
+            events.append("deliver:\(req.identifier)")
+        }
+
+        let everyday = NotificationService(
+            isRunningTestsProvider: { false },
+            dependencies: deps,
+            isStealthModeProvider: { false }
+        )
+        everyday.sendNetworkAvailableNotification(peerCount: 2)
+        XCTAssertEqual(events, [
+            "remove:\(NotificationService.nearbyNotificationID)",
+            "deliver:\(NotificationService.nearbyNotificationID)"
+        ])
+
+        events.removeAll()
+        let stealth = NotificationService(
+            isRunningTestsProvider: { false },
+            dependencies: deps,
+            isStealthModeProvider: { true }
+        )
+        stealth.sendNetworkAvailableNotification(peerCount: 2)
+        XCTAssertTrue(events.isEmpty)
     }
 
     private static func request(_ identifier: String) -> UNNotificationRequest {
