@@ -97,17 +97,11 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
 
     func setCrewCoordinateCaptureEnabled(_ enabled: Bool) {
         let allowCapture = enabled && PrivacyModeSettings.currentMode(in: storage) != .stealth
-        let shouldClear = fenceLock.withLock { fence -> Bool in
-            let wasEnabled = fence.crewCoordinateCaptureEnabled
-            fence.crewCoordinateCaptureEnabled = allowCapture
-            if !allowCapture || !wasEnabled {
-                fence.crewCaptureGeneration &+= 1
-            }
-            return !allowCapture
-        }
-        if shouldClear {
+        fenceLock.withLock { $0.crewCoordinateCaptureEnabled = allowCapture }
+        if !allowCapture {
+            // Clear also when capture starts again before this runs: a fix
+            // from before the stop must not survive it.
             Task { @MainActor in
-                guard !self.isCrewCoordinateCaptureEnabled else { return }
                 self.latestCrewCoordinate = nil
                 self.latestCrewAccuracyMeters = nil
                 self.latestCrewFixTimestamp = nil
@@ -157,15 +151,14 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
     private var isBookmarkGeocodeRunning = false
     private let storage: UserDefaults
 
-    /// Monotonic counters fencing async fix, reverse-geocode, and Crew capture
-    /// commits across permission revocations, sharing stops, panic wipes, and
-    /// overlapping lookups.
+    /// Monotonic counters fencing async fix and reverse-geocode commits across
+    /// permission revocations, panic wipes, and overlapping lookups, plus the
+    /// Crew capture flag, which the same commits read.
     private struct AuthorizationFence {
         var authorizationEpoch: UInt64 = 0
         var geocodeGeneration: UInt64 = 0
         var panicGeneration: UInt64 = 0
         var crewCoordinateCaptureEnabled = false
-        var crewCaptureGeneration: UInt64 = 0
     }
     private let fenceLock = OSAllocatedUnfairLock(initialState: AuthorizationFence())
 
@@ -453,8 +446,8 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
         // A fix CoreLocation queued before a revocation can still arrive
         // after it. It must not refill the channels the revocation cleared,
         // nor go out for geocoding.
-        let (authEpoch, captureEnabled, captureGeneration) = fenceLock.withLock {
-            ($0.authorizationEpoch, $0.crewCoordinateCaptureEnabled, $0.crewCaptureGeneration)
+        let (authEpoch, captureEnabled) = fenceLock.withLock {
+            ($0.authorizationEpoch, $0.crewCoordinateCaptureEnabled)
         }
         guard isAuthorizedNow, let loc = locations.last else { return }
         if captureEnabled && PrivacyModeSettings.currentMode(in: storage) != .stealth {
@@ -465,7 +458,6 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
                 let isValid = self.fenceLock.withLock { fence in
                     fence.authorizationEpoch == authEpoch
                         && fence.crewCoordinateCaptureEnabled
-                        && fence.crewCaptureGeneration == captureGeneration
                 }
                 guard self.permissionState == .authorized,
                       isValid,
@@ -897,7 +889,6 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
             fence.geocodeGeneration &+= 1
             fence.panicGeneration &+= 1
             fence.crewCoordinateCaptureEnabled = false
-            fence.crewCaptureGeneration &+= 1
         }
         endLiveRefresh(force: true)
         geocoder.cancelGeocode()

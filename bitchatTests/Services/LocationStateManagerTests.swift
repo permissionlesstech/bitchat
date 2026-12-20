@@ -1000,6 +1000,38 @@ final class LocationStateManagerTests: XCTestCase {
         XCTAssertNil(manager.freshCrewCoordinate(maxAge: 120, now: laterTime.addingTimeInterval(5)))
     }
 
+    /// A stop removes the stored fix and a fix still on its way to the main
+    /// actor, also when capture starts again before the clear runs.
+    func test_crewCoordinateCapture_restartInSameTurnStillClearsOldFixes() async {
+        let manager = LocationStateManager(
+            storage: makeStorage(),
+            locationManager: MockLocationManager(authorizationStatus: .authorizedAlways),
+            geocoder: MockLocationGeocoder(),
+            shouldInitializeCoreLocation: true
+        )
+        let authorized = await waitUntil { manager.permissionState == .authorized }
+        XCTAssertTrue(authorized)
+        manager.setCrewCoordinateCaptureEnabled(true)
+
+        let storedFix = CLLocation(latitude: 37.7749, longitude: -122.4194)
+        manager.locationManager(CLLocationManager(), didUpdateLocations: [storedFix])
+        let captured = await waitUntil { manager.latestCrewCoordinate != nil }
+        XCTAssertTrue(captured)
+
+        let fixOnItsWay = CLLocation(latitude: 37.7800, longitude: -122.4100)
+        manager.locationManager(CLLocationManager(), didUpdateLocations: [fixOnItsWay])
+        manager.setCrewCoordinateCaptureEnabled(false)
+        manager.setCrewCoordinateCaptureEnabled(true)
+
+        let cleared = await waitUntil {
+            manager.latestCrewCoordinate == nil
+                && manager.latestCrewAccuracyMeters == nil
+                && manager.latestCrewFixTimestamp == nil
+        }
+        XCTAssertTrue(cleared)
+        XCTAssertTrue(manager.isCrewCoordinateCaptureEnabled)
+    }
+
     func test_crewRadarToggleSync_preservesCaptureWhileAnotherGroupSharesAndClearsOnLastOff() async {
         let storage = makeStorage()
         let manager = LocationStateManager(
