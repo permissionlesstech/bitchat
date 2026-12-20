@@ -33,6 +33,9 @@ extension BLEService: CBCentralManagerDelegate {
         let restoredOptions = (dict[CBCentralManagerRestoredStateScanOptionsKey] as? [String: Any]) ?? [:]
         let allowDuplicates = restoredOptions[CBCentralManagerScanOptionAllowDuplicatesKey] as? Bool
 
+        extendBackgroundWakeIfNeeded(reason: "central-restore")
+        centralRestoredFromState = true
+
         SecureLogger.info(
             "♻️ Central restore: peripherals=\(restoredPeripherals.count) services=\(restoredServices.count) allowDuplicates=\(String(describing: allowDuplicates))",
             category: .ble
@@ -40,30 +43,45 @@ extension BLEService: CBCentralManagerDelegate {
 
         for peripheral in restoredPeripherals {
             let identifier = peripheral.identifier.uuidString
-            peripheral.delegate = self
             let existing = linkStateStore.state(forPeripheralID: identifier)
             let assembler = existing?.assembler ?? NotificationStreamAssembler()
             let characteristic = existing?.characteristic
-            let wasConnecting = existing?.isConnecting ?? false
-            let wasConnected = existing?.isConnected ?? false
 
-            let restoredState = BLEPeripheralLinkState(
-                peripheral: peripheral,
-                characteristic: characteristic,
-                isConnecting: wasConnecting || peripheral.state == .connecting,
-                isConnected: wasConnected || peripheral.state == .connected,
-                lastConnectionAttempt: existing?.lastConnectionAttempt,
-                assembler: assembler
-            )
-            linkStateStore.setPeripheralState(restoredState, for: identifier)
-
-            // Restored peripherals are the freshest wake-on-proximity
-            // candidates we have after a relaunch — without this the cache
-            // starts empty and backgrounding right after a restore arms
-            // nothing. Service rediscovery for restored-connected links waits
-            // for poweredOn: CoreBluetooth drops commands issued during
-            // restoration (API MISUSE warnings).
-            radio.recordRecentPeripheral(peripheral, peripheralID: identifier, at: Date())
+            switch peripheral.state {
+            case .connected:
+                peripheral.delegate = self
+                let restoredState = BLEPeripheralLinkState(
+                    peripheral: peripheral,
+                    characteristic: characteristic,
+                    isConnecting: false,
+                    isConnected: true,
+                    lastConnectionAttempt: existing?.lastConnectionAttempt,
+                    isBackgroundPendingConnect: false,
+                    pendingArmedAt: nil,
+                    assembler: assembler
+                )
+                linkStateStore.setPeripheralState(restoredState, for: identifier)
+                radio.markVerifiedBitChatPeripheral(peripheral)
+            case .connecting:
+                peripheral.delegate = self
+                let restoredState = BLEPeripheralLinkState(
+                    peripheral: peripheral,
+                    characteristic: characteristic,
+                    isConnecting: true,
+                    isConnected: false,
+                    lastConnectionAttempt: existing?.lastConnectionAttempt,
+                    isBackgroundPendingConnect: true,
+                    pendingArmedAt: nil,
+                    assembler: assembler
+                )
+                linkStateStore.setPeripheralState(restoredState, for: identifier)
+            case .disconnected, .disconnecting:
+                // Skip dead handles restored from an earlier session so they
+                // neither occupy slots nor pollute recentPeripheralCache.
+                continue
+            @unknown default:
+                continue
+            }
         }
 
         // Via the sampler (not a direct capture): it refreshes the cached
@@ -72,10 +90,31 @@ extension BLEService: CBCentralManagerDelegate {
         logBluetoothStatus("central-restore")
 
         if central.state == .poweredOn {
-            radio.startScanning()
+            radio.reconcileRestoredPendingConnects()
+            adoptOSConnectedPeripherals(using: central)
+            centralRestoredFromState = false
+            radio.restartScanning()
         }
     }
     #endif
+
+    /// Adopts or connects to peripherals already connected to iOS/macOS exposing
+    /// the BitChat service UUID. Must run on `bleQueue` when `.poweredOn`.
+    func adoptOSConnectedPeripherals(using central: CBCentralManager) {
+        guard !isPanicSuspended, central.state == .poweredOn else { return }
+        let connected = central.retrieveConnectedPeripherals(withServices: [BLEService.serviceUUID])
+        for peripheral in connected {
+            let identifier = peripheral.identifier.uuidString
+            if linkStateStore.state(forPeripheralID: identifier)?.isConnected == true {
+                continue
+            }
+            if peripheral.state == .connected {
+                radioAdoptConnectedPeripheral(peripheral)
+            } else {
+                radio.connectToSystemConnectedPeripheral(peripheral)
+            }
+        }
+    }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         emitTransportEvent(.bluetoothStateUpdated(central.state))
@@ -86,6 +125,15 @@ extension BLEService: CBCentralManagerDelegate {
                 central.stopScan()
                 return
             }
+            #if os(iOS)
+            // Wake on OS-level BLE connection events for peers exposing the
+            // BitChat service UUID even while backgrounded/suspended.
+            central.registerForConnectionEvents(options: [.serviceUUIDs: [BLEService.serviceUUID]])
+            #endif
+
+            radio.reconcileRestoredPendingConnects()
+            radio.pruneExpiredPendingConnects()
+
             // Links restored as connected have no characteristic in the new
             // process; without rediscovery they sit connected-but-unusable
             // until the peer disconnects. Runs here (not willRestoreState)
@@ -97,8 +145,16 @@ extension BLEService: CBCentralManagerDelegate {
                 state.peripheral.discoverServices([BLEService.serviceUUID])
             }
 
-            // Start scanning - use allow duplicates for faster discovery when active
-            radio.startScanning()
+            adoptOSConnectedPeripherals(using: central)
+
+            // Start (or restart after state restoration) scanning. Restarting
+            // after restore flushes any stale CoreBluetooth duplicate filter.
+            if centralRestoredFromState {
+                centralRestoredFromState = false
+                radio.restartScanning()
+            } else {
+                radio.startScanning()
+            }
 
         case .poweredOff:
             // CoreBluetooth has already transitioned out of poweredOn. Do
@@ -110,6 +166,7 @@ extension BLEService: CBCentralManagerDelegate {
             for peripheralID in peripheralIDs {
                 pendingPeripheralWrites.discardAll(for: peripheralID)
             }
+            serviceDiscoveryRetryCounts.removeAll()
             linkStateStore.clearPeripherals()
             emitLinkEvent(.allPeripheralLinksEnded(peripheralIDs: peripheralIDs, retireProofsAndNotify: true))
 
@@ -117,6 +174,7 @@ extension BLEService: CBCentralManagerDelegate {
             // User denied Bluetooth permission
             SecureLogger.warning("🚫 Bluetooth unauthorized - user denied permission", category: .ble)
             radio.cancelFragmentScanPauses()
+            serviceDiscoveryRetryCounts.removeAll()
             linkStateStore.clearPeripherals()
             emitLinkEvent(.allPeripheralLinksEnded(peripheralIDs: [], retireProofsAndNotify: false))
 
@@ -125,9 +183,19 @@ extension BLEService: CBCentralManagerDelegate {
             SecureLogger.error("❌ Bluetooth LE not supported on this device", category: .ble)
 
         case .resetting:
-            // Bluetooth stack is resetting - will get another state update when done
-            SecureLogger.info("🔄 Bluetooth stack resetting...", category: .ble)
+            // Bluetooth stack is resetting - CoreBluetooth invalidates all
+            // existing peripheral handles and drops active connections without
+            // necessarily delivering didDisconnectPeripheral. Retire link state
+            // locally just like `.poweredOff` so reconnects rebuild cleanly.
+            SecureLogger.info("🔄 Bluetooth stack resetting - cleaning up central state", category: .ble)
             radio.cancelFragmentScanPauses()
+            let peripheralIDs = linkStateStore.peripheralStates.map { $0.peripheral.identifier.uuidString }
+            for peripheralID in peripheralIDs {
+                pendingPeripheralWrites.discardAll(for: peripheralID)
+            }
+            serviceDiscoveryRetryCounts.removeAll()
+            linkStateStore.clearPeripherals()
+            emitLinkEvent(.allPeripheralLinksEnded(peripheralIDs: peripheralIDs, retireProofsAndNotify: true))
 
         case .unknown:
             // Initial state before we know the actual state
@@ -139,7 +207,26 @@ extension BLEService: CBCentralManagerDelegate {
     }
     
     
+    #if os(iOS)
+    func centralManager(
+        _ central: CBCentralManager,
+        connectionEventDidOccur event: CBConnectionEvent,
+        for peripheral: CBPeripheral
+    ) {
+        guard !isPanicSuspended, event == .peerConnected else { return }
+        extendBackgroundWakeIfNeeded(reason: "connection-event")
+        let peripheralID = peripheral.identifier.uuidString
+        SecureLogger.info("🔔 Connection event (.peerConnected) for \(peripheralID.prefix(8))…", category: .ble)
+        if peripheral.state == .connected {
+            radioAdoptConnectedPeripheral(peripheral)
+        } else {
+            radio.connectToSystemConnectedPeripheral(peripheral)
+        }
+    }
+    #endif
+
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
+        extendBackgroundWakeIfNeeded(reason: "discover")
         radio.handleDiscovery(peripheral, advertisementData: advertisementData, rssi: RSSI)
     }
 
@@ -148,6 +235,7 @@ extension BLEService: CBCentralManagerDelegate {
             central.cancelPeripheralConnection(peripheral)
             return
         }
+        extendBackgroundWakeIfNeeded(reason: "connect")
         let peripheralID = peripheral.identifier.uuidString
 
         #if os(iOS)
@@ -163,6 +251,7 @@ extension BLEService: CBCentralManagerDelegate {
         wakeMaintenanceCadenceIfNeeded()
         
         // Reset backoff state on success
+        serviceDiscoveryRetryCounts.removeValue(forKey: peripheralID)
         radio.recordConnectionSuccess(peripheralID: peripheralID)
 
         SecureLogger.info("✅ Connected link=p:\(peripheralID.prefix(8))… name=\(peripheral.name ?? "Unknown")", category: .ble)
@@ -173,6 +262,8 @@ extension BLEService: CBCentralManagerDelegate {
     
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         let peripheralID = peripheral.identifier.uuidString
+        extendBackgroundWakeIfNeeded(reason: "disconnect")
+        postSubscribeAnnouncePendingPeripherals.remove(peripheralID)
 
         SecureLogger.info("📱 Disconnected link=p:\(peripheralID.prefix(8))…\(error != nil ? " err=\(error!.localizedDescription)" : "")", category: .ble)
 
@@ -181,58 +272,59 @@ extension BLEService: CBCentralManagerDelegate {
             radio.recordDisconnectError(peripheralID: peripheralID, at: Date())
         }
 
-        // Retain the handle: a dropped link is the best wake-on-proximity
-        // candidate if the app backgrounds before the peer returns.
-        radio.recordRecentPeripheral(peripheral, peripheralID: peripheralID, at: Date())
-
-        #if os(iOS)
-        // Link lost while backgrounded (peer walked away): re-arm a pending
-        // connect during this wake window so the peer's return wakes us again.
-        // Delayed past the disconnect-settle window to avoid reconnect thrash
-        // at range edge.
-        if !isAppActive {
-            bleQueue.asyncAfter(deadline: .now() + TransportConfig.bleDisconnectDiscoveryIgnoreSeconds) { [weak self] in
-                guard let self, !self.isAppActive else { return }
-                // Reserve 0: use the slot this disconnect freed even in a
-                // dense mesh, so the lost peer can wake us when it returns.
-                self.radio.armPendingBackgroundConnects(slotReserve: 0)
-            }
+        // Only retain confirmed BitChat peers for wake-on-proximity pending
+        // connects; non-BitChat overflow collisions must never re-enter cache.
+        if radio.isVerifiedBitChatPeripheral(peripheralID) {
+            radio.recordRecentPeripheral(peripheral, peripheralID: peripheralID, at: Date())
         }
-        #endif
 
         // Physical teardown now; identity retirement and peer-disconnect
         // bookkeeping ride the link-event port. The scan restart and
-        // connect-slot refill below stay on bleQueue — they respond to
-        // the physical drop regardless of remaining logical links.
+        // connect-slot refill below stay synchronous on bleQueue so iOS cannot
+        // suspend the app during an asyncAfter gap with scanning stopped.
+        serviceDiscoveryRetryCounts.removeValue(forKey: peripheralID)
         discardPeripheralLinkPhysical(peripheralID)
         emitLinkEvent(.peripheralLinkEnded(peripheralID: peripheralID, runPeerBookkeeping: true))
 
-        // Restart scanning with allow duplicates for faster rediscovery
+        // Immediately relax RSSI threshold when link count drops so rediscovery
+        // doesn't wait for a suspended 5s maintenance timer.
+        let remainingDirectLinks = linkStateStore.connectedPeripheralCount + linkStateStore.subscribedCentralCount
+        radio.updateRSSIThreshold(connectedCount: min(peerRegistry.connectedCount, remainingDirectLinks))
+
+        // Synchronously restart scanning (no stopScan -> asyncAfter gap) so the
+        // duplicate-suppression filter resets without risking suspension while
+        // isScanning == false.
         if centralManager?.state == .poweredOn {
-            // Stop and restart scanning to ensure we get fresh discovery events
-            centralManager?.stopScan()
-            bleQueue.asyncAfter(deadline: .now() + TransportConfig.bleRestartScanDelaySeconds) { [weak self] in
-                self?.radio.startScanning()
-            }
+            radio.restartScanning()
         }
-        // Attempt to fill freed slot from queue
-        bleQueue.async { [weak self] in self?.radio.tryConnectFromQueue() }
+
+        #if os(iOS)
+        // Link lost while backgrounded (peer walked away): synchronously re-arm
+        // a single preemptible pending connect before iOS suspends this wake
+        // window, preserving the live-discovery slot reserve.
+        if !isAppActive {
+            radio.armPendingBackgroundConnectImmediately(for: peripheral)
+        }
+        #endif
+
+        // Attempt to fill freed slot from queue synchronously on bleQueue.
+        radio.tryConnectFromQueue()
     }
     
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         let peripheralID = peripheral.identifier.uuidString
+        postSubscribeAnnouncePendingPeripherals.remove(peripheralID)
 
         // Clean up the references: physical now, identity via the port.
+        serviceDiscoveryRetryCounts.removeValue(forKey: peripheralID)
         discardPeripheralLinkPhysical(peripheralID)
         emitLinkEvent(.peripheralLinkEnded(peripheralID: peripheralID, runPeerBookkeeping: false))
 
-        #if os(iOS)
         if radio.consumeExpectedCancelledConnect(peripheralID: peripheralID) {
-            SecureLogger.debug("🌅 Cleared cancelled stale pending connect: \(peripheral.name ?? "Unknown") [\(peripheralID)]", category: .ble)
+            SecureLogger.debug("🌅 Cleared cancelled pending connect: \(peripheral.name ?? "Unknown") [\(peripheralID)]", category: .ble)
             bleQueue.async { [weak self] in self?.radio.tryConnectFromQueue() }
             return
         }
-        #endif
 
         SecureLogger.error("❌ Failed to connect to peripheral: \(peripheral.name ?? "Unknown") [\(peripheralID)] - Error: \(error?.localizedDescription ?? "Unknown")", category: .ble)
         radio.recordConnectionFailure(peripheralID: peripheralID)
@@ -244,42 +336,71 @@ extension BLEService: CBCentralManagerDelegate {
 // MARK: - CBPeripheralDelegate
 
 extension BLEService: CBPeripheralDelegate {
+    /// Returns the backoff delay for the next GATT service-discovery retry,
+    /// or `nil` once `BLEService.maxServiceDiscoveryRetries` attempts have been exhausted.
+    func nextServiceDiscoveryRetryDelay(forPeripheralID peripheralID: String) -> TimeInterval? {
+        let attempt = serviceDiscoveryRetryCounts[peripheralID, default: 0] + 1
+        guard attempt <= Self.maxServiceDiscoveryRetries else {
+            serviceDiscoveryRetryCounts.removeValue(forKey: peripheralID)
+            return nil
+        }
+        serviceDiscoveryRetryCounts[peripheralID] = attempt
+        return 0.5 * pow(2.0, Double(attempt - 1))
+    }
+
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         guard !isPanicSuspended else { return }
+        extendBackgroundWakeIfNeeded(reason: "services")
+        let peripheralID = peripheral.identifier.uuidString
         if let error = error {
             SecureLogger.error("❌ Error discovering services for \(peripheral.name ?? "Unknown"): \(error.localizedDescription)", category: .ble)
-            // Retry service discovery on bleQueue after a delay
-            bleQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                guard let self, !self.isPanicSuspended, peripheral.state == .connected else { return }
-                peripheral.discoverServices([BLEService.serviceUUID])
+            if let delay = nextServiceDiscoveryRetryDelay(forPeripheralID: peripheralID) {
+                bleQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    guard let self, !self.isPanicSuspended, peripheral.state == .connected else { return }
+                    peripheral.discoverServices([BLEService.serviceUUID])
+                }
+            } else {
+                SecureLogger.warning("⚠️ Exhausted GATT service discovery retries for \(peripheral.name ?? "Unknown") - disconnecting", category: .ble)
+                radio.recordDisconnectError(peripheralID: peripheralID, at: Date())
+                centralManager?.cancelPeripheralConnection(peripheral)
             }
             return
         }
+        serviceDiscoveryRetryCounts.removeValue(forKey: peripheralID)
         
         guard let services = peripheral.services else {
-            SecureLogger.warning("⚠️ No services discovered for \(peripheral.name ?? "Unknown")", category: .ble)
-            return
-        }
-        
-        guard let service = services.first(where: { $0.uuid == BLEService.serviceUUID }) else {
-            // Not a BitChat peer - disconnect
+            SecureLogger.warning("⚠️ No services discovered for \(peripheral.name ?? "Unknown") - disconnecting", category: .ble)
+            radio.markNonBitChatPeripheral(peripheralID: peripheralID)
             centralManager?.cancelPeripheralConnection(peripheral)
             return
         }
         
+        guard let service = services.first(where: { $0.uuid == BLEService.serviceUUID }) else {
+            // Not a BitChat peer (e.g. Apple overflow-area bitmask hash
+            // collision) — suppress briefly and never arm pending connects.
+            radio.markNonBitChatPeripheral(peripheralID: peripheralID)
+            centralManager?.cancelPeripheralConnection(peripheral)
+            return
+        }
+        
+        // Confirmed BitChat peer — eligible for wake-on-proximity cache.
+        radio.markVerifiedBitChatPeripheral(peripheral)
         // Discovering BLE characteristics
         peripheral.discoverCharacteristics([BLEService.characteristicUUID], for: service)
     }
     
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         guard !isPanicSuspended else { return }
+        extendBackgroundWakeIfNeeded(reason: "characteristics")
         if let error = error {
-            SecureLogger.error("❌ Error discovering characteristics for \(peripheral.name ?? "Unknown"): \(error.localizedDescription)", category: .ble)
+            SecureLogger.error("❌ Error discovering characteristics for \(peripheral.name ?? "Unknown"): \(error.localizedDescription) - disconnecting", category: .ble)
+            centralManager?.cancelPeripheralConnection(peripheral)
             return
         }
         
         guard let characteristic = service.characteristics?.first(where: { $0.uuid == BLEService.characteristicUUID }) else {
-            SecureLogger.warning("⚠️ No matching characteristic found for \(peripheral.name ?? "Unknown")", category: .ble)
+            SecureLogger.warning("⚠️ No matching characteristic found for \(peripheral.name ?? "Unknown") - disconnecting", category: .ble)
+            centralManager?.cancelPeripheralConnection(peripheral)
             return
         }
         
@@ -296,14 +417,23 @@ extension BLEService: CBPeripheralDelegate {
         
         // Subscribe for notifications
         if characteristic.properties.contains(.notify) {
+            postSubscribeAnnouncePendingPeripherals.insert(peripheralID)
             peripheral.setNotifyValue(true, for: characteristic)
             SecureLogger.debug("🔔 Subscribed to notifications from \(peripheral.name ?? "Unknown")", category: .ble)
             
-            // Send announce after subscription is confirmed (force send for new connection)
-            engineScheduler.schedule(after: TransportConfig.blePostSubscribeAnnounceDelaySeconds) { [weak self] in
-                self?.sendAnnounce(forceSend: true)
-                // Try flushing any spooled directed packets now that we have a link
-                self?.flushDirectedSpool()
+            // Wait for `didUpdateNotificationStateFor` to confirm CCCD
+            // notifications are active before sending our forced announce so
+            // `BLEAnnounceThrottle` doesn't swallow the post-CCCD announce.
+            // Fall back after a short delay if the callback is slow or skipped.
+            bleQueue.asyncAfter(deadline: .now() + TransportConfig.blePostSubscribeFallbackAnnounceDelaySeconds) { [weak self] in
+                guard let self,
+                      !self.isPanicSuspended,
+                      self.postSubscribeAnnouncePendingPeripherals.remove(peripheralID) != nil,
+                      self.linkStateStore.state(forPeripheralID: peripheralID)?.isConnected == true else {
+                    return
+                }
+                self.sendAnnounce(forceSend: true)
+                self.flushDirectedSpool()
             }
         } else {
             SecureLogger.warning("⚠️ Characteristic does not support notifications", category: .ble)
@@ -312,6 +442,7 @@ extension BLEService: CBPeripheralDelegate {
     
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard !isPanicSuspended else { return }
+        extendBackgroundWakeIfNeeded(reason: "rx-notify")
         if let error = error {
             SecureLogger.error("❌ Error receiving notification: \(error.localizedDescription)", category: .ble)
             return
@@ -414,6 +545,7 @@ extension BLEService: CBPeripheralDelegate {
     
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
         guard !isPanicSuspended else { return }
+        extendBackgroundWakeIfNeeded(reason: "notify-state")
         if let error = error {
             SecureLogger.error("❌ Error updating notification state: \(error.localizedDescription)", category: .ble)
         } else {
@@ -421,8 +553,10 @@ extension BLEService: CBPeripheralDelegate {
             
             // If notifications are now on, send an announce to ensure this peer knows about us
             if characteristic.isNotifying {
+                postSubscribeAnnouncePendingPeripherals.remove(peripheral.identifier.uuidString)
                 // Sending announce after subscription
                 self.sendAnnounce(forceSend: true)
+                self.flushDirectedSpool()
             }
         }
     }

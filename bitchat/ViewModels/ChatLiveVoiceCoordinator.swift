@@ -442,6 +442,7 @@ final class ChatLiveVoiceCoordinator {
     private let idleTimeoutSeconds: TimeInterval
     private let pinnedSystemPTTTargetProvider: @MainActor () -> VoiceNoteTarget?
     private let systemPTTSpeakerReporter: @MainActor (String?) -> Void
+    private let systemPTTChannelLeaver: @MainActor () -> Void
     private var systemPTTObservationCancellables: Set<AnyCancellable> = []
     private let ioQueue = DispatchQueue(label: "chat.bitchat.ptt.live-io", qos: .utility)
     private let quotaQueue = DispatchQueue(label: "chat.bitchat.ptt.quota", qos: .utility)
@@ -485,7 +486,8 @@ final class ChatLiveVoiceCoordinator {
         idleTimeoutSeconds: TimeInterval = TransportConfig.pttBurstEndTimeoutSeconds,
         pinnedSystemPTTTarget: (@MainActor () -> VoiceNoteTarget?)? = nil,
         reportSystemPTTRemoteSpeaker: (@MainActor (String?) -> Void)? = nil,
-        systemPTTTargetChanges: AnyPublisher<Void, Never>? = nil
+        systemPTTTargetChanges: AnyPublisher<Void, Never>? = nil,
+        leaveSystemPTTChannel: (@MainActor () -> Void)? = nil
     ) {
         self.context = context
         self.fileStore = fileStore
@@ -501,12 +503,15 @@ final class ChatLiveVoiceCoordinator {
         self.systemPTTSpeakerReporter = reportSystemPTTRemoteSpeaker ?? { nickname in
             SystemPTTChannelManager.shared.reportRemoteSpeaker(nickname)
         }
+        self.systemPTTChannelLeaver = leaveSystemPTTChannel ?? {
+            SystemPTTChannelManager.shared.leaveCurrentChannel(abortActiveCapture: true)
+        }
         let resolvedTargetChanges: AnyPublisher<Void, Never>?
         if let systemPTTTargetChanges {
             resolvedTargetChanges = systemPTTTargetChanges
         } else {
             #if os(iOS)
-            resolvedTargetChanges = (pinnedSystemPTTTarget == nil && reportSystemPTTRemoteSpeaker == nil)
+            resolvedTargetChanges = (pinnedSystemPTTTarget == nil && reportSystemPTTRemoteSpeaker == nil && leaveSystemPTTChannel == nil)
                 ? Self.systemPTTTargetChanges(for: .shared)
                 : nil
             #else
@@ -545,16 +550,16 @@ final class ChatLiveVoiceCoordinator {
     /// Inbound DM burst packet (`NoisePayloadType.voiceFrame`).
     func handleVoiceFramePayload(from peerID: PeerID, payload: Data, timestamp: Date) {
         guard let context else { return }
-        handle(payload, from: peerID, scope: .directMessage, nickname: context.resolveNickname(for: peerID), timestamp: timestamp)
+        handle(payload, from: peerID, scope: .directMessage, resolveNickname: { context.resolveNickname(for: peerID) }, timestamp: timestamp)
     }
 
     /// Inbound public burst packet (`MessageType.voiceFrame`), already
     /// signature-verified by the transport, which resolved the nickname.
     func handlePublicVoiceFramePayload(from peerID: PeerID, nickname: String, payload: Data, timestamp: Date) {
-        handle(payload, from: peerID, scope: .publicMesh, nickname: nickname, timestamp: timestamp)
+        handle(payload, from: peerID, scope: .publicMesh, resolveNickname: { nickname }, timestamp: timestamp)
     }
 
-    private func handle(_ payload: Data, from peerID: PeerID, scope: VoiceBurstScope, nickname: String, timestamp: Date) {
+    private func handle(_ payload: Data, from peerID: PeerID, scope: VoiceBurstScope, resolveNickname: () -> String, timestamp: Date) {
         guard let context else { return }
         // Live voice off means classic-notes-only in both directions: no live
         // bubble, no partial file, no early notification — the finalized
@@ -605,6 +610,7 @@ final class ChatLiveVoiceCoordinator {
                 SecureLogger.debug("PTT: dropping burst from \(peerID.id.prefix(8))… — assembly cap reached", category: .voice)
                 return
             }
+            let nickname = resolveNickname()
             guard let assembly = makeAssembly(burstID: packet.burstID, peerID: peerID, scope: resolvedScope, nickname: nickname, timestamp: timestamp) else { return }
             assemblies[key] = assembly
             updatePublicTalkerIndicator()
@@ -633,10 +639,10 @@ final class ChatLiveVoiceCoordinator {
         drainingPlayers.removeAll(keepingCapacity: false)
     }
 
-    /// Stop every live file handle/player before the panic media directory is
-    /// removed. This prevents an in-flight assembly from continuing to write
-    /// through an unlinked file after the wipe returns.
-    func resetForPanic() {
+    /// Cancels active live-voice bursts, closes capture file handles, and
+    /// joins background file/quota queues before wiping local media directories
+    /// without leaving an active Everyday Mode system PTT channel.
+    func cancelActiveBurstsForMediaWipe() {
         panicGeneration &+= 1
         for task in pendingRemoteUpgradeTasks.values {
             task.cancel()
@@ -656,8 +662,15 @@ final class ChatLiveVoiceCoordinator {
         startupSweepTask = nil
         quotaQueue.sync {}
         ioQueue.sync {}
-        SystemPTTChannelManager.shared.leaveCurrentChannel()
         updatePublicTalkerIndicator()
+    }
+
+    /// Stop every live file handle/player before the panic media directory is
+    /// removed. This prevents an in-flight assembly from continuing to write
+    /// through an unlinked file after the wipe returns.
+    func resetForPanic() {
+        cancelActiveBurstsForMediaWipe()
+        systemPTTChannelLeaver()
     }
 
     /// Called for every inbound private or group message: when it is the

@@ -81,6 +81,7 @@ protocol ChatGroupContext: AnyObject {
     func setPrivateMessageDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String)
     func markPrivateChatUnread(_ peerID: PeerID)
     func markPrivateChatUnread(_ peerID: PeerID, firstUnreadMessageID: String?)
+    func cancelOutgoingMediaSends(forPeerID peerID: PeerID)
     func removePrivateChat(_ peerID: PeerID)
     func startPrivateChat(with peerID: PeerID)
     func endPrivateChat()
@@ -308,7 +309,9 @@ extension ChatViewModel: ChatGroupContext {
         to member: GroupMember,
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
-        guard let transport = messageRouter.nostrTransport,
+        guard networkActivationAllowed,
+              isNostrActivationAllowed(),
+              let transport = messageRouter.nostrTransport,
               let recipientHex = resolvedNostrPubkeyHex(for: member) else {
             completion(false)
             return
@@ -317,18 +320,22 @@ extension ChatViewModel: ChatGroupContext {
     }
 
     func sendGroupKeyUpdateViaNostr(_ payload: Data, to peerID: PeerID) {
+        guard networkActivationAllowed, isNostrActivationAllowed() else { return }
         messageRouter.nostrTransport?.sendGroupKeyUpdate(payload, to: peerID)
     }
 
     func sendGroupKeyUpdateViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {
+        guard networkActivationAllowed, isNostrActivationAllowed() else { return }
         messageRouter.nostrTransport?.sendGroupKeyUpdate(payload, toPubkeyHex: pubkeyHex)
     }
 
     func sendGroupMessageViaNostr(_ payload: Data, to peerID: PeerID) {
+        guard networkActivationAllowed, isNostrActivationAllowed() else { return }
         messageRouter.nostrTransport?.sendGroupMessage(payload, to: peerID)
     }
 
     func sendGroupMessageViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {
+        guard networkActivationAllowed, isNostrActivationAllowed() else { return }
         messageRouter.nostrTransport?.sendGroupMessage(payload, toPubkeyHex: pubkeyHex)
     }
 
@@ -337,7 +344,9 @@ extension ChatViewModel: ChatGroupContext {
         toPubkeyHex pubkeyHex: String,
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
-        guard let nostrTransport = messageRouter.nostrTransport else {
+        guard networkActivationAllowed,
+              isNostrActivationAllowed(),
+              let nostrTransport = messageRouter.nostrTransport else {
             completion(false)
             return
         }
@@ -346,6 +355,14 @@ extension ChatViewModel: ChatGroupContext {
 
     func setPrivateMessageDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String) {
         _ = conversations.setDeliveryStatus(status, forMessageID: messageID)
+    }
+
+    func cancelOutgoingMediaSends(forPeerID peerID: PeerID) {
+        mediaTransferCoordinator.cancelPendingImagePreparations(forPeerID: peerID)
+        for message in outgoingMediaMessages(in: privateMessages(for: peerID)) {
+            mediaTransferCoordinator.cancelMediaTransferForConversationClear(messageID: message.id)
+            mediaTransferCoordinator.cleanupOutgoingLocalFile(forMessage: message)
+        }
     }
 
     func absorbFinalizedGroupVoiceNote(_ message: BitchatMessage, in groupPeerID: PeerID) -> Bool {
