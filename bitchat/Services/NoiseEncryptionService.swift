@@ -98,7 +98,7 @@ final class NoiseEncryptionService: @unchecked Sendable {
     private let staticIdentityKey: Curve25519.KeyAgreement.PrivateKey
     let staticIdentityPublicKey: Curve25519.KeyAgreement.PublicKey
     let usesEphemeralStaticIdentityKey: Bool
-    
+
     // Ed25519 signing key (persistent across sessions)
     private let signingKey: Curve25519.Signing.PrivateKey
     let signingPublicKey: Curve25519.Signing.PublicKey
@@ -189,7 +189,7 @@ final class NoiseEncryptionService: @unchecked Sendable {
 
         // BCH-01-009: Load or create static identity and Ed25519 signing keys
         // with proper keychain error classification.
-        let loadedKey = Self.loadOrCreateIdentityKey(
+        let loadedStatic = Self.loadOrCreateIdentityKey(
             keychain: keychain,
             keyName: "noiseStaticKey",
             label: "identity",
@@ -197,11 +197,11 @@ final class NoiseEncryptionService: @unchecked Sendable {
             generate: { Curve25519.KeyAgreement.PrivateKey() },
             rawBytes: { $0.rawRepresentation }
         )
-        self.staticIdentityKey = loadedKey.key
+        self.staticIdentityKey = loadedStatic.key
         self.staticIdentityPublicKey = staticIdentityKey.publicKey
-        self.usesEphemeralStaticIdentityKey = loadedKey.isEphemeral
+        self.usesEphemeralStaticIdentityKey = loadedStatic.isEphemeral
 
-        let loadedSigningKey = Self.loadOrCreateIdentityKey(
+        let loadedSigning = Self.loadOrCreateIdentityKey(
             keychain: keychain,
             keyName: "ed25519SigningKey",
             label: "signing key",
@@ -209,9 +209,9 @@ final class NoiseEncryptionService: @unchecked Sendable {
             generate: { Curve25519.Signing.PrivateKey() },
             rawBytes: { $0.rawRepresentation }
         )
-        self.signingKey = loadedSigningKey.key
+        self.signingKey = loadedSigning.key
         self.signingPublicKey = signingKey.publicKey
-        self.usesEphemeralSigningKey = loadedSigningKey.isEphemeral
+        self.usesEphemeralSigningKey = loadedSigning.isEphemeral
 
         // Initialize session manager
         self.sessionManager = NoiseSessionManager(
@@ -303,6 +303,38 @@ final class NoiseEncryptionService: @unchecked Sendable {
             return .missingInKeychain
         }
         return .unchanged
+    }
+
+    /// Whether Keychain holds a different persisted key than an active durable
+    /// (non-ephemeral) identity key. Locked-boot ephemeral fallback keys do not
+    /// count as a persona change, and an unreadable Keychain fails closed to `false`.
+    func hasPendingPersistedIdentityKeyChange() -> Bool {
+        func publicKeyChanged(
+            currentPublicKey: Data,
+            isEphemeralCurrentKey: Bool,
+            keychainAccount: String,
+            derivePublicKey: (Data) throws -> Data
+        ) -> Bool {
+            guard !isEphemeralCurrentKey,
+                  !currentPublicKey.isEmpty,
+                  case .success(let rawPrivateKey) = keychain.getIdentityKeyWithResult(forKey: keychainAccount),
+                  let restoredPublicKey = try? derivePublicKey(rawPrivateKey) else {
+                return false
+            }
+            return restoredPublicKey != currentPublicKey
+        }
+
+        return publicKeyChanged(
+            currentPublicKey: staticIdentityPublicKey.rawRepresentation,
+            isEphemeralCurrentKey: usesEphemeralStaticIdentityKey,
+            keychainAccount: "noiseStaticKey",
+            derivePublicKey: { try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: $0).publicKey.rawRepresentation }
+        ) || publicKeyChanged(
+            currentPublicKey: signingPublicKey.rawRepresentation,
+            isEphemeralCurrentKey: usesEphemeralSigningKey,
+            keychainAccount: "ed25519SigningKey",
+            derivePublicKey: { try Curve25519.Signing.PrivateKey(rawRepresentation: $0).publicKey.rawRepresentation }
+        )
     }
 
     private static func loadOrCreateIdentityKey<Key>(
@@ -495,14 +527,20 @@ final class NoiseEncryptionService: @unchecked Sendable {
         return try handshake.writeMessage(payload: payload)
     }
 
-    /// Decrypt an envelope sealed to one of our one-time prekeys. On success
+    /// Decrypt an envelope sealed to one of our one-time prekeys. When
+    /// `shouldConsume` returns true for the sender's authenticated static key,
     /// the prekey is marked consumed (its private key survives a 48h grace
     /// window for spray-and-wait redeliveries, then is deleted for good).
     /// Returns the payload, the sender's authenticated static key (same
     /// contract as `openCourierPayload`), and whether this open actually
-    /// retired the prekey — false for a redelivery of already-consumed mail —
-    /// so the caller can re-gossip the shrunken bundle only when it changed.
-    func openPrekeyPayload(_ envelopeCiphertext: Data, prekeyID: UInt32) throws -> (payload: Data, senderStaticKey: Data, consumedPrekey: Bool) {
+    /// retired the prekey — false for a redelivery of already-consumed mail
+    /// or when consumption is skipped — so the caller can re-gossip the
+    /// shrunken bundle only when it changed.
+    func openPrekeyPayload(
+        _ envelopeCiphertext: Data,
+        prekeyID: UInt32,
+        shouldConsume: (Data) -> Bool = { _ in true }
+    ) throws -> (payload: Data, senderStaticKey: Data, consumedPrekey: Bool) {
         guard let prekeyPrivate = localPrekeys.privateKey(for: prekeyID) else {
             throw NoiseEncryptionError.unknownPrekey
         }
@@ -517,8 +555,11 @@ final class NoiseEncryptionService: @unchecked Sendable {
         guard let senderKey = handshake.getRemoteStaticPublicKey() else {
             throw NoiseError.missingKeys
         }
-        let consumedPrekey = localPrekeys.markConsumed(prekeyID)
-        return (payload: payload, senderStaticKey: senderKey.rawRepresentation, consumedPrekey: consumedPrekey)
+        let senderStaticKey = senderKey.rawRepresentation
+        let consumedPrekey = shouldConsume(senderStaticKey)
+            ? localPrekeys.markConsumed(prekeyID)
+            : false
+        return (payload: payload, senderStaticKey: senderStaticKey, consumedPrekey: consumedPrekey)
     }
 
     /// Current signed prekey bundle for gossip, minting the initial batch on

@@ -5,6 +5,8 @@ import Foundation
 import Combine
 #if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
 #endif
 
 /// BLEService — Bluetooth Mesh Transport
@@ -214,6 +216,10 @@ final class BLEService: NSObject, @unchecked Sendable {
     let keychain: KeychainManagerProtocol
     let idBridge: NostrIdentityBridge
     let localIdentityState = BLELocalIdentityStateStore()
+    /// Engine-confined latch set when `reloadIdentityFromKeychain()` is deferred
+    /// by a transient Keychain error so protected-data unlock or app activation
+    /// retries the reload once Keychain access recovers.
+    private var pendingIdentityReload = false
 
     // MARK: - Advertising Privacy
     // No Local Name by default for maximum privacy. No rotating alias.
@@ -295,6 +301,20 @@ final class BLEService: NSObject, @unchecked Sendable {
 
     // Per-peripheral write backpressure (bleQueue-owned)
     var pendingPeripheralWrites = BLEOutboundWriteBuffer()
+    // Bounded GATT service-discovery retry attempts per peripheral UUID (bleQueue-owned)
+    static let maxServiceDiscoveryRetries = 3
+    var serviceDiscoveryRetryCounts: [String: Int] = [:]
+    // Central-role peripherals awaiting `didUpdateNotificationStateFor` before
+    // firing the fallback post-subscribe announce (bleQueue-owned).
+    var postSubscribeAnnouncePendingPeripherals: Set<String> = []
+    // CoreBluetooth restoration & advertising retry tracking (bleQueue-owned).
+    var centralRestoredFromState = false
+    var peripheralRestoredNeedsAdvertisingRestart = false
+    var peripheralAdvertisingRetryCount = 0
+    static let maxPeripheralAdvertisingRetries = 3
+    // Bounded iOS background task assertion keeping multi-hop background BLE
+    // handshakes and local notifications alive until completion.
+    let backgroundWakeCoordinator = BLEBackgroundWakeCoordinator()
     // Debounce duplicate disconnect notifies
     var disconnectNotifyDebouncer = BLEPeerEventDebouncer()
     // Track recently verified direct announce messageIDs → owner peerID so a
@@ -350,21 +370,34 @@ final class BLEService: NSObject, @unchecked Sendable {
     // Debounced publish to coalesce rapid changes
     let peerPublishCoalescerLock = NSLock()
     var peerPublishCoalescer = BLEPeerPublishCoalescer()
-    func requestPeerDataPublish() {
+    private var pendingPeerListEventPublish = false
+    func requestPeerDataPublish(includePeerListEvent: Bool = false) {
         peerPublishCoalescerLock.lock()
+        if includePeerListEvent {
+            pendingPeerListEventPublish = true
+        }
         let action = peerPublishCoalescer.requestPublish(now: Date())
+        let emitPeerListNow: Bool
+        if case .publishNow = action {
+            emitPeerListNow = pendingPeerListEventPublish
+            pendingPeerListEventPublish = false
+        } else {
+            emitPeerListNow = false
+        }
         peerPublishCoalescerLock.unlock()
 
         switch action {
         case .publishNow:
-            publishFullPeerData()
+            publishFullPeerData(includePeerListEvent: emitPeerListNow)
         case .schedule(let delay):
             engineScheduler.schedule(after: delay) { [weak self] in
                 guard let self = self else { return }
                 self.peerPublishCoalescerLock.lock()
                 self.peerPublishCoalescer.scheduledPublishFired(now: Date())
+                let emitPeerList = self.pendingPeerListEventPublish
+                self.pendingPeerListEventPublish = false
                 self.peerPublishCoalescerLock.unlock()
-                self.publishFullPeerData()
+                self.publishFullPeerData(includePeerListEvent: emitPeerList)
             }
         case .skip:
             break
@@ -453,7 +486,21 @@ final class BLEService: NSObject, @unchecked Sendable {
             name: UIApplication.didEnterBackgroundNotification,
             object: nil
         )
+        #elseif os(macOS)
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(appDidBecomeActive),
+            name: NSApplication.didBecomeActiveNotification,
+            object: nil
+        )
         #endif
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleProtectedDataDidBecomeAvailable),
+            name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification,
+            object: nil
+        )
         
         // Tag BLE queue for re-entrancy detection
         bleQueue.setSpecific(key: bleQueueKey, value: ())
@@ -493,6 +540,47 @@ final class BLEService: NSObject, @unchecked Sendable {
         panicLifecycleLock.lock()
         defer { panicLifecycleLock.unlock() }
         return _isPanicSuspended
+    }
+
+    func extendBackgroundWakeIfNeeded(
+        reason: String,
+        duration: TimeInterval = TransportConfig.bleBackgroundWakeLeaseSeconds
+    ) {
+        #if os(iOS)
+        guard !isAppActive, !isPanicSuspended else { return }
+        backgroundWakeCoordinator.extendWakeWindow(reason: reason, duration: duration)
+        #else
+        _ = reason
+        _ = duration
+        #endif
+    }
+
+    /// Ensures the BitChat GATT service is published and peripheral advertising
+    /// is running when Bluetooth is `.poweredOn`. Must run on `bleQueue`.
+    func ensurePeripheralAdvertisingIfPoweredOn() {
+        dispatchPrecondition(condition: .onQueue(bleQueue))
+        guard !isPanicSuspended,
+              let pm = peripheralManager,
+              pm.state == .poweredOn else { return }
+        if characteristic == nil {
+            pm.removeAllServices()
+            let newCharacteristic = CBMutableCharacteristic(
+                type: BLEService.characteristicUUID,
+                properties: BLEService.peripheralCharacteristicProperties,
+                value: nil,
+                permissions: BLEService.peripheralCharacteristicPermissions
+            )
+            characteristic = newCharacteristic
+            let service = CBMutableService(type: BLEService.serviceUUID, primary: true)
+            service.characteristics = [newCharacteristic]
+            peripheralRestoredNeedsAdvertisingRestart = false
+            pm.add(service)
+            return
+        }
+        if !pm.isAdvertising || peripheralRestoredNeedsAdvertisingRestart {
+            peripheralRestoredNeedsAdvertisingRestart = false
+            pm.startAdvertising(BLERadioController.advertisementData())
+        }
     }
 
     func setPanicSuspended(_ suspended: Bool) {
@@ -583,6 +671,7 @@ final class BLEService: NSObject, @unchecked Sendable {
     // No advertising policy to set; we never include Local Name in adverts.
     
     deinit {
+        backgroundWakeCoordinator.endWakeWindow()
         maintenanceTimer?.cancel()
         radio.stopDutyCycle()
         centralManager?.stopScan()
@@ -595,8 +684,9 @@ final class BLEService: NSObject, @unchecked Sendable {
     /// or advertising while the full panic transaction is incomplete.
     func suspendForPanicReset() {
         setPanicSuspended(true)
+        backgroundWakeCoordinator.endWakeWindow()
         noisePacketHandler.resetForPanic()
-        gossipSyncManager?.stop()
+        gossipSyncManager?.stopAndWipeSynchronously()
         gossipSyncManager = nil
         // Stop the radio and drain CoreBluetooth's delegate queue first. A
         // callback may already have passed its initial suspension check; the
@@ -609,6 +699,7 @@ final class BLEService: NSObject, @unchecked Sendable {
         // Clear the old identity's bounded early-ciphertext queue again after
         // those callbacks drain so none can repopulate it after the first wipe.
         onEngine {
+            pendingIdentityReload = false
             noisePacketHandler.resetForPanic()
         }
         clearEmergencySessionState()
@@ -627,13 +718,19 @@ final class BLEService: NSObject, @unchecked Sendable {
         sendAnnounce(forceSend: true)
     }
 
+    var hasEphemeralStaticIdentityKey: Bool {
+        onEngine { noiseService.usesEphemeralStaticIdentityKey }
+    }
+
+    var hasEphemeralSigningKey: Bool {
+        onEngine { noiseService.usesEphemeralSigningKey }
+    }
+
+    /// Whether Keychain holds a different persisted identity than the active
+    /// durable BLE identity. A locked-boot ephemeral key is not a persona
+    /// change, and an unreadable Keychain fails closed to `false`.
     func hasPendingKeychainIdentityChange() -> Bool {
-        switch noiseService.evaluateKeychainIdentityReloadDisposition() {
-        case .changed:
-            return true
-        case .unreadable, .unchanged, .missingInKeychain:
-            return false
-        }
+        onEngine { noiseService.hasPendingPersistedIdentityKeyChange() }
     }
 
     /// Atomically reloads `NoiseEncryptionService` from Keychain after an
@@ -641,24 +738,34 @@ final class BLEService: NSObject, @unchecked Sendable {
     /// imported Curve25519 static key and Ed25519 signing key).
     ///
     /// Short-circuits as a no-op when persisted Keychain keys match the active
-    /// non-ephemeral BLE identity (preserving established Noise sessions) or
-    /// when Keychain is transiently locked, and flushes active BLE link/queue
-    /// state when the cryptographic persona actually changes.
+    /// non-ephemeral BLE identity (preserving established Noise sessions),
+    /// defers while Keychain is transiently locked, and flushes active BLE
+    /// link/queue state when the cryptographic persona actually changes.
     func reloadIdentityFromKeychain() {
+        reloadIdentityFromKeychain(onlyIfPending: false)
+    }
+
+    func reloadIdentityFromKeychain(onlyIfPending: Bool) {
         let reloadResult: (
             didReloadIdentity: Bool,
             didReloadPrekeys: Bool,
             transfers: [(id: String, workItems: [DispatchWorkItem])],
             pingTimeouts: [DispatchWorkItem]
         ) = onEngine {
+            guard !isPanicSuspended else { return (false, false, [], []) }
+            if onlyIfPending {
+                guard pendingIdentityReload else { return (false, false, [], []) }
+            }
             switch noiseService.evaluateKeychainIdentityReloadDisposition() {
             case .unreadable:
+                pendingIdentityReload = true
                 SecureLogger.warning(
-                    "BLEService: Keychain unavailable during identity reload; preserving active BLE identity",
-                    category: .security
+                    "Keychain unavailable; deferring BLE identity reload and preserving active BLE identity",
+                    category: .keychain
                 )
                 return (false, false, [], [])
             case .unchanged:
+                pendingIdentityReload = false
                 let prekeysChanged = noiseService.reloadPrekeysFromKeychain()
                 if prekeysChanged {
                     lastPrekeyBundleSentAt = nil
@@ -701,6 +808,7 @@ final class BLEService: NSObject, @unchecked Sendable {
             refreshPeerIdentity()
             selfBroadcastTracker.removeAll()
             announceThrottle.reset()
+            pendingIdentityReload = reloaded.usesEphemeralStaticIdentityKey || reloaded.usesEphemeralSigningKey
             return (true, false, transfers, pingTimeouts)
         }
         guard reloadResult.didReloadIdentity else {
@@ -761,13 +869,10 @@ final class BLEService: NSObject, @unchecked Sendable {
                 self?.disconnectNotifyDebouncer.removeAll()
             }
         }
-        if !isPanicSuspended {
-            restartGossipManager()
-        }
+        guard !isPanicSuspended else { return }
+        restartGossipManager()
         requestPeerDataPublish()
-        if !isPanicSuspended {
-            sendAnnounce(forceSend: true)
-        }
+        sendAnnounce(forceSend: true)
         if Thread.isMainThread {
             MainActor.assumeIsolated {
                 BridgeCourierService.shared.refresh()
@@ -779,11 +884,19 @@ final class BLEService: NSObject, @unchecked Sendable {
         }
     }
 
+    @objc private func handleProtectedDataDidBecomeAvailable() {
+        retryPendingIdentityReloadIfNeeded()
+    }
+
+    func retryPendingIdentityReloadIfNeeded() {
+        reloadIdentityFromKeychain(onlyIfPending: true)
+    }
+
     func resetIdentityForPanic(
         currentNickname: String,
         restartServices: Bool = true
     ) {
-        gossipSyncManager?.stop()
+        gossipSyncManager?.stopAndWipeSynchronously()
         gossipSyncManager = nil
         // Discard deferred pre-panic ciphertext and all engine-owned transfer/
         // routing state in one atomic engine slot behind any in-flight receives.
@@ -845,6 +958,7 @@ final class BLEService: NSObject, @unchecked Sendable {
         // (it would sign with the new identity while carrying the old sender).
         // refreshPeerIdentity() executes inline here via its re-entrancy check.
         onEngine {
+            pendingIdentityReload = false
             noiseService.clearEphemeralStateForPanic()
             noiseService.clearPersistentIdentity()
 

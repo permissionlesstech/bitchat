@@ -226,8 +226,12 @@ final class PrivateConversationModel {
     @ObservationIgnored private let networkActivationService: NetworkActivationService
     @ObservationIgnored private let linkingService: DeviceLinkingService
     @ObservationIgnored private let verificationService: VerificationService
+    @ObservationIgnored private let triBandRadioCoordinator: TriBandRadioCoordinator
     @ObservationIgnored private let notificationCenter: NotificationCenter
     @ObservationIgnored private let hasLinkedDevicesProvider: @MainActor () -> Bool
+    @ObservationIgnored private let nostrFollowsStore: NostrFollowsStore
+    @ObservationIgnored private let nostrProfileStore: NostrProfileStore
+    @ObservationIgnored private let prekeyBundleStore: PrekeyBundleStore
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
 
     var selectedPeerIDPublisher: AnyPublisher<PeerID?, Never> {
@@ -247,8 +251,12 @@ final class PrivateConversationModel {
         networkActivationService: NetworkActivationService? = nil,
         linkingService: DeviceLinkingService? = nil,
         verificationService: VerificationService? = nil,
+        triBandRadioCoordinator: TriBandRadioCoordinator? = nil,
         notificationCenter: NotificationCenter = .default,
-        hasLinkedDevicesProvider: (@MainActor () -> Bool)? = nil
+        hasLinkedDevicesProvider: (@MainActor () -> Bool)? = nil,
+        nostrFollowsStore: NostrFollowsStore? = nil,
+        nostrProfileStore: NostrProfileStore? = nil,
+        prekeyBundleStore: PrekeyBundleStore? = nil
     ) {
         self.chatViewModel = chatViewModel
         self.conversations = conversations
@@ -263,8 +271,12 @@ final class PrivateConversationModel {
         let resolvedLinkingService = linkingService ?? .shared
         self.linkingService = resolvedLinkingService
         self.verificationService = verificationService ?? .shared
+        self.triBandRadioCoordinator = triBandRadioCoordinator ?? .shared
         self.notificationCenter = notificationCenter
         self.hasLinkedDevicesProvider = hasLinkedDevicesProvider ?? { resolvedLinkingService.hasLinkedDevices }
+        self.nostrFollowsStore = nostrFollowsStore ?? .shared
+        self.nostrProfileStore = nostrProfileStore ?? .shared
+        self.prekeyBundleStore = prekeyBundleStore ?? .shared
         let initialPeerID = conversations.selectedPrivatePeerID
         self.selectedPeerID = initialPeerID
         self.selectedHeaderState = initialPeerID.flatMap { peerID in
@@ -302,6 +314,7 @@ final class PrivateConversationModel {
 
     func allowsEncryptedMediaDiskCache(for peerID: PeerID) -> Bool {
         _ = settingsRevision
+        _ = contactStatusRevision
         return chatViewModel.allowsEncryptedMediaDiskCache(for: peerID)
     }
 
@@ -378,16 +391,17 @@ final class PrivateConversationModel {
 
     @discardableResult
     func refreshMultiDeviceSelfCopySync() -> Bool {
-        let isEnabled = hasLinkedDevicesProvider()
         let linkedDevicesProvider = hasLinkedDevicesProvider
-        chatViewModel.messageRouter.nostrTransport?.shouldPublishMultiDeviceSelfCopies = isEnabled
-            ? { linkedDevicesProvider() }
-            : { false }
+        chatViewModel.installMultiDeviceSelfCopyPolicy(hasLinkedDevices: linkedDevicesProvider)
         settingsRevision &+= 1
-        return isEnabled
+        return linkedDevicesProvider()
+            && PrivacyModeSettings.shouldPersistPrivateHistory(in: chatViewModel.userDefaults)
     }
 
-    func reloadIdentityAfterRestore(previousNostrIdentity: NostrIdentity? = nil) {
+    func reloadIdentityAfterRestore(
+        previousNostrIdentity: NostrIdentity? = nil,
+        didReplaceIdentity: Bool? = nil
+    ) {
         chatViewModel.messageRouter.clearPendingFavoriteNotifications()
         chatViewModel.nostrCoordinator.inbound.invalidateInFlightDecrypts()
         NostrProtocol.clearCachedSharedKeys()
@@ -399,16 +413,26 @@ final class PrivateConversationModel {
                     || previous.privateKey != current.privateKey
             }
         } ?? false
-        if nostrIdentityChanged || hasNoiseOrSigningKeyChange() {
+        let didIdentityChange = (didReplaceIdentity == true) || nostrIdentityChanged || hasNoiseOrSigningKeyChange()
+        if didIdentityChange {
+            chatViewModel.commandProcessor.cancelInFlightPayTasks()
+            chatViewModel.abortActiveVoiceCaptures()
             chatViewModel.messageRouter.wipeOutbox()
+            chatViewModel.mediaTransferCoordinator.resetForPanic()
+            chatViewModel.liveVoiceCoordinator.resetForPanic()
+            chatViewModel.notificationService.clearAllNotificationsForPanic()
+            chatViewModel.cancelAllLegacyPrivateMediaConsents()
             chatViewModel.privateConversationCoordinator.resetForPanic()
             chatViewModel.groupCoordinator.resetForPanic()
             chatViewModel.nostrPeerRouteStore.wipe()
             chatViewModel.encryptedHistoryStore.wipe()
             chatViewModel.endPrivateChat()
             conversations.clearAll()
+            InboxPinnedChats.clear()
+            InboxMutedChats.clear()
             BridgeCourierService.shared.wipe()
             CrewRadarStore.shared.wipe()
+            triBandRadioCoordinator.resetForIdentityChange()
             LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
             chatViewModel.clearNostrKeyMappingsForPanic()
             NostrPeerInteropStore.shared.resetForPanic()
@@ -416,13 +440,42 @@ final class PrivateConversationModel {
             chatViewModel.clearReadReceiptsForPanic()
             chatViewModel.clearGeoDeliveryAcksForPanic()
             chatViewModel.deduplicationService.clearAll()
+            chatViewModel.identityManager.clearAllIdentityData()
+            chatViewModel.peerIdentityStore.clearAll()
+            if peerIdentityStore !== chatViewModel.peerIdentityStore {
+                peerIdentityStore.clearAll()
+            }
+            LocalWebOfTrustService.shared.resetForPanic()
+            chatViewModel.unifiedPeerService.resetForPanic()
+            chatViewModel.allPeers = []
+            chatViewModel.peerIndex.removeAll(keepingCapacity: false)
             verificationService.resetForPanic()
             chatViewModel.verificationCoordinator.resetForPanic()
             PTTSettings.clearChatAutoListenPolicies()
+            nostrFollowsStore.clearExplicitFollows()
+            nostrProfileStore.resetForPanic()
+            prekeyBundleStore.wipe()
+            if let ble = chatViewModel.meshService as? BLEService,
+               ble.prekeyBundleStore !== prekeyBundleStore {
+                ble.prekeyBundleStore.wipe()
+            }
+            chatViewModel.userDefaults.removeObject(forKey: DMRelayListPublisher.digestKey)
+            chatViewModel.nostrCoordinator.subscriptions.resetDMRelayListPublisher()
             settingsRevision &+= 1
         }
         chatViewModel.invalidateCachedGeohashIdentity()
         chatViewModel.meshService.reloadIdentityFromKeychain()
+        if didIdentityChange {
+            chatViewModel.unifiedPeerService.refreshPeers()
+            let refreshedPeers = chatViewModel.unifiedPeerService.peers
+            var uniquePeers: [PeerID: BitchatPeer] = [:]
+            uniquePeers.reserveCapacity(refreshedPeers.count)
+            for peer in refreshedPeers where uniquePeers[peer.peerID] == nil {
+                uniquePeers[peer.peerID] = peer
+            }
+            chatViewModel.allPeers = refreshedPeers
+            chatViewModel.peerIndex = uniquePeers
+        }
         chatViewModel.invalidateEncryptionCache()
         for peerID in Array(peerIdentityStore.encryptionStatuses.keys) {
             chatViewModel.updateEncryptionStatus(for: peerID)
@@ -482,12 +535,19 @@ final class PrivateConversationModel {
         let isGeoPeer = peerID.isGeoDM || peerID.isGeoChat
         if isGeoPeer {
             let fullHex = chatViewModel.fullNostrHex(forSenderPeerID: peerID)
+            let activeGeohash: String? = {
+                if case .location(let channel) = locationChannelsModel.selectedChannel {
+                    return channel.geohash
+                }
+                return nil
+            }()
             let convPeerID: PeerID? = {
                 if let explicitConversationPeerID, !explicitConversationPeerID.isGroup, explicitConversationPeerID.isGeoDM {
                     return explicitConversationPeerID
                 }
                 if peerID.isGeoDM { return peerID }
-                return fullHex.map { PeerID(nostr_: $0) }
+                guard let fullHex, let activeGeohash else { return nil }
+                return PeerID(nostr_: fullHex, geohash: activeGeohash)
             }()
             let resolvedGeoName = chatViewModel.geohashDisplayName(for: peerID)
             let displayName: String
@@ -502,12 +562,6 @@ final class PrivateConversationModel {
             }
             let availability: ContactAvailability = chatViewModel.isNostrDMRelayConnected() ? .nostrAvailable : .nostrQueued
             let hasDirect = convPeerID.map { !(conversations.conversationsByID[.directPeer($0)]?.messages.isEmpty ?? true) } ?? false
-            let activeGeohash: String? = {
-                if case .location(let channel) = locationChannelsModel.selectedChannel {
-                    return channel.geohash
-                }
-                return nil
-            }()
             return ContactProfileSummary(
                 conversationPeerID: convPeerID,
                 displayName: displayName,
@@ -776,6 +830,24 @@ final class PrivateConversationModel {
                 }
             }
             .store(in: &cancellables)
+
+        notificationCenter.publisher(for: PrivacyModeSettings.didChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.settingsRevision &+= 1
+            }
+            .store(in: &cancellables)
+
+        Publishers.Merge3(
+            chatViewModel.encryptedHistoryStore.objectWillChange,
+            chatViewModel.groupStore.objectWillChange,
+            chatViewModel.nostrPeerRouteStore.objectWillChange
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _ in
+            self?.settingsRevision &+= 1
+        }
+        .store(in: &cancellables)
     }
 
     private func refreshSelectedConversation() {
