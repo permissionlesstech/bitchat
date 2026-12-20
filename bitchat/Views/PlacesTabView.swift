@@ -251,7 +251,9 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                         locationPermissionCard
                         nearbyPlacesSection
 
-                        if let suggestion = QuickJoinSuggestion.current() {
+                        let existingGeohashes = locationChannelsModel.availableChannels.map(\.geohash)
+                            + locationChannelsModel.bookmarks
+                        if let suggestion = QuickJoinSuggestion.visible(excluding: existingGeohashes) {
                             quickJoinCard(suggestion)
                         }
 
@@ -435,8 +437,16 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
     }
 
     private func quickJoinCard(_ suggestion: QuickJoinSuggestion) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ThemedSectionLabel(text: String(localized: "places.section.regional", defaultValue: "POPULAR REGION", comment: "Section header for quick join region"))
+        let coverage = GeohashCoverage.string(forPrecision: suggestion.geohash.count)
+        let subtitle = "\(GeohashChannelLevel.region.displayName) · \(coverage) · #\(suggestion.geohash)"
+        return VStack(alignment: .leading, spacing: 8) {
+            ThemedSectionLabel(
+                text: String(
+                    localized: "location_channels.quick_join.title",
+                    defaultValue: "Quick Join",
+                    comment: "Section header in the location channels sheet for the one-tap suggestion of the region channel derived from the device region"
+                ).localizedUppercase
+            )
 
             Button {
                 guard let channel = locationChannelsModel.teleport(to: suggestion.geohash) else { return }
@@ -447,11 +457,12 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                     HStack(spacing: 12) {
                         Text(suggestion.flag)
                             .font(.system(size: 22))
+                            .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(suggestion.localizedName)
                                 .bitchatFont(size: 15, weight: .semibold)
                                 .foregroundColor(palette.primary)
-                            Text(verbatim: "#\(suggestion.geohash)")
+                            Text(verbatim: subtitle)
                                 .bitchatFont(size: 12)
                                 .foregroundColor(palette.secondary)
                         }
@@ -464,6 +475,17 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                 }
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(
+                String(
+                    format: String(
+                        localized: "location_channels.quick_join.join_label",
+                        comment: "Accessibility label for the quick join row; %@ is the localized country/region name"
+                    ),
+                    locale: .current,
+                    suggestion.localizedName
+                )
+            )
+            .accessibilityValue(subtitle)
         }
     }
 

@@ -43,6 +43,22 @@ enum CashuTokenDecoder {
     /// Per-proof and total amount sanity caps (order of total sats in existence).
     private static let maxAmount: Int64 = 2_100_000_000_000_000
 
+    private static let allowedTokenCharacterSet: CharacterSet = CharacterSet.alphanumerics
+        .union(CharacterSet(charactersIn: "-_+/=."))
+
+    /// Fast 128-entry ASCII table covering `[A-Za-z0-9-_+/=.]` so valid base64 /
+    /// base64url Cashu tokens never allocate or bridge to Foundation `CharacterSet`.
+    private static let allowedASCIIBytes: [Bool] = {
+        var table = [Bool](repeating: false, count: 128)
+        for b in UInt8(ascii: "0")...UInt8(ascii: "9") { table[Int(b)] = true }
+        for b in UInt8(ascii: "A")...UInt8(ascii: "Z") { table[Int(b)] = true }
+        for b in UInt8(ascii: "a")...UInt8(ascii: "z") { table[Int(b)] = true }
+        for ch in ["-", "_", "+", "/", "=", "."] {
+            if let b = ch.utf8.first { table[Int(b)] = true }
+        }
+        return table
+    }()
+
     // MARK: - Public API
 
     /// Extracts the bare `cashuA…`/`cashuB…` token from raw text that may be
@@ -62,8 +78,19 @@ enum CashuTokenDecoder {
         guard token.count >= 12, token.count <= maxTokenLength else { return nil }
         guard token.hasPrefix("cashuA") || token.hasPrefix("cashuB") else { return nil }
         // Base64 / base64url payload charset ('.' appears in some legacy multi-part tokens)
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_+/=."))
-        guard token.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return nil }
+        var allASCIIAllowed = true
+        for b in token.utf8 {
+            if b >= 128 {
+                allASCIIAllowed = false
+                break
+            }
+            if !allowedASCIIBytes[Int(b)] {
+                return nil
+            }
+        }
+        if !allASCIIAllowed {
+            guard token.unicodeScalars.allSatisfy({ allowedTokenCharacterSet.contains($0) }) else { return nil }
+        }
         return token
     }
 
