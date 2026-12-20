@@ -239,7 +239,7 @@ struct Phase3FeedTests {
             )
         )
         await #expect(throws: BlossomMediaError.torNotReady) {
-            _ = try await torBlockedService.uploadImage(rawData: sampleImageData, senderIdentity: identity)
+            _ = try await torBlockedService.uploadImage(rawData: sampleImageData, senderIdentity: identity, identityGeohash: nil)
         }
 
         // 3. Full upload -> download round-trip with BUD-02 auth header & SHA-256 verification
@@ -290,7 +290,7 @@ struct Phase3FeedTests {
             )
         )
 
-        let uploaded = try await service.uploadImage(rawData: sampleImageData, senderIdentity: identity)
+        let uploaded = try await service.uploadImage(rawData: sampleImageData, senderIdentity: identity, identityGeohash: nil)
         #expect(store.loadAuthHeader()?.hasPrefix("Nostr ") == true)
         #expect(uploaded.sha256Hex == store.loadBlob().sha256Fingerprint())
 

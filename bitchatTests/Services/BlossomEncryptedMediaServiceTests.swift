@@ -402,7 +402,7 @@ struct BlossomEncryptedMediaServiceTests {
             // `application/octet-stream`, NOT for `image/jpeg`, so `uploadImage` failing over
             // from `blossom.primal.net` still uses `nostr.download`.
             attemptedURLs.withLock { $0.removeAll() }
-            _ = try await failoverService.uploadImage(rawData: pngData, senderIdentity: sender)
+            _ = try await failoverService.uploadImage(rawData: pngData, senderIdentity: sender, identityGeohash: nil)
             #expect(attemptedURLs.withLock { $0 } == [publicPrimaryUploadURL, primaryUploadURL])
 
             // `resetForPanic()` BEFORE 300s elapses wipes `failedHostCooldownUntil`, so server[0]
@@ -611,7 +611,7 @@ struct BlossomEncryptedMediaServiceTests {
                 )
             )
 
-            let attachment = try await service.uploadImage(rawData: pngData, senderIdentity: sender)
+            let attachment = try await service.uploadImage(rawData: pngData, senderIdentity: sender, identityGeohash: nil)
             #expect(attemptedURLs.withLock { $0 } == [
                 "\(BlossomMediaService.defaultPublicMediaServerURLStrings[0])/upload",
                 "\(BlossomMediaService.defaultPublicMediaServerURLStrings[1])/upload"
@@ -642,7 +642,7 @@ struct BlossomEncryptedMediaServiceTests {
                 )
             )
             await #expect(throws: BlossomMediaError.uploadFailed(503)) {
-                _ = try await customService.uploadImage(rawData: pngData, senderIdentity: sender)
+                _ = try await customService.uploadImage(rawData: pngData, senderIdentity: sender, identityGeohash: nil)
             }
             #expect(customAttempts.withLock { $0 } == ["https://selfhosted-public.example.com/upload"])
             #expect(customPubkeys.withLock { $0 } == [sender.publicKeyHex])
@@ -1128,7 +1128,7 @@ struct BlossomEncryptedMediaServiceTests {
 
                 let service = BlossomMediaService(defaults: defaults, dependencies: deps)
 
-                let attachment = try await service.uploadImage(rawData: pngData, senderIdentity: sender)
+                let attachment = try await service.uploadImage(rawData: pngData, senderIdentity: sender, identityGeohash: nil)
                 _ = try await service.fetchVerifiedImage(for: attachment)
                 let descriptor = try await service.uploadEncryptedBlob(
                     plaintext: dmPlaintext,
@@ -1206,12 +1206,24 @@ struct BlossomEncryptedMediaServiceTests {
                 // 1. Public image upload -> .blossomPublicUpload
                 let publicUploadStart = captured.withLock { $0.count }
                 do {
-                    _ = try await service.uploadImage(rawData: pngData, senderIdentity: sender)
+                    _ = try await service.uploadImage(rawData: pngData, senderIdentity: sender, identityGeohash: nil)
                     Issue.record("Expected loopback SOCKS5 refusal to fail uploadImage")
                 } catch {}
                 let publicUploadAuths = captured.withLock { Array($0.dropFirst(publicUploadStart)) }
                 #expect(!publicUploadAuths.isEmpty)
                 #expect(publicUploadAuths.allSatisfy { $0.username == "blossom-public-upload" && $0.password == epoch })
+
+                // 1b. Uploads with a cell identity -> .blossomGeoUpload(cell)
+                for cell in ["9q8yy", "u4pru"] {
+                    let geoUploadStart = captured.withLock { $0.count }
+                    do {
+                        _ = try await service.uploadImage(rawData: pngData, senderIdentity: sender, identityGeohash: cell)
+                        Issue.record("Expected loopback SOCKS5 refusal to fail uploadImage")
+                    } catch {}
+                    let geoUploadAuths = captured.withLock { Array($0.dropFirst(geoUploadStart)) }
+                    #expect(!geoUploadAuths.isEmpty)
+                    #expect(geoUploadAuths.allSatisfy { $0.username == "blossom-geo-upload:\(cell)" && $0.password == epoch })
+                }
 
                 // 2. Public image download -> .blossomPublicDownload
                 let publicAttachment = NostrProtocol.MediaAttachment(
@@ -1269,6 +1281,58 @@ struct BlossomEncryptedMediaServiceTests {
             }
         }
     }
+
+    @Test("The geohash session cache does not cancel an upload that is still running")
+    func geohashSessionEvictionDoesNotCancelRunningUpload() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let socksServer = try LoopbackSOCKS5AuthServer(holdsReplies: true)
+            defer { socksServer.cancel() }
+            try #require(await TestHelpers.waitUntil(
+                { socksServer.boundPort.withLock { $0 != nil } },
+                timeout: TestConstants.settleTimeout
+            ))
+            let port = try #require(socksServer.boundPort.withLock { $0 })
+
+            let torURLSession = TorURLSession(socksHost: "127.0.0.1", socksPort: Int(port), maxCachedGeoSessions: 1)
+            defer { torURLSession.rebuild() }
+            torURLSession.setProxyMode(useTor: true)
+
+            let (defaults, suiteName) = try makeIsolatedDefaults()
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            var liveDeps = BlossomMediaDependencies.makeLive(torURLSession: torURLSession)
+            liveDeps.awaitTorReady = { true }
+            liveDeps.isNetworkActivationAllowed = { true }
+            let service = BlossomMediaService(defaults: defaults, dependencies: liveDeps)
+            let sender = try NostrIdentity.generate()
+            let pngData = makeMinimalValidPNG()
+
+            let upload = Task {
+                try await service.uploadImage(rawData: pngData, senderIdentity: sender, identityGeohash: "9q8yy")
+            }
+            try #require(await TestHelpers.waitUntil(
+                { socksServer.heldReplyCount > 0 },
+                timeout: TestConstants.settleTimeout
+            ))
+
+            // Two newer cells push the cache past its limit of one session.
+            _ = torURLSession.session(for: .nostrGeo("u4pru"))
+            _ = torURLSession.session(for: .blossomGeoUpload("dr5ru"))
+
+            // The upload must end with the refusal of the proxy. An evicted
+            // session ends it with `CancellationError` instead.
+            socksServer.releaseReplies()
+            do {
+                _ = try await upload.value
+                Issue.record("Expected loopback SOCKS5 refusal to fail uploadImage")
+            } catch {
+                #expect(!(error is CancellationError))
+            }
+
+            // The finished upload releases its hold.
+            #expect(torURLSession.activeGeohashContextCount == 0)
+            #expect(torURLSession.cachedGeohashSessionCount == 1)
+        }
+    }
 }
 
 private struct CapturedSocksAuth: Equatable, Sendable {
@@ -1281,8 +1345,22 @@ private final class LoopbackSOCKS5AuthServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "blossom.tor.socks5.test.server")
     let boundPort = OSAllocatedUnfairLock<UInt16?>(initialState: nil)
     let captured = OSAllocatedUnfairLock(initialState: [CapturedSocksAuth]())
+    /// Refusals that wait for `releaseReplies()`; `nil` sends them at once.
+    private let heldReplies: OSAllocatedUnfairLock<[@Sendable () -> Void]?>
 
-    init() throws {
+    var heldReplyCount: Int { heldReplies.withLock { $0?.count ?? 0 } }
+
+    func releaseReplies() {
+        let replies = heldReplies.withLock { held -> [@Sendable () -> Void] in
+            defer { held = nil }
+            return held ?? []
+        }
+        replies.forEach { $0() }
+    }
+
+    init(holdsReplies: Bool = false) throws {
+        let heldReplies = OSAllocatedUnfairLock<[@Sendable () -> Void]?>(initialState: holdsReplies ? [] : nil)
+        self.heldReplies = heldReplies
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
         let listener = try NWListener(using: params)
@@ -1337,10 +1415,17 @@ private final class LoopbackSOCKS5AuthServer: @unchecked Sendable {
                             captured.withLock { $0.append(CapturedSocksAuth(username: user, password: pass)) }
                             conn.send(content: Data([0x01, 0x00]), completion: .contentProcessed { _ in
                                 conn.receive(minimumIncompleteLength: 4, maximumLength: 520) { _, _, _, _ in
-                                    conn.send(
-                                        content: Data([0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]),
-                                        completion: .contentProcessed { _ in conn.cancel() }
-                                    )
+                                    let refuse: @Sendable () -> Void = {
+                                        conn.send(
+                                            content: Data([0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]),
+                                            completion: .contentProcessed { _ in conn.cancel() }
+                                        )
+                                    }
+                                    let isHeld = heldReplies.withLock { held in
+                                        held?.append(refuse)
+                                        return held != nil
+                                    }
+                                    if !isHeld { refuse() }
                                 }
                             })
                         }

@@ -83,6 +83,11 @@ struct BlossomMediaDependencies: Sendable {
                 NetworkActivationService.shared.activationAllowed
             },
             performRequest: { request, maxBytes, isolationContext in
+                // Hold a geohash session while the request runs. Without the
+                // hold, the session cache can evict it and cancel the upload.
+                // This does nothing for the other contexts.
+                torURLSession.markContextActive(isolationContext)
+                defer { torURLSession.markContextIdle(isolationContext) }
                 let session = torURLSession.session(for: isolationContext)
                 let isUnauthenticatedGet = (request.httpMethod ?? "GET").uppercased() == "GET"
                     && request.value(forHTTPHeaderField: "Authorization") == nil
@@ -568,9 +573,13 @@ final class BlossomMediaService {
 
     /// Uploads EXIF-stripped JPEG bytes to the configured Blossom server using
     /// a signed BUD-02 kind-24242 auth header over Tor (fail-closed when Tor is on).
+    ///
+    /// `identityGeohash` is the cell that `senderIdentity` was derived for, or
+    /// `nil` for the account identity. Each cell uploads on its own circuit.
     func uploadImage(
         rawData: Data,
-        senderIdentity: NostrIdentity
+        senderIdentity: NostrIdentity,
+        identityGeohash: String?
     ) async throws -> NostrProtocol.MediaAttachment {
         let generation = panicGeneration
         guard dependencies.isNetworkActivationAllowed() else {
@@ -609,7 +618,7 @@ final class BlossomMediaService {
             sha256Hex: sha256Hex,
             contentType: "image/jpeg",
             timeoutInterval: 30,
-            isolationContext: .blossomPublicUpload,
+            isolationContext: identityGeohash.map { .blossomGeoUpload($0) } ?? .blossomPublicUpload,
             makeSenderIdentity: { senderIdentity },
             candidateBaseURLs: target.urls,
             isCustomServer: target.isCustomServer,
