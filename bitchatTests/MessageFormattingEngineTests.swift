@@ -80,6 +80,26 @@ struct MessageFormattingEngineTests {
         #expect(matches.count == 1)
     }
 
+    @Test func cashuPattern_endsOnTheTokenNotOnPunctuationAfterIt() {
+        func matchedText(_ content: String) -> [String] {
+            let nsContent = content as NSString
+            let range = NSRange(location: 0, length: nsContent.length)
+            return MessageFormattingEngine.Patterns.cashu.matches(in: content, options: [], range: range)
+                .map { nsContent.substring(with: $0.range) }
+        }
+
+        let body = "cashuB" + String(repeating: "x", count: 39)
+        // A token may end in any base64url character, `-` included.
+        for token in [body + "Q", body + "_", body + "-"] {
+            for content in [token, "pay \(token)", "pay \(token).", "(\(token))", "\(token)..."] {
+                #expect(matchedText(content) == [token], "\(content)")
+            }
+        }
+        // The minimum is still 40 characters after the prefix.
+        #expect(matchedText(body).isEmpty)
+        #expect(matchedText(body + ".").isEmpty)
+    }
+
     // MARK: - URL Detection Tests
 
     @Test func linkDetector_httpURL() {
@@ -104,6 +124,38 @@ struct MessageFormattingEngineTests {
         let range = NSRange(location: 0, length: nsContent.length)
         let matches = MessageFormattingEngine.Patterns.linkDetector?.matches(in: content, options: [], range: range) ?? []
         #expect(matches.count == 2)
+    }
+
+    @Test func scanContentHints_matchesURLPrefixesCaseInsensitively() {
+        let urlInputs = [
+            "www.example.com",
+            "Www.example.com",
+            "WWW.EXAMPLE.COM",
+            "Visit WwW.example.com/docs",
+            "Https://example.com",
+            "HTTP://example.com"
+        ]
+        for content in urlInputs {
+            let hints = MessageFormattingEngine.scanContentHints(in: content)
+            #expect(hints.hasURLs, "Expected URL hint for \(content)")
+            #expect(hints.any)
+        }
+
+        let plainInputs = [
+            "hello world",
+            "What a day",
+            "Www",
+            "WWW",
+            "Www ",
+            "ww.",
+            "HTTP 404 on example.com",
+            "hTtP example.com"
+        ]
+        for content in plainInputs {
+            let hints = MessageFormattingEngine.scanContentHints(in: content)
+            #expect(!hints.hasURLs, "Did not expect URL hint for \(content)")
+            #expect(!hints.any)
+        }
     }
 
     // MARK: - String Extension Tests
