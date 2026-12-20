@@ -1381,7 +1381,8 @@ struct ChatGroupCoordinatorContextTests {
         withNostrKey: Bool = true,
         relayAnswers: [Bool] = []
     ) -> [DeliveryStatus] {
-        context.groupOutboxStore = GroupOutboxStore(keychain: MockKeychain(), persistsToDisk: false)
+        let outbox = GroupOutboxStore(keychain: MockKeychain(), persistsToDisk: false)
+        context.groupOutboxStore = outbox
         var answers = relayAnswers
         context.confirmedNostrHandler = { _, _, completion in
             if !answers.isEmpty { completion(answers.removeFirst()) }
@@ -1396,7 +1397,7 @@ struct ChatGroupCoordinatorContextTests {
         case .checkIn:
             coordinator.sendCrewCheckIn(.sos, location: beacon, to: group.peerID) { received.append($0) }
         }
-        #expect(context.groupOutboxStore?.entries.isEmpty == true)
+        #expect(outbox.entries.isEmpty)
         return received
     }
 
@@ -1449,6 +1450,8 @@ struct ChatGroupCoordinatorContextTests {
         #expect(context.broadcastedGroupPayloads.isEmpty)
         #expect(context.confirmedNostrSends.isEmpty)
 
+        let outbox = GroupOutboxStore(keychain: MockKeychain(), persistsToDisk: false)
+        context.groupOutboxStore = outbox
         context.dmRelayConnected = false
         let group = try #require(context.groupStore.group(withID: groupID))
         var received: [DeliveryStatus] = []
@@ -1458,7 +1461,7 @@ struct ChatGroupCoordinatorContextTests {
             to: group.peerID
         ) { received.append($0) }
         #expect(received == [.sending])
-        let queued = try #require(context.groupOutboxStore?.entries.first)
+        let queued = try #require(outbox.entries.first)
         let envelope = try #require(GroupMessageEnvelope.decode(queued.payload))
         #expect(try GroupCrypto.openMessage(envelope, key: groupKey).crewLocation == nil)
     }
