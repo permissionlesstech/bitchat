@@ -1187,15 +1187,6 @@ extension BLEService {
         scheduleRelayIfNeeded(packet, senderID: senderID, messageID: messageID)
     }
 
-    private func isNoiseAuthenticatedIngressLink(
-        _ link: BLEIngressLinkID?,
-        for peerID: PeerID
-    ) -> Bool {
-        guard let link else { return false }
-        return linkAuth.isAuthenticated(link, for: peerID)
-            && linkBindings.boundPeer(for: link) == peerID
-    }
-
     func dropDuplicatePacketIfNeeded(
         context: BLEReceivedPacketContext,
         messageID: String,

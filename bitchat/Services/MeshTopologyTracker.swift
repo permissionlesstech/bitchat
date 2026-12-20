@@ -71,14 +71,13 @@ final class MeshTopologyTracker {
                     // Never allow remote peer floods to lock the local root out
                     // of the topology table; prefer evicting the oldest remote
                     // node that is not a current direct neighbor.
-                    // `lastSeen` has the same keys as `claims`.
+                    // `lastSeen` has the same keys as `claims`, so `source` is
+                    // not in it here.
                     guard isLocal,
                           let victim = (self.lastSeen
-                              .filter({ $0.key != source && !validNeighbors.contains($0.key) })
+                              .filter({ !validNeighbors.contains($0.key) })
                               .min(by: { $0.value < $1.value })
-                              ?? self.lastSeen
-                                  .filter({ $0.key != source })
-                                  .min(by: { $0.value < $1.value }))?.key else {
+                              ?? self.lastSeen.min(by: { $0.value < $1.value }))?.key else {
                         return
                     }
                     self.claims.removeValue(forKey: victim)

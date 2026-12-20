@@ -293,7 +293,6 @@ struct MeshTopologyTrackerTests {
 
     @Test func observedVersionCapDisplacesUnclaimedBeforeRejectingClaimed() throws {
         let tracker = MeshTopologyTracker(maxTrackedNodes: 2)
-        let a = try hex("0101010101010101")
         let b = try hex("0202020202020202")
         let unclaimed1 = try hex("0a0a0a0a0a0a0a0a")
         let unclaimed2 = try hex("0b0b0b0b0b0b0b0b")
@@ -303,18 +302,25 @@ struct MeshTopologyTrackerTests {
         tracker.recordObservedVersion(2, for: unclaimed1, at: t0)
         tracker.recordObservedVersion(2, for: unclaimed2, at: t0.advanced(by: .seconds(1)))
 
-        // Add confirmed claims for A <-> B.
-        tracker.updateNeighbors(for: a, neighbors: [b], at: t0.advanced(by: .seconds(2)))
-        tracker.updateNeighbors(for: b, neighbors: [a], at: t0.advanced(by: .seconds(2)))
-
-        // Claimed peer B can displace the oldest unclaimed entry so v2 routing activates.
+        // Claimed peer B displaces the oldest unclaimed entry.
+        tracker.updateNeighbors(for: b, neighbors: [unclaimed1], at: t0.advanced(by: .seconds(2)))
         tracker.recordObservedVersion(2, for: b, at: t0.advanced(by: .seconds(3)))
-        #expect(tracker.computeRoute(from: a, to: b, requiringVersion: 2, now: t0.advanced(by: .seconds(3))) == [])
+
+        // Confirm the edge only now, so that unclaimed1 had no claim during the eviction.
+        let t4 = t0.advanced(by: .seconds(4))
+        tracker.updateNeighbors(for: unclaimed1, neighbors: [b], at: t4)
+
+        // The version gate checks the target, not the source: unclaimed1 lost
+        // its version and B has one.
+        #expect(tracker.computeRoute(from: b, to: unclaimed1, now: t4) == [])
+        #expect(tracker.computeRoute(from: b, to: unclaimed1, requiringVersion: 2, now: t4) == nil)
+        #expect(tracker.computeRoute(from: unclaimed1, to: b, requiringVersion: 2, now: t4) == [])
 
         // Another unclaimed peer cannot evict claimed peer B.
         let unclaimed3 = try hex("0c0c0c0c0c0c0c0c")
-        tracker.recordObservedVersion(2, for: unclaimed3, at: t0.advanced(by: .seconds(4)))
-        #expect(tracker.computeRoute(from: a, to: b, requiringVersion: 2, now: t0.advanced(by: .seconds(4))) == [])
+        let t5 = t0.advanced(by: .seconds(5))
+        tracker.recordObservedVersion(2, for: unclaimed3, at: t5)
+        #expect(tracker.computeRoute(from: unclaimed1, to: b, requiringVersion: 2, now: t5) == [])
     }
 
     @Test func localNodeUpdateReclaimsSlotWhenCapacityIsFullOfFreshRemotePeers() throws {
@@ -340,6 +346,20 @@ struct MeshTopologyTrackerTests {
         #expect(snapshot[neighbor] == Set([local]))
         #expect(snapshot[remote1] == nil)
         #expect(tracker.computeRoute(from: local, to: neighbor, now: t1) == [])
+    }
+
+    @Test func localNodeUpdateEvictsOldestNeighborWhenOnlyNeighborsAreTracked() throws {
+        let tracker = MeshTopologyTracker(maxTrackedNodes: 2)
+        let local = try hex("0000000000000001")
+        let older = try hex("0202020202020202")
+        let newer = try hex("0101010101010101")
+        let t0 = ContinuousClock.now
+
+        tracker.updateNeighbors(for: older, neighbors: [local], at: t0)
+        tracker.updateNeighbors(for: newer, neighbors: [local], at: t0.advanced(by: .seconds(1)))
+        tracker.updateNeighbors(for: local, neighbors: [older, newer], isLocal: true, at: t0.advanced(by: .seconds(2)))
+
+        #expect(Set(tracker.adjacencySnapshot().keys) == Set([local, newer]))
     }
 
 }

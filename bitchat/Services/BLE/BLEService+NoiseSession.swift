@@ -20,7 +20,13 @@ extension BLEService {
     }
 
     func isNoiseAuthenticatedIngressLink(for packet: BitchatPacket, peerID: PeerID) -> Bool {
-        guard let link = ingressLinks.link(for: packet) else { return false }
+        isNoiseAuthenticatedIngressLink(ingressLinks.link(for: packet), for: peerID)
+    }
+
+    /// True only when the link finished a Noise handshake as `peerID` and is
+    /// still bound to that peer.
+    func isNoiseAuthenticatedIngressLink(_ link: BLEIngressLinkID?, for peerID: PeerID) -> Bool {
+        guard let link else { return false }
         return linkAuth.isAuthenticated(link, for: peerID) && linkBindings.boundPeer(for: link) == peerID
     }
 
