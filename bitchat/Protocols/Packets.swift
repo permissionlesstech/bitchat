@@ -265,7 +265,8 @@ struct PrivateMessagePacket {
 
     func encode(allowExtendedContent: Bool = false) -> Data? {
         let contentLimit = allowExtendedContent ? Self.maxExtendedContentUTF8Bytes : Self.maxContentUTF8Bytes
-        guard let messageIDData = messageID.data(using: .utf8),
+        guard !messageID.isEmpty,
+              let messageIDData = messageID.data(using: .utf8),
               messageIDData.count <= Self.maxContentUTF8Bytes,
               let contentData = content.data(using: .utf8),
               contentData.count <= contentLimit else {
@@ -326,7 +327,8 @@ struct PrivateMessagePacket {
             switch type {
             case .messageID:
                 guard messageID == nil,
-                      let decoded = String(data: value, encoding: .utf8) else { return nil }
+                      let decoded = String(data: value, encoding: .utf8),
+                      !decoded.isEmpty else { return nil }
                 messageID = decoded
             case .content, .extendedContent:
                 guard content == nil,
