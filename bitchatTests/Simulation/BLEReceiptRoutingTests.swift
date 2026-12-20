@@ -44,7 +44,9 @@ struct BLEReceiptRoutingTests {
             )
         }
         func diskOutbox() -> MessageOutboxStore {
-            MessageOutboxStore(keychain: sender.keychain, fileURL: file)
+            // Not `.standard`: a parallel test that switches it to Stealth Mode
+            // makes the store delete its file.
+            MessageOutboxStore(keychain: sender.keychain, fileURL: file, defaults: defaults)
         }
         let alice = endpoint(sender, outbox: diskOutbox())
         let carol = endpoint(recipient)

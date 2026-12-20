@@ -15,8 +15,9 @@ struct TestConstants {
     /// background queues: those contend with every parallel test worker for
     /// the global executor, so a loaded CI runner can exceed
     /// `defaultTimeout`. `waitUntil` returns as soon as the condition holds,
-    /// so passing runs never pay the longer timeout.
-    static let longTimeout: TimeInterval = 10.0
+    /// so passing runs never pay the longer timeout. It was 10 s, and waits
+    /// on a slow machine took up to 17 s.
+    static let longTimeout: TimeInterval = settleTimeout
 
     /// **Default deadline for any "wait until this async thing settles" helper.**
     ///

@@ -78,12 +78,14 @@ final class TestHelpers {
     }
 
     static func waitFor(_ condition: () -> Bool, timeout: TimeInterval = TestConstants.settleTimeout) async throws {
-        let start = Date()
+        var waited: TimeInterval = 0
         while !condition() {
-            if Date().timeIntervalSince(start) > timeout {
+            if waited > timeout {
                 throw TestError.timeout
             }
+            let pollStart = Date()
             try await sleep(0.01)
+            waited += countedWait(since: pollStart)
         }
     }
 
@@ -93,14 +95,24 @@ final class TestHelpers {
         timeout: TimeInterval = TestConstants.settleTimeout,
         pollInterval: TimeInterval = 0.01
     ) async -> Bool {
-        let start = Date()
+        var waited: TimeInterval = 0
         while !condition() {
-            if Date().timeIntervalSince(start) > timeout {
-                return condition()
+            if waited > timeout {
+                return false
             }
+            let pollStart = Date()
             try? await sleep(pollInterval)
+            waited += countedWait(since: pollStart)
         }
         return true
+    }
+
+    /// The part of one poll that counts toward a wait deadline: one second at
+    /// most. On a starved runner a 10 ms poll took 17 s, and the work under
+    /// test got no turn in that time either. With the full stall counted, the
+    /// deadline passes before the work can run.
+    private static func countedWait(since pollStart: Date) -> TimeInterval {
+        min(Date().timeIntervalSince(pollStart), 1)
     }
 }
 

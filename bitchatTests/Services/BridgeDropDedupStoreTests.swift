@@ -313,19 +313,21 @@ struct BridgeDropDedupStoreTests {
                 } else {
                     defaults.removeObject(forKey: PrivacyModeSettings.persistHistoryKey)
                 }
-                NotificationCenter.default.post(name: PrivacyModeSettings.didChangeNotification, object: nil)
                 try? FileManager.default.removeItem(at: fileURL)
             }
 
-            PrivacyModeSettings.setMode(.everyday, in: defaults)
-            let store = BridgeDropDedupStore(fileURL: fileURL)
+            // A private center: on the default one, each store of a parallel
+            // test that reads `.standard` would delete its file too.
+            let notificationCenter = NotificationCenter()
+            PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: notificationCenter)
+            let store = BridgeDropDedupStore(fileURL: fileURL, notificationCenter: notificationCenter)
             store.save(
                 BridgeDropDedupStore.Snapshot(publishedDropKeys: ["std": Date()], seenDropEventIDs: [:]),
                 synchronous: true
             )
             #expect(FileManager.default.fileExists(atPath: fileURL.path))
 
-            PrivacyModeSettings.setMode(.stealth, in: defaults)
+            PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: notificationCenter)
             AppSupportFileStore.drainPendingWrites()
             #expect(!FileManager.default.fileExists(atPath: fileURL.path))
         }
