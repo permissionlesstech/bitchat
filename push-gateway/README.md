@@ -76,6 +76,24 @@ Then on your iPhone in **BitChat → Settings**:
 2. Under **NOTIFICATIONS**, toggle **Background Notifications** ON.
 3. *(Debug builds only)* Expand **Advanced & Network** at the bottom of Settings, enter `https://<APP_NAME>.fly.dev` under **Custom Push Gateway**, and tap **Save**. *(Release / App Store builds are pinned to `https://bitchat-push.fly.dev` because Apple APNs requires the publisher's `.p8` key.)*
 
+### Rolling back past unmatched unregisters
+
+A machine can receive an unregister for a device that it does not know yet. It keeps this in `unmatchedTombstones` in `registrations.json`, so that a late copy of the registration cannot bring the device back. Builds from before #2367, for example the gateway of v2.2.2, ignore this field and delete it at their next full write. After such a rollback, a device that unregistered can get pushes again.
+
+Roll back to a build that has #2367 if you can. If you need an older build, do this for each machine before the older build starts:
+
+1. Stop the current build with `SIGTERM` and let it exit by itself, so that it writes a full `registrations.json`. Keep a copy of the file.
+2. Move the entries into `tombstones`, which older builds read:
+
+   ```sh
+   jq '.tombstones = (.unmatchedTombstones // {}) + .tombstones | del(.unmatchedTombstones)' \
+     registrations.json > registrations.merged.json
+   ```
+
+3. Put the result back as `registrations.json` on the same volume. The gateway image has no `jq`, so run the command on your own computer.
+
+The file holds device tokens. Delete your copies when the rollback is done.
+
 ## 2. Run Locally on Your Mac with Your `.p8` Key
 
 Point directly at your `.p8` via `APNS_KEY_PATH` (Key ID is inferred automatically from `AuthKey_<KEYID>.p8`):

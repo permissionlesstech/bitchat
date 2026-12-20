@@ -81,7 +81,11 @@ Do not rely on the app looking right. A modified build has no reason to look dif
 
 ## For maintainers
 
-1. Identify the tested commit with `git rev-parse HEAD`. Record the results of the [three-iPhone delivery check](DEVICE-DELIVERY-CHECK.md) alongside the build and simulator results.
+1. Identify the tested commit with `git rev-parse HEAD`. Record the results of the [three-iPhone delivery check](DEVICE-DELIVERY-CHECK.md) alongside the build and simulator results. In the same place, normally the release pull request, record:
+   - the version and build number of the signed build, and the commit it came from;
+   - the TestFlight results for that build, with Push-to-Talk and notification filtering, which only a signed build can show;
+   - the commit of the push gateway that is deployed with this release;
+   - the gateway commit to roll back to, and if its data needs the [step before a rollback](../push-gateway/README.md#rolling-back-past-unmatched-unregisters).
 2. Create and sign the tag locally before pushing it. For example, use `git tag -s v1.2.3 -m 'Release v1.2.3' HEAD`, substituting the release version. Check the signature with `git verify-tag v1.2.3` and compare `git rev-parse 'refs/tags/v1.2.3^{commit}'` with the tested commit.
 3. Push that tag with `git push origin refs/tags/v1.2.3`. Check that `source-manifest.yml` succeeded and attached `SOURCE-MANIFEST.txt`. If the release did not exist when the workflow ran, attach the manifest from its artifact when publishing.
 4. Publish the commit ID and signing fingerprint through an independent channel so readers can verify a mirror.

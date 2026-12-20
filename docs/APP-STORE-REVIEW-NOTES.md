@@ -17,6 +17,7 @@ This document provides Apple App Review with concise technical context for capab
 bitchat is a decentralized peer-to-peer mesh and Nostr client with no central content server operated by Permissionless Tech:
 
 - **Blocking:** Users can block any mesh peer or Nostr author directly from chat messages, Place Feed, Place Threads, Home Feed, or via `/block`. Blocked peers and Nostr pubkeys are filtered locally across views and suppressed on-device in notifications.
+- **Reports about public posts:** Anyone can report a public post through the project's published contact, the issue tracker at `https://github.com/permissionlesstech/bitchat/issues`. The Privacy Policy lists it under **Contact**. The app has no report form. Permissionless Tech runs no content server, so it cannot delete posts from mesh peers or third-party Nostr relays; blocking removes the author from the user's own device.
 - **Privacy Policy:** Permanently accessible under **Settings → About** (`AppInfoAboutPane`) with a direct link to `https://github.com/permissionlesstech/bitchat/blob/main/PRIVACY_POLICY.md`.
 
 ---

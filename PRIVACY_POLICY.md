@@ -228,10 +228,10 @@ Material behavior changes will be reflected in this document and its “Last upd
 
 ## Contact
 
-bitchat is an open source project maintained by Permissionless Tech. For privacy questions:
+bitchat is an open source project maintained by Permissionless Tech. For privacy questions, or to report a public post:
 
 - View the source: [https://github.com/permissionlesstech/bitchat](https://github.com/permissionlesstech/bitchat)
-- Open an issue on GitHub.
+- [Open an issue on GitHub](https://github.com/permissionlesstech/bitchat/issues). Issues are public, so do not include private messages or personal data.
 
 ---
 
