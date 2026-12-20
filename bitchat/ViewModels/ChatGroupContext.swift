@@ -31,6 +31,8 @@ protocol ChatGroupContext: AnyObject {
     // MARK: Peers
     func getPeerIDForNickname(_ nickname: String) -> PeerID?
     func isPeerConnected(_ peerID: PeerID) -> Bool
+    /// Whether the mesh heard the peer a moment ago, directly or through other phones.
+    func isPeerReachable(_ peerID: PeerID) -> Bool
     func peerNickname(for peerID: PeerID) -> String?
     /// The peer's Noise fingerprint from the live session/registry.
     func meshFingerprint(for peerID: PeerID) -> String?
@@ -124,6 +126,7 @@ extension ChatGroupContext {
     func currentNostrIdentity() -> NostrIdentity? { nil }
     func nostrPubkeyHex(forFingerprint fingerprint: String) -> String? { nil }
     func isNostrDMRelayConnected() -> Bool { true }
+    func isPeerReachable(_ peerID: PeerID) -> Bool { isPeerConnected(peerID) }
     func sendGroupStateViaNostrConfirmed(
         _ payload: Data,
         kind: GroupStore.PendingKeyDelivery.Kind,

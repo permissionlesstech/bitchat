@@ -56,6 +56,9 @@ private final class MockChatGroupContext: ChatGroupContext {
 
     func getPeerIDForNickname(_ nickname: String) -> PeerID? { peerIDsByNickname[nickname] }
     func isPeerConnected(_ peerID: PeerID) -> Bool { connectedPeers.contains(peerID) }
+    /// Peers that the mesh reaches only through other phones.
+    var peersHeardThroughOthers: Set<PeerID> = []
+    func isPeerReachable(_ peerID: PeerID) -> Bool { peersHeardThroughOthers.contains(peerID) }
     func peerNickname(for peerID: PeerID) -> String? { peerNicknamesByPeerID[peerID] }
     func meshFingerprint(for peerID: PeerID) -> String? { fingerprintsByPeerID[peerID] }
     func senderNostrPubkeyHex(for peerID: PeerID) -> String? { senderNostrPubkeysByPeerID[peerID] }
@@ -1438,8 +1441,29 @@ struct ChatGroupCoordinatorContextTests {
         #expect(statuses(of: send, in: onMesh, others: [member], relayAnswers: [false]) == [.sent])
         #expect(onMesh.confirmedNostrSends.count == 1)
 
+        // The broadcast floods, so a member behind a stranger's phone can get it too.
+        let severalHops = MockChatGroupContext(identity: me)
+        severalHops.dmRelayConnected = false
+        severalHops.peersHeardThroughOthers = [member.peerID]
+        #expect(statuses(of: send, in: severalHops, others: [creator, member]) == [.sent])
+
         let alone = MockChatGroupContext(identity: me)
         #expect(statuses(of: send, in: alone, others: []) == [.sent])
+    }
+
+    @Test
+    func queuedCheckInStillWaitsForADirectLinkOrTheRelay() {
+        let context = MockChatGroupContext(identity: me)
+        context.dmRelayConnected = false
+        context.peersHeardThroughOthers = [member.peerID]
+        let outbox = GroupOutboxStore(keychain: MockKeychain(), persistsToDisk: false)
+        context.groupOutboxStore = outbox
+        let group = myGroup(in: context, others: [member], withNostrKey: true)
+        var received: [DeliveryStatus] = []
+        ChatGroupCoordinator(context: context, crewRadarStore: CrewRadarStore())
+            .sendCrewCheckIn(.safe, to: group.peerID) { received.append($0) }
+        #expect(received == [.sending])
+        #expect(outbox.entries.map(\.hadMeshDelivery) == [false])
     }
 
     @Test

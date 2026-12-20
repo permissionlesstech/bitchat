@@ -185,7 +185,7 @@ final class GroupMessageDelivery {
 
         let myFingerprint = context.myNoiseFingerprint()
         let otherMembers = group.members.filter { $0.fingerprint != myFingerprint }
-        let anyMeshConnected = otherMembers.contains { context.connectedPeerID(forFingerprint: $0.fingerprint) != nil }
+        let onMesh = canReachAnyOverMesh(otherMembers)
         let relayTargets = context.isNostrDMRelayConnected()
             ? otherMembers.compactMap { context.resolvedNostrPubkeyHex(for: $0) }
             : []
@@ -202,7 +202,7 @@ final class GroupMessageDelivery {
         context.broadcastGroupMessagePayload(sealed)
         // Same rule as a check-in with a location: nothing is queued, so a pin
         // that no member can get now has failed.
-        if otherMembers.isEmpty || anyMeshConnected {
+        if otherMembers.isEmpty || onMesh {
             onStatus(.sent)
         } else {
             onStatus(relayTargets.isEmpty ? Self.notDelivered : .sending)
@@ -212,7 +212,7 @@ final class GroupMessageDelivery {
         sendConfirmedDirectNostrFanout(
             sealed: sealed,
             recipientPubkeys: relayTargets,
-            hadMeshDelivery: anyMeshConnected,
+            hadMeshDelivery: onMesh,
             onFinalStatus: onStatus
         )
     }
@@ -274,7 +274,9 @@ final class GroupMessageDelivery {
 
         let myFingerprint = context.myNoiseFingerprint()
         let otherMembers = group.members.filter { $0.fingerprint != myFingerprint }
-        let anyMeshConnected = otherMembers.contains { context.connectedPeerID(forFingerprint: $0.fingerprint) != nil }
+        let anyMeshConnected = safeLocation == nil
+            ? otherMembers.contains { context.connectedPeerID(forFingerprint: $0.fingerprint) != nil }
+            : canReachAnyOverMesh(otherMembers)
         let nostrTargetPubkeys = otherMembers.compactMap { context.resolvedNostrPubkeyHex(for: $0) }
         let anyNostrRoute = !nostrTargetPubkeys.isEmpty
         let hasDurableOutbox = safeLocation == nil && context.groupOutboxStore != nil
@@ -513,6 +515,17 @@ private extension GroupMessageDelivery {
     }
 
     // MARK: - Ephemeral delivery
+
+    /// A send with a location goes out once and is never queued, so its status
+    /// must count every way it can arrive. The broadcast floods, so that
+    /// includes a member the mesh reaches only through other phones.
+    func canReachAnyOverMesh(_ members: [GroupMember]) -> Bool {
+        guard let context else { return false }
+        return members.contains { member in
+            context.connectedPeerID(forFingerprint: member.fingerprint) != nil
+                || context.isPeerReachable(PeerID(str: String(member.fingerprint.prefix(16))))
+        }
+    }
 
     /// Calls `onFinalStatus` once: `.sent` when the first copy is accepted, or
     /// not delivered when every copy is refused. After a mesh delivery the
