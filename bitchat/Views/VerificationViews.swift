@@ -708,11 +708,16 @@ struct VerificationSheetView: View {
             }
 
             // Band 1: Speed-of-light UWB "Point to Verify" when a peer is
-            // selected, unverified, and UWB hardware is active.
-            if let peerID = verificationModel.selectedPeerID,
-               !verificationModel.isVerified(peerID: peerID),
-               uwbService.shouldAdvertiseCapability {
-                uwbProximityVerificationCard(for: peerID)
+            // selected, unverified, and UWB hardware is active — or when an
+            // inbound UWB proximity session is already active while the sheet
+            // was opened from #mesh or Chats (`selectedPeerID == nil`).
+            if let uwbPeerID = Self.resolvedUWBVerificationPeerID(
+                selectedPeerID: verificationModel.selectedPeerID,
+                verificationState: uwbService.verificationState,
+                isHardwareActive: uwbService.shouldAdvertiseCapability,
+                isPeerVerified: { verificationModel.isVerified(peerID: $0) }
+            ) {
+                uwbProximityVerificationCard(for: uwbPeerID)
             }
 
             // Optional: Remove verification for selected peer (if verified)
@@ -921,5 +926,31 @@ struct VerificationSheetView: View {
         .frame(maxWidth: .infinity)
         .background(boxColor)
         .cornerRadius(8)
+        .onAppear {
+            uwbService.setProximityVerifySheetPeer(peerID)
+        }
+        .onDisappear {
+            uwbService.clearProximityVerifySheetPeer(peerID)
+        }
+    }
+
+    static func resolvedUWBVerificationPeerID(
+        selectedPeerID: PeerID?,
+        verificationState: UWBProximityVerificationState,
+        isHardwareActive: Bool,
+        isPeerVerified: (PeerID) -> Bool
+    ) -> PeerID? {
+        guard isHardwareActive else { return nil }
+        if let selectedPeerID {
+            return isPeerVerified(selectedPeerID) ? nil : selectedPeerID
+        }
+        switch verificationState {
+        case .awaitingToken(let activePeer),
+             .ranging(let activePeer, _, _, _),
+             .readyToConfirm(let activePeer, _, _, _):
+            return isPeerVerified(activePeer) ? nil : activePeer
+        case .idle, .failed:
+            return nil
+        }
     }
 }

@@ -113,6 +113,15 @@ struct BLENoiseSessionQueues {
         return evicted
     }
 
+    mutating func discardNostrRouteExchanges() {
+        for peerID in Array(typedPayloadsByPeerID.keys) {
+            let remaining = typedPayloadsByPeerID[peerID]?.filter {
+                $0.payload.first != NoisePayloadType.nostrRouteExchange.rawValue
+            } ?? []
+            typedPayloadsByPeerID[peerID] = remaining.isEmpty ? nil : remaining
+        }
+    }
+
     mutating func takeTypedPayloads(for peerID: PeerID) -> [BLEPendingTypedPayload] {
         let payloads = typedPayloadsByPeerID[peerID] ?? []
         typedPayloadsByPeerID.removeValue(forKey: peerID)
@@ -143,5 +152,12 @@ struct BLENoiseSessionQueues {
             return true
         }
         return false
+    }
+
+    mutating func removeTriBandPayloads(for peerID: PeerID) {
+        let shortPeer = peerID.toShort()
+        guard var payloads = typedPayloadsByPeerID[shortPeer] else { return }
+        payloads.removeAll { NoisePayloadType.isTriBandControl(rawValue: $0.payload.first) }
+        typedPayloadsByPeerID[shortPeer] = payloads.isEmpty ? nil : payloads
     }
 }
