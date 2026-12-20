@@ -19,6 +19,7 @@ struct ContentRootModalPresentationState {
     var isPeopleSheetPresented = false
     var isAppInfoPresented = false
     var isFingerprintPresented = false
+    var isSenderProfilePresented = false
     var isNoticesSheetPresented = false
     var isImagePreviewPresented = false
     var isVoiceAlertPresented = false
@@ -34,6 +35,7 @@ struct ContentRootModalPresentationState {
         isPeopleSheetPresented
             || isAppInfoPresented
             || isFingerprintPresented
+            || isSenderProfilePresented
             || isNoticesSheetPresented
             || isImagePreviewPresented
             || isVoiceAlertPresented
@@ -52,6 +54,7 @@ extension ContentRootModalPresentationState {
     init(
         appChromeModel: AppChromeModel,
         isPeopleSheetPresented: Bool = false,
+        isSenderProfilePresented: Bool = false,
         isImagePreviewPresented: Bool = false,
         isVoiceAlertPresented: Bool = false,
         isMediaPickerPresented: Bool = false,
@@ -66,6 +69,7 @@ extension ContentRootModalPresentationState {
             isAppInfoPresented: appChromeModel.isAppInfoPresented,
             isFingerprintPresented:
                 appChromeModel.showingFingerprintFor != nil,
+            isSenderProfilePresented: isSenderProfilePresented,
             isNoticesSheetPresented:
                 appChromeModel.isNoticesSheetPresented,
             isImagePreviewPresented: isImagePreviewPresented,
@@ -79,6 +83,33 @@ extension ContentRootModalPresentationState {
             isShareImportAlertPresented: isShareImportAlertPresented,
             isAuxiliarySheetPresented: isAuxiliarySheetPresented
         )
+    }
+}
+
+/// Scoped callback used by descendant modal presenters (such as timeline sender
+/// profile sheets) to keep their enclosing alert boundary aware of active modals
+/// without prop-drilling bindings through timeline rows.
+struct ChildModalPresentationAction: Sendable {
+    private let handler: @MainActor @Sendable (UUID, Bool) -> Void
+
+    init(_ handler: @escaping @MainActor @Sendable (UUID, Bool) -> Void = { _, _ in }) {
+        self.handler = handler
+    }
+
+    @MainActor
+    func callAsFunction(id: UUID, isPresented: Bool) {
+        handler(id, isPresented)
+    }
+}
+
+private struct ChildModalPresentationActionKey: EnvironmentKey {
+    static let defaultValue = ChildModalPresentationAction()
+}
+
+extension EnvironmentValues {
+    var reportChildModalPresentation: ChildModalPresentationAction {
+        get { self[ChildModalPresentationActionKey.self] }
+        set { self[ChildModalPresentationActionKey.self] = newValue }
     }
 }
 
@@ -172,6 +203,31 @@ struct FocusEffectDisabledModifier: ViewModifier {
         #else
         content
         #endif
+    }
+}
+
+/// Disables keyboard autocorrection (and system dictionary learning) whenever
+/// Stealth Mode or global RAM-only chat history is active, or when the caller
+/// passes `isDisabled == true` (such as per-chat RAM-only mode or literal tokens).
+struct PrivacyAutocorrectionModifier: ViewModifier {
+    var isDisabled: Bool
+    @State private var isPrivacyModeDisabled = PrivacyModeSettings.shouldDisableKeyboardAutocorrection()
+
+    func body(content: Content) -> some View {
+        content
+            .autocorrectionDisabled(isDisabled || isPrivacyModeDisabled)
+            .onReceive(NotificationCenter.default.publisher(for: PrivacyModeSettings.didChangeNotification)) { _ in
+                isPrivacyModeDisabled = PrivacyModeSettings.shouldDisableKeyboardAutocorrection()
+            }
+            .onAppear {
+                isPrivacyModeDisabled = PrivacyModeSettings.shouldDisableKeyboardAutocorrection()
+            }
+    }
+}
+
+extension View {
+    func privacyAutocorrectionDisabled(_ isDisabled: Bool = false) -> some View {
+        modifier(PrivacyAutocorrectionModifier(isDisabled: isDisabled))
     }
 }
 
