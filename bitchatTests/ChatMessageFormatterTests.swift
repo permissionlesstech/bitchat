@@ -346,6 +346,105 @@ struct ChatMessageFormatterTests {
         #expect(runColor(forSubstring: "@dev", in: doubledBody) == selfColorDark)
     }
 
+    /// The payment chip stands in for a Cashu token, so no part of the token
+    /// may stay in the text. A token ending in `-` used to leave the `-`.
+    @Test func cashuTokenEndingInDashLeavesNothingInTheText() {
+        let viewModel = makeViewModel()
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        let token = "cashuB" + String(repeating: "x", count: 46) + "-"
+        let message = BitchatMessage(sender: "alice", content: "pay \(token) now", timestamp: Date(), isRelay: false)
+
+        let body = formatter.formatMessageBody(message, colorScheme: .dark)
+        #expect(String(body.characters) == "pay   now")
+        let text = formatter.formatMessageAsText(message, colorScheme: .dark)
+        #expect(String(text.characters).contains("pay   now"))
+    }
+
+    /// The message list drops a tap on a link with no scheme, so a link typed
+    /// as `www.example.com` must carry `https://` to open.
+    @Test func linksWithoutSchemeOpenOverHTTPSInBothFormats() async {
+        let viewModel = makeViewModel()
+        await TestHelpers.waitForMainQueueTurn()
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        let message = BitchatMessage(
+            id: "fmt-link-scheme-1",
+            sender: "alice",
+            content: "see www.example.com and http://example.org",
+            timestamp: Date(),
+            isRelay: false,
+            senderPeerID: PeerID(str: "0123456789abcdef")
+        )
+
+        let body = formatter.formatMessageBody(message, colorScheme: .dark)
+        let text = formatter.formatMessageAsText(message, colorScheme: .dark)
+        for formatted in [body, text] {
+            // The text format also links the sender name (`bitchat://user/…`).
+            let links = formatted.runs
+                .compactMap { $0[AttributeScopes.FoundationAttributes.LinkAttribute.self] }
+                .filter { $0.scheme != "bitchat" }
+            #expect(links.map(\.absoluteString) == ["https://www.example.com", "http://example.org"])
+            #expect(links.allSatisfy(MessageListExternalURLPolicy.isAllowed))
+        }
+    }
+
+    @Test func formatMessageBodyLinkifiesCapitalizedWwwURLs() throws {
+        let viewModel = makeViewModel()
+        viewModel.nickname = "alice"
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        let senderPeerID = PeerID(str: "0123456789abcdef")
+        let palette = AppTheme.liquidGlass.palette(for: .dark)
+
+        let linkCases: [(id: String, content: String, urlText: String)] = [
+            ("fmt-www-1", "Www.example.com", "Www.example.com"),
+            ("fmt-www-2", "WWW.EXAMPLE.COM", "WWW.EXAMPLE.COM"),
+            ("fmt-www-3", "Visit WwW.example.com/docs today", "WwW.example.com/docs")
+        ]
+
+        for testCase in linkCases {
+            let message = BitchatMessage(
+                id: testCase.id,
+                sender: "bob",
+                content: testCase.content,
+                timestamp: Date(),
+                isRelay: false,
+                senderPeerID: senderPeerID
+            )
+            let body = formatter.formatMessageBody(message, colorScheme: .dark, theme: .liquidGlass)
+            #expect(String(body.characters) == testCase.content)
+
+            let linkRuns = body.runs.filter { run in
+                run.attributes[AttributeScopes.FoundationAttributes.LinkAttribute.self] != nil
+            }
+            #expect(linkRuns.count == 1)
+            let linkRun = try #require(linkRuns.first)
+            #expect(String(body[linkRun.range].characters) == testCase.urlText)
+            let linkURL = try #require(linkRun.attributes[AttributeScopes.FoundationAttributes.LinkAttribute.self])
+            #expect(linkURL.absoluteString.lowercased().contains(testCase.urlText.lowercased()))
+            #expect(linkRun.attributes[AttributeScopes.SwiftUIAttributes.UnderlineStyleAttribute.self] == .single)
+            #expect(linkRun.attributes[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] == palette.accentBlue)
+
+            for run in body.runs where run.range != linkRun.range {
+                #expect(run.attributes[AttributeScopes.FoundationAttributes.LinkAttribute.self] == nil)
+                #expect(run.attributes[AttributeScopes.SwiftUIAttributes.UnderlineStyleAttribute.self] == nil)
+            }
+        }
+
+        let plainHTTP = BitchatMessage(
+            id: "fmt-www-plain",
+            sender: "bob",
+            content: "HTTP 404 on example.com",
+            timestamp: Date(),
+            isRelay: false,
+            senderPeerID: senderPeerID
+        )
+        let plainBody = formatter.formatMessageBody(plainHTTP, colorScheme: .dark, theme: .liquidGlass)
+        #expect(String(plainBody.characters) == plainHTTP.content)
+        #expect(plainBody.runs.allSatisfy {
+            $0.attributes[AttributeScopes.FoundationAttributes.LinkAttribute.self] == nil
+                && $0.attributes[AttributeScopes.SwiftUIAttributes.UnderlineStyleAttribute.self] == nil
+        })
+    }
+
     // MARK: - Helpers
 
     private func makeViewModel(transport: MockTransport = MockTransport()) -> ChatViewModel {

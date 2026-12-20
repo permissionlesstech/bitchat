@@ -117,8 +117,9 @@ final class NotificationService: UNNotificationServiceExtension {
     // MARK: - Keychain
 
     private static func loadNostrPrivateKey(mainBundleID: String) -> Data? {
-        let candidateBundleIDs = Array(NSOrderedSet(array: [mainBundleID, NotificationServiceProcessor.defaultBundleID]))
-            .compactMap { $0 as? String }
+        let candidateBundleIDs = mainBundleID == NotificationServiceProcessor.defaultBundleID
+            ? [mainBundleID]
+            : [mainBundleID, NotificationServiceProcessor.defaultBundleID]
         let appIdentifierPrefix = Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String
         let developmentTeamID = Bundle.main.object(forInfoDictionaryKey: "DevelopmentTeamID") as? String
         let pushKeychainGroup = Bundle.main.object(forInfoDictionaryKey: "PushKeychainGroup") as? String

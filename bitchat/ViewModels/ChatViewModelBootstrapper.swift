@@ -102,14 +102,16 @@ final class ChatViewModelBootstrapper {
         return Set(receipts)
     }
 
-    /// Earlier builds saved a salt and salted peer hashes under these keys.
-    /// Nothing reads them now, so launch and panic wipe delete them.
-    static func deleteRetiredMeshSightingsData(from userDefaults: UserDefaults) {
+    /// Earlier builds saved mesh sightings (a salt and salted peer hashes) and
+    /// the removed Location Notes switch under these keys. Nothing reads them
+    /// now, so launch and panic wipe delete them.
+    static func deleteRetiredUserDefaults(from userDefaults: UserDefaults) {
         for key in [
             "meshSightings.dayKey",
             "meshSightings.salt",
             "meshSightings.hashes",
-            "meshSightings.lastSeenAt"
+            "meshSightings.lastSeenAt",
+            "locationNotes.enabled"
         ] {
             userDefaults.removeObject(forKey: key)
         }
@@ -286,11 +288,29 @@ private extension ChatViewModelBootstrapper {
                 }
             }
             .store(in: &viewModel.cancellables)
+
+        NotificationCenter.default.publisher(for: SecureIdentityStateManager.identityStateDidRecoverNotification)
+            .sink { [weak viewModel] notification in
+                let senderID = notification.userInfo?[SecureIdentityStateManager.managerIDUserInfoKey] as? ObjectIdentifier
+                let deliver: @MainActor @Sendable () -> Void = { [weak viewModel] in
+                    guard let viewModel else { return }
+                    if let senderID, senderID != ObjectIdentifier(viewModel.identityManager as AnyObject) {
+                        return
+                    }
+                    viewModel.handleIdentityStateRecovered()
+                }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated(deliver)
+                } else {
+                    DispatchQueue.main.async(execute: deliver)
+                }
+            }
+            .store(in: &viewModel.cancellables)
     }
 
     func loadPersistedViewState() {
         guard let viewModel else { return }
-        Self.deleteRetiredMeshSightingsData(from: viewModel.userDefaults)
+        Self.deleteRetiredUserDefaults(from: viewModel.userDefaults)
         viewModel.loadNickname()
         viewModel.loadVerifiedFingerprints()
     }
@@ -458,6 +478,16 @@ private extension ChatViewModelBootstrapper {
             locationManager: viewModel.locationManager,
             context: viewModel
         )
+        NotificationCenter.default.publisher(for: .geoRelayDirectoryDidRefresh)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak viewModel] _ in
+                MainActor.assumeIsolated {
+                    guard let viewModel else { return }
+                    viewModel.nostrCoordinator.subscriptions.ensureCurrentGeohashSubscribed()
+                    viewModel.nostrCoordinator.subscriptions.retryPendingSamplingSubscriptions()
+                }
+            }
+            .store(in: &viewModel.cancellables)
     }
 
     private static func publishToGeoRelays(
@@ -465,18 +495,17 @@ private extension ChatViewModelBootstrapper {
         geohash: String,
         logPrefix: String,
         queueIfDisconnected: Bool = true,
-        requiresLocationAuthorization: Bool = false
+        requiresLocationAuthorization: Bool = false,
+        closestRelays: @MainActor (String, Int) -> [String] = { GeoRelayDirectory.shared.closestRelays(toGeohash: $0, count: $1) },
+        relayManager: NostrRelayManager = .shared
     ) {
-        let relays = GeoRelayDirectory.shared.closestRelays(
-            toGeohash: geohash,
-            count: TransportConfig.nostrGeoRelayCount
-        )
+        let relays = closestRelays(geohash, TransportConfig.nostrGeoRelayCount)
         // Refuse rather than publish to default relays no geo subscriber reads.
         guard !relays.isEmpty else {
             SecureLogger.warning("\(logPrefix): no geo relays for #\(geohash); not publishing", category: .session)
             return
         }
-        NostrRelayManager.shared.sendEvent(
+        relayManager.sendEvent(
             event,
             to: relays,
             queueIfDisconnected: queueIfDisconnected,
@@ -556,6 +585,16 @@ private extension ChatViewModelBootstrapper {
             }
             .store(in: &viewModel.cancellables)
 
+        NotificationCenter.default.publisher(for: .geoRelayDirectoryDidRefresh)
+            .receive(on: DispatchQueue.main)
+            .sink { _ in
+                MainActor.assumeIsolated {
+                    BridgeService.shared.handleRelayDirectoryRefresh()
+                    GatewayService.shared.flushQueuedUplinks()
+                }
+            }
+            .store(in: &viewModel.cancellables)
+
         // Own feed events that only a mesh gateway took while the network
         // gate was closed go to the relay queue as soon as the gate opens.
         // `@Published` emits before the value changes, so the main-queue hop
@@ -580,7 +619,21 @@ private extension ChatViewModelBootstrapper {
     /// closure-injection style as `configureGateway`.
     func configureBridge() {
         guard let viewModel, let bleService = viewModel.meshService as? MeshBridgingTransport else { return }
-        let bridge = BridgeService.shared
+        configureBridge(bleService: bleService)
+    }
+}
+
+extension ChatViewModelBootstrapper {
+    func configureBridge(
+        bleService: MeshBridgingTransport,
+        bridge: BridgeService = .shared,
+        gateway: GatewayService = .shared,
+        relayManager: NostrRelayManager = .shared,
+        closestRelays: @escaping @MainActor (String, Int) -> [String] = { GeoRelayDirectory.shared.closestRelays(toGeohash: $0, count: $1) },
+        notificationCenter: NotificationCenter = .default,
+        activationAllowedPublisher: AnyPublisher<Bool, Never>? = nil
+    ) {
+        guard let viewModel else { return }
         let idBridge = viewModel.idBridge
 
         bridge.publishToRelays = { event, cell, fromOwnLocation in
@@ -590,31 +643,27 @@ private extension ChatViewModelBootstrapper {
                 geohash: cell,
                 logPrefix: "🌉 Bridge",
                 queueIfDisconnected: !isPresence,
-                requiresLocationAuthorization: fromOwnLocation
+                requiresLocationAuthorization: fromOwnLocation,
+                closestRelays: closestRelays,
+                relayManager: relayManager
             )
         }
-        bridge.openSubscription = { cells in
-            guard let cell = cells.first else { return }
-            let relays = GeoRelayDirectory.shared.closestRelays(
-                toGeohash: cell,
-                count: TransportConfig.nostrGeoRelayCount
-            )
-            NostrRelayManager.shared.subscribe(
-                filter: .bridgeRendezvous(cells, since: Date().addingTimeInterval(-BridgeService.Limits.maxEventAgeSeconds)),
-                id: Self.bridgeSubscriptionID,
-                relayUrls: relays.isEmpty ? nil : relays,
-                handler: { event in
-                    BridgeService.shared.handleRendezvousEvent(event, signatureAlreadyVerified: true)
-                }
-            )
+        bridge.openSubscription = { [weak bridge] cells in
+            Self.subscribeBridgeRendezvous(
+                cells: cells,
+                closestRelays: closestRelays,
+                relayManager: relayManager
+            ) { event in
+                bridge?.handleRendezvousEvent(event, signatureAlreadyVerified: true)
+            }
         }
         bridge.closeSubscription = {
-            NostrRelayManager.shared.unsubscribe(id: Self.bridgeSubscriptionID)
+            relayManager.unsubscribe(id: Self.bridgeSubscriptionID)
         }
         bridge.isSubscriptionRegistered = {
-            NostrRelayManager.shared.hasRegisteredSubscription(id: Self.bridgeSubscriptionID)
+            relayManager.hasRegisteredSubscription(id: Self.bridgeSubscriptionID)
         }
-        bridge.relaysConnected = { NostrRelayManager.shared.isConnected }
+        bridge.relaysConnected = { relayManager.isConnected }
         bridge.locationCell = { [weak viewModel] in
             guard let location = viewModel?.locationManager else { return nil }
             return BridgeService.ownLocationCell(
@@ -666,10 +715,10 @@ private extension ChatViewModelBootstrapper {
         // me deposits, and this is the island's cell". One switch: bridging
         // with a known cell is serving (deposits queue through connectivity
         // gaps, so the advertisement doesn't flap with the relays).
-        let updateAdvertisement: @MainActor () -> Void = { [weak bleService] in
-            let advertise = BridgeService.shared.isEnabled
-                && BridgeService.shared.activeCell != nil
-            bleService?.setLocalBridgeGeohash(advertise ? BridgeService.shared.activeCell : nil)
+        let updateAdvertisement: @MainActor () -> Void = { [weak bleService, weak bridge] in
+            guard let bridge else { return }
+            let advertise = bridge.isEnabled && bridge.activeCell != nil
+            bleService?.setLocalBridgeGeohash(advertise ? bridge.activeCell : nil)
             bleService?.setLocalCapability(.bridge, enabled: advertise)
         }
         bridge.onEnabledChanged = { [weak viewModel] enabled in
@@ -677,7 +726,7 @@ private extension ChatViewModelBootstrapper {
             // One switch collapses further: the bridge toggle also drives
             // the geohash-channel gateway — bridging with internet means
             // sharing it with the mesh around you, full stop.
-            GatewayService.shared.setEnabled(enabled)
+            gateway.setEnabled(enabled)
             // Flipping the switch is the user-initiated moment to ask for
             // location if it was never asked; otherwise the bridge sits
             // cell-less with only a settings caption explaining why.
@@ -688,14 +737,14 @@ private extension ChatViewModelBootstrapper {
         bridge.onActiveCellChanged = { _ in updateAdvertisement() }
         // Align a persisted split state (e.g. gateway enabled back when it
         // had its own toggle) to the single switch at launch.
-        if GatewayService.shared.isEnabled != bridge.isEnabled {
-            GatewayService.shared.setEnabled(bridge.isEnabled)
+        if gateway.isEnabled != bridge.isEnabled {
+            gateway.setEnabled(bridge.isEnabled)
         }
 
         // Location fixes (or losing them) move the rendezvous cell.
         viewModel.locationManager.$availableChannels
             .receive(on: DispatchQueue.main)
-            .sink { _ in BridgeService.shared.refreshRendezvous() }
+            .sink { [weak bridge] _ in bridge?.refreshRendezvous() }
             .store(in: &viewModel.cancellables)
         // The authorization callback lands asynchronously after launch; the
         // bootstrap-time location request races it and silently no-ops, so
@@ -704,7 +753,28 @@ private extension ChatViewModelBootstrapper {
         viewModel.locationManager.$permissionState
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
-            .sink { _ in BridgeService.shared.refreshRendezvous() }
+            .sink { [weak bridge] _ in bridge?.refreshRendezvous() }
+            .store(in: &viewModel.cancellables)
+
+        // Retry bridge rendezvous once the geo relay directory loads or refreshes
+        // or when the network activation gate opens.
+        let directoryUpdates = notificationCenter.publisher(for: .geoRelayDirectoryDidRefresh).map { _ in () }
+        let activationOpened = (activationAllowedPublisher ?? NetworkActivationService.shared.$activationAllowed.eraseToAnyPublisher())
+            .removeDuplicates()
+            .filter { $0 }
+            .map { _ in () }
+        directoryUpdates
+            .merge(with: activationOpened)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak viewModel, weak bridge, weak relayManager] _ in
+                guard let viewModel,
+                      viewModel.networkActivationAllowed,
+                      let relayManager,
+                      relayManager.isNetworkActivationAllowed,
+                      let bridge,
+                      bridge.isEnabled else { return }
+                bridge.ensureSubscriptionOpen()
+            }
             .store(in: &viewModel.cancellables)
 
         // Apply the persisted toggle at launch.
@@ -713,6 +783,9 @@ private extension ChatViewModelBootstrapper {
             updateAdvertisement()
         }
     }
+}
+
+private extension ChatViewModelBootstrapper {
 
     /// Wires courier-over-bridge (`BridgeCourierService`) to the relay
     /// manager, the mesh transport's sealing/opening primitives, the courier
@@ -721,12 +794,19 @@ private extension ChatViewModelBootstrapper {
         guard let viewModel, let bleService = viewModel.meshService as? MeshBridgingTransport else { return }
         let courier = BridgeCourierService.shared
 
-        courier.bridgeEnabled = { BridgeService.shared.isEnabled }
+        courier.bridgeEnabled = { [weak viewModel] in
+            guard let viewModel else { return false }
+            return BridgeService.shared.isEnabled
+                && viewModel.networkActivationAllowed
+                && viewModel.isNostrActivationAllowed()
+        }
         // A geo/custom relay does not make a global courier drop durable.
-        // Require an actually connected default (DM) relay so `sendEvent`
-        // writes to at least one intended relay instead of only entering its
-        // process-local pending queue.
-        courier.relaysConnected = { NostrRelayManager.shared.isDMRelayConnected }
+        // Require an actually connected default (DM) relay and allowed Nostr
+        // activation so `sendEvent` writes to at least one intended relay
+        // instead of leaking traffic while Nostr or panic recovery is gated.
+        courier.relaysConnected = { [weak viewModel] in
+            viewModel?.isNostrDMRelayConnected() ?? false
+        }
         courier.publishEvent = { event, completion in
             // Default (DM) relays: drops need the standing global relay set,
             // not geo relays — sender and recipient share no cell.
@@ -789,6 +869,12 @@ private extension ChatViewModelBootstrapper {
                 BridgeCourierService.shared.refreshAfterVerifiedAnnounce()
             }
         }
+        NetworkActivationService.shared.$activationAllowed
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { _ in BridgeCourierService.shared.refresh() }
+            .store(in: &viewModel.cancellables)
 
         // Relay connectivity gates everything; refresh (re)opens or closes.
         // Deduped: refresh() resubscribes, and the raw publisher re-emits on
@@ -863,10 +949,16 @@ private extension ChatViewModelBootstrapper {
                 viewModel?.hasEstablishedNoiseSession(with: peerID) ?? false
             },
             peerFingerprint: { [weak viewModel] peerID in
-                viewModel?.getFingerprint(for: peerID)
+                viewModel?.noiseSessionPublicKeyData(for: peerID.toShort())?.sha256Fingerprint()
             },
-            onPeerVerifiedByUWB: { [weak viewModel] peerID in
-                viewModel?.verifyFingerprint(for: peerID)
+            onPeerVerifiedByUWB: { [weak viewModel] peerID, confirmedFingerprint in
+                viewModel?.verificationCoordinator.verifyAuthenticatedFingerprint(
+                    confirmedFingerprint,
+                    for: peerID
+                ) ?? false
+            },
+            onBlockedOutboundTransferCancelled: { [weak viewModel] transferID in
+                viewModel?.failBlockedWiFiMediaTransfers([transferID])
             }
         )
     }
@@ -938,6 +1030,31 @@ private extension ChatViewModelBootstrapper {
             selector: #selector(ChatViewModel.handlePeerStatusUpdate(_:)),
             name: Notification.Name("peerStatusUpdated"),
             object: nil
+        )
+    }
+}
+
+@MainActor
+extension ChatViewModelBootstrapper {
+    static func subscribeBridgeRendezvous(
+        cells: [String],
+        closestRelays: (String, Int) -> [String] = { GeoRelayDirectory.shared.closestRelays(toGeohash: $0, count: $1) },
+        relayManager: NostrRelayManager = .shared,
+        onEvent: @escaping (NostrEvent) -> Void
+    ) {
+        guard let cell = cells.first else { return }
+        let relays = closestRelays(cell, TransportConfig.nostrGeoRelayCount)
+        // Refuse rather than fall back to default DM relays with the user's geographic cell.
+        guard !relays.isEmpty else {
+            SecureLogger.warning("🌉 Bridge: no geo relays for cell \(cell); skipping rendezvous subscription", category: .courier)
+            relayManager.unsubscribe(id: Self.bridgeSubscriptionID)
+            return
+        }
+        relayManager.subscribe(
+            filter: .bridgeRendezvous(cells, since: Date().addingTimeInterval(-BridgeService.Limits.maxEventAgeSeconds)),
+            id: Self.bridgeSubscriptionID,
+            relayUrls: relays,
+            handler: onEvent
         )
     }
 }
