@@ -875,7 +875,6 @@ final class LoRaBridgeService: ObservableObject {
             return false
         }
         let priority = admitted.priority
-        recordSeenPacketID(packetID)
 
         let entry = OutboundQueueEntry(
             priority: priority,
@@ -894,10 +893,13 @@ final class LoRaBridgeService: ObservableObject {
             }), outboundQueue[victimIndex].priority >= priority {
                 outboundQueue.remove(at: victimIndex)
             } else {
+                // Leave the packet unseen so a later retry can still bridge it
+                // after the queue drains.
                 return false
             }
         }
 
+        recordSeenPacketID(packetID)
         outboundQueue.append(entry)
         outboundQueue.sort { lhs, rhs in
             if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
