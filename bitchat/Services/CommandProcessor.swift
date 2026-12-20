@@ -1013,7 +1013,8 @@ extension ChatViewModel {
                     timestamp: Date(timeIntervalSince1970: TimeInterval(event.created_at)),
                     isRelay: false,
                     senderPeerID: senderPeerID,
-                    mentions: mentions.isEmpty ? nil : mentions
+                    mentions: mentions.isEmpty ? nil : mentions,
+                    geohashAuthorPubkey: identity.publicKeyHex
                 )
                 appendPublicMessage(message, to: ConversationID(channelID: .location(geoChannel)))
                 let contentKey = normalizedContentKey(message.content)

@@ -904,6 +904,52 @@ struct ChatViewModelGeoDMTests {
         #expect(viewModel.privateChats[convKey]?.map(\.sender) == ["system", "system"])
     }
 
+    /// `/pay … public` sends through `sendPublicMessage(_:to:teleported:)`, not
+    /// `ChatOutgoingCoordinator`. Its echo also needs the signer, or NIP-25
+    /// reactions to the payment message are dropped.
+    @Test @MainActor
+    func sendPublicMessage_geohashEchoAcceptsNIP25Reaction() throws {
+        let (viewModel, _) = makeTestableViewModel()
+        let geohash = "u4pruydq"
+        let channel = ChannelID.location(GeohashChannel(level: .city, geohash: geohash))
+        let me = try viewModel.idBridge.deriveIdentity(forGeohash: geohash)
+
+        viewModel.sendPublicMessage("paid", to: channel, teleported: false)
+
+        let echo = try #require(viewModel.publicMessages(for: channel).last)
+        #expect(echo.geohashAuthorPubkey == me.publicKeyHex)
+        let reactor = String(repeating: "a", count: 64)
+        viewModel.applyGeohashReaction(NostrProtocol.GeohashChatReaction(
+            geohash: geohash, targetID: echo.id, targetAuthor: me.publicKeyHex, emoji: "🔥", reactor: reactor
+        ), isSelf: false)
+        #expect(echo.geohashReactionActors == ["🔥": [reactor]])
+    }
+
+    /// A block removes the signer's rows, and it must also remove the NIP-25
+    /// votes that signer left on other people's rows.
+    @Test @MainActor
+    func blockGeohashUser_removesTheirNIP25Votes() throws {
+        let (viewModel, _) = makeTestableViewModel()
+        let geohash = "u4pruydq"
+        let channel = ChannelID.location(GeohashChannel(level: .city, geohash: geohash))
+        viewModel.switchLocationChannel(to: channel)
+        let me = try viewModel.idBridge.deriveIdentity(forGeohash: geohash)
+        viewModel.sendPublicMessage("hello", to: channel, teleported: false)
+        let echo = try #require(viewModel.publicMessages(for: channel).last)
+        let blocked = String(repeating: "a", count: 64)
+        let kept = String(repeating: "c", count: 64)
+        for (reactor, emoji) in [(blocked, "🔥"), (blocked, "👍"), (kept, "🔥")] {
+            viewModel.applyGeohashReaction(NostrProtocol.GeohashChatReaction(
+                geohash: geohash, targetID: echo.id, targetAuthor: me.publicKeyHex, emoji: emoji, reactor: reactor
+            ), isSelf: false)
+        }
+        #expect(echo.geohashReactionActors == ["🔥": [blocked, kept], "👍": [blocked]])
+
+        viewModel.blockGeohashUser(pubkeyHexLowercased: blocked, displayName: "rude#aaaa")
+
+        #expect(echo.geohashReactionActors == ["🔥": [kept]])
+    }
+
     @Test @MainActor
     func sendGeohashDM_missingRecipientMapping_marksFailed() async {
         let (viewModel, _) = makeTestableViewModel()

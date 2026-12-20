@@ -51,6 +51,18 @@ public final class BitchatMessage: Codable {
         return true
     }
 
+    /// Removes every vote by `actor` (a block). Returns `true` if one was removed.
+    @MainActor
+    public func removeGeohashReactions(byActor actor: String) -> Bool {
+        var removed = false
+        for (emoji, actors) in geohashReactionActors where actors.contains(actor) {
+            let rest = actors.subtracting([actor])
+            geohashReactionActors[emoji] = rest.isEmpty ? nil : rest
+            removed = true
+        }
+        return removed
+    }
+
     // Cached formatted text (not included in Codable), bounded to prevent
     // unbounded growth across theme/color-scheme/nickname switches.
     private static let maxCachedFormattedTextEntries = 6

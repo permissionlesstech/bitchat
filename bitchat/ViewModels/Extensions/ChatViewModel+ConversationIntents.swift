@@ -540,6 +540,11 @@ extension ChatViewModel {
         conversations.removeMessages(from: .geohash(geohash.lowercased()), where: predicate)
     }
 
+    @MainActor
+    func removeGeohashReactions(byActor pubkeyHexLowercased: String, inGeohash geohash: String) {
+        conversations.removeGeohashReactions(byActor: pubkeyHexLowercased, inGeohash: geohash)
+    }
+
     /// Empties a public conversation's timeline (`/clear`).
     @MainActor
     func clearPublicConversation(_ conversationID: ConversationID) {

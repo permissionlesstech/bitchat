@@ -126,6 +126,39 @@ struct NostrInboundPipelineTests {
         #expect(store.conversationsByID[.geohash("dr5ru")] == nil)
     }
 
+    @Test("A block removes only that signer's NIP-25 votes, only in that geohash")
+    func removeGeohashReactionsByActor() {
+        let store = ConversationStore()
+        let blocked = String(repeating: "a", count: 64)
+        let kept = String(repeating: "c", count: 64)
+        let author = String(repeating: "b", count: 64)
+        func row(_ id: String, in gh: String) -> BitchatMessage {
+            let message = BitchatMessage(id: id, sender: "user", content: id, timestamp: Date(), isRelay: false,
+                                         senderPeerID: PeerID(nostr: author), geohashAuthorPubkey: author)
+            store.append(message, to: .geohash(gh))
+            return message
+        }
+        let both = row("both", in: "u4pru")
+        let onlyKept = row("kept", in: "u4pru")
+        let elsewhere = row("elsewhere", in: "dr5ru")
+        for (message, actor, emoji) in [(both, blocked, "🔥"), (both, blocked, "👍"), (both, kept, "🔥"),
+                                        (onlyKept, kept, "👍"), (elsewhere, blocked, "🔥")] {
+            #expect(message.addGeohashReaction(emoji: emoji, actor: actor))
+        }
+        store.setActiveChannel(.location(GeohashChannel(level: .city, geohash: "u4pru")))
+        let model = PublicChatModel(conversations: store)
+        let revision = model.timelineRevision
+
+        store.removeGeohashReactions(byActor: blocked, inGeohash: "U4PRU")
+
+        #expect(both.geohashReactionActors == ["🔥": [kept]])
+        #expect(onlyKept.geohashReactionActors == ["👍": [kept]])
+        #expect(elsewhere.geohashReactionActors == ["🔥": [blocked]])
+        // The row is published again, so the chips redraw.
+        #expect(model.timelineRevision > revision)
+        #expect(!onlyKept.removeGeohashReactions(byActor: blocked))
+    }
+
     @Test("Standard NIP-17 plaintext DM resolves favorite/hybrid/fallback convKey and records interop mode")
     func standardNIP17PlaintextDMDelivery() async throws {
         let sender = try NostrIdentity.generate()

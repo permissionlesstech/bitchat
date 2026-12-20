@@ -68,6 +68,12 @@ private final class MockChatPublicConversationContext: ChatPublicConversationCon
         conversations[.geohash(geohash.lowercased())]?.removeAll(where: predicate)
     }
 
+    private(set) var removedReactionActors: [(actor: String, geohash: String)] = []
+
+    func removeGeohashReactions(byActor pubkeyHexLowercased: String, inGeohash geohash: String) {
+        removedReactionActors.append((pubkeyHexLowercased, geohash))
+    }
+
     private(set) var clearedConversations: [ConversationID] = []
     private(set) var archivePurgeCount = 0
 
@@ -467,6 +473,8 @@ struct ChatPublicConversationCoordinatorContextTests {
         // notice was appended to the active conversation.
         #expect(!context.publicMessages(in: .geohash(geohash)).contains(where: { $0.id == "geo-bad-1" }))
         #expect(context.publicMessages(in: .geohash(geohash)).last?.sender == "system")
+        #expect(context.removedReactionActors.map(\.actor) == [hex])
+        #expect(context.removedReactionActors.map(\.geohash) == [geohash])
 
         coordinator.unblockGeohashUser(pubkeyHexLowercased: hex, displayName: "rude#abcd")
         #expect(!context.blockedNostrPubkeys.contains(hex))

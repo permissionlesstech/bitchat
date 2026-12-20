@@ -232,6 +232,14 @@ extension ConversationStore {
             upsertByID(target, in: id)
         }
     }
+
+    /// A block also takes back the signer's votes on other people's rows.
+    func removeGeohashReactions(byActor actor: String, inGeohash geohash: String) {
+        let id = ConversationID.geohash(geohash.lowercased())
+        for row in conversationsByID[id]?.messages ?? [] where row.removeGeohashReactions(byActor: actor) {
+            upsertByID(row, in: id)
+        }
+    }
 }
 
 extension ChatViewModel {

@@ -35,6 +35,8 @@ protocol ChatPublicConversationContext: ChatIdentityContext {
     func removePublicMessage(withID messageID: String) -> BitchatMessage?
     /// Removes every matching message from a geohash conversation (block purge).
     func removePublicMessages(fromGeohash geohash: String, where predicate: (BitchatMessage) -> Bool)
+    /// Removes a blocked signer's NIP-25 votes from rows in a geohash conversation.
+    func removeGeohashReactions(byActor pubkeyHexLowercased: String, inGeohash geohash: String)
     /// Empties a public conversation's timeline (`/clear`).
     func clearPublicConversation(_ conversationID: ConversationID)
     /// Erases the on-disk archive of carried public mesh messages, so clearing
@@ -233,6 +235,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
                 return false
             }
             context.removePublicMessages(fromGeohash: gh, where: predicate)
+            context.removeGeohashReactions(byActor: hex, inGeohash: gh)
         }
 
         // The store intent no-ops when no such chat exists. Location DM
