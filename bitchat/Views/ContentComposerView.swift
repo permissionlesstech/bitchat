@@ -203,7 +203,14 @@ struct ContentComposerView: View {
 }
 
 extension ContentComposerView {
-    static func shouldDisableAutocorrection(for text: String, at insertionPoint: String.Index? = nil) -> Bool {
+    static func shouldDisableAutocorrection(
+        for text: String,
+        at insertionPoint: String.Index? = nil,
+        isPrivacyAutocorrectionDisabled: Bool = false
+    ) -> Bool {
+        if isPrivacyAutocorrectionDisabled {
+            return true
+        }
         if text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") {
             return true
         }
@@ -248,12 +255,19 @@ private struct ComposerTextField: View {
     @Bindable var draftModel: ComposerDraftModel
     let prompt: Text
     var focus: FocusState<Bool>.Binding
+    let isPrivacyAutocorrectionDisabled: Bool
 
     var body: some View {
         let text = draftModel.messageText
         TextField("", text: $draftModel.textFieldText, selection: $draftModel.textSelection, prompt: prompt)
             .focused(focus)
-            .autocorrectionDisabled(ContentComposerView.shouldDisableAutocorrection(for: text, at: insertionPoint(in: text)))
+            .privacyAutocorrectionDisabled(
+                ContentComposerView.shouldDisableAutocorrection(
+                    for: text,
+                    at: insertionPoint(in: text),
+                    isPrivacyAutocorrectionDisabled: isPrivacyAutocorrectionDisabled
+                )
+            )
     }
 
     private func insertionPoint(in text: String) -> String.Index? {
@@ -265,16 +279,32 @@ private struct ComposerTextField: View {
 }
 
 private extension ContentComposerView {
+    var isRAMOnlyConversation: Bool {
+        guard let peerID = privateConversationModel.selectedPeerID else { return false }
+        return !privateConversationModel.allowsEncryptedMediaDiskCache(for: peerID)
+    }
+
     @ViewBuilder
     var messageTextField: some View {
         let prompt = Text(placeholderText).foregroundColor(palette.secondary.opacity(0.6))
+        let isRAMOnlyChat = isRAMOnlyConversation
         if #available(iOS 18.0, macOS 15.0, *) {
-            ComposerTextField(draftModel: draftModel, prompt: prompt, focus: isTextFieldFocused)
+            ComposerTextField(
+                draftModel: draftModel,
+                prompt: prompt,
+                focus: isTextFieldFocused,
+                isPrivacyAutocorrectionDisabled: isRAMOnlyChat
+            )
         } else {
             // Older SwiftUI text fields expose the draft text without the selection.
             TextField("", text: $draftModel.textFieldText, prompt: prompt)
                 .focused(isTextFieldFocused)
-                .autocorrectionDisabled(Self.shouldDisableAutocorrection(for: draftModel.messageText))
+                .privacyAutocorrectionDisabled(
+                    Self.shouldDisableAutocorrection(
+                        for: draftModel.messageText,
+                        isPrivacyAutocorrectionDisabled: isRAMOnlyChat
+                    )
+                )
         }
     }
 

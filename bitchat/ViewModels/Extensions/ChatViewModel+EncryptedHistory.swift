@@ -12,12 +12,134 @@
 import BitFoundation
 import Foundation
 
+/// Pre-indexed alias-aware lookup over `EncryptedHistoryStore.timers`.
+/// Resolves the strictest disappearing timer configured on a peer ID or any
+/// authenticated short (16-hex) / stable Noise-key (64-hex) / fingerprint alias.
+struct DisappearingTimerLookup {
+    private let timers: [PeerID: DisappearingTimer]
+    private let byShortID: [PeerID: DisappearingTimer]
+    private let byFingerprint: [String: DisappearingTimer]
+
+    init(
+        timers: [PeerID: DisappearingTimer],
+        fingerprintForPeer: (PeerID) -> String?,
+        fingerprintForNoiseKey: (Data) -> String = { $0.sha256Fingerprint() }
+    ) {
+        self.timers = timers
+        guard !timers.isEmpty else {
+            self.byShortID = [:]
+            self.byFingerprint = [:]
+            return
+        }
+        var byShort: [PeerID: DisappearingTimer] = [:]
+        var byFP: [String: DisappearingTimer] = [:]
+        for (timerPeerID, timer) in timers where !timerPeerID.isGroup && !timerPeerID.isGeoDM {
+            if let noiseKey = timerPeerID.noiseKey {
+                let shortID = timerPeerID.toShort()
+                byShort[shortID] = DisappearingTimer.stricter(byShort[shortID] ?? .off, timer)
+                let fp = fingerprintForPeer(timerPeerID) ?? fingerprintForNoiseKey(noiseKey)
+                byFP[fp] = DisappearingTimer.stricter(byFP[fp] ?? .off, timer)
+            } else if let fp = fingerprintForPeer(timerPeerID) {
+                byFP[fp] = DisappearingTimer.stricter(byFP[fp] ?? .off, timer)
+            }
+        }
+        self.byShortID = byShort
+        self.byFingerprint = byFP
+    }
+
+    func timer(
+        for peerID: PeerID,
+        alternatePeerID: PeerID? = nil,
+        fingerprint: String? = nil
+    ) -> DisappearingTimer {
+        guard !timers.isEmpty else { return .off }
+        var result = timers[peerID] ?? .off
+        if let alternatePeerID {
+            result = DisappearingTimer.stricter(result, timers[alternatePeerID] ?? .off)
+        }
+        guard !peerID.isGroup, !peerID.isGeoDM else { return result }
+        if peerID.isShort, let shortTimer = byShortID[peerID] {
+            result = DisappearingTimer.stricter(result, shortTimer)
+        }
+        if let alternatePeerID, alternatePeerID.isShort, let shortTimer = byShortID[alternatePeerID] {
+            result = DisappearingTimer.stricter(result, shortTimer)
+        }
+        if peerID.noiseKey != nil {
+            result = DisappearingTimer.stricter(result, timers[peerID.toShort()] ?? .off)
+        }
+        if let alternatePeerID, alternatePeerID.noiseKey != nil {
+            result = DisappearingTimer.stricter(result, timers[alternatePeerID.toShort()] ?? .off)
+        }
+        if let fingerprint, let fpTimer = byFingerprint[fingerprint] {
+            result = DisappearingTimer.stricter(result, fpTimer)
+        }
+        return result
+    }
+}
+
 extension ChatViewModel {
 
     // MARK: - Encrypted Local History & Disappearing Timers
 
     func disappearingTimer(for peerID: PeerID) -> DisappearingTimer {
         encryptedHistoryStore.timer(for: peerID)
+    }
+
+    func makeDisappearingTimerLookup(
+        fingerprintForNoiseKey: (Data) -> String = { $0.sha256Fingerprint() }
+    ) -> DisappearingTimerLookup {
+        DisappearingTimerLookup(
+            timers: encryptedHistoryStore.timers,
+            fingerprintForPeer: { getFingerprint(for: $0) },
+            fingerprintForNoiseKey: fingerprintForNoiseKey
+        )
+    }
+
+    /// Returns `true` when `peerID` (or any authenticated short/stable alias of
+    /// the same contact) is configured as RAM-only (`.ephemeral`).
+    func isRAMOnlyConversation(for peerID: PeerID) -> Bool {
+        if encryptedHistoryStore.timer(for: peerID) == .ephemeral {
+            return true
+        }
+        guard !peerID.isGroup, !peerID.isGeoDM, !encryptedHistoryStore.timers.isEmpty else {
+            return false
+        }
+        let targetFingerprint = getFingerprint(for: peerID) ?? peerID.noiseKey?.sha256Fingerprint()
+        return makeDisappearingTimerLookup().timer(for: peerID, fingerprint: targetFingerprint) == .ephemeral
+    }
+
+    /// Returns `true` when durable disappearing timers are still loading or
+    /// unavailable (fail closed), when the open private/group/Geo-DM chat (or
+    /// any authenticated short/stable/fingerprint alias) is RAM-only, or when
+    /// any RAM-only conversation holds in-memory messages.
+    func hasActiveRAMOnlyConversation() -> Bool {
+        if encryptedHistoryStore.hasPendingTimerLoad {
+            return true
+        }
+        guard !encryptedHistoryStore.timers.isEmpty else {
+            return false
+        }
+        let lookup = makeDisappearingTimerLookup()
+        if let selected = selectedPrivateChatPeer {
+            let fp = (selected.isGroup || selected.isGeoDM)
+                ? nil
+                : (getFingerprint(for: selected) ?? selected.noiseKey?.sha256Fingerprint())
+            if lookup.timer(for: selected, fingerprint: fp) == .ephemeral {
+                return true
+            }
+        }
+        for (id, conversation) in conversations.conversationsByID {
+            guard !conversation.messages.isEmpty,
+                  case .direct(let handle) = id else { continue }
+            let peerID = handle.routingPeerID
+            let fp = (peerID.isGroup || peerID.isGeoDM)
+                ? nil
+                : (getFingerprint(for: peerID) ?? peerID.noiseKey?.sha256Fingerprint())
+            if lookup.timer(for: peerID, fingerprint: fp) == .ephemeral {
+                return true
+            }
+        }
+        return false
     }
 
     func setDisappearingTimer(_ timer: DisappearingTimer, for peerID: PeerID) {
@@ -250,6 +372,7 @@ extension ChatViewModel {
         historyPersistTask?.cancel()
         historyPersistTask = nil
         guard !isPanicResetting else { return }
+        completeInitialPrivateHistoryRestoreSynchronouslyIfNeeded()
         markPrivateHistoryPersisted()
         encryptedHistoryStore.save(
             from: conversations,
@@ -265,14 +388,43 @@ extension ChatViewModel {
         )
     }
 
+    func setLocalMediaWipePreparation(_ preparation: (@MainActor () -> Void)?, id: UUID) {
+        if let preparation {
+            localMediaWipePreparations[id] = preparation
+        } else {
+            localMediaWipePreparations.removeValue(forKey: id)
+        }
+    }
+
+    func prepareForLocalMediaWipe() {
+        let preparations = Array(localMediaWipePreparations.values)
+        for preparation in preparations {
+            preparation()
+        }
+    }
+
     func clearPersistedPrivateHistory() {
         historyPersistTask?.cancel()
         historyPersistTask = nil
         encryptedHistoryStore.clearPersistedHistory()
+        if isStealthMode {
+            (meshService as? MeshGroupMessaging)?.discardPendingNostrRouteExchanges()
+            privateConversationCoordinator.resetNostrRouteExchangesForStealth(
+                learnedRouteNoiseKeys: Array(nostrPeerRouteStore.routes.keys)
+            )
+            nostrPeerRouteStore.wipe()
+            syncDirectNostrRoutes()
+        } else {
+            nostrPeerRouteStore.clearPersistedData()
+        }
         BlossomMediaService.clearEncryptedRemoteMediaCache()
         PublicChatModel.clearPersistedLastViewedMeshTimestamp(in: userDefaults)
-        if !TestEnvironment.isRunningTests {
-            BLEIncomingFileStore.shared.purgeManagedMediaForPrivacyMode()
+        mediaTransferCoordinator.cancelPendingImagePreparation()
+        liveVoiceCoordinator.cancelActiveBurstsForMediaWipe()
+        prepareForLocalMediaWipe()
+        if let localMediaStore = BLEIncomingFileStore.activeForLifecycle {
+            VoiceNotePlaybackCoordinator.shared.stopAllForPanic()
+            localMediaStore.clearAllMedia()
         }
         PushNotificationExtensionBridge.syncPersistPrivateHistory(false)
         if readReceiptsDefaults.object(forKey: "sentReadReceipts") != nil {
@@ -332,6 +484,7 @@ extension ChatViewModel {
     }
 
     func setInboxConversationUnread(_ unread: Bool, for peerID: PeerID, pinKey: String) {
+        completeInitialPrivateHistoryRestoreSynchronouslyIfNeeded()
         let targetFingerprint = peerID.isGroup
             ? nil
             : (getFingerprint(for: peerID) ?? (pinKey != peerID.id ? pinKey : nil))
@@ -360,6 +513,7 @@ extension ChatViewModel {
     /// favorite entry, and learned Nostr route (for 1:1 DMs), then flushes
     /// encrypted history to disk.
     func deleteInboxConversation(peerID: PeerID, pinKey: String, isGroup: Bool) {
+        completeInitialPrivateHistoryRestoreSynchronouslyIfNeeded()
         InboxPinnedChats.unpin(pinKey)
         InboxMutedChats.unmute(pinKey)
         if peerID.id != pinKey {
@@ -380,11 +534,16 @@ extension ChatViewModel {
             return
         }
 
-        let targetFingerprint: String? = getFingerprint(for: peerID)
+        // The sender's pubkey is shared with the account and other location threads.
+        // Delete and tombstone this thread by its own conversation key only.
+        let isLocationThread = peerID.isGeoDM && geoDMGeohashByPeerID[peerID] != nil
+        let targetFingerprint: String? = isLocationThread ? nil : (
+            getFingerprint(for: peerID)
             ?? peerID.noiseKey?.sha256Fingerprint()
             ?? (pinKey != peerID.id ? pinKey : nil)
             ?? (peerID.isShort ? FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: peerID)?.peerNoisePublicKey.sha256Fingerprint() : nil)
             ?? nostrPeerRouteStore.route(forPeerID: peerID)?.peerNoisePublicKey.sha256Fingerprint()
+        )
 
         var matchingNoiseKeys: Set<Data> = []
         if let directNoiseKey = peerID.noiseKey,
@@ -412,7 +571,7 @@ extension ChatViewModel {
                 }
             }
         }
-        if let mapped = nostrKeyMapping[peerID],
+        if !isLocationThread, let mapped = nostrKeyMapping[peerID],
            let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: mapped) {
             knownNostrPubkeyHexes.insert(nostrHex)
         }
@@ -472,7 +631,7 @@ extension ChatViewModel {
         var deletedIDs: [String] = []
         var plainDeletedIDs: [String] = []
         var deletedThreadMessages: [EncryptedHistoryStore.ThreadTombstone] = []
-        var deletedKeys: Set<String> = [peerID.id, pinKey]
+        var deletedKeys: Set<String> = isLocationThread ? [peerID.id] : [peerID.id, pinKey]
         if let targetFingerprint {
             deletedKeys.insert(targetFingerprint)
         }
@@ -498,7 +657,7 @@ extension ChatViewModel {
                 }
             }
             deletedKeys.insert(id.id)
-            if let mappedNostr = nostrKeyMapping[id] {
+            if !isLocationThread, let mappedNostr = nostrKeyMapping[id] {
                 deletedKeys.insert(mappedNostr)
                 if let normalized = FavoritesPersistenceService.nostrPubkeyHex(from: mappedNostr) {
                     deletedKeys.insert(normalized)
@@ -720,7 +879,7 @@ extension ChatViewModel {
         }
         isInitialPrivateHistoryRestorePending = true
         encryptedHistoryStore.loadAsyncWithOutcome { [weak self] snapshot, shouldPruneOrphans in
-            guard let self else { return }
+            guard let self, self.isInitialPrivateHistoryRestorePending else { return }
             defer { self.isInitialPrivateHistoryRestorePending = false }
             guard !self.isPanicResetting else { return }
             let hadDeferredSave = self.encryptedHistoryStore.consumeDeferredSaveDuringLoad()
@@ -731,31 +890,49 @@ extension ChatViewModel {
                 self.pruneOrphanEncryptedRemoteMedia()
             }
             if hadDeferredSave {
-                self.schedulePersistPrivateHistory()
+                self.persistPrivateHistoryImmediately()
             }
+        }
+    }
+
+    private func completeInitialPrivateHistoryRestoreSynchronouslyIfNeeded() {
+        guard isInitialPrivateHistoryRestorePending else { return }
+        let snapshot = encryptedHistoryStore.completePendingLoadSynchronously()
+        guard !encryptedHistoryStore.isLoadUnavailable else { return }
+        isInitialPrivateHistoryRestorePending = false
+        _ = encryptedHistoryStore.consumeDeferredSaveDuringLoad()
+        if let snapshot {
+            applyRestoredPrivateHistory(snapshot, scheduleFollowUpSave: false)
         }
     }
 
     /// Waits for initial cold-launch async stores (processed Nostr event dedup,
     /// encrypted history, group roster, and peer routes) to settle before
     /// evaluating network activation or snapshotting message counts on wakeup.
-    func waitForBackgroundWakeStoresReady(timeoutSeconds: TimeInterval = 1.5) async {
+    var backgroundWakeStoresAreReady: Bool {
+        !isInitialPrivateHistoryRestorePending
+            && groupStore.isInitialLoadSettled
+            && nostrPeerRouteStore.isInitialLoadSettled
+    }
+
+    @discardableResult
+    func waitForBackgroundWakeStoresReady(timeoutSeconds: TimeInterval = 1.5) async -> Bool {
         await deduplicationService.waitForPersistedNostrEventsLoaded()
         let deadline = Date().addingTimeInterval(max(0, timeoutSeconds))
-        while (isInitialPrivateHistoryRestorePending
-               || !groupStore.isInitialLoadSettled
-               || !nostrPeerRouteStore.isInitialLoadSettled),
+        while !backgroundWakeStoresAreReady,
               !Task.isCancelled,
               Date() < deadline {
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, backgroundWakeStoresAreReady else { return false }
         syncDirectNostrRoutes()
+        return true
     }
 
     private func applyRestoredPrivateHistory(
         _ snapshot: EncryptedHistoryStore.Snapshot,
-        persistImmediately: Bool = false
+        persistImmediately: Bool = false,
+        scheduleFollowUpSave: Bool = true
     ) {
         let hadPreexistingDirectMessages = conversations.conversationsByID.contains { id, conv in
             if case .direct = id { return !conv.messages.isEmpty }
@@ -769,7 +946,7 @@ extension ChatViewModel {
             scheduleNextExpirationSweep(now: now)
             if persistImmediately {
                 persistPrivateHistoryImmediately()
-            } else if hadPreexistingDirectMessages || didConsolidateSelectedPeer {
+            } else if scheduleFollowUpSave && (hadPreexistingDirectMessages || didConsolidateSelectedPeer) {
                 schedulePersistPrivateHistory()
             }
         }

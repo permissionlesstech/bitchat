@@ -34,6 +34,7 @@ struct AppRuntimeDependencies {
     var clearDeliveredNotificationIDs: ([String]) -> Void = {
         NotificationService.shared.removeDeliveredNotifications(withIdentifiers: $0)
     }
+    var pushHandoffStoreWaitTimeout: () -> TimeInterval = { 1.5 }
     var consumePushAuthenticatedHandoff: (_ id: String, _ expectedRecipientPubkeyHex: String, _ nostrPrivateKey: Data) -> PushAuthenticatedHandoff? = { id, expectedRecipient, nostrPrivateKey in
         PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
             id: id,

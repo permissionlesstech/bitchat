@@ -140,9 +140,15 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     @MainActor
     var canSendMediaInCurrentContext: Bool {
         if let peer = selectedPrivateChatPeer {
+            if peer.isGeoDM || peer.isGeoChat {
+                return false
+            }
+            if peer.isGroup {
+                return isActiveGroup(peer)
+            }
             // Photos and voice notes work in 1:1 DMs (BLE Noise when nearby,
             // encrypted Blossom over Nostr when remote) and encrypted groups.
-            return !(peer.isGeoDM || peer.isGeoChat)
+            return true
         }
         switch activeChannel {
         case .mesh: return true
@@ -228,7 +234,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     lazy var composerCoordinator = ChatComposerCoordinator(context: self)
     lazy var publicConversationCoordinator = ChatPublicConversationCoordinator(context: self)
     lazy var privateConversationCoordinator = ChatPrivateConversationCoordinator(context: self)
-    lazy var nostrCoordinator = ChatNostrCoordinator(context: self)
+    lazy var nostrCoordinator = ChatNostrCoordinator(context: self, peerInteropStore: .shared)
     lazy var mediaTransferCoordinator = ChatMediaTransferCoordinator(context: self)
     lazy var liveVoiceCoordinator = ChatLiveVoiceCoordinator(
         context: self,
@@ -344,6 +350,25 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         selectedPrivateChatFingerprint != nil
     }
 
+    @MainActor
+    private var voiceCapturePanicHandlers: [UUID: @MainActor () -> Void] = [:]
+
+    @MainActor
+    func setVoiceCapturePanicHandler(_ handler: (@MainActor () -> Void)?, id: UUID) {
+        if let handler {
+            voiceCapturePanicHandlers[id] = handler
+        } else {
+            voiceCapturePanicHandlers.removeValue(forKey: id)
+        }
+    }
+
+    @MainActor
+    func abortActiveVoiceCaptures() {
+        for handler in Array(voiceCapturePanicHandlers.values) {
+            handler()
+        }
+    }
+
     var peerIndex: [PeerID: BitchatPeer] = [:]
 
     // MARK: - Autocomplete Properties
@@ -375,6 +400,11 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     let panicNotificationOperations: PanicNotificationOperations
     let isNostrActivationAllowed: @MainActor () -> Bool
     var isPanicResetting = false
+    /// Per-window hooks that synchronously cancel active outgoing voice capture
+    /// before local media wipes (`clearPersistedPrivateHistory` and ephemeral
+    /// `applicationWillTerminate`), keyed by window ID so closing one window
+    /// never clears another window's hook.
+    var localMediaWipePreparations: [UUID: @MainActor () -> Void] = [:]
     /// Private group membership: keys in the keychain, metadata on disk.
     let groupStore: GroupStore
     let groupOutboxStore: GroupOutboxStore?
@@ -544,6 +574,11 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     // Persisted next to `sentReadReceipts` in the sealed history snapshot.
     private(set) var withheldReadReceipts: Set<String> = []
 
+    /// Whether Stealth Mode is currently active for this app's privacy posture.
+    var isStealthMode: Bool {
+        PrivacyModeSettings.currentMode(in: userDefaults) == .stealth
+    }
+
     // Handled reads in `nostr_` threads, kept per thread (see
     // `ScopedReadReceipt`). Persisted next to `sentReadReceipts` in the
     // sealed history snapshot.
@@ -634,6 +669,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     }
 
     /// Binds a GeoDM conversation key to the geohash whose derived identity owns it.
+    /// The first binding stays: another geohash would sign the thread's next
+    /// reply with a different location identity.
     @MainActor
     func registerGeoDMGeohash(_ geohash: String, for peerID: PeerID) {
         registerGeoDMGeohash(geohash, for: peerID, syncRoutes: true)
@@ -641,7 +678,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
 
     @MainActor
     func registerGeoDMGeohash(_ geohash: String, for peerID: PeerID, syncRoutes: Bool) {
-        guard peerID.isGeoDM, !geohash.isEmpty else { return }
+        guard peerID.isGeoDM, !geohash.isEmpty, geoDMGeohashByPeerID[peerID] == nil else { return }
         geoDMGeohashByPeerID[peerID] = geohash
         if syncRoutes,
            let pubkey = nostrKeyMapping[peerID],
@@ -952,6 +989,11 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     }
 
     @MainActor
+    func hasPendingPushHandoffAck(_ ack: PendingPushHandoffAck) -> Bool {
+        pendingPushHandoffAcks.contains(ack)
+    }
+
+    @MainActor
     func consumePendingPushHandoffAck(_ ack: PendingPushHandoffAck) -> Bool {
         guard pendingPushHandoffAcks.remove(ack) != nil else { return false }
         notifyReadStateMutated()
@@ -1167,8 +1209,11 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         readReceiptsDefaults: UserDefaults? = nil,
         outboxStore: MessageOutboxStore? = nil,
         encryptedHistoryStore: EncryptedHistoryStore? = nil,
+        nostrPeerRouteStore: NostrPeerRouteStore? = nil,
         nostrTransport: NostrTransport? = nil,
-        nostrActivationAllowed: @escaping @MainActor () -> Bool = { NetworkActivationService.shared.activationAllowed },
+        nostrActivationAllowed: @escaping @MainActor () -> Bool = {
+            TestEnvironment.isRunningTests ? true : NetworkActivationService.shared.activationAllowed
+        },
         notificationService: NotificationService = .shared,
         panicMediaWipe: (() throws -> Void)? = nil,
         panicRecoveryOperations: PanicRecoveryOperations? = nil,
@@ -1197,6 +1242,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         self.groupStore = GroupStore(
             keychain: keychain,
             persistsToDisk: !TestEnvironment.isRunningTests,
+            defaults: userDefaults,
             loadSynchronously: TestEnvironment.isRunningTests
         )
         self.groupOutboxStore = GroupOutboxStore(
@@ -1204,9 +1250,12 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             persistsToDisk: !TestEnvironment.isRunningTests,
             defaults: userDefaults
         )
-        self.nostrPeerRouteStore = NostrPeerRouteStore(
+        self.nostrPeerRouteStore = nostrPeerRouteStore ?? NostrPeerRouteStore(
             keychain: keychain,
-            persistsToDisk: !TestEnvironment.isRunningTests
+            persistsToDisk: !TestEnvironment.isRunningTests,
+            persistenceEnabledProvider: { [userDefaults] in
+                PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults)
+            }
         )
         self.encryptedHistoryStore = encryptedHistoryStore ?? EncryptedHistoryStore(
             keychain: keychain,
@@ -1256,14 +1305,28 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
                 if self.changeAffectsActivePublicConversation(change) {
                     self.visibleMessagesCache = nil
                 }
-                if case .migrated(.direct(let source), .direct(let destination)) = change {
+                switch change {
+                case .migrated(.direct(let source), .direct(let destination)):
                     self.migratePendingPushHandoffAcks(from: source.routingPeerID, to: destination.routingPeerID)
+                case .cleared(.direct(let handle)), .removed(.direct(let handle)):
+                    self.privateConversationCoordinator.discardPendingGeohashDMs(for: handle.routingPeerID)
+                case .messageRemoved(.direct, let messageID):
+                    self.privateConversationCoordinator.discardPendingGeohashDM(messageID: messageID)
+                default:
+                    break
                 }
                 if !self.isRestoringPersistedHistory && self.changeAffectsDirectConversation(change) {
                     self.pruneExpiredIfIncomingDirectChange(change)
                     self.scheduleNextExpirationSweep()
                     self.schedulePersistPrivateHistory()
                 }
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.privateConversationCoordinator.pruneBlockedPendingGeohashDMs()
             }
             .store(in: &cancellables)
 
