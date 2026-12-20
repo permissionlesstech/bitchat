@@ -15,6 +15,7 @@ import SwiftUI
 final class ComposerDraftModel {
     var messageText = ""
     var replyTarget: MessageReplyTarget?
+    var selectedCommandSuggestionIndex = 0
 
     // TextSelection is newer than the app's minimum deployment targets.
     private var selectionStorage: Any?
@@ -95,6 +96,7 @@ final class ComposerDraftModel {
     func replaceText(_ text: String, caretOffset: Int? = nil) {
         cancelAutocompleteDebounce()
         messageText = text
+        selectedCommandSuggestionIndex = 0
         if #available(iOS 18.0, macOS 15.0, *) {
             let insertionPoint = caretOffset.flatMap {
                 text.index(text.startIndex, offsetBy: max(0, $0), limitedBy: text.endIndex)

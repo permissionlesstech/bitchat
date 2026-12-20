@@ -115,10 +115,13 @@ struct ContentComposerView: View {
             }
 
             if draftModel.messageText.hasPrefix("/") {
-                CommandSuggestionsView(messageText: Binding(
-                    get: { draftModel.messageText },
-                    set: { draftModel.replaceText($0) }
-                ))
+                CommandSuggestionsView(
+                    messageText: Binding(
+                        get: { draftModel.messageText },
+                        set: { draftModel.replaceText($0) }
+                    ),
+                    selectedIndex: draftModel.selectedCommandSuggestionIndex
+                )
             }
 
             if let talker = activeTalkerInCurrentContext {
@@ -145,22 +148,38 @@ struct ContentComposerView: View {
                 #endif
                 .submitLabel(.send)
                 .modifier(AutocompleteKeyboardNavigationModifier(
-                    isActive: { autocompleteModel.isShowingAutocomplete(for: draftModel.id) },
+                    isActive: {
+                        mentionSuggestionsAreActive || commandSuggestionsAreKeyboardActive
+                    },
                     onMove: { delta in
-                        autocompleteModel.moveAutocompleteSelection(by: delta, ownerID: draftModel.id)
+                        if mentionSuggestionsAreActive {
+                            autocompleteModel.moveAutocompleteSelection(by: delta, ownerID: draftModel.id)
+                        } else {
+                            moveCommandSuggestionSelection(by: delta)
+                        }
                     },
                     onAccept: {
-                        autocompleteModel.completeSelectedSuggestion(in: draftModel)
+                        if mentionSuggestionsAreActive {
+                            return autocompleteModel.completeSelectedSuggestion(in: draftModel)
+                        }
+                        return completeSelectedCommandSuggestion()
                     },
                     onDismiss: {
-                        autocompleteModel.dismissAutocomplete(ownerID: draftModel.id)
+                        if mentionSuggestionsAreActive {
+                            autocompleteModel.dismissAutocomplete(ownerID: draftModel.id)
+                        } else if commandSuggestionsAreKeyboardActive {
+                            draftModel.replaceText("")
+                        }
                     }
                 ))
-                // Return while the mention panel is open completes the
-                // highlight instead of sending — matches command suggestions
-                // (#1504) and keeps Tab/Return/Escape on one convention.
+                // Return while the mention or command panel is open completes
+                // the highlight instead of sending. Usage-reminder rows after
+                // the first space leave return as send.
                 .onSubmit {
                     if autocompleteModel.completeSelectedSuggestion(in: draftModel) {
+                        return
+                    }
+                    if completeSelectedCommandSuggestion() {
                         return
                     }
                     onSendMessage()
@@ -279,6 +298,44 @@ private struct ComposerTextField: View {
 }
 
 private extension ContentComposerView {
+    var mentionSuggestionsAreActive: Bool {
+        autocompleteModel.isShowingAutocomplete(for: draftModel.id)
+    }
+
+    var commandSuggestionsAreKeyboardActive: Bool {
+        CommandSuggestionFilter.isKeyboardNavigable(
+            messageText: draftModel.messageText,
+            isGeoPublic: locationChannelsModel.selectedChannel.isLocation,
+            isGeoDM: privateConversationModel.selectedPeerID?.isGeoDM == true
+        )
+    }
+
+    var filteredCommandSuggestions: [CommandInfo] {
+        CommandSuggestionFilter.filteredCommands(
+            messageText: draftModel.messageText,
+            isGeoPublic: locationChannelsModel.selectedChannel.isLocation,
+            isGeoDM: privateConversationModel.selectedPeerID?.isGeoDM == true
+        )
+    }
+
+    func moveCommandSuggestionSelection(by delta: Int) {
+        let count = filteredCommandSuggestions.count
+        guard count > 0 else {
+            draftModel.selectedCommandSuggestionIndex = 0
+            return
+        }
+        let current = min(max(draftModel.selectedCommandSuggestionIndex, 0), count - 1)
+        draftModel.selectedCommandSuggestionIndex = (current + delta + count) % count
+    }
+
+    func completeSelectedCommandSuggestion() -> Bool {
+        guard commandSuggestionsAreKeyboardActive else { return false }
+        let commands = filteredCommandSuggestions
+        let index = min(max(draftModel.selectedCommandSuggestionIndex, 0), commands.count - 1)
+        draftModel.replaceText(commands[index].alias + " ")
+        return true
+    }
+
     var isRAMOnlyConversation: Bool {
         guard let peerID = privateConversationModel.selectedPeerID else { return false }
         return !privateConversationModel.allowsEncryptedMediaDiskCache(for: peerID)
@@ -831,7 +888,7 @@ private extension ContentComposerView {
     }
 }
 
-/// Arrow/Tab/Return/Escape navigation for the mention suggestion list.
+/// Arrow/Tab/Return/Escape navigation for the mention and command suggestion lists.
 ///
 /// Deployment targets are iOS 16 / macOS 13, so `.onKeyPress` (iOS 17 /
 /// macOS 14+) is gated and unavailable on the minimum OS. Separately, on

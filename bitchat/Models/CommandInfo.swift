@@ -78,3 +78,44 @@ enum CommandInfo: String, Identifiable {
         return commands + [.ping, .trace, .group]
     }
 }
+
+/// Shared filtering for the slash-command suggestion list and its keyboard
+/// navigation. Usage-reminder rows stay visible after the first space, but
+/// they are informational: arrows and return must keep typing arguments
+/// and sending, not rewrite the command.
+enum CommandSuggestionFilter {
+    static func typedCommandAlias(in messageText: String) -> String? {
+        guard messageText.hasPrefix("/"),
+              let spaceIndex = messageText.firstIndex(of: " ")
+        else { return nil }
+        return String(messageText[..<spaceIndex]).lowercased()
+    }
+
+    static func filteredCommands(
+        messageText: String,
+        isGeoPublic: Bool,
+        isGeoDM: Bool
+    ) -> [CommandInfo] {
+        guard messageText.hasPrefix("/") else { return [] }
+        let commands = CommandInfo.all(isGeoPublic: isGeoPublic, isGeoDM: isGeoDM)
+        if let typed = typedCommandAlias(in: messageText) {
+            return commands.filter { $0.alias == typed && $0.placeholder != nil }
+        }
+        return commands.filter { command in
+            command.alias.starts(with: messageText.lowercased())
+        }
+    }
+
+    static func isKeyboardNavigable(
+        messageText: String,
+        isGeoPublic: Bool,
+        isGeoDM: Bool
+    ) -> Bool {
+        typedCommandAlias(in: messageText) == nil
+            && !filteredCommands(
+                messageText: messageText,
+                isGeoPublic: isGeoPublic,
+                isGeoDM: isGeoDM
+            ).isEmpty
+    }
+}

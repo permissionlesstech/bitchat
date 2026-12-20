@@ -52,6 +52,46 @@ struct ProtocolContractTests {
     }
 
     @Test
+    func commandSuggestionKeyboardIgnoresUsageRemindersAndPlainText() {
+        #expect(
+            CommandSuggestionFilter.isKeyboardNavigable(
+                messageText: "/m",
+                isGeoPublic: false,
+                isGeoDM: false
+            )
+        )
+        #expect(
+            CommandSuggestionFilter.filteredCommands(
+                messageText: "/m",
+                isGeoPublic: false,
+                isGeoDM: false
+            ).map(\.alias) == ["/msg"]
+        )
+        // After the first space the row is a usage reminder, not a picker.
+        #expect(
+            !CommandSuggestionFilter.isKeyboardNavigable(
+                messageText: "/msg ",
+                isGeoPublic: false,
+                isGeoDM: false
+            )
+        )
+        #expect(
+            !CommandSuggestionFilter.isKeyboardNavigable(
+                messageText: "hello",
+                isGeoPublic: false,
+                isGeoDM: false
+            )
+        )
+        #expect(
+            !CommandSuggestionFilter.isKeyboardNavigable(
+                messageText: "/zzz",
+                isGeoPublic: false,
+                isGeoDM: false
+            )
+        )
+    }
+
+    @Test
     func protocolEnums_haveStableContracts() {
         #expect(MessageType.requestSync.description == "requestSync")
         #expect(NoisePayloadType.verifyResponse.description == "verifyResponse")

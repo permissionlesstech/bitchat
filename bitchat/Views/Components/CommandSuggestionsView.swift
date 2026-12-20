@@ -13,28 +13,19 @@ struct CommandSuggestionsView: View {
     @ThemedPalette private var palette
 
     @Binding var messageText: String
+    var selectedIndex: Int = 0
 
     /// The command already typed in full, once arguments have begun.
     private var typedCommandAlias: String? {
-        guard messageText.hasPrefix("/"),
-              let spaceIndex = messageText.firstIndex(of: " ")
-        else { return nil }
-        return String(messageText[..<spaceIndex]).lowercased()
+        CommandSuggestionFilter.typedCommandAlias(in: messageText)
     }
 
     private var filteredCommands: [CommandInfo] {
-        guard messageText.hasPrefix("/") else { return [] }
-        let isGeoPublic = locationChannelsModel.selectedChannel.isLocation
-        let isGeoDM = privateConversationModel.selectedPeerID?.isGeoDM == true
-        let commands = CommandInfo.all(isGeoPublic: isGeoPublic, isGeoDM: isGeoDM)
-        // While arguments are being typed, keep the matched command's usage
-        // row visible instead of vanishing at the first space.
-        if let typed = typedCommandAlias {
-            return commands.filter { $0.alias == typed && $0.placeholder != nil }
-        }
-        return commands.filter { command in
-            command.alias.starts(with: messageText.lowercased())
-        }
+        CommandSuggestionFilter.filteredCommands(
+            messageText: messageText,
+            isGeoPublic: locationChannelsModel.selectedChannel.isLocation,
+            isGeoDM: privateConversationModel.selectedPeerID?.isGeoDM == true
+        )
     }
 
     var body: some View {
@@ -44,8 +35,9 @@ struct CommandSuggestionsView: View {
         // off-center.
         if !commands.isEmpty {
             let isUsageReminder = typedCommandAlias != nil
+            let highlightedIndex = min(max(selectedIndex, 0), commands.count - 1)
             VStack(alignment: .leading, spacing: 0) {
-                ForEach(commands) { command in
+                ForEach(Array(commands.enumerated()), id: \.element.id) { index, command in
                     Button {
                         // In usage-reminder mode the row is informational; an
                         // insert here would wipe the arguments being typed.
@@ -55,6 +47,11 @@ struct CommandSuggestionsView: View {
                         buttonRow(for: command)
                     }
                     .buttonStyle(.plain)
+                    .background(
+                        !isUsageReminder && index == highlightedIndex
+                            ? palette.secondary.opacity(0.15)
+                            : Color.clear
+                    )
                 }
             }
             .themedOverlayPanel()
