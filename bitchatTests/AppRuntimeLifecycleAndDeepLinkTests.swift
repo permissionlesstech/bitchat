@@ -232,6 +232,46 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         }
     }
 
+    @Test("A crew link from a blocked person adds nothing until the user unblocks them")
+    func crewLinkFromBlockedPersonIsRejected() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let crewInvites = Box<[(Data, String?, String)]>([])
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: makeDeps(locationManager: makeLocationManager(), crewInvites: crewInvites),
+                transport: MockTransport()
+            )
+            let identityManager = runtime.chatViewModel.identityManager
+            let bob = try NostrIdentity.generate()
+            let bobNoise = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let bobPeerID = PeerID(hexData: bobNoise)
+            let link = try crewLinkURL(noiseKey: bobNoise, nickname: "Bob", nostr: bob).absoluteString
+
+            // Blocked over mesh before this device knew Bob's npub.
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: bobNoise.sha256Fingerprint(),
+                noisePublicKey: bobNoise,
+                signingPublicKey: nil,
+                claimedNickname: "Bob"
+            )
+            runtime.chatViewModel.blockMeshPeer(peerID: bobPeerID, displayName: "Bob")
+            #expect(identityManager.isBlocked(fingerprint: bobNoise.sha256Fingerprint()))
+            #expect(runtime.appChromeModel.acceptFriendInvite(from: link) == .failure(.personBlocked))
+            #expect(crewInvites.withLock { $0 }.isEmpty)
+            runtime.chatViewModel.unblockMeshPeer(peerID: bobPeerID, displayName: "Bob")
+
+            // Blocked by npub only, as from a feed.
+            identityManager.setNostrBlocked(bob.publicKeyHex, isBlocked: true)
+            #expect(runtime.appChromeModel.acceptFriendInvite(from: link) == .failure(.personBlocked))
+            #expect(crewInvites.withLock { $0 }.isEmpty)
+            identityManager.setNostrBlocked(bob.publicKeyHex, isBlocked: false)
+
+            #expect(runtime.appChromeModel.acceptFriendInvite(from: link) == .success(bobPeerID))
+            #expect(crewInvites.withLock { $0 }.count == 1)
+        }
+    }
+
     @Test("A crew link with another npub adds nothing for a group member with a verified npub")
     func crewLinkFromAnotherNpubKeepsVerifiedGroupBinding() async throws {
         try await SharedStateTestGate.shared.withSharedAccess {

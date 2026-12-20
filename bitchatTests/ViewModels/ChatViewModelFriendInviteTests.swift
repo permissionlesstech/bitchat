@@ -103,6 +103,51 @@ struct ChatViewModelFriendInviteTests {
         }
     }
 
+    @Test("A friend invite from a blocked person adds nothing until the user unblocks them")
+    func friendInviteFromBlockedPersonIsRejected() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let (vm, identityManager) = makeViewModel(transport: MockTransport())
+            let bob = try NostrIdentity.generate()
+            let bobNoise = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let invite = try #require(FriendInvite.makeSigned(
+                nickname: "Bob",
+                noisePublicKey: bobNoise,
+                signingPublicKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
+                nostrIdentity: bob
+            ))
+            defer {
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: bobNoise)
+            }
+            @MainActor func expectRejected(_ comment: Comment) {
+                #expect(vm.acceptFriendInvite(invite) == .failure(.personBlocked), comment)
+                #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: bobNoise) == nil, comment)
+                #expect(vm.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: bobNoise) == nil, comment)
+                #expect(vm.selectedPrivateChatPeer == nil, comment)
+            }
+
+            // Blocked over mesh before this device knew Bob's npub.
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: invite.noiseFingerprint,
+                noisePublicKey: bobNoise,
+                signingPublicKey: invite.signingPublicKey,
+                claimedNickname: "Bob"
+            )
+            vm.blockMeshPeer(peerID: invite.stablePeerID, displayName: "Bob")
+            #expect(identityManager.isBlocked(fingerprint: invite.noiseFingerprint))
+            #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: bob.publicKeyHex))
+            expectRejected("mesh block")
+            vm.unblockMeshPeer(peerID: invite.stablePeerID, displayName: "Bob")
+
+            // Blocked by npub only, as from a feed.
+            identityManager.setNostrBlocked(bob.publicKeyHex, isBlocked: true)
+            expectRejected("npub block")
+            identityManager.setNostrBlocked(bob.publicKeyHex, isBlocked: false)
+
+            #expect(vm.acceptFriendInvite(invite) == .success(invite.stablePeerID))
+            #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: bobNoise)?.peerNostrPublicKey == bob.npub)
+        }
+    }
+
     @Test("Direct Nostr media, group, and friend-invite egress helpers honor injected nostrActivationAllowed and queue offline invite acceptance")
     func directNostrEgressAndFriendInviteRespectActivationGates() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {

@@ -20,6 +20,7 @@ enum FriendInviteError: LocalizedError, Equatable {
     case invalidLink
     case missingOwnIdentity
     case cannotInviteSelf
+    case personBlocked
 
     var errorDescription: String? {
         switch self {
@@ -29,6 +30,8 @@ enum FriendInviteError: LocalizedError, Equatable {
             return String(localized: "friend_invite.error.identity_unavailable", defaultValue: "Your identity keys are not ready yet. Try again in a moment.", comment: "Error when local keys are unavailable while creating or accepting an invite")
         case .cannotInviteSelf:
             return String(localized: "friend_invite.error.self", defaultValue: "That's your own invite link — share it with a friend instead.", comment: "Error when a user scans or pastes their own invite link")
+        case .personBlocked:
+            return String(localized: "content.delivery.reason.blocked", comment: "Failure reason when the user is blocked")
         }
     }
 }
