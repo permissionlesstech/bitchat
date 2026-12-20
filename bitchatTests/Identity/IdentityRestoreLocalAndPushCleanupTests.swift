@@ -91,6 +91,12 @@ struct IdentityRestoreLocalAndPushCleanupTests {
                 )
             )
 
+            var notificationDependencies = NotificationService.Dependencies.noop
+            notificationDependencies.removeAllDelivered = {
+                clearedNotificationsCount += 1
+                callOrder.append("clearNotifications")
+            }
+
             let conversations = ConversationStore()
             let transport = MockTransport()
             let vm = ChatViewModel(
@@ -101,6 +107,10 @@ struct IdentityRestoreLocalAndPushCleanupTests {
                 conversations: conversations,
                 locationManager: LocationChannelManager(storage: mainDefaults),
                 userDefaults: mainDefaults,
+                notificationService: NotificationService(
+                    isRunningTestsProvider: { false },
+                    dependencies: notificationDependencies
+                ),
                 panicMediaWipe: {},
                 panicNotificationOperations: PanicNotificationOperations(
                     fenceExtension: {
@@ -111,10 +121,7 @@ struct IdentityRestoreLocalAndPushCleanupTests {
                             lockFileURL: lockURL
                         )
                     },
-                    clear: {
-                        clearedNotificationsCount += 1
-                        callOrder.append("clearNotifications")
-                    }
+                    clear: {}
                 )
             )
 
@@ -264,9 +271,11 @@ struct IdentityRestoreLocalAndPushCleanupTests {
                 MessageReplyTarget(messageID: "reply-a-1", sender: "Alice", content: "secret")
             )
 
-            // 2. Seed InboxPinnedChats & InboxMutedChats (in isolated userDefaults).
-            InboxPinnedChats.toggle("pin-persona-a", in: mainDefaults)
-            InboxMutedChats.toggle("mute-persona-a", in: mainDefaults)
+            // 2. Seed InboxPinnedChats & InboxMutedChats (standard defaults, cleared by the defer above).
+            InboxPinnedChats.clear()
+            InboxMutedChats.clear()
+            InboxPinnedChats.toggle("pin-persona-a")
+            InboxMutedChats.toggle("mute-persona-a")
 
             // 3. Seed buffered publicMessagePipeline batch & autocomplete state.
             let bufferedPublicMsg = BitchatMessage(
@@ -313,8 +322,8 @@ struct IdentityRestoreLocalAndPushCleanupTests {
             #expect(ComposerDraftStore.load(.privateChat(stableID: "fp-persona-a"), scope: draftModel.id) == "persona-a-saved-dm-draft")
             #expect(draftModel.messageText == "persona-a-live-typed-draft")
             #expect(draftModel.replyTarget != nil)
-            #expect(InboxPinnedChats.isPinned("pin-persona-a", in: mainDefaults))
-            #expect(InboxMutedChats.isMuted("mute-persona-a", in: mainDefaults))
+            #expect(InboxPinnedChats.isPinned("pin-persona-a"))
+            #expect(InboxMutedChats.isMuted("mute-persona-a"))
             #expect(vm.publicMessagePipeline.containsMessage(withID: "pub-buffered-persona-a"))
             #expect(sharedStore.pending() != nil)
             #expect(sharedImportModel.offer != nil)
@@ -330,8 +339,8 @@ struct IdentityRestoreLocalAndPushCleanupTests {
             #expect(draftModel.messageText.isEmpty)
             #expect(draftModel.replyTarget == nil)
             #expect(unboundDraftModel.messageText == "unrelated-window-draft")
-            #expect(InboxPinnedChats.pinnedKeys(in: mainDefaults).isEmpty)
-            #expect(InboxMutedChats.mutedKeys(in: mainDefaults).isEmpty)
+            #expect(InboxPinnedChats.pinnedKeys().isEmpty)
+            #expect(InboxMutedChats.mutedKeys().isEmpty)
             #expect(!vm.publicMessagePipeline.containsMessage(withID: "pub-buffered-persona-a"))
             vm.publicMessagePipeline.flushIfNeeded()
             #expect(conversations.conversationsByID[ConversationID(channelID: .mesh)]?.messages.isEmpty != false)

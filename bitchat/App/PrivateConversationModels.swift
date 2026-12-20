@@ -435,12 +435,15 @@ final class PrivateConversationModel {
             chatViewModel.messageRouter.wipeOutbox()
             chatViewModel.mediaTransferCoordinator.resetForPanic()
             chatViewModel.liveVoiceCoordinator.resetForPanic()
+            // Fence the push extension before Notification Center is emptied, so
+            // a push that is still being decrypted for the old identity cannot
+            // show its alert after the clear.
+            chatViewModel.resetLocalUIAndPushExtensionForIdentityChange(notificationCenter: notificationCenter)
             chatViewModel.notificationService.clearAllNotificationsForPanic()
             chatViewModel.cancelAllLegacyPrivateMediaConsents()
             chatViewModel.privateConversationCoordinator.resetForPanic()
             chatViewModel.groupCoordinator.resetForPanic()
             chatViewModel.nostrPeerRouteStore.wipe()
-            chatViewModel.resetLocalUIAndNotificationsForIdentityChange(notificationCenter: notificationCenter)
             chatViewModel.encryptedHistoryStore.wipe()
             chatViewModel.endPrivateChat()
             conversations.clearAll()

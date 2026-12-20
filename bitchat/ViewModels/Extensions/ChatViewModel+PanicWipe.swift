@@ -376,16 +376,16 @@ extension ChatViewModel {
 
     // MARK: - Identity Replacement Cleanup
 
-    /// Clears pre-restore local UI drafts, inbox pin/mute preferences, buffered
-    /// public message batches, staged share-extension handoffs, in-flight history
-    /// timers, and Notification Service Extension / Notification Center state
-    /// before the restored identity re-syncs its own extension bridge payload.
+    /// Fences the Notification Service Extension and clears pre-restore local UI
+    /// drafts, buffered public message batches, staged share-extension handoffs,
+    /// and in-flight history timers before the restored identity re-syncs its own
+    /// extension bridge payload. The caller clears Notification Center and the
+    /// inbox pins and mutes after this returns.
     @MainActor
-    func resetLocalUIAndNotificationsForIdentityChange(notificationCenter: NotificationCenter = .default) {
+    func resetLocalUIAndPushExtensionForIdentityChange(notificationCenter: NotificationCenter = .default) {
         let shouldPersistHistory = PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults)
         panicNotificationOperations.fenceExtension()
         panicNotificationOperations.syncPersistPrivateHistory(shouldPersistHistory)
-        panicNotificationOperations.clear()
 
         cancelPendingHistoryAndExpirationTasks()
         publicMessagePipeline.reset()
@@ -395,12 +395,6 @@ extension ChatViewModel {
             name: ComposerDraftModel.resetForIdentityChangeNotification,
             object: self
         )
-        InboxPinnedChats.clear(in: userDefaults)
-        InboxMutedChats.clear(in: userDefaults)
-        if !TestEnvironment.isRunningTests, userDefaults !== UserDefaults.standard {
-            InboxPinnedChats.clear()
-            InboxMutedChats.clear()
-        }
 
         autocompleteSuggestions.removeAll()
         showAutocomplete = false
