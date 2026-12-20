@@ -864,9 +864,13 @@ struct BLEIncomingFileStore: @unchecked Sendable {
         }
     }
 
-    /// Removes all resident managed local BLE media and the private-media receipt ledger
-    /// when switching to Stealth / RAM-only mode or leaving a RAM-only session, while
-    /// skipping active `voice_live_*` captures and paths currently awaiting UI delivery.
+    /// Removes resident managed local BLE media when a Stealth / RAM-only session goes to
+    /// the background, while skipping active `voice_live_*` captures and paths currently
+    /// awaiting UI delivery.
+    ///
+    /// The receipts stay in RAM. A pending delivery needs its receipt, and a tombstone
+    /// stops a sender retry from restoring a deleted photo. A receipt whose file is gone
+    /// reads as `.absent`.
     @discardableResult
     func purgeManagedMediaForPrivacyMode() -> Int {
         storageLock.lock.withLock {
@@ -892,7 +896,6 @@ struct BLEIncomingFileStore: @unchecked Sendable {
                     }
                 }
             }
-            privateMediaReceipts.reset()
             return removed
         }
     }

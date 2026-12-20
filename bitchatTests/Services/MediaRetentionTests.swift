@@ -142,6 +142,70 @@ struct MediaRetentionTests {
     }
 
     @Test
+    func privacyPurgeKeepsTheReceiptOfAFileThatWaitsForDelivery() throws {
+        let root = makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = BLEIncomingFileStore(
+            baseDirectory: root,
+            persistenceEnabledProvider: { false }
+        )
+        let waitingID = "media-00112233445566778899aabbccddeeff"
+        let deliveredID = "media-ffeeddccbbaa99887766554433221100"
+        let waiting = try #require(store.save(
+            data: Data(repeating: 0x11, count: 10),
+            preferredName: "waiting.jpg",
+            subdirectory: "images/incoming",
+            fallbackExtension: "jpg",
+            defaultPrefix: "img"
+        ))
+        let delivered = try #require(store.save(
+            data: Data(repeating: 0x22, count: 10),
+            preferredName: "delivered.jpg",
+            subdirectory: "images/incoming",
+            fallbackExtension: "jpg",
+            defaultPrefix: "img"
+        ))
+        store.beginPendingDelivery(at: waiting)
+        #expect(store.commitPrivateMediaFile(messageID: waitingID, storedURL: waiting))
+        #expect(store.commitPrivateMediaFile(messageID: deliveredID, storedURL: delivered))
+
+        #expect(store.purgeManagedMediaForPrivacyMode() == 1)
+
+        // Delivery checks this receipt on the main actor. Without it, the
+        // message and its ACK are dropped and the file stays on disk.
+        #expect(FileManager.default.fileExists(atPath: waiting.path))
+        #expect(store.privateMediaReceiptState(messageID: waitingID) == .accepted(waiting))
+        #expect(!FileManager.default.fileExists(atPath: delivered.path))
+        #expect(store.privateMediaReceiptState(messageID: deliveredID) == .absent)
+    }
+
+    @Test
+    func privacyPurgeKeepsExplicitDeletions() throws {
+        let root = makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = BLEIncomingFileStore(
+            baseDirectory: root,
+            persistenceEnabledProvider: { false }
+        )
+        let messageID = "media-00112233445566778899aabbccddeeff"
+        let photo = try #require(store.save(
+            data: Data(repeating: 0x11, count: 10),
+            preferredName: "deleted.jpg",
+            subdirectory: "images/incoming",
+            fallbackExtension: "jpg",
+            defaultPrefix: "img"
+        ))
+        #expect(store.commitPrivateMediaFile(messageID: messageID, storedURL: photo))
+        #expect(store.commitPrivateMediaDeletion(messageIDs: [messageID], payloadRelativePaths: [:]))
+        #expect(store.privateMediaReceiptState(messageID: messageID) == .tombstoned)
+
+        store.purgeManagedMediaForPrivacyMode()
+
+        // A sender retry must not bring back a photo that the user deleted.
+        #expect(store.privateMediaReceiptState(messageID: messageID) == .tombstoned)
+    }
+
+    @Test
     func publicQuotaEvictionNeverDeletesCommittedPrivateMedia() throws {
         let root = makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }

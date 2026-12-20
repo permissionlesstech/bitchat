@@ -1958,6 +1958,10 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
                     #expect(fileStore.privateMediaReceiptState(messageID: messageID) == .accepted(stealthImage))
                     #expect(!FileManager.default.fileExists(atPath: ledgerURL.path))
 
+                    #if os(iOS)
+                    everydayRuntime.handleScenePhaseChange(.background)
+                    #expect(!FileManager.default.fileExists(atPath: stealthImage.path))
+                    #endif
                     everydayRuntime.applicationWillTerminate()
                     #expect(!FileManager.default.fileExists(atPath: stealthImage.path))
                     #expect(!FileManager.default.fileExists(atPath: ledgerURL.path))

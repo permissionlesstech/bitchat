@@ -711,15 +711,14 @@ final class AppRuntime {
             if Self.shouldManageEncryptedMediaCacheForCurrentRuntime() {
                 if !shouldPersistPrivateHistory {
                     BlossomMediaService.clearEncryptedRemoteMediaCache()
-                    if !TestEnvironment.isRunningTests {
-                        BLEIncomingFileStore.shared.purgeManagedMediaForPrivacyMode()
-                    }
                 } else {
                     chatViewModel.cleanupUnpersistedEphemeralBLEMedia()
                 }
             }
             if shouldPersistPrivateHistory {
                 BLEIncomingFileStore.activeForLifecycle?.flushPersistedReceiptsIfNeeded()
+            } else {
+                chatViewModel.purgeLocalMediaForBackground()
             }
             chatViewModel.setAppActive(false)
             dependencies.setTorAppForeground(false)

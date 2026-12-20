@@ -1582,6 +1582,57 @@ struct VoiceCaptureSessionTests {
         }
     }
 
+    @Test("The background media purge stops a locked voice recording before it deletes the file")
+    func backgroundMediaPurgeStopsLockedVoiceRecording() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let mediaRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("voice-background-purge-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: mediaRoot) }
+            let fileStore = BLEIncomingFileStore(
+                baseDirectory: mediaRoot,
+                persistenceEnabledProvider: { false }
+            )
+            let outgoingVoiceDir = try BLEIncomingFileStore.createMediaDirectoryTree(
+                in: mediaRoot,
+                subdirectory: "voicenotes/outgoing"
+            )
+            let harness = makeIsolatedPanicVoiceHarness()
+            defer { harness.cleanup() }
+
+            let coordinator = AudioSessionCoordinator(session: CaptureLeaseSession())
+            let factory = CaptureTestAudioRecorderFactory()
+            let capture = VoiceNoteCaptureSession(recorder: Self.makeTestVoiceRecorder(
+                coordinator: coordinator,
+                factory: factory,
+                outputDirectory: outgoingVoiceDir
+            ))
+            let vm = VoiceRecordingViewModel()
+            vm.sessionProvider = { PermissionGrantedVoiceCaptureSession(wrapping: capture) }
+            let windowID = UUID()
+            harness.appChromeModel.setLocalMediaWipePreparation({ [weak vm] in
+                ContentView.prepareForLocalMediaWipe(voiceRecordingVM: vm)
+            }, id: windowID)
+            defer { harness.appChromeModel.setLocalMediaWipePreparation(nil, id: windowID) }
+
+            try await LocalBLEMediaTestScope.$storeOverride.withValue(fileStore) {
+                vm.start(shouldShow: true, target: .publicMesh, owner: WalkieTalkieOwner.pad)
+                #expect(await TestHelpers.waitUntil({
+                    self.isRecording(vm.state) && factory.recorders.count == 1
+                }))
+                vm.lockRecording(owner: WalkieTalkieOwner.pad)
+                let recorder = try #require(factory.recorders.first)
+                let recordingURL = try #require(factory.urls.first)
+
+                harness.viewModel.purgeLocalMediaForBackground()
+                await coordinator.drain()
+
+                #expect(!FileManager.default.fileExists(atPath: recordingURL.path))
+                #expect(!recorder.isRecording)
+                #expect(vm.state == .idle)
+            }
+        }
+    }
+
     @Test("clearPersistedPrivateHistory cancels suspended capture acquires in VoiceRecorder and PTTCaptureEngine")
     func clearPersistedPrivateHistoryCancelsSuspendedAcquireCaptures() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {

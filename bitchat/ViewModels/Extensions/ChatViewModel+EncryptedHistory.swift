@@ -403,6 +403,15 @@ extension ChatViewModel {
         }
     }
 
+    /// Deletes local media when a Stealth or RAM-only session goes to the
+    /// background. The mesh keeps running, so files that wait for delivery and
+    /// incoming live voice stay. The user's own voice recording stops first,
+    /// because its file is deleted too.
+    func purgeLocalMediaForBackground() {
+        prepareForLocalMediaWipe()
+        BLEIncomingFileStore.activeForLifecycle?.purgeManagedMediaForPrivacyMode()
+    }
+
     func clearPersistedPrivateHistory() {
         historyPersistTask?.cancel()
         historyPersistTask = nil
