@@ -34,6 +34,7 @@ struct AppRuntimeDependencies {
     var clearDeliveredNotificationIDs: ([String]) -> Void = {
         NotificationService.shared.removeDeliveredNotifications(withIdentifiers: $0)
     }
+    var pushHandoffStoreWaitTimeout: () -> TimeInterval = { 1.5 }
     var consumePushAuthenticatedHandoff: (_ id: String, _ expectedRecipientPubkeyHex: String, _ nostrPrivateKey: Data) -> PushAuthenticatedHandoff? = { id, expectedRecipient, nostrPrivateKey in
         PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
             id: id,
@@ -58,13 +59,18 @@ struct AppRuntimeDependencies {
     var configurePushExtensionSyncProviders: (
         _ blockedNostrPubkeys: @escaping () -> Set<String>,
         _ isFingerprintBlocked: @escaping (String) -> Bool,
-        _ nostrKeyMapping: @escaping () -> [PeerID: String]
-    ) -> Void = { blocked, fpBlocked, keyMap in
+        _ nostrKeyMapping: @escaping () -> [PeerID: String],
+        _ isPeerEphemeral: @escaping @MainActor (PeerID) -> Bool
+    ) -> Void = { blocked, fpBlocked, keyMap, isEphemeral in
         PushWakeupService.shared.configureExtensionSyncProviders(
             blockedNostrPubkeys: blocked,
             isFingerprintBlocked: fpBlocked,
-            nostrKeyMapping: keyMap
+            nostrKeyMapping: keyMap,
+            isPeerEphemeral: isEphemeral
         )
+    }
+    var configurePushEphemeralPeerIDsProvider: ((@escaping @MainActor () -> Set<PeerID>) -> Void)? = { provider in
+        PushWakeupService.shared.configureEphemeralPeerIDsProvider(provider)
     }
     var refreshPushRegistrationIfNeeded: () async -> Void = {
         await PushWakeupService.shared.refreshRegistrationIfNeeded()
@@ -109,6 +115,11 @@ struct AppRuntimeDependencies {
     var torWakeReadyTimeoutSeconds: TimeInterval = 10.0
     var pushWakeupSyncDurationSeconds: TimeInterval = 6.0
     var sleepForPushWakeup: (_ duration: TimeInterval) async -> Void = { duration in
+        guard duration > 0 else { return }
+        try? await Task.sleep(for: .seconds(duration))
+    }
+    var backgroundMeshRefreshSettleSeconds: TimeInterval = TransportConfig.bleBackgroundRefreshSettleSeconds
+    var sleepForBackgroundMeshRefresh: (_ duration: TimeInterval) async -> Void = { duration in
         guard duration > 0 else { return }
         try? await Task.sleep(for: .seconds(duration))
     }
