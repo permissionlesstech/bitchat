@@ -17,6 +17,7 @@ final class FavoriteNotificationQueue {
         let isFavorite: Bool
         let cachedNostrNpub: String?
         let senderNostrPubkeyHex: String?
+        let customFavoritePayload: String?
     }
 
     /// Latest desired `[FAVORITED]` / `[UNFAVORITED]` notification for a peer
@@ -34,37 +35,48 @@ final class FavoriteNotificationQueue {
         pending.removeAll()
     }
 
-    func send(to peerID: PeerID, isFavorite: Bool) {
+    func send(
+        to peerID: PeerID,
+        isFavorite: Bool,
+        recipientNpubHint: String? = nil,
+        customFavoritePayload: String? = nil
+    ) {
         let currentSenderPubkeyHex = routes.nostrTransport?.currentFavoriteNotificationSenderPubkeyHex()
-        let liveNpub = routes.nostrTransport?.favoriteNotificationNpub(for: peerID)
+        let normalizedHintNpub = FavoritesPersistenceService.normalizeNostrNpub(recipientNpubHint)
+        let liveNpub = routes.nostrTransport?.favoriteNotificationNpub(for: peerID) ?? normalizedHintNpub
         if isRecipientBlocked?(peerID, liveNpub) == true {
             _ = clearPendingFavoriteNotification(for: peerID)
             return
         }
+        let preserved = peekPreservedMetadata(for: peerID, expectedSenderPubkeyHex: currentSenderPubkeyHex)
+        let effectiveCustomPayload = isFavorite ? (customFavoritePayload ?? preserved.customFavoritePayload) : nil
         if deliverFavoriteNotificationIfLive(
             to: peerID,
             isFavorite: isFavorite,
-            expectedSenderPubkeyHex: currentSenderPubkeyHex
+            cachedNostrNpub: normalizedHintNpub ?? preserved.npub,
+            expectedSenderPubkeyHex: currentSenderPubkeyHex,
+            customFavoritePayload: effectiveCustomPayload
         ) {
             _ = clearPendingFavoriteNotification(for: peerID)
             return
         }
         // No live BLE or Nostr relay path right now: retain the latest toggle
-        // (along with any snapshotted Nostr npub) so mutual-favorite sync
-        // finishes automatically on reconnect instead of silently leaving the
-        // relationship stuck one-sided.
-        let preservedNpub = clearPendingFavoriteNotification(
+        // (along with any snapshotted Nostr npub and signed invite-acceptance
+        // bundle) so mutual-favorite sync finishes automatically on reconnect
+        // instead of silently leaving the relationship stuck one-sided.
+        let cleared = clearPendingFavoriteNotification(
             for: peerID,
             preservingNpubForSender: currentSenderPubkeyHex
         )
-        let cachedNostrNpub = liveNpub ?? preservedNpub
+        let cachedNostrNpub = liveNpub ?? cleared.npub
         if isRecipientBlocked?(peerID, cachedNostrNpub) == true {
             return
         }
         pending[peerID] = PendingFavoriteNotification(
             isFavorite: isFavorite,
             cachedNostrNpub: cachedNostrNpub,
-            senderNostrPubkeyHex: currentSenderPubkeyHex
+            senderNostrPubkeyHex: currentSenderPubkeyHex,
+            customFavoritePayload: isFavorite ? (customFavoritePayload ?? cleared.customFavoritePayload) : nil
         )
         SecureLogger.debug("Queued FAVORITE(\(isFavorite)) for \(peerID.id.prefix(8))… until reconnect", category: .routing)
     }
@@ -73,7 +85,8 @@ final class FavoriteNotificationQueue {
         to peerID: PeerID,
         isFavorite: Bool,
         cachedNostrNpub: String? = nil,
-        expectedSenderPubkeyHex: String? = nil
+        expectedSenderPubkeyHex: String? = nil,
+        customFavoritePayload: String? = nil
     ) -> Bool {
         if isRecipientBlocked?(peerID, cachedNostrNpub) == true {
             return false
@@ -107,7 +120,8 @@ final class FavoriteNotificationQueue {
                     to: peerID,
                     isFavorite: isFavorite,
                     recipientNpubOverride: canSendLive ? nil : resolvedNpub,
-                    expectedSenderPubkeyHex: expectedSenderPubkeyHex
+                    expectedSenderPubkeyHex: expectedSenderPubkeyHex,
+                    customFavoritePayload: isFavorite ? customFavoritePayload : nil
                 )
                 return true
             }
@@ -115,25 +129,48 @@ final class FavoriteNotificationQueue {
         return false
     }
 
+    private func peekPreservedMetadata(
+        for peerID: PeerID,
+        expectedSenderPubkeyHex: String?
+    ) -> (npub: String?, customFavoritePayload: String?) {
+        let short = peerID.toShort()
+        if let existing = pending[peerID],
+           existing.senderNostrPubkeyHex == expectedSenderPubkeyHex {
+            return (existing.cachedNostrNpub, existing.isFavorite ? existing.customFavoritePayload : nil)
+        }
+        for (key, existing) in pending where (key == peerID || key.toShort() == short) && existing.senderNostrPubkeyHex == expectedSenderPubkeyHex {
+            return (existing.cachedNostrNpub, existing.isFavorite ? existing.customFavoritePayload : nil)
+        }
+        return (nil, nil)
+    }
+
     @discardableResult
     private func clearPendingFavoriteNotification(
         for peerID: PeerID,
         preservingNpubForSender expectedSenderPubkeyHex: String? = nil
-    ) -> String? {
+    ) -> (npub: String?, customFavoritePayload: String?) {
         let short = peerID.toShort()
         var preservedNpub: String?
+        var preservedCustomPayload: String?
         if let existing = pending[peerID],
            existing.senderNostrPubkeyHex == expectedSenderPubkeyHex {
             preservedNpub = existing.cachedNostrNpub
+            if existing.isFavorite {
+                preservedCustomPayload = existing.customFavoritePayload
+            }
         }
         for key in Array(pending.keys) where key == peerID || key.toShort() == short {
             if let removed = pending.removeValue(forKey: key),
-               preservedNpub == nil,
                removed.senderNostrPubkeyHex == expectedSenderPubkeyHex {
-                preservedNpub = removed.cachedNostrNpub
+                if preservedNpub == nil {
+                    preservedNpub = removed.cachedNostrNpub
+                }
+                if preservedCustomPayload == nil, removed.isFavorite {
+                    preservedCustomPayload = removed.customFavoritePayload
+                }
             }
         }
-        return preservedNpub
+        return (preservedNpub, preservedCustomPayload)
     }
 
     func pruneBlockedRecipients() {
@@ -197,7 +234,8 @@ final class FavoriteNotificationQueue {
                     to: $0,
                     isFavorite: pending.isFavorite,
                     cachedNostrNpub: pending.cachedNostrNpub,
-                    expectedSenderPubkeyHex: pending.senderNostrPubkeyHex
+                    expectedSenderPubkeyHex: pending.senderNostrPubkeyHex,
+                    customFavoritePayload: pending.isFavorite ? pending.customFavoritePayload : nil
                 )
             }) {
                 _ = clearPendingFavoriteNotification(for: storedPeerID)

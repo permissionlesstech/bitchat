@@ -34,6 +34,18 @@ protocol ChatPeerListContext: AnyObject {
     /// Posts the "bitchatters nearby" local notification.
     func notifyNetworkAvailable(peerCount: Int)
 
+    /// Ground-truth transport timestamp when connected peers dropped to 0
+    /// (nil while connected or before any peer connected).
+    var meshLastDisconnectedAt: Date? { get }
+
+    /// Most recent completed empty-mesh interval (`>0 -> 0 -> >0`) recorded by
+    /// the transport, surviving MainActor suspension between disconnect and reconnect.
+    var meshLastCompletedEmptyInterval: MeshEmptyInterval? { get }
+}
+
+extension ChatPeerListContext {
+    var meshLastDisconnectedAt: Date? { nil }
+    var meshLastCompletedEmptyInterval: MeshEmptyInterval? { nil }
 }
 
 extension ChatViewModel: ChatPeerListContext {
@@ -58,6 +70,14 @@ extension ChatViewModel: ChatPeerListContext {
     func notifyNetworkAvailable(peerCount: Int) {
         NotificationService.shared.sendNetworkAvailableNotification(peerCount: peerCount)
     }
+
+    var meshLastDisconnectedAt: Date? {
+        (meshService as? MeshBackgroundLifecycleControlling)?.lastAllPeersDisconnectedAt
+    }
+
+    var meshLastCompletedEmptyInterval: MeshEmptyInterval? {
+        (meshService as? MeshBackgroundLifecycleControlling)?.lastCompletedEmptyInterval
+    }
 }
 
 @MainActor
@@ -76,6 +96,7 @@ final class ChatPeerListCoordinator {
     // before the 30s empty-confirmation timer fires.
     private var meshEmptySince: Date?
     private var noConnectedPeersSince: Date?
+    private var lastConsumedEmptyIntervalReconnectedAt: Date?
     nonisolated(unsafe) private var networkResetTimer: Timer?
     nonisolated(unsafe) private var networkEmptyTimer: Timer?
     private let networkResetGraceSeconds = TransportConfig.networkResetGraceSeconds
@@ -148,6 +169,7 @@ private extension ChatPeerListCoordinator {
             meshWasEmpty = true
             meshEmptySince = nil
             noConnectedPeersSince = nil
+            lastConsumedEmptyIntervalReconnectedAt = context.meshLastCompletedEmptyInterval?.reconnectedAt
             SecureLogger.debug(
                 "⏳ Mesh empty confirmed by elapsed wall-clock time — notification state reset",
                 category: .session
@@ -173,6 +195,9 @@ private extension ChatPeerListCoordinator {
 
         let cameFromEmpty = meshWasEmpty
         meshWasEmpty = false
+        if cameFromEmpty, let interval = context.meshLastCompletedEmptyInterval {
+            lastConsumedEmptyIntervalReconnectedAt = interval.reconnectedAt
+        }
 
         guard cameFromEmpty, !newPeers.isEmpty else { return }
 
@@ -206,6 +231,15 @@ private extension ChatPeerListCoordinator {
         }
         if let disconnectedSince = noConnectedPeersSince,
            currentTime.timeIntervalSince(disconnectedSince) >= disconnectedReachabilityGraceSeconds {
+            return true
+        }
+        if let transportDisconnectedAt = context?.meshLastDisconnectedAt,
+           currentTime.timeIntervalSince(transportDisconnectedAt) >= disconnectedReachabilityGraceSeconds {
+            return true
+        }
+        if let completedEmpty = context?.meshLastCompletedEmptyInterval,
+           completedEmpty.reconnectedAt != lastConsumedEmptyIntervalReconnectedAt,
+           completedEmpty.duration >= disconnectedReachabilityGraceSeconds {
             return true
         }
         return false
