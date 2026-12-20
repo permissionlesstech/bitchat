@@ -70,7 +70,6 @@ struct AppInfoView: View {
     @State private var hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
     #endif
     private let pttPreferences = PTTPreferences.shared
-    @State private var locationNotesEnabled = LocationNotesSettings.enabled
     @State private var hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
     @State private var spamFilterEnabled = SpamFilterSettings.isEnabled
     @State private var customRelays = NostrRelaySettings.customRelays()
@@ -421,27 +420,51 @@ struct AppInfoView: View {
     private func historyClearAlertTitle(for action: PendingHistoryClearAction?) -> String {
         switch action {
         case .switchToStealth:
-            return "Switch to Stealth Mode?"
+            return String(
+                localized: "app_info.privacy.switch_stealth_title",
+                defaultValue: "Switch to Stealth Mode?",
+                comment: "Confirmation alert title before switching to Stealth Mode and deleting saved history"
+            )
         case .disableHistoryPersistence, .none:
-            return "Turn Off Saved Chat History?"
+            return String(
+                localized: "app_info.privacy.disable_history_title",
+                defaultValue: "Turn Off Saved Chat History?",
+                comment: "Confirmation alert title before disabling encrypted chat history persistence"
+            )
         }
     }
 
     private func historyClearAlertConfirmLabel(for action: PendingHistoryClearAction) -> String {
         switch action {
         case .switchToStealth:
-            return "Switch & Delete History"
+            return String(
+                localized: "app_info.privacy.switch_stealth_confirm",
+                defaultValue: "Switch & Delete History",
+                comment: "Destructive confirm button when switching to Stealth Mode"
+            )
         case .disableHistoryPersistence:
-            return "Delete Saved History"
+            return String(
+                localized: "app_info.privacy.disable_history_confirm",
+                defaultValue: "Delete Saved History",
+                comment: "Destructive confirm button when disabling saved chat history"
+            )
         }
     }
 
     private func historyClearAlertMessage(for action: PendingHistoryClearAction) -> String {
         switch action {
         case .switchToStealth:
-            return "Switching to Stealth Mode permanently deletes saved encrypted private chat history and cached media on this device. Future chats stay in RAM only."
+            return String(
+                localized: "app_info.privacy.switch_stealth_message",
+                defaultValue: "Switching to Stealth Mode permanently deletes saved encrypted private chat history and cached media on this device. Future chats stay in RAM only.",
+                comment: "Explanation shown before switching to Stealth Mode"
+            )
         case .disableHistoryPersistence:
-            return "Turning off Save Encrypted Chat History permanently deletes saved private messages and cached media on this device."
+            return String(
+                localized: "app_info.privacy.disable_history_message",
+                defaultValue: "Turning off Save Encrypted Chat History permanently deletes saved private messages and cached media on this device.",
+                comment: "Explanation shown before turning off saved encrypted chat history"
+            )
         }
     }
 
@@ -464,9 +487,11 @@ struct AppInfoView: View {
     private func applyPersistPrivateHistory(_ enabled: Bool) {
         persistPrivateHistory = enabled
         PrivacyModeSettings.setPersistPrivateHistory(enabled)
+        hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
         #if os(iOS)
         hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
         #endif
+        PushNotificationExtensionBridge.syncHideMessagePreviews(hideMessagePreviews)
         PushNotificationExtensionBridge.syncPersistPrivateHistory(enabled)
         if !enabled {
             onClearPersistedHistory?()
@@ -611,11 +636,12 @@ struct AppInfoView: View {
 
                     Divider().opacity(0.35)
 
+                    let previewsForcedOn = privacyMode == .stealth || !persistPrivateHistory
                     settingToggle(
                         title: Text(verbatim: Strings.Settings.hidePreviewsTitle),
                         subtitle: Text(verbatim: Strings.Settings.hidePreviewsSubtitle),
                         isOn: Binding(
-                            get: { hideMessagePreviews || privacyMode == .stealth },
+                            get: { hideMessagePreviews || previewsForcedOn },
                             set: { newValue in
                                 hideMessagePreviews = newValue
                                 NotificationPrivacySettings.hideMessagePreviews = newValue
@@ -623,7 +649,12 @@ struct AppInfoView: View {
                             }
                         )
                     )
-                    .disabled(privacyMode == .stealth)
+                    .disabled(previewsForcedOn)
+                    if privacyMode != .stealth && !persistPrivateHistory {
+                        Text(verbatim: Strings.Settings.ramOnlyAlwaysOnNote)
+                            .bitchatFont(size: 11)
+                            .foregroundColor(secondaryTextColor)
+                    }
 
                     #if os(iOS)
                     Divider().opacity(0.35)
@@ -785,7 +816,11 @@ struct AppInfoView: View {
                                 .foregroundColor(.cyan)
                                 .frame(width: 24)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(verbatim: "Tri-Band Radio")
+                                Text(String(
+                                    localized: "tri_band.title",
+                                    defaultValue: "Tri-Band Radio",
+                                    comment: "Settings row and sheet title for Tri-Band Radio Fabric controls"
+                                ))
                                     .bitchatFont(size: 13, weight: .semibold)
                                     .foregroundColor(textColor)
                                 Text(verbatim: TriBandRadioSheetView.activeBandsSummary(for: triBandRadio))
@@ -848,7 +883,7 @@ struct AppInfoView: View {
                             } label: {
                                 menuItemLabel(
                                     AppLanguageSettings.endonym(for: code),
-                                    isSelected: AppLanguageSettings.canonicalCode(languageOverride) == code
+                                    isSelected: languageOverride == code
                                 )
                             }
                         }
@@ -897,8 +932,11 @@ struct AppInfoView: View {
                         nicknameBinding?.wrappedValue = newNick
                         onCommitNickname?()
                     },
-                    onIdentityReloaded: { previousNostrIdentity in
-                        privateConversationModel?.reloadIdentityAfterRestore(previousNostrIdentity: previousNostrIdentity)
+                    onIdentityReloaded: { previousNostrIdentity, didReplaceIdentity in
+                        privateConversationModel?.reloadIdentityAfterRestore(
+                            previousNostrIdentity: previousNostrIdentity,
+                            didReplaceIdentity: didReplaceIdentity
+                        )
                     }
                 )
             }
@@ -959,7 +997,7 @@ struct AppInfoView: View {
                                 Text(String(localized: "app_info.settings.advanced.title", defaultValue: "Advanced & Network", comment: "Collapsible section title for relays, mesh bridge, custom push gateway, and location controls"))
                                     .bitchatFont(size: 13, weight: .semibold)
                                     .foregroundColor(textColor)
-                                Text(String(localized: "app_info.settings.advanced.subtitle", defaultValue: "Mesh Bridge, Nostr relays, custom push server, location, and topology.", comment: "Collapsible section subtitle for advanced network controls"))
+                                Text(String(localized: "app_info.settings.advanced.subtitle", defaultValue: "Mesh Bridge, Nostr relays, location, and topology.", comment: "Collapsible section subtitle for advanced network controls"))
                                     .bitchatFont(size: 11)
                                     .foregroundColor(secondaryTextColor)
                             }
@@ -1040,23 +1078,6 @@ struct AppInfoView: View {
                     #endif
 
                     settingsCard {
-                        settingToggle(
-                            title: Strings.Location.notes.title,
-                            subtitle: Strings.Location.notes.description,
-                            isOn: Binding(
-                                get: { locationNotesEnabled },
-                                set: { newValue in
-                                    locationNotesEnabled = newValue
-                                    LocationNotesSettings.enabled = newValue
-                                    if newValue {
-                                        locationChannelsModel.enableLocationChannels()
-                                    }
-                                }
-                            )
-                        )
-
-                        Divider().opacity(0.35)
-
                         switch locationChannelsModel.permissionState {
                         case .authorized:
                             Button(action: SystemSettings.location.open) {
@@ -1290,10 +1311,11 @@ struct AppInfoView: View {
     #endif
 
     private func selectLanguage(_ code: String?) {
-        let previous = languageOverride
-        AppLanguageSettings.setOverride(code)
-        languageOverride = code ?? ""
-        if languageOverride != previous {
+        let previous = AppLanguageSettings.canonicalCode(languageOverride)
+        let next = code.map(AppLanguageSettings.canonicalCode) ?? ""
+        AppLanguageSettings.setOverride(next.isEmpty ? nil : next)
+        languageOverride = next
+        if next != previous {
             showLanguageRestartNote = true
         }
     }

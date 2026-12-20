@@ -213,7 +213,7 @@ struct ExpiringIDSet {
 /// `NostrProcessedEventStore`, and the file must load during a
 /// locked-background restoration relaunch. Wiped on panic with the rest of
 /// the courier state.
-final class BridgeDropDedupStore {
+final class BridgeDropDedupStore: @unchecked Sendable {
     struct Snapshot: Codable {
         var publishedDropKeys: [String: Date]
         var seenDropEventIDs: [String: Date]
@@ -224,11 +224,68 @@ final class BridgeDropDedupStore {
         var seenDropOrder: [String]?
     }
 
-    private let fileStore: AppSupportFileStore
+    private final class PersistenceGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private let fileLock = NSLock()
+        private var generation: UInt64 = 0
+        private let defaults: UserDefaults
 
-    /// - Parameter fileURL: Overrides the on-disk location (tests). Ignored
-    ///   when `persistsToDisk` is false.
-    init(persistsToDisk: Bool = true, fileURL: URL? = nil) {
+        init(defaults: UserDefaults) {
+            self.defaults = defaults
+        }
+
+        var canPersist: Bool {
+            PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+        }
+
+        @discardableResult
+        func bump() -> UInt64 {
+            lock.lock()
+            defer { lock.unlock() }
+            generation &+= 1
+            return generation
+        }
+
+        func matches(_ expectedGeneration: UInt64) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return generation == expectedGeneration
+        }
+
+        func canWrite(generation expectedGeneration: UInt64) -> Bool {
+            lock.lock()
+            let currentGeneration = generation
+            lock.unlock()
+            return currentGeneration == expectedGeneration && canPersist
+        }
+
+        /// Serializes filesystem reads/writes/deletes across main-thread `ioQueue`
+        /// tasks and off-main `@unchecked Sendable` callers without holding
+        /// `fileLock` while calling `AppSupportFileStore.drainPendingWrites()`.
+        func withFileLock<T>(_ operation: () throws -> T) rethrows -> T {
+            fileLock.lock()
+            defer { fileLock.unlock() }
+            return try operation()
+        }
+    }
+
+    private let fileStore: AppSupportFileStore
+    private let notificationCenter: NotificationCenter
+    private let persistenceGate: PersistenceGate
+    private nonisolated(unsafe) var privacyModeObserver: NSObjectProtocol?
+
+    /// - Parameters:
+    ///   - persistsToDisk: When false, leaves the store strictly in-memory.
+    ///   - fileURL: Overrides the on-disk location (tests). Ignored
+    ///     when `persistsToDisk` is false.
+    ///   - defaults: `UserDefaults` read for Stealth / RAM-only persistence policy.
+    ///   - notificationCenter: Notification center observed for privacy mode changes.
+    init(
+        persistsToDisk: Bool = true,
+        fileURL: URL? = nil,
+        defaults: UserDefaults = .standard,
+        notificationCenter: NotificationCenter = .default
+    ) {
         self.fileStore = AppSupportFileStore(
             persistsToDisk: persistsToDisk,
             fileURL: fileURL,
@@ -236,26 +293,105 @@ final class BridgeDropDedupStore {
             fileName: "bridge-drop-dedup.json",
             protection: .untilFirstUserAuthentication
         )
+        self.notificationCenter = notificationCenter
+        self.persistenceGate = PersistenceGate(defaults: defaults)
+        if self.fileStore.fileURL != nil {
+            if !self.persistenceGate.canPersist {
+                self.scrub()
+            }
+            self.privacyModeObserver = notificationCenter.addObserver(
+                forName: PrivacyModeSettings.didChangeNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                guard let self, !self.persistenceGate.canPersist else { return }
+                self.scrub()
+            }
+        }
+    }
+
+    deinit {
+        if let privacyModeObserver {
+            notificationCenter.removeObserver(privacyModeObserver)
+        }
     }
 
     func load() -> Snapshot {
-        (try? fileStore.loadJSON(Snapshot.self))
-            ?? Snapshot(publishedDropKeys: [:], seenDropEventIDs: [:])
+        let empty = Snapshot(publishedDropKeys: [:], seenDropEventIDs: [:])
+        guard let fileURL = fileStore.fileURL else {
+            return empty
+        }
+        guard persistenceGate.canPersist else {
+            scrub()
+            return empty
+        }
+        AppSupportFileStore.drainPendingWrites()
+        return persistenceGate.withFileLock {
+            guard persistenceGate.canPersist else {
+                persistenceGate.bump()
+                try? FileManager.default.removeItem(at: fileURL)
+                return empty
+            }
+            guard FileManager.default.fileExists(atPath: fileURL.path),
+                  let data = try? Data(contentsOf: fileURL),
+                  let decoded = try? JSONDecoder().decode(Snapshot.self, from: data) else {
+                return empty
+            }
+            return decoded
+        }
     }
 
-    func save(_ snapshot: Snapshot) {
-        do {
-            try fileStore.saveJSON(
-                snapshot,
-                isEmpty: snapshot.publishedDropKeys.isEmpty && snapshot.seenDropEventIDs.isEmpty
-            )
-        } catch {
-            SecureLogger.error("Failed to persist bridge drop dedup record: \(error)", category: .courier)
+    func save(_ snapshot: Snapshot, synchronous: Bool = false) {
+        guard let fileURL = fileStore.fileURL else { return }
+        guard persistenceGate.canPersist else {
+            scrub()
+            return
+        }
+        let isEmpty = snapshot.publishedDropKeys.isEmpty && snapshot.seenDropEventIDs.isEmpty
+        let gate = persistenceGate
+        let expectedGeneration = gate.bump()
+        let store = fileStore
+        if isEmpty {
+            AppSupportFileStore.performOffMain {
+                gate.withFileLock {
+                    guard gate.matches(expectedGeneration) else { return }
+                    try? FileManager.default.removeItem(at: fileURL)
+                }
+            }
+            if synchronous {
+                AppSupportFileStore.drainPendingWrites()
+            }
+            return
+        }
+        AppSupportFileStore.performOffMain {
+            guard gate.canWrite(generation: expectedGeneration) else { return }
+            do {
+                let encoded = try JSONEncoder().encode(snapshot)
+                try gate.withFileLock {
+                    guard gate.canWrite(generation: expectedGeneration) else { return }
+                    try store.writeRaw(encoded)
+                }
+            } catch {
+                SecureLogger.error("Failed to persist bridge drop dedup record: \(error)", category: .courier)
+            }
+        }
+        if synchronous {
+            AppSupportFileStore.drainPendingWrites()
+        }
+    }
+
+    /// Removes any persisted dedup record and invalidates queued off-main writes.
+    func scrub() {
+        persistenceGate.bump()
+        guard let fileURL = fileStore.fileURL else { return }
+        AppSupportFileStore.drainPendingWrites()
+        persistenceGate.withFileLock {
+            try? FileManager.default.removeItem(at: fileURL)
         }
     }
 
     /// Panic wipe: forget which drops we published or handled.
     func wipe() {
-        fileStore.removeIgnoringErrors()
+        scrub()
     }
 }

@@ -25,10 +25,11 @@ enum PeopleSheetPresentationPolicy {
     static func shouldPresentPeopleSheet(
         isSplitLayout: Bool,
         showWalkieTalkieSheet: Bool,
+        isRootImagePreviewPresented: Bool = false,
         showSidebar: Bool,
         selectedPrivatePeerID: PeerID?
     ) -> Bool {
-        guard !isSplitLayout, !showWalkieTalkieSheet else { return false }
+        guard !isSplitLayout, !showWalkieTalkieSheet, !isRootImagePreviewPresented else { return false }
         return showSidebar || selectedPrivatePeerID != nil
     }
 
@@ -36,12 +37,14 @@ enum PeopleSheetPresentationPolicy {
         scenePhase: ScenePhase,
         isBluetoothAlertPresented: Bool,
         isVoiceAlertPresented: Bool,
+        isShareImportAlertPresented: Bool = false,
         isSplitLayout: Bool
     ) -> Bool {
         guard !isSplitLayout else { return false }
         return scenePhase == .active
             && !isBluetoothAlertPresented
             && !isVoiceAlertPresented
+            && !isShareImportAlertPresented
     }
 
     /// Clearing the contact-detail target when the people/DM sheet dismisses
@@ -51,6 +54,7 @@ enum PeopleSheetPresentationPolicy {
         scenePhase: ScenePhase,
         isBluetoothAlertPresented: Bool,
         isVoiceAlertPresented: Bool,
+        isShareImportAlertPresented: Bool = false,
         isSplitLayout: Bool,
         selectedPrivatePeerID: PeerID?
     ) -> Bool {
@@ -59,6 +63,7 @@ enum PeopleSheetPresentationPolicy {
             scenePhase: scenePhase,
             isBluetoothAlertPresented: isBluetoothAlertPresented,
             isVoiceAlertPresented: isVoiceAlertPresented,
+            isShareImportAlertPresented: isShareImportAlertPresented,
             isSplitLayout: isSplitLayout
         ) {
             return true

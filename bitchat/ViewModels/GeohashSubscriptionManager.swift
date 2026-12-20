@@ -1,5 +1,7 @@
 import BitFoundation
 import BitLogger
+import Combine
+import CryptoKit
 import Foundation
 import Tor
 
@@ -167,6 +169,8 @@ final class GeohashSubscriptionManager {
     /// transitions can drop the newly active geohash and restore the departed
     /// geohash without waiting for an external sampling trigger.
     private var desiredSamplingGeohashes = Set<String>()
+    private let dmRelayListPublisher = DMRelayListPublisher()
+    private var dmRelayListInputsObserver: AnyCancellable?
 
     init(
         context: any GeohashSubscriptionContext,
@@ -180,6 +184,20 @@ final class GeohashSubscriptionManager {
         self.dependencies = dependencies
     }
 
+    /// Drops all session geohash/sampling state and in-flight NIP-17 relay-list
+    /// publication state on panic wipe so dropped relay completions cannot leave
+    /// post-wipe publishing wedged or resurrect pre-wipe sampled geohashes.
+    @MainActor
+    func resetForPanic() {
+        dmRelayListInputsObserver?.cancel()
+        dmRelayListInputsObserver = nil
+        dmRelayListPublisher.resetForPanic()
+        gatewayNoticeGeohashes.removeAll()
+        replayingGeoSubscriptionID = nil
+        desiredSamplingGeohashes.removeAll()
+        presence.clearGeoSamplingEventDedup()
+    }
+
     @MainActor
     private func relayManager(for context: any GeohashSubscriptionContext) -> NostrRelayManager {
         context.nostrRelayManager ?? dependencies.defaultRelayManager()
@@ -188,10 +206,12 @@ final class GeohashSubscriptionManager {
     @MainActor
     func resubscribeCurrentGeohash() {
         guard let context else { return }
-        guard case .location(let channel) = context.activeChannel else { return }
+        guard case .location(let rawChannel) = context.activeChannel,
+              Geohash.isValidGeohash(rawChannel.geohash) else { return }
+        let channel = GeohashChannel(level: rawChannel.level, geohash: rawChannel.geohash.lowercased())
         let relayManager = relayManager(for: context)
         guard let oldSubID = context.geoSubscriptionID else {
-            switchLocationChannel(to: context.activeChannel)
+            switchLocationChannel(to: .location(channel))
             return
         }
 
@@ -206,22 +226,39 @@ final class GeohashSubscriptionManager {
         subscribeToActiveGeohash(channel, subscriptionID: freshSubID)
     }
 
-    /// Re-establishes the active geohash chat + DM subscriptions only when at
-    /// least one of them is not registered on the relay manager (e.g. the user
-    /// opened or teleported into a location channel while offline or before
-    /// `NetworkActivationService` opened the gate). Safe to call on initial
-    /// connection without tearing down an already-live subscription.
+    /// Re-establishes the active geohash chat + DM subscriptions only for
+    /// whichever half is currently unregistered on the relay manager, without
+    /// tearing down or rotating the already-live half.
     @MainActor
     func ensureCurrentGeohashSubscribed() {
         guard let context,
-              case .location = context.activeChannel else { return }
+              case .location(let rawChannel) = context.activeChannel,
+              Geohash.isValidGeohash(rawChannel.geohash) else { return }
+        let channel = GeohashChannel(level: rawChannel.level, geohash: rawChannel.geohash.lowercased())
         let relayManager = relayManager(for: context)
-        guard let subID = context.geoSubscriptionID,
-              let dmSubID = context.geoDmSubscriptionID,
-              relayManager.hasRegisteredSubscription(id: subID),
-              relayManager.hasRegisteredSubscription(id: dmSubID) else {
+        let hasChatSub = context.geoSubscriptionID.map { relayManager.hasRegisteredSubscription(id: $0) } ?? false
+        let hasDmSub = context.geoDmSubscriptionID.map { relayManager.hasRegisteredSubscription(id: $0) } ?? false
+        if hasChatSub && hasDmSub {
+            return
+        }
+        if !hasChatSub && !hasDmSub {
             resubscribeCurrentGeohash()
             return
+        }
+        if !hasChatSub {
+            if let oldSubID = context.geoSubscriptionID {
+                relayManager.unsubscribe(id: oldSubID)
+            }
+            let freshSubID = Self.makeOpaqueSubscriptionID(prefix: "geo")
+            context.setGeoChatSubscriptionID(freshSubID)
+            subscribeGeoChat(channel, subscriptionID: freshSubID)
+        }
+        if !hasDmSub {
+            if let oldDmSub = context.geoDmSubscriptionID {
+                relayManager.unsubscribe(id: oldDmSub)
+                context.setGeoDmSubscriptionID(nil)
+            }
+            subscribeGeoDM(channel)
         }
     }
 
@@ -237,8 +274,19 @@ final class GeohashSubscriptionManager {
     }
 
     @MainActor
-    func switchLocationChannel(to channel: ChannelID) {
+    func switchLocationChannel(to requestedChannel: ChannelID) {
         guard let context else { return }
+        let channel: ChannelID
+        switch requestedChannel {
+        case .mesh:
+            channel = .mesh
+        case .location(let raw):
+            if Geohash.isValidGeohash(raw.geohash) {
+                channel = .location(GeohashChannel(level: raw.level, geohash: raw.geohash.lowercased()))
+            } else {
+                channel = .mesh
+            }
+        }
         context.flushPublicMessagePipeline()
         context.activeChannel = channel
 
@@ -316,19 +364,25 @@ final class GeohashSubscriptionManager {
 
     @MainActor
     private func subscribeToActiveGeohash(_ channel: GeohashChannel, subscriptionID subID: String) {
+        subscribeGeoChat(channel, subscriptionID: subID)
+        subscribeGeoDM(channel)
+    }
+
+    @MainActor
+    private func subscribeGeoChat(_ channel: GeohashChannel, subscriptionID subID: String) {
         guard let context else { return }
         let relayManager = relayManager(for: context)
+        let expectedGeohash = channel.geohash.lowercased()
         context.startGeoParticipantRefreshTimer()
         let filter = NostrFilter.geohashEphemeral(
-            channel.geohash,
+            expectedGeohash,
             since: Date().addingTimeInterval(-TransportConfig.nostrGeohashInitialLookbackSeconds),
             limit: TransportConfig.nostrGeohashInitialLimit
         )
         let subRelays = dependencies.closestRelays(
-            channel.geohash,
+            expectedGeohash,
             TransportConfig.nostrGeoRelayCount
         )
-        let expectedGeohash = channel.geohash.lowercased()
         let geoIsolationContext = TorURLSession.IsolationContext.nostrGeo(expectedGeohash)
         replayingGeoSubscriptionID = subID
         relayManager.subscribe(
@@ -348,7 +402,7 @@ final class GeohashSubscriptionManager {
                     self.inbound.handleNostrEvent(event, isHistoryReplay: self.replayingGeoSubscriptionID == subID)
                     // Gateway downlink: rebroadcast verified, channel-matched relay
                     // events onto the mesh (no-op unless gateway mode is on).
-                    self.dependencies.rebroadcastRelayEvent(event, channel.geohash, true)
+                    self.dependencies.rebroadcastRelayEvent(event, expectedGeohash, true)
                 }
             },
             onEOSE: { [weak self] in
@@ -357,8 +411,15 @@ final class GeohashSubscriptionManager {
                 }
             }
         )
+    }
 
-        guard let identity = try? context.deriveNostrIdentity(forGeohash: channel.geohash) else { return }
+    @MainActor
+    private func subscribeGeoDM(_ channel: GeohashChannel) {
+        guard let context else { return }
+        let relayManager = relayManager(for: context)
+        let expectedGeohash = channel.geohash.lowercased()
+        let geoIsolationContext = TorURLSession.IsolationContext.nostrGeo(expectedGeohash)
+        guard let identity = try? context.deriveNostrIdentity(forGeohash: expectedGeohash) else { return }
         relayManager.recordDerivedGeohashIdentity(pubkeyHex: identity.publicKeyHex, geohash: expectedGeohash)
         // Opaque random ID + `.nostrGeo` stream isolation: never share a
         // WebSocket or Tor exit circuit between `geoPubkey` and `accountPubkey`.
@@ -376,7 +437,7 @@ final class GeohashSubscriptionManager {
                 self?.inbound.handleGiftWrap(
                     giftWrap,
                     id: identity,
-                    geohash: channel.geohash,
+                    geohash: expectedGeohash,
                     outerSignatureAlreadyVerified: true
                 )
             }
@@ -387,23 +448,25 @@ final class GeohashSubscriptionManager {
     func sendGeohash(context geoContext: ChatViewModel.GeoOutgoingContext) {
         guard let context else { return }
         let channel = geoContext.channel
+        guard Geohash.isValidGeohash(channel.geohash) else { return }
+        let canonicalGeohash = channel.geohash.lowercased()
         let event = geoContext.event
         let identity = geoContext.identity
 
         let targetRelays = dependencies.closestRelays(
-            channel.geohash,
+            canonicalGeohash,
             TransportConfig.nostrGeoRelayCount
         )
 
         let relayManager = relayManager(for: context)
-        relayManager.recordDerivedGeohashIdentity(pubkeyHex: identity.publicKeyHex, geohash: channel.geohash)
+        relayManager.recordDerivedGeohashIdentity(pubkeyHex: identity.publicKeyHex, geohash: canonicalGeohash)
         if targetRelays.isEmpty {
-            SecureLogger.warning("Geo: no geohash relays available for \(channel.geohash); not sending", category: .nostr)
+            SecureLogger.warning("Geo: no geohash relays available for \(canonicalGeohash); not sending", category: .nostr)
         } else {
             relayManager.sendEvent(
                 event,
                 to: targetRelays,
-                isolationContext: .nostrGeo(channel.geohash.lowercased())
+                isolationContext: .nostrGeo(canonicalGeohash)
             )
         }
 
@@ -413,15 +476,15 @@ final class GeohashSubscriptionManager {
         // signed event travels). Uplink is only ever attempted here, for a
         // freshly composed event, never for received carrier events (loop
         // rule 3 in GatewayService).
-        if dependencies.uplinkViaMesh(event, channel.geohash),
-           gatewayNoticeGeohashes.insert(channel.geohash).inserted {
+        if dependencies.uplinkViaMesh(event, canonicalGeohash),
+           gatewayNoticeGeohashes.insert(canonicalGeohash).inserted {
             context.addGeohashSystemMessage(
                 String(
                     localized: "system.gateway.sent_via_mesh",
                     defaultValue: "sent via mesh gateway",
                     comment: "System message when a geohash message was handed to a mesh internet gateway because no relay is reachable"
                 ),
-                geohash: channel.geohash
+                geohash: canonicalGeohash
             )
         }
 
@@ -432,7 +495,7 @@ final class GeohashSubscriptionManager {
             category: .nostr
         )
 
-        if geoContext.teleported && context.isGeohashOutsideRegionalChannels(channel.geohash) {
+        if geoContext.teleported && context.isGeohashOutsideRegionalChannels(canonicalGeohash) {
             let key = identity.publicKeyHex.lowercased()
             context.markGeoTeleported(key)
             SecureLogger.info(
@@ -458,8 +521,13 @@ final class GeohashSubscriptionManager {
             return
         }
 
-        desiredSamplingGeohashes = Set(geohashes.map { $0.lowercased() })
+        desiredSamplingGeohashes = Set(geohashes.filter(Geohash.isValidGeohash).map { $0.lowercased() })
         reconcileGeohashSampling()
+    }
+
+    @MainActor
+    func retryPendingSamplingSubscriptions() {
+        reconcileGeohashSamplingIfNeeded()
     }
 
     @MainActor
@@ -525,9 +593,9 @@ final class GeohashSubscriptionManager {
 
     @MainActor
     func subscribe(_ gh: String) {
-        guard let context else { return }
-        let relayManager = relayManager(for: context)
+        guard let context, Geohash.isValidGeohash(gh) else { return }
         let normalized = gh.lowercased()
+        let relayManager = relayManager(for: context)
         let subID = Self.makeOpaqueSubscriptionID(prefix: "sample")
         let filter = NostrFilter.geohashEphemeral(
             normalized,
@@ -594,6 +662,50 @@ final class GeohashSubscriptionManager {
                 self?.inbound.handleNostrMessage(event, outerSignatureAlreadyVerified: true)
             }
         }
+        observeDMRelayListInputs()
+        publishDMRelayListIfChanged()
+    }
+
+    /// NIP-17 senders skip a user with no kind-10050 list, so publish ours: the
+    /// relays our inbox reads. Runs at each subscription check (also when relays
+    /// connect) and when the privacy mode or the relay settings change. It sends
+    /// only a changed list, or one that no relay has accepted yet.
+    @MainActor
+    func publishDMRelayListIfChanged() {
+        guard let context, let identity = context.currentNostrIdentity() else { return }
+        let relayManager = relayManager(for: context)
+        guard relayManager.isNetworkActivationAllowed else { return }
+        let relays = relayManager.defaultRelays
+        dmRelayListPublisher.publishIfChanged(
+            identity: identity,
+            relays: relays,
+            mode: PrivacyModeSettings.mode,
+            send: { event, completion in
+                relayManager.sendEventImmediately(event, to: relays, isolationContext: .nostrDM, completion: completion)
+            },
+            isStillCurrent: { [weak self] in
+                PrivacyModeSettings.mode != .stealth
+                    && self?.context?.currentNostrIdentity()?.publicKeyHex == identity.publicKeyHex
+            }
+        )
+    }
+
+    /// Publishes the DM relay list again when the privacy mode or the relay
+    /// settings change, because the `chat-messages` subscription stays registered.
+    @MainActor
+    private func observeDMRelayListInputs() {
+        guard dmRelayListInputsObserver == nil else { return }
+        let center = NotificationCenter.default
+        dmRelayListInputsObserver = center.publisher(for: PrivacyModeSettings.didChangeNotification)
+            .merge(with: center.publisher(for: NostrRelaySettings.didChangeNotification))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                // A new main-actor task, so the relay manager applies the new relay
+                // settings before the list is built.
+                Task { @MainActor [weak self] in
+                    self?.publishDMRelayListIfChanged()
+                }
+            }
     }
 
     /// The account DM / group gift-wrap filter. Internal so tests can pin the window.
@@ -612,8 +724,18 @@ final class GeohashSubscriptionManager {
     func ensureNostrMessageHandlingSubscribed() {
         guard let context else { return }
         let relayManager = relayManager(for: context)
-        guard !relayManager.hasRegisteredSubscription(id: "chat-messages") else { return }
+        guard !relayManager.hasRegisteredSubscription(id: "chat-messages") else {
+            // Relays connected or activation came back: send a DM relay list
+            // that no relay has accepted yet.
+            publishDMRelayListIfChanged()
+            return
+        }
         setupNostrMessageHandling()
+    }
+
+    @MainActor
+    func resetDMRelayListPublisher() {
+        dmRelayListPublisher.reset()
     }
 
     /// Replaces the account DM / group gift-wrap subscription AND any active
@@ -668,5 +790,82 @@ final class GeohashSubscriptionManager {
                 }
             }
         }
+    }
+}
+
+/// Publishes this account's NIP-17 DM relay list (kind 10050). It stores a
+/// digest of the list only after a relay accepts it, so relays see the event
+/// again only when the identity or the relays change, not at each launch. A
+/// send that no relay accepts stores nothing, so the next call tries again.
+final class DMRelayListPublisher {
+    static let digestKey = "bitchat.nostr.dmRelayListDigest"
+
+    private let defaults: UserDefaults
+    /// The digest of the list being sent, so overlapping calls send it once.
+    private var digestInFlight: String?
+    private var resetGeneration: UInt64 = 0
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    @MainActor
+    func reset() {
+        resetGeneration &+= 1
+        digestInFlight = nil
+        defaults.removeObject(forKey: Self.digestKey)
+    }
+
+    @MainActor
+    func resetForPanic() {
+        reset()
+    }
+
+    /// `send` reports whether at least one relay accepted the event (NIP-01 `OK`).
+    /// `isStillCurrent` runs when the send ends: if the identity changed or Stealth
+    /// Mode came on in the meantime, the digest is not stored.
+    @MainActor
+    func publishIfChanged(
+        identity: NostrIdentity,
+        relays: [String],
+        mode: PrivacyMode,
+        send: (NostrEvent, @escaping (Bool) -> Void) -> Void,
+        isStillCurrent: @escaping () -> Bool
+    ) {
+        guard let update = Self.update(
+            identity: identity,
+            relays: relays,
+            mode: mode,
+            lastDigest: defaults.string(forKey: Self.digestKey)
+        ), update.digest != digestInFlight else { return }
+        let generation = resetGeneration
+        digestInFlight = update.digest
+        send(update.event) { [weak self] accepted in
+            guard let self else { return }
+            if self.resetGeneration == generation, self.digestInFlight == update.digest {
+                self.digestInFlight = nil
+            }
+            if accepted && self.resetGeneration == generation && isStillCurrent() {
+                self.defaults.set(update.digest, forKey: Self.digestKey)
+            }
+        }
+    }
+
+    /// The kind-10050 event to publish and a digest of what it lists, or nil in
+    /// Stealth Mode, with no relays, or when a relay already accepted this list.
+    static func update(
+        identity: NostrIdentity,
+        relays: [String],
+        mode: PrivacyMode,
+        lastDigest: String?
+    ) -> (event: NostrEvent, digest: String)? {
+        guard mode != .stealth, !relays.isEmpty else { return nil }
+        let listed = identity.publicKeyHex + "|" + relays.joined(separator: ",")
+        let digest = Data(SHA256.hash(data: Data(listed.utf8))).hexEncodedString()
+        guard digest != lastDigest,
+              let event = try? NostrProtocol.createDMRelayListEvent(relayURLs: relays, senderIdentity: identity) else {
+            return nil
+        }
+        return (event, digest)
     }
 }

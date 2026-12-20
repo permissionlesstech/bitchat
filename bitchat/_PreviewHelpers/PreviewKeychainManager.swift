@@ -54,6 +54,14 @@ final class PreviewKeychainManager: KeychainManagerProtocol, @unchecked Sendable
         return true
     }
 
+    func deleteIdentityKeys(withPrefix prefix: String) -> Bool {
+        guard installAccessAllowed() else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        storage = storage.filter { !$0.key.hasPrefix(prefix) }
+        return true
+    }
+
     func deleteAllKeychainData() -> Bool {
         lock.lock()
         defer { lock.unlock() }
