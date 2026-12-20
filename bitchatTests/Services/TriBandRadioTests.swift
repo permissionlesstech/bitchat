@@ -2363,8 +2363,19 @@ struct LoRaBridgeServiceTests {
         }
         #expect(backend.transmittedFrames.count == 6)
 
+        // Fill the queue with critical group packets so a later normal chat
+        // cannot evict one of them and is dropped without being marked seen.
         for i in 0..<24 {
-            #expect(bridge.enqueueForLoRaBridge(chat("queued-\(i)", timestamp: UInt64(1_765_000_000_100 + i))))
+            let queued = BitchatPacket(
+                type: MessageType.groupMessage.rawValue,
+                senderID: Data([1, 2, 3, 4, 5, 6, 7, 8]),
+                recipientID: nil,
+                timestamp: UInt64(1_765_000_000_100 + i),
+                payload: Data("queued-\(i)".utf8),
+                signature: nil,
+                ttl: 7
+            )
+            #expect(bridge.enqueueForLoRaBridge(queued))
         }
         #expect(bridge.pendingOutboundCount == 24)
 
