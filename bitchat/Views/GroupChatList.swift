@@ -38,7 +38,7 @@ struct GroupChatList: View {
                     count: filteredGroups.count
                 )
 
-                ThemedCard(padding: 0, spacing: 0) {
+                ThemedLazyCard {
                     ForEach(filteredGroups) { group in
                         Button {
                             onTapGroup(group.peerID)

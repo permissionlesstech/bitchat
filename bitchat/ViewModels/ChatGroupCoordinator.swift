@@ -21,16 +21,19 @@ final class ChatGroupCoordinator {
     private let now: () -> Date
     private let scheduleRetry: RetryScheduler
     private let keyDelivery: GroupKeyDelivery
+    private let crewRadarStore: CrewRadarStore
     private var wipeGeneration: UInt64 = 0
 
     private lazy var messages = GroupMessageDelivery(
         context: context,
         scheduleRetry: scheduleRetry,
+        crewRadarStore: crewRadarStore,
         requestFlush: { [weak self] now in self?.flushPendingNostrDeliveries(now: now) }
     )
     private lazy var inbox = GroupMessageInbox(
         context: context,
         now: now,
+        crewRadarStore: crewRadarStore,
         onRouteLearned: { [weak self] in self?.flushPendingNostrDeliveries() }
     )
 
@@ -43,12 +46,14 @@ final class ChatGroupCoordinator {
                 guard !Task.isCancelled else { return }
                 action()
             }
-        }
+        },
+        crewRadarStore: CrewRadarStore? = nil
     ) {
         self.context = context
         self.now = now
         self.scheduleRetry = scheduleRetry
         self.keyDelivery = GroupKeyDelivery(context: context, now: now, scheduleRetry: scheduleRetry)
+        self.crewRadarStore = crewRadarStore ?? .shared
     }
 
     func didDisconnectNostrRelay() {
@@ -431,6 +436,7 @@ final class ChatGroupCoordinator {
         closeChatAlways: Bool = false
     ) {
         guard let context else { return }
+        context.cancelOutgoingMediaSends(forPeerID: group.peerID)
         // Close the chat window first so any confirmation message doesn't
         // resurrect the conversation we're about to remove.
         if closeChatAlways || context.selectedPrivateChatPeer == group.peerID {
@@ -445,7 +451,7 @@ final class ChatGroupCoordinator {
         }
         keyDelivery.removeGroup(group.groupID)
         inbox.removeGroup(group.groupID)
-        CrewRadarStore.shared.removeGroup(group.groupID)
+        crewRadarStore.removeGroup(group.groupID)
         PTTSettings.clearChatAutoListenPolicies(forKeys: [group.peerID.id])
     }
 
@@ -655,8 +661,10 @@ private extension ChatGroupCoordinator {
             // so an older epoch here is a stale (or misbehaving) creator
             // device. That includes a stale removal, which must not undo a
             // later re-invite.
-            guard state.epoch >= existing.epoch else {
-                SecureLogger.warning("Dropping stale group state (epoch \(state.epoch) < \(existing.epoch))", category: .security)
+            guard state.epoch >= existing.epoch,
+                  state.epoch <= BitchatGroup.maxEpoch,
+                  state.epoch - existing.epoch <= BitchatGroup.maxEpochStep else {
+                SecureLogger.warning("Dropping out-of-range group state (epoch \(state.epoch), current \(existing.epoch))", category: .security)
                 return
             }
             // Concurrent co-admin rotations at the same epoch generate distinct
@@ -698,7 +706,12 @@ private extension ChatGroupCoordinator {
             preserving: existing?.members ?? [],
             forGroupID: state.groupID
         )
-        guard context.groupStore.upsert(sanitizedGroup, key: state.key) else {
+        let isUnsolicitedInvite = isNewMembership && senderFingerprint != myFingerprint
+        guard context.groupStore.upsert(
+            sanitizedGroup,
+            key: state.key,
+            isUnsolicitedInvite: isUnsolicitedInvite
+        ) else {
             SecureLogger.error("Failed to store group state for \(trimmedName)", category: .session)
             return
         }
@@ -712,7 +725,16 @@ private extension ChatGroupCoordinator {
         } else {
             keyDelivery.clearPendingKeyDelivery(groupID: state.groupID, fingerprint: senderFingerprint)
         }
-        inbox.resetKeySyncCooldown(forGroupID: state.groupID)
+        // Allow new key-sync requests only when this state changed the key. A
+        // state that changes nothing, such as an admin's answer to our own
+        // request, keeps the cooldown. Otherwise repeated envelopes with a
+        // higher epoch restart the requests on every answer.
+        let changedKey = isNewMembership
+            || replacedConcurrentKey
+            || state.epoch > (existing?.epoch ?? 0)
+        if changedKey {
+            inbox.resetKeySyncCooldown(forGroupID: state.groupID)
+        }
 
         if isNewMembership {
             let inviter = state.members.first { $0.fingerprint == state.creatorFingerprint }?.nickname

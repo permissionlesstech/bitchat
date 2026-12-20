@@ -98,6 +98,10 @@ final class MockRelaySessionFactory: NostrRelaySessionProtocol, @unchecked Senda
         lock.withLock { _requestedURLs }
     }
 
+    func clearRequestedURLs() {
+        lock.withLock { _requestedURLs.removeAll() }
+    }
+
     var connectionsByURL: [String: [MockRelayConnection]] {
         lock.withLock { _connectionsByURL }
     }
@@ -184,11 +188,11 @@ final class MockRelayConnection: NostrRelayConnectionProtocol, @unchecked Sendab
         }
     }
 
-    func flushDeferredSendCompletions() {
+    func flushDeferredSendCompletions(errorOverride: Error? = nil) {
         let (pending, error): ([@Sendable (Error?) -> Void], Error?) = lock.withLock {
             let copy = deferredSendCompletions
             deferredSendCompletions = []
-            return (copy, sendError)
+            return (copy, errorOverride ?? sendError)
         }
         pending.forEach { $0(error) }
     }

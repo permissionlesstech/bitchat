@@ -162,6 +162,7 @@ final class HomeFeedManager: ObservableObject {
     private nonisolated(unsafe) var expiryPruneTimer: Timer?
     private var isActive = false
     private var rebuildScheduled = false
+    private nonisolated(unsafe) var rebuildTask: Task<Void, Never>?
     private var requestedProfilePubkeys = Set<String>()
 
     init(dependencies: HomeFeedDependencies = .live) {
@@ -181,6 +182,7 @@ final class HomeFeedManager: ObservableObject {
     }
 
     deinit {
+        rebuildTask?.cancel()
         expiryPruneTimer?.invalidate()
         var subIDs = Array(geoFollowingSubscriptionIDs.values)
         if let sub = followingSubscriptionID {
@@ -290,6 +292,8 @@ final class HomeFeedManager: ObservableObject {
     func deactivate() {
         isActive = false
         rebuildScheduled = false
+        rebuildTask?.cancel()
+        rebuildTask = nil
         stopExpiryPruneTimer()
         releaseAllPlaceManagers()
         closeFollowingSubscription()
@@ -740,7 +744,11 @@ final class HomeFeedManager: ObservableObject {
                 let liveNoteIDs = Set(followingNotes.map(\.id))
                 let orphans = followingRepliesByRootID.keys.filter { !liveNoteIDs.contains($0) }
                 for key in orphans.prefix(max(1, followingRepliesByRootID.count / 4)) {
-                    followingRepliesByRootID.removeValue(forKey: key)
+                    if let evictedReplies = followingRepliesByRootID.removeValue(forKey: key) {
+                        for evicted in evictedReplies {
+                            followingNoteIDs.remove(evicted.id)
+                        }
+                    }
                 }
             }
             var thread = followingRepliesByRootID[rootID] ?? []
@@ -756,7 +764,11 @@ final class HomeFeedManager: ObservableObject {
             }
             thread.insert(note, at: low)
             if thread.count > Self.maxFollowingRepliesPerThread {
-                thread = Array(thread.suffix(Self.maxFollowingRepliesPerThread))
+                let overflow = thread.count - Self.maxFollowingRepliesPerThread
+                for evicted in thread.prefix(overflow) {
+                    followingNoteIDs.remove(evicted.id)
+                }
+                thread.removeFirst(overflow)
             }
             followingRepliesByRootID[rootID] = thread
         } else {
@@ -772,7 +784,11 @@ final class HomeFeedManager: ObservableObject {
             }
             followingNotes.insert(note, at: low)
             if followingNotes.count > Self.maxFollowingNotesInMemory {
-                followingNotes.removeLast(followingNotes.count - Self.maxFollowingNotesInMemory)
+                let overflow = followingNotes.count - Self.maxFollowingNotesInMemory
+                for evicted in followingNotes.suffix(overflow) {
+                    followingNoteIDs.remove(evicted.id)
+                }
+                followingNotes.removeLast(overflow)
             }
         }
         if note.expiresAt != nil {
@@ -788,12 +804,15 @@ final class HomeFeedManager: ObservableObject {
         }
         guard !rebuildScheduled else { return }
         rebuildScheduled = true
-        DispatchQueue.main.async { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, self.rebuildScheduled else { return }
-                self.rebuildScheduled = false
-                self.rebuildItems()
-            }
+        rebuildTask?.cancel()
+        // Coalesce bursty relay backfill across up to 12 saved-place managers +
+        // following stream into a single merge/sort pass per 80 ms window.
+        rebuildTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled, let self, self.rebuildScheduled else { return }
+            self.rebuildScheduled = false
+            self.rebuildTask = nil
+            self.rebuildItems()
         }
     }
 
@@ -849,6 +868,9 @@ final class HomeFeedManager: ObservableObject {
     }
 
     private func rebuildItems() {
+        rebuildScheduled = false
+        rebuildTask?.cancel()
+        rebuildTask = nil
         let now = dependencies.now()
         // Drop any expired following entries before merging so an expired
         // saved-place post cannot be resurrected from the Following cache.

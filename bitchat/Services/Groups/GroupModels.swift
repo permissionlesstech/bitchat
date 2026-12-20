@@ -46,6 +46,10 @@ struct GroupMember: Codable, Equatable {
 struct BitchatGroup: Codable, Equatable {
     static let maxMembers = 64
     static let maxGroups = 64
+    static let maxUnsolicitedGroupsPerCreator = 2
+    static let maxTotalUnsolicitedGroups = 8
+    static let maxEpoch: UInt32 = UInt32.max - 1
+    static let maxEpochStep: UInt32 = 1_024
     static let maxNameLength = 40
     static let maxNameUTF8Bytes = 160
     static let groupIDLength = 16
@@ -64,7 +68,9 @@ struct BitchatGroup: Codable, Equatable {
     /// Fingerprints authorized to rotate keys, invite/remove members, and manage
     /// co-admins. The founder (`creatorFingerprint`) always retains admin authority
     /// alongside any promoted co-admins listed here.
-    var adminFingerprints: [String]
+    var adminFingerprints: [String] {
+        didSet { adminFingerprints = Self.normalizedAdmins(adminFingerprints, creator: creatorFingerprint) }
+    }
     /// Enables Offline Crew Mode affordances (encrypted location radar & check-ins).
     var crewModeEnabled: Bool
 
@@ -82,14 +88,14 @@ struct BitchatGroup: Codable, Equatable {
         self.epoch = epoch
         self.members = members
         self.creatorFingerprint = creatorFingerprint
-        var resolvedAdmins = adminFingerprints ?? [creatorFingerprint]
-        if resolvedAdmins.isEmpty {
-            resolvedAdmins = [creatorFingerprint]
-        }
-        // Deduplicate preserving order
-        var seen = Set<String>()
-        self.adminFingerprints = resolvedAdmins.filter { seen.insert($0).inserted }
+        self.adminFingerprints = Self.normalizedAdmins(adminFingerprints ?? [], creator: creatorFingerprint)
         self.crewModeEnabled = crewModeEnabled
+    }
+
+    private static func normalizedAdmins(_ admins: [String], creator: String) -> [String] {
+        var seen = Set<String>()
+        let unique = admins.filter { seen.insert($0).inserted }
+        return seen.contains(creator) ? unique : [creator] + unique
     }
 
     private enum CodingKeys: String, CodingKey {
