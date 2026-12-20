@@ -300,8 +300,8 @@ struct MessageRouterTests {
         #expect(transport.sentPrivateMessages.allSatisfy { $0.peerID == securePeer })
     }
 
-    @Test @MainActor
-    func authenticationRetry_doesNotDuplicateMessageRequeuedByBLEForHandshake() async {
+    @Test(arguments: [true, false]) @MainActor
+    func authenticationRetry_doesNotDuplicateMessageRequeuedByBLEForHandshake(stillConnected: Bool) async {
         let peerID = PeerID(str: "0000000000000021")
         let transport = MockTransport()
         transport.connectedPeers.insert(peerID)
@@ -313,11 +313,17 @@ struct MessageRouterTests {
 
         // The session disappears before a normal outbox flush. That send is
         // now owned by BLE's pending-handshake queue, so it clears the
-        // router's secure-auth retry marker.
+        // router's secure-auth retry marker. It may still be reachable
+        // through a mesh hop even when the direct link has dropped.
         transport.securePeers = []
+        if !stillConnected {
+            transport.connectedPeers.remove(peerID)
+            transport.reachablePeers.insert(peerID)
+        }
         router.flushOutbox(for: peerID)
         #expect(transport.sentPrivateMessages.count == 2)
 
+        transport.connectedPeers.insert(peerID)
         transport.securePeers = [peerID]
         router.retrySecurePrivateMessagesAfterAuthentication(for: [peerID])
         #expect(transport.sentPrivateMessages.count == 2)
@@ -455,6 +461,32 @@ struct MessageRouterTests {
         transport.reachablePeers.insert(peerID)
         router.flushOutbox(for: peerID)
         #expect(transport.sentPrivateMessages.map(\.messageID) == ["m11-fresh"])
+    }
+
+    @Test @MainActor
+    func cleanupExpiredMessages_preservesRetryStartedByDropCallback() {
+        let peer = PeerID(str: "000000000000000b")
+        let transport = MockTransport()
+        let clock = MutableTestClock()
+        let router = MessageRouter(transports: [transport], now: { clock.now })
+        for id in ["first", "second"] {
+            router.sendPrivate("Old", to: peer, recipientNickname: "Peer", messageID: id)
+        }
+        clock.now = clock.now.addingTimeInterval(PrivateMessageRetention.lifetime + 1)
+        transport.connectedPeers = [peer]
+        transport.securePeers = [peer]
+        var dropped: [String] = []
+        router.onMessageDropped = { [weak router] id, recipient in
+            dropped.append(id)
+            if id == "first" {
+                router?.sendPrivate("Retry", to: recipient, recipientNickname: "Peer", messageID: "second")
+            }
+        }
+
+        router.cleanupExpiredMessages()
+        #expect(dropped == ["first"])
+        router.retrySecurePrivateMessagesAfterAuthentication(for: [peer])
+        #expect(transport.sentPrivateMessages.map(\.messageID) == ["second", "second"])
     }
 
     @Test @MainActor
@@ -898,6 +930,80 @@ struct MessageRouterTests {
         completions.forEach { $0(true) }
         #expect(Set(sentPeers) == [firstRecipient, secondRecipient])
         #expect(carriedPeers.isEmpty)
+    }
+
+    @Test("Disabling isNostrDeliveryAllowed blocks bridgeCourierDeposit while permitting physical BLE couriers, then deposits once Nostr reopens")
+    @MainActor
+    func bridgeCourierDepositRespectsIsNostrDeliveryAllowed() async throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let recipientKey = Data(repeating: 0xD1, count: 32)
+        let recipientID = PeerID(hexData: recipientKey)
+        let courierKey = Data(repeating: 0xD2, count: 32)
+        let courierID = PeerID(publicKey: courierKey)
+        let relaySubject = CurrentValueSubject<Bool, Never>(true)
+
+        let relationship = FavoritesPersistenceService.FavoriteRelationship(
+            peerNoisePublicKey: recipientKey,
+            peerNostrPublicKey: recipient.npub,
+            peerNickname: "Alice",
+            isFavorite: true,
+            theyFavoritedUs: true,
+            favoritedAt: Date(),
+            lastUpdated: Date()
+        )
+
+        let nostr = NostrTransport(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [recipientKey: relationship] },
+                favoriteStatusForNoiseKey: { key in key == recipientKey ? relationship : nil },
+                favoriteStatusForPeerID: { id in
+                    (id == recipientID || id == recipientID.toShort()) ? relationship : nil
+                },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { _, completion in completion(false) },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { relaySubject.eraseToAnyPublisher() }
+            )
+        )
+        #expect(await TestHelpers.waitUntil({ nostr.hasConnectedDMRelay }, timeout: TestConstants.settleTimeout))
+
+        let ble = MockTransport()
+        ble.connectedPeers.insert(courierID)
+        ble.updatePeerSnapshots([
+            Self.snapshot(courierID, key: courierKey, verified: true)
+        ])
+
+        let router = MessageRouter(
+            transports: [ble, nostr],
+            courierDirectory: Self.directory(recipient: recipientID, recipientKey: recipientKey)
+        )
+        var bridgeDeposits = 0
+        router.bridgeCourierDeposit = { _, _, _, completion in
+            bridgeDeposits += 1
+            completion(true)
+        }
+        var allowNostr = false
+        router.isNostrDeliveryAllowed = { allowNostr }
+
+        // While Nostr delivery is disallowed, sendPrivate and retryBridgeCourierDeposits
+        // must never publish internet bridge courier drops, while physical BLE couriers remain active.
+        router.sendPrivate("offline mesh courier only", to: recipientID, recipientNickname: "Alice", messageID: "gated-bridge-1")
+        router.retryBridgeCourierDeposits()
+        #expect(bridgeDeposits == 0)
+        #expect(ble.sentCourierMessages.count == 1)
+
+        // When Nostr policy reopens while direct DM relays are temporarily offline, bridge deposit proceeds.
+        relaySubject.send(false)
+        #expect(await TestHelpers.waitUntil({ !nostr.hasConnectedDMRelay }, timeout: TestConstants.settleTimeout))
+        allowNostr = true
+        router.retryBridgeCourierDeposits()
+        #expect(bridgeDeposits == 1)
     }
 
     // MARK: - Outbox persistence
