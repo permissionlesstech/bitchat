@@ -52,16 +52,25 @@ extension ChatViewModel {
         // Invalidate detached media preparation, in-flight geohash PoW mining,
         // uncommitted public timeline batches, and close live capture file
         // handles before clearing state or removing the media directory.
+        commandProcessor.resetForPanic()
         outgoingCoordinator.resetForPanic()
         publicMessagePipeline.reset()
         mediaTransferCoordinator.resetForPanic()
         liveVoiceCoordinator.resetForPanic()
+        lifecycleCoordinator.resetForPanic()
         privateChatClearGeneration &+= 1
+        cachedMyFriendInvite = nil
         queuedPrivateChatClears.removeAll(keepingCapacity: false)
         privateChatClearInFlight = false
 
+        // Fence the Notification Service Extension before emptying Notification
+        // Center. Clearing the bridge deletes its shared key and advances its
+        // generation, so a push decrypted from here on cannot commit or show a
+        // preview. The full push wipe below clears the bridge again.
+        panicNotificationOperations.fenceExtension()
+
         // Remove delivered and pending local notifications from Notification Center.
-        NotificationService.shared.clearAllNotificationsForPanic()
+        panicNotificationOperations.clear()
 
         // Deny and release any clear-media confirmations before identities,
         // message state, and local files are wiped.
@@ -89,6 +98,7 @@ extension ChatViewModel {
         // Clear UserDefaults identity data
         userDefaults.removeObject(forKey: "bitchat.noiseIdentityKey")
         userDefaults.removeObject(forKey: "bitchat.messageRetentionKey")
+        userDefaults.removeObject(forKey: DMRelayListPublisher.digestKey)
         PostExpiry.clearPersisted(in: userDefaults)
 
         // Wipe persisted location state (selected channel, teleport set,
@@ -143,7 +153,7 @@ extension ChatViewModel {
         // legacy persisted activity keys
         GeohashChatActivityTracker.shared.clear()
         UserDefaults.standard.removeObject(forKey: "chat.bitchat.storeAndForwardMetrics")
-        ChatViewModelBootstrapper.deleteRetiredMeshSightingsData(from: .standard)
+        ChatViewModelBootstrapper.deleteRetiredUserDefaults(from: .standard)
         MeshEchoSettings.reset()
         NotificationPrivacySettings.reset()
         // The spam filter keeps recent message text and sender keys for its repeat checks
@@ -155,7 +165,6 @@ extension ChatViewModel {
         // Live voice streams before release and plays strangers out loud, so a
         // wiped device comes back with it off, like a fresh install.
         PTTSettings.reset()
-        NearbyNotesCounter.shared.resetForPanic()
         HomeFeedManager.shared.resetForPanic()
         LocationNotesPool.shared.resetForPanic()
         LocationNotesDependencies.clearCachedIdentitiesForPanic()
@@ -171,6 +180,7 @@ extension ChatViewModel {
         CashuWalletStore.shared.wipe()
         NostrPeerInteropStore.shared.resetForPanic()
         CrewRadarStore.shared.wipe()
+        TriBandRadioCoordinator.shared.resetForPanic()
         LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
         DeviceLinkingService.shared.resetForPanic()
         // Wipe all local push state & OS APNs registration synchronously now;
@@ -243,6 +253,7 @@ extension ChatViewModel {
         // decrypt spawned just before the wipe still holds a pre-wipe key and
         // ciphertext; bump the pipeline's wipe generation so its result is
         // dropped at the main-actor delivery hop instead of landing here.
+        nostrCoordinator.subscriptions.resetForPanic()
         nostrCoordinator.inbound.invalidateInFlightDecrypts()
         nostrRelayManager = nil
         geohashNostrTransportStorage = nil
@@ -295,6 +306,10 @@ extension ChatViewModel {
             )
         }
         setPanicRecoveryBlocked(!panicCompleted)
+
+        // Sweep Notification Center once more. An extension run that committed
+        // just before the fence can deliver its banner after the first sweep.
+        panicNotificationOperations.clear()
 
         // BCH-01-013: Clear iOS app switcher snapshots. Keep tests away from
         // the host user's real cache tree just as the default media wipe does.

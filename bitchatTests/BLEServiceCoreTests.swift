@@ -238,6 +238,65 @@ struct BLEServiceCoreTests {
     }
 
     @Test
+    func oldSignedLeaveMarkedRSRDoesNotEvictSessionOrPassIngress() async throws {
+        // Follow-up to #2105: `isRSR` is excluded from Ed25519 signing, and gossip sync
+        // never stores or serves LEAVE packets. A connected sync neighbor must
+        // not be able to attach `isRSR = true` to an old captured LEAVE to tear
+        // down an active Noise session or retire authenticated links.
+        let scheduler = BLEEngineManualScheduler()
+        let ble = makeService(engineScheduler: scheduler)
+        let alice = makeNoiseService()
+        let alicePeerID = PeerID(publicKey: alice.getStaticPublicKeyData())
+        let responderPeerID = PeerID(str: "9988776655443322")
+
+        let message1 = try ble._test_noiseInitiateHandshake(with: alicePeerID)
+        let message2 = try #require(
+            try alice.processHandshakeMessage(from: ble.myPeerID, message: message1)
+        )
+        let message3 = try #require(
+            try ble._test_noiseProcessHandshakeMessage(from: alicePeerID, message: message2)
+        )
+        _ = try alice.processHandshakeMessage(from: ble.myPeerID, message: message3)
+        #expect(ble.canDeliverSecurely(to: alicePeerID))
+
+        let aliceLink = "central-alice-live"
+        ble._test_bindCentral(aliceLink, to: alicePeerID)
+        ble._test_markNoiseAuthenticatedCentral(aliceLink, to: alicePeerID)
+
+        let responderLink = "central-sync-responder"
+        ble._test_bindCentral(responderLink, to: responderPeerID)
+        ble.requestSyncManager.registerRequest(to: responderPeerID)
+
+        let oldLeave = BitchatPacket(
+            type: MessageType.leave.rawValue,
+            senderID: alicePeerID.routingData ?? Data(),
+            recipientID: nil,
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000) - 3_600_000,
+            payload: Data("old-leave".utf8),
+            signature: nil,
+            ttl: TransportConfig.messageTTLDefault
+        )
+        var rsrLeave = try #require(alice.signPacket(oldLeave))
+        rsrLeave.ttl = 0
+        rsrLeave.isRSR = true
+
+        // 1. Full ingress path over a solicited bound sync neighbor's link.
+        ble._test_ingestFrame(rsrLeave, link: .central(responderLink))
+        // 2. Direct handler defense-in-depth path.
+        ble._test_handlePacket(
+            rsrLeave,
+            fromPeerID: alicePeerID,
+            signingPublicKey: alice.getSigningPublicKeyData()
+        )
+        await ble._test_drainAllPipelines()
+        scheduler.advance(by: 1)
+
+        #expect(ble.canDeliverSecurely(to: alicePeerID))
+        #expect(ble._test_isNoiseAuthenticatedCentral(aliceLink, for: alicePeerID))
+        #expect(ble.currentPeerSnapshots().contains { $0.peerID == alicePeerID })
+    }
+
+    @Test
     func ingressAllowsRelayedSenderOnBoundLink() async throws {
         let ble = makeService()
         let boundPeer = PeerID(str: "1122334455667788")
@@ -1548,36 +1607,70 @@ struct BLEServiceCoreTests {
     }
 
     /// Pings are unsigned, so their claimed sender is attacker-controlled.
-    /// The pong budget must be keyed on the ingress link (the directly
-    /// connected peer that delivered the packet): rotating forged sender IDs
-    /// over one link exhausts one budget instead of resetting it, so a single
-    /// malicious link cannot turn /ping into an amplification primitive.
+    /// Even on an unbound BLE link (where no verified announce has bound a
+    /// `PeerID` yet), rotating forged outer/inner sender IDs across single-frame
+    /// and 1-chunk fragmented pings must share one physical `BLEIngressLinkID`
+    /// budget and must never consume an honest bound neighbor's budget.
     @Test
     func meshPingResponseBudget_isPerIngressLinkNotClaimedSender() async throws {
         let ble = makeService()
         let outbound = OutboundPacketTap()
         ble._test_onOutboundPacket = outbound.record
 
-        let link = PeerID(str: "1122334455667788")
+        let unboundLink = "central-unbound-attacker"
+        let bobLink = "central-bound-bob"
+        let bobPeerID = PeerID(str: "1122334455667788")
+        let victimTarget = PeerID(str: "99aabbccddeeff00")
+        ble._test_bindCentral(bobLink, to: bobPeerID)
+
         let budget = TransportConfig.meshPingInboundMaxPerLink
         let myRecipientData = try #require(Data(hexString: ble.myPeerID.id))
+        let victimData = try #require(Data(hexString: victimTarget.id))
+        let bobData = try #require(Data(hexString: bobPeerID.id))
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
 
-        for i in 0..<(budget * 2) {
-            // A fresh forged sender for every ping, all arriving on one link.
-            let forgedSender = PeerID(str: String(format: "%016x", 0xA0_0000 + i))
+        func makePing(senderData: Data, nonceByte: UInt8) throws -> BitchatPacket {
             var nonce = Data(repeating: 0, count: MeshPingPayload.nonceLength)
-            nonce[0] = UInt8(i)
+            nonce[0] = nonceByte
             let payload = try #require(MeshPingPayload(nonce: nonce, originTTL: 7))
-            let packet = BitchatPacket(
+            return BitchatPacket(
                 type: MessageType.ping.rawValue,
-                senderID: Data(hexString: forgedSender.id) ?? Data(),
+                senderID: senderData,
                 recipientID: myRecipientData,
-                timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+                timestamp: nowMs,
                 payload: payload.encode(),
                 signature: nil,
                 ttl: 7
             )
-            ble._test_handlePacket(packet, fromPeerID: link, preseedPeer: false)
+        }
+
+        // 1. Single-frame pings on an unbound link rotating forged senderIDs
+        //    (including spoofing Bob's PeerID) and fragmented pings rotating
+        //    outer.senderID while focusing inner.senderID on `victimTarget`
+        //    must all share `unboundLink`'s single per-link budget.
+        for i in 0..<budget {
+            let spoofedOuter = i == 0
+                ? bobData
+                : (try #require(Data(hexString: String(format: "%016x", 0xA0_0000 + i))))
+            let directPing = try makePing(senderData: spoofedOuter, nonceByte: UInt8(i))
+            ble._test_ingestFrame(directPing, link: .central(unboundLink))
+
+            let innerPing = try makePing(senderData: victimData, nonceByte: UInt8(0x40 + i))
+            let innerBytes = try #require(innerPing.toBinaryData(padding: false))
+            var fragPayload = Data([0x77, 0, 0, 0, 0, 0, 0, UInt8(i)])
+            fragPayload.append(contentsOf: [0, 0, 0, 1, MessageType.ping.rawValue])
+            fragPayload.append(innerBytes)
+            let outerSender = try #require(Data(hexString: String(format: "%016x", 0xB0_0000 + i)))
+            let fragment = BitchatPacket(
+                type: MessageType.fragment.rawValue,
+                senderID: outerSender,
+                recipientID: myRecipientData,
+                timestamp: nowMs,
+                payload: fragPayload,
+                signature: nil,
+                ttl: 0
+            )
+            ble._test_ingestFrame(fragment, link: .central(unboundLink))
         }
 
         let reachedBudget = await TestHelpers.waitUntil(
@@ -1585,10 +1678,22 @@ struct BLEServiceCoreTests {
             timeout: TestConstants.settleTimeout
         )
         #expect(reachedBudget)
-        // Drain all BLE/message queues to confirm the rotated sender IDs never
-        // bought a sixth response.
         await ble._test_drainAllPipelines()
         #expect(outbound.count(ofType: .pong) == budget)
+
+        // 2. Spoofing Bob's PeerID on `unboundLink` must not have consumed Bob's
+        //    own physical link budget.
+        for i in 0..<budget {
+            let bobPing = try makePing(senderData: bobData, nonceByte: UInt8(0x80 + i))
+            ble._test_ingestFrame(bobPing, link: .central(bobLink))
+        }
+        let bobReachedBudget = await TestHelpers.waitUntil(
+            { outbound.count(ofType: .pong) >= budget * 2 },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(bobReachedBudget)
+        await ble._test_drainAllPipelines()
+        #expect(outbound.count(ofType: .pong) == budget * 2)
     }
 }
 

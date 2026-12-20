@@ -403,13 +403,56 @@ final class SystemSharedContentKeyStore: SharedContentKeyStore, @unchecked Senda
     }
 
     private static func resolvedAccessGroup(mainBundleID: String) -> String? {
-        if let prefix = (Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String)?
+        let prefix: String? = {
+            if let raw = (Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !raw.isEmpty,
+               !raw.contains("$(") {
+                return raw.hasSuffix(".") ? raw : "\(raw)."
+            }
+            if let team = (Bundle.main.object(forInfoDictionaryKey: "DevelopmentTeamID") as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !team.isEmpty,
+               !team.contains("$("),
+               team.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
+                return "\(team)."
+            }
+            return nil
+        }()
+        guard let prefix else { return nil }
+        if let rawGroup = (Bundle.main.object(forInfoDictionaryKey: "ShareKeychainGroup") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
-           !prefix.isEmpty,
-           !prefix.contains("$(") {
-            return "\(prefix)\(mainBundleID).push"
+           !rawGroup.isEmpty,
+           !rawGroup.contains("$(") {
+            return "\(prefix)\(rawGroup)"
         }
-        return nil
+        return "\(prefix)\(mainBundleID).share"
+    }
+
+    private static func legacyPushAccessGroup(mainBundleID: String) -> String? {
+        guard let prefix: String = {
+            if let raw = (Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !raw.isEmpty,
+               !raw.contains("$(") {
+                return raw.hasSuffix(".") ? raw : "\(raw)."
+            }
+            if let team = (Bundle.main.object(forInfoDictionaryKey: "DevelopmentTeamID") as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !team.isEmpty,
+               !team.contains("$("),
+               team.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
+                return "\(team)."
+            }
+            return nil
+        }() else { return nil }
+        if let rawGroup = (Bundle.main.object(forInfoDictionaryKey: "PushKeychainGroup") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawGroup.isEmpty,
+           !rawGroup.contains("$(") {
+            return "\(prefix)\(rawGroup)"
+        }
+        return "\(prefix)\(mainBundleID).push"
     }
 
     func loadKey() -> SymmetricKey? {
@@ -507,6 +550,11 @@ final class SystemSharedContentKeyStore: SharedContentKeyStore, @unchecked Senda
             ]
             if let group = Self.resolvedAccessGroup(mainBundleID: bundleID) {
                 query[kSecAttrAccessGroup as String] = group
+                _ = SecItemDelete(query as CFDictionary)
+                query.removeValue(forKey: kSecAttrAccessGroup as String)
+            }
+            if let legacyGroup = Self.legacyPushAccessGroup(mainBundleID: bundleID) {
+                query[kSecAttrAccessGroup as String] = legacyGroup
                 _ = SecItemDelete(query as CFDictionary)
                 query.removeValue(forKey: kSecAttrAccessGroup as String)
             }

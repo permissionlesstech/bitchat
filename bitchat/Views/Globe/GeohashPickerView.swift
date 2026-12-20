@@ -108,15 +108,29 @@ struct GeohashPickerView: View {
 
     // MARK: - Chrome
 
+    @ViewBuilder
     private var topBar: some View {
-        AppTopBar {
+        if isEmbedded {
+            // Compact floating hint pill when embedded in split mode so the
+            // 3D globe fills the pane edge-to-edge without a full-width bar.
             Text(Strings.instruction)
-                .bitchatFont(size: 12.5, weight: .medium)
+                .bitchatFont(size: 11.5, weight: .medium)
                 .foregroundColor(palette.secondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
-        } trailing: {
-            if !isEmbedded {
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .themedVerticalRailCapsule()
+                .padding(.top, 6)
+                .padding(.horizontal, 12)
+        } else {
+            AppTopBar {
+                Text(Strings.instruction)
+                    .bitchatFont(size: 12.5, weight: .medium)
+                    .foregroundColor(palette.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            } trailing: {
                 SheetCloseButton(style: .plain, action: onCancel)
                     .foregroundColor(palette.primary)
             }

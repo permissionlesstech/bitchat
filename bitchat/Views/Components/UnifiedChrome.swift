@@ -259,14 +259,31 @@ struct AppTopBar<Leading: View, Trailing: View>: View {
         case .floating:
             // Floating glass bars sit 10pt inside the screen edge plus 14pt
             // inner padding (24pt total); Matrix bars sit flush with 14pt inner
-            // padding. Add only the delta needed to clear top display corners.
-            let baseInset: CGFloat = theme.usesGlassChrome ? 24 : 14
-            let extraLeading = TopCornerClearance.padding(forReach: cornerClearance.leading, contentInset: baseInset)
-            let extraTrailing = TopCornerClearance.padding(forReach: cornerClearance.trailing, contentInset: baseInset)
+            // padding. Evaluate circular-corner intrusion at the bar's actual
+            // vertical content offset (~11pt glass / ~9pt Matrix) instead of
+            // y = 0 so curved zero-top-inset displays like iPhone Duo do not
+            // strip 31pt of dead space from the bar while still clearing the bezel.
+            let outerLeading: CGFloat = (theme.usesGlassChrome && cornerClearance.leading > 40) ? 8 : 0
+            let outerTrailing: CGFloat = (theme.usesGlassChrome && cornerClearance.trailing > 40) ? 8 : 0
+            let baseLeadingInset: CGFloat = theme.usesGlassChrome ? (24 + outerLeading) : 14
+            let baseTrailingInset: CGFloat = theme.usesGlassChrome ? (24 + outerTrailing) : 14
+            let contentOffsetY: CGFloat = theme.usesGlassChrome ? 11 : 9
+            let extraLeading = TopCornerClearance.contentPadding(
+                forCornerRadius: cornerClearance.leading,
+                contentTopOffset: contentOffsetY,
+                baseInset: baseLeadingInset
+            )
+            let extraTrailing = TopCornerClearance.contentPadding(
+                forCornerRadius: cornerClearance.trailing,
+                contentTopOffset: contentOffsetY,
+                baseInset: baseTrailingInset
+            )
             bar
                 .padding(.leading, 14 + extraLeading)
                 .padding(.trailing, 14 + extraTrailing)
                 .themedChromePanel(edge: .top)
+                .padding(.leading, outerLeading)
+                .padding(.trailing, outerTrailing)
         case .sheet:
             bar
                 .padding(.horizontal, ChromeMetrics.sheetHeaderHorizontalPadding)
@@ -407,6 +424,70 @@ struct ThemedCard<Content: View>: View {
                 .stroke(palette.cardBorder, lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous))
+    }
+}
+
+/// Frameless compact top header used on iPhone Duo when root navigation and
+/// tab actions live in the system vertical bar column — reclaiming vertical
+/// screen height and removing redundant floating bar chrome (matching native
+/// Duo apps like Messages, Files, and Contacts).
+struct CompactRailTitleHeader: View {
+    let title: String
+    var subtitle: String? = nil
+    var titleSize: CGFloat = 22
+
+    @Environment(\.topCornerClearance) private var cornerClearance
+    @ThemedPalette private var palette
+
+    var body: some View {
+        let extraLeading = TopCornerClearance.contentPadding(
+            forCornerRadius: cornerClearance.leading,
+            contentTopOffset: 14,
+            baseInset: 12
+        )
+        let extraTrailing = TopCornerClearance.contentPadding(
+            forCornerRadius: cornerClearance.trailing,
+            contentTopOffset: 14,
+            baseInset: 12
+        )
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(title)
+                .bitchatFont(size: titleSize, weight: .bold)
+                .foregroundColor(palette.primary)
+                .lineLimit(1)
+                .accessibilityAddTraits(.isHeader)
+
+            if let subtitle, !subtitle.isEmpty {
+                Text(verbatim: subtitle)
+                    .bitchatFont(size: 12, weight: .medium)
+                    .foregroundColor(palette.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+        }
+        .padding(.leading, 16 + extraLeading)
+        .padding(.trailing, 16 + extraTrailing)
+        .padding(.top, 10)
+        .padding(.bottom, 4)
+        .zIndex(1)
+    }
+}
+
+extension View {
+    /// Suppresses iOS 26+ automatic top scroll-edge blur when a frameless
+    /// `CompactRailTitleHeader` sits directly above a scroll container.
+    @ViewBuilder
+    func hideTopScrollEdgeEffect() -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, macOS 26.0, *) {
+            scrollEdgeEffectHidden(true, for: .top)
+        } else {
+            self
+        }
+        #else
+        self
+        #endif
     }
 }
 

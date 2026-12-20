@@ -200,7 +200,7 @@ struct MessageRateLimiter {
         self.bucketIdleTTL = bucketIdleTTL
     }
 
-    mutating func allow(senderKey: String, contentKey: String, now: ContinuousClock.Instant = ContinuousClock.now) -> Bool {
+    mutating func allow(senderKey: String, contentKey: String?, now: ContinuousClock.Instant = ContinuousClock.now) -> Bool {
         let senderAllowed = senderBuckets.allow(
             key: senderKey,
             capacity: senderCapacity,
@@ -212,6 +212,7 @@ struct MessageRateLimiter {
 
         // Rejected senders must not mint attacker-keyed content entries.
         guard senderAllowed else { return false }
+        guard let contentKey else { return true }
 
         return contentBuckets.allow(
             key: contentKey,

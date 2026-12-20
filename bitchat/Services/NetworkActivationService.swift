@@ -19,6 +19,9 @@ extension NetworkActivationTorControlling {
 protocol NetworkActivationRelayControlling: AnyObject {
     func connect()
     func disconnect()
+    /// Closes sockets and drops session-scoped relay intent without firing
+    /// pre-wipe EOSE or confirmed-send callbacks during panic teardown.
+    func resetForPanicWipe()
     /// Reconnects after the network gate reopens (e.g. offline → online),
     /// clearing transient DNS/backoff failures accumulated during the outage.
     func resetForNetworkRecovery()
@@ -304,7 +307,7 @@ final class NetworkActivationService: ObservableObject {
         torAutoStartDesired = false
         userTorEnabled = true
         storage.removeObject(forKey: Self.torPreferenceKey)
-        relayController.disconnect()
+        relayController.resetForPanicWipe()
         torController.setAutoStartAllowed(false)
         proxyController.setProxyMode(useTor: true)
         proxyController.rebuild()

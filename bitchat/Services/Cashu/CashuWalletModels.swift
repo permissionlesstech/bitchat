@@ -13,10 +13,16 @@ enum StoredProofStatus: String, Codable, Equatable, Sendable {
 
 struct StoredCashuProof: Codable, Equatable, Identifiable, Sendable {
     static func makeID(mintURL: String, keysetID: String, secret: String) -> String {
-        "\(CashuProtocol.canonicalMintURL(mintURL))|\(keysetID)|\(secret)"
+        makeID(canonicalMintURL: CashuProtocol.canonicalMintURL(mintURL), keysetID: keysetID, secret: secret)
     }
 
-    var id: String { Self.makeID(mintURL: mintURL, keysetID: proof.id, secret: proof.secret) }
+    static func makeID(canonicalMintURL: String, keysetID: String, secret: String) -> String {
+        "\(canonicalMintURL)|\(keysetID)|\(secret)"
+    }
+
+    /// Cached in-memory canonical proof ID (omitted from `CodingKeys` so JSON
+    /// persistence stays secret-minimal and backwards-compatible).
+    let id: String
     let mintURL: String
     let unit: String
     let proof: CashuProof
@@ -36,7 +42,9 @@ struct StoredCashuProof: Codable, Equatable, Identifiable, Sendable {
         sentTokenID: String?,
         claimTransactionID: String? = nil
     ) {
-        self.mintURL = CashuProtocol.canonicalMintURL(mintURL)
+        let canonical = CashuProtocol.canonicalMintURL(mintURL)
+        self.mintURL = canonical
+        self.id = Self.makeID(canonicalMintURL: canonical, keysetID: proof.id, secret: proof.secret)
         self.unit = unit
         self.proof = proof
         self.status = status
@@ -53,9 +61,11 @@ struct StoredCashuProof: Codable, Equatable, Identifiable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let rawMintURL = try c.decode(String.self, forKey: .mintURL)
-        mintURL = CashuProtocol.canonicalMintURL(rawMintURL)
+        let canonical = CashuProtocol.canonicalMintURL(rawMintURL)
+        mintURL = canonical
         unit = try c.decode(String.self, forKey: .unit)
         proof = try c.decode(CashuProof.self, forKey: .proof)
+        id = Self.makeID(canonicalMintURL: canonical, keysetID: proof.id, secret: proof.secret)
         status = try c.decode(StoredProofStatus.self, forKey: .status)
         dleqVerifiedOffline = try c.decode(Bool.self, forKey: .dleqVerifiedOffline)
         addedAt = try c.decode(Date.self, forKey: .addedAt)
@@ -89,6 +99,9 @@ struct CashuWalletTransaction: Codable, Equatable, Identifiable, Sendable {
     let timestamp: Date
     var state: State
     var settledClaimAmount: Int?
+
+    /// A send the recipient has not claimed yet, so its proofs can still be reclaimed.
+    var isReclaimablePendingSend: Bool { direction == .sent && state == .pendingRecipient }
 
     init(
         id: String,
