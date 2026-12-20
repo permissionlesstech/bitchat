@@ -194,6 +194,21 @@ struct ChatMessageFormatterTests {
         #expect(String(text.characters).contains("pay   now"))
     }
 
+    /// Nor may a token's `=` padding stay behind.
+    @Test func paddedCashuTokenLeavesNothingInTheText() {
+        let viewModel = makeViewModel()
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        for padding in ["=", "=="] {
+            let token = "cashuB" + String(repeating: "x", count: 46) + padding
+            let message = BitchatMessage(sender: "alice", content: "pay \(token) now", timestamp: Date(), isRelay: false)
+
+            let body = formatter.formatMessageBody(message, colorScheme: .dark)
+            #expect(String(body.characters) == "pay   now", "padding \(padding)")
+            let text = formatter.formatMessageAsText(message, colorScheme: .dark)
+            #expect(String(text.characters).contains("pay   now"), "padding \(padding)")
+        }
+    }
+
     /// The message list drops a tap on a link with no scheme, so a link typed
     /// as `www.example.com` must carry `https://` to open.
     @Test func linksWithoutSchemeOpenOverHTTPSInBothFormats() async {

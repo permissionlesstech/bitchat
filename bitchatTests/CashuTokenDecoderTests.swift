@@ -960,4 +960,45 @@ struct CashuTokenDecoderTests {
             #expect(message.extractCashuLinks() == [token], "\(message)")
         }
     }
+
+    /// Tokens with `=` padding, as CDK-based wallets write them. NUT-00 lets a
+    /// token keep its padding and requires clients to accept it.
+    private func paddedV4Tokens() throws -> [String] {
+        // Payload lengths of 3n+1 and 3n+2 bytes take `==` and `=`.
+        try (0..<3).compactMap { extra in
+            let token = try CashuProtocol.encodeV4Token(CashuToken(
+                mintURL: "https://mint.example.com",
+                unit: "sat",
+                memo: nil,
+                proofs: [CashuProof(
+                    id: "00ad268c4d1f5826",
+                    amount: 8,
+                    secret: "secret" + String(repeating: "x", count: extra),
+                    C: "02" + String(repeating: "ab", count: 32)
+                )]
+            ))
+            let padding = (4 - (token.utf8.count - 6) % 4) % 4
+            return padding == 0 ? nil : token + String(repeating: "=", count: padding)
+        }
+    }
+
+    @Test func detectionKeepsTheTokensPadding() throws {
+        let tokens = try paddedV4Tokens()
+        #expect(Set(tokens.map { token in token.reversed().prefix { $0 == "=" }.count }) == [1, 2])
+
+        for token in tokens {
+            // The padded token is what can be claimed and what the sender wrote.
+            #expect(try CashuProtocol.decodeTokens(from: token).first?.totalAmount == 8)
+            for message in [
+                token,
+                "here you go: \(token)",
+                "here you go: \(token).",
+                "(\(token))",
+                "cashu:\(token) enjoy!",
+                "https://redeem.cashu.me/?token=\(token)&lang=en"
+            ] {
+                #expect(message.extractCashuLinks() == [token], "\(message)")
+            }
+        }
+    }
 }
