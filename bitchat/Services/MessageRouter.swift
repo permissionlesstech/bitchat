@@ -114,6 +114,9 @@ final class MessageRouter {
         get { favorites.isRecipientBlocked }
         set { favorites.isRecipientBlocked = newValue }
     }
+    /// Returns `true` when the user blocked this peer. A queued DM must then
+    /// not be sent, just as the composer refuses a new one.
+    var isRecipientBlocked: (@MainActor (PeerID) -> Bool)?
     /// Returns `true` when Nostr DM delivery and retries are currently allowed
     /// by app/privacy activation and panic-recovery state.
     var isNostrDeliveryAllowed: (@MainActor () -> Bool)? {
@@ -511,6 +514,20 @@ final class MessageRouter {
         }
     }
 
+    /// Removes every queued DM to a blocked peer, so a later unblock does not
+    /// send it. A DM that waits for a relay `OK` stays until the answer,
+    /// because only the answer tells if the relay published it.
+    func dropMessagesToBlockedPeers() {
+        guard let isRecipientBlocked else { return }
+        for (peerID, queue) in outbox.snapshot where isRecipientBlocked(peerID) {
+            let dropped = queue.filter { message in
+                attempts[PeerMessageKey(peerID: peerID, messageID: message.messageID)]?.isPublishing != true
+            }
+            markDelivered(dropped.map(\.messageID), for: [peerID])
+            finishDrops(dropped.map { (peerID, $0) })
+        }
+    }
+
     func refreshOutboxPersistence() {
         persistOutbox()
     }
@@ -644,6 +661,8 @@ final class MessageRouter {
         guard let token = attempts[key, default: .init()].beginRelayPublish() else { return }
         nostr.sendPrivateMessageConfirmed(message.content, to: sendPeerID, messageID: message.messageID, timestamp: retained.timestamp) { [weak self] accepted, receiptNpub in
             guard let self, self.attempts[key]?.finishRelayPublish(token, accepted: accepted) == true else { return }
+            // The user may have blocked the peer while the relay answer was open.
+            defer { self.dropMessagesToBlockedPeers() }
             guard accepted else {
                 if nostr.hasConnectedDMRelay {
                     self.scheduleNostrRetryIfNeeded()
@@ -857,6 +876,9 @@ final class MessageRouter {
         // iteration order; never use it to recreate removed messages.
         guard outbox.message(message.messageID, for: peerID) != nil else { return false }
 
+        // Only a DM with an open relay answer can still be here after a block.
+        guard isRecipientBlocked?(peerID) != true else { return false }
+
         // Skip expired messages (TTL exceeded)
         if dropIfExpiredOrAtAttemptCap(message, for: peerID, now: now, enforceAttemptCap: false) {
             return true
@@ -1055,6 +1077,8 @@ final class MessageRouter {
     }
 
     func flushAllOutbox() {
+        // DMs loaded from disk can be older than the block.
+        dropMessagesToBlockedPeers()
         favorites.flush()
         var anyChanged = false
         for key in Array(outbox.snapshot.keys) {

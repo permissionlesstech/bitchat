@@ -179,14 +179,21 @@ private extension ChatViewModelBootstrapper {
         }
         viewModel.unifiedPeerService.messageRouter = viewModel.messageRouter
         viewModel.unifiedPeerService.configureNostrPeerRouteStore(viewModel.nostrPeerRouteStore)
+        viewModel.messageRouter.isRecipientBlocked = { [weak viewModel] peerID in
+            viewModel?.isDMRecipientBlocked(peerID) ?? false
+        }
         // Surface silent outbox drops (attempt cap, TTL expiry, overflow
-        // eviction) as a visible failure. The store's no-downgrade rule does
-        // not cover `.failed` over confirmed receipts, so guard here: a drop
-        // of an already-delivered/read message (e.g. a stale retained copy)
-        // must not downgrade its status.
+        // eviction, block) as a visible failure. The store's no-downgrade rule
+        // does not cover `.failed` over confirmed receipts, so guard here: a
+        // drop of an already-delivered/read message (e.g. a stale retained
+        // copy) must not downgrade its status.
         viewModel.messageRouter.onMessageDropped = { [weak viewModel] messageID, peerID in
             guard let viewModel else { return }
+            let isBlocked = viewModel.isDMRecipientBlocked(peerID)
             switch viewModel.conversations.deliveryStatus(forMessageID: messageID) {
+            case .sent where isBlocked, .carried where isBlocked:
+                // It left this device before the block, so it can still arrive.
+                break
             case .delivered, .read:
                 // Field proof of the no-downgrade guard: the drop arrived
                 // after a confirmed receipt, so the `.failed` write is
@@ -200,10 +207,10 @@ private extension ChatViewModelBootstrapper {
                     "📤 Router dropped message \(messageID.prefix(8))… for \(peerID.id.prefix(8))… → marked failed",
                     category: .session
                 )
-                viewModel.conversations.setDeliveryStatus(
-                    .failed(reason: String(localized: "content.delivery.reason.not_delivered", comment: "Failure reason shown when the router gave up delivering a message")),
-                    forMessageID: messageID
-                )
+                let reason = isBlocked
+                    ? String(localized: "content.delivery.reason.blocked", comment: "Failure reason when the user is blocked")
+                    : String(localized: "content.delivery.reason.not_delivered", comment: "Failure reason shown when the router gave up delivering a message")
+                viewModel.conversations.setDeliveryStatus(.failed(reason: reason), forMessageID: messageID)
             }
         }
         // A message with no reachable transport that was handed to a physical

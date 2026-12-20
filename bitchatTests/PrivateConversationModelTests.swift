@@ -210,6 +210,50 @@ struct PrivateConversationModelTests {
         }
     }
 
+    enum OutboxWithdrawal: CaseIterable {
+        case blockContact, clearChat, clearCommand
+    }
+
+    @Test("A DM queued for an offline mesh peer is not sent after a block or a clear", arguments: OutboxWithdrawal.allCases)
+    func withdrawnQueuedDMIsNotSentOnReconnect(_ withdrawal: OutboxWithdrawal) async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (model, vm, _, _, transport) = makeModel()
+            let peer = PeerID(hexData: Data(repeating: 0xC7, count: 32))
+            let otherPeer = PeerID(hexData: Data(repeating: 0xC8, count: 32))
+            vm.sendPrivateMessage("withdrawn", to: peer)
+            vm.sendPrivateMessage("kept", to: otherPeer)
+            let messageID = try #require(vm.privateMessages(for: peer).first?.id)
+            #expect(vm.privateMessages(for: peer).first?.deliveryStatus == .sending)
+
+            switch withdrawal {
+            case .blockContact:
+                model.toggleBlock(for: peer, displayName: "Mallory")
+                #expect(vm.isPeerBlocked(peer))
+                let status = vm.conversations.deliveryStatus(forMessageID: messageID)
+                #expect(status == .failed(reason: String(localized: "content.delivery.reason.blocked")))
+                // The message stays withdrawn when the user unblocks the peer.
+                model.toggleBlock(for: peer, displayName: "Mallory")
+                #expect(!vm.isPeerBlocked(peer))
+            case .clearChat:
+                model.clearHistory(for: peer)
+            case .clearCommand:
+                vm.clearPrivateChat(peer)
+                #expect(await TestHelpers.waitUntil(
+                    { vm.privateMessages(for: peer).isEmpty },
+                    timeout: TestConstants.longTimeout
+                ))
+            }
+
+            transport.simulateConnect(peer.toShort(), nickname: "Mallory")
+            transport.simulateConnect(otherPeer.toShort(), nickname: "Bob")
+            #expect(await TestHelpers.waitUntil(
+                { transport.sentPrivateMessages.contains { $0.content == "kept" } },
+                timeout: TestConstants.longTimeout
+            ))
+            #expect(!transport.sentPrivateMessages.contains { $0.content == "withdrawn" })
+        }
+    }
+
     @Test("reloadIdentityAfterRestore clears pre-restore outboxes and session caches on identity replacement")
     func reloadIdentityAfterRestoreClearsOutboxesAndCachesOnIdentityReplacement() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {

@@ -2347,6 +2347,79 @@ struct MessageRouterTests {
         #expect(sendAttempts == 2)
     }
 
+    @Test("A block during an open relay publish keeps the relay's answer and stops every retry", arguments: [true, false])
+    @MainActor
+    func blockDuringRelayPublish_keepsTheAnswerAndStopsRetries(relayAccepts: Bool) async throws {
+        let peerID = PeerID(hexData: Data(repeating: 0xAB, count: 32))
+        let peerIdentity = try NostrIdentity.generate()
+        let senderIdentity = try NostrIdentity.generate()
+        var completions: [(Bool) -> Void] = []
+        let nostr = NostrTransport(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychain()),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { senderIdentity },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { _, completion in completions.append(completion) },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() }
+            )
+        )
+        nostr.updateAdditionalNostrRoutes([peerID: peerIdentity.publicKeyHex])
+        let mesh = MockTransport()
+        let router = MessageRouter(transports: [mesh, nostr])
+        var blocked = false
+        router.isRecipientBlocked = { _ in blocked }
+        var sent: [String] = []
+        var dropped: [String] = []
+        router.onMessageSent = { id, _ in sent.append(id) }
+        router.onMessageDropped = { id, _ in dropped.append(id) }
+
+        router.sendPrivate("hi", to: peerID, recipientNickname: "Bob", messageID: "open-publish")
+        #expect(await TestHelpers.waitUntil({ completions.count == 1 }, timeout: TestConstants.settleTimeout))
+        blocked = true
+        router.dropMessagesToBlockedPeers()
+        #expect(dropped.isEmpty)
+        // A mesh link that returns now must not carry the message.
+        mesh.connectedPeers.insert(peerID.toShort())
+        router.flushOutbox(for: peerID.toShort())
+        #expect(mesh.sentPrivateMessages.isEmpty)
+
+        completions[0](relayAccepts)
+        #expect(sent == (relayAccepts ? ["open-publish"] : []))
+        #expect(dropped == (relayAccepts ? [] : ["open-publish"]))
+
+        blocked = false
+        router.flushOutbox(for: peerID.toShort())
+        router.retryUnconfirmedNostrMessages()
+        #expect(mesh.sentPrivateMessages.isEmpty)
+        #expect(completions.count == 1)
+    }
+
+    @Test("Mail saved before a block is not sent after a restart")
+    @MainActor
+    func flushAllOutbox_dropsStoredMessagesToBlockedPeers() {
+        let blockedPeer = PeerID(str: "00000000000000e1")
+        let otherPeer = PeerID(str: "00000000000000e2")
+        let mesh = MockTransport()
+        let router = MessageRouter(transports: [mesh])
+        router.sendPrivate("old", to: blockedPeer, recipientNickname: "Mallory", messageID: "blocked-1")
+        router.sendPrivate("ok", to: otherPeer, recipientNickname: "Bob", messageID: "other-1")
+        var isBlocked = true
+        router.isRecipientBlocked = { isBlocked && $0 == blockedPeer }
+        router.flushAllOutbox()
+
+        isBlocked = false
+        mesh.connectedPeers = [blockedPeer, otherPeer]
+        router.flushAllOutbox()
+        #expect(mesh.sentPrivateMessages.map(\.messageID) == ["other-1"])
+    }
+
     @Test(arguments: [NostrPeerWireMode.bitchatNIP44v2, .standardNIP17Plaintext])
     @MainActor
     func relayHandoffKeepsOnePublicationAndResumesMeshAfterRestart(wireMode: NostrPeerWireMode) async throws {

@@ -1339,7 +1339,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.privateConversationCoordinator.pruneBlockedPendingGeohashDMs()
+                self?.dropQueuedDMsToBlockedPeers()
             }
             .store(in: &cancellables)
 

@@ -558,6 +558,7 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
                 noiseKey: noiseKeyToClear,
                 nickname: resolvedNickname
             )
+            messageRouter?.dropMessagesToBlockedPeers()
         }
 
         let candidateNostrKeys: [String?] = [
