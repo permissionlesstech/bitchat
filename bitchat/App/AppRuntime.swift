@@ -789,27 +789,16 @@ final class AppRuntime {
         if Self.shouldManageEncryptedMediaCacheForCurrentRuntime() {
             if !shouldPersistPrivateHistory {
                 BlossomMediaService.clearEncryptedRemoteMediaCache()
-                if !TestEnvironment.isRunningTests {
-                    BLEIncomingFileStore.shared.purgeManagedMediaForPrivacyMode()
-                }
             } else {
                 chatViewModel.invalidateUnpersistedEncryptedRemoteMedia()
                 chatViewModel.cleanupUnpersistedEphemeralBLEMedia()
             }
         }
         chatViewModel.applicationWillTerminate()
-        if let localMediaStore = BLEIncomingFileStore.activeForLifecycle {
-            if !shouldPersistPrivateHistory {
-                (chatViewModel.meshService as? PanicResettingTransport)?
-                    .suspendForPanicReset()
-                chatViewModel.mediaTransferCoordinator.resetForPanic()
-                chatViewModel.liveVoiceCoordinator.cancelActiveBurstsForMediaWipe()
-                chatViewModel.prepareForLocalMediaWipe()
-                VoiceNotePlaybackCoordinator.shared.stopAllForPanic()
-                localMediaStore.clearAllMedia()
-            } else {
-                localMediaStore.flushPersistedReceiptsIfNeeded()
-            }
+        if shouldPersistPrivateHistory {
+            BLEIncomingFileStore.activeForLifecycle?.flushPersistedReceiptsIfNeeded()
+        } else {
+            chatViewModel.wipeLocalMedia(terminating: true)
         }
     }
 }

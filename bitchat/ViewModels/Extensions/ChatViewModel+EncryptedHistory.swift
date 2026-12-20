@@ -403,6 +403,28 @@ extension ChatViewModel {
         }
     }
 
+    /// Stops every writer of local media, then deletes the media files and
+    /// receipts. Each local media wipe outside the panic transaction uses this
+    /// method, so a new writer needs its stop step only here and in
+    /// `panicClearAllData`.
+    ///
+    /// - Parameter terminating: Also stops the mesh transport and cancels all
+    ///   media transfers. The app cannot use them again after this.
+    func wipeLocalMedia(terminating: Bool = false) {
+        if terminating {
+            (meshService as? PanicResettingTransport)?.suspendForPanicReset()
+            mediaTransferCoordinator.resetForPanic()
+        } else {
+            mediaTransferCoordinator.cancelPendingImagePreparation()
+        }
+        liveVoiceCoordinator.cancelActiveBurstsForMediaWipe()
+        prepareForLocalMediaWipe()
+        if let localMediaStore = BLEIncomingFileStore.activeForLifecycle {
+            VoiceNotePlaybackCoordinator.shared.stopAllForPanic()
+            localMediaStore.clearAllMedia()
+        }
+    }
+
     func clearPersistedPrivateHistory() {
         historyPersistTask?.cancel()
         historyPersistTask = nil
@@ -419,13 +441,7 @@ extension ChatViewModel {
         }
         BlossomMediaService.clearEncryptedRemoteMediaCache()
         PublicChatModel.clearPersistedLastViewedMeshTimestamp(in: userDefaults)
-        mediaTransferCoordinator.cancelPendingImagePreparation()
-        liveVoiceCoordinator.cancelActiveBurstsForMediaWipe()
-        prepareForLocalMediaWipe()
-        if let localMediaStore = BLEIncomingFileStore.activeForLifecycle {
-            VoiceNotePlaybackCoordinator.shared.stopAllForPanic()
-            localMediaStore.clearAllMedia()
-        }
+        wipeLocalMedia()
         PushNotificationExtensionBridge.syncPersistPrivateHistory(false)
         if readReceiptsDefaults.object(forKey: "sentReadReceipts") != nil {
             readReceiptsDefaults.removeObject(forKey: "sentReadReceipts")
