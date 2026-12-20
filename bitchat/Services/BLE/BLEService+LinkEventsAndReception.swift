@@ -675,7 +675,11 @@ extension BLEService {
     func sendPendingMessagesAfterHandshake(for peerID: PeerID) {
         // Drain and restore failures in a single engine turn. An asynchronous
         // requeue could otherwise bring back a message after cancellation.
-        onEngine { drainPendingPrivateMessages(for: peerID.toShort()) }
+        onEngine {
+            let peer = peerID.toShort()
+            guard let generation = noiseService.sessionGeneration(for: peer) else { return }
+            drainPendingPrivateMessages(for: peer, generation: generation)
+        }
     }
 
     /// Session setup and private traffic share the Noise message budget.
@@ -690,7 +694,7 @@ extension BLEService {
             self.pendingNoiseSessionQueues.rateLimitedDrains.removeValue(forKey: peerID)
             guard !self.isPanicSuspended, self.noiseService.sessionGeneration(for: peerID) == generation,
                   self.noiseService.hasEstablishedSession(with: peerID) else { return }
-            self.drainPendingPrivateMessages(for: peerID, rateWindowGeneration: generation)
+            self.drainPendingPrivateMessages(for: peerID, generation: generation)
             guard let retry = drain.retryEvicted else { return }
             if self.pendingNoiseSessionQueues.rateLimitedDrains[peerID] != nil {
                 self.pendingNoiseSessionQueues.rateLimitedDrains[peerID]?.retryEvicted = retry
@@ -700,7 +704,7 @@ extension BLEService {
         }
     }
 
-    private func drainPendingPrivateMessages(for peerID: PeerID, rateWindowGeneration: UUID? = nil) {
+    private func drainPendingPrivateMessages(for peerID: PeerID, generation: UUID) {
         let pendingMessages = pendingNoiseSessionQueues.takePrivateMessages(for: peerID)
 
         guard !pendingMessages.isEmpty else { return }
@@ -722,9 +726,7 @@ extension BLEService {
 
                 // We're already on messageQueue from the callback
                 broadcastPacket(try makeEncryptedNoisePacket(messagePayload, to: peerID))
-                if let rateWindowGeneration {
-                    message.handoff?.markDrained(in: rateWindowGeneration)
-                }
+                message.handoff?.markDrained(in: generation)
 
                 // Notify delegate that message was sent
                 notifyUI { [weak self] in

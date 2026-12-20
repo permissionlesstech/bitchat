@@ -306,8 +306,11 @@ struct BLEPendingDeliveryTests {
         #expect(pendingIDs().isEmpty)
     }
 
-    @Test(arguments: [false, true])
-    func secureSendRetriesAfterSessionReplacement(rateLimited: Bool) async throws {
+    enum FirstSend: CaseIterable { case live, timer, handshake }
+
+    @Test(arguments: FirstSend.allCases)
+    func secureSendRetriesAfterSessionReplacement(firstSend: FirstSend) async throws {
+        let rateLimited = firstSend != .live
         let mesh = SimulatedMesh()
         let node = mesh.addNode(nickname: "Sender")
         let sender = node.service
@@ -329,7 +332,7 @@ struct BLEPendingDeliveryTests {
             try #require(sender.canDeliverSecurely(to: peer))
         }
         try await handshake()
-        let first = try #require(sender.noiseService.sessionGeneration(for: peer))
+        let original = try #require(sender.noiseService.sessionGeneration(for: peer))
         if rateLimited {
             // Use the real per-peer budget without sending any extra DMs.
             for _ in 0..<NoiseSecurityConstants.maxMessagesPerSecond {
@@ -355,7 +358,18 @@ struct BLEPendingDeliveryTests {
                 return recorder.sentIDs.count >= count
             }, pollInterval: 0.1)
         }
+        if firstSend == .handshake {
+            // Let the real sliding window clear but hold the manual timer.
+            // A replacement session must drain the DM before that timer runs.
+            try await Task.sleep(for: .seconds(NoiseSecurityConstants.messageRateLimitWindow))
+            receiver.clearNoiseSession(for: sender.myPeerID)
+            try await handshake()
+            try #require(sender.noiseService.sessionGeneration(for: peer) != original)
+            try #require(queueIsEmpty())
+            try #require(recorder.sentIDs == [id])
+        }
         try #require(await waitForSends(1))
+        let first = try #require(sender.noiseService.sessionGeneration(for: peer))
         try #require(recorder.sentIDs == [id])
         try #require(queueIsEmpty())
         if rateLimited {
