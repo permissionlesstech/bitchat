@@ -52,6 +52,7 @@ bitchat is designed for private, account-free communication. This policy describ
 7. **Media attachments**
    - Voice notes and images you send or receive can be stored under Application Support so they remain playable while referenced by the app.
    - Incoming media is subject to a 100 MB quota with oldest-file eviction. All stored media, sent and received, is also deleted once it is more than seven days old, and immediately by panic wipe or app removal.
+   - In **Stealth Mode**, or when local history is turned off, stored media does not outlast the session. bitchat deletes it when you make that change, when the app closes, and when the app next opens. On iOS, bitchat also deletes it each time the app goes to the background, so earlier photos and voice notes can show as unavailable when you return. A file that arrives while the app is in the background stays until the next of these points.
 
 8. **Optional location-channel and Offline Crew Mode state**
    - Your selected geohash channel, bookmarks, teleport flags, and bookmark display names are stored locally so the UI can restore them.
@@ -76,6 +77,8 @@ bitchat is designed for private, account-free communication. This policy describ
 ## Temporary Session Data
 
 While running, bitchat maintains active connections, routing state, deduplication state, in-memory Offline Crew Mode pins, in-memory UWB ranging samples (10-second expiry), ephemeral P2P Wi-Fi transfer sessions, LoRa bridge queues/reassembly buffers, and bounded in-memory conversation timelines. Closing the app clears active connections, in-memory Crew pins, Tri-Band Radio runtime state, and public in-memory timelines; in Stealth Mode (or when local history is turned off), private timelines are also cleared when the app closes. Closing the app does not erase the persistent stores listed above.
+
+Media attachments are an exception: in Stealth Mode, or when local history is turned off, closing the app also deletes them.
 
 ## What Is Shared
 
@@ -195,7 +198,7 @@ No cryptographic system can protect content after a recipient reads, copies, scr
 - **Opaque courier envelopes:** until handed off, evicted by bounded policy, or 24 hours, whichever comes first.
 - **Recent public mesh gossip:** up to 6 hours.
 - **Public board posts and tombstones:** until expiry, at most seven days.
-- **Media:** seven days, or sooner by quota eviction, panic wipe, or app removal.
+- **Media:** seven days, or sooner by quota eviction, panic wipe, or app removal. In Stealth Mode, or when local history is turned off, only until the app goes to the background (iOS), closes, or next opens.
 - **Groups, favorites, preferences, identity keys, linked-device records, Cashu wallet proofs, and bookmarks:** until removed by the feature, panic wipe, or app removal (for private group state and group keys, also removed from disk and scrubbed from the keychain—retrying once the keychain becomes available if locked—when switching to Stealth Mode or turning local history off).
 - **Nostr relay, Blossom, and Cashu mint data:** according to the policies of the third-party services that receive it.
 
