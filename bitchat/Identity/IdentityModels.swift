@@ -153,6 +153,30 @@ struct IdentityCache: Codable {
         cryptographicIdentities = try container.decodeIfPresent([String: CryptographicIdentity].self, forKey: .cryptographicIdentities) ?? [:]
         version = try container.decodeIfPresent(Int.self, forKey: .version) ?? 1
     }
+
+    /// A cache that holds only the block lists, for use after the local
+    /// identity is replaced. A blocked person keeps the claimed nickname (the
+    /// block list shows it) and the Noise key (a block check on a short peer ID
+    /// needs it). Petname, notes, trust and favorite state are dropped.
+    func blocksOnly() -> IdentityCache {
+        var kept = IdentityCache()
+        for (fingerprint, social) in socialIdentities where social.isBlocked {
+            kept.socialIdentities[fingerprint] = SocialIdentity(
+                fingerprint: fingerprint,
+                localPetname: nil,
+                claimedNickname: social.claimedNickname,
+                trustLevel: .unknown,
+                isFavorite: false,
+                isBlocked: true,
+                notes: nil
+            )
+            kept.cryptographicIdentities[fingerprint] = cryptographicIdentities[fingerprint]
+        }
+        kept.blockedNostrPubkeys = blockedNostrPubkeys
+        kept.blockedNostrPubkeysByFingerprint = blockedNostrPubkeysByFingerprint
+        kept.additionalBlockedNostrPubkeysByFingerprint = additionalBlockedNostrPubkeysByFingerprint
+        return kept
+    }
 }
 
 //

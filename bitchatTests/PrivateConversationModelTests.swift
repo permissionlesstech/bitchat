@@ -1344,6 +1344,12 @@ struct PrivateConversationModelTests {
                     voucherFingerprint: aliceFP,
                     timestamp: Date()
                 ))
+                identityManager.upsertCryptographicIdentity(
+                    fingerprint: daveFP,
+                    noisePublicKey: daveNoiseKey,
+                    signingPublicKey: nil,
+                    claimedNickname: "Dave"
+                )
                 identityManager.setBlocked(daveFP, isBlocked: true)
                 identityManager.setAssociatedNostrBlock(
                     forFingerprint: daveFP,
@@ -1427,10 +1433,13 @@ struct PrivateConversationModelTests {
             #expect(!vm.allPeers.contains(where: { $0.peerID == adoptedSelfPeerID }))
             #expect(vm.peerIndex[adoptedSelfPeerID] == nil)
 
-            #expect(!identityManager.isBlocked(fingerprint: daveFP))
-            #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: daveNostr.publicKeyHex))
-            #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: carolNostr.publicKeyHex))
-            #expect(identityManager.getBlockedNostrPubkeys().isEmpty)
+            // Blocks belong to the person using the device, so they outlive the identity.
+            #expect(identityManager.isBlocked(fingerprint: daveFP))
+            #expect(vm.unifiedPeerService.isBlocked(PeerID(publicKey: daveNoiseKey)))
+            #expect(identityManager.getBlockedNostrPubkeys() == Set([
+                carolNostr.publicKeyHex,
+                daveNostr.publicKeyHex
+            ]))
             #expect(!identityManager.isVerified(fingerprint: aliceFP))
             #expect(identityManager.getVerifiedFingerprints().isEmpty)
             #expect(!peerIdentityStore.isVerified(aliceFP))
@@ -1447,7 +1456,10 @@ struct PrivateConversationModelTests {
             #expect(LocalWebOfTrustService.shared.trust(forNostrPubkey: bobNostr.publicKeyHex) == .none)
             #expect(!LocalWebOfTrustService.shared.isTrustedAuthor(aliceNostr.publicKeyHex))
             #expect(!LocalWebOfTrustService.shared.isTrustedAuthor(bobNostr.publicKeyHex))
-            #expect(LocalWebOfTrustService.shared.blockedNostrPubkeys().isEmpty)
+            #expect(LocalWebOfTrustService.shared.blockedNostrPubkeys() == Set([
+                carolNostr.publicKeyHex,
+                daveNostr.publicKeyHex
+            ]))
             #expect(vm.unifiedPeerService.peers.allSatisfy { $0.localPetname == nil })
             #expect(vm.allPeers.allSatisfy { $0.localPetname == nil })
 
@@ -1470,10 +1482,11 @@ struct PrivateConversationModelTests {
             )
             #expect(postRestoreRowsCleared)
 
-            // Cold relaunch against the same keychain must not resurrect Persona A's identity cache.
+            // Cold relaunch against the same keychain keeps the blocks and must not
+            // resurrect the rest of Persona A's identity cache.
             let relaunchedIdentityManager = SecureIdentityStateManager(keychain)
-            #expect(!relaunchedIdentityManager.isBlocked(fingerprint: daveFP))
-            #expect(!relaunchedIdentityManager.isNostrBlocked(pubkeyHexLowercased: carolNostr.publicKeyHex))
+            #expect(relaunchedIdentityManager.isBlocked(fingerprint: daveFP))
+            #expect(relaunchedIdentityManager.isNostrBlocked(pubkeyHexLowercased: carolNostr.publicKeyHex))
             #expect(!relaunchedIdentityManager.isVerified(fingerprint: aliceFP))
             #expect(!relaunchedIdentityManager.isVouched(fingerprint: bobFP))
             #expect(relaunchedIdentityManager.getSocialIdentity(for: aliceFP) == nil)
@@ -1499,15 +1512,14 @@ struct PrivateConversationModelTests {
             )
             model.reloadIdentityAfterRestore(previousNostrIdentity: previousBeforeNoiseSwap)
 
-            #expect(!identityManager.isBlocked(fingerprint: daveFP))
-            #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: carolNostr.publicKeyHex))
+            #expect(identityManager.isBlocked(fingerprint: daveFP))
+            #expect(identityManager.isNostrBlocked(pubkeyHexLowercased: carolNostr.publicKeyHex))
             #expect(!identityManager.isVerified(fingerprint: aliceFP))
             #expect(!peerIdentityStore.isVerified(aliceFP))
             #expect(!identityManager.isVouched(fingerprint: bobFP))
             #expect(identityManager.getSocialIdentity(for: aliceFP) == nil)
             #expect(LocalWebOfTrustService.shared.trust(forNostrPubkey: aliceNostr.publicKeyHex) == .none)
             #expect(LocalWebOfTrustService.shared.trust(forNostrPubkey: bobNostr.publicKeyHex) == .none)
-            #expect(LocalWebOfTrustService.shared.blockedNostrPubkeys().isEmpty)
         }
     }
 
@@ -1891,14 +1903,14 @@ struct PrivateConversationModelTests {
             #expect(lockedBootBLE.noiseStaticPublicKeyData() == replacementNoiseKey.publicKey.rawRepresentation)
             #expect(!lockedBootIdentityManager.isVerified(fingerprint: aliceFP))
             #expect(lockedBootIdentityManager.getSocialIdentity(for: aliceFP) == nil)
-            #expect(!lockedBootIdentityManager.isNostrBlocked(pubkeyHexLowercased: carolNostr.publicKeyHex))
+            // The locked launch could not read the saved block; the restore must not lose it.
+            #expect(lockedBootIdentityManager.isNostrBlocked(pubkeyHexLowercased: carolNostr.publicKeyHex))
             #expect(LocalWebOfTrustService.shared.trust(forNostrPubkey: aliceNostr.publicKeyHex) == .none)
-            #expect(LocalWebOfTrustService.shared.blockedNostrPubkeys().isEmpty)
 
             let relaunchedIdentityManager = SecureIdentityStateManager(keychain)
             #expect(!relaunchedIdentityManager.isVerified(fingerprint: aliceFP))
             #expect(relaunchedIdentityManager.getSocialIdentity(for: aliceFP) == nil)
-            #expect(!relaunchedIdentityManager.isNostrBlocked(pubkeyHexLowercased: carolNostr.publicKeyHex))
+            #expect(relaunchedIdentityManager.isNostrBlocked(pubkeyHexLowercased: carolNostr.publicKeyHex))
         }
     }
 
@@ -2043,20 +2055,20 @@ struct PrivateConversationModelTests {
 
             #expect(ble.noiseStaticPublicKeyData() != initialNoisePub)
             #expect(ble.noiseStaticPublicKeyData() == replacementNoiseKey.publicKey.rawRepresentation)
-            #expect(!identityManager.isBlocked(fingerprint: daveFP))
-            #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: daveNostr.publicKeyHex))
-            #expect(!identityManager.isNostrBlocked(pubkeyHexLowercased: carolNostr.publicKeyHex))
-            #expect(identityManager.getBlockedNostrPubkeys().isEmpty)
+            #expect(identityManager.isBlocked(fingerprint: daveFP))
+            #expect(identityManager.getBlockedNostrPubkeys() == Set([
+                carolNostr.publicKeyHex,
+                daveNostr.publicKeyHex
+            ]))
             #expect(!identityManager.isVerified(fingerprint: aliceFP))
             #expect(!peerIdentityStore.isVerified(aliceFP))
             #expect(peerIdentityStore.encryptionStatuses.isEmpty)
             #expect(identityManager.getSocialIdentity(for: aliceFP) == nil)
             #expect(LocalWebOfTrustService.shared.trust(forNostrPubkey: aliceNostr.publicKeyHex) == .none)
-            #expect(LocalWebOfTrustService.shared.blockedNostrPubkeys().isEmpty)
 
             let relaunchedIdentityManager = SecureIdentityStateManager(keychain)
-            #expect(!relaunchedIdentityManager.isBlocked(fingerprint: daveFP))
-            #expect(!relaunchedIdentityManager.isNostrBlocked(pubkeyHexLowercased: carolNostr.publicKeyHex))
+            #expect(relaunchedIdentityManager.isBlocked(fingerprint: daveFP))
+            #expect(relaunchedIdentityManager.isNostrBlocked(pubkeyHexLowercased: carolNostr.publicKeyHex))
             #expect(!relaunchedIdentityManager.isVerified(fingerprint: aliceFP))
             #expect(relaunchedIdentityManager.getSocialIdentity(for: aliceFP) == nil)
         }

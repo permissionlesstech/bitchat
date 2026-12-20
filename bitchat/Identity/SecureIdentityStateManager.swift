@@ -39,6 +39,9 @@ protocol SecureIdentityStateManagerProtocol {
 
     // MARK: Cleanup
     func clearAllIdentityData()
+    /// For an identity restore: blocks belong to the person using the device,
+    /// not to the identity that was replaced.
+    func clearIdentityDataKeepingBlocks()
     
     // MARK: Verification
     func setVerified(fingerprint: String, verified: Bool)
@@ -201,6 +204,8 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
             now: Date
         )
         case markVouchBatchSent(fingerprint: String, at: Date)
+        /// Always the first mutation after a wipe, so replay starts from it.
+        case keepBlocks(IdentityCache)
     }
 
     /// Changes made while `persist` skips every save (a launch before first
@@ -494,6 +499,9 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
             _ = recordVouchesAndBindSigningKeys(entries, voucherFingerprint: voucher, now: now)
         case let .markVouchBatchSent(fingerprint, date):
             markVouchBatchSent(to: fingerprint, at: date)
+        case let .keepBlocks(blocks):
+            cache = blocks
+            rebuildShortPrefixIndexLocked()
         }
     }
 
@@ -1106,34 +1114,56 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
         SecureLogger.warning("Clearing all identity data", category: .security)
         
         queue.sync(flags: .barrier) {
-            self.cache = IdentityCache()
-            self.fingerprintsByShortPrefix.removeAll()
-            self.cacheReadUnavailable = false
-            self.pendingSave = false
-            // Nothing from before the wipe may come back through a replay.
-            self.deferredMutations.removeAll()
-
-            // Delete the encrypted cache and previous cache encryption key from
-            // keychain, then generate and persist a fresh encryption key so
-            // post-panic blocks, verifications, and pins remain readable across
-            // the next cold launch instead of being sealed under a deleted key.
-            let deletedCache = self.keychain.deleteIdentityKey(forKey: self.cacheKey)
-            SecureLogger.logKeyOperation(.delete, keyType: "identity cache", success: deletedCache)
-            _ = self.keychain.deleteIdentityKey(forKey: self.encryptionKeyName)
-
-            let freshKey = SymmetricKey(size: .bits256)
-            let keyData = freshKey.withUnsafeBytes { Data($0) }
-            let saved = self.keychain.saveIdentityKey(keyData, forKey: self.encryptionKeyName)
-            self.encryptionKey = freshKey
-            self.encryptionKeyIsEphemeral = !saved
-            // If the fresh key could not be saved, the old cache may still be
-            // in the keychain; a later recovery must not load it.
-            self.discardPersistedCacheOnRecovery = !saved
-            SecureLogger.logKeyOperation(.generate, keyType: "identity cache encryption key", success: saved)
+            self.wipeLocked()
         }
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: Self.blockedUsersDidChangeNotification, object: nil)
         }
+    }
+
+    func clearIdentityDataKeepingBlocks() {
+        SecureLogger.warning("Clearing identity data, keeping blocks", category: .security)
+
+        // A launch before first unlock has not loaded the saved blocks yet.
+        retryDeferredLoad()
+        queue.sync(flags: .barrier) {
+            let blocks = self.cache.blocksOnly()
+            self.wipeLocked()
+            self.cache = blocks
+            self.rebuildShortPrefixIndexLocked()
+            self.saveIdentityCache(recording: .keepBlocks(blocks))
+        }
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Self.blockedUsersDidChangeNotification, object: nil)
+        }
+    }
+
+    /// Requires `queue`.
+    private func wipeLocked() {
+        cache = IdentityCache()
+        fingerprintsByShortPrefix.removeAll()
+        cacheReadUnavailable = false
+        pendingSave = false
+        // Nothing from before the wipe may come back through a replay.
+        deferredMutations.removeAll()
+
+        // Delete the encrypted cache and previous cache encryption key from
+        // keychain, then generate and persist a fresh encryption key so
+        // post-panic blocks, verifications, and pins remain readable across
+        // the next cold launch instead of being sealed under a deleted key.
+        let deletedCache = keychain.deleteIdentityKey(forKey: cacheKey)
+        SecureLogger.logKeyOperation(.delete, keyType: "identity cache", success: deletedCache)
+        _ = keychain.deleteIdentityKey(forKey: encryptionKeyName)
+
+        let freshKey = SymmetricKey(size: .bits256)
+        let keyData = freshKey.withUnsafeBytes { Data($0) }
+        let saved = keychain.saveIdentityKey(keyData, forKey: encryptionKeyName)
+        encryptionKey = freshKey
+        encryptionKeyIsEphemeral = !saved
+        // If the fresh key could not be saved, the old cache may still be
+        // in the keychain; a later recovery must not load it.
+        discardPersistedCacheOnRecovery = !saved
+        SecureLogger.logKeyOperation(.generate, keyType: "identity cache encryption key", success: saved)
     }
     
     // MARK: - Verification

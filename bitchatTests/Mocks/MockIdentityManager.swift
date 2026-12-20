@@ -128,7 +128,12 @@ final class MockIdentityManager: SecureIdentityStateManagerProtocol, @unchecked 
             authenticatedSigningKeys.removeAll()
         }
     }
-    
+
+    func clearIdentityDataKeepingBlocks() {
+        // The mock's full wipe already leaves the block lists in place.
+        clearAllIdentityData()
+    }
+
     func setVerified(fingerprint: String, verified: Bool) {}
 
     func isVerified(fingerprint: String) -> Bool {

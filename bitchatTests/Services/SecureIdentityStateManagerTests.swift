@@ -856,6 +856,96 @@ final class SecureIdentityStateManagerTests: XCTestCase {
         XCTAssertTrue(nextLaunch.isBlocked(fingerprint: afterWipe))
     }
 
+    func test_clearIdentityDataKeepingBlocks_keepsOnlyBlocksAcrossRelaunch() {
+        let keychain = MockKeychain()
+        let blockedKey = Data(repeating: 0x51, count: 32)
+        let blocked = blockedKey.sha256Fingerprint()
+        let blockedShortID = PeerID(publicKey: blockedKey)
+        let friendKey = Data(repeating: 0x52, count: 32)
+        let friend = friendKey.sha256Fingerprint()
+        let primaryHex = String(repeating: "a1", count: 32)
+        let additionalHex = String(repeating: "a2", count: 32)
+        let standaloneHex = String(repeating: "a3", count: 32)
+
+        let manager = SecureIdentityStateManager(keychain)
+        for (fingerprint, key) in [(blocked, blockedKey), (friend, friendKey)] {
+            manager.upsertCryptographicIdentity(
+                fingerprint: fingerprint,
+                noisePublicKey: key,
+                signingPublicKey: nil,
+                claimedNickname: nil
+            )
+            manager.setVerified(fingerprint: fingerprint, verified: true)
+            manager.updateSocialIdentity(SocialIdentity(
+                fingerprint: fingerprint,
+                localPetname: "petname",
+                claimedNickname: "claimed",
+                trustLevel: .verified,
+                isFavorite: true,
+                isBlocked: false,
+                notes: "note"
+            ))
+        }
+        manager.setBlocked(blocked, isBlocked: true)
+        manager.setAssociatedNostrBlock(forFingerprint: blocked, nostrPubkeyHex: primaryHex)
+        manager.setAssociatedNostrBlock(forFingerprint: blocked, nostrPubkeyHex: additionalHex)
+        manager.setNostrBlocked(standaloneHex, isBlocked: true)
+
+        manager.clearIdentityDataKeepingBlocks()
+
+        let expected = SocialIdentity(
+            fingerprint: blocked,
+            localPetname: nil,
+            claimedNickname: "claimed",
+            trustLevel: .unknown,
+            isFavorite: false,
+            isBlocked: true,
+            notes: nil
+        )
+        let nextLaunch = SecureIdentityStateManager(keychain)
+        for state in [manager, nextLaunch] {
+            XCTAssertEqual(state.getBlockedSocialIdentities(), [expected])
+            XCTAssertEqual(state.getCryptoIdentitiesByPeerIDPrefix(blockedShortID).map(\.publicKey), [blockedKey])
+            XCTAssertEqual(state.getBlockedNostrPubkeys(), [primaryHex, additionalHex, standaloneHex])
+            XCTAssertNil(state.getSocialIdentity(for: friend))
+            XCTAssertTrue(state.getCryptoIdentitiesByPeerIDPrefix(PeerID(publicKey: friendKey)).isEmpty)
+            XCTAssertTrue(state.getVerifiedFingerprints().isEmpty)
+        }
+
+        // An unblock still clears the Nostr keys linked to the same person.
+        nextLaunch.setBlocked(blocked, isBlocked: false)
+        XCTAssertEqual(nextLaunch.getBlockedNostrPubkeys(), [standaloneHex])
+    }
+
+    /// A locked keychain can neither delete the old cache nor save the blocks;
+    /// recovery must keep the blocks and leave the old trust behind.
+    func test_clearIdentityDataKeepingBlocksWhileLocked_recoveryKeepsBlocksOnly() {
+        let keychain = LockableIdentityKeychain()
+        let block = String(repeating: "d8", count: 32)
+        let verified = String(repeating: "d9", count: 32)
+        let blockAfterClear = String(repeating: "da", count: 32)
+
+        let session = SecureIdentityStateManager(keychain)
+        session.setBlocked(block, isBlocked: true)
+        session.setVerified(fingerprint: verified, verified: true)
+
+        keychain.isLocked = true
+        session.clearIdentityDataKeepingBlocks()
+        session.setBlocked(blockAfterClear, isBlocked: true)
+        XCTAssertTrue(session.isBlocked(fingerprint: block))
+        XCTAssertFalse(session.isVerified(fingerprint: verified))
+
+        keychain.isLocked = false
+        session.retryDeferredLoad()
+
+        let nextLaunch = SecureIdentityStateManager(keychain)
+        for state in [session, nextLaunch] {
+            XCTAssertTrue(state.isBlocked(fingerprint: block))
+            XCTAssertTrue(state.isBlocked(fingerprint: blockAfterClear))
+            XCTAssertFalse(state.isVerified(fingerprint: verified))
+        }
+    }
+
     func test_lockedLaunch_explicitUnblocksAndUnverifiesAreRecordedAcrossNoOpGuards() {
         let keychain = LockableIdentityKeychain()
         let noiseKey = Data(repeating: 0x41, count: 32)

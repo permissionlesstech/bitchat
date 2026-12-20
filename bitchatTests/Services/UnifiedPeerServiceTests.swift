@@ -1030,6 +1030,13 @@ private final class TestIdentityManager: SecureIdentityStateManagerProtocol {
         verified.removeAll()
     }
 
+    func clearIdentityDataKeepingBlocks() {
+        socialIdentities = socialIdentities.filter { $0.value.isBlocked }
+        cryptoIdentities = cryptoIdentities.filter { socialIdentities[$0.key] != nil }
+        favorites.removeAll()
+        verified.removeAll()
+    }
+
     func markPrivateMediaCapable(fingerprint: String) {}
     func hasObservedPrivateMediaCapability(fingerprint: String) -> Bool { false }
     func bindAuthenticatedSigningPublicKey(_ signingPublicKey: Data, fingerprint: String) {}
