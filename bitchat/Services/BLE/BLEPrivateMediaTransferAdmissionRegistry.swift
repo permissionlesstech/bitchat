@@ -32,6 +32,11 @@ final class BLEPrivateMediaTransferAdmissionRegistry {
     private let lifetime: TimeInterval = 60 * 60
     private let onActiveExpired: (String) -> Void
     private var entries: [String: Entry] = [:]
+    private var activeCount = 0
+    private var cancelledCount = 0
+    /// Monotonic lower bound on `entries.values.map(\.updatedAt)` so `pruneLocked`
+    /// short-circuits in O(1) without allocating until an entry can actually expire.
+    private var earliestUpdatedAt: Date?
 
     init(onActiveExpired: @escaping (String) -> Void) {
         self.onActiveExpired = onActiveExpired
@@ -46,13 +51,15 @@ final class BLEPrivateMediaTransferAdmissionRegistry {
         let result: BeginResult
         if entries[transferId] != nil {
             result = .alreadyKnown
-        } else if activeCountLocked >= maxActiveEntries {
+        } else if activeCount >= maxActiveEntries {
             // Never evict an admitted transfer: doing so strands its UI
             // placeholder with no completion event. Reject the newcomer and
             // let the caller surface the bounded-pressure failure instead.
             result = .capacityExhausted
         } else {
             entries[transferId] = Entry(state: .active, updatedAt: now)
+            activeCount += 1
+            recordUpdatedAtLowerBoundLocked(now)
             result = .admitted
         }
         lock.unlock()
@@ -65,9 +72,17 @@ final class BLEPrivateMediaTransferAdmissionRegistry {
         lock.lock()
         // Cancel the requested active entry before expiry pruning so a user
         // cancellation wins over a simultaneous timeout notification.
+        if let previous = entries[transferId] {
+            if previous.state == .active {
+                activeCount -= 1
+                cancelledCount += 1
+            }
+        } else {
+            cancelledCount += 1
+        }
         entries[transferId] = Entry(state: .cancelled, updatedAt: now)
+        recordUpdatedAtLowerBoundLocked(now)
         let expiredActive = pruneLocked(now: now)
-        trimCancelledTombstonesLocked()
         lock.unlock()
         notifyExpired(expiredActive)
     }
@@ -78,6 +93,7 @@ final class BLEPrivateMediaTransferAdmissionRegistry {
         let active = entries[transferId]?.state == .active
         if active {
             entries[transferId]?.updatedAt = now
+            recordUpdatedAtLowerBoundLocked(now)
         }
         lock.unlock()
         notifyExpired(expiredActive)
@@ -100,6 +116,7 @@ final class BLEPrivateMediaTransferAdmissionRegistry {
             return nil
         }
         entries[transferId]?.updatedAt = now
+        recordUpdatedAtLowerBoundLocked(now)
         let result = body()
         lock.unlock()
         notifyExpired(expiredActive)
@@ -108,7 +125,16 @@ final class BLEPrivateMediaTransferAdmissionRegistry {
 
     func finish(_ transferId: String) {
         lock.lock()
-        entries.removeValue(forKey: transferId)
+        if let removed = entries.removeValue(forKey: transferId) {
+            if removed.state == .active {
+                activeCount -= 1
+            } else {
+                cancelledCount -= 1
+            }
+            if entries.isEmpty {
+                earliestUpdatedAt = nil
+            }
+        }
         lock.unlock()
     }
 
@@ -128,9 +154,13 @@ final class BLEPrivateMediaTransferAdmissionRegistry {
         notifyExpired(expiredActive)
     }
 
-    private var activeCountLocked: Int {
-        entries.values.reduce(into: 0) { count, entry in
-            if entry.state == .active { count += 1 }
+    private func recordUpdatedAtLowerBoundLocked(_ date: Date) {
+        if let existing = earliestUpdatedAt {
+            if date < existing {
+                earliestUpdatedAt = date
+            }
+        } else {
+            earliestUpdatedAt = date
         }
     }
 
@@ -139,26 +169,52 @@ final class BLEPrivateMediaTransferAdmissionRegistry {
     /// notifications are delivered only after the lock is released.
     private func pruneLocked(now: Date) -> [String] {
         var expiredActive: [String] = []
-        let expiredEntries = entries.filter {
-            now.timeIntervalSince($0.value.updatedAt) > lifetime
-        }
-        for (transferId, entry) in expiredEntries {
-            if entry.state == .active {
-                expiredActive.append(transferId)
+        if let earliest = earliestUpdatedAt, now.timeIntervalSince(earliest) > lifetime {
+            var expiredKeys: [String] = []
+            var nextEarliest: Date?
+            for (transferId, entry) in entries {
+                if now.timeIntervalSince(entry.updatedAt) > lifetime {
+                    expiredKeys.append(transferId)
+                } else if let currentMin = nextEarliest {
+                    if entry.updatedAt < currentMin { nextEarliest = entry.updatedAt }
+                } else {
+                    nextEarliest = entry.updatedAt
+                }
             }
-            entries.removeValue(forKey: transferId)
+            for transferId in expiredKeys {
+                if let removed = entries.removeValue(forKey: transferId) {
+                    if removed.state == .active {
+                        activeCount -= 1
+                        expiredActive.append(transferId)
+                    } else {
+                        cancelledCount -= 1
+                    }
+                }
+            }
+            earliestUpdatedAt = nextEarliest
         }
-        trimCancelledTombstonesLocked()
+        if cancelledCount > maxCancelledTombstones {
+            trimCancelledTombstonesLocked()
+        }
         return expiredActive
     }
 
     private func trimCancelledTombstonesLocked() {
-        let cancelled = entries
-            .filter { $0.value.state == .cancelled }
-            .sorted { $0.value.updatedAt < $1.value.updatedAt }
-        let overflow = max(0, cancelled.count - maxCancelledTombstones)
+        let overflow = cancelledCount - maxCancelledTombstones
+        guard overflow > 0 else { return }
+        var cancelled: [(key: String, updatedAt: Date)] = []
+        cancelled.reserveCapacity(cancelledCount)
+        for (key, entry) in entries where entry.state == .cancelled {
+            cancelled.append((key, entry.updatedAt))
+        }
+        cancelled.sort { $0.updatedAt < $1.updatedAt }
         for victim in cancelled.prefix(overflow) {
-            entries.removeValue(forKey: victim.key)
+            if entries.removeValue(forKey: victim.key) != nil {
+                cancelledCount -= 1
+            }
+        }
+        if entries.isEmpty {
+            earliestUpdatedAt = nil
         }
     }
 

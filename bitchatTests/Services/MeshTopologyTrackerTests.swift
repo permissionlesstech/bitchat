@@ -241,4 +241,90 @@ struct MeshTopologyTrackerTests {
         #expect(tracker.computeRoute(from: a, to: c, requiringVersion: 2) == nil)
     }
 
+    @Test func capacityCapPreservesFreshPeersAndAdmitsAfterStalePrune() throws {
+        let tracker = MeshTopologyTracker(maxTrackedNodes: 3)
+        let a = try hex("0101010101010101")
+        let b = try hex("0202020202020202")
+        let c = try hex("0303030303030303")
+        let d = try hex("0404040404040404")
+        let t0 = Date(timeIntervalSince1970: 1_000)
+
+        tracker.updateNeighbors(for: a, neighbors: [b], at: t0)
+        tracker.updateNeighbors(for: b, neighbors: [a, c], at: t0)
+        tracker.updateNeighbors(for: c, neighbors: [b], at: t0)
+        tracker.recordObservedVersion(2, for: a, at: t0)
+        tracker.recordObservedVersion(2, for: b, at: t0)
+        tracker.recordObservedVersion(2, for: c, at: t0)
+
+        // While all 3 tracked nodes are fresh, a 4th peer is rejected instead of evicting active peers.
+        let t1 = t0.addingTimeInterval(10)
+        tracker.updateNeighbors(for: d, neighbors: [c], at: t1)
+        tracker.recordObservedVersion(2, for: d, at: t1)
+        #expect(tracker.adjacencySnapshot().count == 3)
+        #expect(tracker.adjacencySnapshot()[d] == nil)
+        #expect(tracker.computeRoute(from: a, to: c, requiringVersion: 2, now: t1) == [b])
+
+        // Existing tracked peers can still refresh their claims while at capacity.
+        tracker.updateNeighbors(for: c, neighbors: [b, d], at: t1)
+        #expect(tracker.adjacencySnapshot()[c] == Set([b, d]))
+
+        // Once the older entries expire (>60s), inserting a new peer prunes stale entries first.
+        let t2 = t0.addingTimeInterval(65)
+        tracker.updateNeighbors(for: d, neighbors: [c], at: t2)
+        #expect(tracker.adjacencySnapshot()[d] == Set([c]))
+        #expect(tracker.adjacencySnapshot()[a] == nil)
+        #expect(tracker.adjacencySnapshot()[b] == nil)
+    }
+
+    @Test func observedVersionCapDisplacesUnclaimedBeforeRejectingClaimed() throws {
+        let tracker = MeshTopologyTracker(maxTrackedNodes: 2)
+        let a = try hex("0101010101010101")
+        let b = try hex("0202020202020202")
+        let unclaimed1 = try hex("0a0a0a0a0a0a0a0a")
+        let unclaimed2 = try hex("0b0b0b0b0b0b0b0b")
+        let t0 = Date(timeIntervalSince1970: 2_000)
+
+        // Fill observedVersions with 2 unclaimed peers (no topology claims).
+        tracker.recordObservedVersion(2, for: unclaimed1, at: t0)
+        tracker.recordObservedVersion(2, for: unclaimed2, at: t0.addingTimeInterval(1))
+
+        // Add confirmed claims for A <-> B.
+        tracker.updateNeighbors(for: a, neighbors: [b], at: t0.addingTimeInterval(2))
+        tracker.updateNeighbors(for: b, neighbors: [a], at: t0.addingTimeInterval(2))
+
+        // Claimed peer B can displace the oldest unclaimed entry so v2 routing activates.
+        tracker.recordObservedVersion(2, for: b, at: t0.addingTimeInterval(3))
+        #expect(tracker.computeRoute(from: a, to: b, requiringVersion: 2, now: t0.addingTimeInterval(3)) == [])
+
+        // Another unclaimed peer cannot evict claimed peer B.
+        let unclaimed3 = try hex("0c0c0c0c0c0c0c0c")
+        tracker.recordObservedVersion(2, for: unclaimed3, at: t0.addingTimeInterval(4))
+        #expect(tracker.computeRoute(from: a, to: b, requiringVersion: 2, now: t0.addingTimeInterval(4)) == [])
+    }
+
+    @Test func localNodeUpdateReclaimsSlotWhenCapacityIsFullOfFreshRemotePeers() throws {
+        let tracker = MeshTopologyTracker(maxTrackedNodes: 3)
+        let local = try hex("0000000000000001")
+        let neighbor = try hex("0101010101010101")
+        let remote1 = try hex("0202020202020202")
+        let remote2 = try hex("0303030303030303")
+        let t0 = Date(timeIntervalSince1970: 3_000)
+
+        // Fill capacity with fresh remote peers; direct neighbor is oldest.
+        tracker.updateNeighbors(for: neighbor, neighbors: [local], at: t0)
+        tracker.updateNeighbors(for: remote1, neighbors: [remote2], at: t0.addingTimeInterval(1))
+        tracker.updateNeighbors(for: remote2, neighbors: [remote1], at: t0.addingTimeInterval(2))
+
+        // Local node insertion succeeds while staying within capacity, and evicts
+        // the oldest non-neighbor remote peer rather than our connected neighbor.
+        let t1 = t0.addingTimeInterval(3)
+        tracker.updateNeighbors(for: local, neighbors: [neighbor], isLocal: true, at: t1)
+        let snapshot = tracker.adjacencySnapshot()
+        #expect(snapshot.count == 3)
+        #expect(snapshot[local] == Set([neighbor]))
+        #expect(snapshot[neighbor] == Set([local]))
+        #expect(snapshot[remote1] == nil)
+        #expect(tracker.computeRoute(from: local, to: neighbor, now: t1) == [])
+    }
+
 }

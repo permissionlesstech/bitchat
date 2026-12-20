@@ -18,6 +18,19 @@ struct BLEPeerAnnounceUpdate: Equatable {
     let isNewPeer: Bool
     let wasDisconnected: Bool
     let previousNickname: String?
+    let didChangeObservableState: Bool
+
+    init(
+        isNewPeer: Bool,
+        wasDisconnected: Bool,
+        previousNickname: String?,
+        didChangeObservableState: Bool = true
+    ) {
+        self.isNewPeer = isNewPeer
+        self.wasDisconnected = wasDisconnected
+        self.previousNickname = previousNickname
+        self.didChangeObservableState = didChangeObservableState
+    }
 }
 
 struct BLERemovedPeer: Equatable {
@@ -33,6 +46,15 @@ struct BLEPeerConnectivityChanges: Equatable {
 struct BLEPeerRegistry {
     private var peers: [PeerID: BLEPeerInfo] = [:]
     private(set) var connectedCount: Int = 0
+    /// Wall-clock time when `connectedCount` last dropped from >0 to 0.
+    /// Cleared to `nil` whenever at least one peer is connected. Recorded
+    /// synchronously with the registry mutation so suspended-app notification
+    /// resets still fire even if iOS suspends before a MainActor task runs.
+    private(set) var lastAllPeersDisconnectedAt: Date? = nil
+    /// Most recent completed `>0 -> 0 -> >0` empty-mesh interval, preserved
+    /// after reconnect so MainActor can observe how long the mesh stayed empty
+    /// even if iOS suspended between disconnect and reconnect.
+    private(set) var lastCompletedEmptyInterval: MeshEmptyInterval? = nil
 
     var isEmpty: Bool {
         peers.isEmpty
@@ -46,12 +68,30 @@ struct BLEPeerRegistry {
         Array(peers.keys)
     }
 
-    private mutating func setPeer(_ info: BLEPeerInfo, for key: PeerID) {
+    private mutating func setPeer(_ info: BLEPeerInfo, for key: PeerID, now: Date = Date()) {
+        let previousCount = connectedCount
         let wasConnected = peers[key]?.isConnected ?? false
         if wasConnected != info.isConnected {
             connectedCount += info.isConnected ? 1 : -1
         }
         peers[key] = info
+        updateDisconnectTransitionTimestamp(previousCount: previousCount, now: now)
+    }
+
+    private mutating func updateDisconnectTransitionTimestamp(previousCount: Int, now: Date) {
+        if previousCount == 0 && connectedCount > 0 {
+            if let disconnectedAt = lastAllPeersDisconnectedAt {
+                lastCompletedEmptyInterval = MeshEmptyInterval(
+                    disconnectedAt: disconnectedAt,
+                    reconnectedAt: now
+                )
+            }
+            lastAllPeersDisconnectedAt = nil
+        } else if connectedCount > 0 {
+            lastAllPeersDisconnectedAt = nil
+        } else if previousCount > 0 && connectedCount == 0 {
+            lastAllPeersDisconnectedAt = now
+        }
     }
 
     var connectedPeerIDs: [PeerID] {
@@ -76,9 +116,12 @@ struct BLEPeerRegistry {
         peers
     }
 
-    mutating func removeAll() {
+    mutating func removeAll(now: Date = Date()) {
+        let previousCount = connectedCount
         peers.removeAll()
         connectedCount = 0
+        lastCompletedEmptyInterval = nil
+        updateDisconnectTransitionTimestamp(previousCount: previousCount, now: now)
     }
 
     func info(for peerID: PeerID) -> BLEPeerInfo? {
@@ -86,15 +129,17 @@ struct BLEPeerRegistry {
     }
 
     mutating func upsert(_ info: BLEPeerInfo) {
-        setPeer(info, for: info.peerID)
+        setPeer(info, for: info.peerID, now: info.lastSeen)
     }
 
     @discardableResult
-    mutating func remove(_ peerID: PeerID) -> BLEPeerInfo? {
+    mutating func remove(_ peerID: PeerID, now: Date = Date()) -> BLEPeerInfo? {
+        let previousCount = connectedCount
         guard let removed = peers.removeValue(forKey: peerID) else { return nil }
         if removed.isConnected {
             connectedCount -= 1
         }
+        updateDisconnectTransitionTimestamp(previousCount: previousCount, now: now)
         return removed
     }
 
@@ -178,19 +223,19 @@ struct BLEPeerRegistry {
         }
     }
 
-    mutating func markDisconnected(_ peerID: PeerID) {
+    mutating func markDisconnected(_ peerID: PeerID, now: Date = Date()) {
         guard var info = peers[peerID] else { return }
         info.isConnected = false
-        setPeer(info, for: peerID)
+        setPeer(info, for: peerID, now: now)
     }
 
     /// Flips an already-known peer to connected. Returns false when the peer
     /// is unknown or already connected (nothing changed).
     @discardableResult
-    mutating func markConnected(_ peerID: PeerID) -> Bool {
+    mutating func markConnected(_ peerID: PeerID, now: Date = Date()) -> Bool {
         guard var info = peers[peerID], !info.isConnected else { return false }
         info.isConnected = true
-        setPeer(info, for: peerID)
+        setPeer(info, for: peerID, now: now)
         return true
     }
 
@@ -234,26 +279,44 @@ struct BLEPeerRegistry {
             return nil
         }
 
+        let normalizedNickname = nickname.normalizedNickname
+        let effectiveSigningKey = signingPublicKey ?? existing?.signingPublicKey
+        let effectiveCapabilities = capabilities ?? []
+        let didChangeObservableState: Bool
+        if let existing {
+            didChangeObservableState = existing.nickname != normalizedNickname
+                || existing.isConnected != isConnected
+                || existing.noisePublicKey != noisePublicKey
+                || existing.signingPublicKey != effectiveSigningKey
+                || !existing.isVerifiedNickname
+                || existing.capabilities != effectiveCapabilities
+                || existing.bridgeGeohash != bridgeGeohash
+        } else {
+            didChangeObservableState = true
+        }
+
         let update = BLEPeerAnnounceUpdate(
             isNewPeer: existing == nil,
             wasDisconnected: existing?.isConnected == false,
-            previousNickname: existing?.nickname
+            previousNickname: existing?.nickname,
+            didChangeObservableState: didChangeObservableState
         )
 
         setPeer(
             BLEPeerInfo(
                 peerID: existing?.peerID ?? peerID,
-                nickname: nickname.normalizedNickname,
+                nickname: normalizedNickname,
                 isConnected: isConnected,
                 noisePublicKey: noisePublicKey,
                 // Never drop an already-pinned signing key.
-                signingPublicKey: signingPublicKey ?? existing?.signingPublicKey,
+                signingPublicKey: effectiveSigningKey,
                 isVerifiedNickname: true,
                 lastSeen: now,
-                capabilities: capabilities ?? [],
+                capabilities: effectiveCapabilities,
                 bridgeGeohash: bridgeGeohash
             ),
-            for: peerID
+            for: peerID,
+            now: now
         )
 
         return update
@@ -276,13 +339,13 @@ struct BLEPeerRegistry {
                 if !state.isConnected {
                     var updated = peer
                     updated.isConnected = false
-                    setPeer(updated, for: peerID)
+                    setPeer(updated, for: peerID, now: now)
                     changes.disconnectedPeerIDs.append(peerID)
                 }
             }
 
             if !peer.isConnected && age > retention {
-                _ = remove(peerID)
+                _ = remove(peerID, now: now)
                 changes.removedPeers.append(BLERemovedPeer(peerID: peerID, nickname: peer.nickname))
             }
         }
@@ -312,6 +375,8 @@ final class BLEPeerRegistryStore: @unchecked Sendable {
 
     var peerIDs: [PeerID] { read { $0.peerIDs } }
     var connectedCount: Int { read { $0.connectedCount } }
+    var lastAllPeersDisconnectedAt: Date? { read { $0.lastAllPeersDisconnectedAt } }
+    var lastCompletedEmptyInterval: MeshEmptyInterval? { read { $0.lastCompletedEmptyInterval } }
     var connectedPeerIDs: [PeerID] { read { $0.connectedPeerIDs } }
     var connectedRoutingData: [Data] { read { $0.connectedRoutingData } }
     var snapshotByID: [PeerID: BLEPeerInfo] { read { $0.snapshotByID } }

@@ -11,10 +11,11 @@ final class GroupMessageInbox {
         let adminFingerprint: String
     }
 
-    private static let keySyncRequestCooldownSeconds: TimeInterval = 10
+    static let keySyncRequestCooldownSeconds: TimeInterval = 10
 
     private weak var context: (any ChatGroupContext)?
     private let now: () -> Date
+    private let crewRadarStore: CrewRadarStore
     private let onRouteLearned: @MainActor () -> Void
     private var buffer = GroupMessageBuffer()
     private var lastKeySyncRequestAt: [SyncTarget: Date] = [:]
@@ -23,10 +24,12 @@ final class GroupMessageInbox {
     init(
         context: (any ChatGroupContext)?,
         now: @escaping () -> Date,
+        crewRadarStore: CrewRadarStore = .shared,
         onRouteLearned: @escaping @MainActor () -> Void
     ) {
         self.context = context
         self.now = now
+        self.crewRadarStore = crewRadarStore
         self.onRouteLearned = onRouteLearned
     }
 
@@ -34,6 +37,7 @@ final class GroupMessageInbox {
         buffer = GroupMessageBuffer()
         lastKeySyncRequestAt.removeAll()
         isDrainingBufferedMessages = false
+        GroupCrypto.clearVerifiedBindingCacheForPanic()
     }
 
     func removeGroup(_ groupID: Data) {
@@ -128,7 +132,8 @@ final class GroupMessageInbox {
         // the encrypted group envelope (`SignedNostrBinding`) so BLE-formed
         // groups seamlessly gain Nostr delivery and verified member provenance
         // without allowing another member or admin `TLV 0x08` assertion to hijack routes.
-        if let learnedNostrHex = plaintext.senderNostrPubkeyHex {
+        if let learnedNostrHex = plaintext.senderNostrPubkeyHex,
+           context.groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member) != learnedNostrHex {
             let claimedByAnotherKnownContact = group.members.contains { other in
                 guard other.fingerprint != member.fingerprint else { return false }
                 return context.nostrPubkeyHex(forFingerprint: other.fingerprint) == learnedNostrHex
@@ -144,11 +149,20 @@ final class GroupMessageInbox {
             }
         }
 
+        // Reject far-future authenticated timestamps rather than clamping arbitrary UInt64 values.
+        let currentTime = now()
+        let currentMs = UInt64(max(0, currentTime.timeIntervalSince1970 * 1000))
+        if plaintext.timestampMs > currentMs,
+           plaintext.timestampMs - currentMs > TransportConfig.bleMaxTimestampSkewMs {
+            SecureLogger.warning("Dropping group message with excessive future timestamp skew", category: .security)
+            return true
+        }
+
         // Record sender-signed Crew Radar location beacons and check-ins.
         if plaintext.crewLocation != nil || plaintext.crewCheckIn != nil {
             let senderName = member.nickname.isEmpty ? plaintext.senderNickname : member.nickname
-            let msgDate = min(Date(timeIntervalSince1970: TimeInterval(plaintext.timestampMs) / 1000), Date())
-            CrewRadarStore.shared.recordTelemetry(
+            let msgDate = min(Date(timeIntervalSince1970: TimeInterval(plaintext.timestampMs) / 1000), currentTime)
+            crewRadarStore.recordTelemetry(
                 groupID: group.groupID,
                 memberFingerprint: member.fingerprint,
                 nickname: senderName,
@@ -164,9 +178,7 @@ final class GroupMessageInbox {
         }
 
         let groupPeerID = group.peerID
-        // Trust the authenticated inner timestamp (clamped so a future-dated
-        // message cannot pin itself to the bottom of the timeline).
-        let messageDate = min(Date(timeIntervalSince1970: TimeInterval(plaintext.timestampMs) / 1000), Date())
+        let messageDate = min(Date(timeIntervalSince1970: TimeInterval(plaintext.timestampMs) / 1000), currentTime)
         let senderName = member.nickname.isEmpty ? plaintext.senderNickname : member.nickname
         let senderPeerID = PeerID(str: String(member.fingerprint.prefix(16)))
         let message = BitchatMessage(

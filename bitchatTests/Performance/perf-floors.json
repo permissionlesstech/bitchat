@@ -65,6 +65,15 @@
     "globe.cullAndRingContains": 3818,
     "media.quotaUnderCap": 4253
   },
+  "_reference_local_numbers_2026_12": {
+    "ble.fragmentAssembly": 1034314,
+    "ble.inboundWriteCoW": 984006,
+    "reactions.zeroReactionRebuild": 9207727,
+    "locationNotes.dedupAndReactions": 327563,
+    "cashu.exactChangeSelection": 42063,
+    "nse.metadataRoundTrip": 2599,
+    "palette.rebuildAtScale": 1621
+  },
   "floors": {
     "nostrInbound.fresh": 450,
     "nostrInbound.duplicate": 250000,
@@ -93,7 +102,14 @@
     "feed.mergeAndOrganizeTop": 45,
     "search.matchingMessageIDs": 41000,
     "globe.cullAndRingContains": 440,
-    "media.quotaUnderCap": 180
+    "media.quotaUnderCap": 180,
+    "ble.fragmentAssembly": 100000,
+    "ble.inboundWriteCoW": 90000,
+    "reactions.zeroReactionRebuild": 800000,
+    "locationNotes.dedupAndReactions": 30000,
+    "cashu.exactChangeSelection": 4000,
+    "nse.metadataRoundTrip": 250,
+    "palette.rebuildAtScale": 160
   },
   "_slowest_observed_ci_numbers_2026_06": {
     "nostrInbound.fresh": 918,
