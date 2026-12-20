@@ -78,7 +78,7 @@ struct GroupNoiseBlossomFixTests {
 
     // MARK: - H1 (#27-C-H1): GroupStatePayload TLV 0x08 & 1:1 Nostr Hijack Lockdown
 
-    @Test("H1: GroupStatePayload with TLV 0x08 (memberRouting) rejects missing or mismatched signatureV3")
+    @Test("H1: GroupStatePayload drops TLV 0x08 (memberRouting) without signatureV3 and rejects a mismatched one")
     func groupStatePayloadMemberRoutingRequiresValidSignatureV3() throws {
         let creator = MemberFixture(nickname: "creator")
         let alice = MemberFixture(nickname: "alice")
@@ -108,13 +108,16 @@ struct GroupNoiseBlossomFixTests {
         #expect(decodedValid.verifyCreatorSignature())
 
         // 1. Strip TLV 0x0C (signatureV3) from wire bytes while keeping valid TLV 0x07 (v1 signature) and TLV 0x08:
-        //    must fail closed on decode (never fall back to v1/v2 leaving TLV 0x08 unsigned).
+        //    this is also what v2.0.0 and v2.1.0 admins send. Decode drops the unsigned routing and
+        //    keeps the state, so TLV 0x08 is never trusted without a v3 signature.
         let fields = try #require(GroupTLV.parse(validBytes))
         var strippedBytes = Data()
         for (type, value) in fields where type != 0x0C {
             try GroupTLV.put(type, value, into: &strippedBytes)
         }
-        #expect(GroupStatePayload.decode(strippedBytes) == nil)
+        let strippedState = try #require(GroupStatePayload.decode(strippedBytes))
+        #expect(strippedState.members.allSatisfy { $0.nostrPubkeyHex == nil })
+        #expect(strippedState.verifyCreatorSignature())
 
         // 2. Direct in-memory construction with member nostrPubkeyHex and signatureV3 == nil
         //    must also fail verifyCreatorSignature() and verifyAuthorizedSignature().
