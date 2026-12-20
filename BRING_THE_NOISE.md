@@ -84,9 +84,11 @@ final class NoiseSessionManager {
     }
 
     private var slots: [PeerID: PeerSessionSlot] = [:]
-    private let managerQueue = DispatchQueue(label: "chat.bitchat.noise.manager", attributes: .concurrent)
+    private let managerQueue = DispatchQueue(label: "chat.bitchat.noise.manager")
 }
 ```
+
+`managerQueue` is serial, and every public method enters it with `sync`. A closure that runs on it (an authorization or readiness check, or the body of `withCurrentSessionGeneration`) must never call the manager, not even to read.
 
 ### Handshake Flow (Noise XX)
 
@@ -179,7 +181,7 @@ Higher-level session lifecycle and policy checks additionally surface `NoiseSess
 
 ## Performance & Resilience
 
-- **Low-contention locking**: `NoiseSession` uses `OSAllocatedUnfairLock`, and `NoiseSessionManager` uses a concurrent `DispatchQueue` with barriers for mutations.
+- **Locking**: `NoiseSession` uses `OSAllocatedUnfairLock`, and `NoiseSessionManager` uses one serial `DispatchQueue` for reads, mutations and timers. `BLEService` already encrypts and decrypts on its own serial queue (`mesh.message`), so the serial manager queue removes no parallel work there.
 - **Lazy handshake initiation & collision recovery**: Sessions are created on demand, simultaneous handshakes resolve deterministically without losing an already-established session (via receive-only `QuarantinedTransport` rollback), and bounded recovery retries prevent handshake storms.
 - **DoS & rate limiting**: `NoiseRateLimiter` enforces per-peer and global handshake/message caps (`NoiseSecurityConstants`: 10 handshakes/min per peer, 30/min global; 100 messages/sec per peer, 500/sec global) alongside strict handshake (2 KiB) and message/private-file size ceilings.
 

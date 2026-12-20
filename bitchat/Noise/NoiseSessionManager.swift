@@ -156,6 +156,13 @@ final class NoiseSessionManager: @unchecked Sendable {
     private let ordinaryResponderHandshakeTimeout: TimeInterval
     private let recentInitiatorCompletionGracePeriod: TimeInterval
     private let ordinaryReconnectRollbackCooldown: TimeInterval
+    /// Serial queue that owns `slots`. Every public method enters it with
+    /// `sync`, so a closure that runs on it must never call this manager, not
+    /// even to read: the nested `sync` traps. This covers the `authorize`,
+    /// `authorizeAttempt`, `authorizeDecrypt` and
+    /// `establishedGenerationIsReady` closures, the body of
+    /// `withCurrentSessionGeneration`, and `sessionFactory`.
+    /// The `on...` callbacks run outside this queue and may call the manager.
     private let managerQueue = DispatchQueue(label: "chat.bitchat.noise.manager")
     private let callbackQueue = DispatchQueue(label: "chat.bitchat.noise.callbacks")
 

@@ -813,9 +813,11 @@ final class NoiseEncryptionService: @unchecked Sendable {
         sessionManager.sessionGeneration(for: peerID)
     }
 
-    /// Runs `body` while holding a read lease on the exact session generation.
-    /// Session insertion, replacement, and removal use the same manager
-    /// barrier, so they cannot interleave with an authenticated-state commit.
+    /// Runs `body` on the serial session manager queue while `expected` is the
+    /// current session generation. Session insertion, replacement, and removal
+    /// use the same queue, so they cannot interleave with an
+    /// authenticated-state commit. `body` must not call back into this
+    /// service's session methods, not even to read: the nested `sync` traps.
     func withCurrentSessionGeneration<Result>(
         for peerID: PeerID,
         expected: UUID,
