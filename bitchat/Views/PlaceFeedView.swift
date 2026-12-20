@@ -336,6 +336,77 @@ struct PlaceFeedView: View {
 
 // MARK: - Observed Feed Body
 
+/// Leaf row wrapper isolating per-author `NostrProfileStore` and `NostrFollowsStore`
+/// observation from `PlaceFeedContent`, so incoming kind-0 profiles or follow
+/// toggles never invalidate the parent list or re-run `UnifiedNotices.merge` /
+/// `PlaceFeedOrganizer.organize` across all 500 posts.
+private struct PlaceFeedPostRow: View {
+    let item: NoticeItem
+    let geohash: String
+    let isOwn: Bool
+    let replyCount: Int
+    let reactions: [AggregatedReaction]
+    let onSelectAuthorProfile: (FeedAuthorProfileTarget) -> Void
+    let onBlockPubkey: (String) -> Void
+    let onOpenThread: () -> Void
+    let onToggleReaction: (String) -> Void
+    let onDelete: () -> Void
+
+    private let profileStore = NostrProfileStore.shared
+    private let followsStore = NostrFollowsStore.shared
+
+    var body: some View {
+        let authorHex = item.nostrNote?.pubkey
+        let postSourceGeohash = item.nostrNote?.geohash.trimmedOrNilIfEmpty ?? geohash
+        let resolvedAuthor = item.nostrNote.map {
+            profileStore.displayName(for: $0.pubkey, fallbackNickname: $0.nickname)
+        } ?? item.author
+        let resolvedNip05 = authorHex.flatMap { profileStore.profile(for: $0)?.nip05 }
+        let resolvedTrust = authorHex.map { LocalWebOfTrustService.shared.trust(forNostrPubkey: $0) } ?? .none
+        PlaceFeedPostCard(
+            item: item,
+            isOwn: isOwn,
+            replyCount: replyCount,
+            reactions: reactions,
+            authorDisplayName: resolvedAuthor,
+            authorNip05: resolvedNip05,
+            authorTrust: resolvedTrust,
+            isFollowingAuthor: authorHex.map { followsStore.isFollowing($0) } ?? false,
+            onTapAuthor: authorHex.map { hex in
+                {
+                    onSelectAuthorProfile(FeedAuthorProfileTarget(
+                        pubkeyHex: hex,
+                        fallbackNickname: item.nostrNote?.nickname,
+                        sourceGeohash: postSourceGeohash,
+                        isOwn: isOwn
+                    ))
+                }
+            },
+            onToggleFollow: (!isOwn && authorHex != nil) ? {
+                guard let hex = authorHex else { return }
+                let alias = profileStore.displayName(for: hex, fallbackNickname: item.nostrNote?.nickname)
+                followsStore.toggleFollow(
+                    hex,
+                    alias: alias,
+                    sourceGeohash: postSourceGeohash
+                )
+                if followsStore.isFollowing(hex) {
+                    profileStore.ensureProfiles(for: [hex])
+                }
+            } : nil,
+            onBlockAuthor: (!isOwn && authorHex != nil) ? {
+                guard let hex = authorHex else { return }
+                LocalWebOfTrustService.shared.blockNostrAuthor(hex)
+                followsStore.unfollow(hex)
+                onBlockPubkey(hex.lowercased())
+            } : nil,
+            onOpenThread: onOpenThread,
+            onToggleReaction: onToggleReaction,
+            onDelete: onDelete
+        )
+    }
+}
+
 private struct PlaceFeedContent: View {
     let channel: GeohashChannel
     let senderNickname: String
@@ -361,7 +432,6 @@ private struct PlaceFeedContent: View {
     let maxDraftLines: Int
 
     private let profileStore = NostrProfileStore.shared
-    private let followsStore = NostrFollowsStore.shared
     @ThemedPalette private var palette
     @State private var blockedPubkeys: Set<String> = LocalWebOfTrustService.shared.blockedNostrPubkeys()
     @State private var selectedAuthorProfile: FeedAuthorProfileTarget?
@@ -455,50 +525,14 @@ private struct PlaceFeedContent: View {
                 } else {
                     ForEach(items) { item in
                         let own = isOwn(item)
-                        let authorHex = item.nostrNote?.pubkey
-                        let postSourceGeohash = item.nostrNote?.geohash.trimmedOrNilIfEmpty ?? geohash
-                        let resolvedAuthor = item.nostrNote.map {
-                            profileStore.displayName(for: $0.pubkey, fallbackNickname: $0.nickname)
-                        } ?? item.author
-                        let resolvedNip05 = authorHex.flatMap { profileStore.profile(for: $0)?.nip05 }
-                        let resolvedTrust = authorHex.map { LocalWebOfTrustService.shared.trust(forNostrPubkey: $0) } ?? .none
-                        PlaceFeedPostCard(
+                        PlaceFeedPostRow(
                             item: item,
+                            geohash: geohash,
                             isOwn: own,
                             replyCount: item.nostrNote.map { manager.replyCount(forRootID: $0.id) } ?? 0,
                             reactions: item.nostrNote.map { manager.reactions(forNoteID: $0.id) } ?? [],
-                            authorDisplayName: resolvedAuthor,
-                            authorNip05: resolvedNip05,
-                            authorTrust: resolvedTrust,
-                            isFollowingAuthor: authorHex.map { followsStore.isFollowing($0) } ?? false,
-                            onTapAuthor: authorHex.map { hex in
-                                {
-                                    selectedAuthorProfile = FeedAuthorProfileTarget(
-                                        pubkeyHex: hex,
-                                        fallbackNickname: item.nostrNote?.nickname,
-                                        sourceGeohash: postSourceGeohash,
-                                        isOwn: own
-                                    )
-                                }
-                            },
-                            onToggleFollow: (!own && authorHex != nil) ? {
-                                guard let hex = authorHex else { return }
-                                let alias = profileStore.displayName(for: hex, fallbackNickname: item.nostrNote?.nickname)
-                                followsStore.toggleFollow(
-                                    hex,
-                                    alias: alias,
-                                    sourceGeohash: postSourceGeohash
-                                )
-                                if followsStore.isFollowing(hex) {
-                                    profileStore.ensureProfiles(for: [hex])
-                                }
-                            } : nil,
-                            onBlockAuthor: (!own && authorHex != nil) ? {
-                                guard let hex = authorHex else { return }
-                                LocalWebOfTrustService.shared.blockNostrAuthor(hex)
-                                followsStore.unfollow(hex)
-                                blockedPubkeys.insert(hex.lowercased())
-                            } : nil,
+                            onSelectAuthorProfile: { selectedAuthorProfile = $0 },
+                            onBlockPubkey: { blockedPubkeys.insert($0) },
                             onOpenThread: {
                                 if let note = item.nostrNote {
                                     selectedThreadRoot = note
@@ -969,7 +1003,7 @@ private struct PlaceFeedComposerBar: View {
                 .textFieldStyle(.plain)
                 .bitchatFont(size: 15)
                 .foregroundColor(palette.primary)
-                .autocorrectionDisabled(false)
+                .privacyAutocorrectionDisabled()
                 #if os(iOS)
                 .textInputAutocapitalization(.sentences)
                 #endif

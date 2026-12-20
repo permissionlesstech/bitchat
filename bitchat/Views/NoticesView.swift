@@ -169,7 +169,7 @@ private struct NoticesComposerBar: View {
                     .textFieldStyle(.plain)
                     .bitchatFont(size: 15)
                     .foregroundColor(palette.primary)
-                    .autocorrectionDisabled(false)
+                    .privacyAutocorrectionDisabled()
                     #if os(iOS)
                     .textInputAutocapitalization(.sentences)
                     #endif

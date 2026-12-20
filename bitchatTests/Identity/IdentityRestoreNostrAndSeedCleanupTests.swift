@@ -194,10 +194,10 @@ struct IdentityRestoreNostrAndSeedCleanupTests {
             relayManager.confirmedSends[confirmedEvent.id] = NostrRelayManager.ConfirmedSendState(
                 token: UUID(),
                 event: confirmedEvent,
-                encodedMessage: "[\"EVENT\",{}]",
                 awaitingPools: [],
                 awaitingConnectPools: [poolKey],
-                deferredPools: [],
+                pendingOKCountByPool: [:],
+                pendingWriteTokensByPool: [:],
                 completion: { accepted in confirmedOutcomes.append(accepted) }
             )
 

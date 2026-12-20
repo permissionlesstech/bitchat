@@ -387,6 +387,9 @@ struct ContactDetailSheet: View {
                 }
 
                 if fpState.canEditLocalAlias && !summary.isGeoPeer && !summary.isBridgedPeer {
+                    let isRAMOnlyContact = !privateConversationModel.allowsEncryptedMediaDiskCache(
+                        for: summary.conversationPeerID ?? conversationPeerID ?? peerID
+                    )
                     VStack(alignment: .leading, spacing: 6) {
                         Text(String(localized: "fingerprint.local_alias.label", defaultValue: "Local Alias", comment: "Label for local alias field"))
                             .bitchatFont(size: 11, weight: .semibold)
@@ -399,6 +402,7 @@ struct ContactDetailSheet: View {
                         .textFieldStyle(.plain)
                         .bitchatFont(size: 14)
                         .foregroundColor(palette.primary)
+                        .privacyAutocorrectionDisabled(isRAMOnlyContact)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 8)
                         .background(palette.background)
@@ -1045,13 +1049,14 @@ private struct ContactMediaThumbnail: View {
         .buttonStyle(.plain)
         .accessibilityLabel(String(localized: "media.image.accessibility.preview", defaultValue: "Shared photo", comment: "Accessibility label for a shared photo thumbnail"))
         .task(id: url) {
-            if let cached = ImageDownsampler.cachedImage(for: url, maxPixelSize: 200) {
+            let thumbSize = ImageDownsampler.contactThumbnailMaxPixelSize
+            if let cached = ImageDownsampler.cachedImage(for: url, maxPixelSize: thumbSize) {
                 image = cached
                 return
             }
             let targetURL = url
             let loaded = await Task.detached(priority: .userInitiated) {
-                ImageDownsampler.loadDownsampledImage(from: targetURL, maxPixelSize: 200)
+                ImageDownsampler.loadDownsampledImage(from: targetURL, maxPixelSize: thumbSize)
             }.value
             if !Task.isCancelled, let loaded {
                 image = loaded
