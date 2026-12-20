@@ -1702,7 +1702,7 @@ struct ChatViewModelMediaTransferTests {
     }
 
     @Test @MainActor
-    func sendVoiceNote_afterCoAdminRemovesOwnEntryIsBlocked() async throws {
+    func sendVoiceNote_toStoredGroupWithoutOwnRosterEntryIsBlocked() async throws {
         try await SharedStateTestGate.shared.withSharedAccess {
             let (viewModel, _) = makeTestableViewModel()
             let myFingerprint = viewModel.myNoiseFingerprint()
@@ -1730,14 +1730,12 @@ struct ChatViewModelMediaTransferTests {
             viewModel.selectedPrivateChatPeer = group.peerID
             #expect(viewModel.isActiveGroup(group.peerID))
 
-            if case .error(let message) = viewModel.groupCoordinator.removeMember(nickname: "@\(viewModel.nickname)") {
-                Issue.record("Unexpected removeMember error: \(message)")
-            }
-
-            // The group and its new key stay, but the local member is gone.
-            let stored = try #require(viewModel.groupStore.group(for: group.peerID))
-            #expect(stored.epoch == 2)
-            #expect(!stored.isMember(fingerprint: myFingerprint))
+            // Older versions let a co-admin remove their own entry. The group
+            // and its new key stayed in the store, without the local member.
+            _ = try #require(viewModel.groupStore.rotateKey(
+                groupID: group.groupID,
+                members: group.members.filter { $0.fingerprint != myFingerprint }
+            ))
             #expect(viewModel.groupStore.key(forGroupID: group.groupID) != nil)
 
             #expect(!viewModel.isActiveGroup(group.peerID))

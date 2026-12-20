@@ -1503,6 +1503,40 @@ struct ChatGroupCoordinatorContextTests {
     }
 
     @Test
+    func coAdminCannotRemoveTheirOwnEntry() throws {
+        let alice = TestIdentity(seed: 0x31, nickname: "alice")
+        let bob = TestIdentity(seed: 0x32, nickname: "bob")
+        let ctx = MockChatGroupContext(identity: bob)
+        let coord = ChatGroupCoordinator(context: ctx)
+        let group = BitchatGroup(
+            groupID: Data(repeating: 0x5D, count: BitchatGroup.groupIDLength),
+            name: "admins",
+            epoch: 1,
+            members: [alice.member, bob.member],
+            creatorFingerprint: alice.fingerprint,
+            adminFingerprints: [alice.fingerprint, bob.fingerprint]
+        )
+        #expect(ctx.groupStore.upsert(group, key: Data(repeating: 0x51, count: BitchatGroup.keyLength)))
+        ctx.selectedPrivateChatPeer = group.peerID
+
+        let results = [
+            coord.removeMember(nickname: "@bob"),
+            coord.removeMember(fingerprint: bob.fingerprint, from: group.peerID)
+        ]
+        for result in results {
+            guard case .error(let message) = result else {
+                Issue.record("Expected removing the own entry to fail")
+                continue
+            }
+            #expect(message.hasSuffix("/group leave"))
+        }
+
+        let stored = try #require(ctx.groupStore.group(withID: group.groupID))
+        #expect(stored.epoch == 1)
+        #expect(stored.isMember(fingerprint: bob.fingerprint))
+    }
+
+    @Test
     func slashCommandGroupInviteRemoveListLeaveAndUnknownSend() throws {
         let alice = TestIdentity(seed: 0x41, nickname: "alice")
         let bob = TestIdentity(seed: 0x42, nickname: "bob")

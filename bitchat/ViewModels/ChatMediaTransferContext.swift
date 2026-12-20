@@ -225,8 +225,8 @@ extension ChatViewModel: ChatMediaTransferContext {
     }
 
     func isActiveGroup(_ peerID: PeerID) -> Bool {
-        // A co-admin who removes their own entry keeps the group and the new
-        // key, so the key alone does not prove membership.
+        // Older versions let a co-admin remove their own entry but kept the
+        // group and the new key, so the key alone does not prove membership.
         guard let group = groupStore.group(for: peerID),
               group.isMember(fingerprint: myNoiseFingerprint()) else { return false }
         return groupStore.key(forGroupID: group.groupID) != nil

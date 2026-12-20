@@ -404,6 +404,11 @@ final class ChatGroupCoordinator {
         guard member.fingerprint != group.creatorFingerprint else {
             return .error(message: String(localized: "system.group.cannot_remove_creator", comment: "Error when the creator tries to remove themselves"))
         }
+        // Removing our own entry would keep the group here without membership.
+        guard member.fingerprint != context.myNoiseFingerprint() else {
+            let leave = String(localized: "groups.action.leave", defaultValue: "Leave Group", comment: "Destructive button to leave a group")
+            return .error(message: "\(leave): /group leave")
+        }
         context.groupStore.markLocallyParticipated(groupID: group.groupID)
         let remaining = enrichedRoutingMembers(
             group.members.filter { $0.fingerprint != member.fingerprint },
