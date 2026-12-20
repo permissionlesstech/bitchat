@@ -101,13 +101,15 @@ struct CashuMintClientTests {
         }
     }
 
-    @Test("NUT-01 fetchKeys validates hex keyset ID, verifies matching response ID, and filters invalid pubkeys")
+    @Test("NUT-01/NUT-02 fetchKeys validates hex keyset ID, verifies NUT-02 commitment, and filters invalid pubkeys")
     func fetchKeysSanitizesAndFilters() async throws {
-        let validPub = "02" + String(repeating: "a", count: 64)
+        // secp256k1 generator point G (valid compressed public key)
+        let validPub = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        let validID = try #require(CashuMintClient.deriveNUT02V1KeysetID(from: [1: validPub]))
         let client = makeClient { req in
-            #expect(req.url?.path == "/v1/keys/00ad268c")
+            #expect(req.url?.path == "/v1/keys/\(validID)")
             let body = """
-            {"keysets":[{"id":"00ad268c","keys":{
+            {"keysets":[{"id":"\(validID)","keys":{
                 "1":"\(validPub.uppercased())",
                 "0":"\(validPub)",
                 "-4":"\(validPub)",
@@ -117,8 +119,20 @@ struct CashuMintClientTests {
             return (Data(body.utf8), self.makeHTTPResponse(url: req.url!, statusCode: 200))
         }
 
-        let keys = try await client.fetchKeys(mintURL: "https://mint.example.com", keysetID: "00AD268C")
+        let keys = try await client.fetchKeys(mintURL: "https://mint.example.com", keysetID: validID.uppercased())
         #expect(keys == [1: validPub])
+
+        // Forged pubkey under the same keyset ID must fail NUT-02 commitment check
+        let altPub = "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+        let forgedCommitmentClient = makeClient { req in
+            let body = """
+            {"keysets":[{"id":"\(validID)","keys":{"1":"\(altPub)"}}]}
+            """
+            return (Data(body.utf8), self.makeHTTPResponse(url: req.url!, statusCode: 200))
+        }
+        await #expect(throws: CashuMintError.invalidResponse) {
+            _ = try await forgedCommitmentClient.fetchKeys(mintURL: "https://mint.example.com", keysetID: validID)
+        }
 
         await #expect(throws: CashuMintError.invalidResponse) {
             _ = try await client.fetchKeys(mintURL: "https://mint.example.com", keysetID: "../00ad268c!@#")
@@ -130,19 +144,19 @@ struct CashuMintClientTests {
 
         let mismatchedIDClient = makeClient { req in
             let body = """
-            {"keysets":[{"id":"00bd9999","keys":{"1":"\(validPub)"}}]}
+            {"keysets":[{"id":"00bd999900000000","keys":{"1":"\(validPub)"}}]}
             """
             return (Data(body.utf8), self.makeHTTPResponse(url: req.url!, statusCode: 200))
         }
         await #expect(throws: CashuMintError.invalidResponse) {
-            _ = try await mismatchedIDClient.fetchKeys(mintURL: "https://mint.example.com", keysetID: "00ad268c")
+            _ = try await mismatchedIDClient.fetchKeys(mintURL: "https://mint.example.com", keysetID: validID)
         }
 
         let emptyClient = makeClient { req in
             (Data(#"{"keysets":[]}"#.utf8), self.makeHTTPResponse(url: req.url!, statusCode: 200))
         }
         await #expect(throws: CashuMintError.invalidResponse) {
-            _ = try await emptyClient.fetchKeys(mintURL: "https://mint.example.com", keysetID: "00ad268c")
+            _ = try await emptyClient.fetchKeys(mintURL: "https://mint.example.com", keysetID: validID)
         }
     }
 

@@ -15,6 +15,8 @@
 //
 
 import BitLogger
+import BitSecp256k1
+import CryptoKit
 import Foundation
 import Tor
 
@@ -250,6 +252,63 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
         return decoded.keysets
     }
 
+    /// Computes the Cashu NUT-02 v1 keyset ID (`"00"` + first 7 bytes of SHA-256 over
+    /// the concatenation of 33-byte compressed public keys sorted ascending by numeric amount).
+    nonisolated static func deriveNUT02V1KeysetID(from keys: [Int: String]) -> String? {
+        guard !keys.isEmpty else { return nil }
+        let sorted = keys.sorted { $0.key < $1.key }
+        var preimage = Data()
+        preimage.reserveCapacity(sorted.count * 33)
+        for (amount, pubHex) in sorted {
+            guard amount > 0,
+                  let pubData = Data(hexString: pubHex),
+                  pubData.count == 33,
+                  BitSecp256k1.isValidCompressedPublicKey(pubData) else {
+                return nil
+            }
+            preimage.append(pubData)
+        }
+        let digest = Data(SHA256.hash(data: preimage))
+        var idBytes = Data([0x00])
+        idBytes.append(contentsOf: digest.prefix(7))
+        return idBytes.hexEncodedString()
+    }
+
+    /// Computes the Cashu NUT-02 v2 keyset ID (`"01"` + 32-byte SHA-256 over
+    /// `"amount:pubkey_hex,..."` + `"|unit:<unit>"` [+ `"|input_fee_ppk:<fee>"`] [+ `"|final_expiry:<exp>"`]).
+    nonisolated static func deriveNUT02V2KeysetID(
+        from keys: [Int: String],
+        unit: String,
+        inputFeePPK: Int?,
+        finalExpiry: Int?
+    ) -> String? {
+        guard !keys.isEmpty, !unit.isEmpty else { return nil }
+        let sorted = keys.sorted { $0.key < $1.key }
+        var pairs: [String] = []
+        pairs.reserveCapacity(sorted.count)
+        for (amount, pubHex) in sorted {
+            guard amount > 0,
+                  let pubData = Data(hexString: pubHex),
+                  pubData.count == 33,
+                  BitSecp256k1.isValidCompressedPublicKey(pubData) else {
+                return nil
+            }
+            pairs.append("\(amount):\(pubHex.lowercased())")
+        }
+        var preimage = pairs.joined(separator: ",")
+        preimage += "|unit:\(unit.lowercased())"
+        if let inputFeePPK, inputFeePPK > 0 {
+            preimage += "|input_fee_ppk:\(inputFeePPK)"
+        }
+        if let finalExpiry {
+            preimage += "|final_expiry:\(finalExpiry)"
+        }
+        let digest = Data(SHA256.hash(data: Data(preimage.utf8)))
+        var idBytes = Data([0x01])
+        idBytes.append(digest)
+        return idBytes.hexEncodedString()
+    }
+
     func fetchKeys(mintURL: String, keysetID: String) async throws -> [Int: String] {
         let trimmedID = keysetID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedID.isEmpty,
@@ -261,7 +320,16 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
         let data = try await send(mintURL: mintURL, path: "/v1/keys/\(normalizedID)", method: "GET", body: nil)
         struct KeysetEntry: Decodable {
             let id: String
+            let unit: String?
+            let inputFeePPK: Int?
+            let finalExpiry: Int?
             let keys: [String: String]
+
+            enum CodingKeys: String, CodingKey {
+                case id, unit, keys
+                case inputFeePPK = "input_fee_ppk"
+                case finalExpiry = "final_expiry"
+            }
         }
         struct Response: Decodable {
             let keysets: [KeysetEntry]
@@ -272,11 +340,37 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
         }
         var result: [Int: String] = [:]
         for (amountStr, pubHex) in entry.keys {
-            if let amount = Int(amountStr), amount > 0, Data(hexString: pubHex)?.count == 33 {
+            if let amount = Int(amountStr),
+               amount > 0,
+               let pubData = Data(hexString: pubHex),
+               pubData.count == 33,
+               BitSecp256k1.isValidCompressedPublicKey(pubData) {
                 result[amount] = pubHex.lowercased()
             }
         }
         guard !result.isEmpty else {
+            throw CashuMintError.invalidResponse
+        }
+        // NUT-02 keyset ID commitment verification: bind returned denomination pubkeys
+        // cryptographically to `keysetID` so a malicious mint cannot serve unique
+        // user-tagging pubkeys under a shared keyset ID.
+        if normalizedID.hasPrefix("00") {
+            guard normalizedID.count == 16,
+                  Self.deriveNUT02V1KeysetID(from: result) == normalizedID else {
+                throw CashuMintError.invalidResponse
+            }
+        } else if normalizedID.hasPrefix("01") {
+            guard normalizedID.count == 66,
+                  let unit = entry.unit,
+                  Self.deriveNUT02V2KeysetID(
+                      from: result,
+                      unit: unit,
+                      inputFeePPK: entry.inputFeePPK,
+                      finalExpiry: entry.finalExpiry
+                  ) == normalizedID else {
+                throw CashuMintError.invalidResponse
+            }
+        } else {
             throw CashuMintError.invalidResponse
         }
         return result
