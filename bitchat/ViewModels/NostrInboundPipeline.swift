@@ -243,12 +243,10 @@ extension ChatViewModel {
         // Ed25519 + BIP-340 Schnorr `SignedNostrBinding` proved ownership of
         // `normalized` AND matches our authenticated `identityManager` signing key
         // for that member — never trust third-party `GroupStatePayload.memberRouting`.
-        for group in groupStore.groups {
-            for member in group.members {
-                if let verified = verifiedGroupMemberDirectNostrRoute(for: member, in: group),
-                   verified.pubkeyHex == normalized {
-                    return PeerID(hexData: verified.noisePublicKey)
-                }
+        for (group, member) in groupStore.verifiedMembers(forNostrPubkeyHex: normalized) {
+            if let verified = verifiedGroupMemberDirectNostrRoute(for: member, in: group),
+               verified.pubkeyHex == normalized {
+                return PeerID(hexData: verified.noisePublicKey)
             }
         }
         return nil
@@ -309,9 +307,7 @@ extension ChatViewModel {
 
     func noteAuthenticatedSiblingSelfCopyReceived() {
         _ = DeviceLinkingService.shared.recordImplicitLinkedDeviceIfNeeded()
-        messageRouter.nostrTransport?.shouldPublishMultiDeviceSelfCopies = {
-            DeviceLinkingService.shared.hasLinkedDevices
-        }
+        installMultiDeviceSelfCopyPolicy(hasLinkedDevices: { DeviceLinkingService.shared.hasLinkedDevices })
     }
 }
 
@@ -349,12 +345,13 @@ final class NostrInboundPipeline: @unchecked Sendable {
     func invalidateInFlightDecrypts() {
         wipeGeneration &+= 1
         inFlightGiftWrapIDs.removeAll()
+        geoEventLogCount = 0
     }
 
     init(
         context: any NostrInboundPipelineContext,
         presence: GeoPresenceTracker,
-        peerInteropStore: NostrPeerInteropStore = .shared,
+        peerInteropStore: NostrPeerInteropStore = NostrPeerInteropStore(),
         linkingService: DeviceLinkingService? = nil
     ) {
         self.context = context
@@ -757,10 +754,11 @@ final class NostrInboundPipeline: @unchecked Sendable {
 
             let convKey: PeerID
             if isGeohashDM {
-                convKey = PeerID(nostr_: senderPubkey)
-                if let geohash {
-                    context.registerGeoDMGeohash(geohash, for: convKey)
-                }
+                // Keyed by geohash and sender, so a location DM never joins
+                // the sender's account DM thread or another location's thread.
+                guard let geohash else { return }
+                convKey = PeerID(nostr_: senderPubkey, geohash: geohash)
+                context.registerGeoDMGeohash(geohash, for: convKey)
                 context.registerNostrKeyMapping(senderPubkey, for: convKey)
             } else if senderPubkey.lowercased() == recipientIdentity.publicKeyHex.lowercased() {
                 if payload.type == .privateMessage,

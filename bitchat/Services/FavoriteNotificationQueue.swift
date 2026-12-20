@@ -702,6 +702,7 @@ final class FavoriteNotificationQueue {
         var cachedNostrNpub: String?
         let senderNostrPubkeyHex: String?
         let senderNoiseFingerprint: String?
+        let customFavoritePayload: String?
         var queuedAt: Date
         var nostrAttempts: Int = 0
         var inFlightNostr: InFlightNostrPublish?
@@ -810,11 +811,17 @@ final class FavoriteNotificationQueue {
         notifyPendingNostrStateIfChanged()
     }
 
-    func send(to peerID: PeerID, isFavorite: Bool) {
+    func send(
+        to peerID: PeerID,
+        isFavorite: Bool,
+        recipientNpubHint: String? = nil,
+        customFavoritePayload: String? = nil
+    ) {
         defer { notifyPendingNostrStateIfChanged() }
         let currentSenderPubkeyHex = routes.nostrTransport?.currentFavoriteNotificationSenderPubkeyHex()
         let currentNoiseFingerprint = currentSenderNoiseFingerprint()
-        let liveNpub = routes.nostrTransport?.favoriteNotificationNpub(for: peerID)
+        let normalizedHintNpub = FavoritesPersistenceService.normalizeNostrNpub(recipientNpubHint)
+        let liveNpub = routes.nostrTransport?.favoriteNotificationNpub(for: peerID) ?? normalizedHintNpub
         if isBlocked(peerIDs: [peerID], npubs: [liveNpub]) {
             cancelPendingMeshSend(for: peerID)
             _ = clearPendingFavoriteNotification(for: peerID)
@@ -830,12 +837,14 @@ final class FavoriteNotificationQueue {
             cancelPendingMeshSend(for: peerID)
             return
         }
+        let effectiveCustomPayload = isFavorite ? (customFavoritePayload ?? prior.preservedCustomPayload) : nil
         let keychain = effectiveControlClockKeychain()
         let activeGenerator = keychain != nil ? FavoriteControlID.live : controlIDGenerator
         let messageID: String
         let queuedAt: Date
         if let priorToggle = prior.lastToggle,
            priorToggle.isFavorite == isFavorite,
+           prior.preservedCustomPayload == effectiveCustomPayload,
            !activeGenerator.hasAdvancedPast(
                priorToggle.messageID,
                keychain: keychain,
@@ -877,6 +886,7 @@ final class FavoriteNotificationQueue {
             cachedNostrNpub: cachedNostrNpub,
             senderNostrPubkeyHex: currentSenderPubkeyHex,
             senderNoiseFingerprint: currentNoiseFingerprint,
+            customFavoritePayload: effectiveCustomPayload,
             queuedAt: queuedAt,
             nostrAttempts: 0,
             inFlightNostr: prior.inFlightNostr,
@@ -1055,7 +1065,8 @@ final class FavoriteNotificationQueue {
             messageID: entry.messageID,
             timestamp: publishDate,
             recipientNpubOverride: resolvedNpub,
-            expectedSenderPubkeyHex: expectedSenderHex
+            expectedSenderPubkeyHex: expectedSenderHex,
+            customFavoritePayload: entry.isFavorite ? entry.customFavoritePayload : nil
         ) { [weak self] accepted in
             self?.handleNostrPublishResult(
                 accepted: accepted,
@@ -1116,11 +1127,13 @@ final class FavoriteNotificationQueue {
         senderNoiseFingerprint expectedNoiseFingerprint: String? = nil
     ) -> (
         preservedNpub: String?,
+        preservedCustomPayload: String?,
         lastToggle: (isFavorite: Bool, messageID: String, queuedAt: Date)?,
         inFlightNostr: InFlightNostrPublish?
     ) {
         let short = peerID.toShort()
         var preservedNpub: String?
+        var preservedCustomPayload: String?
         var lastToggle: (isFavorite: Bool, messageID: String, queuedAt: Date)?
         var inFlightNostr: InFlightNostrPublish?
         func matchesSender(_ entry: PendingFavoriteNotification) -> Bool {
@@ -1132,6 +1145,9 @@ final class FavoriteNotificationQueue {
         }
         if let existing = pending[peerID], matchesSender(existing) {
             preservedNpub = existing.cachedNostrNpub
+            if existing.isFavorite {
+                preservedCustomPayload = existing.customFavoritePayload
+            }
             lastToggle = (existing.isFavorite, existing.messageID, existing.queuedAt)
             inFlightNostr = existing.inFlightNostr
         }
@@ -1139,6 +1155,9 @@ final class FavoriteNotificationQueue {
             if let removed = pending.removeValue(forKey: key), matchesSender(removed) {
                 if preservedNpub == nil {
                     preservedNpub = removed.cachedNostrNpub
+                }
+                if preservedCustomPayload == nil, removed.isFavorite {
+                    preservedCustomPayload = removed.customFavoritePayload
                 }
                 if lastToggle == nil {
                     lastToggle = (removed.isFavorite, removed.messageID, removed.queuedAt)
@@ -1148,7 +1167,7 @@ final class FavoriteNotificationQueue {
                 }
             }
         }
-        return (preservedNpub, lastToggle, inFlightNostr)
+        return (preservedNpub, preservedCustomPayload, lastToggle, inFlightNostr)
     }
 
     func flush(for peerID: PeerID? = nil) {

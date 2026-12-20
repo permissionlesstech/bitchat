@@ -280,7 +280,8 @@ enum IdentityRecoveryKit {
         idBridge: NostrIdentityBridge = .shared,
         favorites providedFavorites: FavoritesPersistenceService? = nil,
         groupStore: GroupStore? = nil,
-        onNicknameRestored: ((String) -> Void)? = nil
+        onNicknameRestored: ((String) -> Void)? = nil,
+        onDidReplaceIdentity: ((Bool) -> Void)? = nil
     ) throws -> NostrIdentity? {
         let favorites = providedFavorites ?? .shared
         try validateKeyMaterial(payload)
@@ -382,38 +383,16 @@ enum IdentityRecoveryKit {
             senderNoiseFingerprint: restoredNoiseFingerprint
         )
 
-        for fav in payload.favorites {
-            if fav.isFavorite && fav.theyFavoritedUs {
-                favorites.establishMutualFavorite(
-                    peerNoisePublicKey: fav.peerNoisePublicKey,
-                    peerNostrPublicKey: fav.peerNostrPublicKey,
-                    peerNickname: fav.peerNickname
-                )
-            } else if fav.isFavorite {
-                favorites.addFavorite(
-                    peerNoisePublicKey: fav.peerNoisePublicKey,
-                    peerNostrPublicKey: fav.peerNostrPublicKey,
-                    peerNickname: fav.peerNickname
-                )
-            } else if fav.theyFavoritedUs {
-                favorites.updatePeerFavoritedUs(
-                    peerNoisePublicKey: fav.peerNoisePublicKey,
-                    favorited: true,
-                    peerNickname: fav.peerNickname,
-                    peerNostrPublicKey: fav.peerNostrPublicKey
-                )
-            }
-        }
+        favorites.importBackupRelationships(payload.favorites)
 
         if let groupStore {
-            for item in payload.groups {
-                _ = groupStore.restoreFromBackup(item.group, key: item.symmetricKey)
-            }
+            groupStore.restoreFromBackupBatch(payload.groups.map { ($0.group, $0.symmetricKey) })
         }
 
         if !payload.nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             onNicknameRestored?(payload.nickname)
         }
+        onDidReplaceIdentity?(isReplacingDifferentIdentity)
         return previousNostrIdentity
     }
 

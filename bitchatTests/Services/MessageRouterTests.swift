@@ -873,6 +873,80 @@ struct MessageRouterTests {
         #expect(carriedPeers.isEmpty)
     }
 
+    @Test("Disabling isNostrDeliveryAllowed blocks bridgeCourierDeposit while permitting physical BLE couriers, then deposits once Nostr reopens")
+    @MainActor
+    func bridgeCourierDepositRespectsIsNostrDeliveryAllowed() async throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let recipientKey = Data(repeating: 0xD1, count: 32)
+        let recipientID = PeerID(hexData: recipientKey)
+        let courierKey = Data(repeating: 0xD2, count: 32)
+        let courierID = PeerID(publicKey: courierKey)
+        let relaySubject = CurrentValueSubject<Bool, Never>(true)
+
+        let relationship = FavoritesPersistenceService.FavoriteRelationship(
+            peerNoisePublicKey: recipientKey,
+            peerNostrPublicKey: recipient.npub,
+            peerNickname: "Alice",
+            isFavorite: true,
+            theyFavoritedUs: true,
+            favoritedAt: Date(),
+            lastUpdated: Date()
+        )
+
+        let nostr = NostrTransport(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [recipientKey: relationship] },
+                favoriteStatusForNoiseKey: { key in key == recipientKey ? relationship : nil },
+                favoriteStatusForPeerID: { id in
+                    (id == recipientID || id == recipientID.toShort()) ? relationship : nil
+                },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { _, completion in completion(false) },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { relaySubject.eraseToAnyPublisher() }
+            )
+        )
+        #expect(await TestHelpers.waitUntil({ nostr.hasConnectedDMRelay }, timeout: TestConstants.settleTimeout))
+
+        let ble = MockTransport()
+        ble.connectedPeers.insert(courierID)
+        ble.updatePeerSnapshots([
+            Self.snapshot(courierID, key: courierKey, verified: true)
+        ])
+
+        let router = MessageRouter(
+            transports: [ble, nostr],
+            courierDirectory: Self.directory(recipient: recipientID, recipientKey: recipientKey)
+        )
+        var bridgeDeposits = 0
+        router.bridgeCourierDeposit = { _, _, _, completion in
+            bridgeDeposits += 1
+            completion(true)
+        }
+        var allowNostr = false
+        router.isNostrDeliveryAllowed = { allowNostr }
+
+        // While Nostr delivery is disallowed, sendPrivate and retryBridgeCourierDeposits
+        // must never publish internet bridge courier drops, while physical BLE couriers remain active.
+        router.sendPrivate("offline mesh courier only", to: recipientID, recipientNickname: "Alice", messageID: "gated-bridge-1")
+        router.retryBridgeCourierDeposits()
+        #expect(bridgeDeposits == 0)
+        #expect(ble.sentCourierMessages.count == 1)
+
+        // When Nostr policy reopens while direct DM relays are temporarily offline, bridge deposit proceeds.
+        relaySubject.send(false)
+        #expect(await TestHelpers.waitUntil({ !nostr.hasConnectedDMRelay }, timeout: TestConstants.settleTimeout))
+        allowNostr = true
+        router.retryBridgeCourierDeposits()
+        #expect(bridgeDeposits == 1)
+    }
+
     // MARK: - Outbox persistence
 
     @Test @MainActor
@@ -2898,7 +2972,7 @@ struct MessageRouterTests {
         // is active and the last contact is removed, the drain gate must stay open
         // past the recipient event's `OK` until the sibling control self-sync is also
         // confirmed by the relay.
-        nostr.shouldPublishMultiDeviceSelfCopies = { true }
+        nostr.shouldPublishMultiDeviceSelfCopies = { _ in true }
         vm.nostrPeerRouteStore.upsert(
             noisePublicKey: noiseKey,
             nostrPubkey: recipient.publicKeyHex,
