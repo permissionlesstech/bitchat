@@ -46,7 +46,7 @@ struct BridgePeopleList: View {
                     count: participants.count
                 )
 
-                ThemedCard(padding: 0, spacing: 0) {
+                ThemedLazyCard {
                     ForEach(participants) { person in
                         let (base, suffix) = person.displayName.splitSuffix()
                         HStack(spacing: PeopleRowMetrics.rowSpacing) {

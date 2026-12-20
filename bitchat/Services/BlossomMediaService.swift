@@ -62,22 +62,51 @@ enum BlossomMediaError: Error, LocalizedError, Equatable {
 }
 
 struct BlossomMediaDependencies: Sendable {
+    typealias PerformRequest = @Sendable (URLRequest, Int) async throws -> (Data, Int)
+    typealias PerformIsolatedRequest = @Sendable (URLRequest, Int, TorURLSession.IsolationContext) async throws -> (Data, Int)
+
     var awaitTorReady: @Sendable () async -> Bool
     var isNetworkActivationAllowed: @MainActor @Sendable () -> Bool
-    var performRequest: @Sendable (URLRequest, Int) async throws -> (Data, Int)
+    var performRequest: PerformRequest {
+        didSet {
+            // Keep legacy 2-arg test overrides working even if copied from a base
+            // dependency value that previously set `performIsolatedRequest`.
+            performIsolatedRequest = nil
+        }
+    }
+    var performIsolatedRequest: PerformIsolatedRequest?
     var now: @Sendable () -> Date
 
-    static let live = BlossomMediaDependencies(
-        awaitTorReady: {
-            guard NetworkActivationService.persistedTorPreference() else { return true }
-            guard await TorManager.shared.awaitReady() else { return false }
-            return await MainActor.run { NetworkActivationService.shared.activationAllowed }
-        },
-        isNetworkActivationAllowed: {
-            NetworkActivationService.shared.activationAllowed
-        },
-        performRequest: { request, maxBytes in
-            let session = await MainActor.run { TorURLSession.shared.session(for: .blossom) }
+    init(
+        awaitTorReady: @escaping @Sendable () async -> Bool,
+        isNetworkActivationAllowed: @escaping @MainActor @Sendable () -> Bool,
+        performRequest: @escaping PerformRequest,
+        performIsolatedRequest: PerformIsolatedRequest? = nil,
+        now: @escaping @Sendable () -> Date
+    ) {
+        self.awaitTorReady = awaitTorReady
+        self.isNetworkActivationAllowed = isNetworkActivationAllowed
+        self.performRequest = performRequest
+        self.performIsolatedRequest = performIsolatedRequest
+        self.now = now
+    }
+
+    func executeRequest(
+        _ request: URLRequest,
+        maxBytes: Int,
+        isolationContext: TorURLSession.IsolationContext
+    ) async throws -> (Data, Int) {
+        if let performIsolatedRequest {
+            return try await performIsolatedRequest(request, maxBytes, isolationContext)
+        }
+        return try await performRequest(request, maxBytes)
+    }
+
+    static let live = makeLive(torURLSession: .shared)
+
+    static func makeLive(torURLSession: TorURLSession) -> BlossomMediaDependencies {
+        let performWithContext: PerformIsolatedRequest = { request, maxBytes, isolationContext in
+            let session = torURLSession.session(for: isolationContext)
             let isUnauthenticatedGet = (request.httpMethod ?? "GET").uppercased() == "GET"
                 && request.value(forHTTPHeaderField: "Authorization") == nil
             do {
@@ -93,9 +122,23 @@ struct BlossomMediaDependencies: Sendable {
             } catch let error as URLError where error.code == .badServerResponse {
                 throw BlossomMediaError.invalidResponse
             }
-        },
-        now: { Date() }
-    )
+        }
+        return BlossomMediaDependencies(
+            awaitTorReady: {
+                guard NetworkActivationService.persistedTorPreference() else { return true }
+                guard await TorManager.shared.awaitReady() else { return false }
+                return await MainActor.run { NetworkActivationService.shared.activationAllowed }
+            },
+            isNetworkActivationAllowed: {
+                NetworkActivationService.shared.activationAllowed
+            },
+            performRequest: { request, maxBytes in
+                try await performWithContext(request, maxBytes, .blossomPublicDownload)
+            },
+            performIsolatedRequest: performWithContext,
+            now: { Date() }
+        )
+    }
 }
 
 /// Task-scoped cache directory override so parallel Swift Testing suites
@@ -452,6 +495,7 @@ final class BlossomMediaService {
         sha256Hex: String,
         contentType: String,
         timeoutInterval: TimeInterval,
+        isolationContext: TorURLSession.IsolationContext,
         makeSenderIdentity: () throws -> NostrIdentity,
         candidateBaseURLs: [URL],
         isCustomServer: Bool,
@@ -498,7 +542,11 @@ final class BlossomMediaService {
             request.setValue(authHeader, forHTTPHeaderField: "Authorization")
 
             do {
-                let (responseData, statusCode) = try await dependencies.performRequest(request, 64 * 1024)
+                let (responseData, statusCode) = try await dependencies.executeRequest(
+                    request,
+                    maxBytes: 64 * 1024,
+                    isolationContext: isolationContext
+                )
                 guard panicGeneration == generation, !Task.isCancelled else {
                     throw CancellationError()
                 }
@@ -597,6 +645,7 @@ final class BlossomMediaService {
             sha256Hex: sha256Hex,
             contentType: "image/jpeg",
             timeoutInterval: 30,
+            isolationContext: .blossomPublicUpload,
             makeSenderIdentity: { senderIdentity },
             candidateBaseURLs: target.urls,
             isCustomServer: target.isCustomServer,
@@ -643,7 +692,11 @@ final class BlossomMediaService {
         request.httpMethod = "GET"
         request.timeoutInterval = 30
 
-        let (data, statusCode) = try await dependencies.performRequest(request, Self.maxDownloadBytes)
+        let (data, statusCode) = try await dependencies.executeRequest(
+            request,
+            maxBytes: Self.maxDownloadBytes,
+            isolationContext: .blossomPublicDownload
+        )
         guard panicGeneration == wipeGen else {
             throw CancellationError()
         }
@@ -1248,6 +1301,7 @@ final class BlossomMediaService {
             sha256Hex: sealed.cipherSha256Hex,
             contentType: "application/octet-stream",
             timeoutInterval: 45,
+            isolationContext: .blossomDMUpload,
             makeSenderIdentity: {
                 target.isCustomServer ? senderIdentity : try NostrIdentity.generate()
             },
@@ -1296,9 +1350,16 @@ final class BlossomMediaService {
         let effectiveAllowDiskCache = allowDiskCache && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
 
         if effectiveAllowDiskCache,
-           let cached = Self.cachedDecryptedFileURL(for: descriptor),
-           let data = try? Data(contentsOf: cached) {
-            return (data, cached)
+           let cached = Self.cachedDecryptedFileURL(for: descriptor) {
+            let cachedData = await Task.detached(priority: .userInitiated) {
+                try? Data(contentsOf: cached)
+            }.value
+            guard isDownloadValid(panicGen: generation, token: downloadToken) else {
+                throw CancellationError()
+            }
+            if let data = cachedData {
+                return (data, cached)
+            }
         }
         if let ramCached = Self.cachedEphemeralPlaintext(for: descriptor) {
             if effectiveAllowDiskCache, mayWriteDisk?() ?? true {
@@ -1337,7 +1398,11 @@ final class BlossomMediaService {
         request.httpMethod = "GET"
         request.timeoutInterval = 45
 
-        let (ciphertext, statusCode) = try await dependencies.performRequest(request, Self.maxDownloadBytes)
+        let (ciphertext, statusCode) = try await dependencies.executeRequest(
+            request,
+            maxBytes: Self.maxDownloadBytes,
+            isolationContext: .blossomDMDownload
+        )
         guard isDownloadValid(panicGen: generation, token: downloadToken) else {
             throw CancellationError()
         }
@@ -1372,29 +1437,43 @@ final class BlossomMediaService {
             throw CancellationError()
         }
         // Re-evaluate persistence policy after async work so switching into Stealth
-        // Mode mid-download never writes decrypted plaintext to disk. There is no
-        // await between this check and the write.
+        // Mode mid-download never writes decrypted plaintext to disk.
         let canWriteDiskNow = allowDiskCache
             && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
             && (mayWriteDisk?() ?? true)
-        let stored: (wroteDisk: Bool, localURL: URL?)? = Self.cacheState.performStoreIfCurrent(token: downloadToken) {
-            if canWriteDiskNow {
-                let localURL = Self.precacheDecryptedFile(
-                    plaintext: plaintext,
-                    descriptor: descriptor,
-                    defaults: defaults,
-                    allowDiskCache: true
-                )
-                return (true, localURL)
-            } else {
-                _ = Self.precacheDecryptedFile(
-                    plaintext: plaintext,
-                    descriptor: descriptor,
-                    defaults: defaults,
-                    allowDiskCache: false
-                )
-                return (false, nil)
+        let testOverrideDir = BlossomMediaCacheTestScope.directoryOverride
+        let defaultsBox = SendableDefaultsRef(defaults)
+        let stored: (wroteDisk: Bool, localURL: URL?)? = await Task.detached(priority: .userInitiated) {
+            let runStore: () -> (wroteDisk: Bool, localURL: URL?)? = {
+                BlossomMediaService.cacheState.performStoreIfCurrent(token: downloadToken) {
+                    if canWriteDiskNow {
+                        let localURL = BlossomMediaService.precacheDecryptedFile(
+                            plaintext: plaintext,
+                            descriptor: descriptor,
+                            defaults: defaultsBox.defaults,
+                            allowDiskCache: true
+                        )
+                        return (true, localURL)
+                    } else {
+                        _ = BlossomMediaService.precacheDecryptedFile(
+                            plaintext: plaintext,
+                            descriptor: descriptor,
+                            defaults: defaultsBox.defaults,
+                            allowDiskCache: false
+                        )
+                        return (false, nil)
+                    }
+                }
             }
+            if let testOverrideDir {
+                return BlossomMediaCacheTestScope.$directoryOverride.withValue(testOverrideDir) {
+                    runStore()
+                }
+            }
+            return runStore()
+        }.value
+        guard panicGeneration == generation, !Task.isCancelled else {
+            throw CancellationError()
         }
         guard let stored else {
             throw CancellationError()
@@ -1423,6 +1502,12 @@ final class BlossomMediaService {
               PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) else {
             throw BlossomMediaError.diskCacheDisabled
         }
+        // Short-circuit disk cache hits without reading multi-MB plaintext into RAM
+        // just to discard it and return the URL.
+        if (mayWriteDisk?() ?? true),
+           let cached = Self.cachedDecryptedFileURL(for: descriptor) {
+            return cached
+        }
         let (_, localURL) = try await downloadAndDecryptData(
             descriptor,
             allowDiskCache: true,
@@ -1432,5 +1517,12 @@ final class BlossomMediaService {
             throw BlossomMediaError.diskCacheDisabled
         }
         return localURL
+    }
+}
+
+private final class SendableDefaultsRef: @unchecked Sendable {
+    let defaults: UserDefaults
+    init(_ defaults: UserDefaults) {
+        self.defaults = defaults
     }
 }
