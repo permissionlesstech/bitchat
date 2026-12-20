@@ -32,9 +32,20 @@ final class MessageOutboxStore: @unchecked Sendable {
         /// A relay already holds this DM. Keep the copy for mesh handoff and
         /// recipient receipts without republishing it on each relay reconnect.
         var acceptedNostrRecipientNpub: String?
+        /// A bridge relay accepted a courier drop. This is separate from
+        /// direct Nostr delivery so a newly learned route can still be used.
+        var bridgeAccepted = false
         /// Noise keys of couriers already carrying this message, so deposit
         /// retries add couriers instead of re-burning the same ones.
         var depositedCourierKeys: Set<Data>
+
+        /// Both a manual retry and a merge after unlock can see the same
+        /// message twice. Only carry receipts forward for the same payload.
+        mutating func inheritDeliveryState(from previous: Self) {
+            acceptedNostrRecipientNpub = acceptedNostrRecipientNpub ?? previous.acceptedNostrRecipientNpub
+            bridgeAccepted = bridgeAccepted || previous.bridgeAccepted
+            depositedCourierKeys.formUnion(previous.depositedCourierKeys)
+        }
 
         init(
             content: String,
@@ -60,6 +71,7 @@ final class MessageOutboxStore: @unchecked Sendable {
             timestamp = try container.decode(Date.self, forKey: .timestamp)
             sendAttempts = try container.decodeIfPresent(Int.self, forKey: .sendAttempts) ?? 0
             acceptedNostrRecipientNpub = try container.decodeIfPresent(String.self, forKey: .acceptedNostrRecipientNpub)
+            bridgeAccepted = try container.decodeIfPresent(Bool.self, forKey: .bridgeAccepted) ?? false
             depositedCourierKeys = try container.decodeIfPresent(Set<Data>.self, forKey: .depositedCourierKeys) ?? []
         }
     }
@@ -96,12 +108,18 @@ final class MessageOutboxStore: @unchecked Sendable {
     }
 
     private let fileStore: AppSupportFileStore
+    private var pages: MessageOutboxPages
     private var fileURL: URL? { fileStore.fileURL }
     private let keychain: KeychainManagerProtocol
+    private let defaults: UserDefaults
+    private let notificationCenter: NotificationCenter
     private let readData: (URL) throws -> Data
     private let writeData: (Data, URL, Data.WritingOptions) throws -> Void
     private let beforeRecoveryNotification: () -> Void
     private let lock = NSLock()
+    private var keyScrubPending = false
+    private var lastPersistenceEnabled: Bool
+    private var privacyModeObserver: NSObjectProtocol?
     private var diskState: DiskState = .unknown
     private var cachedSnapshot: Snapshot = [:]
     /// Mutations made after a protected-data load failed. They are merged
@@ -150,6 +168,8 @@ final class MessageOutboxStore: @unchecked Sendable {
     init(
         keychain: KeychainManagerProtocol,
         fileURL: URL? = nil,
+        defaults: UserDefaults = .standard,
+        notificationCenter: NotificationCenter = .default,
         readData: @escaping (URL) throws -> Data = { try Data(contentsOf: $0) },
         writeData: @escaping (Data, URL, Data.WritingOptions) throws -> Void = {
             try $0.write(to: $1, options: $2)
@@ -157,32 +177,125 @@ final class MessageOutboxStore: @unchecked Sendable {
         beforeRecoveryNotification: @escaping () -> Void = {}
     ) {
         self.keychain = keychain
+        self.defaults = defaults
+        self.notificationCenter = notificationCenter
+        let persistenceEnabled = PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+        self.lastPersistenceEnabled = persistenceEnabled
         self.fileStore = AppSupportFileStore(
             fileURL: fileURL,
             subdirectory: "courier",
             fileName: "outbox.sealed",
             protection: .untilFirstUserAuthentication
         )
+        self.pages = MessageOutboxPages(fileURL: self.fileStore.fileURL)
         self.readData = readData
         self.writeData = writeData
         self.beforeRecoveryNotification = beforeRecoveryNotification
+        privacyModeObserver = notificationCenter.addObserver(
+            forName: PrivacyModeSettings.didChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handlePrivacyModeChanged()
+        }
         #if os(iOS)
         protectedDataObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.protectedDataDidBecomeAvailableNotification,
             object: nil,
             queue: nil
         ) { [weak self] _ in
-            self?.retryDeferredLoad()
+            self?.handleProtectedDataDidBecomeAvailable()
         }
         #endif
+        if !persistenceEnabled {
+            scrubDiskAndKeyForRAMOnlyMode()
+        }
     }
 
     deinit {
+        if let privacyModeObserver {
+            notificationCenter.removeObserver(privacyModeObserver)
+        }
         #if os(iOS)
         if let protectedDataObserver {
             NotificationCenter.default.removeObserver(protectedDataObserver)
         }
         #endif
+    }
+
+    #if os(iOS)
+    private var shouldPersistToDisk: Bool {
+        fileStore.fileURL != nil && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+    }
+
+    private func handleProtectedDataDidBecomeAvailable() {
+        retryKeyScrubIfPending()
+        if shouldPersistToDisk {
+            retryDeferredLoad()
+        }
+    }
+    #endif
+
+    func handlePrivacyModeChanged() {
+        lock.lock()
+        let persistenceEnabled = PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+        let wasEnabled = lastPersistenceEnabled
+        lastPersistenceEnabled = persistenceEnabled
+        if !persistenceEnabled {
+            scrubDiskAndKeyLocked()
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        if !wasEnabled {
+            retryKeyScrubIfPending()
+        }
+    }
+
+    private func scrubDiskAndKeyForRAMOnlyMode() {
+        lock.lock()
+        scrubDiskAndKeyLocked()
+        lock.unlock()
+    }
+
+    /// Must be called with `lock` held. Keeps active session `cachedSnapshot`
+    /// in memory while scrubbing `outbox.sealed`, `outbox-pages/`, and the
+    /// Keychain outbox encryption key so Stealth / RAM-only mode never leaves
+    /// queued 1:1 DM plaintext on disk.
+    private func scrubDiskAndKeyLocked() {
+        cachedEncryptionKey = nil
+        pendingSnapshot = nil
+        pendingSnapshotIsAuthoritative = false
+        recoveryDeliveryPending = false
+        unseenRecoveryPendingPersistence = false
+        recoveryRouterSnapshot = [:]
+        unseenRecoveredSnapshot = [:]
+        unreportedRecoveredSnapshot = nil
+        diskState = .loaded
+        if let fileURL {
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+        pages.removeAll()
+        keyScrubPending = !deleteKeyAndVerifyAbsentLocked()
+    }
+
+    private func deleteKeyAndVerifyAbsentLocked() -> Bool {
+        keychain.delete(key: Self.keychainKey, service: Self.keychainService)
+        if case .itemNotFound = keychain.loadWithResult(key: Self.keychainKey, service: Self.keychainService) {
+            return true
+        }
+        return false
+    }
+
+    private func retryKeyScrubIfPending() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard keyScrubPending, !PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) else {
+            return
+        }
+        if deleteKeyAndVerifyAbsentLocked() {
+            keyScrubPending = false
+        }
     }
 
     // MARK: - API (call from the router's actor; IO is small and atomic)
@@ -198,6 +311,12 @@ final class MessageOutboxStore: @unchecked Sendable {
     func load() -> Snapshot {
         lock.lock()
         defer { lock.unlock() }
+
+        guard PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) else {
+            scrubDiskAndKeyLocked()
+            return cachedSnapshot
+        }
+        lastPersistenceEnabled = true
 
         if case .loaded = diskState {
             return cachedSnapshot
@@ -246,9 +365,17 @@ final class MessageOutboxStore: @unchecked Sendable {
         var recovered: RecoveredSnapshot?
 
         lock.lock()
+        let flattened = applyingPendingRemovalsLocked(outbox.filter { !$0.value.isEmpty })
+        guard PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) else {
+            lastPersistenceEnabled = false
+            cachedSnapshot = flattened
+            scrubDiskAndKeyLocked()
+            lock.unlock()
+            return
+        }
+        lastPersistenceEnabled = true
         let recoveryWasPending = recoveryDeliveryPending
         let recoveryStateWasPending = recoveryWasPending || unseenRecoveryPendingPersistence
-        let flattened = applyingPendingRemovalsLocked(outbox.filter { !$0.value.isEmpty })
         if recoveryStateWasPending {
             // `save` is the router's complete current view. Keep it separate
             // from the durable union retained for disk retry.
@@ -487,6 +614,7 @@ final class MessageOutboxStore: @unchecked Sendable {
         lifecycleGeneration &+= 1
         cachedEncryptionKey = nil
         fileStore.removeIgnoringErrors()
+        pages.removeAll()
         keychain.delete(key: Self.keychainKey, service: Self.keychainService)
         lock.unlock()
     }
@@ -557,13 +685,15 @@ final class MessageOutboxStore: @unchecked Sendable {
 
     /// Must be called with `lock` held.
     private func readSnapshotLocked() -> DiskReadResult {
-        guard let fileURL,
-              FileManager.default.fileExists(atPath: fileURL.path) else {
-            return .missing
-        }
+        guard let fileURL else { return .missing }
         let sealed: Data
         do {
             sealed = try readData(fileURL)
+        } catch where AppSupportFileStore.isMissingFileError(error) {
+            // A crash before the first index commit or just after removing
+            // the last item can leave only unreferenced pages on disk.
+            pages.removeAll()
+            return .missing
         } catch {
             return .deferred(error)
         }
@@ -586,10 +716,15 @@ final class MessageOutboxStore: @unchecked Sendable {
         do {
             let box = try ChaChaPoly.SealedBox(combined: sealed)
             let plaintext = try ChaChaPoly.open(box, using: key)
-            let decoded = try JSONDecoder().decode([String: [QueuedMessage]].self, from: plaintext)
-            var outbox: Snapshot = [:]
-            for (peerID, queue) in decoded where !queue.isEmpty {
-                outbox[PeerID(str: peerID)] = queue
+            let outbox: Snapshot
+            do {
+                outbox = try pages.read(plaintext, key: key, readData: readData)
+            } catch let error as DecodingError {
+                return .corrupt(error)
+            } catch {
+                // A temporarily unreadable page must not be overwritten by
+                // a partial snapshot from a locked background launch.
+                return .deferred(error)
             }
             fileStore.migrateProtectionIfNeeded(logContext: "outbox")
             return .loaded(outbox)
@@ -605,6 +740,7 @@ final class MessageOutboxStore: @unchecked Sendable {
         guard let fileURL else { return .missing }
         do {
             try FileManager.default.removeItem(at: fileURL)
+            pages.removeAll()
             SecureLogger.warning("Removed unrecoverable encrypted outbox because its \(reason)", category: .courier)
             return .missing
         } catch {
@@ -622,16 +758,14 @@ final class MessageOutboxStore: @unchecked Sendable {
                 if FileManager.default.fileExists(atPath: fileURL.path) {
                     try FileManager.default.removeItem(at: fileURL)
                 }
+                pages.removeAll()
                 return true
             }
             guard let key = encryptionKey(createIfMissing: true) else {
                 SecureLogger.error("Outbox not persisted: no encryption key available", category: .courier)
                 return false
             }
-            let keyed = Dictionary(uniqueKeysWithValues: snapshot.map { ($0.key.id, $0.value) })
-            let plaintext = try JSONEncoder().encode(keyed)
-            let sealed = try ChaChaPoly.seal(plaintext, using: key).combined
-            try fileStore.writeRaw(sealed, write: writeData)
+            try pages.write(snapshot, key: key, root: fileStore, writeData: writeData)
             return true
         } catch {
             SecureLogger.error("Failed to persist outbox: \(error)", category: .courier)
@@ -700,9 +834,10 @@ final class MessageOutboxStore: @unchecked Sendable {
             var queue = merged[peerID] ?? []
             for var candidate in pendingQueue {
                 if let index = queue.firstIndex(where: { $0.messageID == candidate.messageID }) {
-                    candidate.sendAttempts = max(candidate.sendAttempts, queue[index].sendAttempts)
-                    candidate.acceptedNostrRecipientNpub = candidate.acceptedNostrRecipientNpub ?? queue[index].acceptedNostrRecipientNpub
-                    candidate.depositedCourierKeys.formUnion(queue[index].depositedCourierKeys)
+                    if candidate.content == queue[index].content {
+                        candidate.sendAttempts = max(candidate.sendAttempts, queue[index].sendAttempts)
+                        candidate.inheritDeliveryState(from: queue[index])
+                    }
                     queue[index] = candidate
                 } else {
                     queue.append(candidate)

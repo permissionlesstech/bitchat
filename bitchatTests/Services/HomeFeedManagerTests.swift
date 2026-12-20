@@ -38,7 +38,6 @@ struct HomeFeedManagerTests {
                 publicIdentity: { hasIdentity ? me : nil },
                 ensureProfiles: { _ in },
                 isNetworkActivationAllowed: { networkAllowed },
-                isLocationNotesEnabled: { false },
                 now: { now }
             )
         )
@@ -107,7 +106,6 @@ struct HomeFeedManagerTests {
                 publicIdentity: { me },
                 ensureProfiles: { _ in },
                 isNetworkActivationAllowed: { true },
-                isLocationNotesEnabled: { false },
                 now: { now }
             )
         )
@@ -191,7 +189,6 @@ struct HomeFeedManagerTests {
                 publicIdentity: { nil },
                 ensureProfiles: { _ in },
                 isNetworkActivationAllowed: { true },
-                isLocationNotesEnabled: { false },
                 now: { now }
             )
         )
@@ -289,7 +286,6 @@ struct HomeFeedManagerTests {
                 publicIdentity: { nil },
                 ensureProfiles: { _ in },
                 isNetworkActivationAllowed: { true },
-                isLocationNotesEnabled: { true },
                 now: { now },
                 isPublicHandleEnabled: { false },
                 geoRelayLookup: { gh, _ in
@@ -391,7 +387,6 @@ struct HomeFeedManagerTests {
                 publicIdentity: { nil },
                 ensureProfiles: { _ in },
                 isNetworkActivationAllowed: { activationAllowed },
-                isLocationNotesEnabled: { true },
                 now: { now },
                 isPublicHandleEnabled: { false },
                 geoRelayLookup: { gh, _ in gh == "9q8yy" ? ["wss://geo.example"] : [] },
@@ -466,7 +461,6 @@ struct HomeFeedManagerTests {
                 publicIdentity: { me },
                 ensureProfiles: { _ in },
                 isNetworkActivationAllowed: { true },
-                isLocationNotesEnabled: { false },
                 now: Date.init,
                 isPublicHandleEnabled: { true }
             )
