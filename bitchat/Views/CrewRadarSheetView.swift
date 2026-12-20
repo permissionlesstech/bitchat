@@ -13,6 +13,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import BitFoundation
 import CoreLocation
 import SwiftUI
 
@@ -24,12 +25,13 @@ struct CrewRadarSheetView: View {
 
     let group: BitchatGroup
     let crewInviteURL: URL?
-    let onSendLocationBeacon: (CrewLocationBeacon) -> Void
-    let onSendCheckIn: (CrewCheckInStatus, CrewLocationBeacon?) -> Void
+    let onSendLocationBeacon: (CrewLocationBeacon, @escaping GroupMessageDelivery.StatusHandler) -> Void
+    let onSendCheckIn: (CrewCheckInStatus, CrewLocationBeacon?, @escaping GroupMessageDelivery.StatusHandler) -> Void
     let onOpenWalkieTalkie: () -> Void
 
     @State private var showInviteCopied = false
     @State private var statusBanner: String?
+    @State private var sendCount = 0
     @State private var pendingPinBroadcast = false
     @State private var pinRequestCount = 0
     @State private var showSOSConfirmation = false
@@ -44,6 +46,25 @@ struct CrewRadarSheetView: View {
 
     static func requiresConfirmation(for status: CrewCheckInStatus) -> Bool {
         status == .sos || status == .needHelp
+    }
+
+    /// Both banners name every status except `.sent`, so a send that did not
+    /// go out never looks like one that did.
+    static func pinBanner(for status: DeliveryStatus) -> String {
+        guard status != .sent else {
+            return String(localized: "crew.radar.pin_sent", defaultValue: "Encrypted pin sent to crew", comment: "Confirmation after broadcasting an encrypted location pin")
+        }
+        return status.bitchatDescription
+    }
+
+    static func checkInBanner(_ name: String, for status: DeliveryStatus) -> String {
+        status == .sent ? name : "\(name) · \(status.bitchatDescription)"
+    }
+
+    /// A relay can answer late. Its answer changes the banner only while the
+    /// banner still shows `shown`, the last status of that same send.
+    static func acceptsStatus(ofSend send: Int, latestSend: Int, shown: String?, banner: String?) -> Bool {
+        send == latestSend && (shown == nil || shown == banner)
     }
 
     /// Updates per-group location sharing while keeping coordinate capture enabled
@@ -221,8 +242,7 @@ struct CrewRadarSheetView: View {
                 return
             }
             pendingPinBroadcast = false
-            onSendLocationBeacon(beacon)
-            statusBanner = String(localized: "crew.radar.pin_sent", defaultValue: "Encrypted pin sent to crew", comment: "Confirmation after broadcasting an encrypted location pin")
+            onSendLocationBeacon(beacon, showStatus { Self.pinBanner(for: $0) })
         }
         .task(id: pinRequestCount) {
             // Stop waiting for a fix after a bounded time. Otherwise the
@@ -533,8 +553,24 @@ struct CrewRadarSheetView: View {
 
     private func sendCheckIn(_ status: CrewCheckInStatus, label: String) {
         let beacon = currentBeaconIfSharing()
-        onSendCheckIn(status, beacon)
-        statusBanner = "\(status.emoji) \(label)"
+        onSendCheckIn(status, beacon, showStatus { Self.checkInBanner("\(status.emoji) \(label)", for: $0) })
+    }
+
+    /// Shows each status of the send that starts now, until something newer
+    /// takes over the banner.
+    private func showStatus(
+        _ text: @escaping @MainActor @Sendable (DeliveryStatus) -> String
+    ) -> GroupMessageDelivery.StatusHandler {
+        sendCount += 1
+        let send = sendCount
+        var shown: String?
+        return { status in
+            guard Self.acceptsStatus(ofSend: send, latestSend: sendCount, shown: shown, banner: statusBanner) else {
+                return
+            }
+            shown = text(status)
+            statusBanner = shown
+        }
     }
 
     private func crewMembersCard(pins: [CrewMemberPin]) -> some View {
@@ -686,8 +722,7 @@ struct CrewRadarSheetView: View {
         case .sendImmediately:
             guard let beacon = freshBeacon else { return }
             pendingPinBroadcast = false
-            onSendLocationBeacon(beacon)
-            statusBanner = String(localized: "crew.radar.pin_sent", defaultValue: "Encrypted pin sent to crew", comment: "Confirmation after broadcasting an encrypted location pin")
+            onSendLocationBeacon(beacon, showStatus { Self.pinBanner(for: $0) })
         case .waitForFix:
             pendingPinBroadcast = true
             statusBanner = Self.acquiringGPSStatus

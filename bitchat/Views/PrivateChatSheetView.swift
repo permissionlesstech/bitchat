@@ -155,11 +155,11 @@ struct ContentPrivateChatSheetView: View {
                 CrewRadarSheetView(
                     group: group,
                     crewInviteURL: privateConversationModel.crewInviteURL(for: group),
-                    onSendLocationBeacon: { beacon in
-                        privateConversationModel.sendCrewLocationBeacon(beacon, to: peerID)
+                    onSendLocationBeacon: { beacon, onStatus in
+                        privateConversationModel.sendCrewLocationBeacon(beacon, to: peerID, onStatus: onStatus)
                     },
-                    onSendCheckIn: { status, beacon in
-                        privateConversationModel.sendCrewCheckIn(status, location: beacon, to: peerID)
+                    onSendCheckIn: { status, beacon, onStatus in
+                        privateConversationModel.sendCrewCheckIn(status, location: beacon, to: peerID, onStatus: onStatus)
                     },
                     onOpenWalkieTalkie: {
                         pendingOpenWalkieTalkieAfterCrewRadar = true

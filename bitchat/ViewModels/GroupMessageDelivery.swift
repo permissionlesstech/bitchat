@@ -7,6 +7,10 @@ import Foundation
 /// travel directly and never enter the queue.
 @MainActor
 final class GroupMessageDelivery {
+    /// Gets the first status of a crew send. For a send that carries a location
+    /// it also gets the relays' final answer, if the first status was `.sending`.
+    typealias StatusHandler = @MainActor @Sendable (DeliveryStatus) -> Void
+
     private struct DeliveryID: Hashable {
         let groupID: Data
         let messageID: String
@@ -145,19 +149,23 @@ final class GroupMessageDelivery {
 
     /// Broadcasts a silent, sender-signed, end-to-end encrypted Crew Radar location pin
     /// over BLE mesh + Nostr to all members of `groupPeerID`.
-    func sendCrewLocationBeacon(_ beacon: CrewLocationBeacon, to groupPeerID: PeerID) {
+    func sendCrewLocationBeacon(
+        _ beacon: CrewLocationBeacon,
+        to groupPeerID: PeerID,
+        onStatus: @escaping StatusHandler = { _ in }
+    ) {
         guard let context, !context.isStealthMode,
               let group = context.groupStore.group(for: groupPeerID),
               let key = context.groupStore.key(forGroupID: group.groupID) else {
+            onStatus(Self.notDelivered)
             return
         }
         let messageID = UUID().uuidString
         let timestamp = Date()
         let timestampMs = UInt64(max(0, timestamp.timeIntervalSince1970 * 1000))
         let signingKey = context.mySigningPublicKey()
-        guard signingKey.count == 32 else { return }
 
-        guard let sealed = try? GroupCrypto.sealMessage(
+        guard signingKey.count == 32, let sealed = try? GroupCrypto.sealMessage(
             content: "",
             messageID: messageID,
             senderNickname: context.nickname,
@@ -171,10 +179,16 @@ final class GroupMessageDelivery {
             key: key,
             sign: { [weak context] data in context?.signWithNoiseKey(data) }
         ) else {
+            onStatus(Self.notDelivered)
             return
         }
 
         let myFingerprint = context.myNoiseFingerprint()
+        let otherMembers = group.members.filter { $0.fingerprint != myFingerprint }
+        let anyMeshConnected = otherMembers.contains { context.connectedPeerID(forFingerprint: $0.fingerprint) != nil }
+        let relayTargets = context.isNostrDMRelayConnected()
+            ? otherMembers.compactMap { context.resolvedNostrPubkeyHex(for: $0) }
+            : []
 
         context.groupStore.markLocallyParticipated(groupID: group.groupID)
         crewRadarStore.recordTelemetry(
@@ -186,9 +200,21 @@ final class GroupMessageDelivery {
             timestamp: timestamp
         )
         context.broadcastGroupMessagePayload(sealed)
+        // Same rule as a check-in with a location: nothing is queued, so a pin
+        // that no member can get now has failed.
+        if otherMembers.isEmpty || anyMeshConnected {
+            onStatus(.sent)
+        } else {
+            onStatus(relayTargets.isEmpty ? Self.notDelivered : .sending)
+        }
         // Privacy invariant: exact GPS coordinates are RAM-only and must never
         // be persisted in `GroupOutboxStore` on disk or retried hours past TTL.
-        sendDirectNostrFanout(sealed: sealed, group: group)
+        sendConfirmedDirectNostrFanout(
+            sealed: sealed,
+            recipientPubkeys: relayTargets,
+            hadMeshDelivery: anyMeshConnected,
+            onFinalStatus: onStatus
+        )
     }
 
     /// Broadcasts a structured Crew Check-In (e.g. Safe / Moving / Meetup / SOS)
@@ -196,17 +222,26 @@ final class GroupMessageDelivery {
     func sendCrewCheckIn(
         _ status: CrewCheckInStatus,
         location: CrewLocationBeacon? = nil,
-        to groupPeerID: PeerID
+        to groupPeerID: PeerID,
+        onStatus: @escaping StatusHandler = { _ in }
     ) {
-        guard let context, let group = context.groupStore.group(for: groupPeerID),
+        guard let context else {
+            onStatus(Self.notDelivered)
+            return
+        }
+        guard let group = context.groupStore.group(for: groupPeerID),
               let key = context.groupStore.key(forGroupID: group.groupID) else {
+            context.addLocalPrivateSystemMessage(
+                String(localized: "system.group.unknown", comment: "System message when sending into an unknown group"),
+                to: groupPeerID
+            )
+            onStatus(Self.notDelivered)
             return
         }
         let messageID = UUID().uuidString
         let timestamp = Date()
         let timestampMs = UInt64(max(0, timestamp.timeIntervalSince1970 * 1000))
         let signingKey = context.mySigningPublicKey()
-        guard signingKey.count == 32 else { return }
 
         let safeLocation = context.isStealthMode ? nil : location
         let checkIn = CrewCheckInPayload(status: status, batteryPercent: safeLocation?.batteryPercent)
@@ -215,7 +250,7 @@ final class GroupMessageDelivery {
             text += " · \(battery)%"
         }
 
-        guard let sealed = try? GroupCrypto.sealMessage(
+        guard signingKey.count == 32, let sealed = try? GroupCrypto.sealMessage(
             content: text,
             messageID: messageID,
             senderNickname: context.nickname,
@@ -229,6 +264,11 @@ final class GroupMessageDelivery {
             key: key,
             sign: { [weak context] data in context?.signWithNoiseKey(data) }
         ) else {
+            context.addLocalPrivateSystemMessage(
+                String(localized: "system.group.send_failed", comment: "System message when sealing a group message fails"),
+                to: groupPeerID
+            )
+            onStatus(Self.notDelivered)
             return
         }
 
@@ -245,12 +285,7 @@ final class GroupMessageDelivery {
         } else if hasDurableOutbox || canAttemptConfirmedDirectNostr || (safeLocation == nil && anyNostrRoute) {
             initialStatus = .sending
         } else {
-            initialStatus = .failed(
-                reason: String(
-                    localized: "content.delivery.reason.not_delivered",
-                    comment: "Failure reason shown when the router gave up delivering a message"
-                )
-            )
+            initialStatus = Self.notDelivered
         }
 
         crewRadarStore.recordTelemetry(
@@ -276,6 +311,7 @@ final class GroupMessageDelivery {
         context.groupStore.markLocallyParticipated(groupID: group.groupID)
         _ = context.appendPrivateMessage(localMessage, to: groupPeerID)
         context.broadcastGroupMessagePayload(sealed)
+        onStatus(initialStatus)
         if safeLocation != nil {
             // Privacy invariant: check-ins carrying exact GPS coordinates are
             // sent immediately in RAM only (never written to disk outbox) and
@@ -283,10 +319,12 @@ final class GroupMessageDelivery {
             if canAttemptConfirmedDirectNostr {
                 sendConfirmedDirectNostrFanout(
                     sealed: sealed,
-                    messageID: messageID,
                     recipientPubkeys: nostrTargetPubkeys,
                     hadMeshDelivery: anyMeshConnected
-                )
+                ) { [weak context] finalStatus in
+                    context?.setPrivateMessageDeliveryStatus(finalStatus, forMessageID: messageID)
+                    onStatus(finalStatus)
+                }
             }
         } else {
             enqueueNostrFanout(
@@ -476,22 +514,14 @@ private extension GroupMessageDelivery {
 
     // MARK: - Ephemeral delivery
 
-    func sendDirectNostrFanout(sealed: Data, group: BitchatGroup) {
-        guard let context, context.isNostrDMRelayConnected() else { return }
-        let myFP = context.myNoiseFingerprint()
-        let otherMembers = group.members.filter { $0.fingerprint != myFP }
-        for member in otherMembers {
-            if let pubkeyHex = context.resolvedNostrPubkeyHex(for: member) {
-                context.sendGroupMessageViaNostrConfirmed(sealed, toPubkeyHex: pubkeyHex) { _ in }
-            }
-        }
-    }
-
+    /// Calls `onFinalStatus` once: `.sent` when the first copy is accepted, or
+    /// not delivered when every copy is refused. After a mesh delivery the
+    /// message already counts as sent, so it is not called.
     func sendConfirmedDirectNostrFanout(
         sealed: Data,
-        messageID: String,
         recipientPubkeys: [String],
-        hadMeshDelivery: Bool
+        hadMeshDelivery: Bool,
+        onFinalStatus: @escaping StatusHandler
     ) {
         guard let context, !recipientPubkeys.isEmpty else { return }
         let gen = wipeGeneration
@@ -499,17 +529,17 @@ private extension GroupMessageDelivery {
         var anyConfirmed = false
         for pubkeyHex in recipientPubkeys {
             context.sendGroupMessageViaNostrConfirmed(sealed, toPubkeyHex: pubkeyHex) { [weak self] accepted in
-                guard let self, let context = self.context, self.wipeGeneration == gen else { return }
+                guard let self, self.context != nil, self.wipeGeneration == gen else { return }
                 remaining -= 1
                 if accepted {
                     if !anyConfirmed {
                         anyConfirmed = true
                         if !hadMeshDelivery {
-                            context.setPrivateMessageDeliveryStatus(.sent, forMessageID: messageID)
+                            onFinalStatus(.sent)
                         }
                     }
                 } else if remaining == 0 && !anyConfirmed && !hadMeshDelivery {
-                    self.markGroupMessageFailed(messageID)
+                    onFinalStatus(Self.notDelivered)
                 }
             }
         }
@@ -535,10 +565,11 @@ private extension GroupMessageDelivery {
         return binding
     }
 
+    static var notDelivered: DeliveryStatus {
+        .failed(reason: String(localized: "content.delivery.reason.not_delivered", comment: "Failure reason shown when the router gave up delivering a message"))
+    }
+
     func markGroupMessageFailed(_ messageID: String) {
-        context?.setPrivateMessageDeliveryStatus(
-            .failed(reason: String(localized: "content.delivery.reason.not_delivered", comment: "Failure reason shown when the router gave up delivering a message")),
-            forMessageID: messageID
-        )
+        context?.setPrivateMessageDeliveryStatus(Self.notDelivered, forMessageID: messageID)
     }
 }

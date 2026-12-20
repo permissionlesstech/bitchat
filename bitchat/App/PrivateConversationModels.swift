@@ -363,12 +363,21 @@ final class PrivateConversationModel {
         return ok
     }
 
-    func sendCrewLocationBeacon(_ beacon: CrewLocationBeacon, to groupPeerID: PeerID) {
-        chatViewModel.groupCoordinator.sendCrewLocationBeacon(beacon, to: groupPeerID)
+    func sendCrewLocationBeacon(
+        _ beacon: CrewLocationBeacon,
+        to groupPeerID: PeerID,
+        onStatus: @escaping GroupMessageDelivery.StatusHandler
+    ) {
+        chatViewModel.groupCoordinator.sendCrewLocationBeacon(beacon, to: groupPeerID, onStatus: onStatus)
     }
 
-    func sendCrewCheckIn(_ status: CrewCheckInStatus, location: CrewLocationBeacon?, to groupPeerID: PeerID) {
-        chatViewModel.groupCoordinator.sendCrewCheckIn(status, location: location, to: groupPeerID)
+    func sendCrewCheckIn(
+        _ status: CrewCheckInStatus,
+        location: CrewLocationBeacon?,
+        to groupPeerID: PeerID,
+        onStatus: @escaping GroupMessageDelivery.StatusHandler
+    ) {
+        chatViewModel.groupCoordinator.sendCrewCheckIn(status, location: location, to: groupPeerID, onStatus: onStatus)
     }
 
     func crewInviteURL(for group: BitchatGroup) -> URL? {

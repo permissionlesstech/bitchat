@@ -37,7 +37,8 @@ private final class MockChatGroupContext: ChatGroupContext {
 
     func myNoiseFingerprint() -> String { identity.fingerprint }
     func mySigningPublicKey() -> Data { identity.member.signingKey }
-    func signWithNoiseKey(_ data: Data) -> Data? { identity.sign(data) }
+    var signingFails = false
+    func signWithNoiseKey(_ data: Data) -> Data? { signingFails ? nil : identity.sign(data) }
 
     // Peers: the fingerprint each Noise session authenticated.
     var fingerprintsByPeerID: [PeerID: String] = [:]
@@ -1364,6 +1365,125 @@ struct ChatGroupCoordinatorContextTests {
         #expect(context.deliveryStatusUpdates.contains { update in
             update.messageID == confirmedCheckIn.id && update.status == .sent
         })
+    }
+
+    /// The two crew sends that carry a location and never enter the queue.
+    enum LocationSend: CaseIterable {
+        case pin, checkIn
+    }
+
+    /// Sends to `others` and returns every status that the sheet gets, in order.
+    /// `relayAnswers` are the answers for each recipient that has a Nostr key.
+    private func statuses(
+        of send: LocationSend,
+        in context: MockChatGroupContext,
+        others: [TestIdentity],
+        withNostrKey: Bool = true,
+        relayAnswers: [Bool] = []
+    ) -> [DeliveryStatus] {
+        context.groupOutboxStore = GroupOutboxStore(keychain: MockKeychain(), persistsToDisk: false)
+        var answers = relayAnswers
+        context.confirmedNostrHandler = { _, _, completion in
+            if !answers.isEmpty { completion(answers.removeFirst()) }
+        }
+        let group = myGroup(in: context, others: others, withNostrKey: withNostrKey)
+        let coordinator = ChatGroupCoordinator(context: context, crewRadarStore: CrewRadarStore())
+        let beacon = CrewLocationBeacon(latitude: 37.7749, longitude: -122.4194)
+        var received: [DeliveryStatus] = []
+        switch send {
+        case .pin:
+            coordinator.sendCrewLocationBeacon(beacon, to: group.peerID) { received.append($0) }
+        case .checkIn:
+            coordinator.sendCrewCheckIn(.sos, location: beacon, to: group.peerID) { received.append($0) }
+        }
+        #expect(context.groupOutboxStore?.entries.isEmpty == true)
+        return received
+    }
+
+    private var notDelivered: DeliveryStatus {
+        .failed(reason: String(localized: "content.delivery.reason.not_delivered"))
+    }
+
+    @Test(arguments: LocationSend.allCases)
+    func locationSendReportsFailureWhenNobodyCanGetIt(send: LocationSend) {
+        let offline = MockChatGroupContext(identity: me)
+        offline.dmRelayConnected = false
+        #expect(statuses(of: send, in: offline, others: [member]) == [notDelivered])
+
+        let noRoute = MockChatGroupContext(identity: me)
+        #expect(statuses(of: send, in: noRoute, others: [member], withNostrKey: false) == [notDelivered])
+    }
+
+    @Test(arguments: LocationSend.allCases)
+    func locationSendReportsTheRelaysFinalAnswer(send: LocationSend) {
+        let accepted = MockChatGroupContext(identity: me)
+        #expect(statuses(of: send, in: accepted, others: [member], relayAnswers: [true]) == [.sending, .sent])
+
+        let refused = MockChatGroupContext(identity: me)
+        #expect(statuses(of: send, in: refused, others: [member], relayAnswers: [false]) == [.sending, notDelivered])
+
+        // One accepted copy is enough, and it is reported once.
+        let mixed = MockChatGroupContext(identity: me)
+        #expect(statuses(of: send, in: mixed, others: [creator, member], relayAnswers: [false, true]) == [.sending, .sent])
+
+        let waiting = MockChatGroupContext(identity: me)
+        #expect(statuses(of: send, in: waiting, others: [member]) == [.sending])
+    }
+
+    @Test(arguments: LocationSend.allCases)
+    func locationSendStaysSentWhenAMemberIsOnMesh(send: LocationSend) {
+        let onMesh = MockChatGroupContext(identity: me)
+        onMesh.connectedFingerprints = [member.fingerprint]
+        #expect(statuses(of: send, in: onMesh, others: [member], relayAnswers: [false]) == [.sent])
+        #expect(onMesh.confirmedNostrSends.count == 1)
+
+        let alone = MockChatGroupContext(identity: me)
+        #expect(statuses(of: send, in: alone, others: []) == [.sent])
+    }
+
+    @Test
+    func stealthModeSendsNoPinAndQueuesTheCheckInWithoutItsLocation() throws {
+        let context = MockChatGroupContext(identity: me)
+        context.isStealthMode = true
+        #expect(statuses(of: .pin, in: context, others: [member]) == [notDelivered])
+        #expect(context.broadcastedGroupPayloads.isEmpty)
+        #expect(context.confirmedNostrSends.isEmpty)
+
+        context.dmRelayConnected = false
+        let group = try #require(context.groupStore.group(withID: groupID))
+        var received: [DeliveryStatus] = []
+        ChatGroupCoordinator(context: context, crewRadarStore: CrewRadarStore()).sendCrewCheckIn(
+            .safe,
+            location: CrewLocationBeacon(latitude: 37.7749, longitude: -122.4194),
+            to: group.peerID
+        ) { received.append($0) }
+        #expect(received == [.sending])
+        let queued = try #require(context.groupOutboxStore?.entries.first)
+        let envelope = try #require(GroupMessageEnvelope.decode(queued.payload))
+        #expect(try GroupCrypto.openMessage(envelope, key: groupKey).crewLocation == nil)
+    }
+
+    @Test
+    func checkInThatCannotBeSealedShowsTheSameErrorAsAText() {
+        let context = MockChatGroupContext(identity: me)
+        let coordinator = ChatGroupCoordinator(context: context, crewRadarStore: CrewRadarStore())
+        var received: [DeliveryStatus] = []
+
+        let unknownGroup = PeerID(groupID: Data(repeating: 0x77, count: 16))
+        coordinator.sendCrewCheckIn(.sos, to: unknownGroup) { received.append($0) }
+
+        let group = myGroup(in: context, others: [member], withNostrKey: true)
+        context.signingFails = true
+        coordinator.sendCrewCheckIn(.sos, to: group.peerID) { received.append($0) }
+
+        #expect(received == [notDelivered, notDelivered])
+        #expect(context.localPrivateSystemMessages.map(\.peerID) == [unknownGroup, group.peerID])
+        #expect(context.localPrivateSystemMessages.map(\.content) == [
+            String(localized: "system.group.unknown"),
+            String(localized: "system.group.send_failed")
+        ])
+        #expect(context.appendedMessages.isEmpty)
+        #expect(context.broadcastedGroupPayloads.isEmpty)
     }
 
     @Test
