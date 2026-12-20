@@ -73,6 +73,9 @@ final class FavoritesPersistenceService {
     /// recovered Nostr key and nickname.
     @ObservationIgnored let deferredRelationshipCleared = PassthroughSubject<FavoriteRelationship, Never>()
     @ObservationIgnored private var noiseKeyByNostrKey: [String: Data] = [:] // npub and lowercase hex -> Noise pubkey
+    @ObservationIgnored private var noiseKeysByNostrHex: [String: [Data]] = [:] // canonical 64-char hex -> all bound Noise pubkeys (primary first)
+    @ObservationIgnored private var nostrHexByNoiseKey: [Data: String] = [:] // Noise pubkey -> canonical 64-char Nostr hex
+    @ObservationIgnored private var fingerprintByNoiseKey: [Data: String] = [:] // Noise pubkey -> SHA-256 hex fingerprint
     @ObservationIgnored private var favoriteByFingerprint: [String: (noiseKey: Data, relationship: FavoriteRelationship)] = [:]
     @ObservationIgnored private var favoriteByShortPeerID: [PeerID: FavoriteRelationship] = [:]
     @ObservationIgnored private let jsonEncoder = JSONEncoder()
@@ -137,12 +140,24 @@ final class FavoritesPersistenceService {
         return nil
     }
 
+    nonisolated static func isCanonicalHex64(_ value: String) -> Bool {
+        guard value.utf8.count == 64 else { return false }
+        return value.utf8.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }
+    }
+
     /// Decodes a Nostr public key (`npub1...` or 64-char hex) into a 64-char
     /// lowercase hex string if valid (32 bytes), or `nil` otherwise.
     nonisolated static func nostrPubkeyHex(from raw: String?) -> String? {
-        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !trimmed.isEmpty else {
+        guard let raw else { return nil }
+        if isCanonicalHex64(raw) {
+            return raw
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
             return nil
+        }
+        if isCanonicalHex64(trimmed) {
+            return trimmed
         }
         let lower = trimmed.lowercased()
         if lower.hasPrefix("npub1") {
@@ -153,10 +168,21 @@ final class FavoritesPersistenceService {
             }
             return data.hexEncodedString().lowercased()
         }
-        if lower.count == 64, let data = Data(hexString: lower), data.count == 32 {
-            return lower
+        return isCanonicalHex64(lower) ? lower : nil
+    }
+
+    /// Returns canonical 64-char lowercase hex for valid `npub1`/hex keys, or
+    /// trimmed lowercase for non-empty legacy strings (`nil` when blank).
+    nonisolated static func normalizedPubkeyKey(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        if isCanonicalHex64(raw) {
+            return raw
         }
-        return nil
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return nil
+        }
+        return nostrPubkeyHex(from: trimmed) ?? trimmed.lowercased()
     }
 
     private static func resolveDisplayNickname(incoming: String?, existing: String?) -> String {
@@ -177,6 +203,23 @@ final class FavoritesPersistenceService {
         noiseKeyByNostrKey[nostrPubkey] ?? noiseKeyByNostrKey[nostrPubkey.lowercased()]
     }
 
+    /// O(1) reverse lookup returning all Noise static public keys bound to a
+    /// Nostr pubkey (`npub1...` or 64-char hex), ordered with the primary match first.
+    func noisePublicKeys(forNostrPubkey nostrPubkey: String) -> [Data] {
+        guard let hex = Self.nostrPubkeyHex(from: nostrPubkey) else { return [] }
+        return noiseKeysByNostrHex[hex] ?? []
+    }
+
+    /// O(1) lookup of the canonical 64-char lowercase Nostr pubkey hex bound to a Noise key.
+    func nostrPubkeyHex(for peerNoisePublicKey: Data) -> String? {
+        nostrHexByNoiseKey[peerNoisePublicKey]
+    }
+
+    /// O(1) lookup of the precomputed SHA-256 hex fingerprint for a stored favorite's Noise key.
+    func fingerprint(for peerNoisePublicKey: Data) -> String? {
+        fingerprintByNoiseKey[peerNoisePublicKey]
+    }
+
     /// O(1) lookup by SHA-256 Noise identity fingerprint, avoiding per-call
     /// `sha256Fingerprint()` hashing across all favorites on `@MainActor`.
     func favorite(forFingerprint fingerprint: String) -> (noiseKey: Data, relationship: FavoriteRelationship)? {
@@ -186,6 +229,12 @@ final class FavoritesPersistenceService {
     private func rebuildNostrKeyIndex() {
         var index: [String: Data] = [:]
         index.reserveCapacity(favorites.count * 2)
+        var keysByHex: [String: [Data]] = [:]
+        keysByHex.reserveCapacity(favorites.count)
+        var hexByNoiseKey: [Data: String] = [:]
+        hexByNoiseKey.reserveCapacity(favorites.count)
+        var fpByNoiseKey: [Data: String] = [:]
+        fpByNoiseKey.reserveCapacity(favorites.count)
         var byFingerprint: [String: (noiseKey: Data, relationship: FavoriteRelationship)] = [:]
         byFingerprint.reserveCapacity(favorites.count)
         var byShortPeerID: [PeerID: FavoriteRelationship] = [:]
@@ -203,6 +252,7 @@ final class FavoritesPersistenceService {
         }
         for (noiseKey, relationship) in ordered {
             let fp = noiseKey.sha256Fingerprint()
+            fpByNoiseKey[noiseKey] = fp
             byFingerprint[fp] = (noiseKey, relationship)
             if fp.count >= 16 {
                 byShortPeerID[PeerID(str: String(fp.prefix(16)))] = relationship
@@ -212,12 +262,20 @@ final class FavoritesPersistenceService {
             index[storedKey.lowercased()] = noiseKey
             if let hex = Self.nostrPubkeyHex(from: storedKey) {
                 index[hex] = noiseKey
+                keysByHex[hex, default: []].append(noiseKey)
+                hexByNoiseKey[noiseKey] = hex
                 if let npub = Self.normalizeNostrNpub(storedKey) {
                     index[npub] = noiseKey
                 }
             }
         }
+        for (hex, keys) in keysByHex where keys.count > 1 {
+            keysByHex[hex] = keys.reversed()
+        }
         noiseKeyByNostrKey = index
+        noiseKeysByNostrHex = keysByHex
+        nostrHexByNoiseKey = hexByNoiseKey
+        fingerprintByNoiseKey = fpByNoiseKey
         favoriteByFingerprint = byFingerprint
         favoriteByShortPeerID = byShortPeerID
     }

@@ -46,9 +46,6 @@ final class LocalWebOfTrustService {
     /// Memoized SHA-256 hex fingerprints for Noise keys so rendering feed cards
     /// does not re-hash the same 32-byte keys on every pass.
     private var fingerprintByNoiseKey: [Data: String] = [:]
-    /// Memoized normalized hex keys for valid non-canonical inputs (`npub1` or
-    /// uppercase/whitespace-padded hex) so repeated renders skip Bech32 decoding.
-    private var normalizedPubkeyByRaw: [String: String] = [:]
 
     private var resolvedFavoritesService: FavoritesPersistenceService {
         injectedFavoritesService ?? .shared
@@ -82,36 +79,6 @@ final class LocalWebOfTrustService {
 
     func resetForPanic() {
         fingerprintByNoiseKey.removeAll(keepingCapacity: false)
-        normalizedPubkeyByRaw.removeAll(keepingCapacity: false)
-    }
-
-    private func secondaryNoiseKeys(
-        forNostrPubkey nostrPubkeyHex: String,
-        excluding primaryNoiseKey: Data,
-        hasFavoriteMatch: Bool
-    ) -> [Data] {
-        var keys: [Data] = []
-        if hasFavoriteMatch {
-            for (noiseKey, relationship) in resolvedFavoritesService.favorites where noiseKey != primaryNoiseKey {
-                if let raw = relationship.peerNostrPublicKey,
-                   normalizedPubkeyKey(raw) == nostrPubkeyHex {
-                    keys.append(noiseKey)
-                }
-            }
-        }
-        if let routeStore = nostrPeerRouteStore,
-           let routeKey = routeStore.noisePublicKey(forNostrPubkey: nostrPubkeyHex) {
-            if routeKey != primaryNoiseKey, !keys.contains(routeKey) {
-                keys.append(routeKey)
-            }
-            for (noiseKey, route) in routeStore.routes where noiseKey != routeKey && noiseKey != primaryNoiseKey {
-                if normalizedPubkeyKey(route.nostrPubkeyHex) == nostrPubkeyHex,
-                   !keys.contains(noiseKey) {
-                    keys.append(noiseKey)
-                }
-            }
-        }
-        return keys
     }
 
     private func isSiblingNostrBlocked(
@@ -120,24 +87,35 @@ final class LocalWebOfTrustService {
         blockedNostr: Set<String>
     ) -> Bool {
         guard !blockedNostr.isEmpty else { return false }
-        let favHex = resolvedFavoritesService
-            .getFavoriteStatus(for: noiseKey)?
-            .peerNostrPublicKey
-            .map(normalizedPubkeyKey)
-            .flatMap { $0.isEmpty ? nil : $0 }
-        if let favHex, favHex != normalizedKey, blockedNostr.contains(favHex) {
+        if let favHex = resolvedFavoritesService.nostrPubkeyHex(for: noiseKey),
+           favHex != normalizedKey,
+           blockedNostr.contains(favHex) {
             return true
         }
-        let routeHex = nostrPeerRouteStore?
-            .nostrPubkeyHex(forNoiseKey: noiseKey)
-            .map(normalizedPubkeyKey)
-            .flatMap { $0.isEmpty ? nil : $0 }
-        return routeHex.map {
-            $0 != normalizedKey && blockedNostr.contains($0)
-        } ?? false
+        if let routeKey = nostrPeerRouteStore?.nostrPubkeyHex(forNoiseKey: noiseKey),
+           routeKey != normalizedKey,
+           blockedNostr.contains(routeKey) {
+            return true
+        }
+        return false
+    }
+
+    private func isKeyOrSiblingBlocked(
+        _ noiseKey: Data,
+        excluding normalizedKey: String,
+        blockedNostr: Set<String>,
+        identityManager: SecureIdentityStateManagerProtocol
+    ) -> Bool {
+        identityManager.isBlocked(fingerprint: cachedFingerprint(forNoiseKey: noiseKey))
+            || isSiblingNostrBlocked(forNoiseKey: noiseKey, excluding: normalizedKey, blockedNostr: blockedNostr)
     }
 
     private func cachedFingerprint(forNoiseKey noiseKey: Data) -> String {
+        if customNoiseKeyLookup == nil,
+           let indexed = resolvedFavoritesService.fingerprint(for: noiseKey)
+            ?? nostrPeerRouteStore?.fingerprint(forNoiseKey: noiseKey) {
+            return indexed
+        }
         if let cached = fingerprintByNoiseKey[noiseKey] {
             return cached
         }
@@ -149,51 +127,24 @@ final class LocalWebOfTrustService {
         return fp
     }
 
-    private static func isCanonicalHex64(_ value: String) -> Bool {
-        guard value.utf8.count == 64 else { return false }
-        return value.utf8.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }
-    }
-
-    private func normalizedPubkeyKey(_ raw: String) -> String {
-        if Self.isCanonicalHex64(raw) {
-            return raw
-        }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            return ""
-        }
-        if Self.isCanonicalHex64(trimmed) {
-            return trimmed
-        }
-        if let cached = normalizedPubkeyByRaw[trimmed] {
-            return cached
-        }
-        if let hex = FavoritesPersistenceService.nostrPubkeyHex(from: trimmed) {
-            if normalizedPubkeyByRaw.count >= 512 {
-                normalizedPubkeyByRaw.removeAll(keepingCapacity: true)
-            }
-            normalizedPubkeyByRaw[trimmed] = hex
-            return hex
-        }
-        return trimmed.lowercased()
-    }
-
     func trust(forNostrPubkey nostrPubkeyHex: String) -> FeedAuthorTrust {
-        let normalizedKey = normalizedPubkeyKey(nostrPubkeyHex)
-        guard !normalizedKey.isEmpty else {
+        guard let normalizedKey = FavoritesPersistenceService.normalizedPubkeyKey(nostrPubkeyHex) else {
             return .none
         }
+        var favoriteKeys: [Data] = []
+        var routeKeys: [Data]?
         let primaryNoiseKey: Data?
-        let hasFavoriteMatch: Bool
         if let customNoiseKeyLookup {
             primaryNoiseKey = customNoiseKeyLookup(normalizedKey)
-            hasFavoriteMatch = false
-        } else if let favoriteKey = resolvedFavoritesService.noisePublicKey(forNostrPubkey: normalizedKey) {
-            primaryNoiseKey = favoriteKey
-            hasFavoriteMatch = true
         } else {
-            primaryNoiseKey = nostrPeerRouteStore?.noisePublicKey(forNostrPubkey: normalizedKey)
-            hasFavoriteMatch = false
+            favoriteKeys = resolvedFavoritesService.noisePublicKeys(forNostrPubkey: normalizedKey)
+            if let primaryFavoriteKey = favoriteKeys.first {
+                primaryNoiseKey = primaryFavoriteKey
+            } else {
+                let resolved = nostrPeerRouteStore?.noisePublicKeys(forNostrPubkey: normalizedKey) ?? []
+                routeKeys = resolved
+                primaryNoiseKey = resolved.first
+            }
         }
         guard let primaryNoiseKey else {
             return .none
@@ -225,28 +176,20 @@ final class LocalWebOfTrustService {
             return .none
         }
         if customNoiseKeyLookup == nil {
-            if isSiblingNostrBlocked(
-                forNoiseKey: primaryNoiseKey,
-                excluding: normalizedKey,
-                blockedNostr: blockedNostr
-            ) {
+            if isSiblingNostrBlocked(forNoiseKey: primaryNoiseKey, excluding: normalizedKey, blockedNostr: blockedNostr) {
                 return .none
             }
-            for secondaryKey in secondaryNoiseKeys(
-                forNostrPubkey: normalizedKey,
-                excluding: primaryNoiseKey,
-                hasFavoriteMatch: hasFavoriteMatch
-            ) {
-                if identityManager.isBlocked(fingerprint: cachedFingerprint(forNoiseKey: secondaryKey)) {
-                    return .none
-                }
-                if isSiblingNostrBlocked(
-                    forNoiseKey: secondaryKey,
-                    excluding: normalizedKey,
-                    blockedNostr: blockedNostr
-                ) {
-                    return .none
-                }
+            if favoriteKeys.dropFirst().contains(where: {
+                isKeyOrSiblingBlocked($0, excluding: normalizedKey, blockedNostr: blockedNostr, identityManager: identityManager)
+            }) {
+                return .none
+            }
+            let extraRoutes = routeKeys ?? nostrPeerRouteStore?.noisePublicKeys(forNostrPubkey: normalizedKey) ?? []
+            if extraRoutes.contains(where: {
+                $0 != primaryNoiseKey && !favoriteKeys.contains($0)
+                    && isKeyOrSiblingBlocked($0, excluding: normalizedKey, blockedNostr: blockedNostr, identityManager: identityManager)
+            }) {
+                return .none
             }
         }
         return resolvedTrust
@@ -261,14 +204,12 @@ final class LocalWebOfTrustService {
     }
 
     func blockNostrAuthor(_ nostrPubkeyHex: String) {
-        let normalizedKey = normalizedPubkeyKey(nostrPubkeyHex)
-        guard !normalizedKey.isEmpty else { return }
+        guard let normalizedKey = FavoritesPersistenceService.normalizedPubkeyKey(nostrPubkeyHex) else { return }
         identityManager?.setNostrBlocked(normalizedKey, isBlocked: true)
     }
 
     func unblockNostrAuthor(_ nostrPubkeyHex: String) {
-        let normalizedKey = normalizedPubkeyKey(nostrPubkeyHex)
-        guard !normalizedKey.isEmpty else { return }
+        guard let normalizedKey = FavoritesPersistenceService.normalizedPubkeyKey(nostrPubkeyHex) else { return }
         identityManager?.setNostrBlocked(normalizedKey, isBlocked: false)
     }
 }

@@ -11,6 +11,7 @@
 
 import BitFoundation
 import CoreGraphics
+import CryptoKit
 import Foundation
 import ImageIO
 import Testing
@@ -489,6 +490,193 @@ struct Phase3FeedTests {
 
         wot.unblockNostrAuthor(oldSiblingRouteAuthor.publicKeyHex)
         #expect(wot.trust(forNostrPubkey: rotatedKey) == .verified)
+    }
+
+    @Test
+    func localWebOfTrustIndexesMultipleKeysAcrossMutationsAndLargeFavoritesStore() async throws {
+        let identity = SecureIdentityStateManager(MockKeychain())
+        let favorites = FavoritesPersistenceService(keychain: MockKeychain())
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+
+        var bulkFavorites: [FavoritesPersistenceService.FavoriteRelationship] = []
+        var bulkHexKeys: [String] = []
+        for index in 0..<640 {
+            let prefix = [UInt8((index >> 8) & 0xFF), UInt8(index & 0xFF)]
+            let noiseKey = Data(prefix + Array(repeating: 0x5A, count: 30))
+            let nostrRaw = Data(prefix + Array(repeating: 0xA5, count: 30))
+            bulkHexKeys.append(nostrRaw.hexEncodedString().lowercased())
+            bulkFavorites.append(.init(
+                peerNoisePublicKey: noiseKey, peerNostrPublicKey: try Bech32.encode(hrp: "npub", data: nostrRaw),
+                peerNickname: "peer-\(index)", isFavorite: true, theyFavoritedUs: false,
+                favoritedAt: baseDate, lastUpdated: baseDate
+            ))
+        }
+        favorites.importBackupRelationships(bulkFavorites)
+        #expect(favorites.favorites.count == 640)
+        #expect(favorites.noisePublicKeys(forNostrPubkey: bulkHexKeys[0]) == [bulkFavorites[0].peerNoisePublicKey])
+        #expect(favorites.nostrPubkeyHex(for: bulkFavorites[639].peerNoisePublicKey) == bulkHexKeys[639])
+        #expect(favorites.fingerprint(for: bulkFavorites[0].peerNoisePublicKey) == bulkFavorites[0].peerNoisePublicKey.sha256Fingerprint())
+        #expect(favorites.fingerprint(for: bulkFavorites[639].peerNoisePublicKey) == bulkFavorites[639].peerNoisePublicKey.sha256Fingerprint())
+
+        let rotatedAuthor = try NostrIdentity.generate()
+        let rotatedKey = rotatedAuthor.publicKeyHex.lowercased()
+        let oldNoise = Data(repeating: 0xF1, count: 32)
+        let newNoise = Data(repeating: 0xF2, count: 32)
+        identity.setVerified(fingerprint: newNoise.sha256Fingerprint(), verified: true)
+        favorites.addFavorite(peerNoisePublicKey: oldNoise, peerNostrPublicKey: rotatedAuthor.npub, peerNickname: "old")
+        #expect(favorites.establishMutualFavorite(peerNoisePublicKey: newNoise, peerNostrPublicKey: rotatedAuthor.npub, peerNickname: "new"))
+        #expect(favorites.favorites.count == 642)
+        #expect(favorites.noisePublicKeys(forNostrPubkey: rotatedKey) == [newNoise, oldNoise])
+        #expect(favorites.noisePublicKeys(forNostrPubkey: rotatedAuthor.npub) == [newNoise, oldNoise])
+        #expect(favorites.noisePublicKeys(forNostrPubkey: "  \(rotatedKey.uppercased())\n") == [newNoise, oldNoise])
+
+        // Exercise async disk-merge multi-key indexing and legacy npub/alias canonicalization in NostrPeerRouteStore.
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("wot-routes-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let routeFileURL = tempDir.appendingPathComponent("peer_routes.sealed")
+        let routeKeychain = MockKeychain()
+        let routeAuthor = try NostrIdentity.generate()
+        let routeKey = routeAuthor.publicKeyHex.lowercased()
+        let diskRouteNoise = Data(repeating: 0xF3, count: 32)
+        let liveRouteNoise = Data(repeating: 0xF4, count: 32)
+        let legacyRouteNoise = Data(repeating: 0xF5, count: 32)
+        let legacyRouteAuthor = try NostrIdentity.generate()
+        let legacyAliasNoise = Data(repeating: 0xF6, count: 32)
+        let blankRouteNoise = Data(repeating: 0xF7, count: 32)
+        identity.setVerified(fingerprint: liveRouteNoise.sha256Fingerprint(), verified: true)
+        identity.setVerified(fingerprint: legacyRouteNoise.sha256Fingerprint(), verified: true)
+        identity.setVerified(fingerprint: legacyAliasNoise.sha256Fingerprint(), verified: true)
+        let encryptionKeyData = Data(repeating: 0x42, count: 32)
+        #expect(routeKeychain.saveIdentityKey(encryptionKeyData, forKey: "nostrPeerRoutesEncryptionKey"))
+        let seededRoutes = [
+            NostrPeerRouteStore.Route(
+                peerNoisePublicKey: diskRouteNoise,
+                nostrPubkeyHex: routeKey,
+                peerNickname: "disk",
+                updatedAt: baseDate
+            ),
+            NostrPeerRouteStore.Route(
+                peerNoisePublicKey: legacyRouteNoise,
+                nostrPubkeyHex: legacyRouteAuthor.npub,
+                peerNickname: "legacy-npub-route",
+                updatedAt: baseDate
+            ),
+            NostrPeerRouteStore.Route(
+                peerNoisePublicKey: legacyAliasNoise,
+                nostrPubkeyHex: "Legacy-Alias",
+                peerNickname: "legacy-alias-route",
+                updatedAt: baseDate
+            ),
+            NostrPeerRouteStore.Route(
+                peerNoisePublicKey: blankRouteNoise,
+                nostrPubkeyHex: "   ",
+                peerNickname: "blank-route",
+                updatedAt: baseDate
+            )
+        ]
+        let sealedBox = try ChaChaPoly.seal(
+            JSONEncoder().encode(seededRoutes),
+            using: SymmetricKey(data: encryptionKeyData)
+        )
+        let sealedRoutes = sealedBox.combined
+        var pendingRead: NostrPeerRouteStore.RouteReadCompletion?
+        let routeStore = NostrPeerRouteStore(
+            keychain: routeKeychain, persistsToDisk: true, fileURL: routeFileURL,
+            loadSynchronously: false, readRoutesAsync: { pendingRead = $0 }, persistenceEnabledProvider: { true }
+        )
+        #expect(routeStore.upsert(noisePublicKey: liveRouteNoise, nostrPubkey: routeAuthor.npub, nickname: "live", now: baseDate.addingTimeInterval(10)))
+        pendingRead?(.success(sealedRoutes))
+        #expect(await routeStore.waitForCompleteRouteState())
+        #expect(routeStore.noisePublicKeys(forNostrPubkey: routeKey) == [liveRouteNoise, diskRouteNoise])
+        #expect(routeStore.fingerprint(forNoiseKey: diskRouteNoise) == diskRouteNoise.sha256Fingerprint())
+        #expect(routeStore.nostrPubkeyHex(forNoiseKey: legacyRouteNoise) == legacyRouteAuthor.publicKeyHex.lowercased())
+        #expect(routeStore.nostrPubkeyHex(forPeerID: PeerID(hexData: legacyRouteNoise)) == legacyRouteAuthor.publicKeyHex.lowercased())
+        #expect(routeStore.nostrPubkeyHex(forNoiseKey: legacyAliasNoise) == "legacy-alias")
+        #expect(routeStore.nostrPubkeyHex(forPeerID: PeerID(hexData: legacyAliasNoise)) == "legacy-alias")
+        #expect(routeStore.noisePublicKey(forNostrPubkey: "Legacy-Alias") == legacyAliasNoise)
+        #expect(routeStore.noisePublicKeys(forNostrPubkey: "Legacy-Alias") == [legacyAliasNoise])
+        #expect(routeStore.nostrPubkeyHex(forNoiseKey: blankRouteNoise) == nil)
+        #expect(routeStore.nostrPubkeyHex(forPeerID: PeerID(hexData: blankRouteNoise)) == nil)
+
+        let wot = LocalWebOfTrustService(identityManager: identity, favoritesService: favorites, nostrPeerRouteStore: routeStore)
+
+        // Legacy non-hex route alias responds to block and unblock cleanly.
+        #expect(wot.trust(forNostrPubkey: "Legacy-Alias") == .verified)
+        wot.blockNostrAuthor("  Legacy-Alias ")
+        #expect(wot.trust(forNostrPubkey: "legacy-alias") == .none)
+        wot.unblockNostrAuthor("LEGACY-ALIAS")
+        #expect(wot.trust(forNostrPubkey: "Legacy-Alias") == .verified)
+
+        // Scale regression: two full passes across all 640 distinct stored npub favorites (>512)
+        // plus 500 interleaved lookups with non-empty blockedNostr using store-indexed fingerprints.
+        let spamAuthor = try NostrIdentity.generate()
+        for _ in 0..<2 {
+            for hex in bulkHexKeys {
+                #expect(wot.trust(forNostrPubkey: hex) == .none)
+            }
+        }
+        #expect(wot.trust(forNostrPubkey: rotatedKey) == .verified)
+        #expect(wot.trust(forNostrPubkey: routeKey) == .verified)
+        #expect(wot.trust(forNostrPubkey: legacyRouteAuthor.publicKeyHex.lowercased()) == .verified)
+        wot.blockNostrAuthor(spamAuthor.npub)
+        for step in 0..<500 {
+            switch step % 4 {
+            case 0:
+                #expect(wot.trust(forNostrPubkey: rotatedKey) == .verified)
+            case 1:
+                #expect(wot.trust(forNostrPubkey: routeKey) == .verified)
+            case 2:
+                #expect(wot.trust(forNostrPubkey: legacyRouteAuthor.publicKeyHex.lowercased()) == .verified)
+            default:
+                #expect(wot.trust(forNostrPubkey: bulkHexKeys[step % bulkHexKeys.count]) == .none)
+            }
+        }
+
+        identity.setBlocked(oldNoise.sha256Fingerprint(), isBlocked: true)
+        identity.setBlocked(diskRouteNoise.sha256Fingerprint(), isBlocked: true)
+        #expect(wot.trust(forNostrPubkey: rotatedKey) == .none)
+        #expect(wot.trust(forNostrPubkey: routeKey) == .none)
+        identity.setBlocked(oldNoise.sha256Fingerprint(), isBlocked: false)
+        routeStore.removeRoute(forFingerprint: diskRouteNoise.sha256Fingerprint())
+        #expect(routeStore.noisePublicKeys(forNostrPubkey: routeKey) == [liveRouteNoise])
+        #expect(wot.trust(forNostrPubkey: rotatedKey) == .verified)
+        #expect(wot.trust(forNostrPubkey: routeKey) == .verified)
+
+        // Demote newNoise from mutual and promote oldNoise so primary ordering flips.
+        favorites.removeFavorite(peerNoisePublicKey: newNoise)
+        favorites.updatePeerFavoritedUs(peerNoisePublicKey: oldNoise, favorited: true)
+        #expect(favorites.noisePublicKeys(forNostrPubkey: rotatedKey) == [oldNoise, newNoise])
+        #expect(wot.trust(forNostrPubkey: rotatedKey) == .none)
+        identity.setVerified(fingerprint: oldNoise.sha256Fingerprint(), verified: true)
+        #expect(wot.trust(forNostrPubkey: rotatedKey) == .verified)
+
+        // Reassign newNoise to a different Nostr key and verify old reverse-index entry is pruned.
+        let reassignedAuthor = try NostrIdentity.generate()
+        let reassignedKey = reassignedAuthor.publicKeyHex.lowercased()
+        favorites.addFavorite(peerNoisePublicKey: newNoise, peerNostrPublicKey: reassignedAuthor.npub, peerNickname: "reassigned")
+        #expect(favorites.noisePublicKeys(forNostrPubkey: rotatedKey) == [oldNoise])
+        #expect(favorites.noisePublicKeys(forNostrPubkey: reassignedKey) == [newNoise])
+        #expect(favorites.nostrPubkeyHex(for: newNoise) == reassignedKey)
+        identity.setBlocked(newNoise.sha256Fingerprint(), isBlocked: true)
+        #expect(wot.trust(forNostrPubkey: rotatedKey) == .verified)
+        #expect(wot.trust(forNostrPubkey: reassignedKey) == .none)
+
+        // Verify removals and full wipes clear all reverse-index entries.
+        favorites.clearFavoriteRelationship(peerNoisePublicKey: newNoise)
+        #expect(favorites.noisePublicKeys(forNostrPubkey: reassignedKey).isEmpty)
+        #expect(favorites.nostrPubkeyHex(for: newNoise) == nil)
+        favorites.removeFavorite(peerNoisePublicKey: bulkFavorites[0].peerNoisePublicKey)
+        #expect(favorites.noisePublicKeys(forNostrPubkey: bulkHexKeys[0]).isEmpty)
+        #expect(favorites.fingerprint(for: bulkFavorites[0].peerNoisePublicKey) == nil)
+        favorites.clearAllFavorites()
+        routeStore.wipe()
+        #expect(favorites.noisePublicKeys(forNostrPubkey: rotatedKey).isEmpty)
+        #expect(favorites.fingerprint(for: oldNoise) == nil)
+        #expect(routeStore.noisePublicKeys(forNostrPubkey: routeKey).isEmpty)
+        #expect(routeStore.nostrPubkeyHex(forNoiseKey: legacyRouteNoise) == nil)
+        #expect(routeStore.nostrPubkeyHex(forNoiseKey: legacyAliasNoise) == nil)
+        #expect(routeStore.fingerprint(forNoiseKey: liveRouteNoise) == nil)
     }
 
     @Test
