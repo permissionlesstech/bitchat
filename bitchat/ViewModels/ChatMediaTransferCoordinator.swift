@@ -421,7 +421,8 @@ final class ChatMediaTransferCoordinator {
         let imageBarrier = pendingImageWriteBarrier
         let purgeImageCache = self.purgeImageCache
         let preparationToken: UUID?
-        if let targetPeer {
+        // Only group teardown cancels by peer, so DM photos need no token.
+        if let targetPeer, targetPeer.isGroup {
             let token = UUID()
             activeImagePreparationTokens[targetPeer, default: []].insert(token)
             preparationToken = token
