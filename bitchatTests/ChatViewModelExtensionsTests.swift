@@ -1884,6 +1884,70 @@ struct ChatViewModelMediaTransferTests {
     }
 
     @Test @MainActor
+    func leaveGroup_cancelsSuspendedBlossomUploadWithoutCachingPlaintext() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let suiteName = "blossom-leave-group-\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            let (viewModel, _) = makeTestableViewModel(userDefaults: defaults)
+            let group = try #require(viewModel.groupStore.createGroup(
+                named: "UploadLeaveCrew",
+                creator: GroupMember(
+                    fingerprint: viewModel.myNoiseFingerprint(),
+                    signingKey: viewModel.mySigningPublicKey(),
+                    nickname: viewModel.nickname
+                )
+            ))
+            try #require(viewModel.currentNostrIdentityForMedia(to: group.peerID) != nil)
+
+            let voiceBytes = Data("leave-upload-\(UUID().uuidString)".utf8)
+            let voiceURL = try mediaFileURL(
+                subdirectory: "voicenotes/outgoing",
+                fileName: "upload-leave-\(UUID().uuidString).m4a"
+            )
+            defer { try? FileManager.default.removeItem(at: voiceURL) }
+            try voiceBytes.write(to: voiceURL, options: .atomic)
+
+            let harness = SuspendedBlossomUploadHarness(failOnCancel: false)
+            viewModel.mediaTransferCoordinator = ChatMediaTransferCoordinator(
+                context: viewModel,
+                prepareVoiceNotePacket: { url in
+                    BitchatFilePacket(
+                        fileName: url.lastPathComponent,
+                        fileSize: UInt64(voiceBytes.count),
+                        mimeType: "audio/mp4",
+                        content: voiceBytes
+                    )
+                },
+                blossomMediaService: harness.makeService(defaults: defaults)
+            )
+
+            viewModel.sendVoiceNote(at: voiceURL, target: .privateChat(group.peerID))
+            try #require(await TestHelpers.waitUntil(
+                { harness.startedCount == 1 },
+                timeout: TestConstants.settleTimeout
+            ))
+
+            _ = viewModel.groupCoordinator.leaveGroup(peerID: group.peerID)
+            #expect(harness.cancelledCount == 1)
+            #expect(viewModel.transferIdToMessageIDs.isEmpty)
+            #expect(viewModel.messageIDToTransferId.isEmpty)
+            #expect(!FileManager.default.fileExists(atPath: voiceURL.path))
+
+            // The server response can still arrive after the cancellation.
+            harness.resumeNext(urlString: "https://blossom.primal.net/leave-upload.bin")
+            #expect(await TestHelpers.waitUntil(
+                { viewModel.mediaTransferCoordinator.activeAsyncTransferTaskCount == 0 },
+                timeout: TestConstants.settleTimeout
+            ))
+            #expect(harness.startedCount == 1)
+            #expect(try TestHelpers.decryptedMediaCacheFiles(holding: voiceBytes).isEmpty)
+            #expect(viewModel.privateChats[group.peerID] == nil)
+            #expect(viewModel.conversations.conversationsByID[.directPeer(group.peerID)] == nil)
+        }
+    }
+
+    @Test @MainActor
     func creatorRemovalAndRejoinDuringImagePreparationDoesNotLeakPreRemovalPhoto() async throws {
         try await SharedStateTestGate.shared.withSharedAccess {
             let (viewModel, transport) = makeTestableViewModel()

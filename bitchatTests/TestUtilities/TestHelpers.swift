@@ -66,6 +66,17 @@ final class TestHelpers {
         return data
     }
 
+    // MARK: - Media Cache
+
+    /// Files in the decrypted media cache that hold exactly `plaintext`. The
+    /// file name depends on a random key, so a test cannot predict it.
+    static func decryptedMediaCacheFiles(holding plaintext: Data) throws -> [URL] {
+        let directory = try BlossomMediaService.encryptedMediaCacheDirectory(create: true)
+        return try FileManager.default
+            .contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            .filter { (try? Data(contentsOf: $0)) == plaintext }
+    }
+
     // MARK: - Async Helpers
     
     /// Wait for work already submitted to the main queue, such as the
