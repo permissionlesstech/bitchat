@@ -170,8 +170,9 @@ struct GroupStatePayload: Equatable {
     /// and canonical `memberRouting`. Older clients ignore unknown TLV `0x0C`
     /// and continue verifying `signature` (`0x07`) during rolling upgrades.
     let signatureV3: Data?
-    /// True whenever `memberRouting` (`TLV 0x08`) was present on the wire or any
+    /// True whenever a v3-signed `memberRouting` (`TLV 0x08`) was decoded or any
     /// roster member carries a Nostr routing key, requiring `signatureV3` (`TLV 0x0C`).
+    /// Decode drops a `TLV 0x08` that has no `signatureV3`.
     private let hasMemberRoutingField: Bool
 
     init(
@@ -451,18 +452,31 @@ struct GroupStatePayload: Equatable {
         }
 
         guard let groupID, let name, let key, let epoch,
+              epoch >= 1, epoch <= BitchatGroup.maxEpoch,
               rosterBlob != nil, var resolvedMembers = members, !resolvedMembers.isEmpty,
               let creatorFingerprint, let signature else { return nil }
+        // v2.0.0 and v2.1.0 send TLV 0x08 with only the legacy signature. Drop
+        // that unsigned routing and keep the rest of the state, so invites and
+        // key updates from those admins still apply. Routing is then never
+        // taken from an unsigned field.
+        if rawMemberRouting != nil, signatureV3 == nil {
+            rawMemberRouting = nil
+            routingByFingerprint = [:]
+        }
+        let resolvedAdmins = adminFingerprints ?? [creatorFingerprint]
+        guard resolvedMembers.contains(where: { $0.fingerprint == creatorFingerprint }),
+              resolvedAdmins.contains(creatorFingerprint) else {
+            return nil
+        }
         if let rawMemberRouting {
             for index in resolvedMembers.indices {
                 if let pubkeyHex = routingByFingerprint[resolvedMembers[index].fingerprint] {
                     resolvedMembers[index].nostrPubkeyHex = pubkeyHex
                 }
             }
-            // Reject duplicate, non-roster, or non-canonical TLV 0x08 payloads,
-            // and never allow TLV 0x08 without a v3 signature binding it.
-            guard Self.encodeMemberRouting(resolvedMembers) == rawMemberRouting,
-                  signatureV3 != nil else {
+            // Reject duplicate, non-roster, or non-canonical TLV 0x08 payloads.
+            // A v3 signature is present here and binds the routing.
+            guard Self.encodeMemberRouting(resolvedMembers) == rawMemberRouting else {
                 return nil
             }
         }
@@ -473,7 +487,7 @@ struct GroupStatePayload: Equatable {
             epoch: epoch,
             members: resolvedMembers,
             creatorFingerprint: creatorFingerprint,
-            adminFingerprints: adminFingerprints ?? [creatorFingerprint],
+            adminFingerprints: resolvedAdmins,
             signerFingerprint: signerFingerprint ?? creatorFingerprint,
             crewModeEnabled: crewModeEnabled,
             signature: signature,
@@ -558,6 +572,8 @@ struct GroupStatePayload: Equatable {
         pinnedSignerSigningKey: Data? = nil
     ) -> Bool {
         guard members.count <= BitchatGroup.maxMembers,
+              members.contains(where: { $0.fingerprint == creatorFingerprint }),
+              adminFingerprints.contains(creatorFingerprint),
               let signer = members.first(where: { $0.fingerprint == signerFingerprint }),
               let rosterBlob = GroupRosterCoding.encode(members) else { return false }
         if let authorizedAdmins {
@@ -567,13 +583,10 @@ struct GroupStatePayload: Equatable {
                 return false
             }
         }
-        let verificationKey: Data
         if let pinnedSignerSigningKey {
             guard signer.signingKey == pinnedSignerSigningKey else { return false }
-            verificationKey = pinnedSignerSigningKey
-        } else {
-            verificationKey = signer.signingKey
         }
+        let verificationKey = signer.signingKey
         let legacyContent: Data
         if usesV2Signing {
             legacyContent = GroupStatePayload.signingContentV2(
