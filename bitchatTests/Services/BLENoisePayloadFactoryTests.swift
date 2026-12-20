@@ -71,6 +71,13 @@ struct BLENoisePayloadFactoryTests {
     }
 
     @Test
+    func liveVideoNoisePayloadTypeStaysReserved() {
+        #expect(NoisePayloadType.reservedLiveVideoPayloadRawValue == 0x0A)
+        #expect(NoisePayloadType(rawValue: NoisePayloadType.reservedLiveVideoPayloadRawValue) == nil)
+        #expect(NoisePayloadType.decoded(rawValue: NoisePayloadType.reservedLiveVideoPayloadRawValue) == nil)
+    }
+
+    @Test
     func prereleasePrivateFileTypeCanonicalizesOnDecode() throws {
         let encoded = Data([NoisePayloadType.prereleasePrivateFileRawValue, 0xCA, 0xFE])
         let decoded = try #require(NoisePayload.decode(encoded))

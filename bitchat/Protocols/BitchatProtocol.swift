@@ -81,6 +81,8 @@ enum NoisePayloadType: UInt8 {
     case groupKeyUpdate = 0x07      // Creator-signed group state (key rotation / roster update)
     // Live voice (push-to-talk)
     case voiceFrame = 0x08          // One live voice-burst packet (see VoiceBurstPacket)
+    // LIVE_VIDEO_V1 private stream. Reserved: a DM video frame rides Noise
+    // payload `0x0A`. Not decoded yet; do not allocate this value.
     // Finalized private media. `0x20` is the value already deployed by the
     // Android client. The complete BitchatFilePacket is encrypted inside
     // Noise before the outer noiseEncrypted packet is fragmented.
@@ -111,6 +113,10 @@ enum NoisePayloadType: UInt8 {
     /// builds age out, but never emit it. Decoders canonicalize both values to
     /// `.privateFile` so the compatibility alias cannot leak into app logic.
     static let prereleasePrivateFileRawValue: UInt8 = 0x09
+
+    /// LIVE_VIDEO_V1 private stream. Reserved so a later Noise payload cannot
+    /// take `0x0A`. Public live video uses mesh type `0x2D`.
+    static let reservedLiveVideoPayloadRawValue: UInt8 = 0x0A
 
     static func decoded(rawValue: UInt8) -> NoisePayloadType? {
         rawValue == prereleasePrivateFileRawValue ? .privateFile : Self(rawValue: rawValue)
