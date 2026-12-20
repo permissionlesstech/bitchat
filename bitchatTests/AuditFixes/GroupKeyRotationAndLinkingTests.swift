@@ -964,7 +964,7 @@ struct GroupKeyRotationAndLinkingTests {
             #expect(sentEventsLock.withLock { $0.count == 1 })
 
             // Rebind back to the isolated linkingService for the rest of the test.
-            _ = conversationModel.refreshMultiDeviceSelfCopySync()
+            conversationModel.refreshMultiDeviceSelfCopySync()
 
             // 4. Returning to Everyday Mode restores self-copy sync; disabling global history persistence suppresses it again.
             PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: notificationCenter)

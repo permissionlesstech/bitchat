@@ -68,7 +68,7 @@ struct IdentitySyncSheetView: View {
             confirmed = linkingService.confirmOldestPendingOffer()
         }
         if confirmed {
-            _ = conversationModel?.refreshMultiDeviceSelfCopySync()
+            conversationModel?.refreshMultiDeviceSelfCopySync()
             onLinkedDevicesChanged?()
         }
         return confirmed

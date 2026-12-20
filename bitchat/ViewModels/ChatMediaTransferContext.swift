@@ -256,6 +256,11 @@ extension ChatViewModel: ChatMediaTransferContext {
     /// in Stealth Mode, global RAM-only mode, while history timers are still
     /// loading or unavailable, for non-1:1/location-GeoDM threads, and for any
     /// conversation with a disappearing or RAM-only timer.
+    ///
+    /// Timers do not sync between devices. A linked device saves a self-copy
+    /// under its own timer, which is off by default, so the text would stay
+    /// there with no expiry. An expiry tag on the relay event would not fix that.
+    /// A copy that is refused while the timers load is not sent later.
     func allowsMultiDeviceSelfCopies(for peerID: PeerID) -> Bool {
         allowsPersistedConversationActivity(
             for: peerID,
@@ -280,8 +285,7 @@ extension ChatViewModel: ChatMediaTransferContext {
         }
         // Fail closed while history load is in flight or unavailable, and
         // short-circuit immediately when `peerID` itself has a restricted timer.
-        if encryptedHistoryStore.isLoadInFlight
-            || encryptedHistoryStore.isLoadUnavailable
+        if encryptedHistoryStore.hasPendingTimerLoad
             || timerRestricts(encryptedHistoryStore.timer(for: peerID)) {
             return false
         }
@@ -316,7 +320,7 @@ extension ChatViewModel: ChatMediaTransferContext {
         }
         return !privatePrivacyAliases(
             for: peerID,
-            ephemeralCandidates: restrictedCandidates
+            restrictedCandidates: restrictedCandidates
         ).contains {
             timerRestricts(encryptedHistoryStore.timer(for: $0))
         }
@@ -327,12 +331,12 @@ extension ChatViewModel: ChatMediaTransferContext {
     /// ID) while keeping location-bound GeoDMs isolated.
     private func privatePrivacyAliases(
         for peerID: PeerID,
-        ephemeralCandidates: [PeerID]
+        restrictedCandidates: [PeerID]
     ) -> [PeerID] {
         var aliases: Set<PeerID> = [peerID]
         var resolvedNoiseKey = resolveNoiseKeyForPrivacyAliases(
             peerID,
-            ephemeralCandidates: ephemeralCandidates,
+            restrictedCandidates: restrictedCandidates,
             allowGroupLookup: true
         )
         var targetFingerprint = getFingerprint(for: peerID)
@@ -366,7 +370,7 @@ extension ChatViewModel: ChatMediaTransferContext {
             into: &aliases
         )
 
-        for candidate in ephemeralCandidates where !aliases.contains(candidate) {
+        for candidate in restrictedCandidates where !aliases.contains(candidate) {
             if !linkedNostrHexes.isEmpty,
                let mapped = nostrKeyMapping[candidate],
                let candidateNostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: mapped),
@@ -388,7 +392,7 @@ extension ChatViewModel: ChatMediaTransferContext {
                     ?? storedFingerprint(for: candidate)
                     ?? resolveNoiseKeyForPrivacyAliases(
                         candidate,
-                        ephemeralCandidates: nil,
+                        restrictedCandidates: nil,
                         allowGroupLookup: false
                     )?.sha256Fingerprint()
                 if candidateFP == targetFingerprint {
@@ -409,19 +413,19 @@ extension ChatViewModel: ChatMediaTransferContext {
 
     private func resolveNoiseKeyForPrivacyAliases(
         _ peerID: PeerID,
-        ephemeralCandidates: [PeerID]?,
+        restrictedCandidates: [PeerID]?,
         allowGroupLookup: Bool
     ) -> Data? {
         if peerID.isGeoDM {
             guard let nostrHex = resolvedNostrHexForAccountAlias(
                 peerID,
-                ephemeralCandidates: ephemeralCandidates
+                restrictedCandidates: restrictedCandidates
             ) else {
                 return allowGroupLookup ? resolveUniqueNoiseKeyForUnmappedAccountAlias(peerID) : nil
             }
             return resolveNoiseKey(
                 forNostrPubkeyHex: nostrHex,
-                ephemeralCandidates: ephemeralCandidates,
+                restrictedCandidates: restrictedCandidates,
                 allowGroupLookup: allowGroupLookup
             )
         }
@@ -443,13 +447,13 @@ extension ChatViewModel: ChatMediaTransferContext {
            let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: mapped),
            let mappedKey = resolveNoiseKey(
                forNostrPubkeyHex: nostrHex,
-               ephemeralCandidates: ephemeralCandidates,
+               restrictedCandidates: restrictedCandidates,
                allowGroupLookup: allowGroupLookup
            ) {
             return mappedKey
         }
-        if let ephemeralCandidates, peerID.prefix == .empty, peerID.isShort,
-           let matchedKey = uniqueNoiseKey(matchingShortPeerID: peerID, in: ephemeralCandidates) {
+        if let restrictedCandidates, peerID.prefix == .empty, peerID.isShort,
+           let matchedKey = uniqueNoiseKey(matchingShortPeerID: peerID, in: restrictedCandidates) {
             return matchedKey
         }
         return nil
@@ -474,14 +478,14 @@ extension ChatViewModel: ChatMediaTransferContext {
 
     private func resolvedNostrHexForAccountAlias(
         _ peerID: PeerID,
-        ephemeralCandidates: [PeerID]?
+        restrictedCandidates: [PeerID]?
     ) -> String? {
         if let mapped = nostrKeyMapping[peerID] {
             return FavoritesPersistenceService.nostrPubkeyHex(from: mapped)
         }
-        guard let ephemeralCandidates else { return nil }
+        guard let restrictedCandidates else { return nil }
         var matchingHexes: Set<String> = []
-        for candidate in ephemeralCandidates {
+        for candidate in restrictedCandidates {
             if let mapped = nostrKeyMapping[candidate],
                let hex = FavoritesPersistenceService.nostrPubkeyHex(from: mapped),
                PeerID(nostr_: hex) == peerID {
@@ -490,7 +494,7 @@ extension ChatViewModel: ChatMediaTransferContext {
             if !candidate.isGeoDM,
                let noiseKey = resolveNoiseKeyForPrivacyAliases(
                    candidate,
-                   ephemeralCandidates: nil,
+                   restrictedCandidates: nil,
                    allowGroupLookup: false
                ),
                noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength,
@@ -505,7 +509,7 @@ extension ChatViewModel: ChatMediaTransferContext {
 
     private func resolveNoiseKey(
         forNostrPubkeyHex nostrHex: String,
-        ephemeralCandidates: [PeerID]?,
+        restrictedCandidates: [PeerID]?,
         allowGroupLookup: Bool
     ) -> Data? {
         if let favKey = FavoritesPersistenceService.shared.noisePublicKey(forNostrPubkey: nostrHex) {
@@ -518,12 +522,12 @@ extension ChatViewModel: ChatMediaTransferContext {
         } else if let routeKey = nostrPeerRouteStore.noisePublicKey(forNostrPubkey: nostrHex) {
             return routeKey
         }
-        guard let ephemeralCandidates else { return nil }
-        let matchingKeys = Set(ephemeralCandidates.compactMap { candidate -> Data? in
+        guard let restrictedCandidates else { return nil }
+        let matchingKeys = Set(restrictedCandidates.compactMap { candidate -> Data? in
             guard !candidate.isGeoDM,
                   let noiseKey = resolveNoiseKeyForPrivacyAliases(
                       candidate,
-                      ephemeralCandidates: nil,
+                      restrictedCandidates: nil,
                       allowGroupLookup: false
                   ),
                   noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength else {

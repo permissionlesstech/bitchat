@@ -284,7 +284,7 @@ final class PrivateConversationModel {
             makeHeaderState(for: peerID)
         }
 
-        _ = refreshMultiDeviceSelfCopySync()
+        refreshMultiDeviceSelfCopySync()
         bind()
     }
 
@@ -390,13 +390,9 @@ final class PrivateConversationModel {
         return invite.universalURL
     }
 
-    @discardableResult
-    func refreshMultiDeviceSelfCopySync() -> Bool {
-        let linkedDevicesProvider = hasLinkedDevicesProvider
-        chatViewModel.installMultiDeviceSelfCopyPolicy(hasLinkedDevices: linkedDevicesProvider)
+    func refreshMultiDeviceSelfCopySync() {
+        chatViewModel.installMultiDeviceSelfCopyPolicy(hasLinkedDevices: hasLinkedDevicesProvider)
         settingsRevision &+= 1
-        return linkedDevicesProvider()
-            && PrivacyModeSettings.shouldPersistPrivateHistory(in: chatViewModel.userDefaults)
     }
 
     func reloadIdentityAfterRestore(
@@ -487,7 +483,7 @@ final class PrivateConversationModel {
         BridgeCourierService.shared.refresh()
         chatViewModel.syncDirectNostrRoutes()
         chatViewModel.nostrCoordinator.subscriptions.replaceNostrMessageHandlingSubscription()
-        _ = refreshMultiDeviceSelfCopySync()
+        refreshMultiDeviceSelfCopySync()
         pushWakeupService.syncExtensionBridgeIfAvailable()
         let pushService = pushWakeupService
         Task {
@@ -856,7 +852,7 @@ final class PrivateConversationModel {
         notificationCenter.publisher(for: DeviceLinkingService.didChangeNotification, object: linkingService)
             .sink { [weak self] _ in
                 MainActor.assumeIsolated {
-                    _ = self?.refreshMultiDeviceSelfCopySync()
+                    self?.refreshMultiDeviceSelfCopySync()
                 }
             }
             .store(in: &cancellables)
