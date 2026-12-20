@@ -4,6 +4,17 @@ import Testing
 @testable import bitchat
 
 struct BLENoiseSessionQueuesTests {
+
+    @Test func enteringStealthDiscardsOnlyQueuedNostrRouteExchanges() {
+        let peer = PeerID(str: "1234567890abcdef")
+        var queue = BLENoiseSessionQueues()
+        let route = Data([NoisePayloadType.nostrRouteExchange.rawValue, 0x11])
+        let receipt = Data([NoisePayloadType.readReceipt.rawValue, 0x22])
+        _ = queue.appendTypedPayload(route, for: peer)
+        _ = queue.appendTypedPayload(receipt, for: peer)
+        queue.discardNostrRouteExchanges()
+        #expect(queue.takeTypedPayloads(for: peer).map(\.payload) == [receipt])
+    }
     @Test
     func privateMessagesDrainInPeerOrderAndClearOnlyThatPeer() {
         let firstPeer = PeerID(str: "aaaaaaaaaaaaaaaa")
@@ -233,7 +244,7 @@ struct BLEPendingDeliveryTests {
         let id = "first-message"
         router.sendPrivate("hello", to: peer, recipientNickname: "Receiver", messageID: id)
         for _ in 0..<10 { router.flushOutbox(for: peer) }
-        await sender._test_drainAllPipelines()
+        sender._test_fenceEngine()
         try #require(!sender.canDeliverSecurely(to: peer))
         if acknowledged {
             let removed = router.markDelivered(id, for: [peer])
@@ -244,14 +255,19 @@ struct BLEPendingDeliveryTests {
             return snapshot.takePrivateMessages(for: peer).filter { $0.messageID == id }.count
         }
 
-        await Task.detached {
-            mesh.connect(0, 1)
-            mesh.announceAll()
-            mesh.settleUntil {
-                sender.canDeliverSecurely(to: peer) && receiver.canDeliverSecurely(to: sender.myPeerID)
-            }
-        }.value
+        mesh.connect(0, 1)
+        mesh.announceAll()
+        mesh.settleUntil {
+            sender.canDeliverSecurely(to: peer) && receiver.canDeliverSecurely(to: sender.myPeerID)
+        }
         try #require(sender.canDeliverSecurely(to: peer))
+        if !acknowledged {
+            let sent = await TestHelpers.waitUntil(
+                { recorder.sentIDs.contains(id) },
+                timeout: TestConstants.longTimeout
+            )
+            #expect(sent)
+        }
         await sender._test_drainAllPipelines()
         let sends = recorder.sentIDs.filter { $0 == id }.count
         let expected = acknowledged ? 0 : 1

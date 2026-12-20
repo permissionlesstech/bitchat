@@ -296,6 +296,25 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
         return "\(prefix)\(suffix)"
     }
 
+    static func shareKeychainAccessGroup(
+        primaryService: String,
+        bundle: Bundle = .main
+    ) -> String? {
+        guard let prefix = resolvedAppIdentifierPrefix(
+            appIdentifierPrefix: bundle.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String,
+            developmentTeamID: bundle.object(forInfoDictionaryKey: "DevelopmentTeamID") as? String
+        ) else {
+            return nil
+        }
+        if let rawGroup = (bundle.object(forInfoDictionaryKey: "ShareKeychainGroup") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawGroup.isEmpty,
+           !rawGroup.contains("$(") {
+            return "\(prefix)\(rawGroup)"
+        }
+        return "\(prefix)\(primaryService).share"
+    }
+
     static func pushKeychainAccessGroup(
         primaryService: String,
         bundle: Bundle = .main
@@ -873,6 +892,7 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
             )
         )
         let pushAccessGroup = Self.pushKeychainAccessGroup(primaryService: service)
+        let shareAccessGroup = Self.shareKeychainAccessGroup(primaryService: service)
         var enumerationCompleted = true
         let searchQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -906,6 +926,7 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
                     item[kSecAttrAccessGroup as String] as? String
                 guard accessGroup == appGroup
                         || (pushAccessGroup != nil && accessGroup == pushAccessGroup)
+                        || (shareAccessGroup != nil && accessGroup == shareAccessGroup)
                         || ownedServices.contains(itemService)
                 else {
                     continue
