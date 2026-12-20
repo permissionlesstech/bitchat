@@ -62,6 +62,8 @@ final class PrekeyBundleStore: @unchecked Sendable {
     private let now: () -> Date
     private let readData: (URL) throws -> Data
     private let notificationCenter: NotificationCenter
+    private let defaults: UserDefaults
+    private var privacyModeObserver: NSObjectProtocol?
     private var protectedDataObserver: NSObjectProtocol?
     /// A protected file can be present but unreadable during an iOS background
     /// wake before first unlock. Keep that distinct from an absent file so
@@ -72,6 +74,14 @@ final class PrekeyBundleStore: @unchecked Sendable {
     /// durable snapshot was unreadable so a later merge never resurrects
     /// mismatched signing-key bundles.
     private var invalidatedSigningKeysWhileDeferred: [Data: Data] = [:]
+    private var evictedKeysWhileDeferred: Set<Data> = []
+    private var evictedKeysOverflowedWhileDeferred = false
+    private var fileScrubPending = false
+    private var lastPersistenceEnabled: Bool
+
+    private var shouldPersistToDisk: Bool {
+        fileStore.fileURL != nil && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+    }
 
     /// - Parameter fileURL: Overrides the on-disk location (tests). Ignored
     ///   when `persistsToDisk` is false.
@@ -81,12 +91,14 @@ final class PrekeyBundleStore: @unchecked Sendable {
         maxPeers: Int = Limits.maxPeers,
         now: @escaping () -> Date = Date.init,
         readData: @escaping (URL) throws -> Data = { try Data(contentsOf: $0) },
-        notificationCenter: NotificationCenter = .default
+        notificationCenter: NotificationCenter = .default,
+        defaults: UserDefaults = .standard
     ) {
         self.now = now
         self.maxPeers = maxPeers
         self.readData = readData
         self.notificationCenter = notificationCenter
+        self.defaults = defaults
         self.fileStore = AppSupportFileStore(
             persistsToDisk: persistsToDisk,
             fileURL: fileURL,
@@ -94,26 +106,54 @@ final class PrekeyBundleStore: @unchecked Sendable {
             fileName: "bundles.json",
             protection: .untilFirstUserAuthentication
         )
+        let initialPersistenceEnabled = self.fileStore.fileURL != nil
+            && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+        self.lastPersistenceEnabled = initialPersistenceEnabled
         if self.fileStore.fileURL != nil {
+            queue.suspend()
+            // Restore or scrub off the calling thread on the serial store queue
+            // so callers serialize after startup without blocking init().
+            queue.async { [self] in
+                if initialPersistenceEnabled && shouldPersistToDisk {
+                    _ = attemptDiskMergeLocked()
+                } else {
+                    scrubForRamOnlyModeLocked()
+                }
+            }
+            privacyModeObserver = notificationCenter.addObserver(
+                forName: PrivacyModeSettings.didChangeNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                guard let self else { return }
+                let persistenceEnabled = PrivacyModeSettings.shouldPersistPrivateHistory(in: self.defaults)
+                if persistenceEnabled {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.queue.async { [weak self] in
+                            self?.handlePrivacyModeChangedLocked(persistenceEnabled: true)
+                        }
+                    }
+                } else {
+                    self.queue.async { [weak self] in
+                        self?.handlePrivacyModeChangedLocked(persistenceEnabled: false)
+                    }
+                }
+            }
             protectedDataObserver = notificationCenter.addObserver(
                 forName: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification,
                 object: nil,
                 queue: nil
             ) { [weak self] _ in
-                self?.queue.async { [weak self] in
-                    self?.handleProtectedDataAvailableLocked()
-                }
+                self?.queue.async { [weak self] in self?.handleProtectedDataAvailableLocked() }
             }
-            // Restore off the calling thread (cold launch on MainActor) on the
-            // serial store queue. Every read/write serializes on `queue`, so
-            // callers are linearly ordered after restore without blocking init().
-            queue.async { [self] in
-                loadFromDiskLocked()
-            }
+            queue.resume()
         }
     }
 
     deinit {
+        if let privacyModeObserver {
+            notificationCenter.removeObserver(privacyModeObserver)
+        }
         if let protectedDataObserver {
             notificationCenter.removeObserver(protectedDataObserver)
         }
@@ -133,20 +173,26 @@ final class PrekeyBundleStore: @unchecked Sendable {
             guard isWithinValidWindowLocked(bundle.generatedAt) else {
                 return false
             }
+            if diskLoadDeferred {
+                _ = resolveDeferredLoadLocked()
+            }
             let previous = bundles[bundle.noiseStaticPublicKey]
             let signingKeyChanged = signingPublicKey != nil && previous?.signingPublicKey != signingPublicKey
             if let existing = previous,
                !signingKeyChanged,
                isFreshLocked(existing),
                existing.generatedAt >= bundle.generatedAt {
+                if needsPersistAfterDeferredLoad && !diskLoadDeferred {
+                    persistLocked()
+                }
                 return false
             }
             var previousKeysByID: [UInt32: Data] = [:]
-            if let existing = previous, !signingKeyChanged {
-                previousKeysByID.reserveCapacity(existing.prekeyIDs.count)
-                for (index, id) in existing.prekeyIDs.enumerated() where index < existing.prekeyPublicKeys.count {
-                    previousKeysByID[id] = existing.prekeyPublicKeys[index]
-                }
+            if let previous, !signingKeyChanged {
+                previousKeysByID = Dictionary(
+                    zip(previous.prekeyIDs, previous.prekeyPublicKeys),
+                    uniquingKeysWith: { _, last in last }
+                )
             }
             let unchangedIDs = Set(bundle.prekeys.compactMap { prekey -> UInt32? in
                 guard previousKeysByID[prekey.id] == prekey.publicKey else { return nil }
@@ -184,12 +230,17 @@ final class PrekeyBundleStore: @unchecked Sendable {
     func invalidate(forNoiseKey noiseKey: Data, unlessSignedBy signingPublicKey: Data) {
         queue.sync {
             if diskLoadDeferred {
+                _ = resolveDeferredLoadLocked()
+            }
+            if diskLoadDeferred {
                 invalidatedSigningKeysWhileDeferred[noiseKey] = signingPublicKey
             }
-            guard let existing = bundles[noiseKey],
-                  existing.signingPublicKey != signingPublicKey else { return }
-            bundles.removeValue(forKey: noiseKey)
-            persistLocked()
+            if let existing = bundles[noiseKey], existing.signingPublicKey != signingPublicKey {
+                bundles.removeValue(forKey: noiseKey)
+                persistLocked()
+            } else if (needsPersistAfterDeferredLoad && !diskLoadDeferred) || (!shouldPersistToDisk && fileScrubPending) {
+                persistLocked()
+            }
         }
     }
 
@@ -199,9 +250,7 @@ final class PrekeyBundleStore: @unchecked Sendable {
     /// Whether an unexpired bundle with sealable prekeys is cached for a peer.
     func hasUsableBundle(for noiseKey: Data) -> Bool {
         queue.sync {
-            if diskLoadDeferred {
-                _ = resolveDeferredLoadLocked()
-            }
+            resolveDeferredLoadAndFlushIfNeededLocked()
             guard let bundle = bundles[noiseKey], isFreshLocked(bundle) else { return false }
             return bundle.usedIDs.count < bundle.prekeyIDs.count
         }
@@ -214,9 +263,7 @@ final class PrekeyBundleStore: @unchecked Sendable {
     /// spent — callers fall back to static sealing.
     func assignPrekey(messageID: String, recipientNoiseKey: Data) -> PrekeyBundle.Prekey? {
         queue.sync {
-            if diskLoadDeferred {
-                _ = resolveDeferredLoadLocked()
-            }
+            resolveDeferredLoadAndFlushIfNeededLocked()
             guard var bundle = bundles[recipientNoiseKey], isFreshLocked(bundle) else { return nil }
 
             if let assigned = bundle.assignments[messageID],
@@ -244,11 +291,11 @@ final class PrekeyBundleStore: @unchecked Sendable {
     /// Panic wipe: drop all cached bundles from memory and disk.
     func wipe() {
         queue.sync {
-            diskLoadDeferred = false
+            clearDeferredMergeTrackingLocked()
             needsPersistAfterDeferredLoad = false
-            invalidatedSigningKeysWhileDeferred.removeAll()
+            lastPersistenceEnabled = shouldPersistToDisk
             bundles.removeAll()
-            fileStore.removeIgnoringErrors()
+            removeDurableFileLocked()
         }
     }
 
@@ -268,51 +315,139 @@ final class PrekeyBundleStore: @unchecked Sendable {
         while bundles.count > maxPeers {
             guard let victim = bundles.min(by: { $0.value.updatedAt < $1.value.updatedAt }) else { return }
             bundles.removeValue(forKey: victim.key)
+            guard diskLoadDeferred, !evictedKeysOverflowedWhileDeferred,
+                  !evictedKeysWhileDeferred.contains(victim.key) else { continue }
+            if evictedKeysWhileDeferred.count >= max(maxPeers * 2, 16) {
+                evictedKeysOverflowedWhileDeferred = true
+            } else {
+                evictedKeysWhileDeferred.insert(victim.key)
+            }
+        }
+    }
+
+    private func clearDeferredMergeTrackingLocked() {
+        diskLoadDeferred = false
+        invalidatedSigningKeysWhileDeferred.removeAll()
+        evictedKeysWhileDeferred.removeAll()
+        evictedKeysOverflowedWhileDeferred = false
+    }
+
+    private func scrubForRamOnlyModeLocked() {
+        clearDeferredMergeTrackingLocked()
+        needsPersistAfterDeferredLoad = false
+        lastPersistenceEnabled = false
+        removeDurableFileLocked()
+    }
+
+    private func handleRamOnlyModeLocked() {
+        if lastPersistenceEnabled || diskLoadDeferred || needsPersistAfterDeferredLoad {
+            scrubForRamOnlyModeLocked()
+        } else if fileScrubPending {
+            removeDurableFileLocked()
+        }
+    }
+
+    private func removeDurableFileLocked() {
+        guard let fileURL = fileStore.fileURL else {
+            fileScrubPending = false
+            return
+        }
+        fileStore.drainPendingWrites()
+        do {
+            try FileManager.default.removeItem(at: fileURL)
+            fileScrubPending = false
+        } catch {
+            let nsError = error as NSError
+            let isMissing = AppSupportFileStore.isMissingFileError(error)
+                || (nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileNoSuchFileError)
+            fileScrubPending = !isMissing
+            if !isMissing {
+                SecureLogger.warning("Failed to scrub prekey bundle store: \(error)", category: .security)
+            }
+        }
+    }
+
+    private func handlePrivacyModeChangedLocked(persistenceEnabled: Bool) {
+        guard persistenceEnabled, shouldPersistToDisk else {
+            handleRamOnlyModeLocked()
+            return
+        }
+        guard !lastPersistenceEnabled || fileScrubPending else { return }
+        lastPersistenceEnabled = true
+        if !bundles.isEmpty || fileScrubPending {
+            persistLocked()
         }
     }
 
     private func persistLocked() {
+        guard fileStore.fileURL != nil else { return }
+        guard shouldPersistToDisk else {
+            handleRamOnlyModeLocked()
+            return
+        }
+        lastPersistenceEnabled = true
         if diskLoadDeferred && !resolveDeferredLoadLocked() {
             needsPersistAfterDeferredLoad = true
             return
         }
         needsPersistAfterDeferredLoad = false
+        if bundles.isEmpty {
+            removeDurableFileLocked()
+            return
+        }
+        if !Thread.isMainThread {
+            fileStore.drainPendingWrites()
+        }
         do {
-            try fileStore.saveJSON(Array(bundles.values), isEmpty: bundles.isEmpty)
+            try fileStore.saveJSON(Array(bundles.values), isEmpty: false)
+            if !Thread.isMainThread || !fileScrubPending {
+                fileScrubPending = false
+            }
         } catch {
             SecureLogger.error("Failed to persist prekey bundle store: \(error)", category: .security)
         }
     }
 
     private func handleProtectedDataAvailableLocked() {
-        guard diskLoadDeferred else { return }
-        if resolveDeferredLoadLocked() && needsPersistAfterDeferredLoad {
+        guard shouldPersistToDisk else {
+            handleRamOnlyModeLocked()
+            return
+        }
+        resolveDeferredLoadAndFlushIfNeededLocked()
+        if !diskLoadDeferred && fileScrubPending {
             persistLocked()
         }
     }
 
-    private func loadFromDiskLocked() {
-        _ = attemptDiskMergeLocked()
+    private func resolveDeferredLoadAndFlushIfNeededLocked() {
+        guard diskLoadDeferred else { return }
+        if resolveDeferredLoadLocked() && (needsPersistAfterDeferredLoad || fileScrubPending) {
+            persistLocked()
+        }
     }
 
     @discardableResult
     private func resolveDeferredLoadLocked() -> Bool {
         guard diskLoadDeferred else { return true }
+        guard shouldPersistToDisk else {
+            scrubForRamOnlyModeLocked()
+            return true
+        }
         return attemptDiskMergeLocked()
     }
 
     @discardableResult
     private func attemptDiskMergeLocked() -> Bool {
         guard fileStore.fileURL != nil else {
-            diskLoadDeferred = false
+            clearDeferredMergeTrackingLocked()
             return true
         }
         do {
             guard let stored = try fileStore.loadJSON([StoredBundle].self, readData: readData) else {
-                diskLoadDeferred = false
-                invalidatedSigningKeysWhileDeferred.removeAll()
+                clearDeferredMergeTrackingLocked()
                 return true
             }
+            var droppedDurable = false
             // A legacy entry has no signing key: it was verified only against a
             // self-asserted announce key. Drop it, so mail is sealed only to
             // bundles that a Noise-authenticated signing key verified.
@@ -320,22 +455,29 @@ final class PrekeyBundleStore: @unchecked Sendable {
             where durable.prekeyIDs.count == durable.prekeyPublicKeys.count && durable.signingPublicKey != nil {
                 if let requiredSigningKey = invalidatedSigningKeysWhileDeferred[durable.noiseKey],
                    durable.signingPublicKey != requiredSigningKey {
+                    droppedDurable = true
+                    continue
+                }
+                if bundles[durable.noiseKey] == nil,
+                   evictedKeysOverflowedWhileDeferred || evictedKeysWhileDeferred.contains(durable.noiseKey) {
+                    droppedDurable = true
                     continue
                 }
                 if let inMemory = bundles[durable.noiseKey] {
-                    bundles[durable.noiseKey] = Self.mergeBundle(durable: durable, inMemory: inMemory)
+                    bundles[durable.noiseKey] = mergeBundle(durable: durable, inMemory: inMemory)
                 } else {
                     bundles[durable.noiseKey] = durable
                 }
             }
+            if droppedDurable {
+                needsPersistAfterDeferredLoad = true
+            }
+            clearDeferredMergeTrackingLocked()
             enforceCapLocked()
-            diskLoadDeferred = false
-            invalidatedSigningKeysWhileDeferred.removeAll()
             fileStore.migrateProtectionIfNeeded(logContext: "prekey bundle store")
             return true
         } catch let error as DecodingError {
-            diskLoadDeferred = false
-            invalidatedSigningKeysWhileDeferred.removeAll()
+            clearDeferredMergeTrackingLocked()
             SecureLogger.error("Failed to decode prekey bundle store: \(error)", category: .security)
             return true
         } catch {
@@ -345,38 +487,32 @@ final class PrekeyBundleStore: @unchecked Sendable {
         }
     }
 
-    private static func mergeBundle(durable: StoredBundle, inMemory: StoredBundle) -> StoredBundle {
-        let sameSigningKey = durable.signingPublicKey == inMemory.signingPublicKey
-        if sameSigningKey && durable.generatedAt == inMemory.generatedAt {
-            var merged = inMemory
-            merged.usedIDs.formUnion(durable.usedIDs)
-            for (msgID, prekeyID) in durable.assignments where merged.assignments[msgID] == nil {
-                merged.assignments[msgID] = prekeyID
-            }
-            merged.updatedAt = max(durable.updatedAt, inMemory.updatedAt)
-            return merged
-        }
-        if !sameSigningKey || inMemory.generatedAt > durable.generatedAt {
+    private func mergeBundle(durable: StoredBundle, inMemory: StoredBundle) -> StoredBundle {
+        if let memorySigningKey = inMemory.signingPublicKey,
+           memorySigningKey != durable.signingPublicKey {
             return inMemory
         }
-        // Durable bundle is newer under the same signing key: keep durable keys
-        // while preserving any in-memory consumption for unchanged key IDs.
-        var durableKeysByID: [UInt32: Data] = [:]
-        for (idx, id) in durable.prekeyIDs.enumerated() where idx < durable.prekeyPublicKeys.count {
-            durableKeysByID[id] = durable.prekeyPublicKeys[idx]
+        if inMemory.signingPublicKey == nil, durable.signingPublicKey != nil {
+            return durable
         }
-        var unchangedIDs = Set<UInt32>()
-        for (idx, id) in inMemory.prekeyIDs.enumerated() where idx < inMemory.prekeyPublicKeys.count {
-            if durableKeysByID[id] == inMemory.prekeyPublicKeys[idx] {
-                unchangedIDs.insert(id)
-            }
+        let durableFresh = isFreshLocked(durable)
+        let inMemoryFresh = isFreshLocked(inMemory)
+        let preferInMemory = (inMemoryFresh != durableFresh)
+            ? inMemoryFresh
+            : (inMemory.generatedAt >= durable.generatedAt)
+        var base = preferInMemory ? inMemory : durable
+        let other = preferInMemory ? durable : inMemory
+        let baseKeysByID = Dictionary(zip(base.prekeyIDs, base.prekeyPublicKeys), uniquingKeysWith: { _, last in last })
+        let otherKeysByID = Dictionary(zip(other.prekeyIDs, other.prekeyPublicKeys), uniquingKeysWith: { _, last in last })
+        let unchangedIDs = Set(baseKeysByID.compactMap { otherKeysByID[$0.key] == $0.value ? $0.key : nil })
+        base.usedIDs.formUnion(other.usedIDs.intersection(unchangedIDs))
+        var mergedAssignments = base.assignments.filter { baseKeysByID[$0.value] != nil }
+        for (msgID, prekeyID) in other.assignments
+        where unchangedIDs.contains(prekeyID) && mergedAssignments[msgID] == nil {
+            mergedAssignments[msgID] = prekeyID
         }
-        var merged = durable
-        merged.usedIDs.formUnion(inMemory.usedIDs.intersection(unchangedIDs))
-        for (msgID, prekeyID) in inMemory.assignments where unchangedIDs.contains(prekeyID) && merged.assignments[msgID] == nil {
-            merged.assignments[msgID] = prekeyID
-        }
-        merged.updatedAt = max(durable.updatedAt, inMemory.updatedAt)
-        return merged
+        base.assignments = mergedAssignments
+        base.updatedAt = max(durable.updatedAt, inMemory.updatedAt)
+        return base
     }
 }

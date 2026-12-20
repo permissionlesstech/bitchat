@@ -547,6 +547,12 @@ final class InboundFrameRouter: @unchecked Sendable {
         // never be prematurely trimmed by a stale order entry.
     }
 
+    func currentResetEpoch() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return resetEpoch
+    }
+
     func resetInboundTracking(clearReceivedCounts: Bool) {
         lock.lock()
         defer { lock.unlock() }

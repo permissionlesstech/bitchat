@@ -476,24 +476,30 @@ final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerD
     private nonisolated(unsafe) var timer: Timer?
     private let playbackSession: VoiceNotePlaybackSession
     private let exclusivity: VoiceNotePlaybackCoordinator
-    private let data: Data
+    private var data: Data
+    private(set) var wipedByPanic = false
 
     init(
         data: Data,
         sessionCoordinator: AudioSessionCoordinator? = nil,
         exclusivity: VoiceNotePlaybackCoordinator? = nil
     ) {
-        self.data = data
+        var owned = Data(count: data.count)
+        owned.withUnsafeMutableBytes { raw in
+            _ = data.copyBytes(to: raw)
+        }
+        self.data = owned
         self.playbackSession = VoiceNotePlaybackSession(coordinator: sessionCoordinator)
         self.exclusivity = exclusivity ?? .shared
         super.init()
+        self.exclusivity.registerPrepared(self)
     }
 
     /// Parses container duration off the main thread when a RAM-only voice note
     /// row enters the viewport, avoiding synchronous CoreAudio decode stalls
     /// during SwiftUI `StateObject` initialization while scrolling.
     func loadDurationIfNeeded() async {
-        guard duration <= 0, player == nil else { return }
+        guard !wipedByPanic, !data.isEmpty, duration <= 0, player == nil else { return }
         let payload = data
         let parsedDuration: TimeInterval = await Task.detached(priority: .utility) {
             guard let probe = try? AVAudioPlayer(data: payload), probe.duration.isFinite else {
@@ -501,7 +507,7 @@ final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerD
             }
             return max(0, probe.duration)
         }.value
-        guard !Task.isCancelled, duration <= 0, parsedDuration > 0 else { return }
+        guard !Task.isCancelled, !wipedByPanic, duration <= 0, parsedDuration > 0 else { return }
         duration = parsedDuration
     }
 
@@ -522,6 +528,10 @@ final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerD
     }
 
     func play() {
+        guard !wipedByPanic, !data.isEmpty else {
+            stop()
+            return
+        }
         guard !isPlaying else { return }
         if player == nil {
             do {
@@ -572,6 +582,25 @@ final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerD
 
     func pauseForExclusivity() {
         stop()
+    }
+
+    func stopForPanic() {
+        wipedByPanic = true
+        timer?.invalidate()
+        timer = nil
+        player?.stop()
+        player = nil
+        data.withUnsafeMutableBytes { raw in
+            if let base = raw.baseAddress, raw.count > 0 {
+                _ = memset_s(base, raw.count, 0, raw.count)
+            }
+        }
+        data = Data()
+        duration = 0
+        progress = 0
+        isPlaying = false
+        playbackSession.release()
+        exclusivity.deactivate(self)
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully _: Bool) {

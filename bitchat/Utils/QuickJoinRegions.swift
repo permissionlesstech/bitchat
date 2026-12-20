@@ -9,7 +9,7 @@ import Foundation
 /// with every political shift; deriving the suggestion from the locale and
 /// timezone gives every country the same treatment under one neutral rule.
 ///
-/// For large multi-timezone countries (such as US, CA, AU, BR, RU, MX, ID, CN,
+/// For large multi-timezone countries (such as US, CA, AU, BR, RU, MX, ID,
 /// KZ), the device timezone narrows the suggestion from a single nationwide
 /// metro to the regional hub for that timezone (for example, `US` +
 /// `America/Los_Angeles` → `#9q` instead of `#dr`). Unrecognized, UTC/GMT, or
@@ -188,10 +188,8 @@ struct QuickJoinSuggestion: Equatable, Sendable {
             "Asia/Makassar": "qx",
             "Asia/Jayapura": "rp"
         ],
-        "CN": [
-            // Asia/Shanghai is used nationwide and intentionally keeps default "wx".
-            "Asia/Urumqi": "tz", "Asia/Kashgar": "tz"
-        ],
+        // No "CN" entry: every CN timezone keeps the nationwide "wx", so users
+        // of a smaller zone such as Asia/Urumqi are not moved to a smaller crowd.
         "KZ": [
             "Asia/Aqtobe": "v2",
             "Asia/Atyrau": "v0",
