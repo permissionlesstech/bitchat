@@ -55,6 +55,15 @@ The transport also dispatches to the main queue asynchronously.
 
 [BLERadioController](../bitchat/Services/BLE/BLERadioController.swift)
 manages discovery, connection scheduling and scan duty on bleQueue.
+In foreground, the 6-slot central budget (`bleMaxCentralLinks`) uses a **5+1**
+split: `bleReservedFringeLinks` (1 slot) is kept open for fringe peers whose
+discovery RSSI lies in `bleFringeLinkRSSIFloor...bleFringeLinkRSSICeiling`
+(`-95...-85 dBm`), preventing dense nearby clusters from consuming all 6 central
+slots and starving distant bridge links. A link's fringe class is latched at
+connect admission so momentary RSSI dips on a held close link cannot leak the
+reserved slot, `AllowDuplicates` stays enabled while slot 6 is open, and
+background discovery/queue drains bypass the foreground reservation so
+single coalesced wakes are never dropped.
 The central and peripheral delegate extensions maintain physical state
 and report [BLELinkEvent](../bitchat/Services/BLE/BLELinkEvent.swift)
 through [emitLinkEvent](../bitchat/Services/BLE/BLEService+LinkEventsAndReception.swift).
