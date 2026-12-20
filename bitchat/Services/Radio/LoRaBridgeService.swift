@@ -515,12 +515,16 @@ extension LiveCoreBluetoothLoRaBackend: CBCentralManagerDelegate, CBPeripheralDe
         rssi RSSI: NSNumber
     ) {
         let serviceUUIDs = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
-        let detectedProtocol: LoRaRadioProtocol = serviceUUIDs.contains(Self.meshtasticServiceUUID)
-            ? .meshtastic
-            : .rnodeKISS
-        let id = peripheral.identifier.uuidString
-        let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
+        let advertisedName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
             ?? peripheral.name
+        guard let detectedProtocol = LoRaRadioDiscovery.radioProtocol(
+            advertisedServiceUUIDs: serviceUUIDs.map(\.uuidString),
+            advertisedName: advertisedName
+        ) else {
+            return
+        }
+        let id = peripheral.identifier.uuidString
+        let name = advertisedName
             ?? (detectedProtocol == .meshtastic ? "Meshtastic Radio" : "RNode KISS Radio")
         let rssiValue = RSSI.intValue
 

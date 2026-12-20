@@ -525,6 +525,27 @@ struct TriBandWireProtocolTests {
         #expect(reassembler.activeCount == 0)
     }
 
+    @Test func nordicUARTAloneIsNotClassifiedAsRNode() {
+        #expect(
+            LoRaRadioDiscovery.radioProtocol(
+                advertisedServiceUUIDs: [LoRaHardwareUUIDs.nordicUARTService],
+                advertisedName: "MeshCore Companion"
+            ) == nil
+        )
+        #expect(
+            LoRaRadioDiscovery.radioProtocol(
+                advertisedServiceUUIDs: [LoRaHardwareUUIDs.nordicUARTService],
+                advertisedName: "RNode 4A21"
+            ) == .rnodeKISS
+        )
+        #expect(
+            LoRaRadioDiscovery.radioProtocol(
+                advertisedServiceUUIDs: [LoRaHardwareUUIDs.meshtasticService],
+                advertisedName: "Heltec-V3"
+            ) == .meshtastic
+        )
+    }
+
     @Test func meshtasticBluetoothUUIDsMatchClientAPI() {
         // The mock radio skips GATT discovery. Keep these expectations independent of the bridge.
         // https://meshtastic.org/docs/development/device/client-api/#bluetooth-meshbluetoothservice

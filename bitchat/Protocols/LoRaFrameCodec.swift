@@ -72,6 +72,38 @@ enum LoRaRegionPreset: String, Codable, CaseIterable, Equatable, Sendable {
 
 // MARK: - BLE Service & Characteristic UUIDs for LoRa Hardware
 
+/// Classifies a BLE advertisement as a supported LoRa radio.
+/// Nordic UART alone is not enough: MeshCore companions and unrelated UART
+/// devices advertise the same service, and treating them as RNode would send
+/// KISS frames they do not understand.
+enum LoRaRadioDiscovery {
+    static func radioProtocol(
+        advertisedServiceUUIDs: [String],
+        advertisedName: String?
+    ) -> LoRaRadioProtocol? {
+        let services = Set(advertisedServiceUUIDs.map { $0.uppercased() })
+        if services.contains(LoRaHardwareUUIDs.meshtasticService.uppercased()) {
+            return .meshtastic
+        }
+
+        let name = (advertisedName ?? "").lowercased()
+        let looksLikeMeshtastic = name.contains("meshtastic")
+        if looksLikeMeshtastic {
+            return .meshtastic
+        }
+
+        let advertisesNordicUART = services.contains(LoRaHardwareUUIDs.nordicUARTService.uppercased())
+        let looksLikeRNode = name.contains("rnode")
+            || name.contains("reticulum")
+            || name.contains("kiss tnc")
+            || name.contains("kiss-tnc")
+        if looksLikeRNode && (advertisesNordicUART || services.isEmpty) {
+            return .rnodeKISS
+        }
+        return nil
+    }
+}
+
 enum LoRaHardwareUUIDs {
     // Meshtastic BLE GATT service & characteristics (official Meshtastic spec)
     static let meshtasticService = "6BA1B218-15A8-461F-9FA8-5DCAE273EAFD"
