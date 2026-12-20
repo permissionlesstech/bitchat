@@ -1408,6 +1408,7 @@ final class HybridGroupDeliveryTests: XCTestCase {
         var selectedPrivateChatPeer: PeerID?
         var isAppActive = true
         let groupStore: GroupStore
+        let groupOutboxStore = GroupOutboxStore(keychain: MockKeychain(), persistsToDisk: false)
 
         let mySigningPrivateKey = Curve25519.Signing.PrivateKey()
         var myFingerprint = Data(repeating: 0xAA, count: 32).sha256Fingerprint()
@@ -1420,8 +1421,7 @@ final class HybridGroupDeliveryTests: XCTestCase {
         var bleInvites: [(Data, PeerID)] = []
         var nostrInvites: [(Data, PeerID)] = []
         var bleGroupBroadcasts: [Data] = []
-        var nostrGroupMessages: [(Data, PeerID)] = []
-        var nostrDirectPubkeyGroupMessages: [(Data, String)] = []
+        var nostrGroupMessages: [(Data, String)] = []
         var nostrPubkeyByFingerprint: [String: String] = [:]
         var ownNostrPubkeyHex: String?
         var conversations = ConversationStore()
@@ -1466,9 +1466,13 @@ final class HybridGroupDeliveryTests: XCTestCase {
             completion(true)
         }
         func sendGroupKeyUpdateViaNostr(_ payload: Data, to peerID: PeerID) {}
-        func sendGroupMessageViaNostr(_ payload: Data, to peerID: PeerID) { nostrGroupMessages.append((payload, peerID)) }
-        func sendGroupMessageViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {
-            nostrDirectPubkeyGroupMessages.append((payload, pubkeyHex))
+        func sendGroupMessageViaNostrConfirmed(
+            _ payload: Data,
+            toPubkeyHex pubkeyHex: String,
+            completion: @escaping @MainActor @Sendable (Bool) -> Void
+        ) {
+            nostrGroupMessages.append((payload, pubkeyHex))
+            completion(true)
         }
 
         @discardableResult
@@ -1500,6 +1504,8 @@ final class HybridGroupDeliveryTests: XCTestCase {
         context.identitiesByPeer[remotePeerID] = (remoteFingerprint, remoteSigningKey)
         context.nicknamesByPeer[remotePeerID] = "remote_bob"
         context.nostrPeerByFingerprint[remoteFingerprint] = remotePeerID
+        let remotePubkeyHex = Data(repeating: 0xD4, count: 32).hexEncodedString()
+        context.nostrPubkeyByFingerprint[remoteFingerprint] = remotePubkeyHex
 
         let result = coordinator.createGroup(named: "Weekend Crew", initialMemberPeerIDs: [remotePeerID])
         if case .error(let msg) = result {
@@ -1515,8 +1521,8 @@ final class HybridGroupDeliveryTests: XCTestCase {
 
         coordinator.sendGroupMessage("See everyone at 6!", to: group.peerID)
         XCTAssertEqual(context.bleGroupBroadcasts.count, 1)
-        XCTAssertEqual(context.nostrGroupMessages.count, 1)
-        XCTAssertEqual(context.nostrGroupMessages.first?.1, remotePeerID)
+        XCTAssertEqual(context.nostrGroupMessages.map(\.1), [remotePubkeyHex])
+        XCTAssertTrue(context.groupOutboxStore.entries.isEmpty)
     }
 
     func test_groupStateDistributesMemberNostrRoutingAndDeliversWithoutDirectFavorites() throws {
@@ -1567,7 +1573,7 @@ final class HybridGroupDeliveryTests: XCTestCase {
         let aliceCoordinator = ChatGroupCoordinator(context: aliceContext)
         aliceCoordinator.sendGroupMessage("Hey Bob!", to: decodedState.asGroup.peerID)
 
-        let deliveredHexes = Set(aliceContext.nostrDirectPubkeyGroupMessages.map(\.1))
+        let deliveredHexes = Set(aliceContext.nostrGroupMessages.map(\.1))
         XCTAssertEqual(deliveredHexes, Set([bobPubkeyHex, creatorPubkeyHex]))
     }
 

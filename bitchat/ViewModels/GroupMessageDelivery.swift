@@ -46,7 +46,7 @@ final class GroupMessageDelivery {
         retryTask = nil
         inFlightDeliveries.removeAll()
         cachedSignedNostrBinding = nil
-        context?.groupOutboxStore?.wipe()
+        context?.groupOutboxStore.wipe()
     }
 
     /// The winning key can replace a local key without increasing the epoch.
@@ -107,14 +107,13 @@ final class GroupMessageDelivery {
         let myFingerprint = context.myNoiseFingerprint()
         let otherMembers = group.members.filter { $0.fingerprint != myFingerprint }
         let anyMeshConnected = otherMembers.contains { context.connectedPeerID(forFingerprint: $0.fingerprint) != nil }
-        let hasDurableOutbox = context.groupOutboxStore != nil
         // When nobody is on BLE mesh right now, start in `.sending`: the
         // message waits in the outbox until a DM relay confirms NIP-01 `OK`,
         // which may first need a member's Nostr pubkey to be learned. An
         // unconfirmed entry is marked `.failed` when it expires, so it must
         // not start as `.sent`, which group chats hide. Same rule as
         // `sendCrewCheckIn`.
-        let initialStatus: DeliveryStatus = (hasDurableOutbox && !anyMeshConnected && !otherMembers.isEmpty) ? .sending : .sent
+        let initialStatus: DeliveryStatus = (!anyMeshConnected && !otherMembers.isEmpty) ? .sending : .sent
 
         let message = BitchatMessage(
             id: messageID,
@@ -237,12 +236,11 @@ final class GroupMessageDelivery {
         let anyMeshConnected = otherMembers.contains { context.connectedPeerID(forFingerprint: $0.fingerprint) != nil }
         let nostrTargetPubkeys = otherMembers.compactMap { context.resolvedNostrPubkeyHex(for: $0) }
         let anyNostrRoute = !nostrTargetPubkeys.isEmpty
-        let hasDurableOutbox = safeLocation == nil && context.groupOutboxStore != nil
         let canAttemptConfirmedDirectNostr = safeLocation != nil && anyNostrRoute && context.isNostrDMRelayConnected()
         let initialStatus: DeliveryStatus
         if otherMembers.isEmpty || anyMeshConnected {
             initialStatus = .sent
-        } else if hasDurableOutbox || canAttemptConfirmedDirectNostr || (safeLocation == nil && anyNostrRoute) {
+        } else if safeLocation == nil || canAttemptConfirmedDirectNostr {
             initialStatus = .sending
         } else {
             initialStatus = .failed(
@@ -305,7 +303,8 @@ final class GroupMessageDelivery {
     /// Re-offer locally queued messages when a group member comes back into
     /// range. Gossip can also backfill them using the same signed message ID.
     func flushPendingMeshDeliveries(now: Date) {
-        guard let context, let outbox = context.groupOutboxStore, !outbox.entries.isEmpty else { return }
+        guard let context, !context.groupOutboxStore.entries.isEmpty else { return }
+        let outbox = context.groupOutboxStore
         var connectedMembersByGroup: [Data: Set<String>] = [:]
         var sentIDsByGroup: [Data: Set<String>] = [:]
         for entry in outbox.entries where !entry.hadMeshDelivery {
@@ -332,7 +331,8 @@ final class GroupMessageDelivery {
     /// relays. Safe to call on launch, relay reconnect, foreground resume,
     /// periodic sweep, or after learning a member's Nostr pubkey.
     func flushPendingNostrDeliveries(now: Date) {
-        guard let context, let outboxStore = context.groupOutboxStore, !outboxStore.entries.isEmpty else { return }
+        guard let context, !context.groupOutboxStore.entries.isEmpty else { return }
+        let outboxStore = context.groupOutboxStore
 
         if context.groupStore.hasCompleteRosterState {
             let myFingerprint = context.myNoiseFingerprint()
@@ -396,8 +396,8 @@ final class GroupMessageDelivery {
                 context.sendGroupMessageViaNostrConfirmed(entry.payload, toPubkeyHex: pubkeyHex) { [weak self, epoch = entry.epoch] succeeded in
                     guard let self, let context = self.context, self.wipeGeneration == generation else { return }
                     self.inFlightDeliveries.remove(deliveryKey)
-                    guard let outboxStore = context.groupOutboxStore,
-                          let current = context.groupStore.group(withID: deliveryKey.groupID),
+                    let outboxStore = context.groupOutboxStore
+                    guard let current = context.groupStore.group(withID: deliveryKey.groupID),
                           current.epoch == epoch, current.isMember(fingerprint: deliveryKey.fingerprint) else { return }
                     if succeeded {
                         let (_, shouldMarkSent) = outboxStore.markDelivered(
@@ -450,28 +450,18 @@ private extension GroupMessageDelivery {
         timestamp: Date
     ) {
         guard let context, !otherMembers.isEmpty else { return }
-        if let outbox = context.groupOutboxStore {
-            let evicted = outbox.enqueue(GroupOutboxStore.Entry(
-                groupID: groupID,
-                messageID: messageID,
-                payload: sealed,
-                pendingMemberFingerprints: Set(otherMembers.map(\.fingerprint)),
-                hadMeshDeliveryAtSend: hadMeshDelivery,
-                createdAt: timestamp
-            ))
-            for dropped in evicted where !dropped.hadMeshDelivery && !dropped.hadAnyNostrConfirmation {
-                markGroupMessageFailed(dropped.messageID)
-            }
-            requestFlush(timestamp)
-        } else {
-            for member in otherMembers {
-                if let nostrPeerID = context.nostrReachablePeerID(forFingerprint: member.fingerprint) {
-                    context.sendGroupMessageViaNostr(sealed, to: nostrPeerID)
-                } else if let pubkeyHex = context.resolvedNostrPubkeyHex(for: member) {
-                    context.sendGroupMessageViaNostr(sealed, toPubkeyHex: pubkeyHex)
-                }
-            }
+        let evicted = context.groupOutboxStore.enqueue(GroupOutboxStore.Entry(
+            groupID: groupID,
+            messageID: messageID,
+            payload: sealed,
+            pendingMemberFingerprints: Set(otherMembers.map(\.fingerprint)),
+            hadMeshDeliveryAtSend: hadMeshDelivery,
+            createdAt: timestamp
+        ))
+        for dropped in evicted where !dropped.hadMeshDelivery && !dropped.hadAnyNostrConfirmation {
+            markGroupMessageFailed(dropped.messageID)
         }
+        requestFlush(timestamp)
     }
 
     // MARK: - Ephemeral delivery

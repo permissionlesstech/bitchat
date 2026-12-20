@@ -19,7 +19,7 @@ protocol ChatGroupContext: AnyObject {
     var isAppActive: Bool { get }
     var isStealthMode: Bool { get }
     var groupStore: GroupStore { get }
-    var groupOutboxStore: GroupOutboxStore? { get }
+    var groupOutboxStore: GroupOutboxStore { get }
 
     /// Fingerprint of our own Noise static identity key.
     func myNoiseFingerprint() -> String
@@ -65,8 +65,6 @@ protocol ChatGroupContext: AnyObject {
     )
     func sendGroupKeyUpdateViaNostr(_ payload: Data, to peerID: PeerID)
     func sendGroupKeyUpdateViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String)
-    func sendGroupMessageViaNostr(_ payload: Data, to peerID: PeerID)
-    func sendGroupMessageViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String)
     func sendGroupMessageViaNostrConfirmed(
         _ payload: Data,
         toPubkeyHex pubkeyHex: String,
@@ -117,7 +115,6 @@ extension ChatGroupContext {
         notifyPrivateMessage(from: inviterName, message: notice, peerID: groupPeerID)
     }
     var isStealthMode: Bool { PrivacyModeSettings.mode == .stealth }
-    var groupOutboxStore: GroupOutboxStore? { nil }
     func senderNostrPubkeyHex(for peerID: PeerID) -> String? { nil }
     func nostrReachablePeerID(forFingerprint fingerprint: String) -> PeerID? { nil }
     func myNostrPubkeyHex() -> String? { nil }
@@ -132,16 +129,11 @@ extension ChatGroupContext {
     ) { completion(false) }
     func sendGroupKeyUpdateViaNostr(_ payload: Data, to peerID: PeerID) {}
     func sendGroupKeyUpdateViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {}
-    func sendGroupMessageViaNostr(_ payload: Data, to peerID: PeerID) {}
-    func sendGroupMessageViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {}
     func sendGroupMessageViaNostrConfirmed(
         _ payload: Data,
         toPubkeyHex pubkeyHex: String,
         completion: @escaping @MainActor @Sendable (Bool) -> Void
-    ) {
-        sendGroupMessageViaNostr(payload, toPubkeyHex: pubkeyHex)
-        completion(true)
-    }
+    ) { completion(false) }
     func setPrivateMessageDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String) {}
     func absorbFinalizedGroupVoiceNote(_ message: BitchatMessage, in groupPeerID: PeerID) -> Bool { false }
 }
@@ -325,16 +317,6 @@ extension ChatViewModel: ChatGroupContext {
     func sendGroupKeyUpdateViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {
         guard networkActivationAllowed, isNostrActivationAllowed() else { return }
         messageRouter.nostrTransport?.sendGroupKeyUpdate(payload, toPubkeyHex: pubkeyHex)
-    }
-
-    func sendGroupMessageViaNostr(_ payload: Data, to peerID: PeerID) {
-        guard networkActivationAllowed, isNostrActivationAllowed() else { return }
-        messageRouter.nostrTransport?.sendGroupMessage(payload, to: peerID)
-    }
-
-    func sendGroupMessageViaNostr(_ payload: Data, toPubkeyHex pubkeyHex: String) {
-        guard networkActivationAllowed, isNostrActivationAllowed() else { return }
-        messageRouter.nostrTransport?.sendGroupMessage(payload, toPubkeyHex: pubkeyHex)
     }
 
     func sendGroupMessageViaNostrConfirmed(

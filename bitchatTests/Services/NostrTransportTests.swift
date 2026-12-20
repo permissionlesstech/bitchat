@@ -1087,7 +1087,7 @@ struct NostrTransportTests {
         withExtendedLifetime(transport) {}
     }
 
-    @Test("Group message, invite, key update, and confirmed group send encode and verify relay OK")
+    @Test("Group invite, key update, and confirmed group send encode and verify relay OK")
     @MainActor
     func groupMessageAndStateSendsOverNostr() async throws {
         let keychain = MockKeychain()
@@ -1133,22 +1133,21 @@ struct NostrTransportTests {
         let invitePayload = Data("sealed-group-invite".utf8)
         let keyUpdatePayload = Data("sealed-group-key-update".utf8)
 
-        transport.sendGroupMessage(groupPayload, to: peerID)
-        transport.sendGroupMessage(groupPayload, toPubkeyHex: "  \(recipient.publicKeyHex.uppercased()) \n")
+        // Hex with spaces and capitals is normalized, here and in the confirmed send.
+        let untidyPubkeyHex = "  \(recipient.publicKeyHex.uppercased()) \n"
         transport.sendGroupInvite(invitePayload, to: peerID)
-        transport.sendGroupInvite(invitePayload, toPubkeyHex: recipient.publicKeyHex)
+        transport.sendGroupInvite(invitePayload, toPubkeyHex: untidyPubkeyHex)
         transport.sendGroupKeyUpdate(keyUpdatePayload, to: peerID)
         transport.sendGroupKeyUpdate(keyUpdatePayload, toPubkeyHex: recipient.publicKeyHex)
         // Invalid hex must silently drop without sending.
-        transport.sendGroupMessage(groupPayload, toPubkeyHex: "bad-hex")
         transport.sendGroupInvite(invitePayload, toPubkeyHex: "bad-hex")
 
-        let allSixSent = await TestHelpers.waitUntil({ probe.sentEvents.count == 6 }, timeout: TestConstants.settleTimeout)
-        try #require(allSixSent)
+        let allFourSent = await TestHelpers.waitUntil({ probe.sentEvents.count == 4 }, timeout: TestConstants.settleTimeout)
+        try #require(allFourSent)
 
         // Confirmed group send: valid hex + relay OK -> true.
         var confirmedResults: [Bool] = []
-        transport.sendGroupPacketConfirmed(groupPayload, toPubkeyHex: recipient.publicKeyHex) { ok in
+        transport.sendGroupPacketConfirmed(groupPayload, toPubkeyHex: untidyPubkeyHex) { ok in
             confirmedResults.append(ok)
         }
         let confirmedOK = await TestHelpers.waitUntil({ confirmedResults.count == 1 }, timeout: TestConstants.settleTimeout)

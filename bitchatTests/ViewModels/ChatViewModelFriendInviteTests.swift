@@ -173,7 +173,6 @@ struct ChatViewModelFriendInviteTests {
 
             // 2. Group Nostr wrappers perform zero sends and report false while `allowNostr == false`.
             vm.sendGroupKeyUpdateViaNostr(Data([0x01, 0x02]), toPubkeyHex: remoteNostr.publicKeyHex)
-            vm.sendGroupMessageViaNostr(Data([0x03, 0x04]), toPubkeyHex: remoteNostr.publicKeyHex)
             var confirmedMsgOutcome: Bool?
             vm.sendGroupMessageViaNostrConfirmed(Data([0x05]), toPubkeyHex: remoteNostr.publicKeyHex) {
                 confirmedMsgOutcome = $0

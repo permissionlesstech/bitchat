@@ -348,7 +348,7 @@ private extension ChatViewModelBootstrapper {
         viewModel.syncDirectNostrRoutes()
         viewModel.messageRouter.flushAllOutbox()
         viewModel.groupCoordinator.refreshMemberNostrRoutingFromFavorites()
-        viewModel.groupOutboxStore?.setOnEntriesRestored { [weak viewModel] in
+        viewModel.groupOutboxStore.setOnEntriesRestored { [weak viewModel] in
             viewModel?.groupCoordinator.flushPendingNostrDeliveries()
         }
         viewModel.groupCoordinator.flushPendingNostrDeliveries()

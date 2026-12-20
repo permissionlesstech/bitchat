@@ -815,32 +815,6 @@ final class NostrTransport: Transport, @unchecked Sendable {
         sendGroupState(type: .groupKeyUpdate, payload: payload, toPubkeyHex: recipientHex)
     }
 
-    func sendGroupMessage(_ payload: Data, to peerID: PeerID) {
-        let generation = dependencies.ackPacer.fastGeneration()
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            guard dependencies.ackPacer.fastGeneration() == generation else { return }
-            guard let recipientNpub = resolveRecipientNpub(for: peerID),
-                  let recipientHex = npubToHex(recipientNpub) else { return }
-            sendGroupMessage(payload, toPubkeyHex: recipientHex, recipientPeerID: peerID, generation: generation)
-        }
-    }
-
-    /// Sends an already-sealed group message envelope directly to a roster
-    /// member's creator-distributed Nostr x-only public key (hex), enabling
-    /// group members to reach each other over Nostr without having added each
-    /// other as 1:1 favorites.
-    func sendGroupMessage(_ payload: Data, toPubkeyHex recipientHex: String) {
-        let generation = dependencies.ackPacer.fastGeneration()
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            guard dependencies.ackPacer.fastGeneration() == generation else { return }
-            let normalized = recipientHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard normalized.count == 64, Data(hexString: normalized)?.count == 32 else { return }
-            sendGroupMessage(payload, toPubkeyHex: normalized, recipientPeerID: PeerID(nostr_: normalized), generation: generation)
-        }
-    }
-
     /// Sends an already-sealed group message envelope to `recipientHex` over
     /// currently connected default DM relays and invokes `completion(true)`
     /// only after at least one relay explicitly accepts the gift wrap via
@@ -898,30 +872,6 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 completion: completion
             )
         }
-    }
-
-    @MainActor
-    private func sendGroupMessage(
-        _ payload: Data,
-        toPubkeyHex recipientHex: String,
-        recipientPeerID: PeerID,
-        generation: UInt64
-    ) {
-        guard let senderIdentity = try? dependencies.currentIdentity() else { return }
-        guard let embedded = NostrEmbeddedBitChat.encodeGroupMessageForNostr(
-            payload: payload,
-            recipientPeerID: recipientPeerID,
-            senderPeerID: senderPeerID
-        ) else {
-            SecureLogger.error("NostrTransport: failed to embed group message packet", category: .nostr)
-            return
-        }
-        sendWrappedMessage(
-            content: embedded,
-            recipientHex: recipientHex,
-            senderIdentity: senderIdentity,
-            expectedGeneration: generation
-        )
     }
 
     private func sendGroupState(type: NoisePayloadType, payload: Data, to peerID: PeerID) {

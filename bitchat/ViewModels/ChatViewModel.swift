@@ -407,7 +407,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     var localMediaWipePreparations: [UUID: @MainActor () -> Void] = [:]
     /// Private group membership: keys in the keychain, metadata on disk.
     let groupStore: GroupStore
-    let groupOutboxStore: GroupOutboxStore?
+    let groupOutboxStore: GroupOutboxStore
     let nostrPeerRouteStore: NostrPeerRouteStore
     /// Encrypted local persistence for private DMs and group chats, plus
     /// per-chat disappearing message timers.

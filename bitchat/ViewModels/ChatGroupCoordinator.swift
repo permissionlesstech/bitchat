@@ -443,7 +443,7 @@ final class ChatGroupCoordinator {
             context.endPrivateChat()
         }
         context.removePrivateChat(group.peerID)
-        context.groupOutboxStore?.removeGroup(withID: group.groupID)
+        context.groupOutboxStore.removeGroup(withID: group.groupID)
         if let removalEpoch {
             context.groupStore.removeGroup(withID: group.groupID, throughEpoch: removalEpoch)
         } else {

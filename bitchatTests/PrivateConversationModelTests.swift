@@ -267,7 +267,7 @@ struct PrivateConversationModelTests {
             vm.messageRouter.sendPrivate("queued-for-persona-a", to: offlinePeer, recipientNickname: "Bob", messageID: "dm-a-1")
 
             let groupID = Data(repeating: 0x42, count: 16)
-            _ = vm.groupOutboxStore?.enqueue(GroupOutboxStore.Entry(
+            _ = vm.groupOutboxStore.enqueue(GroupOutboxStore.Entry(
                 groupID: groupID,
                 messageID: "grp-a-1",
                 payload: Data([0x01, 0x02]),
@@ -275,7 +275,7 @@ struct PrivateConversationModelTests {
                 hadMeshDeliveryAtSend: false,
                 createdAt: Date()
             ))
-            #expect(vm.groupOutboxStore?.entries.isEmpty == false)
+            #expect(vm.groupOutboxStore.entries.isEmpty == false)
 
             CrewRadarStore.shared.recordTelemetry(
                 groupID: groupID,
@@ -318,7 +318,7 @@ struct PrivateConversationModelTests {
             _ = try idBridge.importNostrIdentity(identityB)
             model.reloadIdentityAfterRestore(previousNostrIdentity: identityA)
 
-            #expect(vm.groupOutboxStore?.entries.isEmpty == true)
+            #expect(vm.groupOutboxStore.entries.isEmpty == true)
             transport.connectedPeers.insert(offlinePeer)
             vm.messageRouter.flushOutbox(for: offlinePeer)
             #expect(transport.sentPrivateMessages.isEmpty)
@@ -411,7 +411,7 @@ struct PrivateConversationModelTests {
                 nonce: Data(repeating: 0x01, count: 12),
                 ciphertext: Data(repeating: 0x02, count: 20)
             ).encode()
-            _ = vm.groupOutboxStore?.enqueue(GroupOutboxStore.Entry(
+            _ = vm.groupOutboxStore.enqueue(GroupOutboxStore.Entry(
                 groupID: group.groupID,
                 messageID: "grp-keep-1",
                 payload: envelopePayload,
@@ -475,7 +475,7 @@ struct PrivateConversationModelTests {
             #expect(NostrProtocol.currentSharedKeyCacheGeneration() > sharedKeyGenBefore)
             #expect(NostrTransport.sharedAckPacer.currentGeneration() == ackPacerGenBefore)
             #expect(conversations.conversationsByID[.directPeer(peer)]?.messages.count == 1)
-            #expect(vm.groupOutboxStore?.entries.count == 1)
+            #expect(vm.groupOutboxStore.entries.count == 1)
             #expect(vm.nostrKeyMapping[geoPeer] == peerHex)
             #expect(NostrPeerInteropStore.shared.mode(forPubkeyHex: peerHex) == .standardNIP17Plaintext)
             #expect(vm.hasSentReadReceipt("rr-keep-1"))
@@ -505,7 +505,7 @@ struct PrivateConversationModelTests {
             lockedModel.reloadIdentityAfterRestore(previousNostrIdentity: identityA)
 
             #expect(conversations.conversationsByID[.directPeer(peer)]?.messages.count == 1)
-            #expect(vm.groupOutboxStore?.entries.count == 1)
+            #expect(vm.groupOutboxStore.entries.count == 1)
             #expect(vm.nostrKeyMapping[geoPeer] == peerHex)
         }
     }
@@ -713,7 +713,7 @@ struct PrivateConversationModelTests {
                     to: .directPeer(peer)
                 )
                 let groupID = Data(repeating: 0x51, count: 16)
-                _ = vm.groupOutboxStore?.enqueue(GroupOutboxStore.Entry(
+                _ = vm.groupOutboxStore.enqueue(GroupOutboxStore.Entry(
                     groupID: groupID,
                     messageID: "grp-\(messageID)",
                     payload: Data([0x01]),
@@ -828,7 +828,7 @@ struct PrivateConversationModelTests {
             #expect(vm.peerIdentityStore.cachedEncryptionStatus(for: openBLEPeerShort) == nil)
             #expect(vm.getEncryptionStatus(for: openBLEPeerShort) == .noHandshake)
             #expect(conversations.conversationsByID.isEmpty)
-            #expect(vm.groupOutboxStore?.entries.isEmpty == true)
+            #expect(vm.groupOutboxStore.entries.isEmpty == true)
             #expect(vm.nostrKeyMapping.isEmpty)
             #expect(NostrPeerInteropStore.shared.mode(forPubkeyHex: String(repeating: "b", count: 64)) == nil)
             #expect(NostrTransport.sharedAckPacer.currentGeneration() > ackGenNoiseSwap)
@@ -860,7 +860,7 @@ struct PrivateConversationModelTests {
             #expect(postSignSwapQR.signKeyHex.lowercased() == signingC.publicKey.rawRepresentation.hexEncodedString().lowercased())
             #expect(ble.noiseSigningPublicKeyData() == signingC.publicKey.rawRepresentation)
             #expect(conversations.conversationsByID.isEmpty)
-            #expect(vm.groupOutboxStore?.entries.isEmpty == true)
+            #expect(vm.groupOutboxStore.entries.isEmpty == true)
             #expect(vm.nostrKeyMapping.isEmpty)
             #expect(NostrTransport.sharedAckPacer.currentGeneration() > ackGenSignSwap)
             #expect(!vm.hasSentReadReceipt("rr-sign-swap"))
@@ -886,7 +886,7 @@ struct PrivateConversationModelTests {
 
             #expect(ble.noiseStaticPublicKeyData() == noiseD.publicKey.rawRepresentation)
             #expect(conversations.conversationsByID.isEmpty)
-            #expect(vm.groupOutboxStore?.entries.isEmpty == true)
+            #expect(vm.groupOutboxStore.entries.isEmpty == true)
             #expect(vm.nostrKeyMapping.isEmpty)
             #expect(NostrTransport.sharedAckPacer.currentGeneration() > ackGenNilPrev)
             #expect(!vm.hasSentReadReceipt("rr-nil-prev-noise"))
@@ -924,7 +924,7 @@ struct PrivateConversationModelTests {
             #expect(sameIdentityDropCompletions == [true])
             #expect(NostrTransport.sharedAckPacer.currentGeneration() == ackGenSameBLE)
             #expect(conversations.conversationsByID[.directPeer(PeerID(str: "1122334455667788"))]?.messages.count == 1)
-            #expect(vm.groupOutboxStore?.entries.count == 1)
+            #expect(vm.groupOutboxStore.entries.count == 1)
             #expect(!vm.nostrKeyMapping.isEmpty)
             #expect(vm.hasSentReadReceipt("rr-same-ble"))
             #expect(vm.deduplicationService.hasProcessedNostrEvent("ev-same-ble"))

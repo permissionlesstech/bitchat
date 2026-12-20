@@ -64,7 +64,7 @@ struct GroupKeyRotationAndLinkingTests {
         var isAppActive = true
         var isStealthMode = false
         var groupStore: GroupStore
-        var groupOutboxStore: GroupOutboxStore?
+        let groupOutboxStore = GroupOutboxStore(keychain: MockKeychain(), persistsToDisk: false)
 
         var connectedFingerprints: Set<String> = []
         var authenticatedFingerprints: Set<String> = []

@@ -26,7 +26,7 @@ private final class MockChatGroupContext: ChatGroupContext {
     var selectedPrivateChatPeer: PeerID?
     var isAppActive = true
     let groupStore = GroupStore(keychain: MockKeychain(), persistsToDisk: false)
-    var groupOutboxStore: GroupOutboxStore?
+    var groupOutboxStore = GroupOutboxStore(keychain: MockKeychain(), persistsToDisk: false)
 
     private let identity: TestIdentity
 
@@ -625,7 +625,7 @@ struct ChatGroupCoordinatorContextTests {
         let echoed = try #require(context.appendedMessages.last?.message)
         #expect(echoed.deliveryStatus == .sending)
         #expect(context.confirmedNostrSends.isEmpty)
-        #expect(context.groupOutboxStore?.entries.count == 1)
+        #expect(context.groupOutboxStore.entries.count == 1)
 
         // Simulate app restart: reload outbox from encrypted disk store.
         let reloadedOutbox = GroupOutboxStore(
@@ -781,7 +781,7 @@ struct ChatGroupCoordinatorContextTests {
         #expect(context.confirmedNostrSends.count == 2)
         clock.advance(by: 1)
         #expect(context.confirmedNostrSends.count == 4)
-        #expect(context.groupOutboxStore?.entries.isEmpty == true)
+        #expect(context.groupOutboxStore.entries.isEmpty == true)
         #expect(attempts == [creator.fingerprint: 2, member.fingerprint: 2])
         clock.advance(by: 14)
         #expect(attempts == [creator.fingerprint: 3, member.fingerprint: 2])
@@ -907,7 +907,7 @@ struct ChatGroupCoordinatorContextTests {
         let echoed = try #require(context.appendedMessages.last?.message)
         #expect(echoed.deliveryStatus == .sending)
         #expect(context.confirmedNostrSends.isEmpty)
-        #expect(context.groupOutboxStore?.entries.count == 1)
+        #expect(context.groupOutboxStore.entries.count == 1)
 
         // Member sends a message containing their bidirectionally signed Nostr binding.
         let memberNostr = try NostrIdentity.generate()
@@ -1170,22 +1170,17 @@ struct ChatGroupCoordinatorContextTests {
             let others: [TestIdentity]
             let withNostrKey: Bool
             let onMesh: Set<String>
-            let hasOutbox: Bool
             let expected: DeliveryStatus
         }
         let cases = [
-            Case(name: "no member on mesh, no Nostr key", others: [creator, member], withNostrKey: false, onMesh: [], hasOutbox: true, expected: .sending),
-            Case(name: "no member on mesh, Nostr keys", others: [creator, member], withNostrKey: true, onMesh: [], hasOutbox: true, expected: .sending),
-            Case(name: "a member on mesh, no Nostr key", others: [creator, member], withNostrKey: false, onMesh: [member.fingerprint], hasOutbox: true, expected: .sent),
-            Case(name: "a member on mesh, Nostr keys", others: [creator, member], withNostrKey: true, onMesh: [member.fingerprint], hasOutbox: true, expected: .sent),
-            Case(name: "nobody else in the group", others: [], withNostrKey: false, onMesh: [], hasOutbox: true, expected: .sent),
-            Case(name: "no outbox store", others: [creator, member], withNostrKey: true, onMesh: [], hasOutbox: false, expected: .sent)
+            Case(name: "no member on mesh, no Nostr key", others: [creator, member], withNostrKey: false, onMesh: [], expected: .sending),
+            Case(name: "no member on mesh, Nostr keys", others: [creator, member], withNostrKey: true, onMesh: [], expected: .sending),
+            Case(name: "a member on mesh, no Nostr key", others: [creator, member], withNostrKey: false, onMesh: [member.fingerprint], expected: .sent),
+            Case(name: "a member on mesh, Nostr keys", others: [creator, member], withNostrKey: true, onMesh: [member.fingerprint], expected: .sent),
+            Case(name: "nobody else in the group", others: [], withNostrKey: false, onMesh: [], expected: .sent)
         ]
         for testCase in cases {
             let context = MockChatGroupContext(identity: me)
-            if testCase.hasOutbox {
-                context.groupOutboxStore = GroupOutboxStore(keychain: MockKeychain(), persistsToDisk: false)
-            }
             context.dmRelayConnected = false
             context.connectedFingerprints = testCase.onMesh
             let group = myGroup(in: context, others: testCase.others, withNostrKey: testCase.withNostrKey)
@@ -1246,7 +1241,7 @@ struct ChatGroupCoordinatorContextTests {
         coordinator.flushPendingNostrDeliveries()
         #expect(context.broadcastedGroupPayloads.count == 1)
         #expect(context.confirmedNostrSends.isEmpty)
-        #expect(context.groupOutboxStore?.entries.isEmpty == true)
+        #expect(context.groupOutboxStore.entries.isEmpty == true)
         #expect(context.deliveryStatusUpdates.contains { update in
             if case .failed = update.status { return update.messageID == messageID }
             return false
@@ -1438,10 +1433,10 @@ struct ChatGroupCoordinatorContextTests {
 
         bobCtx.groupOutboxStore = GroupOutboxStore(keychain: MockKeychain(), persistsToDisk: false)
         bobCoord.sendGroupMessage("under the losing key", to: groupB.peerID)
-        let obsolete = try #require(bobCtx.groupOutboxStore?.entries.first)
+        let obsolete = try #require(bobCtx.groupOutboxStore.entries.first)
         aliceCoord.handleGroupKeyUpdatePayload(from: bob.peerID, payload: payloadB)
         bobCoord.handleGroupKeyUpdatePayload(from: alice.peerID, payload: payloadA)
-        #expect(bobCtx.groupOutboxStore?.entries.isEmpty == true)
+        #expect(bobCtx.groupOutboxStore.entries.isEmpty == true)
         #expect(bobCtx.deliveryStatusUpdates.contains { update in
             if case .failed = update.status { return update.messageID == obsolete.messageID }
             return false
