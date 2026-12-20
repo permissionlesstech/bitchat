@@ -11,6 +11,11 @@
 // This is free and unencumbered software released into the public domain.
 //
 
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 #if canImport(CryptoKit)
 import CryptoKit
 #else
@@ -165,41 +170,49 @@ public final class APNSClient: @unchecked Sendable {
     }
 
     /// Generates (or returns a cached) ES256 provider authentication JWT for APNs.
+    /// Holds `lock` across signing to prevent concurrent signing races or stale overwrites.
     public func providerJWT(now: Date = Date()) throws -> String {
-        lock.lock()
-        if let cached = cachedJWT {
-            let age = now.timeIntervalSince(cached.issuedAt)
-            if age >= 0 && age < Self.jwtLifetimeSeconds {
-                lock.unlock()
-                return cached.token
+        try lock.withLock {
+            if let cached = cachedJWT {
+                let age = now.timeIntervalSince(cached.issuedAt)
+                if age >= 0 && age < Self.jwtLifetimeSeconds {
+                    return cached.token
+                }
             }
+
+            let headerData = try JSONSerialization.data(
+                withJSONObject: ["alg": "ES256", "kid": config.keyID],
+                options: [.sortedKeys]
+            )
+            let iat = Int(now.timeIntervalSince1970)
+            let claimsData = try JSONSerialization.data(
+                withJSONObject: ["iss": config.teamID, "iat": iat],
+                options: [.sortedKeys]
+            )
+            let signingInput = "\(Self.base64URL(headerData)).\(Self.base64URL(claimsData))"
+            let signature = try signingKey.signature(for: Data(signingInput.utf8))
+            // ES256 JWT uses raw 64-byte IEEE P1363 (r || s) representation — matches `signature.rawRepresentation`.
+            let jwt = "\(signingInput).\(Self.base64URL(signature.rawRepresentation))"
+
+            cachedJWT = (jwt, now)
+            return jwt
         }
-        lock.unlock()
-
-        let headerData = try JSONSerialization.data(
-            withJSONObject: ["alg": "ES256", "kid": config.keyID],
-            options: [.sortedKeys]
-        )
-        let iat = Int(now.timeIntervalSince1970)
-        let claimsData = try JSONSerialization.data(
-            withJSONObject: ["iss": config.teamID, "iat": iat],
-            options: [.sortedKeys]
-        )
-        let signingInput = "\(Self.base64URL(headerData)).\(Self.base64URL(claimsData))"
-        let signature = try signingKey.signature(for: Data(signingInput.utf8))
-        // ES256 JWT uses raw 64-byte IEEE P1363 (r || s) representation — matches `signature.rawRepresentation`.
-        let jwt = "\(signingInput).\(Self.base64URL(signature.rawRepresentation))"
-
-        lock.lock()
-        cachedJWT = (jwt, now)
-        lock.unlock()
-        return jwt
     }
 
     public func invalidateCachedJWT() {
-        lock.lock()
-        cachedJWT = nil
-        lock.unlock()
+        lock.withLock {
+            cachedJWT = nil
+        }
+    }
+
+    /// Invalidates the cached JWT only if it still matches `failedJWT`, preventing
+    /// a concurrent stale `403` from clearing a freshly re-signed provider token.
+    public func invalidateCachedJWT(ifMatching failedJWT: String) {
+        lock.withLock {
+            if cachedJWT?.token == failedJWT {
+                cachedJWT = nil
+            }
+        }
     }
 
     /// Validates a bundle identifier suitable for the `apns-topic` header (no control/whitespace chars).
@@ -348,8 +361,12 @@ public final class APNSClient: @unchecked Sendable {
                 reason = HTTPURLResponse.localizedString(forStatusCode: response.statusCode)
             }
 
+            if response.statusCode == 403 || response.statusCode == 429 || (500...599).contains(response.statusCode) {
+                fputs("APNSClient warning: HTTP \(response.statusCode) reason=\(reason) sandbox=\(sandbox)\n", stderr)
+            }
+
             if response.statusCode == 403 && reason == "ExpiredProviderToken" {
-                invalidateCachedJWT()
+                invalidateCachedJWT(ifMatching: jwt)
                 lastStatusCode = response.statusCode
                 lastReason = reason
                 if attempt == 0 {
