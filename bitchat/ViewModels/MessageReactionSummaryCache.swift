@@ -27,6 +27,8 @@ final class MessageReactionSummaryCache {
     private var emojiOrderByTarget: [String: [String]] = [:]
     private var reactionsByMessageID: [String: [AggregatedReaction]] = [:]
     private var consumedControlMessageIDs: Set<String> = []
+    private var hasIndexedTargets = false
+    private var hasIndexedStableIDs = false
     private var cached: MessageInteractionCodec.ReactionSummary?
 
     func summary(
@@ -148,41 +150,83 @@ final class MessageReactionSummaryCache {
         emojiOrderByTarget.removeAll(keepingCapacity: true)
         reactionsByMessageID.removeAll(keepingCapacity: true)
         consumedControlMessageIDs.removeAll(keepingCapacity: true)
+        hasIndexedTargets = false
+        hasIndexedStableIDs = false
 
+        var reactionEntries: [(parsed: ParsedReaction, message: BitchatMessage)] = []
+        for message in messages where message.sender != "system" {
+            if let parsed = MessageInteractionCodec.parseReaction(from: message.content) {
+                reactionEntries.append((parsed, message))
+            }
+        }
+        guard !reactionEntries.isEmpty else { return }
+
+        // First index only cheap message.id prefixes (zero SHA-256).
+        hasIndexedTargets = true
         for message in messages where message.sender != "system" {
             if MessageInteractionCodec.parseReaction(from: message.content) == nil {
-                let keys = MessageInteractionCodec.targetShortIDKeys(for: message)
-                shortIDsByTargetID[message.id] = keys
-                for key in keys {
-                    targetIDByShortID[key] = message.id
+                let shortKey = MessageInteractionCodec.shortID(for: message.id)
+                shortIDsByTargetID[message.id] = [shortKey]
+                targetIDByShortID[shortKey] = message.id
+            }
+        }
+
+        // Compute cross-transport SHA-256 stableIDs only when at least one reaction
+        // does not match a local message.id prefix.
+        let needsStableIDs = reactionEntries.contains {
+            targetIDByShortID[$0.parsed.targetShortID.lowercased()] == nil
+        }
+        if needsStableIDs {
+            hasIndexedStableIDs = true
+            for message in messages where message.sender != "system" {
+                if MessageInteractionCodec.parseReaction(from: message.content) == nil {
+                    let keys = MessageInteractionCodec.targetShortIDKeys(for: message)
+                    shortIDsByTargetID[message.id] = keys
+                    for key in keys {
+                        targetIDByShortID[key] = message.id
+                    }
                 }
             }
         }
-        for message in messages where message.sender != "system" {
-            if let parsed = MessageInteractionCodec.parseReaction(from: message.content) {
-                applyReaction(parsed, from: message, isCurrentUser: isCurrentUser)
-            }
+
+        for entry in reactionEntries {
+            applyReaction(entry.parsed, from: entry.message, isCurrentUser: isCurrentUser)
         }
     }
 
     /// Returns `true` when an appended target message resolves an earlier
-    /// out-of-order reaction, signaling the caller to fall back to `rebuild`.
+    /// out-of-order reaction or when lazy target indexing must be materialized,
+    /// signaling the caller to fall back to `rebuild`.
     private func applyAppendedMessage(
         _ message: BitchatMessage,
         isCurrentUser: (BitchatMessage) -> Bool
     ) -> Bool {
         guard message.sender != "system" else { return false }
         if let parsed = MessageInteractionCodec.parseReaction(from: message.content) {
+            if !hasIndexedTargets {
+                return true
+            }
+            let normalizedShort = parsed.targetShortID.lowercased()
+            if targetIDByShortID[normalizedShort] == nil && !hasIndexedStableIDs {
+                return true
+            }
             applyReaction(parsed, from: message, isCurrentUser: isCurrentUser)
             return false
         } else {
-            let keys = MessageInteractionCodec.targetShortIDKeys(for: message)
-            if keys.contains(where: { unresolvedTargetShortIDs.contains($0) }) {
-                return true
-            }
-            shortIDsByTargetID[message.id] = keys
-            for key in keys {
-                targetIDByShortID[key] = message.id
+            guard hasIndexedTargets else { return false }
+            if hasIndexedStableIDs || !unresolvedTargetShortIDs.isEmpty {
+                let keys = MessageInteractionCodec.targetShortIDKeys(for: message)
+                if keys.contains(where: { unresolvedTargetShortIDs.contains($0) }) {
+                    return true
+                }
+                shortIDsByTargetID[message.id] = keys
+                for key in keys {
+                    targetIDByShortID[key] = message.id
+                }
+            } else {
+                let shortKey = MessageInteractionCodec.shortID(for: message.id)
+                shortIDsByTargetID[message.id] = [shortKey]
+                targetIDByShortID[shortKey] = message.id
             }
             return false
         }
@@ -203,42 +247,40 @@ final class MessageReactionSummaryCache {
         let isMe = isCurrentUser(message)
         let actorKey = isMe ? "__me__" : (message.senderPeerID?.id ?? "name:\(message.sender)")
 
-        var byEmoji = actorsByTargetAndEmoji[targetMessageID, default: [:]]
-        var actors = byEmoji[parsed.emoji, default: []]
-        if actors.contains(actorKey) {
-            actors.remove(actorKey)
+        let removedExisting = actorsByTargetAndEmoji[targetMessageID, default: [:]][parsed.emoji, default: []].remove(actorKey) != nil
+        if removedExisting {
+            if actorsByTargetAndEmoji[targetMessageID]?[parsed.emoji]?.isEmpty == true {
+                actorsByTargetAndEmoji[targetMessageID]?.removeValue(forKey: parsed.emoji)
+            }
+            if actorsByTargetAndEmoji[targetMessageID]?.isEmpty == true {
+                actorsByTargetAndEmoji.removeValue(forKey: targetMessageID)
+                reactionsByMessageID.removeValue(forKey: targetMessageID)
+                return
+            }
         } else {
-            actors.insert(actorKey)
-            var order = emojiOrderByTarget[targetMessageID, default: []]
-            if !order.contains(parsed.emoji) {
-                order.append(parsed.emoji)
-                emojiOrderByTarget[targetMessageID] = order
+            actorsByTargetAndEmoji[targetMessageID, default: [:]][parsed.emoji, default: []].insert(actorKey)
+            if emojiOrderByTarget[targetMessageID]?.contains(parsed.emoji) != true {
+                emojiOrderByTarget[targetMessageID, default: []].append(parsed.emoji)
             }
         }
-        if actors.isEmpty {
-            byEmoji.removeValue(forKey: parsed.emoji)
-        } else {
-            byEmoji[parsed.emoji] = actors
+
+        guard let byEmoji = actorsByTargetAndEmoji[targetMessageID], !byEmoji.isEmpty else {
+            reactionsByMessageID.removeValue(forKey: targetMessageID)
+            return
         }
-        if byEmoji.isEmpty {
-            actorsByTargetAndEmoji.removeValue(forKey: targetMessageID)
+        let order = emojiOrderByTarget[targetMessageID] ?? Array(byEmoji.keys)
+        let items: [AggregatedReaction] = order.compactMap { emoji in
+            guard let emojiActors = byEmoji[emoji], !emojiActors.isEmpty else { return nil }
+            return AggregatedReaction(
+                emoji: emoji,
+                count: emojiActors.count,
+                includesCurrentUser: emojiActors.contains("__me__")
+            )
+        }
+        if items.isEmpty {
             reactionsByMessageID.removeValue(forKey: targetMessageID)
         } else {
-            actorsByTargetAndEmoji[targetMessageID] = byEmoji
-            let order = emojiOrderByTarget[targetMessageID] ?? Array(byEmoji.keys)
-            let items: [AggregatedReaction] = order.compactMap { emoji in
-                guard let emojiActors = byEmoji[emoji], !emojiActors.isEmpty else { return nil }
-                return AggregatedReaction(
-                    emoji: emoji,
-                    count: emojiActors.count,
-                    includesCurrentUser: emojiActors.contains("__me__")
-                )
-            }
-            if items.isEmpty {
-                reactionsByMessageID.removeValue(forKey: targetMessageID)
-            } else {
-                reactionsByMessageID[targetMessageID] = items
-            }
+            reactionsByMessageID[targetMessageID] = items
         }
     }
 }

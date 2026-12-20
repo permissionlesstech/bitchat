@@ -397,6 +397,7 @@ jobs:
             # pushes to main run the full suite.
             for suite in \
               AppArchitectureTests \
+              AppRuntimeLifecycleAndDeepLinkTests \
               ComposerActionFrameTests \
               ContentSplitLayoutTests \
               ViewSmokeTests \
