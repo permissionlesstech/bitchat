@@ -2961,7 +2961,40 @@ struct ChatPrivateConversationCoordinatorContextTests {
     }
 
     @Test @MainActor
-    func inFlightGeoDMCompletion_ignoresStaleCallbacksAfterDiscardAndFailsImmediatelyOnBlock() throws {
+    func inFlightGeoDMCompletion_relayOKAfterBlockMarksSentWithoutResend() throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let recipientHex = String(repeating: "f", count: 64)
+        let peer = PeerID(nostr_: recipientHex)
+        context.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pru"))
+        context.geohashesByGeoDM[peer] = "u4pru"
+        context.nostrKeyMapping[peer] = recipientHex
+        context.nostrRelayConnected = true
+        context.deferGeoDMConfirmation = true
+
+        coordinator.sendGeohashDM("published before the block", to: peer)
+        let messageID = try #require(context.privateChats[peer]?.last?.id)
+        func status() -> DeliveryStatus? {
+            context.privateChats[peer]?.first { $0.id == messageID }?.deliveryStatus
+        }
+
+        context.blockedNostrPubkeys.insert(recipientHex)
+        coordinator.pruneBlockedPendingGeohashDMs()
+        #expect(status() == .failed(
+            reason: String(localized: "content.delivery.reason.blocked", comment: "Failure reason when the user is blocked")
+        ))
+
+        // The relay published the message, so the recipient can read it.
+        context.pendingGeoDMConfirmations[0](true)
+        #expect(status() == .sent)
+
+        context.blockedNostrPubkeys.remove(recipientHex)
+        coordinator.flushPendingGeohashDMs()
+        #expect(context.geoPrivateMessages.count == 1)
+    }
+
+    @Test @MainActor
+    func inFlightGeoDMCompletion_acceptsLateOKAfterDiscardAndFailsImmediatelyOnBlock() throws {
         let context = MockChatPrivateConversationContext()
         let coordinator = ChatPrivateConversationCoordinator(context: context)
         let bobHex = String(repeating: "e", count: 64)
@@ -2983,10 +3016,11 @@ struct ChatPrivateConversationCoordinatorContextTests {
         let carolMessageID = try #require(context.privateChats[carolPeer]?.last?.id)
         #expect(context.pendingGeoDMConfirmations.count == 2)
 
-        // 1. Thread cleared/discarded while publish is in flight: late OK must not mark `.sent`.
+        // 1. Thread discarded while publish is in flight: a row that is still visible
+        // (a `/clear` can be refused) must not stay on `.sending` after the late OK.
         coordinator.discardPendingGeohashDMs(for: bobPeer)
         context.pendingGeoDMConfirmations[0](true)
-        #expect(context.privateChats[bobPeer]?.first(where: { $0.id == bobMessageID })?.deliveryStatus == .sending)
+        #expect(context.privateChats[bobPeer]?.first(where: { $0.id == bobMessageID })?.deliveryStatus == .sent)
 
         // 2. Recipient blocked while publish is in flight and relay rejects (`accepted == false`):
         // fails immediately with blocked reason instead of scheduling retries.
