@@ -223,6 +223,71 @@ final class FavoritesPersistenceService: ObservableObject {
         favoriteByShortPeerID = byShortPeerID
         noiseKeysByShortPeerID = keysByShortPeerID
     }
+
+    /// Batch-imports favorite relationships from an identity recovery backup in
+    /// one dictionary assignment, one index rebuild, and one Keychain write.
+    func importBackupRelationships(_ backups: [FavoriteRelationship]) {
+        guard !backups.isEmpty else { return }
+        let now = Date()
+        var merged = favorites
+        for fav in backups {
+            guard fav.peerNoisePublicKey.count == Self.expectedNoiseKeyLength else { continue }
+            if loadUnavailable {
+                if fav.isFavorite && fav.theyFavoritedUs {
+                    deferredMutations.append(.establishMutualFavorite(
+                        noiseKey: fav.peerNoisePublicKey,
+                        nostrPublicKey: fav.peerNostrPublicKey,
+                        nickname: fav.peerNickname,
+                        at: now
+                    ))
+                } else if fav.isFavorite {
+                    deferredMutations.append(.addFavorite(
+                        noiseKey: fav.peerNoisePublicKey,
+                        nostrPublicKey: fav.peerNostrPublicKey,
+                        nickname: fav.peerNickname,
+                        at: now
+                    ))
+                } else if fav.theyFavoritedUs {
+                    deferredMutations.append(.updatePeerFavoritedUs(
+                        noiseKey: fav.peerNoisePublicKey,
+                        favorited: true,
+                        nickname: fav.peerNickname,
+                        nostrPublicKey: fav.peerNostrPublicKey,
+                        at: now
+                    ))
+                }
+            }
+            if fav.isFavorite && fav.theyFavoritedUs {
+                _ = Self.applyEstablishMutualFavorite(
+                    to: &merged,
+                    peerNoisePublicKey: fav.peerNoisePublicKey,
+                    peerNostrPublicKey: fav.peerNostrPublicKey,
+                    peerNickname: fav.peerNickname,
+                    at: now
+                )
+            } else if fav.isFavorite {
+                _ = Self.applyAddFavorite(
+                    to: &merged,
+                    peerNoisePublicKey: fav.peerNoisePublicKey,
+                    peerNostrPublicKey: fav.peerNostrPublicKey,
+                    peerNickname: fav.peerNickname,
+                    at: now
+                )
+            } else if fav.theyFavoritedUs {
+                Self.applyUpdatePeerFavoritedUs(
+                    to: &merged,
+                    peerNoisePublicKey: fav.peerNoisePublicKey,
+                    favorited: true,
+                    peerNickname: fav.peerNickname,
+                    peerNostrPublicKey: fav.peerNostrPublicKey,
+                    at: now
+                )
+            }
+        }
+        favorites = merged
+        saveFavorites()
+        NotificationCenter.default.post(name: .favoriteStatusChanged, object: nil)
+    }
     
     /// Add or update a favorite
     @discardableResult

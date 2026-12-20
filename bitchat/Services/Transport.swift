@@ -320,6 +320,7 @@ extension BLEService: MeshDiagnosing {}
 extension BLEService: MeshVerifying {}
 extension BLEService: MeshPublicArchiving {}
 extension BLEService: BluetoothStateReporting {}
+extension BLEService: MeshBackgroundLifecycleControlling {}
 extension BLEService: PanicResettingTransport {}
 extension BLEService: MeshBridgingTransport {}
 extension BLEService: MeshTriBandTransporting {}
