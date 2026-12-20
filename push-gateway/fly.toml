@@ -15,6 +15,7 @@
 
 app = "bitchat-push"
 primary_region = "sjc"
+swap_size_mb = 256
 
 [build]
   dockerfile = "Dockerfile"
@@ -52,8 +53,6 @@ primary_region = "sjc"
     grace_period = "10s"
     method = "GET"
     path = "/health"
-
-swap_size_mb = 256
 
 [[vm]]
   size = "shared-cpu-1x"
