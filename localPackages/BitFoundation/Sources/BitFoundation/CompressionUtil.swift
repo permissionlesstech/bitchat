@@ -93,17 +93,22 @@ struct CompressionUtil {
         originalSize: Int
     ) -> Data? {
         guard originalSize > 0, sourceCount > 0 else { return nil }
-        guard let rawDest = malloc(originalSize) else { return nil }
+        let (probeCapacity, overflow) = originalSize.addingReportingOverflow(1)
+        guard !overflow else { return nil }
+        guard let rawDest = malloc(probeCapacity) else { return nil }
         let destPtr = rawDest.assumingMemoryBound(to: UInt8.self)
         let scratch = ZlibScratchBuffers.decodeScratch()
 
+        // Probe with +1 byte so streams that decompress past `originalSize`
+        // produce `decompressedSize > originalSize` and are rejected instead of
+        // silently truncated to `originalSize`.
         let decompressedSize = compression_decode_buffer(
-            destPtr, originalSize,
+            destPtr, probeCapacity,
             sourcePtr, sourceCount,
             scratch, COMPRESSION_ZLIB
         )
 
-        guard decompressedSize > 0 else {
+        guard decompressedSize == originalSize else {
             free(rawDest)
             return nil
         }

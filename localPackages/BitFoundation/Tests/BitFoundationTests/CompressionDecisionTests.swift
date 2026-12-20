@@ -91,6 +91,20 @@ struct CompressionDecisionTests {
         #expect(try !Self.encodedIsCompressed(ciphertextLike, type: .message))
     }
 
+    @Test func decompressRejectsStreamsExceedingClaimedOriginalSize() throws {
+        let plaintext = Data(repeating: 0x41, count: 1024)
+        let compressed = try #require(CompressionUtil.compress(plaintext))
+        func decode(_ size: Int) -> Data? {
+            compressed.withUnsafeBytes { raw in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
+                return CompressionUtil.decompress(base, sourceCount: compressed.count, originalSize: size)
+            }
+        }
+        #expect(decode(1024) == plaintext)
+        #expect(decode(512) == nil)
+        #expect(decode(1023) == nil)
+    }
+
     // MARK: - Announces use the pre-2.1 rule at every size
 
     /// Same layout as `AnnouncementPacket.encode()`: nickname, two 32-byte keys, 8-byte neighbour IDs.

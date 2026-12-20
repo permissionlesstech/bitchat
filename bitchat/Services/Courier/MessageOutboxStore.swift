@@ -111,10 +111,15 @@ final class MessageOutboxStore: @unchecked Sendable {
     private var pages: MessageOutboxPages
     private var fileURL: URL? { fileStore.fileURL }
     private let keychain: KeychainManagerProtocol
+    private let defaults: UserDefaults
+    private let notificationCenter: NotificationCenter
     private let readData: (URL) throws -> Data
     private let writeData: (Data, URL, Data.WritingOptions) throws -> Void
     private let beforeRecoveryNotification: () -> Void
     private let lock = NSLock()
+    private var keyScrubPending = false
+    private var lastPersistenceEnabled: Bool
+    private var privacyModeObserver: NSObjectProtocol?
     private var diskState: DiskState = .unknown
     private var cachedSnapshot: Snapshot = [:]
     /// Mutations made after a protected-data load failed. They are merged
@@ -163,6 +168,8 @@ final class MessageOutboxStore: @unchecked Sendable {
     init(
         keychain: KeychainManagerProtocol,
         fileURL: URL? = nil,
+        defaults: UserDefaults = .standard,
+        notificationCenter: NotificationCenter = .default,
         readData: @escaping (URL) throws -> Data = { try Data(contentsOf: $0) },
         writeData: @escaping (Data, URL, Data.WritingOptions) throws -> Void = {
             try $0.write(to: $1, options: $2)
@@ -170,6 +177,10 @@ final class MessageOutboxStore: @unchecked Sendable {
         beforeRecoveryNotification: @escaping () -> Void = {}
     ) {
         self.keychain = keychain
+        self.defaults = defaults
+        self.notificationCenter = notificationCenter
+        let persistenceEnabled = PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+        self.lastPersistenceEnabled = persistenceEnabled
         self.fileStore = AppSupportFileStore(
             fileURL: fileURL,
             subdirectory: "courier",
@@ -180,23 +191,111 @@ final class MessageOutboxStore: @unchecked Sendable {
         self.readData = readData
         self.writeData = writeData
         self.beforeRecoveryNotification = beforeRecoveryNotification
+        privacyModeObserver = notificationCenter.addObserver(
+            forName: PrivacyModeSettings.didChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handlePrivacyModeChanged()
+        }
         #if os(iOS)
         protectedDataObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.protectedDataDidBecomeAvailableNotification,
             object: nil,
             queue: nil
         ) { [weak self] _ in
-            self?.retryDeferredLoad()
+            self?.handleProtectedDataDidBecomeAvailable()
         }
         #endif
+        if !persistenceEnabled {
+            scrubDiskAndKeyForRAMOnlyMode()
+        }
     }
 
     deinit {
+        if let privacyModeObserver {
+            notificationCenter.removeObserver(privacyModeObserver)
+        }
         #if os(iOS)
         if let protectedDataObserver {
             NotificationCenter.default.removeObserver(protectedDataObserver)
         }
         #endif
+    }
+
+    #if os(iOS)
+    private var shouldPersistToDisk: Bool {
+        fileStore.fileURL != nil && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+    }
+
+    private func handleProtectedDataDidBecomeAvailable() {
+        retryKeyScrubIfPending()
+        if shouldPersistToDisk {
+            retryDeferredLoad()
+        }
+    }
+    #endif
+
+    func handlePrivacyModeChanged() {
+        lock.lock()
+        let persistenceEnabled = PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+        let wasEnabled = lastPersistenceEnabled
+        lastPersistenceEnabled = persistenceEnabled
+        if !persistenceEnabled {
+            scrubDiskAndKeyLocked()
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        if !wasEnabled {
+            retryKeyScrubIfPending()
+        }
+    }
+
+    private func scrubDiskAndKeyForRAMOnlyMode() {
+        lock.lock()
+        scrubDiskAndKeyLocked()
+        lock.unlock()
+    }
+
+    /// Must be called with `lock` held. Keeps active session `cachedSnapshot`
+    /// in memory while scrubbing `outbox.sealed`, `outbox-pages/`, and the
+    /// Keychain outbox encryption key so Stealth / RAM-only mode never leaves
+    /// queued 1:1 DM plaintext on disk.
+    private func scrubDiskAndKeyLocked() {
+        cachedEncryptionKey = nil
+        pendingSnapshot = nil
+        pendingSnapshotIsAuthoritative = false
+        recoveryDeliveryPending = false
+        unseenRecoveryPendingPersistence = false
+        recoveryRouterSnapshot = [:]
+        unseenRecoveredSnapshot = [:]
+        unreportedRecoveredSnapshot = nil
+        diskState = .loaded
+        if let fileURL {
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+        pages.removeAll()
+        keyScrubPending = !deleteKeyAndVerifyAbsentLocked()
+    }
+
+    private func deleteKeyAndVerifyAbsentLocked() -> Bool {
+        keychain.delete(key: Self.keychainKey, service: Self.keychainService)
+        if case .itemNotFound = keychain.loadWithResult(key: Self.keychainKey, service: Self.keychainService) {
+            return true
+        }
+        return false
+    }
+
+    private func retryKeyScrubIfPending() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard keyScrubPending, !PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) else {
+            return
+        }
+        if deleteKeyAndVerifyAbsentLocked() {
+            keyScrubPending = false
+        }
     }
 
     // MARK: - API (call from the router's actor; IO is small and atomic)
@@ -212,6 +311,12 @@ final class MessageOutboxStore: @unchecked Sendable {
     func load() -> Snapshot {
         lock.lock()
         defer { lock.unlock() }
+
+        guard PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) else {
+            scrubDiskAndKeyLocked()
+            return cachedSnapshot
+        }
+        lastPersistenceEnabled = true
 
         if case .loaded = diskState {
             return cachedSnapshot
@@ -260,9 +365,17 @@ final class MessageOutboxStore: @unchecked Sendable {
         var recovered: RecoveredSnapshot?
 
         lock.lock()
+        let flattened = applyingPendingRemovalsLocked(outbox.filter { !$0.value.isEmpty })
+        guard PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) else {
+            lastPersistenceEnabled = false
+            cachedSnapshot = flattened
+            scrubDiskAndKeyLocked()
+            lock.unlock()
+            return
+        }
+        lastPersistenceEnabled = true
         let recoveryWasPending = recoveryDeliveryPending
         let recoveryStateWasPending = recoveryWasPending || unseenRecoveryPendingPersistence
-        let flattened = applyingPendingRemovalsLocked(outbox.filter { !$0.value.isEmpty })
         if recoveryStateWasPending {
             // `save` is the router's complete current view. Keep it separate
             // from the durable union retained for disk retry.

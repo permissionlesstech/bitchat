@@ -43,6 +43,9 @@ struct UWBHandshakePayload: Equatable, Sendable {
     let discoveryTokenData: Data
     /// Random 16-byte nonce binding a `.proximityVerify` session to this Noise peer.
     let challengeNonce: Data?
+    /// Optional 16-byte initiator nonce echoed on reciprocal replies so delayed
+    /// responses to timed-out or replaced verification attempts cannot reopen sessions.
+    let inReplyToNonce: Data?
     /// Optional 16-byte private group ID when `purpose == .crewRadar`.
     let groupID: Data?
     let timestampMs: UInt64
@@ -54,6 +57,7 @@ struct UWBHandshakePayload: Equatable, Sendable {
         case challengeNonce = 0x04
         case groupID = 0x05
         case timestampMs = 0x06
+        case inReplyToNonce = 0x07
     }
 
     init?(
@@ -61,6 +65,7 @@ struct UWBHandshakePayload: Equatable, Sendable {
         purpose: UWBRangingPurpose,
         discoveryTokenData: Data,
         challengeNonce: Data? = nil,
+        inReplyToNonce: Data? = nil,
         groupID: Data? = nil,
         timestampMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)
     ) {
@@ -68,12 +73,14 @@ struct UWBHandshakePayload: Equatable, Sendable {
         guard discoveryTokenData.count <= Self.maxDiscoveryTokenBytes else { return nil }
         if purpose != .stop, discoveryTokenData.isEmpty { return nil }
         if let challengeNonce, challengeNonce.count != Self.nonceBytes { return nil }
+        if let inReplyToNonce, inReplyToNonce.count != Self.nonceBytes { return nil }
         if let groupID, groupID.isEmpty || groupID.count > Self.maxGroupIDBytes { return nil }
 
         self.version = version
         self.purpose = purpose
         self.discoveryTokenData = discoveryTokenData
         self.challengeNonce = challengeNonce
+        self.inReplyToNonce = inReplyToNonce
         self.groupID = groupID
         self.timestampMs = timestampMs
     }
@@ -81,7 +88,7 @@ struct UWBHandshakePayload: Equatable, Sendable {
     func encode() -> Data {
         var writer = TLVWriter(
             lengthWidth: .twoBytes,
-            capacity: discoveryTokenData.count + 64
+            capacity: discoveryTokenData.count + 84
         )
         writer.append(TLVType.version.rawValue, byte: version)
         writer.append(TLVType.purpose.rawValue, byte: purpose.rawValue)
@@ -95,6 +102,9 @@ struct UWBHandshakePayload: Equatable, Sendable {
             writer.append(TLVType.groupID.rawValue, groupID)
         }
         writer.append(TLVType.timestampMs.rawValue, bigEndian: timestampMs)
+        if let inReplyToNonce {
+            writer.append(TLVType.inReplyToNonce.rawValue, inReplyToNonce)
+        }
         return writer.data
     }
 
@@ -106,6 +116,7 @@ struct UWBHandshakePayload: Equatable, Sendable {
         var purpose: UWBRangingPurpose?
         var tokenData = Data()
         var challengeNonce: Data?
+        var inReplyToNonce: Data?
         var groupID: Data?
         var timestampMs: UInt64?
 
@@ -132,6 +143,9 @@ struct UWBHandshakePayload: Equatable, Sendable {
                 case .challengeNonce:
                     guard value.count == nonceBytes else { return nil }
                     challengeNonce = Data(value)
+                case .inReplyToNonce:
+                    guard value.count == nonceBytes else { return nil }
+                    inReplyToNonce = Data(value)
                 case .groupID:
                     guard !value.isEmpty, value.count <= maxGroupIDBytes else { return nil }
                     groupID = Data(value)
@@ -151,6 +165,7 @@ struct UWBHandshakePayload: Equatable, Sendable {
             purpose: purpose,
             discoveryTokenData: tokenData,
             challengeNonce: challengeNonce,
+            inReplyToNonce: inReplyToNonce,
             groupID: groupID,
             timestampMs: timestampMs
         )
@@ -160,7 +175,7 @@ struct UWBHandshakePayload: Equatable, Sendable {
 // MARK: - P2P Wi-Fi Bulk Transfer Signaling (Noise payloads 0x24 / 0x25)
 
 enum WiFiBulkTransportKind: UInt8, Equatable, Sendable {
-    /// Apple Wi-Fi Aware (NAN) direct peer-to-peer link (iOS/macOS 26+).
+    /// Reserved wire value for future Wi-Fi Aware (NAN) peer-to-peer links.
     case wifiAware = 0x01
     /// Apple Peer-to-Peer Wi-Fi (AWDL) via Network.framework Bonjour listener.
     case awdlBonjour = 0x02
@@ -180,7 +195,10 @@ struct WiFiBulkOfferPayload: Equatable, Sendable {
     static let maxServiceTokenBytes = 64
     static let transferKeyBytes = 32
     static let sha256Bytes = 32
-    /// P2P Wi-Fi bursts support up to 16 MiB (16x BLE's 1 MiB ceiling).
+    /// Wire framing upper bound for offer payloads (16 MiB). Current local
+    /// `BitchatFilePacket` bursts are further capped at `FileTransferLimits.maxFramedFileBytes`
+    /// (~1.13 MiB for a 1 MiB file + TLV metadata) by `WiFiBulkTransferService`,
+    /// which declines larger offers with `.payloadTooLarge`.
     static let maxBulkPayloadBytes: UInt32 = 16 * 1024 * 1024
     static let maxFilenameHintBytes = 128
 
@@ -533,13 +551,13 @@ enum WiFiBulkFrameCrypto {
         var stream = Data()
         stream.reserveCapacity(payload.count + ((payload.count / effectiveChunk) + 1) * 32)
 
-        var offset = 0
+        var offset = payload.startIndex
         var chunkIndex: UInt32 = 0
-        while offset < payload.count {
-            let end = min(offset + effectiveChunk, payload.count)
-            let isFinal = end == payload.count
+        while offset < payload.endIndex {
+            let end = payload.index(offset, offsetBy: min(effectiveChunk, payload.distance(from: offset, to: payload.endIndex)))
+            let isFinal = end == payload.endIndex
             let flags: UInt8 = isFinal ? finalFlag : 0
-            let chunk = payload.subdata(in: offset..<end)
+            let chunk = payload[offset..<end]
             let nonce = try makeNonce(chunkIndex: chunkIndex)
             let aad = makeAAD(
                 transferID: transferID,
@@ -617,8 +635,8 @@ enum WiFiBulkFrameCrypto {
             let frameEnd = stream.index(lenEnd, offsetBy: bodyLen)
             let tagStart = stream.index(frameEnd, offsetBy: -16)
 
-            let ciphertext = Data(stream[ctStart..<tagStart])
-            let tag = Data(stream[tagStart..<frameEnd])
+            let ciphertext = stream[ctStart..<tagStart]
+            let tag = stream[tagStart..<frameEnd]
             let nonce = try makeNonce(chunkIndex: chunkIndex)
             let aad = makeAAD(
                 transferID: transferID,
