@@ -99,6 +99,24 @@ private final class MockUWBBackend: UWBSessionBackend {
     }
 }
 
+/// Keeps `startSenderListener` suspended until the test opens the gate, so a
+/// test can run teardown at that exact point without a fixed delay.
+private actor ListenerStartGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        guard !isOpen else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func open() {
+        isOpen = true
+        waiters.forEach { $0.resume() }
+        waiters.removeAll()
+    }
+}
+
 private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable {
     var isWiFiAwareSupported: Bool = true
     var preferredTransportKind: WiFiBulkTransportKind { isWiFiAwareSupported ? .wifiAware : .awdlBonjour }
@@ -113,6 +131,9 @@ private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sen
     /// Optional artificial delay inside `startSenderListener` to exercise
     /// cancellation/teardown while listener startup is suspended in flight.
     var delayListenerStartNanoseconds: UInt64 = 0
+    /// When set, `startSenderListener` stays suspended until the test opens the
+    /// gate. Like the delay above, it ignores Task cancellation.
+    var listenerStartGate: ListenerStartGate?
     /// When true, `receiveFromPeer` throws before connecting (e.g. Local Network TCC denied).
     var failReceiveImmediately = false
     /// When true, `receiveFromPeer` suspends before connecting (e.g. awaiting TCC prompt / mDNS).
@@ -143,6 +164,7 @@ private final class LoopbackWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sen
                 try? await Task.sleep(nanoseconds: 5_000_000)
             }
         }
+        await listenerStartGate?.wait()
         if failListener {
             throw WiFiBulkLinkError.listenerFailed
         }
@@ -1576,7 +1598,8 @@ struct WiFiBulkTransferServiceTests {
         let defaultsB = makeIsolatedDefaults()
         PrivacyModeSettings.setMode(.everyday, in: defaultsB)
         let backendB = LoopbackWiFiBulkBackend()
-        backendB.delayListenerStartNanoseconds = 60_000_000
+        let listenerGate = ListenerStartGate()
+        backendB.listenerStartGate = listenerGate
         let senderB = WiFiBulkTransferService(backend: backendB, userDefaults: defaultsB)
         senderB.setEnabled(true)
 
@@ -1591,19 +1614,24 @@ struct WiFiBulkTransferServiceTests {
             onFallbackToBLE: { fallbackCalledB = true }
         ))
 
-        // Wait until `startSenderListener` has entered and is suspended.
-        for _ in 0..<20 where !backendB.startedListenerTransferIDs.contains("in-flight-stealth") {
-            try await Task.sleep(nanoseconds: 5_000_000)
-        }
-        #expect(backendB.startedListenerTransferIDs.contains("in-flight-stealth"))
+        // Wait until `startSenderListener` has entered. The gate keeps it in flight.
+        let listenerStarted = await TestHelpers.waitUntil({
+            backendB.startedListenerTransferIDs.contains("in-flight-stealth")
+        })
+        #expect(listenerStarted)
 
         // Switch to Stealth Mode mid-startup.
         PrivacyModeSettings.setMode(.stealth, in: defaultsB)
         senderB.refreshForPrivacyMode()
         #expect(fallbackCalledB)
+        #expect(backendB.cancelledTransferIDs.isEmpty)
 
-        // Let the delayed listener return -> Gate 2 MUST cancel it and emit no offer.
-        try await Task.sleep(nanoseconds: 90_000_000)
+        // Let the listener return -> Gate 2 MUST cancel it and emit no offer.
+        // The wait also ends on an offer, so a missing Gate 2 fails at once.
+        await listenerGate.open()
+        _ = await TestHelpers.waitUntil({
+            !backendB.cancelledTransferIDs.isEmpty || !sentOffersB.isEmpty
+        })
         #expect(backendB.cancelledTransferIDs.contains("in-flight-stealth"))
         #expect(sentOffersB.isEmpty)
         #expect(senderB.activeTransferCount == 0)
