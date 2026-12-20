@@ -770,9 +770,6 @@ private final class PerfNostrContext: ChatNostrContext {
     var isTeleported = false
     func isGeohashOutsideRegionalChannels(_ geohash: String) -> Bool { false }
 
-    func routeFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {}
-
-    func favoriteRelationship(forNoiseKey noiseKey: Data) -> FavoritesPersistenceService.FavoriteRelationship? { nil }
     func favoriteNoiseKey(forNostrPubkey nostrPubkey: String) -> Data? { nil }
     func notifyGeohashActivity(geohash: String, bodyPreview: String) {}
 }
