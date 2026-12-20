@@ -599,20 +599,16 @@ private extension ChatViewModelBootstrapper {
                 toGeohash: cell,
                 count: TransportConfig.nostrGeoRelayCount
             )
-            NostrRelayManager.shared.subscribe(
-                filter: .bridgeRendezvous(cells, since: Date().addingTimeInterval(-BridgeService.Limits.maxEventAgeSeconds)),
-                id: Self.bridgeSubscriptionID,
-                relayUrls: relays.isEmpty ? nil : relays,
-                handler: { event in
-                    BridgeService.shared.handleRendezvousEvent(event, signatureAlreadyVerified: true)
-                }
-            )
+            Self.subscribeBridge(cells: cells, relayUrls: relays.isEmpty ? nil : relays)
         }
         bridge.closeSubscription = {
             NostrRelayManager.shared.unsubscribe(id: Self.bridgeSubscriptionID)
         }
         bridge.isSubscriptionRegistered = {
             NostrRelayManager.shared.hasRegisteredSubscription(id: Self.bridgeSubscriptionID)
+        }
+        bridge.isSubscriptionConnected = {
+            NostrRelayManager.shared.isSubscriptionConnected(id: Self.bridgeSubscriptionID)
         }
         bridge.relaysConnected = { NostrRelayManager.shared.isConnected }
         bridge.locationCell = { [weak viewModel] in
@@ -938,6 +934,30 @@ private extension ChatViewModelBootstrapper {
             selector: #selector(ChatViewModel.handlePeerStatusUpdate(_:)),
             name: Notification.Name("peerStatusUpdated"),
             object: nil
+        )
+    }
+}
+
+extension ChatViewModelBootstrapper {
+    /// Opens the bridge's rendezvous subscription. Its sockets are not open
+    /// yet when this returns, so the first heartbeat goes out on EOSE.
+    static func subscribeBridge(
+        cells: [String],
+        relayUrls: [String]?,
+        bridge: BridgeService = .shared,
+        relayManager: NostrRelayManager = .shared
+    ) {
+        relayManager.subscribe(
+            filter: .bridgeRendezvous(cells, since: Date().addingTimeInterval(-BridgeService.Limits.maxEventAgeSeconds)),
+            id: Self.bridgeSubscriptionID,
+            relayUrls: relayUrls,
+            allowsEOSEGrace: true,
+            handler: { [weak bridge] event in
+                bridge?.handleRendezvousEvent(event, signatureAlreadyVerified: true)
+            },
+            onEOSE: { [weak bridge] in
+                bridge?.publishPresence()
+            }
         )
     }
 }

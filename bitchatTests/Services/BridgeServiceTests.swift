@@ -214,6 +214,25 @@ struct BridgeServiceTests {
         #expect(fixture.openedSubscriptions.count == 2)
     }
 
+    @Test func heartbeatWithoutAnOpenCellSocketDoesNotUseTheThrottle() {
+        let fixture = Fixture(enabled: false)
+        var connected = false
+        fixture.service.isSubscriptionConnected = { connected }
+
+        // The first try still goes to the relay layer, because it wakes relays.
+        fixture.service.setEnabled(true)
+        #expect(fixture.published.count == 1)
+
+        // A socket opens inside the 30 s window: this heartbeat must go out.
+        connected = true
+        fixture.service.publishPresence()
+        #expect(fixture.published.count == 2)
+
+        // Now the throttle holds.
+        fixture.service.publishPresence()
+        #expect(fixture.published.count == 2)
+    }
+
     @Test func missingCellRequestsALocationFix() {
         // Field bug: the bridge waited passively for availableChannels,
         // which only flow while some other feature pumps location. Bridging

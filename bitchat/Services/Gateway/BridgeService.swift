@@ -159,6 +159,9 @@ final class BridgeService: ObservableObject {
     /// relay manager. When `false` after an offline → online transition,
     /// `ensureSubscriptionOpen()` re-opens it.
     var isSubscriptionRegistered: (@MainActor () -> Bool)?
+    /// Whether a relay of the rendezvous subscription has an open socket.
+    /// Each cell has its own sockets, so `relaysConnected` does not tell.
+    var isSubscriptionConnected: (@MainActor () -> Bool)?
     /// Whether any Nostr relay connection is currently working.
     var relaysConnected: (@MainActor () -> Bool)?
     /// The local neighborhood cell from CoreLocation, if permitted.
@@ -513,7 +516,11 @@ final class BridgeService: ObservableObject {
     func publishPresence() {
         guard isEnabled, let cell = activeCell, relaysConnected?() ?? false else { return }
         guard now().timeIntervalSince(lastPresenceAt) >= 30 else { return }
-        lastPresenceAt = now()
+        // Heartbeats are not queued. Without an open socket for this cell the
+        // send only wakes its relays, so it must not use up the throttle.
+        if isSubscriptionConnected?() ?? true {
+            lastPresenceAt = now()
+        }
         guard let identity = try? deriveIdentity?(cell),
               let event = try? NostrProtocol.createBridgePresenceEvent(cell: cell, senderIdentity: identity) else { return }
         relayEngine.publishedEventIDs.insert(event.id)
