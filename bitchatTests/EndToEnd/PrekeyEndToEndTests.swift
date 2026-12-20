@@ -32,6 +32,11 @@ struct PrekeyEndToEndTests {
             lock.lock(); defer { lock.unlock() }
             return packets.first { $0.type == type.rawValue }
         }
+
+        func all(ofType type: MessageType) -> [BitchatPacket] {
+            lock.lock(); defer { lock.unlock() }
+            return packets.filter { $0.type == type.rawValue }
+        }
     }
 
     private final class NoiseCaptureDelegate: TransportEventDelegate, @unchecked Sendable {
@@ -534,5 +539,176 @@ struct PrekeyEndToEndTests {
             timeout: TestConstants.settleTimeout
         )
         #expect(sent)
+    }
+
+    @Test func blockedSenderDoesNotConsumePrekeysOrTriggerBundleBroadcast() async throws {
+        let (alice, _) = makeService()
+        let (carol, _) = makeService()
+        let (bob, bobIdentity) = makeService()
+
+        let bobDelegate = NoiseCaptureDelegate()
+        bob.eventDelegate = bobDelegate
+        let bobOut = PacketTap()
+        bob._test_onOutboundPacket = bobOut.record
+        let aliceOut = PacketTap()
+        alice._test_onOutboundPacket = aliceOut.record
+
+        let initialBundle = try #require(bob.noiseService.currentPrekeyBundle())
+        let bobNoiseKey = bob.noiseStaticPublicKeyData()
+        let bobSigningKey = bob.noiseSigningPublicKeyData()
+
+        // Alice and Carol both hold Bob's current prekey bundle; Alice is then blocked.
+        #expect(alice.prekeyBundleStore.ingest(initialBundle, signingPublicKey: bobSigningKey))
+        #expect(carol.prekeyBundleStore.ingest(initialBundle, signingPublicKey: bobSigningKey))
+        bobIdentity.setBlocked(alice.noiseStaticPublicKeyData().sha256Fingerprint(), isBlocked: true)
+
+        // 1. Blocked sender via bridge drop path (prekey 0).
+        let blockedBridgeEnvelope = try #require(alice.sealBridgeCourierEnvelope(
+            "blocked bridge message",
+            messageID: "shared-msg-id",
+            recipientNoiseKey: bobNoiseKey
+        ))
+        #expect(blockedBridgeEnvelope.prekeyID == initialBundle.prekeys[0].id)
+        #expect(bob.openBridgedCourierEnvelope(blockedBridgeEnvelope))
+
+        // 2. Blocked sender via BLE courier packet path (prekey 1).
+        //    Seed Alice as an eligible depositor so `bob.courierStore.isEmpty`
+        //    also confirms `openCourierEnvelope` absorbed the blocked envelope
+        //    without falling back to `acceptCourierDeposit`.
+        bob.courierDepositPolicy = { _, _ in .favorite }
+        alice._test_seedConnectedPeer(
+            bob.myPeerID,
+            nickname: "bob",
+            capabilities: [.prekeys],
+            noisePublicKey: bobNoiseKey
+        )
+        #expect(alice.sendCourierMessage(
+            "blocked ble message",
+            messageID: "blocked-ble-msg-id",
+            recipientNoiseKey: bobNoiseKey,
+            via: [bob.myPeerID]
+        ))
+        let aliceDeposited = await TestHelpers.waitUntil(
+            { aliceOut.first(ofType: .courierEnvelope) != nil },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(aliceDeposited)
+        let blockedBLEPacket = try #require(aliceOut.first(ofType: .courierEnvelope))
+        let blockedBLEEnvelope = try #require(CourierEnvelope.decode(blockedBLEPacket.payload))
+        #expect(blockedBLEEnvelope.prekeyID == initialBundle.prekeys[1].id)
+        bob._test_handlePacket(
+            blockedBLEPacket,
+            fromPeerID: alice.myPeerID,
+            signingPublicKey: alice.noiseSigningPublicKeyData()
+        )
+
+        await bob._test_drainAllPipelines()
+        await bob._test_drainAllPipelines()
+        #expect(bobDelegate.snapshot().isEmpty)
+        #expect(bobOut.all(ofType: .prekeyBundle).isEmpty)
+        #expect(bob.courierStore.isEmpty)
+
+        let bundleAfterBlocked = try #require(bob.noiseService.currentPrekeyBundle())
+        #expect(bundleAfterBlocked.prekeys == initialBundle.prekeys)
+        #expect(bundleAfterBlocked.generatedAt == initialBundle.generatedAt)
+
+        // 3. Unblocked Carol using prekey 0 and the same inner message ID still
+        //    delivers, consumes prekey 0, and broadcasts the updated bundle.
+        let carolEnvelope = try #require(carol.sealBridgeCourierEnvelope(
+            "legit message",
+            messageID: "shared-msg-id",
+            recipientNoiseKey: bobNoiseKey
+        ))
+        #expect(carolEnvelope.prekeyID == initialBundle.prekeys[0].id)
+        #expect(bob.openBridgedCourierEnvelope(carolEnvelope))
+
+        let carolDelivered = await TestHelpers.waitUntil(
+            { bobDelegate.snapshot().count == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(carolDelivered)
+        let delivered = try #require(bobDelegate.snapshot().first)
+        #expect(delivered.peerID == PeerID(hexData: carol.noiseStaticPublicKeyData()))
+        let deliveredMessage = try #require(PrivateMessagePacket.decode(from: delivered.payload))
+        #expect(deliveredMessage.messageID == "shared-msg-id")
+        #expect(deliveredMessage.content == "legit message")
+
+        let bundleBroadcast = await TestHelpers.waitUntil(
+            { bobOut.all(ofType: .prekeyBundle).count == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(bundleBroadcast)
+        let bundleAfterCarol = try #require(bob.noiseService.currentPrekeyBundle())
+        #expect(!bundleAfterCarol.prekeys.contains(where: { $0.id == initialBundle.prekeys[0].id }))
+        #expect(bundleAfterCarol.generatedAt > initialBundle.generatedAt)
+    }
+
+    @Test func blockedSenderAtReplenishThresholdDoesNotForceReplenishOrBlockPostUnblockDelivery() async throws {
+        let (alice, _) = makeService()
+        let (carol, _) = makeService()
+        let (bob, bobIdentity) = makeService()
+
+        let bobDelegate = NoiseCaptureDelegate()
+        bob.eventDelegate = bobDelegate
+        let bobOut = PacketTap()
+        bob._test_onOutboundPacket = bobOut.record
+
+        let initialBundle = try #require(bob.noiseService.currentPrekeyBundle())
+        let bobNoiseKey = bob.noiseStaticPublicKeyData()
+        let bobSigningKey = bob.noiseSigningPublicKeyData()
+        #expect(carol.prekeyBundleStore.ingest(initialBundle, signingPublicKey: bobSigningKey))
+
+        // Consume down to the replenish threshold via unblocked Carol so one more
+        // consumption would force replenishment and bypass the rebroadcast throttle.
+        let consumeToThreshold = LocalPrekeyStore.Policy.batchSize - LocalPrekeyStore.Policy.replenishThreshold
+        for index in 0..<consumeToThreshold {
+            let env = try #require(carol.sealBridgeCourierEnvelope(
+                "warmup-\(index)",
+                messageID: "warmup-\(index)",
+                recipientNoiseKey: bobNoiseKey
+            ))
+            #expect(bob.openBridgedCourierEnvelope(env))
+        }
+        let warmedUp = await TestHelpers.waitUntil(
+            { bobDelegate.snapshot().count == consumeToThreshold && bobOut.all(ofType: .prekeyBundle).count == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(warmedUp)
+        await bob._test_drainAllPipelines()
+
+        let thresholdBundle = try #require(bob.noiseService.currentPrekeyBundle())
+        #expect(thresholdBundle.prekeys.count == LocalPrekeyStore.Policy.replenishThreshold)
+        #expect(bobOut.all(ofType: .prekeyBundle).count == 1)
+
+        // Blocked Alice sends against the threshold bundle: must neither replenish nor broadcast.
+        #expect(alice.prekeyBundleStore.ingest(thresholdBundle, signingPublicKey: bobSigningKey))
+        bobIdentity.setBlocked(alice.noiseStaticPublicKeyData().sha256Fingerprint(), isBlocked: true)
+        let blockedEnvelope = try #require(alice.sealBridgeCourierEnvelope(
+            "blocked-at-threshold",
+            messageID: "blocked-threshold-1",
+            recipientNoiseKey: bobNoiseKey
+        ))
+        #expect(bob.openBridgedCourierEnvelope(blockedEnvelope))
+        await bob._test_drainAllPipelines()
+
+        #expect(bobDelegate.snapshot().count == consumeToThreshold)
+        #expect(bobOut.all(ofType: .prekeyBundle).count == 1)
+        let bundleAfterBlocked = try #require(bob.noiseService.currentPrekeyBundle())
+        #expect(bundleAfterBlocked.prekeys == thresholdBundle.prekeys)
+        #expect(bundleAfterBlocked.generatedAt == thresholdBundle.generatedAt)
+
+        // After unblocking, a redelivery opens cleanly, replenishes to full batch, and broadcasts.
+        bobIdentity.setBlocked(alice.noiseStaticPublicKeyData().sha256Fingerprint(), isBlocked: false)
+        #expect(bob.openBridgedCourierEnvelope(blockedEnvelope))
+        let unblockedDelivered = await TestHelpers.waitUntil(
+            { bobDelegate.snapshot().count == consumeToThreshold + 1 && bobOut.all(ofType: .prekeyBundle).count == 2 },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(unblockedDelivered)
+
+        let bundleAfterUnblock = try #require(bob.noiseService.currentPrekeyBundle())
+        #expect(bundleAfterUnblock.prekeys.count == LocalPrekeyStore.Policy.batchSize)
+        #expect(!bundleAfterUnblock.prekeys.contains(where: { $0.id == blockedEnvelope.prekeyID }))
+        #expect(bundleAfterUnblock.generatedAt > thresholdBundle.generatedAt)
     }
 }

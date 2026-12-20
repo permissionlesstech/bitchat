@@ -1,0 +1,58 @@
+import Foundation
+
+/// Transient state for one retained (peer, message ID) pair. Removing the
+/// attempt invalidates both callbacks. Confirmed relay receipts belong to
+/// the durable outbox and survive relaunch.
+struct PrivateDeliveryAttempt {
+    private enum RelayState: Equatable {
+        case idle
+        case publishing(UUID)
+        case unconfirmed
+    }
+
+    private var relay: RelayState = .idle
+    private var bridgeToken: UUID?
+
+    /// Only a router-owned secure transmission needs another attempt after
+    /// authentication. BLE drains its own pre-handshake queue.
+    var sentOverSecureSession = false
+    var failover: Task<Void, Never>?
+
+    var isPublishing: Bool {
+        if case .publishing = relay { return true }
+        return false
+    }
+
+    var needsRelayRetry: Bool { relay == .unconfirmed }
+
+    mutating func beginRelayPublish() -> UUID? {
+        guard !isPublishing else { return nil }
+        let token = UUID()
+        relay = .publishing(token)
+        return token
+    }
+
+    mutating func finishRelayPublish(_ token: UUID, accepted: Bool) -> Bool {
+        guard relay == .publishing(token) else { return false }
+        relay = accepted ? .idle : .unconfirmed
+        return true
+    }
+
+    mutating func beginBridgeDeposit() -> UUID? {
+        guard bridgeToken == nil else { return nil }
+        let token = UUID()
+        bridgeToken = token
+        return token
+    }
+
+    mutating func finishBridgeDeposit(_ token: UUID) -> Bool {
+        guard bridgeToken == token else { return false }
+        bridgeToken = nil
+        return true
+    }
+
+    mutating func cancelFailover() {
+        failover?.cancel()
+        failover = nil
+    }
+}
