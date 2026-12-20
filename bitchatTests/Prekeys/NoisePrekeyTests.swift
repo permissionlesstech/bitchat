@@ -141,6 +141,33 @@ struct NoisePrekeyTests {
         #expect(a != b)
         #expect(a.prefix(32) != b.prefix(32))
     }
+
+    @Test func skipsPrekeyConsumptionWhenPredicateReturnsFalse() throws {
+        let alice = NoiseEncryptionService(keychain: MockKeychain())
+        let bob = NoiseEncryptionService(keychain: MockKeychain())
+        let before = try #require(bob.currentPrekeyBundle())
+        let prekey = try #require(before.prekeys.first)
+        let payload = Data("blocked sender payload".utf8)
+
+        let sealed = try alice.sealPrekeyPayload(payload, recipientPrekey: prekey)
+        let skipped = try bob.openPrekeyPayload(sealed, prekeyID: prekey.id) { senderKey in
+            senderKey != alice.getStaticPublicKeyData()
+        }
+        #expect(skipped.payload == payload)
+        #expect(skipped.senderStaticKey == alice.getStaticPublicKeyData())
+        #expect(!skipped.consumedPrekey)
+
+        let afterSkip = try #require(bob.currentPrekeyBundle())
+        #expect(afterSkip.prekeys == before.prekeys)
+        #expect(afterSkip.generatedAt == before.generatedAt)
+
+        // When allowed later, the same unconsumed prekey retires cleanly.
+        let consumed = try bob.openPrekeyPayload(sealed, prekeyID: prekey.id)
+        #expect(consumed.consumedPrekey)
+        let afterConsume = try #require(bob.currentPrekeyBundle())
+        #expect(!afterConsume.prekeys.contains(where: { $0.id == prekey.id }))
+        #expect(afterConsume.generatedAt > before.generatedAt)
+    }
 }
 
 /// Local one-time prekey lifecycle: batch generation, consumption, the 48h

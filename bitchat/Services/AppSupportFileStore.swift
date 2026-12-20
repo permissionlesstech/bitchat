@@ -40,22 +40,31 @@ struct AppSupportFileStore {
         label: "chat.bitchat.appSupportFileStore.io",
         qos: .utility
     )
+    /// Dedicated serial queue for multi-MB encrypted private history snapshots
+    /// so heavy history serialization never stalls small group/route writes.
+    private static let historyIOQueue = DispatchQueue(
+        label: "chat.bitchat.appSupportFileStore.historyIO",
+        qos: .utility
+    )
     private static let createdDirectories = OSAllocatedUnfairLock(initialState: Set<URL>())
 
     let fileURL: URL?
     let protection: AppSupportFileProtection
+    private let queue: DispatchQueue
 
     init(
         persistsToDisk: Bool = true,
         fileURL: URL? = nil,
         subdirectory: String,
         fileName: String,
-        protection: AppSupportFileProtection
+        protection: AppSupportFileProtection,
+        useDedicatedHistoryQueue: Bool = false
     ) {
         self.fileURL = persistsToDisk
             ? (fileURL ?? Self.defaultURL(subdirectory: subdirectory, fileName: fileName))
             : nil
         self.protection = protection
+        self.queue = useDedicatedHistoryQueue ? Self.historyIOQueue : Self.ioQueue
     }
 
     static func defaultURL(subdirectory: String, fileName: String) -> URL? {
@@ -73,6 +82,12 @@ struct AppSupportFileStore {
     /// Waits for any in-flight background writes enqueued from the main thread.
     static func drainPendingWrites() {
         ioQueue.sync {}
+        historyIOQueue.sync {}
+    }
+
+    /// Waits only for writes on this store's own serial I/O queue.
+    func drainPendingWrites() {
+        queue.sync {}
     }
 
     /// Runs arbitrary encode/seal/write work on the shared serial background I/O
@@ -80,6 +95,16 @@ struct AppSupportFileStore {
     static func performOffMain(_ work: @escaping @Sendable () -> Void) {
         if Thread.isMainThread {
             ioQueue.async(execute: work)
+        } else {
+            work()
+        }
+    }
+
+    /// Runs arbitrary encode/seal/write work on this store's serial I/O queue
+    /// when called on the main thread, or inline when already off-main.
+    func performOffMain(_ work: @escaping @Sendable () -> Void) {
+        if Thread.isMainThread {
+            queue.async(execute: work)
         } else {
             work()
         }
@@ -166,7 +191,7 @@ struct AppSupportFileStore {
         let encoded: Data? = isEmpty ? nil : try JSONEncoder().encode(value)
         if Thread.isMainThread {
             let store = self
-            Self.ioQueue.async {
+            queue.async {
                 if let encoded {
                     do {
                         try store.writeRaw(encoded)
@@ -190,11 +215,19 @@ struct AppSupportFileStore {
         _ type: T.Type,
         readData: (URL) throws -> Data = { try Data(contentsOf: $0) }
     ) throws -> T? {
-        Self.drainPendingWrites()
-        guard let fileURL, FileManager.default.fileExists(atPath: fileURL.path) else {
+        drainPendingWrites()
+        guard let fileURL else {
             return nil
         }
-        let data = try readData(fileURL)
+        let data: Data
+        do {
+            data = try readData(fileURL)
+        } catch {
+            if Self.isMissingFileError(error) {
+                return nil
+            }
+            throw error
+        }
         return try JSONDecoder().decode(type, from: data)
     }
 
@@ -205,7 +238,7 @@ struct AppSupportFileStore {
             completion(.success(nil))
             return
         }
-        Self.ioQueue.async {
+        queue.async {
             do {
                 let data = try Data(contentsOf: fileURL)
                 completion(.success(data))
@@ -224,7 +257,7 @@ struct AppSupportFileStore {
     func removeOffMain(shouldExecute: (@Sendable () -> Bool)? = nil) {
         guard let fileURL else { return }
         if Thread.isMainThread {
-            Self.ioQueue.async {
+            queue.async {
                 if let shouldExecute, !shouldExecute() {
                     return
                 }
@@ -239,7 +272,7 @@ struct AppSupportFileStore {
     }
 
     func removeIgnoringErrors() {
-        Self.drainPendingWrites()
+        drainPendingWrites()
         guard let fileURL else { return }
         try? FileManager.default.removeItem(at: fileURL)
     }
