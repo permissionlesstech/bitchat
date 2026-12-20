@@ -53,6 +53,27 @@ final class PushWakeupService: ObservableObject {
         let peerIDs: [String: String]
         let blockedPubkeys: [String]
         let mutedPubkeys: [String]
+        let ephemeralPubkeys: [String]
+
+        init(
+            nostrPrivateKey: Data,
+            hideMessagePreviews: Bool,
+            persistPrivateHistory: Bool,
+            peerNames: [String: String],
+            peerIDs: [String: String],
+            blockedPubkeys: [String],
+            mutedPubkeys: [String],
+            ephemeralPubkeys: [String] = []
+        ) {
+            self.nostrPrivateKey = nostrPrivateKey
+            self.hideMessagePreviews = hideMessagePreviews
+            self.persistPrivateHistory = persistPrivateHistory
+            self.peerNames = peerNames
+            self.peerIDs = peerIDs
+            self.blockedPubkeys = blockedPubkeys
+            self.mutedPubkeys = mutedPubkeys
+            self.ephemeralPubkeys = ephemeralPubkeys
+        }
     }
 
     struct Dependencies: Sendable {
@@ -100,7 +121,8 @@ final class PushWakeupService: ObservableObject {
                     peerNames: payload.peerNames,
                     peerIDs: payload.peerIDs,
                     blockedPubkeys: payload.blockedPubkeys,
-                    mutedPubkeys: payload.mutedPubkeys
+                    mutedPubkeys: payload.mutedPubkeys,
+                    ephemeralPubkeys: payload.ephemeralPubkeys
                 )
             },
             now: @escaping @Sendable () -> Date
@@ -202,7 +224,7 @@ final class PushWakeupService: ObservableObject {
             performPanicRevocationRequest: { request, torEnabled in
                 // Strictly fail-closed over Tor; never spawn a clearnet URLSession
                 // after panic wipe to transmit the wiped pubkey or APNs device token.
-                guard torEnabled else {
+                guard torEnabled, TorURLSession.shared.isUsingTorProxy else {
                     throw URLError(.networkConnectionLost)
                 }
                 let session = TorURLSession.shared.session(for: .push)
@@ -248,6 +270,8 @@ final class PushWakeupService: ObservableObject {
     private var blockedNostrPubkeysProvider: (() -> Set<String>)?
     private var isFingerprintBlockedProvider: ((String) -> Bool)?
     private var nostrKeyMappingProvider: (@MainActor () -> [PeerID: String])?
+    private var isPeerEphemeralProvider: (@MainActor (PeerID) -> Bool)?
+    private var ephemeralPeerIDsProvider: (@MainActor () -> Set<PeerID>)?
 
     init(
         keychain: KeychainManagerProtocol = KeychainManager.makeDefault(),
@@ -433,7 +457,9 @@ final class PushWakeupService: ObservableObject {
         if !enabled || dependencies.isStealthMode() {
             PushWakeupSettings.setEnabled(false, in: defaults)
             PushWakeupSettings.setLastSyncedAt(nil, in: defaults)
-            PushNotificationExtensionBridge.clearAll()
+            PushNotificationExtensionBridge.clearAll(
+                preserveEphemeralPrivacyMode: !PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+            )
             dependencies.unregisterSystemPushRegistration()
             if !unregisterTarget.isEmpty {
                 await unregisterFromGateway(gatewayURL: unregisterTarget)
@@ -468,28 +494,73 @@ final class PushWakeupService: ObservableObject {
         }
     }
 
-    func handleStealthModeActivated() async {
+    /// Synchronously clears all local push state (Keychain APNs token, bridge secrets,
+    /// gateway registration URL, OS registration) for Stealth Mode activation and returns
+    /// any pre-signed `/v1/unregister` request so network teardown can run asynchronously
+    /// without leaving local credentials behind during a Tor bootstrap stall or app exit.
+    @discardableResult
+    func activateStealthModeSynchronously() -> URLRequest? {
         wipeGeneration &+= 1
-        PushWakeupSettings.setEnabled(false, in: defaults)
-        PushNotificationExtensionBridge.clearAll()
-        if !TestEnvironment.isRunningTests, let sharedDefaults = BitchatApp.sharedUserDefaults() {
-            SharedContentStore(defaults: sharedDefaults).setEphemeralPrivacyMode(true)
-        }
-        dependencies.unregisterSystemPushRegistration()
         let registered = PushWakeupSettings.registeredGatewayURL(in: defaults)
         let configured = PushWakeupSettings.gatewayURL(in: defaults)
         let target = !registered.isEmpty ? registered : configured
-        let token = loadStoredDeviceTokenHex()
+        let presignedRequest: URLRequest? = {
+            guard !target.isEmpty,
+                  let tokenHex = loadStoredDeviceTokenHex(),
+                  let identity = dependencies.currentNostrIdentity(),
+                  let baseURL = CashuMintClient.validatedMintBaseURL(target, allowOnion: true) else {
+                return nil
+            }
+            struct UnregisterBody: Encodable {
+                let token: String
+                let pubkey: String
+            }
+            let endpointString = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/v1/unregister"
+            guard let endpointURL = URL(string: endpointString),
+                  let bodyData = try? JSONEncoder().encode(UnregisterBody(token: tokenHex, pubkey: identity.publicKeyHex)),
+                  let auth = try? Self.makeNIP98AuthHeader(
+                      url: endpointURL,
+                      method: "POST",
+                      body: bodyData,
+                      identity: identity,
+                      now: dependencies.now()
+                  ) else {
+                return nil
+            }
+            var request = URLRequest(url: endpointURL)
+            request.httpMethod = "POST"
+            request.timeoutInterval = 15
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue(auth, forHTTPHeaderField: "Authorization")
+            request.httpBody = bodyData
+            return request
+        }()
 
-        // Finish local teardown before any suspension. The remote removal is
-        // best effort and still checks its generation in unregisterFromGateway.
+        PushWakeupSettings.setEnabled(false, in: defaults)
         forgetRegistration()
+        PushNotificationExtensionBridge.clearAll(preserveEphemeralPrivacyMode: true)
+        if !TestEnvironment.isRunningTests, let sharedDefaults = BitchatApp.sharedUserDefaults() {
+            SharedContentStore(defaults: sharedDefaults).setEphemeralPrivacyMode(true)
+        }
         _ = keychain.deleteIdentityKey(forKey: Self.apnsTokenKeychainAccount)
         hasDeviceToken = false
         state = .disabled
-        if !target.isEmpty, let token {
-            await unregisterFromGateway(gatewayURL: target, tokenHexOverride: token)
+        dependencies.unregisterSystemPushRegistration()
+        return presignedRequest
+    }
+
+    func handleStealthModeActivated() async {
+        let presignedRequest = activateStealthModeSynchronously()
+        guard let presignedRequest else { return }
+        await dispatchPresignedStealthUnregister(presignedRequest)
+    }
+
+    func dispatchPresignedStealthUnregister(_ request: URLRequest) async {
+        if dependencies.isTorEnabled() {
+            let torReady = await dependencies.awaitTorReady()
+            guard torReady else { return }
         }
+        _ = try? await dependencies.performRequest(request)
     }
 
     func handleIdentityReplaced(previousIdentity: NostrIdentity?) async {
@@ -561,7 +632,9 @@ final class PushWakeupService: ObservableObject {
         wipeGeneration &+= 1
         PushWakeupSettings.reset(in: defaults)
         _ = keychain.deleteIdentityKey(forKey: Self.submissionKey)
-        PushNotificationExtensionBridge.clearAll()
+        PushNotificationExtensionBridge.clearAll(
+            preserveEphemeralPrivacyMode: !PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
+        )
         _ = keychain.deleteIdentityKey(forKey: Self.apnsTokenKeychainAccount)
         hasDeviceToken = false
         lastWakeupAt = nil
@@ -603,12 +676,24 @@ final class PushWakeupService: ObservableObject {
     func configureExtensionSyncProviders(
         blockedNostrPubkeys: @escaping () -> Set<String>,
         isFingerprintBlocked: @escaping (String) -> Bool,
-        nostrKeyMapping: @escaping @MainActor () -> [PeerID: String]
+        nostrKeyMapping: @escaping @MainActor () -> [PeerID: String],
+        isPeerEphemeral: (@MainActor (PeerID) -> Bool)? = nil,
+        ephemeralPeerIDs: (@MainActor () -> Set<PeerID>)? = nil
     ) {
         self.blockedNostrPubkeysProvider = blockedNostrPubkeys
         self.isFingerprintBlockedProvider = isFingerprintBlocked
         self.nostrKeyMappingProvider = nostrKeyMapping
+        if let isPeerEphemeral {
+            self.isPeerEphemeralProvider = isPeerEphemeral
+        }
+        if let ephemeralPeerIDs {
+            self.ephemeralPeerIDsProvider = ephemeralPeerIDs
+        }
         syncExtensionBridgeIfAvailable()
+    }
+
+    func configureEphemeralPeerIDsProvider(_ provider: @escaping @MainActor () -> Set<PeerID>) {
+        self.ephemeralPeerIDsProvider = provider
     }
 
     /// Mirrors the current Nostr private key, display-name map, blocklist, and
@@ -628,6 +713,7 @@ final class PushWakeupService: ObservableObject {
         )
         let mutedKeys = InboxMutedChats.mutedKeys(in: defaults)
         var mutedPubkeys = Set<String>()
+        var ephemeralPubkeys = Set<String>()
 
         for fav in dependencies.favorites().values {
             guard let rawNostr = fav.peerNostrPublicKey, !rawNostr.isEmpty else { continue }
@@ -655,16 +741,74 @@ final class PushWakeupService: ObservableObject {
                 if mutedKeys.contains(fp) || mutedKeys.contains(fullID) || mutedKeys.contains(shortID) {
                     mutedPubkeys.insert(hex)
                 }
+                if isPeerEphemeralProvider?(PeerID(hexData: fav.peerNoisePublicKey)) == true
+                    || isPeerEphemeralProvider?(PeerID(publicKey: fav.peerNoisePublicKey)) == true
+                    || isPeerEphemeralProvider?(PeerID(nostr_: hex)) == true {
+                    ephemeralPubkeys.insert(hex)
+                }
             }
         }
-        if let mapped = nostrKeyMappingProvider?() {
-            for (peerID, pubkey) in mapped {
-                let normalized = pubkey.lowercased()
-                guard normalized.count == 64 else { continue }
-                // A 64-hex contact's mute is stored under its SHA-256 key.
-                if mutedKeys.contains(peerID.id)
-                    || peerID.noiseKey.map({ mutedKeys.contains($0.sha256Fingerprint()) }) == true {
-                    mutedPubkeys.insert(normalized)
+        if let mapped = nostrKeyMappingProvider?(), !mapped.isEmpty {
+            let ephemeralPeers = ephemeralPeerIDsProvider?()
+            // Fast path: when we know the exact set of ephemeral peer IDs (or have no
+            // ephemeral provider), skip scanning `nostrKeyMapping` entirely when neither
+            // muted keys nor ephemeral peers exist, or resolve direct entries in O(1).
+            let canSkipFullScan: Bool
+            if let ephemeralPeers {
+                if mutedKeys.isEmpty && ephemeralPeers.isEmpty {
+                    canSkipFullScan = true
+                } else {
+                    var unresolvedLookup = false
+                    for mutedKey in mutedKeys {
+                        let candidatePeer = PeerID(str: mutedKey)
+                        if let pubkey = mapped[candidatePeer] {
+                            let normalized = pubkey.lowercased()
+                            if normalized.count == 64 {
+                                mutedPubkeys.insert(normalized)
+                            }
+                        } else if mutedKey.count == 64 {
+                            // A 64-hex mute key may be a SHA-256 Noise-key fingerprint
+                            // for a non-favorite contact stored in `nostrKeyMapping`.
+                            unresolvedLookup = true
+                        }
+                    }
+                    for ephemeralPeer in ephemeralPeers {
+                        if let pubkey = mapped[ephemeralPeer] {
+                            let normalized = pubkey.lowercased()
+                            if normalized.count == 64 {
+                                ephemeralPubkeys.insert(normalized)
+                            }
+                        } else if ephemeralPeer.isGeoDM {
+                            // A `nostr_` ephemeral timer may correspond to a non-`nostr_`
+                            // key in `mapped` whose pubkey derives `PeerID(nostr_: hex)`.
+                            unresolvedLookup = true
+                        }
+                    }
+                    canSkipFullScan = !unresolvedLookup
+                }
+            } else {
+                canSkipFullScan = mutedKeys.isEmpty && isPeerEphemeralProvider == nil
+            }
+
+            if !canSkipFullScan {
+                for (peerID, pubkey) in mapped {
+                    let normalized = pubkey.lowercased()
+                    guard normalized.count == 64 else { continue }
+                    // A 64-hex contact's mute is stored under its SHA-256 key.
+                    if !mutedKeys.isEmpty,
+                       mutedKeys.contains(peerID.id)
+                        || peerID.noiseKey.map({ mutedKeys.contains($0.sha256Fingerprint()) }) == true {
+                        mutedPubkeys.insert(normalized)
+                    }
+                    if let ephemeralPeers {
+                        if ephemeralPeers.contains(peerID)
+                            || ephemeralPeers.contains(PeerID(nostr_: normalized)) {
+                            ephemeralPubkeys.insert(normalized)
+                        }
+                    } else if isPeerEphemeralProvider?(peerID) == true
+                        || isPeerEphemeralProvider?(PeerID(nostr_: normalized)) == true {
+                        ephemeralPubkeys.insert(normalized)
+                    }
                 }
             }
         }
@@ -676,7 +820,8 @@ final class PushWakeupService: ObservableObject {
                 peerNames: names,
                 peerIDs: peerIDs,
                 blockedPubkeys: Array(blockedPubkeys),
-                mutedPubkeys: Array(mutedPubkeys)
+                mutedPubkeys: Array(mutedPubkeys),
+                ephemeralPubkeys: Array(ephemeralPubkeys)
             )
         )
     }

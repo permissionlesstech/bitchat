@@ -11,6 +11,7 @@ import BitLogger
 import Combine
 import CryptoKit
 import Foundation
+import os
 import Security
 #if os(iOS)
 import UIKit
@@ -168,6 +169,13 @@ struct PushAuthenticatedHandoff: Codable, Equatable, Sendable {
         self.isLegacyV2 = isLegacyV2
         self.isGroupMessage = isGroupMessage
     }
+
+    var preferredMessageID: String? {
+        if isBitChatEmbedded == true {
+            return embeddedMessageID?.nilIfEmpty ?? rumorID?.nilIfEmpty
+        }
+        return rumorID?.nilIfEmpty
+    }
 }
 
 /// Bridges minimal decryption material and display preferences between the main app
@@ -253,6 +261,86 @@ enum PushNotificationExtensionBridge {
     }
     #endif
 
+    private static let bridgeQueue = DispatchQueue(
+        label: "chat.bitchat.pushExt.bridge",
+        qos: .utility
+    )
+
+    private struct PendingSeenState {
+        var ids: [String] = []
+        var idSet: Set<String> = []
+        var flushScheduled = false
+        var generation: UInt64 = 0
+    }
+    private static let pendingSeenState = OSAllocatedUnfairLock(initialState: PendingSeenState())
+
+    private static func runProtectedOnBridgeQueue(
+        synchronous: Bool,
+        _ work: @escaping @Sendable () -> Void
+    ) {
+        if synchronous {
+            #if os(iOS)
+            let token = beginBackgroundTaskIfOnMain()
+            defer { token?.end() }
+            #endif
+            bridgeQueue.sync(execute: work)
+        } else {
+            #if os(iOS)
+            let token = beginBackgroundTaskIfOnMain()
+            bridgeQueue.async {
+                defer { token?.end() }
+                work()
+            }
+            #else
+            bridgeQueue.async(execute: work)
+            #endif
+        }
+    }
+
+    #if os(iOS)
+    private final class BackgroundTaskToken: @unchecked Sendable {
+        private let lock = NSLock()
+        private var taskID: UIBackgroundTaskIdentifier = .invalid
+
+        func set(_ id: UIBackgroundTaskIdentifier) {
+            lock.withLock { taskID = id }
+        }
+
+        func end() {
+            let id = lock.withLock { () -> UIBackgroundTaskIdentifier in
+                let current = taskID
+                taskID = .invalid
+                return current
+            }
+            guard id != .invalid else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    UIApplication.shared.endBackgroundTask(id)
+                }
+            }
+        }
+    }
+
+    /// Acquires a UIKit background task when invoked on the main thread (never
+    /// calling `DispatchQueue.main.sync` from background queues, which could deadlock).
+    private static func beginBackgroundTaskIfOnMain() -> BackgroundTaskToken? {
+        guard !TestEnvironment.isRunningTests, Thread.isMainThread else { return nil }
+        let token = BackgroundTaskToken()
+        let id = MainActor.assumeIsolated {
+            UIApplication.shared.beginBackgroundTask(withName: "PushExtensionBridge") {
+                token.end()
+            }
+        }
+        guard id != .invalid else { return nil }
+        token.set(id)
+        return token
+    }
+    #endif
+
+    private struct SendableDefaultsBox: @unchecked Sendable {
+        let defaults: UserDefaults?
+    }
+
     static func sync(
         nostrPrivateKey: Data,
         hideMessagePreviews: Bool = NotificationPrivacySettings.hideMessagePreviews,
@@ -261,66 +349,85 @@ enum PushNotificationExtensionBridge {
         peerIDs: [String: String]? = nil,
         blockedPubkeys: [String]? = nil,
         mutedPubkeys: [String]? = nil,
+        ephemeralPubkeys: [String]? = nil,
         in defaults: UserDefaults? = nil,
         lockFileURL: URL? = nil
     ) {
         let isDefaultContainer = defaults == nil
         if isDefaultContainer {
+            pendingSeenState.withLock { state in
+                state.ids.removeAll(keepingCapacity: false)
+                state.idSet.removeAll(keepingCapacity: false)
+                state.flushScheduled = false
+                state.generation &+= 1
+            }
             #if DEBUG
             if TestEnvironment.isRunningTests { return }
             #endif
         }
         let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
-        let store = defaults ?? sharedDefaults
-        _ = NotificationServiceProcessor.withSharedStateLock(
-            defaults: store,
-            lockFileURL: resolvedLockURL
-        ) { _ in
+        let storeBox = SendableDefaultsBox(defaults: defaults ?? sharedDefaults)
+        let performSync: @Sendable () -> Void = {
+            // Perform Keychain IPC outside the App Group file lock to keep the
+            // cross-process lock window minimal and avoid stalling NSE or `@MainActor`.
             if isDefaultContainer {
                 savePrivateKeyToSharedKeychain(nostrPrivateKey)
             }
-            guard let store else { return }
-            _ = store.synchronize()
-            store.set(hideMessagePreviews, forKey: hidePreviewsKey)
-            store.set(persistPrivateHistory, forKey: persistHistoryKey)
-            if !persistPrivateHistory {
-                pruneContentBearingHandoffs(in: store, nostrPrivateKey: nostrPrivateKey)
-                SharedContentStore(defaults: store).setEphemeralPrivacyMode(true)
-            } else {
-                store.set(false, forKey: SharedContentStore.ephemeralPrivacyModeKey)
+            guard let store = storeBox.defaults else { return }
+            _ = NotificationServiceProcessor.withSharedStateLock(
+                defaults: store,
+                lockFileURL: resolvedLockURL
+            ) { _ in
+                _ = store.synchronize()
+                store.set(hideMessagePreviews, forKey: hidePreviewsKey)
+                store.set(persistPrivateHistory, forKey: persistHistoryKey)
+                if !persistPrivateHistory {
+                    pruneContentBearingHandoffs(in: store, nostrPrivateKey: nostrPrivateKey)
+                    SharedContentStore(defaults: store).setEphemeralPrivacyMode(true)
+                } else {
+                    store.set(false, forKey: SharedContentStore.ephemeralPrivacyModeKey)
+                }
+                let hasLegacyPlaintext = store.object(forKey: peerNamesKey) != nil
+                    || store.object(forKey: peerIDsKey) != nil
+                    || store.object(forKey: blockedPubkeysKey) != nil
+                    || store.object(forKey: mutedPubkeysKey) != nil
+                if peerNames != nil || peerIDs != nil || blockedPubkeys != nil || mutedPubkeys != nil || ephemeralPubkeys != nil || hasLegacyPlaintext {
+                    var metadata = NotificationServiceProcessor.loadMetadata(
+                        from: store,
+                        nostrPrivateKey: nostrPrivateKey
+                    )
+                    if let peerNames {
+                        metadata.peerNames = peerNames
+                    }
+                    if let peerIDs {
+                        metadata.peerIDs = peerIDs
+                    }
+                    if let blockedPubkeys {
+                        metadata.blockedPubkeys = blockedPubkeys
+                    }
+                    if let mutedPubkeys {
+                        metadata.mutedPubkeys = mutedPubkeys
+                    }
+                    if let ephemeralPubkeys {
+                        metadata.ephemeralPubkeys = ephemeralPubkeys
+                    }
+                    if let sealed = NotificationServiceProcessor.sealMetadata(metadata, nostrPrivateKey: nostrPrivateKey) {
+                        store.set(sealed, forKey: sealedMetadataKey)
+                    }
+                    // Always remove legacy plaintext social-graph keys so no unencrypted
+                    // contact names, peer IDs, or block/mute lists remain in App Group defaults.
+                    store.removeObject(forKey: peerNamesKey)
+                    store.removeObject(forKey: peerIDsKey)
+                    store.removeObject(forKey: blockedPubkeysKey)
+                    store.removeObject(forKey: mutedPubkeysKey)
+                }
+                _ = store.synchronize()
             }
-            let hasLegacyPlaintext = store.object(forKey: peerNamesKey) != nil
-                || store.object(forKey: peerIDsKey) != nil
-                || store.object(forKey: blockedPubkeysKey) != nil
-                || store.object(forKey: mutedPubkeysKey) != nil
-            if peerNames != nil || peerIDs != nil || blockedPubkeys != nil || mutedPubkeys != nil || hasLegacyPlaintext {
-                var metadata = NotificationServiceProcessor.loadMetadata(
-                    from: store,
-                    nostrPrivateKey: nostrPrivateKey
-                )
-                if let peerNames {
-                    metadata.peerNames = peerNames
-                }
-                if let peerIDs {
-                    metadata.peerIDs = peerIDs
-                }
-                if let blockedPubkeys {
-                    metadata.blockedPubkeys = blockedPubkeys
-                }
-                if let mutedPubkeys {
-                    metadata.mutedPubkeys = mutedPubkeys
-                }
-                if let sealed = NotificationServiceProcessor.sealMetadata(metadata, nostrPrivateKey: nostrPrivateKey) {
-                    store.set(sealed, forKey: sealedMetadataKey)
-                }
-                // Always remove legacy plaintext social-graph keys so no unencrypted
-                // contact names, peer IDs, or block/mute lists remain in App Group defaults.
-                store.removeObject(forKey: peerNamesKey)
-                store.removeObject(forKey: peerIDsKey)
-                store.removeObject(forKey: blockedPubkeysKey)
-                store.removeObject(forKey: mutedPubkeysKey)
-            }
-            _ = store.synchronize()
+        }
+        if isDefaultContainer {
+            runProtectedOnBridgeQueue(synchronous: false, performSync)
+        } else {
+            performSync()
         }
     }
 
@@ -368,16 +475,45 @@ enum PushNotificationExtensionBridge {
         in defaults: UserDefaults? = nil,
         lockFileURL: URL? = nil
     ) {
-        let store = defaults ?? sharedDefaults
-        guard let store else { return }
+        let isDefaultContainer = defaults == nil
+        guard let resolvedStore = defaults ?? sharedDefaults else { return }
+        let storeBox = SendableDefaultsBox(defaults: resolvedStore)
         let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
-        _ = NotificationServiceProcessor.withSharedStateLock(
-            defaults: store,
-            lockFileURL: resolvedLockURL
-        ) { _ in
-            _ = store.synchronize()
-            store.set(hide, forKey: hidePreviewsKey)
-            _ = store.synchronize()
+        let work: @Sendable () -> Void = {
+            guard let store = storeBox.defaults else { return }
+            withPreferenceWriteLock(tightening: hide, store: store, lockFileURL: resolvedLockURL) {
+                _ = store.synchronize()
+                store.set(hide, forKey: hidePreviewsKey)
+                _ = store.synchronize()
+            }
+        }
+        if isDefaultContainer {
+            runProtectedOnBridgeQueue(synchronous: false, work)
+        } else {
+            work()
+        }
+    }
+
+    /// Runs a preference write under the shared lock. A write that tightens
+    /// privacy is never skipped: when the lock file cannot be taken it still
+    /// runs under the in-process lock, like `clearAll`. A loosening write
+    /// fails closed.
+    private static func withPreferenceWriteLock(
+        tightening: Bool,
+        store: UserDefaults,
+        lockFileURL: URL?,
+        _ body: () -> Void
+    ) {
+        if tightening {
+            NotificationServiceProcessor.withSharedStateLockAllowingFailure(
+                defaults: store,
+                lockFileURL: lockFileURL
+            ) { _ in body() }
+        } else {
+            _ = NotificationServiceProcessor.withSharedStateLock(
+                defaults: store,
+                lockFileURL: lockFileURL
+            ) { _ in body() }
         }
     }
 
@@ -386,53 +522,90 @@ enum PushNotificationExtensionBridge {
         in defaults: UserDefaults? = nil,
         lockFileURL: URL? = nil
     ) {
-        let store = defaults ?? sharedDefaults
-        guard let store else { return }
+        let isDefaultContainer = defaults == nil
+        guard let resolvedStore = defaults ?? sharedDefaults else { return }
+        let storeBox = SendableDefaultsBox(defaults: resolvedStore)
         let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
-        _ = NotificationServiceProcessor.withSharedStateLock(
-            defaults: store,
-            lockFileURL: resolvedLockURL
-        ) { _ in
-            _ = store.synchronize()
-            store.set(persist, forKey: persistHistoryKey)
-            SharedContentStore(defaults: store).setEphemeralPrivacyMode(!persist)
-            if !persist {
-                store.removeObject(forKey: pendingHandoffsKey)
+        let work: @Sendable () -> Void = {
+            guard let store = storeBox.defaults else { return }
+            withPreferenceWriteLock(tightening: !persist, store: store, lockFileURL: resolvedLockURL) {
+                _ = store.synchronize()
+                // Preference first, removal second: an extension commit that is in
+                // flight re-reads the preference after its own writes.
+                store.set(persist, forKey: persistHistoryKey)
+                SharedContentStore(defaults: store).setEphemeralPrivacyMode(!persist)
+                if !persist {
+                    store.removeObject(forKey: pendingHandoffsKey)
+                }
+                _ = store.synchronize()
             }
-            _ = store.synchronize()
+        }
+        if isDefaultContainer {
+            runProtectedOnBridgeQueue(synchronous: false, work)
+        } else {
+            work()
         }
     }
 
-    static func clearAll(in defaults: UserDefaults? = nil, lockFileURL: URL? = nil) {
+    static func clearAll(
+        in defaults: UserDefaults? = nil,
+        lockFileURL: URL? = nil,
+        preserveEphemeralPrivacyMode: Bool? = nil,
+        lockWaitLimit: TimeInterval = NotificationServiceProcessor.boundedLockWait
+    ) {
         let isDefaultContainer = defaults == nil
         if isDefaultContainer {
+            pendingSeenState.withLock { state in
+                state.ids.removeAll(keepingCapacity: false)
+                state.idSet.removeAll(keepingCapacity: false)
+                state.flushScheduled = false
+                state.generation &+= 1
+            }
             #if DEBUG
             if TestEnvironment.isRunningTests { return }
             #endif
         }
-        let store = defaults ?? sharedDefaults
-        if store == nil && !isDefaultContainer { return }
+        let resolvedStore = defaults ?? sharedDefaults
+        if resolvedStore == nil && !isDefaultContainer { return }
+        let storeBox = SendableDefaultsBox(defaults: resolvedStore)
         let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
-        // Panic wipe must remain fail-safe even if the lock file cannot be opened
-        // or locked: still advance UserDefaults panic generation and wipe state.
-        NotificationServiceProcessor.withSharedStateLockAllowingFailure(
-            defaults: store,
-            lockFileURL: resolvedLockURL
-        ) { lockFD in
-            _ = store?.synchronize()
-            _ = NotificationServiceProcessor.advancePanicGenerationLocked(
-                in: store,
-                lockFileFD: lockFD ?? -1
-            )
-            if isDefaultContainer {
-                deletePrivateKeyFromSharedKeychain()
-            }
-            if let store {
-                for key in clearedStoreKeys {
-                    store.removeObject(forKey: key)
+        let shouldSetEphemeralAfterClear = preserveEphemeralPrivacyMode
+            ?? (isDefaultContainer && !PrivacyModeSettings.shouldPersistPrivateHistory())
+        let work: @Sendable () -> Void = {
+            let store = storeBox.defaults
+            // Panic wipe must remain fail-safe even if the lock file cannot be opened
+            // or locked, or another process holds it past `lockWaitLimit`: still
+            // advance UserDefaults panic generation and wipe state.
+            NotificationServiceProcessor.withSharedStateLockAllowingFailure(
+                defaults: store,
+                lockFileURL: resolvedLockURL,
+                maxWait: lockWaitLimit
+            ) { lockFD in
+                _ = store?.synchronize()
+                // Generation first, removal second: an extension commit that is in
+                // flight re-reads the generation after its own writes.
+                _ = NotificationServiceProcessor.advancePanicGenerationLocked(
+                    in: store,
+                    lockFileFD: lockFD ?? -1
+                )
+                if isDefaultContainer {
+                    deletePrivateKeyFromSharedKeychain()
                 }
-                _ = store.synchronize()
+                if let store {
+                    for key in clearedStoreKeys {
+                        store.removeObject(forKey: key)
+                    }
+                    if shouldSetEphemeralAfterClear {
+                        SharedContentStore(defaults: store).setEphemeralPrivacyMode(true)
+                    }
+                    _ = store.synchronize()
+                }
             }
+        }
+        if isDefaultContainer {
+            runProtectedOnBridgeQueue(synchronous: true, work)
+        } else {
+            work()
         }
     }
 
@@ -642,6 +815,12 @@ enum PushNotificationExtensionBridge {
     ) -> Bool {
         let candidates = Set(eventIDs.filter { !$0.isEmpty })
         guard !candidates.isEmpty else { return false }
+        let isDefaultContainer = defaults == nil
+        if isDefaultContainer {
+            // Skip cross-process `flock()` + `CFPreferencesSynchronize()` when
+            // push wakeups are disabled (or Stealth Mode is active).
+            guard PushWakeupSettings.isEnabled() else { return false }
+        }
         let store = defaults ?? sharedDefaults
         guard let store else { return false }
         let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
@@ -677,21 +856,68 @@ enum PushNotificationExtensionBridge {
         let isDefaultContainer = defaults == nil
         if isDefaultContainer {
             guard PushWakeupSettings.isEnabled() else { return }
+            guard let resolvedStore = sharedDefaults else { return }
+            let storeBox = SendableDefaultsBox(defaults: resolvedStore)
+            let resolvedLockURL = resolvedLockFileURL(for: nil, explicitLockFileURL: lockFileURL)
+            let scheduleInfo: (shouldSchedule: Bool, generation: UInt64) = pendingSeenState.withLock { state in
+                for id in nonEmpty where state.idSet.insert(id).inserted {
+                    state.ids.append(id)
+                }
+                if state.ids.count > maxSeenEventIDs {
+                    let overflow = state.ids.count - maxSeenEventIDs
+                    let dropped = state.ids.prefix(overflow)
+                    state.ids.removeFirst(overflow)
+                    for id in dropped {
+                        state.idSet.remove(id)
+                    }
+                }
+                guard !state.flushScheduled else {
+                    return (false, state.generation)
+                }
+                state.flushScheduled = true
+                return (true, state.generation)
+            }
+            guard scheduleInfo.shouldSchedule else { return }
+            let expectedGeneration = scheduleInfo.generation
+            bridgeQueue.asyncAfter(deadline: .now() + .milliseconds(150)) {
+                let batch: [String] = pendingSeenState.withLock { state in
+                    state.flushScheduled = false
+                    guard state.generation == expectedGeneration else { return [] }
+                    let drained = state.ids
+                    state.ids.removeAll(keepingCapacity: true)
+                    state.idSet.removeAll(keepingCapacity: true)
+                    return drained
+                }
+                guard !batch.isEmpty,
+                      PushWakeupSettings.isEnabled(),
+                      let store = storeBox.defaults else { return }
+                Self.writeSeenEventIDsLocked(batch, to: store, lockFileURL: resolvedLockURL, checkPushEnabled: true)
+            }
+            return
         }
-        let store = defaults ?? sharedDefaults
-        guard let store else { return }
+        guard let resolvedStore = defaults else { return }
         let resolvedLockURL = resolvedLockFileURL(for: defaults, explicitLockFileURL: lockFileURL)
+        writeSeenEventIDsLocked(nonEmpty, to: resolvedStore, lockFileURL: resolvedLockURL, checkPushEnabled: false)
+    }
+
+    private static func writeSeenEventIDsLocked(
+        _ batch: [String],
+        to store: UserDefaults,
+        lockFileURL: URL?,
+        checkPushEnabled: Bool
+    ) {
         _ = NotificationServiceProcessor.withSharedStateLock(
             defaults: store,
-            lockFileURL: resolvedLockURL
+            lockFileURL: lockFileURL
         ) { _ in
-            if isDefaultContainer {
+            if checkPushEnabled {
                 guard PushWakeupSettings.isEnabled() else { return }
             }
             _ = store.synchronize()
             var seen = store.stringArray(forKey: seenEventIDsKey) ?? []
+            var seenSet = Set(seen)
             var mutated = false
-            for id in nonEmpty where !seen.contains(id) {
+            for id in batch where seenSet.insert(id).inserted {
                 seen.append(id)
                 mutated = true
             }
