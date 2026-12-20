@@ -227,7 +227,7 @@ final class ChatMessageFormatter {
                         allMatches.append((match.range, "url"))
                     }
                     for match in cashuMatches where !overlapsMention(match.range(at: 0)) {
-                        allMatches.append((match.range(at: 0), "cashu"))
+                        allMatches.append((MessageFormattingEngine.cashuTokenRange(of: match, in: nsContent), "cashu"))
                     }
                     for match in lightningMatches where !overlapsMention(match.range(at: 0)) {
                         allMatches.append((match.range(at: 0), "lightning"))
@@ -556,7 +556,7 @@ final class ChatMessageFormatter {
                     allMatches.append((match.range, "url"))
                 }
                 for match in cashuMatches where !overlapsMention(match.range(at: 0)) {
-                    allMatches.append((match.range(at: 0), "cashu"))
+                    allMatches.append((MessageFormattingEngine.cashuTokenRange(of: match, in: nsContent), "cashu"))
                 }
                 for match in lightningMatches where !overlapsMention(match.range(at: 0)) {
                     allMatches.append((match.range(at: 0), "lightning"))

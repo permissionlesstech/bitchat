@@ -84,7 +84,7 @@ extension String {
         let range = NSRange(location: 0, length: ns.length)
         var found: [String] = []
         for m in regex.matches(in: self, range: range) where m.numberOfRanges > 0 {
-            let token = ns.substring(with: m.range(at: 0))
+            let token = ns.substring(with: MessageFormattingEngine.cashuTokenRange(of: m, in: ns))
             // Dedup: repeated tokens are one bearer instrument (and duplicate
             // ForEach IDs) — one chip is enough.
             if !found.contains(token) {

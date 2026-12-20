@@ -58,6 +58,24 @@ enum MessageFormattingEngine {
         return URL(string: "https://" + matchText)
     }
 
+    /// The part of a `Patterns.cashu` match that is the token. `-` is both a
+    /// base64url character and punctuation, so the pattern also takes dashes
+    /// typed after a token. If the match decodes only without its trailing
+    /// dashes, they are not part of the token. This tries two forms only, to
+    /// bound the work on a long run of dashes.
+    static func cashuTokenRange(of match: NSTextCheckingResult, in content: NSString) -> NSRange {
+        let range = match.range(at: 0)
+        let matched = content.substring(with: range)
+        guard matched.hasSuffix("-") else { return range }
+        let dashCount = matched.utf8.reversed().prefix { $0 == UInt8(ascii: "-") }.count
+        let withoutDashes = String(matched.dropLast(dashCount))
+        guard CashuTokenDecoder.decode(matched)?.amount == nil,
+              CashuTokenDecoder.decode(withoutDashes)?.amount != nil else {
+            return range
+        }
+        return NSRange(location: range.location, length: range.length - dashCount)
+    }
+
     struct ContentHints {
         var hasMentions = false
         var hasHashtags = false
