@@ -53,6 +53,28 @@ extension BLEService {
         sendNoisePayload(NoisePayload(type: .wifiBulkAccept, data: payload).encode(), to: peerID)
     }
 
+    func cancelPendingTriBandPayloads(for peerID: PeerID) {
+        let shortPeer = peerID.toShort()
+        messageQueue.async { [weak self] in
+            self?.pendingNoiseSessionQueues.removeTriBandPayloads(for: shortPeer)
+        }
+    }
+
+    func isMeshPeerBlocked(_ peerID: PeerID) -> Bool {
+        let shortPeer = peerID.toShort()
+        if let staticKey = noiseService.getPeerPublicKeyData(shortPeer)
+            ?? peerRegistry.read({ $0.info(for: shortPeer)?.noisePublicKey }),
+           identityManager.isBlocked(fingerprint: staticKey.sha256Fingerprint()) {
+            return true
+        }
+        if let fingerprint = peerRegistry.fingerprint(for: shortPeer),
+           identityManager.isBlocked(fingerprint: fingerprint) {
+            return true
+        }
+        return identityManager.getCryptoIdentitiesByPeerIDPrefix(shortPeer)
+            .contains { identityManager.isBlocked(fingerprint: $0.fingerprint) }
+    }
+
     // MARK: - Band 2: P2P Wi-Fi Verified Private Media Delivery
 
     func deliverExternalPrivateFile(
@@ -84,6 +106,22 @@ extension BLEService {
     func injectExternalMeshPacket(_ packet: BitchatPacket) {
         guard !isPanicSuspended else { return }
         let senderPeer = PeerID(hexData: packet.senderID)
+        // Enforce core ingress invariants on LoRa-bridged packets:
+        // reject self-loopback, unsolicited sync-response (isRSR) flags,
+        // and excessive future timestamp skew.
+        guard senderPeer != myPeerID else {
+            SecureLogger.debug("LoRa: dropped self-loopback packet", category: .ble)
+            return
+        }
+        guard !packet.isRSR else {
+            SecureLogger.warning("LoRa: dropped unsolicited isRSR packet from \(senderPeer.id.prefix(8))…", category: .security)
+            return
+        }
+        let nowMs = UInt64(max(0, Date().timeIntervalSince1970 * 1000))
+        if packet.timestamp > nowMs, packet.timestamp - nowMs > TransportConfig.bleMaxTimestampSkewMs {
+            SecureLogger.warning("LoRa: dropped packet with excessive future timestamp skew from \(senderPeer.id.prefix(8))…", category: .security)
+            return
+        }
         handleReceivedPacket(packet, from: senderPeer)
     }
 

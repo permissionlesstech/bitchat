@@ -296,6 +296,63 @@ struct BLEPeerRegistryTests {
         #expect(registry.advertisedBridgeGeohash(now: later) == "u4pruz")
     }
 
+    @Test
+    func disconnectTransitionTimestampsAndCompletedEmptyIntervals() {
+        var registry = BLEPeerRegistry()
+        let peerA = PeerID(str: "0011223344556677")
+        let peerB = PeerID(str: "8899aabbccddeeff")
+        let t0 = Date(timeIntervalSince1970: 10_000)
+
+        #expect(registry.lastAllPeersDisconnectedAt == nil)
+        #expect(registry.lastCompletedEmptyInterval == nil)
+
+        // First peer connects: 0 -> 1 has no prior disconnect.
+        registry.upsert(BLEPeerInfo(
+            peerID: peerA,
+            nickname: "alice",
+            isConnected: true,
+            noisePublicKey: nil,
+            signingPublicKey: nil,
+            isVerifiedNickname: true,
+            lastSeen: t0
+        ))
+        #expect(registry.lastAllPeersDisconnectedAt == nil)
+        #expect(registry.lastCompletedEmptyInterval == nil)
+
+        // Last peer disconnects: 1 -> 0 stamps lastAllPeersDisconnectedAt.
+        let t1 = t0.addingTimeInterval(30)
+        registry.markDisconnected(peerA, now: t1)
+        #expect(registry.lastAllPeersDisconnectedAt == t1)
+        #expect(registry.lastCompletedEmptyInterval == nil)
+
+        // Peer reconnects 2 hours later: 0 -> 1 records completed empty interval
+        // and clears lastAllPeersDisconnectedAt.
+        let t2 = t1.addingTimeInterval(7_200)
+        _ = registry.markConnected(peerA, now: t2)
+        #expect(registry.lastAllPeersDisconnectedAt == nil)
+        #expect(registry.lastCompletedEmptyInterval == MeshEmptyInterval(disconnectedAt: t1, reconnectedAt: t2))
+        #expect(registry.lastCompletedEmptyInterval?.duration == 7_200)
+
+        // Second peer joining while already connected (1 -> 2) does not alter interval.
+        let t3 = t2.addingTimeInterval(15)
+        registry.upsert(BLEPeerInfo(
+            peerID: peerB,
+            nickname: "bob",
+            isConnected: true,
+            noisePublicKey: nil,
+            signingPublicKey: nil,
+            isVerifiedNickname: true,
+            lastSeen: t3
+        ))
+        #expect(registry.lastCompletedEmptyInterval == MeshEmptyInterval(disconnectedAt: t1, reconnectedAt: t2))
+
+        // Panic removeAll clears completed interval and stamps disconnect time.
+        let t4 = t3.addingTimeInterval(10)
+        registry.removeAll(now: t4)
+        #expect(registry.lastCompletedEmptyInterval == nil)
+        #expect(registry.lastAllPeersDisconnectedAt == t4)
+    }
+
     @Test("bindAuthenticatedSigningPublicKey overwrites spoofed pre-handshake TOFU capabilities while allowing subsequent signed updates")
     func bindAuthenticatedSigningPublicKeyOverwritesSpoofedPreHandshakeCapabilities() {
         var registry = BLEPeerRegistry()

@@ -20,6 +20,13 @@ final class MeshTopologyTracker {
     // Maximum age for topology claims to be considered fresh for routing
     // Routes computed using stale topology can fail when the network has changed
     private static let routeFreshnessThreshold: TimeInterval = 60 // 60 seconds
+    static let defaultMaxTrackedNodes = 512
+
+    private let maxTrackedNodes: Int
+
+    init(maxTrackedNodes: Int = MeshTopologyTracker.defaultMaxTrackedNodes) {
+        self.maxTrackedNodes = max(1, maxTrackedNodes)
+    }
 
     func hasRemoteNodes(excluding localData: Data?) -> Bool {
         let local = sanitize(localData)
@@ -42,12 +49,36 @@ final class MeshTopologyTracker {
     }
 
     /// Update the topology with a node's self-reported neighbor list
-    func updateNeighbors(for sourceData: Data?, neighbors: [Data], at now: Date = Date()) {
+    func updateNeighbors(
+        for sourceData: Data?,
+        neighbors: [Data],
+        isLocal: Bool = false,
+        at now: Date = Date()
+    ) {
         guard let source = sanitize(sourceData) else { return }
         // Sanitize neighbors and exclude self-loops
         let validNeighbors = Set(neighbors.compactMap { sanitize($0) }).subtracting([source])
 
         queue.sync(flags: .barrier) {
+            if self.claims[source] == nil, self.claims.count >= self.maxTrackedNodes {
+                self.pruneLocked(before: now.addingTimeInterval(-Self.routeFreshnessThreshold))
+                if self.claims.count >= self.maxTrackedNodes {
+                    // Never allow remote peer floods to lock the local root out
+                    // of the topology table; prefer evicting the oldest remote
+                    // node that is not a current direct neighbor.
+                    guard isLocal,
+                          let victim = self.claims.keys
+                              .filter({ $0 != source && !validNeighbors.contains($0) })
+                              .min(by: { (self.lastSeen[$0] ?? .distantPast) < (self.lastSeen[$1] ?? .distantPast) })
+                              ?? self.claims.keys
+                                  .filter({ $0 != source })
+                                  .min(by: { (self.lastSeen[$0] ?? .distantPast) < (self.lastSeen[$1] ?? .distantPast) }) else {
+                        return
+                    }
+                    self.claims.removeValue(forKey: victim)
+                    self.lastSeen.removeValue(forKey: victim)
+                }
+            }
             self.claims[source] = validNeighbors
             self.lastSeen[source] = now
         }
@@ -58,6 +89,22 @@ final class MeshTopologyTracker {
     func recordObservedVersion(_ version: UInt8, for peerData: Data?, at now: Date = Date()) {
         guard version > 1, let peer = sanitize(peerData) else { return }
         queue.sync(flags: .barrier) {
+            if self.observedVersions[peer] == nil,
+               self.observedVersions.count >= self.maxTrackedNodes {
+                self.pruneLocked(before: now.addingTimeInterval(-Self.routeFreshnessThreshold))
+                if self.observedVersions.count >= self.maxTrackedNodes {
+                    // Prefer evicting an oldest unclaimed version-only entry
+                    // when a claimed peer needs a slot; never evict fresh
+                    // claimed peers.
+                    guard self.claims[peer] != nil,
+                          let victim = self.observedVersions
+                              .filter({ self.claims[$0.key] == nil })
+                              .min(by: { $0.value.seenAt < $1.value.seenAt })?.key else {
+                        return
+                    }
+                    self.observedVersions.removeValue(forKey: victim)
+                }
+            }
             let current = self.observedVersions[peer]?.version ?? 1
             self.observedVersions[peer] = (version: max(version, current), seenAt: now)
         }
@@ -96,13 +143,17 @@ final class MeshTopologyTracker {
     func prune(olderThan age: TimeInterval, now: Date = Date()) {
         let deadline = now.addingTimeInterval(-age)
         queue.sync(flags: .barrier) {
-            let stale = self.lastSeen.filter { $0.value < deadline }
-            for (peer, _) in stale {
-                self.claims.removeValue(forKey: peer)
-                self.lastSeen.removeValue(forKey: peer)
-            }
-            self.observedVersions = self.observedVersions.filter { $0.value.seenAt >= deadline }
+            self.pruneLocked(before: deadline)
         }
+    }
+
+    private func pruneLocked(before deadline: Date) {
+        let stale = lastSeen.filter { $0.value < deadline }
+        for (peer, _) in stale {
+            claims.removeValue(forKey: peer)
+            lastSeen.removeValue(forKey: peer)
+        }
+        observedVersions = observedVersions.filter { $0.value.seenAt >= deadline }
     }
 
     /// BFS over confirmed, fresh edges. When `requiringVersion` is set, every

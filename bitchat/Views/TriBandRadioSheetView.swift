@@ -6,7 +6,7 @@
 // off-grid radio layers:
 // - Core BLE Mesh (~30–100 m control plane & cross-platform interop)
 // - Band 1: Ultra Wideband (`NearbyInteraction`) centimeter precision
-// - Band 2: P2P Wi-Fi (`WiFiAware` / AWDL) high-speed AEAD local media burst
+// - Band 2: P2P Wi-Fi (AWDL / Bonjour) high-speed AEAD local media burst
 // - Band 3: BLE-attached LoRa bridge (Meshtastic / RNode KISS, 10–40 km)
 //
 // This is free and unencumbered software released into the public domain.
@@ -68,6 +68,7 @@ struct TriBandRadioSheetView: View {
         }
         .themedSheetBackground()
         .foregroundColor(palette.primary)
+        .privacySensitiveSurface()
         .onAppear {
             lora.refreshAirtimeWindow()
         }
@@ -404,9 +405,19 @@ struct TriBandRadioSheetView: View {
                         EmptyView()
                     }
                     .labelsHidden()
+                    .disabled(isStealthMode)
                 }
 
-                if lora.isEnabled {
+                if isStealthMode {
+                    Text(String(
+                        localized: "tri_band.lora.stealth_disabled",
+                        defaultValue: "Disabled automatically in Stealth Mode to suppress sub-GHz relay traffic and external BLE radio links.",
+                        comment: "Notice explaining that the LoRa bridge is automatically disabled in Stealth Mode"
+                    ))
+                        .bitchatFont(size: 11)
+                        .foregroundColor(palette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if lora.isEnabled {
                     // Preset selector
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {

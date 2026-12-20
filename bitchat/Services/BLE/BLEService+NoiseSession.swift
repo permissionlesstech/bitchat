@@ -128,8 +128,9 @@ extension BLEService {
                 }
                 let peerID = request.peerID
                 guard self.isPeerReachable(peerID) else {
-                    self.noteNoiseSessionCleared(for: peerID)
                     service.cancelHandshakeRecovery(request)
+                    service.clearSession(for: peerID)
+                    self.noteNoiseSessionCleared(for: peerID)
                     return
                 }
 
@@ -509,6 +510,15 @@ extension BLEService {
         )
     }
 
+    func discardPendingNostrRouteExchanges() {
+        onEngine { pendingNoiseSessionQueues.discardNostrRouteExchanges() }
+    }
+
+    func canSendTypedNoisePayload(_ payload: Data) -> Bool {
+        payload.first != NoisePayloadType.nostrRouteExchange.rawValue
+            || PrivacyModeSettings.currentMode() != .stealth
+    }
+
     func sendOrQueueNoisePayload(
         _ typedPayload: Data,
         to peerID: PeerID,
@@ -528,10 +538,16 @@ extension BLEService {
             }
             return
         }
+        // Check the live mode on the engine, after the caller's async hop.
+        guard canSendTypedNoisePayload(typedPayload) else { return }
         // Sessions and pending Noise queues are keyed by the short 16-hex
         // routing ID; callers (e.g. couriered DMs, offline-favorite threads)
         // may pass the full 64-hex noise key.
         let peerID = peerID.toShort()
+        if NoisePayloadType.isTriBandControl(rawValue: typedPayload.first),
+           isMeshPeerBlocked(peerID) {
+            return
+        }
         guard noiseService.hasEstablishedSession(with: peerID) else {
             enqueuePendingTypedPayload(typedPayload, for: peerID)
             SecureLogger.debug("📥 Queued \(logLabel) for \(peerID.id.prefix(8))… pending handshake", category: .noise)
