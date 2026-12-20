@@ -138,4 +138,52 @@ struct GeohashChatActivityTrackerTests {
         #expect(tracker._trackedGeohashCountForTesting == 1)
         #expect(tracker.messageCount(for: "9q8yy") == 1)
     }
+
+    @Test
+    func emptyStatePreviewSnippetFormatsWireControlsMediaRepliesMultilineAndCashu() throws {
+        // Reaction control syntax formats cleanly instead of leaking raw `[react:…]`.
+        #expect(MeshEmptyStateView.formattedPreviewSnippet(for: "[react:7831339C:🔥]") == "Reacted 🔥")
+
+        // Quoted replies unwrap to their body and collapse interior line breaks.
+        #expect(
+            MeshEmptyStateView.formattedPreviewSnippet(for: "> @alice: earlier line\nmeet at\nthe fountain")
+                == "meet at the fountain"
+        )
+
+        // Encrypted remote media markers and local attachment prefixes show human media labels.
+        let plaintext = Data("jpeg-bytes".utf8)
+        let sealed = try EncryptedRemoteMedia.seal(plaintext: plaintext)
+        let remoteImageMarker = try EncryptedRemoteMedia.encodeMarker(
+            EncryptedRemoteMediaDescriptor(
+                v: 1,
+                u: "https://blossom.example/\(sealed.cipherSha256Hex)",
+                k: Base64URLCoding.encode(sealed.keyData),
+                h: sealed.cipherSha256Hex,
+                p: sealed.plainSha256Hex,
+                m: "image/jpeg",
+                n: "photo.jpg",
+                s: plaintext.count
+            )
+        )
+        #expect(
+            MeshEmptyStateView.formattedPreviewSnippet(for: remoteImageMarker)
+                == MessageInteractionCodec.formattedPreview(for: remoteImageMarker)
+        )
+        #expect(!MeshEmptyStateView.formattedPreviewSnippet(for: remoteImageMarker).contains("bitchat-media"))
+        #expect(
+            MeshEmptyStateView.formattedPreviewSnippet(for: "[voice] 11111111-2222-3333-4444-555555555555.m4a")
+                == MessageInteractionCodec.formattedPreview(for: "[voice] 11111111-2222-3333-4444-555555555555.m4a")
+        )
+
+        // Cashu bearer tokens are redacted before surfacing on the Nearby screen.
+        let cashuPayload = "cashuAeyJ0b2tlbiI6W3sibWludCI6Imh0dHBzOi8vbWludC5leGFtcGxlIiwicHJvb2ZzIjpbXX1dfQ"
+        #expect(MeshEmptyStateView.formattedPreviewSnippet(for: cashuPayload) == "Cashu ecash")
+
+        // Long formatted prose still truncates at `uiGeoNotifySnippetMaxLen` with an ellipsis.
+        let longReply = "> @alice: hi\n" + String(repeating: "x", count: TransportConfig.uiGeoNotifySnippetMaxLen + 15)
+        #expect(
+            MeshEmptyStateView.formattedPreviewSnippet(for: longReply)
+                == String(repeating: "x", count: TransportConfig.uiGeoNotifySnippetMaxLen) + "…"
+        )
+    }
 }

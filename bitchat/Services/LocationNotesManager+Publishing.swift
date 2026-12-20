@@ -268,6 +268,7 @@ extension LocationNotesManager {
             if let rootID = note.rootEventID {
                 var thread = repliesByRootID[rootID] ?? []
                 thread.removeAll { $0.id == note.id }
+                liveNoteIDs.remove(note.id)
                 if thread.isEmpty {
                     repliesByRootID.removeValue(forKey: rootID)
                 } else {
@@ -275,6 +276,8 @@ extension LocationNotesManager {
                 }
             } else {
                 notes.removeAll { $0.id == note.id }
+                liveRootNoteIDs.remove(note.id)
+                liveNoteIDs.remove(note.id)
             }
             return true
         } catch {
@@ -292,11 +295,17 @@ extension LocationNotesManager {
             for evictedNote in notes.suffix(removed) {
                 let id = evictedNote.id.lowercased()
                 evictedTargetIDs.insert(id)
+                liveRootNoteIDs.remove(evictedNote.id)
+                liveNoteIDs.remove(evictedNote.id)
                 if let thread = repliesByRootID.removeValue(forKey: id) {
                     for reply in thread {
                         evictedTargetIDs.insert(reply.id.lowercased())
+                        liveNoteIDs.remove(reply.id)
                     }
                 }
+            }
+            if repliesByRootID.count < Self.maxTrackedReplyThreads {
+                nextReplyOrphanSweepAt = Self.maxTrackedReplyThreads
             }
             notes = Array(notes.prefix(maxNotesInMemory))
             pruneReactionState(forEvictedTargetIDs: evictedTargetIDs)
@@ -311,10 +320,17 @@ extension LocationNotesManager {
             reactionEmojiOrderByTarget.removeValue(forKey: targetID)
             reactionsByNoteID.removeValue(forKey: targetID)
         }
-        reactionMetaByEventID = reactionMetaByEventID.filter { !evictedTargetIDs.contains($0.value.targetID) }
-        ownReactionEventIDs = ownReactionEventIDs.filter { key, _ in
-            guard let sep = key.firstIndex(of: "\u{0}") else { return true }
-            return !evictedTargetIDs.contains(String(key[..<sep]))
+        if reactionActorsByTarget.count < Self.maxTrackedReactionTargets {
+            nextReactionOrphanSweepAt = Self.maxTrackedReactionTargets
+        }
+        if !reactionMetaByEventID.isEmpty {
+            reactionMetaByEventID = reactionMetaByEventID.filter { !evictedTargetIDs.contains($0.value.targetID) }
+        }
+        if !ownReactionEventIDs.isEmpty {
+            ownReactionEventIDs = ownReactionEventIDs.filter { key, _ in
+                guard let sep = key.firstIndex(of: "\u{0}") else { return true }
+                return !evictedTargetIDs.contains(String(key[..<sep]))
+            }
         }
     }
 }
