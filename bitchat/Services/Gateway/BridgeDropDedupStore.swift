@@ -58,6 +58,11 @@ struct ExpiringIDSet {
 /// device freeze. Persisting both sides caps this at one drop per
 /// recipient/message pair per 24h regardless of relaunch count.
 ///
+/// `Policy` decides what may stay on disk. With local history off the bridge
+/// still runs, so the handled event IDs stay: without them every relaunch
+/// opens our own old drops again and hands old drops to mesh peers again. The
+/// sent-drop keys do not stay: the outbox that re-deposits is RAM-only then.
+///
 /// Contents are opaque hashes and relay event IDs — no plaintext or peer
 /// identities — so until-first-unlock protection matches
 /// `NostrProcessedEventStore`, and the file must load during a
@@ -67,6 +72,31 @@ final class BridgeDropDedupStore: @unchecked Sendable {
     struct Snapshot: Codable {
         var publishedDropKeys: [String: Date]
         var seenDropEventIDs: [String: Date]
+    }
+
+    enum Policy {
+        /// Stealth Mode: the bridge is off and nothing stays on disk.
+        case nothing
+        /// Everyday Mode with local history off.
+        case handledDropsOnly
+        /// Everyday Mode with local history on.
+        case everything
+
+        static func current(in defaults: UserDefaults) -> Policy {
+            if PrivacyModeSettings.currentMode(in: defaults) == .stealth { return .nothing }
+            return PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) ? .everything : .handledDropsOnly
+        }
+
+        func filter(_ snapshot: Snapshot) -> Snapshot {
+            switch self {
+            case .nothing:
+                return Snapshot(publishedDropKeys: [:], seenDropEventIDs: [:])
+            case .handledDropsOnly:
+                return Snapshot(publishedDropKeys: [:], seenDropEventIDs: snapshot.seenDropEventIDs)
+            case .everything:
+                return snapshot
+            }
+        }
     }
 
     private final class PersistenceGate: @unchecked Sendable {
@@ -79,9 +109,9 @@ final class BridgeDropDedupStore: @unchecked Sendable {
             self.defaults = defaults
         }
 
-        var canPersist: Bool {
-            PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
-        }
+        var policy: Policy { Policy.current(in: defaults) }
+
+        var canPersist: Bool { policy != .nothing }
 
         @discardableResult
         func bump() -> UInt64 {
@@ -171,7 +201,7 @@ final class BridgeDropDedupStore: @unchecked Sendable {
             return empty
         }
         AppSupportFileStore.drainPendingWrites()
-        return persistenceGate.withFileLock {
+        let stored: Snapshot = persistenceGate.withFileLock {
             guard persistenceGate.canPersist else {
                 persistenceGate.bump()
                 try? FileManager.default.removeItem(at: fileURL)
@@ -184,16 +214,24 @@ final class BridgeDropDedupStore: @unchecked Sendable {
             }
             return decoded
         }
+        let allowed = persistenceGate.policy.filter(stored)
+        if allowed.publishedDropKeys.count != stored.publishedDropKeys.count {
+            // The file is from a launch with local history on.
+            save(allowed, synchronous: true)
+        }
+        return allowed
     }
 
+    /// Writes the part of `snapshot` that the current `Policy` allows.
     func save(_ snapshot: Snapshot, synchronous: Bool = false) {
         guard let fileURL = fileStore.fileURL else { return }
         guard persistenceGate.canPersist else {
             scrub()
             return
         }
-        let isEmpty = snapshot.publishedDropKeys.isEmpty && snapshot.seenDropEventIDs.isEmpty
         let gate = persistenceGate
+        let allowed = gate.policy.filter(snapshot)
+        let isEmpty = allowed.publishedDropKeys.isEmpty && allowed.seenDropEventIDs.isEmpty
         let expectedGeneration = gate.bump()
         let store = fileStore
         if isEmpty {
@@ -211,7 +249,8 @@ final class BridgeDropDedupStore: @unchecked Sendable {
         AppSupportFileStore.performOffMain {
             guard gate.canWrite(generation: expectedGeneration) else { return }
             do {
-                let encoded = try JSONEncoder().encode(snapshot)
+                // Filter again: the mode can change while this write waits.
+                let encoded = try JSONEncoder().encode(gate.policy.filter(allowed))
                 try gate.withFileLock {
                     guard gate.canWrite(generation: expectedGeneration) else { return }
                     try store.writeRaw(encoded)

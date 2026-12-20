@@ -42,6 +42,7 @@ bitchat is designed for private, account-free communication. This policy describ
 5. **Queued and carried private messages**
    - An outgoing private message that has not been acknowledged may remain for up to 24 hours in a bounded, encrypted outbox sealed with ChaCha20-Poly1305 using a keychain key. For private groups, the queued relay-delivery outbox stays in RAM only whenever Stealth Mode is active or local history is turned off, removing any saved group outbox file and deleting its previously saved keychain key (retrying automatically when protected data becomes available or on a later store write if keychain deletion is temporarily unavailable).
    - A device acting as a courier may store a bounded opaque end-to-end encrypted envelope for another user for up to 24 hours. The courier cannot read its message content.
+   - When the mesh bridge is on, the app stores the relay event IDs of the courier drops it already handled, each for up to 24 hours, so a relaunch does not open or deliver the same drops again. With local history on, it also stores hashes that identify the drops you sent. Turning local history off deletes these hashes but keeps the event IDs. Stealth Mode turns the bridge off and deletes the whole record.
    - A panic wipe deletes all outbox and courier stores.
 
 6. **Recent public mesh messages and notices**
@@ -193,6 +194,7 @@ No cryptographic system can protect content after a recipient reads, copies, scr
 - **Notification extension handoffs (App Group, opt-in):** ChaCha20-Poly1305 encrypted; retained until opened/consumed, 24 hours, local history disabled, push disabled, Stealth Mode, or panic wipe.
 - **Queued outgoing private messages:** until acknowledged, dropped by bounded policy, or 24 hours, whichever comes first (for queued group relay deliveries, RAM-only in Stealth Mode or when local history is off, with any saved file removed and its keychain key scrubbed—or retried once the keychain becomes available).
 - **Opaque courier envelopes:** until handed off, evicted by bounded policy, or 24 hours, whichever comes first.
+- **Record of handled and sent bridge drops (event IDs and hashes):** each entry is ignored after 24 hours and removed when the app next records a drop; removed at once by Stealth Mode or panic wipe (hashes of sent drops also when local history is off).
 - **Recent public mesh gossip:** up to 6 hours.
 - **Public board posts and tombstones:** until expiry, at most seven days.
 - **Media:** seven days, or sooner by quota eviction, panic wipe, or app removal.

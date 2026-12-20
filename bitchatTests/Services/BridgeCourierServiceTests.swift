@@ -629,6 +629,42 @@ struct BridgeCourierServiceTests {
         #expect(relaunched.openedEnvelopes.isEmpty)
     }
 
+    @Test func handledDropsStayHandledAfterRelaunchWithHistoryOff() throws {
+        // The bridge stays on in Everyday Mode with local history off, and
+        // relays send the 24h backlog again on every launch. A relaunch must
+        // not open our own old drops again or hand old drops to mesh peers.
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bridge-dedup-\(UUID().uuidString).json")
+        let (defaults, suiteName, notificationCenter) = Self.makeIsolatedDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+        PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: notificationCenter)
+        let peer = (peerID: PeerID(str: "aabbccdd00112233"), noiseKey: Fixture.randomKey())
+
+        let fixture = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        let myKey = try #require(fixture.myKey)
+        fixture.localPeers = [peer]
+        fixture.service.refresh()
+        let ownDrop = try makeDropEvent(for: makeEnvelope(recipientKey: myKey))
+        let peerDrop = try makeDropEvent(for: makeEnvelope(recipientKey: peer.noiseKey))
+        fixture.service.handleDropEvent(ownDrop)
+        fixture.service.handleDropEvent(peerDrop)
+        #expect(fixture.openedEnvelopes.count == 1)
+        #expect(fixture.delivered.count == 1)
+        fixture.service.flushDedupSnapshot()
+
+        let relaunched = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
+        relaunched.myKey = myKey
+        relaunched.localPeers = [peer]
+        relaunched.service.refresh()
+        relaunched.service.handleDropEvent(ownDrop)
+        relaunched.service.handleDropEvent(peerDrop)
+        #expect(relaunched.openedEnvelopes.isEmpty)
+        #expect(relaunched.delivered.isEmpty)
+    }
+
     @Test func offlineQueuedDropStaysRedepositableAfterRelaunch() throws {
         // A deposit made while relays are down only joins the in-memory
         // pending queue. Its dedup key must NOT be durable yet: if the app is
@@ -984,7 +1020,12 @@ struct BridgeCourierServiceTests {
         #endif
     }
 
-    @Test func ramOnlyAndStealthColdLaunchIgnoreAndScrubStaleFileAndSuppressFlushes() throws {
+    /// Reads the file itself, not through the store, which filters on load.
+    private func snapshotOnDisk(_ fileURL: URL) throws -> BridgeDropDedupStore.Snapshot {
+        try JSONDecoder().decode(BridgeDropDedupStore.Snapshot.self, from: Data(contentsOf: fileURL))
+    }
+
+    @Test func historyOffColdLaunchKeepsOnlyHandledDropsAndStealthColdLaunchScrubs() throws {
         let fileURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("bridge-dedup-cold-launch-\(UUID().uuidString).json")
         let (defaults, suiteName, notificationCenter) = Self.makeIsolatedDefaults()
@@ -1006,30 +1047,31 @@ struct BridgeCourierServiceTests {
         everyday.service.flushDedupSnapshot()
         #expect(FileManager.default.fileExists(atPath: fileURL.path))
 
-        // RAM-only Everyday launch: scrubs stale file, ignores stale entries, keeps new drops in RAM only.
+        // Everyday launch with history off: removes the sent-drop keys from the
+        // file at once and keeps the handled event IDs.
         PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: NotificationCenter())
         let ramOnly = Fixture(fileURL: fileURL, defaults: defaults, notificationCenter: notificationCenter)
         ramOnly.myKey = myKey
         ramOnly.sealResult = makeEnvelope(recipientKey: recipientKey)
         ramOnly.service.refresh()
-        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+        #expect(try snapshotOnDisk(fileURL).publishedDropKeys.isEmpty)
+        #expect(try Set(snapshotOnDisk(fileURL).seenDropEventIDs.keys) == [staleEvent.id])
 
-        // Because stale disk was ignored, the message/event are fresh in this RAM-only session
-        // and dedup in memory without touching disk.
+        // The sent-drop key is gone, so the message publishes once more and
+        // then dedups in memory.
         ramOnly.service.depositDrop(content: "ram-only", messageID: staleMessageID, recipientNoiseKey: recipientKey)
         ramOnly.service.depositDrop(content: "ram-only-dup", messageID: staleMessageID, recipientNoiseKey: recipientKey)
         #expect(ramOnly.publishedEvents.count == 1)
 
         ramOnly.service.handleDropEvent(staleEvent)
-        ramOnly.service.handleDropEvent(staleEvent)
-        #expect(ramOnly.openedEnvelopes.count == 1)
+        #expect(ramOnly.openedEnvelopes.isEmpty)
 
-        ramOnly.service.flushDedupSnapshot()
         for name in lifecycleFlushNotifications {
             notificationCenter.post(name: name, object: nil)
         }
         AppSupportFileStore.drainPendingWrites()
-        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+        #expect(try snapshotOnDisk(fileURL).publishedDropKeys.isEmpty)
+        #expect(try Set(snapshotOnDisk(fileURL).seenDropEventIDs.keys) == [staleEvent.id])
 
         // Re-seed and verify Stealth cold launch also scrubs stale disk and refuses background/terminate writes.
         PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: NotificationCenter())
@@ -1072,7 +1114,8 @@ struct BridgeCourierServiceTests {
 
         fixture.service.depositDrop(content: "second", messageID: "msg-second", recipientNoiseKey: recipientKey)
 
-        // Transition Everyday -> RAM-only: immediately scrubs file and cancels pending coalesced persist.
+        // Turning history off removes the sent-drop keys at once. No drop was
+        // handled yet, so no file is left, and the pending write is canceled.
         PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: notificationCenter)
         #expect(!FileManager.default.fileExists(atPath: fileURL.path))
 
@@ -1081,7 +1124,8 @@ struct BridgeCourierServiceTests {
         AppSupportFileStore.drainPendingWrites()
         #expect(!FileManager.default.fileExists(atPath: fileURL.path))
 
-        // Active session keeps in-memory dedup working in RAM-only mode without writing to disk.
+        // The session still dedups sent drops in memory, and only the handled
+        // event ID reaches the disk.
         fixture.service.depositDrop(content: "dup-second", messageID: "msg-second", recipientNoiseKey: recipientKey)
         #expect(fixture.publishedEvents.count == 2)
         let ramEvent = try makeDropEvent(for: makeEnvelope(recipientKey: myKey))
@@ -1092,7 +1136,8 @@ struct BridgeCourierServiceTests {
             notificationCenter.post(name: name, object: nil)
         }
         AppSupportFileStore.drainPendingWrites()
-        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+        #expect(try snapshotOnDisk(fileURL).publishedDropKeys.isEmpty)
+        #expect(try Set(snapshotOnDisk(fileURL).seenDropEventIDs.keys) == [ramEvent.id])
 
         // Switch back to Everyday, publish & flush to seed disk again, then test Everyday -> Stealth.
         PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults, notificationCenter: notificationCenter)
