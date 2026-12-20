@@ -4,7 +4,7 @@ import Network
 /// Provides shared URLSessions that route traffic via Tor's SOCKS5 proxy
 /// when Tor is enforced/ready, with RFC 1929 per-context stream isolation so
 /// Nostr account DMs, per-geohash location channels, courier drops, relay
-/// directories, public vs. private DM Blossom media, Cashu mints, and Push
+/// directories, public vs. encrypted Blossom media, Cashu mints, and Push
 /// Gateway requests never share Tor circuits.
 public final class TorURLSession: @unchecked Sendable {
     public enum IsolationContext: Hashable, Sendable {
@@ -21,12 +21,13 @@ public final class TorURLSession: @unchecked Sendable {
         case directory
         /// Legacy general Blossom context kept for backward compatibility.
         /// Prefer `.blossomPublicUpload`, `.blossomPublicDownload`,
-        /// `.blossomDMUpload`, or `.blossomDMDownload` for stream separation.
+        /// `.blossomEncryptedUpload`, or `.blossomEncryptedDownload` for stream separation.
         case blossom
         case blossomPublicUpload
         case blossomPublicDownload
-        case blossomDMUpload
-        case blossomDMDownload
+        /// Encrypted media of private chats: direct messages and private groups.
+        case blossomEncryptedUpload
+        case blossomEncryptedDownload
         case cashu
         case push
 
@@ -42,8 +43,8 @@ public final class TorURLSession: @unchecked Sendable {
             .blossom,
             .blossomPublicUpload,
             .blossomPublicDownload,
-            .blossomDMUpload,
-            .blossomDMDownload,
+            .blossomEncryptedUpload,
+            .blossomEncryptedDownload,
             .cashu,
             .push
         ]
@@ -72,10 +73,10 @@ public final class TorURLSession: @unchecked Sendable {
                 return "blossom-public-upload"
             case .blossomPublicDownload:
                 return "blossom-public-download"
-            case .blossomDMUpload:
-                return "blossom-dm-upload"
-            case .blossomDMDownload:
-                return "blossom-dm-download"
+            case .blossomEncryptedUpload:
+                return "blossom-encrypted-upload"
+            case .blossomEncryptedDownload:
+                return "blossom-encrypted-download"
             case .cashu:
                 return "cashu"
             case .push:
@@ -102,8 +103,8 @@ public final class TorURLSession: @unchecked Sendable {
                  (.blossom, .blossom),
                  (.blossomPublicUpload, .blossomPublicUpload),
                  (.blossomPublicDownload, .blossomPublicDownload),
-                 (.blossomDMUpload, .blossomDMUpload),
-                 (.blossomDMDownload, .blossomDMDownload),
+                 (.blossomEncryptedUpload, .blossomEncryptedUpload),
+                 (.blossomEncryptedDownload, .blossomEncryptedDownload),
                  (.cashu, .cashu),
                  (.push, .push):
                 return true
@@ -131,8 +132,8 @@ public final class TorURLSession: @unchecked Sendable {
             case .nostrFeed: hasher.combine(9 as UInt8)
             case .blossomPublicUpload: hasher.combine(10 as UInt8)
             case .blossomPublicDownload: hasher.combine(11 as UInt8)
-            case .blossomDMUpload: hasher.combine(12 as UInt8)
-            case .blossomDMDownload: hasher.combine(13 as UInt8)
+            case .blossomEncryptedUpload: hasher.combine(12 as UInt8)
+            case .blossomEncryptedDownload: hasher.combine(13 as UInt8)
             }
         }
 

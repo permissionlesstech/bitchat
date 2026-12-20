@@ -22,8 +22,8 @@ struct TorURLSessionTests {
         #expect(TorURLSession.IsolationContext.blossom.socksUsername == "blossom")
         #expect(TorURLSession.IsolationContext.blossomPublicUpload.socksUsername == "blossom-public-upload")
         #expect(TorURLSession.IsolationContext.blossomPublicDownload.socksUsername == "blossom-public-download")
-        #expect(TorURLSession.IsolationContext.blossomDMUpload.socksUsername == "blossom-dm-upload")
-        #expect(TorURLSession.IsolationContext.blossomDMDownload.socksUsername == "blossom-dm-download")
+        #expect(TorURLSession.IsolationContext.blossomEncryptedUpload.socksUsername == "blossom-encrypted-upload")
+        #expect(TorURLSession.IsolationContext.blossomEncryptedDownload.socksUsername == "blossom-encrypted-download")
         #expect(TorURLSession.IsolationContext.nostrGeo(" 9Q8YY ") == .nostrGeo("9q8yy"))
 
         var seen: [ObjectIdentifier] = []
@@ -152,8 +152,8 @@ struct TorURLSessionTests {
         let initialBlossom = manager.session(for: .blossom)
         let initialBlossomPublicUpload = manager.session(for: .blossomPublicUpload)
         let initialBlossomPublicDownload = manager.session(for: .blossomPublicDownload)
-        let initialBlossomDMUpload = manager.session(for: .blossomDMUpload)
-        let initialBlossomDMDownload = manager.session(for: .blossomDMDownload)
+        let initialBlossomEncryptedUpload = manager.session(for: .blossomEncryptedUpload)
+        let initialBlossomEncryptedDownload = manager.session(for: .blossomEncryptedDownload)
         #expect(manager.cachedGeohashSessionCount == 1)
 
         manager.rebuild()
@@ -166,8 +166,8 @@ struct TorURLSessionTests {
         let rebuiltBlossom = manager.session(for: .blossom)
         let rebuiltBlossomPublicUpload = manager.session(for: .blossomPublicUpload)
         let rebuiltBlossomPublicDownload = manager.session(for: .blossomPublicDownload)
-        let rebuiltBlossomDMUpload = manager.session(for: .blossomDMUpload)
-        let rebuiltBlossomDMDownload = manager.session(for: .blossomDMDownload)
+        let rebuiltBlossomEncryptedUpload = manager.session(for: .blossomEncryptedUpload)
+        let rebuiltBlossomEncryptedDownload = manager.session(for: .blossomEncryptedDownload)
 
         #expect(rotatedEpoch != initialEpoch)
         #expect(rebuiltDM !== initialDM)
@@ -176,8 +176,8 @@ struct TorURLSessionTests {
         #expect(rebuiltBlossom !== initialBlossom)
         #expect(rebuiltBlossomPublicUpload !== initialBlossomPublicUpload)
         #expect(rebuiltBlossomPublicDownload !== initialBlossomPublicDownload)
-        #expect(rebuiltBlossomDMUpload !== initialBlossomDMUpload)
-        #expect(rebuiltBlossomDMDownload !== initialBlossomDMDownload)
+        #expect(rebuiltBlossomEncryptedUpload !== initialBlossomEncryptedUpload)
+        #expect(rebuiltBlossomEncryptedDownload !== initialBlossomEncryptedDownload)
     }
 
     @Test func togglingProxyModeRebuildsAndRotatesEpoch() {

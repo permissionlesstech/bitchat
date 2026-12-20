@@ -234,7 +234,7 @@ struct Phase3FeedTests {
             dependencies: .init(
                 awaitTorReady: { false },
                 isNetworkActivationAllowed: { true },
-                performRequest: { _, _ in (Data(), 200) },
+                performRequest: { _, _, _ in (Data(), 200) },
                 now: { Date() }
             )
         )
@@ -274,7 +274,7 @@ struct Phase3FeedTests {
             dependencies: .init(
                 awaitTorReady: { true },
                 isNetworkActivationAllowed: { true },
-                performRequest: { request, _ in
+                performRequest: { request, _, _ in
                     if request.httpMethod == "PUT" {
                         let hash = store.store(
                             blob: request.httpBody ?? Data(),
@@ -310,7 +310,7 @@ struct Phase3FeedTests {
             dependencies: .init(
                 awaitTorReady: { true },
                 isNetworkActivationAllowed: { true },
-                performRequest: { _, _ in (Data("tampered".utf8), 200) },
+                performRequest: { _, _, _ in (Data("tampered".utf8), 200) },
                 now: { Date() }
             )
         )

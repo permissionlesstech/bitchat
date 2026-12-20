@@ -73,7 +73,7 @@ struct BlossomEncryptedMediaServiceTests {
                 dependencies: BlossomMediaDependencies(
                     awaitTorReady: { true },
                     isNetworkActivationAllowed: { true },
-                    performRequest: { request, _ in
+                    performRequest: { request, _, _ in
                         requestCount.withLock { $0 += 1 }
                         if request.httpMethod == "PUT" {
                             #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/octet-stream")
@@ -130,7 +130,7 @@ struct BlossomEncryptedMediaServiceTests {
         let baseDeps = BlossomMediaDependencies(
             awaitTorReady: { true },
             isNetworkActivationAllowed: { true },
-            performRequest: { _, _ in (Data(), 200) },
+            performRequest: { _, _, _ in (Data(), 200) },
             now: { Date() }
         )
 
@@ -158,7 +158,7 @@ struct BlossomEncryptedMediaServiceTests {
 
         // HTTP 503 -> .uploadFailed(503)
         var failDeps = baseDeps
-        failDeps.performRequest = { _, _ in (Data(), 503) }
+        failDeps.performRequest = { _, _, _ in (Data(), 503) }
         let failService = BlossomMediaService(defaults: defaults, dependencies: failDeps)
         await #expect(throws: BlossomMediaError.uploadFailed(503)) {
             _ = try await failService.uploadEncryptedBlob(plaintext: Data("hi".utf8), mimeType: "audio/mp4", fileName: "a.m4a", senderIdentity: sender)
@@ -166,7 +166,7 @@ struct BlossomEncryptedMediaServiceTests {
 
         // Hash mismatch in server JSON -> .hashMismatch
         var hashMismatchDeps = baseDeps
-        hashMismatchDeps.performRequest = { _, _ in
+        hashMismatchDeps.performRequest = { _, _, _ in
             let resp = #"{"url":"https://cdn.example.com/blob","sha256":"\#(String(repeating: "0", count: 64))"}"#
             return (Data(resp.utf8), 200)
         }
@@ -177,7 +177,7 @@ struct BlossomEncryptedMediaServiceTests {
 
         // Non-HTTPS URL returned -> .invalidResponse
         var httpURLDeps = baseDeps
-        httpURLDeps.performRequest = { _, _ in
+        httpURLDeps.performRequest = { _, _, _ in
             (Data(#"{"url":"http://insecure.example.com/blob"}"#.utf8), 200)
         }
         let httpURLService = BlossomMediaService(defaults: defaults, dependencies: httpURLDeps)
@@ -192,7 +192,7 @@ struct BlossomEncryptedMediaServiceTests {
             dependencies: BlossomMediaDependencies(
                 awaitTorReady: { true },
                 isNetworkActivationAllowed: { true },
-                performRequest: { req, _ in
+                performRequest: { req, _, _ in
                     let svc = panicServiceRef.withLock { $0 }
                     await MainActor.run { svc?.resetForPanic() }
                     let hash = Data(SHA256.hash(data: req.httpBody ?? Data())).hexEncodedString()
@@ -239,7 +239,7 @@ struct BlossomEncryptedMediaServiceTests {
                 dependencies: BlossomMediaDependencies(
                     awaitTorReady: { true },
                     isNetworkActivationAllowed: { true },
-                    performRequest: { _, _ in (sealedPNG.ciphertext, 200) },
+                    performRequest: { _, _, _ in (sealedPNG.ciphertext, 200) },
                     now: { Date() }
                 )
             )
@@ -268,7 +268,7 @@ struct BlossomEncryptedMediaServiceTests {
                 dependencies: BlossomMediaDependencies(
                     awaitTorReady: { true },
                     isNetworkActivationAllowed: { true },
-                    performRequest: { _, _ in (sealedBogus.ciphertext, 200) },
+                    performRequest: { _, _, _ in (sealedBogus.ciphertext, 200) },
                     now: { Date() }
                 )
             )
@@ -297,7 +297,7 @@ struct BlossomEncryptedMediaServiceTests {
                 dependencies: BlossomMediaDependencies(
                     awaitTorReady: { true },
                     isNetworkActivationAllowed: { true },
-                    performRequest: { _, _ in
+                    performRequest: { _, _, _ in
                         let svc = cancelServiceRef.withLock { $0 }
                         await MainActor.run { svc?.invalidateEncryptedMediaCache(for: audioDesc) }
                         return (sealedAudio.ciphertext, 200)
@@ -326,7 +326,7 @@ struct BlossomEncryptedMediaServiceTests {
             let baseDeps = BlossomMediaDependencies(
                 awaitTorReady: { true },
                 isNetworkActivationAllowed: { true },
-                performRequest: { _, _ in (Data(), 200) },
+                performRequest: { _, _, _ in (Data(), 200) },
                 now: { currentTime.withLock { $0 } }
             )
 
@@ -343,7 +343,7 @@ struct BlossomEncryptedMediaServiceTests {
             let attemptedURLs = Box<[String]>([])
             let attemptedAuthEvents = Box<[NostrEvent]>([])
             var failoverDeps = baseDeps
-            failoverDeps.performRequest = { request, _ in
+            failoverDeps.performRequest = { request, _, _ in
                 let urlString = request.url?.absoluteString ?? ""
                 let authEvent = try Self.decodeAuthEvent(from: request)
                 attemptedAuthEvents.withLock { $0.append(authEvent) }
@@ -471,7 +471,7 @@ struct BlossomEncryptedMediaServiceTests {
             let customAttempts = Box<[String]>([])
             let customPubkeys = Box<[String]>([])
             var customDeps = baseDeps
-            customDeps.performRequest = { request, _ in
+            customDeps.performRequest = { request, _, _ in
                 customAttempts.withLock { $0.append(request.url?.absoluteString ?? "") }
                 let authEvent = try Self.decodeAuthEvent(from: request)
                 customPubkeys.withLock { $0.append(authEvent.pubkey) }
@@ -516,7 +516,7 @@ struct BlossomEncryptedMediaServiceTests {
             let shouldTriggerPanic = Box<Bool>(true)
             let panicServiceRef = Box<BlossomMediaService?>(nil)
             var panicDeps = baseDeps
-            panicDeps.performRequest = { request, _ in
+            panicDeps.performRequest = { request, _, _ in
                 panicAttempts.withLock { $0.append(request.url?.absoluteString ?? "") }
                 if shouldTriggerPanic.withLock({ let v = $0; $0 = false; return v }) {
                     let svc = panicServiceRef.withLock { $0 }
@@ -554,7 +554,7 @@ struct BlossomEncryptedMediaServiceTests {
 
             let netDisabledAttempts = Box<Int>(0)
             var netDisabledDeps = baseDeps
-            netDisabledDeps.performRequest = { _, _ in
+            netDisabledDeps.performRequest = { _, _, _ in
                 netDisabledAttempts.withLock { $0 += 1 }
                 throw BlossomMediaError.networkDisabled
             }
@@ -591,7 +591,7 @@ struct BlossomEncryptedMediaServiceTests {
                 dependencies: BlossomMediaDependencies(
                     awaitTorReady: { true },
                     isNetworkActivationAllowed: { true },
-                    performRequest: { request, _ in
+                    performRequest: { request, _, _ in
                         let authEvent = try Self.decodeAuthEvent(from: request)
                         attemptedEvents.withLock { $0.append(authEvent) }
                         let attempt = attemptedURLs.withLock { list -> Int in
@@ -632,7 +632,7 @@ struct BlossomEncryptedMediaServiceTests {
                 dependencies: BlossomMediaDependencies(
                     awaitTorReady: { true },
                     isNetworkActivationAllowed: { true },
-                    performRequest: { request, _ in
+                    performRequest: { request, _, _ in
                         customAttempts.withLock { $0.append(request.url?.absoluteString ?? "") }
                         let authEvent = try Self.decodeAuthEvent(from: request)
                         customPubkeys.withLock { $0.append(authEvent.pubkey) }
@@ -684,7 +684,7 @@ struct BlossomEncryptedMediaServiceTests {
                             return true
                         },
                         isNetworkActivationAllowed: { true },
-                        performRequest: { _, _ in
+                        performRequest: { _, _, _ in
                             networkCalls.withLock { $0 += 1 }
                             return (sealed.ciphertext, 200)
                         },
@@ -1097,11 +1097,7 @@ struct BlossomEncryptedMediaServiceTests {
                 let deps = BlossomMediaDependencies(
                     awaitTorReady: { true },
                     isNetworkActivationAllowed: { true },
-                    performRequest: { _, _ in
-                        Issue.record("Legacy 2-arg performRequest should not run when performIsolatedRequest is set")
-                        return (Data(), 500)
-                    },
-                    performIsolatedRequest: { request, _, context in
+                    performRequest: { request, _, context in
                         recordedContexts.withLock { $0.append(context) }
                         switch context {
                         case .blossomPublicUpload:
@@ -1113,13 +1109,13 @@ struct BlossomEncryptedMediaServiceTests {
                         case .blossomPublicDownload:
                             let blob = try #require(uploadedPublicBlob.withLock { $0 })
                             return (blob, 200)
-                        case .blossomDMUpload:
+                        case .blossomEncryptedUpload:
                             let body = try #require(request.httpBody)
                             uploadedEncryptedBlob.withLock { $0 = body }
                             let hash = body.sha256Fingerprint()
                             let json = #"{"url":"https://nostr.download/\#(hash).bin","sha256":"\#(hash)"}"#
                             return (Data(json.utf8), 201)
-                        case .blossomDMDownload:
+                        case .blossomEncryptedDownload:
                             let blob = try #require(uploadedEncryptedBlob.withLock { $0 })
                             return (blob, 200)
                         default:
@@ -1151,29 +1147,11 @@ struct BlossomEncryptedMediaServiceTests {
                 let expectedContexts: [TorURLSession.IsolationContext] = [
                     .blossomPublicUpload,
                     .blossomPublicDownload,
-                    .blossomDMUpload,
-                    .blossomDMDownload,
-                    .blossomDMDownload
+                    .blossomEncryptedUpload,
+                    .blossomEncryptedDownload,
+                    .blossomEncryptedDownload
                 ]
                 #expect(recordedContexts.withLock { $0 } == expectedContexts)
-
-                // Overriding `performRequest` clears `performIsolatedRequest` so legacy
-                // test doubles continue intercepting requests cleanly.
-                let legacyOverrideUsed = Box<Bool>(false)
-                var overriddenDeps = deps
-                overriddenDeps.performRequest = { _, _ in
-                    legacyOverrideUsed.withLock { $0 = true }
-                    return (Data(), 204)
-                }
-                #expect(overriddenDeps.performIsolatedRequest == nil)
-                let req = URLRequest(url: try #require(URL(string: "https://nostr.download/test")))
-                let (_, status) = try await overriddenDeps.executeRequest(
-                    req,
-                    maxBytes: 1024,
-                    isolationContext: .blossomDMUpload
-                )
-                #expect(legacyOverrideUsed.withLock { $0 })
-                #expect(status == 204)
             }
         }
     }
@@ -1204,8 +1182,8 @@ struct BlossomEncryptedMediaServiceTests {
             let sessions: [URLSession] = [
                 torURLSession.session(for: .blossomPublicUpload),
                 torURLSession.session(for: .blossomPublicDownload),
-                torURLSession.session(for: .blossomDMUpload),
-                torURLSession.session(for: .blossomDMDownload)
+                torURLSession.session(for: .blossomEncryptedUpload),
+                torURLSession.session(for: .blossomEncryptedDownload)
             ]
             #expect(Set(sessions.map { ObjectIdentifier($0) }).count == 4)
 
@@ -1252,7 +1230,7 @@ struct BlossomEncryptedMediaServiceTests {
                 #expect(!publicDownloadAuths.isEmpty)
                 #expect(publicDownloadAuths.allSatisfy { $0.username == "blossom-public-download" && $0.password == epoch })
 
-                // 3. Private DM/group encrypted upload -> .blossomDMUpload
+                // 3. Private DM/group encrypted upload -> .blossomEncryptedUpload
                 let dmPlaintext = Data("wire-dm-payload-\(UUID().uuidString)".utf8)
                 let dmUploadStart = captured.withLock { $0.count }
                 do {
@@ -1266,9 +1244,9 @@ struct BlossomEncryptedMediaServiceTests {
                 } catch {}
                 let dmUploadAuths = captured.withLock { Array($0.dropFirst(dmUploadStart)) }
                 #expect(!dmUploadAuths.isEmpty)
-                #expect(dmUploadAuths.allSatisfy { $0.username == "blossom-dm-upload" && $0.password == epoch })
+                #expect(dmUploadAuths.allSatisfy { $0.username == "blossom-encrypted-upload" && $0.password == epoch })
 
-                // 4. Private DM/group encrypted download -> .blossomDMDownload
+                // 4. Private DM/group encrypted download -> .blossomEncryptedDownload
                 let sealed = try EncryptedRemoteMedia.seal(plaintext: dmPlaintext)
                 let dmDescriptor = EncryptedRemoteMediaDescriptor(
                     v: 1,
@@ -1287,7 +1265,7 @@ struct BlossomEncryptedMediaServiceTests {
                 } catch {}
                 let dmDownloadAuths = captured.withLock { Array($0.dropFirst(dmDownloadStart)) }
                 #expect(!dmDownloadAuths.isEmpty)
-                #expect(dmDownloadAuths.allSatisfy { $0.username == "blossom-dm-download" && $0.password == epoch })
+                #expect(dmDownloadAuths.allSatisfy { $0.username == "blossom-encrypted-download" && $0.password == epoch })
             }
         }
     }

@@ -1291,7 +1291,7 @@ struct ChatViewModelEncryptedHistoryTests {
                     dependencies: BlossomMediaDependencies(
                         awaitTorReady: { true },
                         isNetworkActivationAllowed: { true },
-                        performRequest: { _, _ in
+                        performRequest: { _, _, _ in
                             await requestEntered.signal()
                             await releaseRequest.wait()
                             return (lockedEphSealed.ciphertext, 200)

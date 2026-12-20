@@ -3346,7 +3346,7 @@ private final class RestoreBlossomUploadHarness: @unchecked Sendable {
             dependencies: BlossomMediaDependencies(
                 awaitTorReady: { true },
                 isNetworkActivationAllowed: { true },
-                performRequest: { _, _ in try await self.performRequest() },
+                performRequest: { _, _, _ in try await self.performRequest() },
                 now: { Date() }
             )
         )
