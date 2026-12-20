@@ -1076,6 +1076,143 @@ struct SimulatedMeshTests {
         #expect(relayedAnnounceV2.isEmpty)
     }
 
+    @Test
+    func reservedFringeSlotBridgesTwoDenseClusters() async {
+        // Two adjacent dense clusters (each with a border hub surrounded by 6
+        // close neighbors at -55...-65 dBm) separated by a fringe-RSSI gap
+        // (-89 dBm between hubA and hubB). Running BLEConnectionScheduler on
+        // BOTH hubs models dual-role GATT honestly: if either hub connects as
+        // central across the gap, the clusters merge.
+        let withoutReservation = await simulateTwoDenseClusters(reservedFringeLinks: 0)
+        #expect(!withoutReservation.hubAConnectedToHubB)
+        #expect(!withoutReservation.hubBConnectedToHubA)
+        #expect(withoutReservation.deliveredAcrossClusters == 0)
+
+        let withReservation = await simulateTwoDenseClusters(reservedFringeLinks: 1)
+        #expect(withReservation.hubAConnectedToHubB)
+        #expect(withReservation.hubBConnectedToHubA)
+        #expect(withReservation.deliveredAcrossClusters == 1)
+    }
+
+    private func simulateTwoDenseClusters(
+        reservedFringeLinks: Int
+    ) async -> (hubAConnectedToHubB: Bool, hubBConnectedToHubA: Bool, deliveredAcrossClusters: Int) {
+        let mesh = SimulatedMesh()
+        let hubAIndex = 0
+        _ = mesh.addNode(nickname: "hubA")
+        let clusterAPeers = (1...6).map { index -> (index: Int, rssi: Int) in
+            _ = mesh.addNode(nickname: "a\(index)")
+            return (index: index, rssi: -53 - index * 2)
+        }
+        let hubBIndex = 7
+        _ = mesh.addNode(nickname: "hubB")
+        let clusterBPeers = (1...6).map { offset -> (index: Int, rssi: Int) in
+            let nodeIndex = hubBIndex + offset
+            _ = mesh.addNode(nickname: "b\(offset)")
+            return (index: nodeIndex, rssi: -53 - offset * 2)
+        }
+
+        func runHubScheduler(
+            localPeers: [(index: Int, rssi: Int)],
+            remoteHubIndex: Int
+        ) -> Set<Int> {
+            let scheduler = BLEConnectionScheduler<Int>(
+                maxCentralLinks: 6,
+                reservedFringeLinks: reservedFringeLinks,
+                fringeLinkRSSICeiling: -85,
+                fringeLinkRSSIFloor: -95,
+                dynamicRSSIThreshold: -85
+            )
+            let base = Date(timeIntervalSince1970: 1_700_000_000)
+            var connected = Set<Int>()
+            var fringeLinkCount = 0
+
+            let discoveries = localPeers + [(index: remoteHubIndex, rssi: -89)]
+            for (step, discovery) in discoveries.enumerated() {
+                let now = base.addingTimeInterval(TimeInterval(step))
+                let candidate = BLEConnectionCandidate(
+                    peripheral: discovery.index,
+                    peripheralID: "node-\(discovery.index)",
+                    rssi: discovery.rssi,
+                    name: "node-\(discovery.index)",
+                    isConnectable: true,
+                    discoveredAt: now
+                )
+                let decision = scheduler.handleDiscovery(
+                    candidate,
+                    connectedOrConnectingCount: connected.count,
+                    fringeLinkCount: fringeLinkCount,
+                    existingState: nil,
+                    peripheralState: .disconnected,
+                    now: now
+                )
+                if decision == .connectNow {
+                    connected.insert(discovery.index)
+                    if scheduler.isFringeCandidate(rssi: discovery.rssi) {
+                        fringeLinkCount += 1
+                    }
+                    scheduler.recordConnectionAttempt(at: now)
+                }
+            }
+
+            // Drain any remaining eligible queued candidates after discovery.
+            let drainNow = base.addingTimeInterval(TimeInterval(discoveries.count + 1))
+            if case .connect(let candidate) = scheduler.nextCandidate(
+                connectedOrConnectingCount: connected.count,
+                fringeLinkCount: fringeLinkCount,
+                isAlreadyConnectingOrConnected: { id in
+                    connected.contains { "node-\($0)" == id }
+                },
+                now: drainNow
+            ) {
+                connected.insert(candidate.peripheral)
+                if scheduler.isFringeCandidate(rssi: candidate.rssi) {
+                    fringeLinkCount += 1
+                }
+            }
+
+            return connected
+        }
+
+        let hubAConnections = runHubScheduler(localPeers: clusterAPeers, remoteHubIndex: hubBIndex)
+        let hubBConnections = runHubScheduler(localPeers: clusterBPeers, remoteHubIndex: hubAIndex)
+        #expect(hubAConnections.contains(1))
+        #expect(hubBConnections.contains(hubBIndex + 1))
+
+        // Wire bidirectional links for every central connection initiated by
+        // either hub so dual-role GATT is faithfully represented.
+        for peerIndex in hubAConnections {
+            mesh.connect(hubAIndex, peerIndex)
+        }
+        for peerIndex in hubBConnections {
+            mesh.connect(hubBIndex, peerIndex)
+        }
+
+        mesh.announceAll()
+        mesh.advanceTime(by: 2)
+        mesh.advanceTime(by: 2)
+
+        let senderInA = mesh.nodes[1]
+        let receiverInB = mesh.nodes[hubBIndex + 1]
+        let capture = TransportEventCapture()
+        receiverInB.service.eventDelegate = capture
+
+        let content = "cluster-bridge-\(reservedFringeLinks)"
+        senderInA.service.sendMessage(content, mentions: [])
+        mesh.pump()
+        // Release relay jitter across up to 3 hops (a1 -> hubA -> hubB -> b1).
+        for _ in 0..<4 {
+            mesh.advanceTime(by: 2)
+        }
+
+        let delivered = await capture.drainedPublicMessageCount(content: content)
+        return (
+            hubAConnectedToHubB: hubAConnections.contains(hubBIndex),
+            hubBConnectedToHubA: hubBConnections.contains(hubAIndex),
+            deliveredAcrossClusters: delivered
+        )
+    }
+
     /// The hub has three peers. It gets one broadcast from alice, then the
     /// same packet from carol. Returns how often the hub relayed it.
     private func hubRelayCount(type: UInt8, payload: Data) -> Int {
