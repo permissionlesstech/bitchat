@@ -22,6 +22,11 @@ struct BLEPeripheralLinkState {
     /// link lives on an old BLE address the peer no longer advertises,
     /// so it must never be kept over a freshly connected duplicate.
     var lastConnectedAt: Date? = nil
+    /// Latched at connect admission when the peripheral's discovery RSSI fell
+    /// inside the fringe band (`bleFringeLinkRSSIFloor...bleFringeLinkRSSICeiling`).
+    /// Fixing the slot class at admission prevents transient RSSI dips on a held
+    /// close link from freeing a strong slot and leaking the reserved fringe slot.
+    var isFringeLink: Bool = false
     var assembler: NotificationStreamAssembler
 }
 
@@ -111,6 +116,27 @@ final class BLELinkStateStore {
         return count
     }
 
+    static func isFringeRSSI(
+        _ rssi: Int?,
+        rssiCeiling: Int = TransportConfig.bleFringeLinkRSSICeiling,
+        rssiFloor: Int = TransportConfig.bleFringeLinkRSSIFloor
+    ) -> Bool {
+        guard let rssi, rssi < 0 else { return false }
+        return rssi <= rssiCeiling && rssi >= rssiFloor
+    }
+
+    /// Number of connected or connecting central links admitted as fringe links.
+    /// Restored or speculative background links default to `false` so they never
+    /// falsely claim the reserved foreground fringe slot is filled.
+    var fringeLinkCount: Int {
+        assertOwned()
+        var count = 0
+        for state in peripherals.values where (state.isConnected || state.isConnecting) && state.isFringeLink {
+            count += 1
+        }
+        return count
+    }
+
     var backgroundPendingConnectStates: [BLEPeripheralLinkState] {
         assertOwned()
         return peripherals.values.filter {
@@ -181,7 +207,7 @@ final class BLELinkStateStore {
         return body(&peripherals[peripheralID]!)
     }
 
-    func beginConnecting(to peripheral: CBPeripheral, at date: Date) {
+    func beginConnecting(to peripheral: CBPeripheral, at date: Date, isFringeLink: Bool = false) {
         setPeripheralState(
             BLEPeripheralLinkState(
                 peripheral: peripheral,
@@ -191,6 +217,7 @@ final class BLELinkStateStore {
                 lastConnectionAttempt: date,
                 isBackgroundPendingConnect: false,
                 pendingArmedAt: nil,
+                isFringeLink: isFringeLink,
                 assembler: NotificationStreamAssembler()
             ),
             for: peripheral.identifier.uuidString

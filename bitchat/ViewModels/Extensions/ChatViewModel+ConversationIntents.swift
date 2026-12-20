@@ -81,16 +81,9 @@ extension ChatViewModel {
         conversations.markRead(.directPeer(peerID))
     }
 
-    /// Empties the peer's chat but keeps the conversation alive (`/clear`).
+    /// Returns outgoing media messages in `messages` owned by this device.
     @MainActor
-    func clearPrivateChat(_ peerID: PeerID) {
-        let sourceConversationID = ConversationID.directPeer(peerID)
-        // An active live-voice row owns an open FileHandle and may be
-        // republished as frames/final media arrive. Treat it like an in-flight
-        // arrival rather than unlinking its capture or removing its bubble.
-        let messages = privateMessages(for: peerID).filter {
-            !liveVoiceCoordinator.isLiveVoiceMessage($0)
-        }
+    func outgoingMediaMessages(in messages: [BitchatMessage]) -> [BitchatMessage] {
         let localPeerID = meshService.myPeerID.toShort()
         let currentNickname = nickname
         let mediaPrefixes = [
@@ -98,7 +91,7 @@ extension ChatViewModel {
             MimeType.Category.image.messagePrefix,
             MimeType.Category.file.messagePrefix
         ]
-        let outgoingMedia = messages.filter { message in
+        return messages.filter { message in
             guard mediaPrefixes.contains(where: {
                 message.content.hasPrefix($0)
             }) else {
@@ -110,6 +103,22 @@ extension ChatViewModel {
             return message.sender == currentNickname
                 || message.sender.hasPrefix(currentNickname + "#")
         }
+    }
+
+    /// Empties the peer's chat but keeps the conversation alive (`/clear`).
+    @MainActor
+    func clearPrivateChat(_ peerID: PeerID) {
+        privateConversationCoordinator.discardPendingGeohashDMs(for: peerID)
+        let sourceConversationID = ConversationID.directPeer(peerID)
+        // An active live-voice row owns an open FileHandle and may be
+        // republished as frames/final media arrive. Treat it like an in-flight
+        // arrival rather than unlinking its capture or removing its bubble.
+        let messages = privateMessages(for: peerID).filter {
+            !liveVoiceCoordinator.isLiveVoiceMessage($0)
+        }
+        let outgoingMedia = outgoingMediaMessages(in: messages)
+        let localPeerID = meshService.myPeerID.toShort()
+        let currentNickname = nickname
 
         // Send ownership is canceled at command time even when another clear
         // transaction is ahead in the queue. UI and files remain untouched
@@ -364,6 +373,7 @@ extension ChatViewModel {
     /// Removes the peer's chat entirely, including unread state.
     @MainActor
     func removePrivateChat(_ peerID: PeerID) {
+        privateConversationCoordinator.discardPendingGeohashDMs(for: peerID)
         let removedMessages = privateMessages(for: peerID)
         conversations.removeConversation(.directPeer(peerID))
         cleanupRemoteEncryptedMediaPayloads(for: removedMessages)
@@ -442,6 +452,7 @@ extension ChatViewModel {
     @MainActor
     @discardableResult
     func removePrivateMessage(withID messageID: String) -> BitchatMessage? {
+        privateConversationCoordinator.discardPendingGeohashDM(messageID: messageID)
         var removed: BitchatMessage?
         for id in Array(conversations.conversationIDs(forMessageID: messageID)) {
             guard case .direct = id else { continue }
@@ -539,6 +550,12 @@ extension ChatViewModel {
         (meshService as? MeshPublicArchiving)?.purgeAllArchivedPublicMessages()
     }
 
+    /// Account bindings can come from either a direct route or a verified group member.
+    @MainActor
+    var nostrBindingStoresLoaded: Bool {
+        nostrPeerRouteStore.hasCompleteRouteState && groupStore.hasCompleteRosterState
+    }
+
     // MARK: - Friend Invites
 
     @MainActor
@@ -577,6 +594,58 @@ extension ChatViewModel {
         return invite
     }
 
+    /// True when this device already stores a Nostr pubkey for `noiseKey` that
+    /// differs from `nostrPubkey`: in Favorites, in the Nostr route store, or
+    /// as a verified group binding. Invite bundles, invite links and crew links
+    /// do not replace a stored npub. Only a Noise session for `noiseKey` may
+    /// change it.
+    /// While either store is still loading, it answers `true`: callers wait
+    /// for the load first (`runAfterNostrBindingStoresLoad`).
+    @MainActor
+    func storedNostrPubkeyDiffers(forNoiseKey noiseKey: Data, from nostrPubkey: String) -> Bool {
+        guard nostrBindingStoresLoaded else { return true }
+        let incomingHex = FavoritesPersistenceService.nostrPubkeyHex(from: nostrPubkey)
+        var storedHexes: [String] = []
+        if let favoriteHex = FavoritesPersistenceService.nostrPubkeyHex(
+            from: FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey)?.peerNostrPublicKey
+        ) {
+            storedHexes.append(favoriteHex)
+        }
+        if let routeHex = nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: noiseKey) {
+            storedHexes.append(routeHex)
+        }
+        let fingerprint = noiseKey.sha256Fingerprint()
+        for group in groupStore.groups {
+            if let member = group.members.first(where: { $0.fingerprint == fingerprint }),
+               let verifiedHex = groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member) {
+                storedHexes.append(verifiedHex)
+            }
+        }
+        return storedHexes.contains { $0 != incomingHex }
+    }
+
+    /// Waits for the first load of both stores. `false` when either stays unreadable.
+    @MainActor
+    func waitForNostrBindingStores() async -> Bool {
+        let routesReady = await nostrPeerRouteStore.waitForCompleteRouteState()
+        let groupsReady = await groupStore.waitForInboundState()
+        return routesReady && groupsReady
+    }
+
+    /// Runs `body` now when both stores have loaded; otherwise after their
+    /// first load. Drops `body` when either store stays unreadable.
+    @MainActor
+    func runAfterNostrBindingStoresLoad(_ body: @escaping @MainActor () -> Void) {
+        if nostrBindingStoresLoaded {
+            body()
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self, await self.waitForNostrBindingStores() else { return }
+            body()
+        }
+    }
+
     @MainActor
     func acceptFriendInvite(_ invite: FriendInvite) -> Result<PeerID, FriendInviteError> {
         let myNoiseKey = meshService.noiseStaticPublicKeyData()
@@ -585,6 +654,10 @@ extension ChatViewModel {
         }
         if myNoiseKey == invite.noisePublicKey {
             return .failure(.cannotInviteSelf)
+        }
+        if storedNostrPubkeyDiffers(forNoiseKey: invite.noisePublicKey, from: invite.nostrNpub) {
+            SecureLogger.warning("🚫 Rejecting invite link with a different npub for a known Noise key", category: .security)
+            return .failure(.invalidLink)
         }
 
         let fingerprint = invite.noiseFingerprint
@@ -615,14 +688,21 @@ extension ChatViewModel {
             registerNostrKeyMapping(data.hexEncodedString(), for: invite.stablePeerID)
         }
 
-        if let myInvite = buildMyFriendInvite(),
+        let acceptancePayload = buildMyFriendInvite()?.favoriteAcceptancePayload()
+        if isNostrDMRelayConnected(),
+           let acceptancePayload,
            let nostrTransport = messageRouter.nostrTransport {
             nostrTransport.sendFriendInviteAcceptance(
                 to: invite.stablePeerID,
-                payload: myInvite.favoriteAcceptancePayload()
+                payload: acceptancePayload
             )
         } else {
-            sendFavoriteNotificationViaNostr(noisePublicKey: invite.noisePublicKey, isFavorite: true)
+            messageRouter.sendFavoriteNotification(
+                to: invite.stablePeerID,
+                isFavorite: true,
+                recipientNpubHint: invite.nostrNpub,
+                customFavoritePayload: acceptancePayload
+            )
         }
         unifiedPeerService.refreshPeers()
         startPrivateChat(with: invite.stablePeerID)
