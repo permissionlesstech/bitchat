@@ -21,8 +21,9 @@ extension ChatViewModel {
     // MARK: - Emergency Functions
 
     /// Cancels in-flight media uploads, retained BLE private-media retries,
-    /// live/note voice playback, P2P Wi-Fi bulk bursts, and decrypted/decoded
-    /// media caches when replacing the active identity.
+    /// live/note voice playback, and decrypted/decoded media caches when
+    /// replacing the active identity. `TriBandRadioCoordinator` resets the
+    /// P2P Wi-Fi bursts.
     @MainActor
     func resetMediaAndVoiceForIdentityChange(notificationCenter: NotificationCenter = .default) {
         // Abort active or finalizing outgoing voice capture synchronously first:
@@ -36,7 +37,6 @@ extension ChatViewModel {
         mediaTransferCoordinator.resetForPanic()
         liveVoiceCoordinator.resetForPanic()
         cancelAllLegacyPrivateMediaConsents()
-        WiFiBulkTransferService.shared.resetTransfersForIdentityChange()
         TransferProgressManager.shared.resetForPanic()
         BlossomMediaService.shared.resetCachesForIdentityChange()
         WaveformCache.shared.resetForPanic()

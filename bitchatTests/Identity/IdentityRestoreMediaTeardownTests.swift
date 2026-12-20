@@ -1125,6 +1125,57 @@ struct IdentityRestoreMediaTeardownTests {
             #expect(fileStore.privateMediaReceiptState(messageID: receiptMessageID) == .absent)
         }
     }
+
+    @Test("Reloading the saved keys after a launch with a locked Keychain keeps managed media")
+    func bleReloadFromInMemoryKeysToSavedKeysKeepsManagedMedia() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("bitchat-ble-locked-launch-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let keychain = MockKeychain()
+            let savedStatic = Curve25519.KeyAgreement.PrivateKey()
+            let savedSigning = Curve25519.Signing.PrivateKey()
+            _ = keychain.saveIdentityKey(savedStatic.rawRepresentation, forKey: "noiseStaticKey")
+            _ = keychain.saveIdentityKey(savedSigning.rawRepresentation, forKey: "ed25519SigningKey")
+
+            // The app launches while the Keychain is locked, so BLE starts with in-memory keys.
+            keychain.simulatedReadError = .deviceLocked
+            keychain.simulatedReadErrorKeys = ["noiseStaticKey", "ed25519SigningKey"]
+            let fileStore = BLEIncomingFileStore(baseDirectory: tempDir)
+            let ble = BLEService(
+                keychain: keychain,
+                idBridge: NostrIdentityBridge(keychain: keychain),
+                identityManager: MockIdentityManager(keychain),
+                initializeBluetoothManagers: false,
+                incomingFileStore: fileStore
+            )
+            ble.courierStore = CourierStore(persistsToDisk: false)
+            ble.prekeyBundleStore = PrekeyBundleStore(persistsToDisk: false)
+            defer { ble.stopServices() }
+            #expect(ble.hasEphemeralStaticIdentityKey)
+            #expect(ble.hasEphemeralSigningKey)
+
+            let savedURL = try #require(
+                fileStore.save(
+                    data: Data("same-identity-attachment".utf8),
+                    preferredName: "img_locked_launch.jpg",
+                    subdirectory: "images/incoming",
+                    fallbackExtension: "jpg",
+                    defaultPrefix: "img"
+                )
+            )
+
+            keychain.simulatedReadError = nil
+            keychain.simulatedReadErrorKeys = nil
+            ble.reloadIdentityFromKeychain()
+
+            #expect(ble.noiseStaticPublicKeyData() == savedStatic.publicKey.rawRepresentation)
+            #expect(ble.noiseSigningPublicKeyData() == savedSigning.publicKey.rawRepresentation)
+            #expect(FileManager.default.fileExists(atPath: savedURL.path))
+        }
+    }
 }
 
 private final class LockedURLBox: @unchecked Sendable {
