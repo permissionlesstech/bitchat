@@ -295,9 +295,9 @@ struct AppTopBar<Leading: View, Trailing: View>: View {
 }
 
 extension View {
-    /// Arms the Stealth Mode emergency triple-tap panic wipe on root top bars.
+    /// Recognizes the Stealth Mode emergency triple-tap on root top bars.
     /// Uses `simultaneousGesture` so single-tap navigation menus and buttons keep
-    /// responding immediately while a deliberate triple-tap triggers the dialog.
+    /// responding immediately. AppChromeModel decides how to handle the gesture.
     func stealthTripleTapPanicWipe(action: @escaping () -> Void) -> some View {
         self.simultaneousGesture(
             TapGesture(count: 3)

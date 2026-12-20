@@ -23,6 +23,36 @@ enum PrivacyMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum PanicGestureMode: String, CaseIterable {
+    case confirm
+    case instant
+    case off
+
+    static let storageKey = "panic.gestureMode"
+    static let resetNote = String(localized: "app_info.settings.danger.gesture_reset", defaultValue: "After a wipe, triple-tapping the top bar erases everything without asking.")
+
+    static func stored(in defaults: UserDefaults) -> Self {
+        defaults.string(forKey: storageKey).flatMap(Self.init(rawValue:)) ?? .confirm
+    }
+
+    /// Write before clearing recovery markers so a startup retry repeats this
+    /// step. A failed commit must not leave a disabled shortcut armed.
+    static func commitWipe(in defaults: UserDefaults, complete: () throws -> Void) throws {
+        let previous = defaults.object(forKey: storageKey)
+        if PrivacyModeSettings.isTripleTapPanicEnabled(in: defaults) {
+            defaults.set(Self.instant.rawValue, forKey: storageKey)
+        } else {
+            defaults.removeObject(forKey: storageKey)
+        }
+        do {
+            try complete()
+        } catch {
+            defaults.set(previous, forKey: storageKey)
+            throw error
+        }
+    }
+}
+
 enum PrivacyModeSettings {
     static let modeKey = "bitchat.privacyMode"
     static let persistHistoryKey = "bitchat.persistPrivateHistory"
@@ -219,8 +249,8 @@ enum PrivacyModeSettings {
         )
     }
 
-    /// Whether the hidden triple-tap panic wipe gesture on the top bar is armed.
-    /// Armed in Stealth Mode; in Everyday Mode panic wipe remains available in Settings.
+    /// Only Stealth handles the gesture, even when it just shows the Off notice.
+    /// In Everyday Mode panic wipe remains available in Settings.
     static func isTripleTapPanicEnabled(in defaults: UserDefaults = .standard) -> Bool {
         currentMode(in: defaults) == .stealth
     }

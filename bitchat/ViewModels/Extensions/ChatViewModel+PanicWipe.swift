@@ -287,7 +287,7 @@ extension ChatViewModel {
         do {
             try panicRecoveryOperations.wipeMedia(recoveryIntent)
             if keychainWipeCompleted && torStateWipeCompleted {
-                try panicRecoveryOperations.complete()
+                try PanicGestureMode.commitWipe(in: userDefaults, complete: panicRecoveryOperations.complete)
                 panicCompleted = true
                 SecureLogger.info(
                     "🗑️ Deleted all media files during panic clear",
@@ -357,9 +357,11 @@ extension ChatViewModel {
         // In a duress scenario "did it work?" must not be a guess — the
         // natural response to uncertainty is to trigger the wipe again.
         // The failure case surfaces separately via `panicRecoveryBlocked`.
-        addMeshOnlySystemMessage(
-            String(localized: "system.panic.completed", defaultValue: "all data wiped — new identity created", comment: "System message confirming a successful panic wipe")
-        )
+        var outcome = String(localized: "system.panic.completed", defaultValue: "all data wiped — new identity created", comment: "System message confirming a successful panic wipe")
+        if PrivacyModeSettings.isTripleTapPanicEnabled(in: userDefaults) {
+            outcome += "\n" + PanicGestureMode.resetNote
+        }
+        addMeshOnlySystemMessage(outcome)
 
         return true
     }

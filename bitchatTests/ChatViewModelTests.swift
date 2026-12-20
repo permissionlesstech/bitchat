@@ -2738,6 +2738,64 @@ struct ChatViewModelPrivateMediaDeletionTests {
 
 @Suite(.serialized)
 struct ChatViewModelPanicTests {
+    @Test @MainActor
+    func stealthWipeArmsInstantBeforeClearingRecoveryMarkers() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let suite = "PanicGesture.\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            defaults.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
+            defaults.set(PanicGestureMode.off.rawValue, forKey: PanicGestureMode.storageKey)
+            var observed: [PanicGestureMode] = []
+            let operations = PanicRecoveryOperations(
+                isPending: { false },
+                begin: { PanicRecoveryIntent(fileMarkerEstablished: true, externalMarkerEstablished: false) },
+                wipeMedia: { _ in observed.append(.stored(in: defaults)) },
+                complete: { observed.append(.stored(in: defaults)) }
+            )
+            let (model, _) = makeTestableViewModel(panicRecoveryOperations: operations, userDefaults: defaults)
+            #expect(model.panicClearAllData())
+            #expect(observed == [.off, .instant])
+            #expect(PanicGestureMode.stored(in: defaults) == .instant)
+        }
+    }
+
+    @Test @MainActor
+    func everydayWipeForgetsSavedStealthChoice() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let (model, _) = makeTestableViewModel()
+            let defaults = model.userDefaults
+            defaults.set(PanicGestureMode.instant.rawValue, forKey: PanicGestureMode.storageKey)
+            #expect(model.panicClearAllData())
+            #expect(defaults.object(forKey: PanicGestureMode.storageKey) == nil)
+            #expect(!model.messages.contains { $0.content.contains(PanicGestureMode.resetNote) })
+            defaults.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
+            #expect(PanicGestureMode.stored(in: defaults) == .confirm)
+        }
+    }
+
+    @Test @MainActor
+    func failedWipeLeavesDisabledGestureOff() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            for failDuringMedia in [true, false] {
+                let operations = PanicRecoveryOperations(
+                    isPending: { false },
+                    begin: { PanicRecoveryIntent(fileMarkerEstablished: true, externalMarkerEstablished: false) },
+                    wipeMedia: { _ in
+                        if failDuringMedia { throw CocoaError(.fileWriteUnknown) }
+                    },
+                    complete: { throw CocoaError(.fileWriteUnknown) }
+                )
+                let (model, _) = makeTestableViewModel(panicRecoveryOperations: operations)
+                let defaults = model.userDefaults
+                defaults.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
+                defaults.set(PanicGestureMode.off.rawValue, forKey: PanicGestureMode.storageKey)
+                #expect(!model.panicClearAllData())
+                #expect(PanicGestureMode.stored(in: defaults) == .off)
+            }
+        }
+    }
+
 
     @Test @MainActor
     func panicClearAllData_turnsLiveVoiceBackOff() async {
@@ -2849,10 +2907,14 @@ struct ChatViewModelPanicTests {
                 panicRecoveryOperations: operations,
                 panicNetworkLifecycle: lifecycle
             )
+            let defaults = viewModel.userDefaults
+            defaults.set(PrivacyMode.stealth.rawValue, forKey: PrivacyModeSettings.modeKey)
+            defaults.set(PanicGestureMode.off.rawValue, forKey: PanicGestureMode.storageKey)
             let startsBeforePanic = transport.startServicesCallCount
 
             let completed = viewModel.panicClearAllData()
 
+            #expect(PanicGestureMode.stored(in: defaults) == .off)
             #expect(!completed)
             #expect(events == ["stop", "begin", "wipe"])
             #expect(keychain.deleteAllCallCount == 1)

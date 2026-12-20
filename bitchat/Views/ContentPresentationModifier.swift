@@ -235,7 +235,6 @@ struct ContentPresentationModifier: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        @Bindable var chrome = appChromeModel
         content
             .environment(\.reportChildModalPresentation, ChildModalPresentationAction { id, presented in
                 if presented {
@@ -335,10 +334,7 @@ struct ContentPresentationModifier: ViewModifier {
                 }
             }
             .modifier(PendingFriendInviteSheet(
-                // The panic confirmation is not in the modal state. The sheet
-                // would close it, so the link waits.
-                isActive: !hasRootModalPresentation
-                    && !appChromeModel.showPanicConfirmation,
+                isActive: !hasRootModalPresentation,
                 onInviteAccepted: { _ in selectedTab = .chats }
             ))
             .mediaPickerPresentation(
@@ -366,17 +362,28 @@ struct ContentPresentationModifier: ViewModifier {
             // every root tab (Chats, Nearby, Places, Settings). Use `.alert` instead
             // of `.confirmationDialog` so regular-width displays always show Cancel.
             .alert(
-                String(localized: "app_info.settings.danger.panic_confirm_title", defaultValue: "Wipe all data?", comment: "Title of the confirmation dialog before a panic wipe"),
-                isPresented: $chrome.showPanicConfirmation
-            ) {
-                Button(role: .destructive) {
-                    appChromeModel.panicClearAllData()
-                } label: {
-                    Text(
-                        String(localized: "app_info.settings.danger.panic_confirm_action", defaultValue: "Wipe Everything", comment: "Destructive confirmation button that performs the panic wipe")
-                    )
+                appChromeModel.panicAlert == .disabled
+                    ? String(localized: "content.alert.panic_disabled", defaultValue: "Triple-tap is off. Nothing was wiped.")
+                    : AppInfoView.Strings.Settings.panicConfirmTitle,
+                isPresented: Binding(
+                    get: { appChromeModel.panicAlert != nil },
+                    set: { if !$0 { appChromeModel.panicAlert = nil } }
+                ),
+                presenting: appChromeModel.panicAlert
+            ) { alert in
+                switch alert {
+                case .confirm:
+                    Button(AppInfoView.Strings.Settings.panicConfirmAction, role: .destructive) {
+                        appChromeModel.panicClearAllData()
+                    }
+                    Button(String(localized: "common.cancel"), role: .cancel) {}
+                case .disabled:
+                    Button(String(localized: "common.ok"), role: .cancel) {}
                 }
-                Button(String(localized: "common.cancel"), role: .cancel) {}
+            } message: { alert in
+                if alert == .confirm {
+                    Text(PanicGestureMode.resetNote)
+                }
             }
     }
 }
