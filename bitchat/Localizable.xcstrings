@@ -11204,7 +11204,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Message arrived across a mesh bridge"
+            "value": "Message arrived across a mesh bridge; in the composer, the same globe means the next public message can also cross that bridge"
           }
         },
         "es": {
@@ -105805,6 +105805,378 @@
         }
       }
     },
+    "content.accessibility.nearby_only_hint": {
+      "comment": "Accessibility hint for the compose scope toggle",
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "needs_review",
+            "value": "Switches whether this public message stays nearby or also crosses the mesh bridge"
+          }
+        }
+      }
+    },
     "content.accessibility.notices": {
       "comment": "Accessibility label for the notices button",
       "extractionState": "manual",
@@ -129195,7 +129567,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Bridged — reaches people beyond radio range in this area"
+            "value": "Bridged — this message can reach people beyond Bluetooth range in this area"
           }
         },
         "es": {
@@ -129566,7 +129938,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nearby only — this message won't cross the bridge"
+            "value": "Nearby only — this message stays on Bluetooth and won't cross the bridge"
           }
         },
         "es": {
