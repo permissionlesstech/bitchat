@@ -336,6 +336,77 @@ struct PlaceFeedView: View {
 
 // MARK: - Observed Feed Body
 
+/// Leaf row wrapper isolating per-author `NostrProfileStore` and `NostrFollowsStore`
+/// observation from `PlaceFeedContent`, so incoming kind-0 profiles or follow
+/// toggles never invalidate the parent list or re-run `UnifiedNotices.merge` /
+/// `PlaceFeedOrganizer.organize` across all 500 posts.
+private struct PlaceFeedPostRow: View {
+    let item: NoticeItem
+    let geohash: String
+    let isOwn: Bool
+    let replyCount: Int
+    let reactions: [AggregatedReaction]
+    let onSelectAuthorProfile: (FeedAuthorProfileTarget) -> Void
+    let onBlockPubkey: (String) -> Void
+    let onOpenThread: () -> Void
+    let onToggleReaction: (String) -> Void
+    let onDelete: () -> Void
+
+    private let profileStore = NostrProfileStore.shared
+    private let followsStore = NostrFollowsStore.shared
+
+    var body: some View {
+        let authorHex = item.nostrNote?.pubkey
+        let postSourceGeohash = item.nostrNote?.geohash.trimmedOrNilIfEmpty ?? geohash
+        let resolvedAuthor = item.nostrNote.map {
+            profileStore.displayName(for: $0.pubkey, fallbackNickname: $0.nickname)
+        } ?? item.author
+        let resolvedNip05 = authorHex.flatMap { profileStore.profile(for: $0)?.nip05 }
+        let resolvedTrust = authorHex.map { LocalWebOfTrustService.shared.trust(forNostrPubkey: $0) } ?? .none
+        PlaceFeedPostCard(
+            item: item,
+            isOwn: isOwn,
+            replyCount: replyCount,
+            reactions: reactions,
+            authorDisplayName: resolvedAuthor,
+            authorNip05: resolvedNip05,
+            authorTrust: resolvedTrust,
+            isFollowingAuthor: authorHex.map { followsStore.isFollowing($0) } ?? false,
+            onTapAuthor: authorHex.map { hex in
+                {
+                    onSelectAuthorProfile(FeedAuthorProfileTarget(
+                        pubkeyHex: hex,
+                        fallbackNickname: item.nostrNote?.nickname,
+                        sourceGeohash: postSourceGeohash,
+                        isOwn: isOwn
+                    ))
+                }
+            },
+            onToggleFollow: (!isOwn && authorHex != nil) ? {
+                guard let hex = authorHex else { return }
+                let alias = profileStore.displayName(for: hex, fallbackNickname: item.nostrNote?.nickname)
+                followsStore.toggleFollow(
+                    hex,
+                    alias: alias,
+                    sourceGeohash: postSourceGeohash
+                )
+                if followsStore.isFollowing(hex) {
+                    profileStore.ensureProfiles(for: [hex])
+                }
+            } : nil,
+            onBlockAuthor: (!isOwn && authorHex != nil) ? {
+                guard let hex = authorHex else { return }
+                LocalWebOfTrustService.shared.blockNostrAuthor(hex)
+                followsStore.unfollow(hex)
+                onBlockPubkey(hex.lowercased())
+            } : nil,
+            onOpenThread: onOpenThread,
+            onToggleReaction: onToggleReaction,
+            onDelete: onDelete
+        )
+    }
+}
+
 private struct PlaceFeedContent: View {
     let channel: GeohashChannel
     let senderNickname: String
@@ -361,7 +432,6 @@ private struct PlaceFeedContent: View {
     let maxDraftLines: Int
 
     private let profileStore = NostrProfileStore.shared
-    private let followsStore = NostrFollowsStore.shared
     @ThemedPalette private var palette
     @State private var blockedPubkeys: Set<String> = LocalWebOfTrustService.shared.blockedNostrPubkeys()
     @State private var selectedAuthorProfile: FeedAuthorProfileTarget?
@@ -455,50 +525,14 @@ private struct PlaceFeedContent: View {
                 } else {
                     ForEach(items) { item in
                         let own = isOwn(item)
-                        let authorHex = item.nostrNote?.pubkey
-                        let postSourceGeohash = item.nostrNote?.geohash.trimmedOrNilIfEmpty ?? geohash
-                        let resolvedAuthor = item.nostrNote.map {
-                            profileStore.displayName(for: $0.pubkey, fallbackNickname: $0.nickname)
-                        } ?? item.author
-                        let resolvedNip05 = authorHex.flatMap { profileStore.profile(for: $0)?.nip05 }
-                        let resolvedTrust = authorHex.map { LocalWebOfTrustService.shared.trust(forNostrPubkey: $0) } ?? .none
-                        PlaceFeedPostCard(
+                        PlaceFeedPostRow(
                             item: item,
+                            geohash: geohash,
                             isOwn: own,
                             replyCount: item.nostrNote.map { manager.replyCount(forRootID: $0.id) } ?? 0,
                             reactions: item.nostrNote.map { manager.reactions(forNoteID: $0.id) } ?? [],
-                            authorDisplayName: resolvedAuthor,
-                            authorNip05: resolvedNip05,
-                            authorTrust: resolvedTrust,
-                            isFollowingAuthor: authorHex.map { followsStore.isFollowing($0) } ?? false,
-                            onTapAuthor: authorHex.map { hex in
-                                {
-                                    selectedAuthorProfile = FeedAuthorProfileTarget(
-                                        pubkeyHex: hex,
-                                        fallbackNickname: item.nostrNote?.nickname,
-                                        sourceGeohash: postSourceGeohash,
-                                        isOwn: own
-                                    )
-                                }
-                            },
-                            onToggleFollow: (!own && authorHex != nil) ? {
-                                guard let hex = authorHex else { return }
-                                let alias = profileStore.displayName(for: hex, fallbackNickname: item.nostrNote?.nickname)
-                                followsStore.toggleFollow(
-                                    hex,
-                                    alias: alias,
-                                    sourceGeohash: postSourceGeohash
-                                )
-                                if followsStore.isFollowing(hex) {
-                                    profileStore.ensureProfiles(for: [hex])
-                                }
-                            } : nil,
-                            onBlockAuthor: (!own && authorHex != nil) ? {
-                                guard let hex = authorHex else { return }
-                                LocalWebOfTrustService.shared.blockNostrAuthor(hex)
-                                followsStore.unfollow(hex)
-                                blockedPubkeys.insert(hex.lowercased())
-                            } : nil,
+                            onSelectAuthorProfile: { selectedAuthorProfile = $0 },
+                            onBlockPubkey: { blockedPubkeys.insert($0) },
                             onOpenThread: {
                                 if let note = item.nostrNote {
                                     selectedThreadRoot = note
@@ -575,13 +609,13 @@ private struct PlaceFeedContent: View {
                         HStack(spacing: 4) {
                             if option == .localOnly {
                                 Image(systemName: "location.fill")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.bitchatSystem(size: 10, weight: .semibold))
                             } else if option == .verifiedPoW {
                                 Image(systemName: "bolt.shield.fill")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.bitchatSystem(size: 10, weight: .semibold))
                             } else if option == .vouched {
                                 Image(systemName: "checkmark.seal.fill")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.bitchatSystem(size: 10, weight: .semibold))
                             }
                             Text(filterTitle(option))
                                 .bitchatFont(size: 12, weight: isSelected ? .semibold : .medium)
@@ -601,7 +635,7 @@ private struct PlaceFeedContent: View {
                 if userTorEnabled {
                     HStack(spacing: 3) {
                         Image(systemName: "shield.lefthalf.filled")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.bitchatSystem(size: 10, weight: .semibold))
                         Text(String(localized: "place_feed.badge.tor", defaultValue: "Tor", comment: "Indicator that Place Feed traffic is routed over Tor"))
                             .bitchatFont(size: 11, weight: .semibold)
                     }
@@ -656,7 +690,7 @@ private struct PlaceFeedContent: View {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundColor(palette.alertRed)
-                        .font(.system(size: 12))
+                        .font(.bitchatSystem(size: 12))
                     Text(error)
                         .bitchatFont(size: 12)
                         .foregroundColor(palette.primary)
@@ -675,7 +709,7 @@ private struct PlaceFeedContent: View {
     private var emptyStateCard: some View {
         VStack(spacing: 10) {
             Image(systemName: isFiltering ? "line.3.horizontal.decrease.circle" : "text.bubble")
-                .font(.system(size: 24, weight: .medium))
+                .font(.bitchatSystem(size: 24, weight: .medium))
                 .foregroundColor(palette.secondary)
                 .frame(width: 52, height: 52)
                 .background(palette.cardBackground)
@@ -852,7 +886,7 @@ private struct PlaceFeedComposerBar: View {
                 Button(action: onToggleIdentity) {
                     HStack(spacing: 4) {
                         Image(systemName: isPublicHandleActive ? "person.crop.circle.fill" : "theatermasks.fill")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.bitchatSystem(size: 10, weight: .semibold))
                             .foregroundColor(isPublicHandleActive ? palette.accent : PeerColorContrast.selfColor(isDark: colorScheme == .dark))
                         Text(
                             String(
@@ -865,7 +899,7 @@ private struct PlaceFeedComposerBar: View {
                         .foregroundColor(palette.secondary)
                         .lineLimit(1)
                         Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.bitchatSystem(size: 9, weight: .semibold))
                             .foregroundColor(palette.secondary.opacity(0.75))
                     }
                     .padding(.horizontal, 7)
@@ -906,7 +940,7 @@ private struct PlaceFeedComposerBar: View {
                             .foregroundColor(palette.secondary)
                     } else if !pendingAttachments.isEmpty {
                         Image(systemName: "photo.badge.checkmark")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.bitchatSystem(size: 11, weight: .semibold))
                             .foregroundColor(palette.locationAccent)
                         Text(
                             pendingAttachments.count == 1
@@ -920,7 +954,7 @@ private struct PlaceFeedComposerBar: View {
                             pendingAttachments.removeAll()
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 13))
+                                .font(.bitchatSystem(size: 13))
                                 .foregroundColor(palette.secondary)
                         }
                         .buttonStyle(.plain)
@@ -928,7 +962,7 @@ private struct PlaceFeedComposerBar: View {
                         .accessibilityHint(Text(verbatim: "Removes attached photos from this post"))
                     } else if let mediaUploadError {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 11))
+                            .font(.bitchatSystem(size: 11))
                             .foregroundColor(palette.alertRed)
                         Text(mediaUploadError)
                             .bitchatFont(size: 11)
@@ -939,7 +973,7 @@ private struct PlaceFeedComposerBar: View {
                             self.mediaUploadError = nil
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 13))
+                                .font(.bitchatSystem(size: 13))
                                 .foregroundColor(palette.secondary)
                         }
                         .buttonStyle(.plain)
@@ -953,7 +987,7 @@ private struct PlaceFeedComposerBar: View {
             HStack(alignment: .bottom, spacing: 8) {
                 Button(action: onAttachPhoto) {
                     Image(systemName: "photo")
-                        .font(.system(size: 17, weight: .medium))
+                        .font(.bitchatSystem(size: 17, weight: .medium))
                         .foregroundColor(pendingAttachments.isEmpty ? palette.secondary : palette.locationAccent)
                         .frame(width: 32, height: 32)
                 }
@@ -969,7 +1003,7 @@ private struct PlaceFeedComposerBar: View {
                 .textFieldStyle(.plain)
                 .bitchatFont(size: 15)
                 .foregroundColor(palette.primary)
-                .autocorrectionDisabled(false)
+                .privacyAutocorrectionDisabled()
                 #if os(iOS)
                 .textInputAutocapitalization(.sentences)
                 #endif
@@ -990,7 +1024,7 @@ private struct PlaceFeedComposerBar: View {
                             .frame(width: 32, height: 32)
                     } else {
                         Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 26, weight: .medium))
+                            .font(.bitchatSystem(size: 26, weight: .medium))
                             .foregroundColor(sendEnabled ? palette.accent : palette.secondary.opacity(0.4))
                             .frame(width: 32, height: 32)
                     }

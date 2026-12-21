@@ -441,24 +441,37 @@ final class AudioSessionCoordinator: @unchecked Sendable {
     }
 
     #if os(iOS)
+    /// Asynchronously pre-configures the audio session category off the caller's
+    /// thread (e.g. `@MainActor` UI entry points) so main-thread callers never
+    /// block on `queue.sync` behind in-flight CoreAudio work.
+    func schedulePrepareForExternalActivation(_ use: Use) {
+        queue.async { [weak self] in
+            self?.prepareForExternalActivationLocked(use)
+        }
+    }
+
     /// Pre-configures the audio session category before iOS `PushToTalk`
     /// activates the session on our behalf (must NOT call `setActive(true)`).
     /// Uses exclusive `.playAndRecord` (without `.mixWithOthers`) so iOS
     /// PushToTalk grants background transmission audio priority.
     func prepareForExternalActivation(_ use: Use) {
         queue.sync {
-            guard self.holders.isEmpty else { return }
-            let target: Category = (use == .capture || self.currentCategory == .playAndRecord) ? .playAndRecord : .playback
-            do {
-                if target == .playAndRecord {
-                    try self.session.setCategoryForPushToTalk()
-                } else {
-                    try self.session.setCategory(target)
-                }
-                self.currentCategory = target
-            } catch {
-                SecureLogger.warning("AudioSession: failed configuring category for external activation: \(error)", category: .voice)
+            prepareForExternalActivationLocked(use)
+        }
+    }
+
+    private func prepareForExternalActivationLocked(_ use: Use) {
+        guard self.holders.isEmpty else { return }
+        let target: Category = (use == .capture || self.currentCategory == .playAndRecord) ? .playAndRecord : .playback
+        do {
+            if target == .playAndRecord {
+                try self.session.setCategoryForPushToTalk()
+            } else {
+                try self.session.setCategory(target)
             }
+            self.currentCategory = target
+        } catch {
+            SecureLogger.warning("AudioSession: failed configuring category for external activation: \(error)", category: .voice)
         }
     }
 

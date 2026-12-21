@@ -401,15 +401,78 @@ struct VoiceNotePlaybackControllerTests {
         // 2. Undecodable bytes fail cleanly without acquiring a session token.
         let decodeSession = RecordingAudioSession()
         let decodeCoordinator = AudioSessionCoordinator(session: decodeSession)
+        let decodeExclusivity = VoiceNotePlaybackCoordinator()
         let corruptPlayer = EphemeralDataAudioPlayer(
             data: Data("not-valid-audio".utf8),
             sessionCoordinator: decodeCoordinator,
-            exclusivity: VoiceNotePlaybackCoordinator()
+            exclusivity: decodeExclusivity
         )
         corruptPlayer.play()
         await decodeCoordinator.drain()
         #expect(decodeSession.activationCalls.isEmpty)
         #expect(!corruptPlayer.isPlaying)
+        decodeExclusivity.stopAllForPanic()
+        #expect(corruptPlayer.wipedByPanic)
+    }
+
+    @Test func stopAllForPanicReleasesPreparedAndActivePlayersSoDeletedFilesCannotReplay() async throws {
+        let session = RecordingAudioSession()
+        let coordinator = AudioSessionCoordinator(session: session)
+        let exclusivity = VoiceNotePlaybackCoordinator()
+
+        let activeURL = try makeTempVoiceNote(seconds: 10)
+        let scrubbedURL = try makeTempVoiceNote(seconds: 10)
+        defer {
+            try? FileManager.default.removeItem(at: activeURL)
+            try? FileManager.default.removeItem(at: scrubbedURL)
+        }
+        let ephemeralBytes = try Data(contentsOf: activeURL)
+
+        let activeController = VoiceNotePlaybackController(
+            url: activeURL,
+            sessionCoordinator: coordinator,
+            exclusivity: exclusivity
+        )
+        let scrubbedController = VoiceNotePlaybackController(
+            url: scrubbedURL,
+            sessionCoordinator: coordinator,
+            exclusivity: exclusivity
+        )
+        let ephemeralPlayer = EphemeralDataAudioPlayer(
+            data: ephemeralBytes,
+            sessionCoordinator: coordinator,
+            exclusivity: exclusivity
+        )
+
+        activeController.play()
+        await waitUntil { session.activationCalls == [true] && !activeController.isPlaybackStartPending }
+        scrubbedController.seek(to: 0.5)
+        await ephemeralPlayer.loadDurationIfNeeded()
+        #expect(scrubbedController.progress > 0.25)
+        #expect(scrubbedController.duration > 0)
+        #expect(ephemeralPlayer.duration > 0)
+
+        // Simulate panic wipe unlinking voice-note files on disk and tearing down audio playback.
+        try FileManager.default.removeItem(at: activeURL)
+        try FileManager.default.removeItem(at: scrubbedURL)
+        exclusivity.stopAllForPanic()
+        await waitUntil { session.activationCalls == [true, false] }
+
+        #expect(!activeController.isPlaying)
+        #expect(activeController.duration == 0)
+        #expect(activeController.progress == 0)
+        #expect(scrubbedController.duration == 0)
+        #expect(scrubbedController.progress == 0)
+        #expect(ephemeralPlayer.duration == 0)
+
+        // Neither the unlinked file controllers nor the wiped ephemeral buffer may replay post-panic.
+        activeController.play()
+        #expect(!activeController.isPlaying)
+        scrubbedController.play()
+        #expect(!scrubbedController.isPlaying)
+        ephemeralPlayer.play()
+        #expect(!ephemeralPlayer.isPlaying)
+        await coordinator.drain()
     }
 
     @Test func restartingPlaybackSessionDirectlyReleasesPreviousToken() async throws {
@@ -436,5 +499,81 @@ struct VoiceNotePlaybackControllerTests {
         await waitUntil { session.activationCalls.last == false }
         await coordinator.drain()
         #expect(session.activationCalls == [true, false, true, false])
+    }
+
+    @Test func offMainDeallocationInvalidatesTimersAndStopsPlayersOnMainThread() async throws {
+        final class ReleaseBox<Value>: @unchecked Sendable {
+            var value: Value?
+            init(_ value: Value) { self.value = value }
+        }
+
+        let session = RecordingAudioSession()
+        let coordinator = AudioSessionCoordinator(session: session)
+        let url = try makeTempVoiceNote(seconds: 30)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let data = try Data(contentsOf: url)
+
+        let (controllerBox, controllerDeallocated): (ReleaseBox<VoiceNotePlaybackController>, () -> Bool) = await {
+            let controller = VoiceNotePlaybackController(
+                url: url,
+                sessionCoordinator: coordinator,
+                exclusivity: VoiceNotePlaybackCoordinator()
+            )
+            controller.play()
+            await waitUntil {
+                session.activationCalls == [true] && !controller.isPlaybackStartPending
+            }
+            #expect(controller.isPlaying)
+            return (ReleaseBox(controller), { [weak controller] in controller == nil })
+        }()
+
+        let releasedControllerOffMain = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let offMain = !Thread.isMainThread
+                controllerBox.value = nil
+                continuation.resume(returning: offMain)
+            }
+        }
+        #expect(releasedControllerOffMain)
+        #expect(controllerDeallocated())
+
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                continuation.resume()
+            }
+        }
+        await waitUntil { session.activationCalls == [true, false] }
+
+        let (ephemeralBox, ephemeralDeallocated): (ReleaseBox<EphemeralDataAudioPlayer>, () -> Bool) = await {
+            let ephemeral = EphemeralDataAudioPlayer(
+                data: data,
+                sessionCoordinator: coordinator,
+                exclusivity: VoiceNotePlaybackCoordinator()
+            )
+            ephemeral.play()
+            await waitUntil {
+                session.activationCalls == [true, false, true] && !ephemeral.isPlaybackStartPending
+            }
+            #expect(ephemeral.isPlaying)
+            return (ReleaseBox(ephemeral), { [weak ephemeral] in ephemeral == nil })
+        }()
+
+        let releasedEphemeralOffMain = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let offMain = !Thread.isMainThread
+                ephemeralBox.value = nil
+                continuation.resume(returning: offMain)
+            }
+        }
+        #expect(releasedEphemeralOffMain)
+        #expect(ephemeralDeallocated())
+
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                continuation.resume()
+            }
+        }
+        await waitUntil { session.activationCalls == [true, false, true, false] }
+        await coordinator.drain()
     }
 }

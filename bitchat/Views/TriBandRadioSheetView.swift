@@ -6,7 +6,7 @@
 // off-grid radio layers:
 // - Core BLE Mesh (~30–100 m control plane & cross-platform interop)
 // - Band 1: Ultra Wideband (`NearbyInteraction`) centimeter precision
-// - Band 2: P2P Wi-Fi (`WiFiAware` / AWDL) high-speed AEAD local media burst
+// - Band 2: P2P Wi-Fi (AWDL / Bonjour) high-speed AEAD local media burst
 // - Band 3: BLE-attached LoRa bridge (Meshtastic / RNode KISS, 10–40 km)
 //
 // This is free and unencumbered software released into the public domain.
@@ -19,10 +19,18 @@ import SwiftUI
 struct TriBandRadioSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @ThemedPalette private var palette
-    @ObservedObject private var coordinator = TriBandRadioCoordinator.shared
-    @ObservedObject private var uwb = UWBRangingService.shared
-    @ObservedObject private var wifiBulk = WiFiBulkTransferService.shared
-    @ObservedObject private var lora = LoRaBridgeService.shared
+    @ObservedObject private var coordinator: TriBandRadioCoordinator
+    @ObservedObject private var uwb: UWBRangingService
+    @ObservedObject private var wifiBulk: WiFiBulkTransferService
+    @ObservedObject private var lora: LoRaBridgeService
+
+    @MainActor
+    init(coordinator: TriBandRadioCoordinator) {
+        _coordinator = ObservedObject(wrappedValue: coordinator)
+        _uwb = ObservedObject(wrappedValue: coordinator.uwbService)
+        _wifiBulk = ObservedObject(wrappedValue: coordinator.wifiBulkService)
+        _lora = ObservedObject(wrappedValue: coordinator.loraBridgeService)
+    }
 
     private var isStealthMode: Bool {
         PrivacyModeSettings.mode == .stealth
@@ -68,6 +76,7 @@ struct TriBandRadioSheetView: View {
         }
         .themedSheetBackground()
         .foregroundColor(palette.primary)
+        .privacySensitiveSurface()
         .onAppear {
             lora.refreshAirtimeWindow()
         }
@@ -89,7 +98,7 @@ struct TriBandRadioSheetView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: "antenna.radiowaves.left.and.right")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.bitchatSystem(size: 16, weight: .semibold))
                         .foregroundColor(palette.accent)
                     Text(String(
                         localized: "tri_band.overview.title",
@@ -157,7 +166,7 @@ struct TriBandRadioSheetView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: "dot.radiowaves.right")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.bitchatSystem(size: 15, weight: .semibold))
                         .foregroundColor(.cyan)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(String(
@@ -256,7 +265,7 @@ struct TriBandRadioSheetView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: "wifi")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.bitchatSystem(size: 15, weight: .semibold))
                         .foregroundColor(palette.accentBlue)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(String(
@@ -378,7 +387,7 @@ struct TriBandRadioSheetView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: "wave.3.forward.circle.fill")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.bitchatSystem(size: 16, weight: .semibold))
                         .foregroundColor(.orange)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(String(
@@ -404,9 +413,19 @@ struct TriBandRadioSheetView: View {
                         EmptyView()
                     }
                     .labelsHidden()
+                    .disabled(isStealthMode)
                 }
 
-                if lora.isEnabled {
+                if isStealthMode {
+                    Text(String(
+                        localized: "tri_band.lora.stealth_disabled",
+                        defaultValue: "Disabled automatically in Stealth Mode to suppress sub-GHz relay traffic and external BLE radio links.",
+                        comment: "Notice explaining that the LoRa bridge is automatically disabled in Stealth Mode"
+                    ))
+                        .bitchatFont(size: 11)
+                        .foregroundColor(palette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if lora.isEnabled {
                     // Preset selector
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {

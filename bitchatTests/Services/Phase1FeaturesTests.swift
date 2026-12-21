@@ -324,6 +324,72 @@ final class PrivacyScreenTests: XCTestCase {
         XCTAssertTrue(window.subviews.isEmpty)
     }
 
+    func test_appDelegate_hasActiveRAMOnlySurface_failsClosedAndCoversAliasesGroupAndGeoDM() throws {
+        XCTAssertTrue(AppDelegate.hasActiveRAMOnlySurface(in: nil))
+
+        let (runtime, _, suiteName) = AppFlowSmokeTests.makeIsolatedRuntime(start: false)
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertFalse(AppDelegate.hasActiveRAMOnlySurface(in: runtime))
+
+        let noiseKey = Data(repeating: 0x42, count: 32)
+        let stablePeerID = PeerID(hexData: noiseKey)
+        let shortPeerID = stablePeerID.toShort()
+        let creator = GroupMember(
+            fingerprint: runtime.chatViewModel.myNoiseFingerprint(),
+            signingKey: Data(repeating: 0x22, count: 32),
+            nickname: runtime.chatViewModel.nickname
+        )
+        let group = try XCTUnwrap(runtime.chatViewModel.groupStore.createGroup(named: "FieldTeam", creator: creator))
+        let geoPeerID = PeerID(nostr_: String(repeating: "b", count: 64))
+
+        // Persisted/timed DM stays uncovered.
+        runtime.conversations.setSelectedPrivatePeer(stablePeerID)
+        runtime.chatViewModel.setDisappearingTimer(.hours24, for: stablePeerID)
+        XCTAssertFalse(AppDelegate.hasActiveRAMOnlySurface(in: runtime))
+
+        // Ephemeral 1:1 DM covers on both its stable key and its short BLE alias.
+        runtime.chatViewModel.setDisappearingTimer(.ephemeral, for: stablePeerID)
+        XCTAssertTrue(AppDelegate.hasActiveRAMOnlySurface(in: runtime))
+        runtime.conversations.setSelectedPrivatePeer(shortPeerID)
+        XCTAssertTrue(AppDelegate.hasActiveRAMOnlySurface(in: runtime))
+
+        // Closing the chat while an in-memory message exists under the short BLE alias still covers.
+        runtime.conversations.setSelectedPrivatePeer(nil)
+        XCTAssertFalse(AppDelegate.hasActiveRAMOnlySurface(in: runtime))
+        runtime.conversations.append(
+            BitchatMessage(
+                id: "ephem-alias-1",
+                sender: "alice",
+                content: "burn after reading",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: shortPeerID
+            ),
+            to: .directPeer(shortPeerID)
+        )
+        XCTAssertTrue(AppDelegate.hasActiveRAMOnlySurface(in: runtime))
+        runtime.conversations.removeConversation(.directPeer(shortPeerID))
+        XCTAssertFalse(AppDelegate.hasActiveRAMOnlySurface(in: runtime))
+
+        // Ephemeral private group covers.
+        runtime.conversations.setSelectedPrivatePeer(group.peerID)
+        XCTAssertFalse(AppDelegate.hasActiveRAMOnlySurface(in: runtime))
+        runtime.chatViewModel.setDisappearingTimer(.ephemeral, for: group.peerID)
+        XCTAssertTrue(AppDelegate.hasActiveRAMOnlySurface(in: runtime))
+
+        // Ephemeral Geo-DM covers.
+        runtime.conversations.setSelectedPrivatePeer(geoPeerID)
+        XCTAssertFalse(AppDelegate.hasActiveRAMOnlySurface(in: runtime))
+        runtime.chatViewModel.setDisappearingTimer(.ephemeral, for: geoPeerID)
+        XCTAssertTrue(AppDelegate.hasActiveRAMOnlySurface(in: runtime))
+
+        // Closing the private chat clears the active RAM-only surface flag.
+        runtime.conversations.setSelectedPrivatePeer(nil)
+        XCTAssertFalse(AppDelegate.hasActiveRAMOnlySurface(in: runtime))
+    }
+
     func test_privacyScreen_coversOnBackgroundAndUncoversOnWillEnterForegroundWithoutResignFlash() {
         let defaults = makeDefaults()
         let center = NotificationCenter()
@@ -1088,6 +1154,105 @@ final class EncryptedHistoryStoreTests: XCTestCase {
         conversations.setSelectedPrivatePeer(alice)
         XCTAssertTrue(reader.hasActiveEphemeralChat(in: conversations))
     }
+
+    func test_hasActiveRAMOnlyConversation_failsClosedWhileLoadingAndCoversAliases() async {
+        let keychain = MockKeychain()
+        let fileURL = makeTempFileURL()
+        defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+
+        let ephemeralNoiseKey = Data(repeating: 0xEE, count: 32)
+        let ephemeralStablePeer = PeerID(hexData: ephemeralNoiseKey)
+        let ephemeralShortPeer = ephemeralStablePeer.toShort()
+        let unrelatedPeer = PeerID(str: "1111111111111111")
+
+        let writer = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        writer.setTimer(.ephemeral, for: ephemeralStablePeer)
+        writer.save(from: ConversationStore(), nostrKeyMapping: [:], synchronous: true)
+
+        let readGate = DispatchSemaphore(value: 0)
+        defer { readGate.signal() }
+        let pauseFirstRead = OSAllocatedUnfairLock(initialState: true)
+        let fileLocked = OSAllocatedUnfairLock(initialState: true)
+        let reader = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true },
+            readData: { url in
+                let shouldPause = pauseFirstRead.withLock { flag -> Bool in
+                    guard flag else { return false }
+                    flag = false
+                    return true
+                }
+                if shouldPause {
+                    readGate.wait()
+                }
+                if fileLocked.withLock({ $0 }) {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))
+                }
+                return try Data(contentsOf: url)
+            }
+        )
+        // `ChatViewModel.init` launches the initial async history restore on `reader`.
+        let vm = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: SecureIdentityStateManager(keychain),
+            transport: MockTransport(),
+            encryptedHistoryStore: reader
+        )
+        vm.conversations.setSelectedPrivatePeer(unrelatedPeer)
+
+        // Fails closed while the cold-launch async load is in flight.
+        XCTAssertTrue(reader.hasPendingTimerLoad)
+        XCTAssertTrue(vm.hasActiveRAMOnlyConversation())
+
+        readGate.signal()
+        let becameUnavailable = await TestHelpers.waitUntil(
+            { reader.isLoadUnavailable },
+            timeout: TestConstants.settleTimeout
+        )
+        XCTAssertTrue(becameUnavailable)
+
+        // Remains fail-closed while protected data is unavailable.
+        XCTAssertTrue(reader.isLoadUnavailable)
+        XCTAssertTrue(reader.hasPendingTimerLoad)
+        XCTAssertTrue(vm.hasActiveRAMOnlyConversation())
+
+        let recoveryDone = expectation(description: "unlock recovery completes")
+        reader.onProtectedDataRecovery = { _, _ in recoveryDone.fulfill() }
+        fileLocked.withLock { $0 = false }
+        reader.retryLoadAfterProtectedDataAvailable()
+        await fulfillment(of: [recoveryDone], timeout: TestConstants.settleTimeout)
+
+        XCTAssertFalse(reader.hasPendingTimerLoad)
+        XCTAssertFalse(vm.hasActiveRAMOnlyConversation())
+
+        // Short 16-hex alias resolves the 64-hex Noise-key `.ephemeral` timer for both open and in-memory chats.
+        vm.conversations.setSelectedPrivatePeer(ephemeralShortPeer)
+        XCTAssertTrue(vm.hasActiveRAMOnlyConversation())
+        vm.conversations.setSelectedPrivatePeer(nil)
+        XCTAssertFalse(vm.hasActiveRAMOnlyConversation())
+
+        vm.conversations.append(
+            BitchatMessage(
+                id: "ephem-alias-msg",
+                sender: "alice",
+                content: "ephemeral alias message",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: ephemeralShortPeer
+            ),
+            to: .directPeer(ephemeralShortPeer)
+        )
+        XCTAssertTrue(vm.hasActiveRAMOnlyConversation())
+    }
 }
 
 final class FriendInviteTests: XCTestCase {
@@ -1113,26 +1278,36 @@ final class FriendInviteTests: XCTestCase {
     func test_universalAndDeepLinkRoundTrip() throws {
         let (invite, _) = try sampleInvite(nickname: "alice & bob #1 = best")
         let universal = try XCTUnwrap(invite.universalURL)
-        let fragmentUniversal = try XCTUnwrap(invite.universalURL(useFragment: true))
+        let legacyQueryUniversal = try XCTUnwrap(invite.universalURL(useFragment: false))
         let deep = try XCTUnwrap(invite.deepLinkURL)
         let qr = try XCTUnwrap(invite.qrCodeURL)
 
-        // Phase 1 emits `?` for compatibility with released v2.1.x query-only clients.
+        // Default Universal Link places all parameters strictly in the client-only `#` fragment and round-trips.
+        let universalComponents = try XCTUnwrap(URLComponents(url: universal, resolvingAgainstBaseURL: false))
+        let encodedFragment = try XCTUnwrap(universalComponents.percentEncodedFragment)
         XCTAssertEqual(universal.scheme, "https")
         XCTAssertEqual(universal.host, "bitchat.free")
         XCTAssertEqual(universal.path, "/invite")
-        XCTAssertTrue(universal.absoluteString.hasPrefix("https://bitchat.free/invite?"))
+        XCTAssertNil(universal.query)
+        XCTAssertNil(universalComponents.percentEncodedQuery)
+        XCTAssertNotNil(universal.fragment)
+        XCTAssertTrue(universal.absoluteString.hasPrefix("https://bitchat.free/invite#"))
+        XCTAssertFalse(universal.absoluteString.contains("?"))
+        XCTAssertTrue(encodedFragment.contains("k=\(Base64URLCoding.encode(invite.noisePublicKey))"))
+        XCTAssertTrue(encodedFragment.contains("s=\(Base64URLCoding.encode(invite.signingPublicKey))"))
+        XCTAssertTrue(encodedFragment.contains("p=\(invite.nostrNpub)"))
+        XCTAssertTrue(encodedFragment.contains("b=\(Base64URLCoding.encode(invite.bindingSignature))"))
         XCTAssertEqual(FriendInvite.parse(url: universal), invite)
+        XCTAssertEqual(FriendInvite.parse(from: "Add me: \(universal.absoluteString)"), invite)
 
-        // Fragment helper places parameters strictly in the client-only `#` fragment and round-trips.
-        XCTAssertEqual(fragmentUniversal.scheme, "https")
-        XCTAssertEqual(fragmentUniversal.host, "bitchat.free")
-        XCTAssertEqual(fragmentUniversal.path, "/invite")
-        XCTAssertNil(fragmentUniversal.query)
-        XCTAssertNotNil(fragmentUniversal.fragment)
-        XCTAssertTrue(fragmentUniversal.absoluteString.hasPrefix("https://bitchat.free/invite#"))
-        XCTAssertEqual(FriendInvite.parse(url: fragmentUniversal), invite)
-        XCTAssertEqual(FriendInvite.parse(from: "Add me: \(fragmentUniversal.absoluteString)"), invite)
+        // Legacy `?` query helper still parses for backward compatibility with older clients.
+        XCTAssertEqual(legacyQueryUniversal.scheme, "https")
+        XCTAssertEqual(legacyQueryUniversal.host, "bitchat.free")
+        XCTAssertEqual(legacyQueryUniversal.path, "/invite")
+        XCTAssertNotNil(legacyQueryUniversal.query)
+        XCTAssertNil(legacyQueryUniversal.fragment)
+        XCTAssertTrue(legacyQueryUniversal.absoluteString.hasPrefix("https://bitchat.free/invite?"))
+        XCTAssertEqual(FriendInvite.parse(url: legacyQueryUniversal), invite)
 
         XCTAssertEqual(deep.scheme, "bitchat")
         XCTAssertEqual(qr, deep, "In-person QR payload should prefer offline bitchat:// deep link")
@@ -1141,24 +1316,29 @@ final class FriendInviteTests: XCTestCase {
 
     func test_parseExtractsInviteFromFullShareMessageUsingDirectDeepLink() throws {
         let (invite, _) = try sampleInvite(nickname: "bob")
-        XCTAssertTrue(invite.sharePayloadText.contains("https://bitchat.free/invite?"))
+        XCTAssertTrue(invite.sharePayloadText.contains("https://bitchat.free/invite#"))
+        XCTAssertFalse(invite.sharePayloadText.contains("https://bitchat.free/invite?"))
         let parsed = FriendInvite.parse(from: invite.sharePayloadText)
         XCTAssertEqual(parsed, invite)
     }
 
     func test_parseAcceptsFragmentAndQueryUniversalLinksAndRejectsCleartextHTTP() throws {
         let (invite, _) = try sampleInvite(nickname: "carol")
-        let fragmentUniversal = try XCTUnwrap(invite.universalURL(useFragment: true))
+        let fragmentUniversal = try XCTUnwrap(invite.universalURL)
+        XCTAssertNil(fragmentUniversal.query)
+        XCTAssertNotNil(fragmentUniversal.fragment)
         let fragmentPayload = try XCTUnwrap(
             URLComponents(url: fragmentUniversal, resolvingAgainstBaseURL: false)?.percentEncodedFragment
         )
 
-        // Both fragment (`#`) and query (`?`) formats parse across apex and www hosts.
+        // Both fragment (`#`) and legacy query (`?`) formats parse across apex and www hosts.
+        let legacyQueryUniversal = try XCTUnwrap(invite.universalURL(useFragment: false))
         let fragmentWWWURL = try XCTUnwrap(URL(string: "https://www.bitchat.free/invite#\(fragmentPayload)"))
         let queryURL = try XCTUnwrap(URL(string: "https://bitchat.free/invite?\(fragmentPayload)"))
         let queryWWWURL = try XCTUnwrap(URL(string: "https://www.bitchat.free/invite?\(fragmentPayload)"))
         let queryWithSectionAnchor = try XCTUnwrap(URL(string: "https://bitchat.free/invite?\(fragmentPayload)#top"))
         XCTAssertEqual(FriendInvite.parse(url: fragmentUniversal), invite)
+        XCTAssertEqual(FriendInvite.parse(url: legacyQueryUniversal), invite)
         XCTAssertEqual(FriendInvite.parse(url: fragmentWWWURL), invite)
         XCTAssertEqual(FriendInvite.parse(url: queryURL), invite)
         XCTAssertEqual(FriendInvite.parse(url: queryWWWURL), invite)
@@ -1311,6 +1491,7 @@ final class HybridGroupDeliveryTests: XCTestCase {
             conversations.append(message, to: .directPeer(peerID))
         }
         func markPrivateChatUnread(_ peerID: PeerID) { conversations.markUnread(.directPeer(peerID)) }
+        func cancelOutgoingMediaSends(forPeerID peerID: PeerID) {}
         func removePrivateChat(_ peerID: PeerID) { conversations.removeConversation(.directPeer(peerID)) }
         func startPrivateChat(with peerID: PeerID) { selectedPrivateChatPeer = peerID }
         func endPrivateChat() { selectedPrivateChatPeer = nil }
