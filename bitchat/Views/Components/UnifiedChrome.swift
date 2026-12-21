@@ -158,6 +158,7 @@ struct SectionNavMenu<Tab: Hashable>: View {
                         )
                     }
                 }
+                .accessibilityIdentifier(item.accessibilityID ?? "bitchat.nav.tab.\(item.title.lowercased())")
             }
         } label: {
             HStack(spacing: 6) {

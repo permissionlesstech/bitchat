@@ -262,6 +262,7 @@ private struct ComposerTextField: View {
         let text = draftModel.messageText
         TextField("", text: $draftModel.messageText, selection: $draftModel.textSelection, prompt: prompt)
             .focused(focus)
+            .accessibilityIdentifier("bitchat.composer.input")
             .privacyAutocorrectionDisabled(
                 ContentComposerView.shouldDisableAutocorrection(
                     for: text,
@@ -300,6 +301,7 @@ private extension ContentComposerView {
             // Older SwiftUI text fields expose the draft text without the selection.
             TextField("", text: $draftModel.messageText, prompt: prompt)
                 .focused(isTextFieldFocused)
+                .accessibilityIdentifier("bitchat.composer.input")
                 .privacyAutocorrectionDisabled(
                     Self.shouldDisableAutocorrection(
                         for: draftModel.messageText,
@@ -665,9 +667,11 @@ private extension ContentComposerView {
                 micButtonView
                     .opacity(hasText ? 0 : 1)
                     .allowsHitTesting(!hasText)
+                    .accessibilityHidden(hasText)
                 sendButtonView(enabled: hasText)
                     .opacity(hasText ? 1 : 0)
                     .allowsHitTesting(hasText)
+                    .accessibilityHidden(!hasText)
             }
             .modifier(ComposerActionFrame())
         } else {

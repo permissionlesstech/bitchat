@@ -246,6 +246,26 @@ final class PushWakeupService: ObservableObject {
             },
             now: { Date() }
         )
+
+        #if DEBUG
+        /// Deterministic offline dependencies for `--ui-testing` launches so
+        /// Stealth mode activation and push settings never touch live Keychain,
+        /// `.standard`, App Group extension containers, APNs registration, or Tor.
+        static let uiTesting = Dependencies(
+            isNetworkActivationAllowed: { false },
+            isTorEnabled: { NetworkActivationService.persistedTorPreference() },
+            awaitTorReady: { false },
+            isStealthMode: { PrivacyModeSettings.mode == .stealth },
+            performRequest: { _ in throw URLError(.cancelled) },
+            currentNostrIdentity: { nil },
+            requestSystemPushRegistration: {},
+            unregisterSystemPushRegistration: {},
+            favorites: { [:] },
+            blockedNostrPubkeys: { [] },
+            syncExtensionBridge: { _ in },
+            now: { Date() }
+        )
+        #endif
     }
 
     @Published private(set) var state: PushWakeupRegistrationState = .disabled
