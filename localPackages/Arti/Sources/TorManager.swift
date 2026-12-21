@@ -3,6 +3,9 @@ import Foundation
 #if canImport(Network)
 import Network
 #endif
+#if canImport(Security)
+import Security
+#endif
 
 /// Shared SOCKS5 loopback defaults for `TorManager` and `TorURLSession`.
 enum TorProxyDefaults {
@@ -13,6 +16,13 @@ enum TorProxyDefaults {
 // FFI declarations for Arti (Rust)
 @_silgen_name("arti_start")
 private func arti_start(_ dataDir: UnsafePointer<CChar>, _ socksPort: UInt16) -> Int32
+
+@_silgen_name("arti_start_authenticated")
+private func arti_start_authenticated(
+    _: UnsafePointer<CChar>,
+    _: UInt16,
+    _: UnsafePointer<CChar>
+) -> Int32
 
 @_silgen_name("arti_stop")
 private func arti_stop() -> Int32
@@ -32,6 +42,9 @@ private func arti_go_dormant() -> Int32
 @_silgen_name("arti_wake")
 private func arti_wake() -> Int32
 
+@_silgen_name("arti_bound_port")
+private func arti_bound_port() -> Int32
+
 struct ArtiRuntime: Sendable {
     var start: @Sendable (String, UInt16) -> Int32
     var stop: @Sendable () -> Int32
@@ -50,6 +63,10 @@ struct ArtiRuntime: Sendable {
     var beforeRegisterReadyWaiter: (@Sendable () async -> Void)? = nil
     var goDormant: @Sendable () -> Int32 = { -1 }
     var wake: @Sendable () -> Int32 = { -1 }
+    var startAuthenticated: (@Sendable (String, UInt16, String) -> Int32)? = nil
+    var boundPort: @Sendable () -> Int32 = { Int32(TorProxyDefaults.port) }
+    var requestedSocksPort: UInt16 = 0
+    var configureURLSession: @Sendable (UInt16, String?) -> Void = { _, _ in }
 
     static let live = ArtiRuntime(
         start: { path, port in
@@ -88,7 +105,19 @@ struct ArtiRuntime: Sendable {
         restartCooldown: 3.0,
         rebuildURLSession: { TorURLSession.shared.rebuild() },
         goDormant: { arti_go_dormant() },
-        wake: { arti_wake() }
+        wake: { arti_wake() },
+        startAuthenticated: { path, port, authSecret in
+            path.withCString { dptr in
+                authSecret.withCString { sptr in
+                    arti_start_authenticated(dptr, port, sptr)
+                }
+            }
+        },
+        boundPort: { arti_bound_port() },
+        requestedSocksPort: 0,
+        configureURLSession: { port, authSecret in
+            TorURLSession.shared.configureProxy(port: port, authSecret: authSecret)
+        }
     )
 }
 
@@ -102,7 +131,9 @@ public final class TorManager: ObservableObject {
 
     // SOCKS endpoint where Arti listens
     let socksHost: String = TorProxyDefaults.host
-    let socksPort: Int = TorProxyDefaults.port
+    private(set) var socksPort: Int = TorProxyDefaults.port
+    /// Per-run 128-bit hex SOCKS5 authentication secret shared with Arti.
+    private(set) var socksAuthSecret: String?
 
     /// Matches the bootstrap monitor deadline (75s); callers awaiting readiness
     /// should use this default so slow-but-valid bootstraps are not cut short.
@@ -235,6 +266,23 @@ public final class TorManager: ObservableObject {
                 return dataDir
             }
         }
+    }
+
+    nonisolated static func generateSocksAuthSecret() -> String {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        var generated = false
+        #if canImport(Security)
+        if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess {
+            generated = true
+        }
+        #endif
+        if !generated {
+            var rng = SystemRandomNumberGenerator()
+            for index in bytes.indices {
+                bytes[index] = UInt8.random(in: 0...UInt8.max, using: &rng)
+            }
+        }
+        return bytes.map { String(format: "%02x", $0) }.joined()
     }
 
     nonisolated static func decodeBootstrapSummaryBuffer(_ buf: [CChar], written: Int32) -> String {
@@ -478,7 +526,10 @@ public final class TorManager: ObservableObject {
             return
         }
         let host = socksHost
-        let port = socksPort
+        let requestedPort = runtime.requestedSocksPort
+        let candidateAuthSecret: String? = runtime.startAuthenticated != nil
+            ? Self.generateSocksAuthSecret()
+            : nil
         let executor = artiExecutor
         let socksTimeout = runtime.socksProbeTimeout
         let runtime = self.runtime
@@ -492,7 +543,8 @@ public final class TorManager: ObservableObject {
             guard let self else { return }
             let outcome = await executor.start(
                 dirURL: dirURL,
-                socksPort: UInt16(port),
+                socksPort: requestedPort,
+                authSecret: candidateAuthSecret,
                 generation: generation,
                 panicEpoch: panicEpoch,
                 waitForPriorStop: waitForPriorStop,
@@ -527,7 +579,8 @@ public final class TorManager: ObservableObject {
             case .alreadyRunning:
                 SecureLogger.info("TorManager: Arti already running", category: .tor)
             case .started:
-                SecureLogger.info("TorManager: arti_start OK (SOCKS \(host):\(port))", category: .tor)
+                let portLabel = requestedPort == 0 ? "ephemeral" : "\(requestedPort)"
+                SecureLogger.info("TorManager: arti_start OK (SOCKS \(host):\(portLabel))", category: .tor)
             }
 
             let stillCurrent: Bool = await MainActor.run {
@@ -539,6 +592,8 @@ public final class TorManager: ObservableObject {
                     } else {
                         SecureLogger.debug("TorManager: arti_wake on already-running instance returned rc=\(wakeRC)", category: .tor)
                     }
+                } else if case .started = outcome {
+                    self.socksAuthSecret = candidateAuthSecret
                 }
                 if let remediationBeforeStart, self.shutdownRemediation == remediationBeforeStart {
                     self.shutdownRemediation = nil
@@ -555,31 +610,40 @@ public final class TorManager: ObservableObject {
             // after dormancy or an overlapping restart.
             // Timeout exceeds bootstrapPollLoop's 75s deadline because Arti
             // binds the SOCKS port only after bootstrap reaches 100%.
-            let ready = await self.waitForSocksReady(port: port, timeout: socksTimeout, generation: generation)
+            let readyPort = await self.waitForSocksReady(timeout: socksTimeout, generation: generation)
             await MainActor.run {
                 guard generation == self.bootstrapGeneration else { return }
-                self.socksReady = ready
-                if ready {
+                if let readyPort {
+                    self.socksPort = Int(readyPort)
+                    self.runtime.configureURLSession(readyPort, self.socksAuthSecret)
+                    self.socksReady = true
                     SecureLogger.info("TorManager: SOCKS ready at \(self.socksHost):\(self.socksPort)", category: .tor)
                 } else {
+                    self.socksReady = false
                     SecureLogger.error("TorManager: SOCKS not reachable (timeout or early exit)", category: .tor)
                 }
             }
         }
     }
 
-    nonisolated private func waitForSocksReady(port: Int, timeout: TimeInterval, generation: Int) async -> Bool {
+    nonisolated private func currentValidBoundPort() -> UInt16? {
+        let raw = runtime.boundPort()
+        guard raw > 0 && raw <= Int32(UInt16.max) else { return nil }
+        return UInt16(raw)
+    }
+
+    nonisolated private func waitForSocksReady(timeout: TimeInterval, generation: Int) async -> UInt16? {
         let deadline = Date().addingTimeInterval(timeout)
         var attempts = 0
         while Date() < deadline {
-            if Task.isCancelled { return false }
+            if Task.isCancelled { return nil }
             let stillCurrent = await MainActor.run { self.bootstrapGeneration == generation }
-            if !stillCurrent { return false }
+            if !stillCurrent { return nil }
             if runtime.isRunning() != 1 {
-                return false
+                return nil
             }
-            if await runtime.probeSocks(port) {
-                return true
+            if let boundPort = currentValidBoundPort(), await runtime.probeSocks(Int(boundPort)) {
+                return boundPort
             }
             attempts += 1
             // Probe quickly for the first second, then ease to 1s intervals so
@@ -600,7 +664,7 @@ public final class TorManager: ObservableObject {
                 self.didStart = false
                 self.bootstrapMonitorStarted = false
             }
-            return false
+            return nil
         }
 
         await MainActor.run {
@@ -615,7 +679,7 @@ public final class TorManager: ObservableObject {
         let slowSleepNs = max(runtime.pollIntervalNanoseconds * 2, 10_000_000)
         while !Task.isCancelled {
             let stillCurrent = await MainActor.run { self.bootstrapGeneration == generation }
-            if !stillCurrent { return false }
+            if !stillCurrent { return nil }
             if runtime.isRunning() != 1 {
                 let stillStopping = runtime.isRunning() != 0
                 await MainActor.run {
@@ -624,14 +688,14 @@ public final class TorManager: ObservableObject {
                     self.didStart = false
                     self.bootstrapMonitorStarted = false
                 }
-                return false
+                return nil
             }
-            if await runtime.probeSocks(port) {
-                return true
+            if let boundPort = currentValidBoundPort(), await runtime.probeSocks(Int(boundPort)) {
+                return boundPort
             }
             try? await Task.sleep(nanoseconds: slowSleepNs)
         }
-        return false
+        return nil
     }
 
     nonisolated fileprivate static func probeSocksOnce(port socksPort: Int) async -> Bool {
@@ -808,7 +872,6 @@ public final class TorManager: ObservableObject {
             // transitions cleanly to `isReady = true` instead of stranding Arti.
             if !didExitEarly {
                 let slowSleepNs = max(runtime.pollIntervalNanoseconds * 2, 10_000_000)
-                let port = socksPort
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: slowSleepNs)
                     if Task.isCancelled { return }
@@ -816,7 +879,13 @@ public final class TorManager: ObservableObject {
                     let status = runtime.isRunning()
                     let running = status == 1
                     let summary = runtime.bootstrapSummary()
-                    let socksUp = progress >= 100 ? await runtime.probeSocks(port) : false
+                    let boundPort = progress >= 100 ? currentValidBoundPort() : nil
+                    let socksUp: Bool
+                    if let boundPort {
+                        socksUp = await runtime.probeSocks(Int(boundPort))
+                    } else {
+                        socksUp = false
+                    }
 
                     let shouldContinue: Bool = await MainActor.run {
                         guard generation == self.bootstrapGeneration else { return false }
@@ -826,8 +895,12 @@ public final class TorManager: ObservableObject {
                         if !summary.isEmpty, self.bootstrapSummary != summary {
                             self.bootstrapSummary = summary
                         }
-                        if socksUp && !self.socksReady {
-                            self.socksReady = true
+                        if socksUp, let boundPort {
+                            self.socksPort = Int(boundPort)
+                            self.runtime.configureURLSession(boundPort, self.socksAuthSecret)
+                            if !self.socksReady {
+                                self.socksReady = true
+                            }
                         }
                         self.recomputeReady()
                         if self.isReady {
@@ -926,6 +999,7 @@ public final class TorManager: ObservableObject {
         // observe `networkPermitted == true` while Arti is tearing down.
         isReady = false
         socksReady = false
+        socksAuthSecret = nil
         bootstrapProgress = 0
         bootstrapSummary = ""
         bootstrapDidStall = false
@@ -1034,6 +1108,7 @@ public final class TorManager: ObservableObject {
         isDormant = false
         isReady = false
         socksReady = false
+        socksAuthSecret = nil
         bootstrapProgress = 0
         bootstrapSummary = ""
         bootstrapDidStall = false
@@ -1121,6 +1196,7 @@ public final class TorManager: ObservableObject {
             self.awaitingFreshStartAfterStop = true
             self.isReady = false
             self.socksReady = false
+            self.socksAuthSecret = nil
             self.bootstrapProgress = 0
             self.bootstrapSummary = ""
             self.isStarting = true
@@ -1427,6 +1503,7 @@ private actor ArtiLifecycleExecutor {
     func start(
         dirURL: URL,
         socksPort: UInt16,
+        authSecret: String? = nil,
         generation: Int,
         panicEpoch: Int,
         waitForPriorStop: Bool = false,
@@ -1467,7 +1544,12 @@ private actor ArtiLifecycleExecutor {
             var backupValues = URLResourceValues()
             backupValues.isExcludedFromBackup = true
             try? excludedDir.setResourceValues(backupValues)
-            let rc = runtime.start(dirURL.path, socksPort)
+            let rc: Int32
+            if let startAuthenticated = runtime.startAuthenticated, let authSecret {
+                rc = startAuthenticated(dirURL.path, socksPort, authSecret)
+            } else {
+                rc = runtime.start(dirURL.path, socksPort)
+            }
             return rc == 0 ? .started : .failed(rc)
         }) else {
             return .superseded
