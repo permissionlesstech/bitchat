@@ -17,6 +17,11 @@ This test suite uses deterministic in-memory harnesses so protocol, BLE mesh, No
 - `bitchatTests/Mocks/MockTransport.swift`: Lightweight `Transport` double for ViewModel, router, and coordinator tests.
 - `bitchatTests/Mocks/MockKeychain.swift`: Lock-synchronized in-memory `KeychainManagerProtocol` double (`MockKeychain`, `TrackingMockKeychain`) with configurable fault injection.
 
+### 4. iOS UI Tests (`bitchatUITests`)
+- **Files:** `bitchatUITests/BitchatCriticalFlowsUITests.swift`, `bitchat/Services/TestEnvironment.swift`, `AppRuntime.makeForUITesting()`
+- **Purpose:** Drives the real iOS app through its critical flows. The `--ui-testing` launch argument (Debug builds only) starts the app offline, without Bluetooth, and with a temporary keychain and settings store. Add `--ui-testing-show-onboarding` or `--ui-testing-skip-onboarding` to choose the first screen.
+- **Running:** `just test-ios-ui`. These tests have their own scheme, `bitchat (iOS UI Tests)`, so `swift test` and `just test-ios` do not include them. CI compiles them on every pull request and runs them on pushes to `main` and in the merge queue.
+
 ## Writing New Tests
 
 - Prefer **Swift Testing** (`import Testing`, `@Test`, `#expect`) for new tests; XCTest remains supported for legacy suites.

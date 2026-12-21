@@ -6,6 +6,7 @@
 project := "bitchat.xcodeproj"
 macos_scheme := "bitchat (macOS)"
 ios_scheme := "bitchat (iOS)"
+ios_ui_scheme := "bitchat (iOS UI Tests)"
 derived_data := ".DerivedData"
 
 default:
@@ -14,6 +15,7 @@ default:
     @echo "  just build              Build the macOS app without signing"
     @echo "  just test               Run the SwiftPM test suite"
     @echo "  just test-ios           Run tests on the iPhone 17 simulator"
+    @echo "  just test-ios-ui        Run UI tests on the iPhone 17 simulator"
     @echo "  just clean              Remove repo-local build artifacts only"
     @echo "  just nuke               Also remove nested package build caches"
     @echo "  just check              Validate the development environment"
@@ -45,6 +47,9 @@ test:
 
 test-ios: check
     @xcodebuild -project "{{project}}" -scheme "{{ios_scheme}}" -sdk iphonesimulator -destination 'platform=iOS Simulator,name=iPhone 17' -derivedDataPath "{{derived_data}}" test
+
+test-ios-ui: check
+    @xcodebuild -project "{{project}}" -scheme "{{ios_ui_scheme}}" -sdk iphonesimulator -destination 'platform=iOS Simulator,name=iPhone 17' -derivedDataPath "{{derived_data}}" test
 
 # Artifact-only cleanup. In particular, this recipe never invokes Git and
 # never writes, moves, restores, or removes source/configuration files.

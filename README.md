@@ -144,6 +144,11 @@ swift test
 xcodebuild -project bitchat.xcodeproj -scheme "bitchat (iOS)" \
   -sdk iphonesimulator \
   -destination 'platform=iOS Simulator,name=iPhone 17' test
+
+# iOS UI tests (a separate scheme)
+xcodebuild -project bitchat.xcodeproj -scheme "bitchat (iOS UI Tests)" \
+  -sdk iphonesimulator \
+  -destination 'platform=iOS Simulator,name=iPhone 17' test
 ```
 
 If `iPhone 17` is unavailable, choose an installed simulator from:
@@ -169,7 +174,8 @@ project, configuration, or entitlement files.
 
 `just clean` removes only `.DerivedData/` and `.build/`. It does not invoke Git
 or restore tracked files, so uncommitted work is preserved. `just test` runs the
-SwiftPM suite and `just test-ios` runs the iPhone 17 simulator suite.
+SwiftPM suite, `just test-ios` runs the iPhone 17 simulator suite, and
+`just test-ios-ui` runs the UI tests on the same simulator.
 
 ## Localization
 

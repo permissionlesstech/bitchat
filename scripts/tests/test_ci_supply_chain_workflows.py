@@ -382,6 +382,24 @@ class BuildIosAndSwiftTestsHardeningTests(unittest.TestCase):
                 self.assertIn("github.event_name == 'push'", line)
                 self.assertIn("github.event_name == 'merge_group'", line)
 
+    def test_ios_ui_tests_compile_on_prs_and_execute_on_main(self) -> None:
+        directives = strip_comments(SWIFT_TESTS_WORKFLOW.read_text(encoding="utf-8"))
+        steps = [
+            step
+            for step in re.split(r"(?m)^      - ", directives)
+            if '-scheme "bitchat (iOS UI Tests)"' in step
+        ]
+        build_steps = [step for step in steps if "build-for-testing" in step]
+        run_steps = [step for step in steps if "test-without-building" in step]
+        self.assertEqual(len(build_steps), 1, "Expected one UI test build step")
+        self.assertEqual(len(run_steps), 1, "Expected one UI test run step")
+
+        self.assertNotRegex(build_steps[0], r"(?m)^        if:", "UI tests must compile on every PR")
+        self.assertIn("github.event_name == 'push'", run_steps[0])
+        self.assertIn("github.event_name == 'merge_group'", run_steps[0])
+        for step in steps:
+            self.assertIn("-onlyUsePackageVersionsFromResolvedFile", step)
+
     def test_macos_host_bundle_tests_actually_execute_in_ci(self) -> None:
         directives = strip_comments(SWIFT_TESTS_WORKFLOW.read_text(encoding="utf-8"))
         run_blocks = extract_run_blocks(directives)

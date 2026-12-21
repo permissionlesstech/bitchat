@@ -349,7 +349,7 @@ jobs:
   ios-tests:
     name: Run iOS simulator tests
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     steps:
       - name: Checkout code
@@ -461,6 +461,36 @@ jobs:
             -onlyUsePackageVersionsFromResolvedFile \
             "${test_filters[@]}" \
             test
+
+      # Only this scheme contains the UI tests. Pull requests compile them, so
+      # a stale test fails here without slowing the job; pushes to main and
+      # merge queue runs also run them. Both steps reuse the app built above.
+      - name: Build iOS UI tests
+        env:
+          DESTINATION_ID: ${{ steps.destination.outputs.id }}
+        run: |
+          set -o pipefail
+          xcodebuild -project bitchat.xcodeproj \
+            -scheme "bitchat (iOS UI Tests)" \
+            -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,id=$DESTINATION_ID" \
+            CODE_SIGNING_ALLOWED=NO \
+            -onlyUsePackageVersionsFromResolvedFile \
+            build-for-testing
+
+      - name: Run iOS UI tests
+        if: github.event_name == 'push' || github.event_name == 'merge_group'
+        env:
+          DESTINATION_ID: ${{ steps.destination.outputs.id }}
+        run: |
+          set -o pipefail
+          xcodebuild -project bitchat.xcodeproj \
+            -scheme "bitchat (iOS UI Tests)" \
+            -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,id=$DESTINATION_ID" \
+            CODE_SIGNING_ALLOWED=NO \
+            -onlyUsePackageVersionsFromResolvedFile \
+            test-without-building
 
   # Blocking since the backlog reached zero (all violations fixed; rules the
   # codebase deliberately breaks are disabled in .swiftlint.yml). --strict
