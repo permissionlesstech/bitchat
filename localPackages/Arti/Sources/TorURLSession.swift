@@ -288,17 +288,10 @@ public final class TorURLSession: @unchecked Sendable {
         evictIdleGeoSessionsLocked(preserving: nil, into: &evictedSessions)
     }
 
-    public func session(for context: IsolationContext) -> URLSession {
-        var evictedSessions: [URLSession] = []
-        defer {
-            for evicted in evictedSessions {
-                evicted.invalidateAndCancel()
-            }
-        }
-
-        lock.lock()
-        defer { lock.unlock() }
-
+    private func sessionLocked(
+        for context: IsolationContext,
+        evictedSessions: inout [URLSession]
+    ) -> URLSession {
         if useTorProxy {
             if context.isDynamicGeohash {
                 if let existing = geoTorSessions[context] {
@@ -332,6 +325,92 @@ public final class TorURLSession: @unchecked Sendable {
             defaultSession = created
             return created
         }
+    }
+
+    public func session(for context: IsolationContext) -> URLSession {
+        var evictedSessions: [URLSession] = []
+        defer {
+            for evicted in evictedSessions {
+                evicted.invalidateAndCancel()
+            }
+        }
+
+        lock.lock()
+        defer { lock.unlock() }
+        return sessionLocked(for: context, evictedSessions: &evictedSessions)
+    }
+
+    /// Atomically looks up (or creates) the `URLSession` for `context`, creates a
+    /// `URLSessionDataTask`, and attaches `delegate` while holding `lock`.
+    ///
+    /// Performing lookup, task creation, and delegate assignment under `lock`
+    /// prevents concurrent `rebuild()`, `rotateSession(for:)`, and eviction calls
+    /// from invalidating the session beforehand (which raises CFNetwork's
+    /// `NSGenericException`) or cancelling a suspended task before its delegate
+    /// is attached (which would drop `didCompleteWithError`).
+    public func dataTask(
+        for context: IsolationContext,
+        with request: URLRequest,
+        delegate: URLSessionTaskDelegate? = nil
+    ) -> URLSessionDataTask {
+        var evictedSessions: [URLSession] = []
+        defer {
+            for evicted in evictedSessions {
+                evicted.invalidateAndCancel()
+            }
+        }
+
+        lock.lock()
+        defer { lock.unlock() }
+        let session = sessionLocked(for: context, evictedSessions: &evictedSessions)
+        let task = session.dataTask(with: request)
+        task.delegate = delegate
+        return task
+    }
+
+    /// Fail-closed variant of `dataTask(for:with:delegate:)` that atomically
+    /// checks `useTorProxy == true` under `lock` before creating the task,
+    /// returning `nil` when direct/clearnet mode is active.
+    public func torOnlyDataTask(
+        for context: IsolationContext,
+        with request: URLRequest,
+        delegate: URLSessionTaskDelegate? = nil
+    ) -> URLSessionDataTask? {
+        var evictedSessions: [URLSession] = []
+        defer {
+            for evicted in evictedSessions {
+                evicted.invalidateAndCancel()
+            }
+        }
+
+        lock.lock()
+        defer { lock.unlock() }
+        guard useTorProxy else { return nil }
+        let session = sessionLocked(for: context, evictedSessions: &evictedSessions)
+        let task = session.dataTask(with: request)
+        task.delegate = delegate
+        return task
+    }
+
+    /// Atomically looks up (or creates) the `URLSession` for `context` and creates
+    /// a `URLSessionWebSocketTask` while holding `lock`, eliminating the
+    /// invalidation race against concurrent `rebuild()`, `rotateSession(for:)`,
+    /// and eviction calls.
+    public func webSocketTask(
+        for context: IsolationContext,
+        with url: URL
+    ) -> URLSessionWebSocketTask {
+        var evictedSessions: [URLSession] = []
+        defer {
+            for evicted in evictedSessions {
+                evicted.invalidateAndCancel()
+            }
+        }
+
+        lock.lock()
+        defer { lock.unlock() }
+        let session = sessionLocked(for: context, evictedSessions: &evictedSessions)
+        return session.webSocketTask(with: url)
     }
 
     /// Rotates the SOCKS5 circuit isolation credential for `context` so the
