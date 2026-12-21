@@ -185,7 +185,6 @@ final class NetworkActivationService: ObservableObject {
     private final class UITestReachabilityMonitor: NetworkReachabilityMonitoring {
         var isReachable: Bool { false }
         var reachabilityPublisher: AnyPublisher<Bool, Never> { Empty().eraseToAnyPublisher() }
-        var pathDidChangePublisher: AnyPublisher<Void, Never> { Empty().eraseToAnyPublisher() }
         var pathChangeEventPublisher: AnyPublisher<NetworkPathChangeEvent, Never> { Empty().eraseToAnyPublisher() }
         func start() {}
         func stop() {}
@@ -195,6 +194,7 @@ final class NetworkActivationService: ObservableObject {
         func setAutoStartAllowed(_: Bool) {}
         func startIfNeeded() {}
         func shutdownCompletely() {}
+        func handleNetworkPathChange(interfaceChanged _: Bool) {}
     }
 
     private final class UITestRelayController: NetworkActivationRelayControlling {
