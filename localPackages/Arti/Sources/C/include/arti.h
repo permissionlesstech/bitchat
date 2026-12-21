@@ -13,7 +13,7 @@ extern "C" {
  * @param data_dir Path to data directory for Tor state (C string)
  * @param socks_port Port for SOCKS5 proxy (e.g., 39050)
  * @return 0 on success, negative on error:
- *         -1: already running
+ *         -1: already running or prior runtime is still reaping (arti_is_running() == 2)
  *         -2: invalid data_dir
  *         -3: runtime initialization failed
  *         -4: bootstrap failed
@@ -23,14 +23,19 @@ int32_t arti_start(const char *data_dir, uint16_t socks_port);
 /**
  * Stop Arti gracefully.
  *
- * @return 0 on success, -1 if not running
+ * @return 0 when fully stopped and all runtime threads/locks/FDs have exited,
+ *         1 when shutdown was initiated (or is already in progress) and
+ *           background runtime reaping is still unwinding (arti_is_running() == 2),
+ *        -1 if not running and no runtime reap is in flight
  */
 int32_t arti_stop(void);
 
 /**
- * Check if Arti is currently running.
+ * Check if Arti is currently running or still reaping a prior runtime.
  *
- * @return 1 if running, 0 if not running
+ * @return 1 if actively running,
+ *         2 if stopping (background runtime reaper still unwinding),
+ *         0 if stopped
  */
 int32_t arti_is_running(void);
 
@@ -46,7 +51,7 @@ int32_t arti_bootstrap_progress(void);
  *
  * @param buf Buffer to write the summary into
  * @param len Length of the buffer
- * @return Number of bytes written, -1 on error
+ * @return Number of bytes written (excluding null terminator), -1 if buf is null or len <= 0
  */
 int32_t arti_bootstrap_summary(char *buf, int32_t len);
 
