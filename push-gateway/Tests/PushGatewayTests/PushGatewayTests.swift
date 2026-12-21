@@ -805,13 +805,13 @@ struct PushGatewayTests {
         #expect(!storeA.markEventSeenIfNew("evt-persisted-1", now: baseDate))
         storeA.flush()
 
-        // Reloading from disk after a Fly restart remembers already-pushed event IDs.
+        // Reloading from disk after a Fly restart remembers already-pushed event IDs via HMAC-salted SQLite.
         let reloaded = RegistrationStore(persistenceURL: persistURL, now: { clock.value })
         #expect(!reloaded.markEventSeenIfNew("evt-persisted-1", now: baseDate))
 
-        // Cluster anti-entropy snapshot sync transfers seenEventIDs to failover peers.
+        // Cluster anti-entropy snapshot sync from the live node transfers seenEventIDs to failover peers.
         let storeB = RegistrationStore(now: { clock.value })
-        _ = storeB.merge(snapshot: reloaded.snapshot(now: baseDate), now: baseDate)
+        _ = storeB.merge(snapshot: storeA.snapshot(now: baseDate), now: baseDate)
         #expect(!storeB.markEventSeenIfNew("evt-persisted-1", now: baseDate))
 
         // After seenEventTTL (72h), old seen markers expire cleanly.
@@ -835,6 +835,17 @@ struct PushGatewayTests {
         )
     }
 
+    private static func combinedSQLiteDiskBytes(at dbURL: URL) throws -> Data {
+        var bytes = try Data(contentsOf: dbURL)
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = URL(fileURLWithPath: dbURL.path + suffix)
+            if let sidecarData = try? Data(contentsOf: sidecar) {
+                bytes.append(sidecarData)
+            }
+        }
+        return bytes
+    }
+
     @Test func removedRegistrationsAndDeliveryMarkersReachDiskOnlyAsDigests() throws {
         let base = Date(timeIntervalSince1970: 1_750_000_000)
         let tempDir = FileManager.default.temporaryDirectory
@@ -850,9 +861,13 @@ struct PushGatewayTests {
         _ = store.unregister(pubkeyHex: pubkey, token: token, now: base.addingTimeInterval(1))
         store.flush()
 
-        let text = try String(contentsOf: url, encoding: .utf8)
-        #expect(!text.contains(pubkey))
-        #expect(!text.contains(token))
+        let dbURL = RegistrationStore.databaseURL(for: url)
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        #expect(FileManager.default.fileExists(atPath: dbURL.path))
+        let diskBytes = try Self.combinedSQLiteDiskBytes(at: dbURL)
+        #expect(diskBytes.range(of: Data(pubkey.utf8)) == nil)
+        #expect(diskBytes.range(of: Data(token.utf8)) == nil)
+        #expect(diskBytes.range(of: Data(Self.hashEvent.utf8)) == nil)
 
         // The digests still do their work after a restart.
         let reloaded = RegistrationStore(persistenceURL: url, now: { base })
@@ -882,9 +897,13 @@ struct PushGatewayTests {
         let store = RegistrationStore(persistenceURL: url, now: { base })
         store.flush()
 
-        let text = try String(contentsOf: url, encoding: .utf8)
-        #expect(!text.contains(pubkey))
-        #expect(!text.contains(token))
+        let dbURL = RegistrationStore.databaseURL(for: url)
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        #expect(FileManager.default.fileExists(atPath: dbURL.path))
+        let diskBytes = try Self.combinedSQLiteDiskBytes(at: dbURL)
+        #expect(diskBytes.range(of: Data(pubkey.utf8)) == nil)
+        #expect(diskBytes.range(of: Data(token.utf8)) == nil)
+        #expect(diskBytes.range(of: Data(Self.hashEvent.utf8)) == nil)
         #expect(store.hasDelivered(eventID: Self.hashEvent, deviceToken: token, now: base))
         #expect(store.snapshot(now: base).tombstones[RegistrationStore.tombstoneKey(pubkeyHex: pubkey, token: token)] != nil)
     }
@@ -918,8 +937,11 @@ struct PushGatewayTests {
             #expect(reloaded.allRegisteredPubkeys == [pubkey])
             reloaded.flush()
         }
-        let rewritten = try String(contentsOf: tempDir.appendingPathComponent("registrations-0.json"), encoding: .utf8)
-        #expect(!rewritten.contains(signed))
+        let legacy0 = tempDir.appendingPathComponent("registrations-0.json")
+        let db0 = RegistrationStore.databaseURL(for: legacy0)
+        #expect(!FileManager.default.fileExists(atPath: legacy0.path))
+        let rewrittenBytes = try Self.combinedSQLiteDiskBytes(at: db0)
+        #expect(rewrittenBytes.range(of: Data(signed.utf8)) == nil)
     }
 
     @Test func replicatedTombstonesRemoveOnlyTheOlderDevice() {
@@ -966,15 +988,18 @@ struct PushGatewayTests {
         let blocker = tempDir.appendingPathComponent("blocked")
         try Data().write(to: blocker)
         let url = blocker.appendingPathComponent("registrations.json")
+        let dbURL = RegistrationStore.databaseURL(for: url)
 
         let store = RegistrationStore(persistenceURL: url)
         _ = store.register(pubkeyHex: Self.hashPubkey, device: Self.hashDevice(Self.hashToken, updatedAt: Date()))
         store.flush()
-        #expect(!FileManager.default.fileExists(atPath: url.path))
+        #expect(!FileManager.default.fileExists(atPath: dbURL.path))
 
         try FileManager.default.removeItem(at: blocker)
         store.flush()
-        #expect(FileManager.default.fileExists(atPath: url.path))
+        #expect(FileManager.default.fileExists(atPath: dbURL.path))
+        let reloaded = RegistrationStore(persistenceURL: url)
+        #expect(reloaded.devices(forPubkeyHex: Self.hashPubkey).count == 1)
     }
 
     @Test func shippedFlyConfigKeepsInternalRoutesOffThePublicPort() throws {
@@ -2586,12 +2611,14 @@ struct PushGatewayTests {
         }
         #expect(store.diskWriteCount == 0)
 
-        // Synchronous flush persists everything in a single coalesced write with 0o600 permissions.
+        // Synchronous flush persists everything in a single coalesced SQLite transaction with 0o600 permissions.
+        let dbURL = RegistrationStore.databaseURL(for: persistURL)
         store.flush()
         #expect(store.diskWriteCount == 1)
-        #expect(FileManager.default.fileExists(atPath: persistURL.path))
+        #expect(!FileManager.default.fileExists(atPath: persistURL.path))
+        #expect(FileManager.default.fileExists(atPath: dbURL.path))
 
-        let attrs = try FileManager.default.attributesOfItem(atPath: persistURL.path)
+        let attrs = try FileManager.default.attributesOfItem(atPath: dbURL.path)
         let posixPerms = try #require((attrs[.posixPermissions] as? NSNumber)?.intValue)
         #expect((posixPerms & 0o777) == 0o600)
 
@@ -2616,7 +2643,7 @@ struct PushGatewayTests {
         try await waitUntil(timeout: 2.0) { store.diskWriteCount >= 2 }
         #expect(store.diskWriteCount == 2)
 
-        let attrsAfter = try FileManager.default.attributesOfItem(atPath: persistURL.path)
+        let attrsAfter = try FileManager.default.attributesOfItem(atPath: dbURL.path)
         let posixPermsAfter = try #require((attrsAfter[.posixPermissions] as? NSNumber)?.intValue)
         #expect((posixPermsAfter & 0o777) == 0o600)
 
@@ -3712,16 +3739,19 @@ struct PushGatewayTests {
             default: #expect(!store.merge(snapshot: RegistrationSnapshot(tombstones: [pairKey: deletedAt])))
             }
             store.flush()
-            let oldReader = try JSONDecoder().decode(RegistrationSnapshot.self, from: Data(contentsOf: url))
-            #expect(oldReader.tombstones.isEmpty)
+            #expect(store.sqliteTombstoneVerifiedForTesting(pairKey: pairKey) == false)
 
             let restored = open()
+            #expect(restored.sqliteTombstoneVerifiedForTesting(pairKey: pairKey) == false)
             #expect(restored.snapshot().tombstones[pairKey] == deletedAt)
             #expect(!restored.applyRemoteRegister(pubkeyHex: pubkey, device: device))
             #expect(restored.devices(forPubkeyHex: pubkey).isEmpty)
             restored.flush()
-            let promoted = try JSONDecoder().decode(RegistrationSnapshot.self, from: Data(contentsOf: url))
-            #expect(promoted.tombstones[pairKey] == deletedAt)
+            #expect(restored.sqliteTombstoneVerifiedForTesting(pairKey: pairKey) == true)
+
+            let afterPromotion = open()
+            #expect(afterPromotion.sqliteTombstoneVerifiedForTesting(pairKey: pairKey) == true)
+            #expect(afterPromotion.snapshot().tombstones[pairKey] == deletedAt)
         }
     }
 
@@ -4907,8 +4937,9 @@ struct PushGatewayTests {
 
         store.register(pubkeyHex: Self.hashPubkey, device: Self.hashDevice(Self.hashToken, updatedAt: baseNow), now: baseNow)
         store.flush()
-        #expect(FileManager.default.fileExists(atPath: persistURL.path))
-        let attrs = try FileManager.default.attributesOfItem(atPath: persistURL.path)
+        let dbURL = RegistrationStore.databaseURL(for: persistURL)
+        #expect(FileManager.default.fileExists(atPath: dbURL.path))
+        let attrs = try FileManager.default.attributesOfItem(atPath: dbURL.path)
         let perms = try #require((attrs[.posixPermissions] as? NSNumber)?.intValue)
         #expect((perms & 0o777) == 0o600)
     }

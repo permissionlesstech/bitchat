@@ -5,6 +5,10 @@
 FROM swift:6.0-noble@sha256:2534616661192dcd95b129fa6f6a2b776ec1b3f38e31ef758f20f5b986d4f222 AS build
 WORKDIR /src
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libsqlite3-dev pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
 # Copy only the local secp256k1 package and push-gateway sources.
 COPY localPackages/BitSecp256k1 /src/localPackages/BitSecp256k1
 COPY push-gateway /src/push-gateway
@@ -16,7 +20,7 @@ FROM swift:6.0-noble-slim@sha256:8ca4bbb0bf9aa0e97f1a3f9e5aa3cd62387479696300c7d
 WORKDIR /app
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates libsqlite3-0 \
     && rm -rf /var/lib/apt/lists/* \
     && command -v setpriv >/dev/null \
     && useradd --system --user-group --create-home --shell /usr/sbin/nologin bitchat \
