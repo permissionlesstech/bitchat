@@ -28,7 +28,7 @@ const LOCAL_RESOURCE_TIMEOUT: Duration = Duration::from_secs(5);
 const BOOTSTRAP_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_CONCURRENT_SOCKS_TASKS: usize = 128;
-/// Clients that have not finished the SOCKS5 handshake. Any local process can
+/// Clients that have not sent the SOCKS password yet. Any local process can
 /// open these, so they do not count toward `MAX_CONCURRENT_SOCKS_TASKS`, and a
 /// new one replaces the oldest when the limit is reached.
 const MAX_PENDING_HANDSHAKES: usize = 64;
@@ -878,7 +878,10 @@ async fn serve_socks_connections(
     loop {
         let has_free_slot = socks_tasks.len() < MAX_CONCURRENT_SOCKS_TASKS;
         tokio::select! {
-            accept_result = listener.accept(), if has_free_slot => {
+            // Finished and replaced handshakes stay in the set until they are
+            // joined, so cap the set too, or fast reconnects could grow it.
+            accept_result = listener.accept(),
+                if has_free_slot && handshakes.len() < 2 * MAX_PENDING_HANDSHAKES => {
                 match accept_result {
                     Ok((stream, peer_addr)) => {
                         pending_handshakes.retain(|handshake| !handshake.is_finished());
@@ -888,7 +891,7 @@ async fn serve_socks_connections(
                             }
                         }
                         pending_handshakes.push_back(handshakes.spawn(
-                            socks::accept_socks_request(
+                            socks::authenticate_socks_client(
                                 stream,
                                 peer_addr,
                                 expected_auth_secret.clone(),
@@ -908,17 +911,13 @@ async fn serve_socks_connections(
             }
             Some(handshake) = handshakes.join_next(), if has_free_slot => {
                 match handshake {
-                    Ok(Ok((stream, request))) => {
+                    Ok(Ok(socks_client)) => {
                         let task_client = client.clone();
                         let task_isolation = isolation.clone();
                         socks_tasks.spawn(async move {
-                            if let Err(e) = socks::relay_socks_request(
-                                stream,
-                                request,
-                                task_client,
-                                task_isolation,
-                            )
-                            .await
+                            if let Err(e) =
+                                socks::relay_socks_client(socks_client, task_client, task_isolation)
+                                    .await
                             {
                                 tracing::debug!("SOCKS relay error: {}", e);
                             }
@@ -1132,8 +1131,8 @@ mod tests {
                 serve_socks_connections(listener, client, isolation, None, shutdown_rx).await;
             });
 
-            // Send a complete CONNECT request and wait until the relay task holds
-            // its own `Arc<TorClient>` clone.
+            // Finish the method exchange and wait until the relay task, parked on
+            // the CONNECT request, holds its own `Arc<TorClient>` clone.
             let mut tcp_client = TcpStream::connect(addr).await.unwrap();
             tokio::io::AsyncWriteExt::write_all(&mut tcp_client, &[0x05, 0x01, 0x00])
                 .await
@@ -1143,12 +1142,6 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(method_reply, [0x05, 0x00]);
-            let mut request = vec![0x05, 0x01, 0x00, 0x03, 15];
-            request.extend_from_slice(b"example.invalid");
-            request.extend_from_slice(&443u16.to_be_bytes());
-            tokio::io::AsyncWriteExt::write_all(&mut tcp_client, &request)
-                .await
-                .unwrap();
             tokio::time::timeout(Duration::from_secs(5), async {
                 while weak_client.strong_count() < 2 {
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1749,6 +1742,31 @@ mod tests {
             .await
             .expect("oldest silent client should be dropped");
             assert!(matches!(closed, Ok(0) | Err(_)));
+
+            // Newer silent clients replace each other, not the authenticated client
+            // that has not sent its CONNECT request yet. Keep only one client of the
+            // first batch, so the test stays far below a 256 descriptor limit.
+            let mut last = silent.pop().unwrap();
+            silent.clear();
+            for _ in 0..MAX_PENDING_HANDSHAKES {
+                silent.push(TcpStream::connect(addr).await.unwrap());
+            }
+            let closed = tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::io::AsyncReadExt::read(&mut last, &mut byte),
+            )
+            .await
+            .expect("the first batch of silent clients should be dropped");
+            assert!(matches!(closed, Ok(0) | Err(_)));
+            // Port 0 is refused locally, so the reply does not need a Tor circuit.
+            tokio::io::AsyncWriteExt::write_all(&mut conn, &[0x05, 0x01, 0, 0x01, 1, 2, 3, 4, 0, 0])
+                .await
+                .unwrap();
+            let mut reply = [0u8; 10];
+            tokio::io::AsyncReadExt::read_exact(&mut conn, &mut reply)
+                .await
+                .expect("authenticated client should survive the flood");
+            assert_eq!(reply[..2], [0x05, 0x01]);
 
             let _ = shutdown_tx.send(());
             server.await.unwrap();

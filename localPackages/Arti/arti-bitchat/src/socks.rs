@@ -141,47 +141,61 @@ impl IsolationRegistry {
     }
 }
 
-#[derive(Debug)]
-pub struct ParsedSocksRequest {
-    tor_addr: TorAddr,
+/// A local client that passed the SOCKS5 method and password exchange.
+pub struct AuthenticatedClient {
+    stream: TcpStream,
+    peer_addr: SocketAddr,
     isolation_key: Option<(Vec<u8>, Vec<u8>)>,
 }
 
-/// Authenticate a local SOCKS5 client and read its CONNECT request.
-pub async fn accept_socks_request(
+/// Run the SOCKS5 method and password exchange for a new local connection.
+pub async fn authenticate_socks_client(
     mut stream: TcpStream,
     peer_addr: SocketAddr,
     expected_auth_secret: Option<Arc<AuthSecret>>,
-) -> io::Result<(TcpStream, ParsedSocksRequest)> {
+) -> io::Result<AuthenticatedClient> {
     // Disable Nagle on the local loopback socket to avoid delayed-ACK stalls on
     // small SOCKS5 handshake replies and WebSocket control/event frames.
     let _ = stream.set_nodelay(true);
 
-    // Bound the local SOCKS5 greeting + request handshake so a stalled client
-    // cannot leak tasks or file descriptors indefinitely.
     let expected_secret_bytes = expected_auth_secret.as_deref().map(AuthSecret::as_bytes);
-    let parsed = tokio::time::timeout(
-        SOCKS5_HANDSHAKE_TIMEOUT,
-        read_socks5_request(&mut stream, peer_addr, expected_secret_bytes),
-    )
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 handshake timed out"))??;
-    Ok((stream, parsed))
+    let isolation_key =
+        handshake_step(negotiate_auth(&mut stream, expected_secret_bytes)).await?;
+    Ok(AuthenticatedClient {
+        stream,
+        peer_addr,
+        isolation_key,
+    })
 }
 
-/// Connect an accepted request through Tor and relay it until either side ends.
-pub async fn relay_socks_request(
-    mut stream: TcpStream,
-    parsed: ParsedSocksRequest,
+/// Bound a local SOCKS5 handshake step so a stalled client cannot leak tasks
+/// or file descriptors indefinitely.
+async fn handshake_step<T>(step: impl std::future::Future<Output = io::Result<T>>) -> io::Result<T> {
+    tokio::time::timeout(SOCKS5_HANDSHAKE_TIMEOUT, step)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 handshake timed out"))?
+}
+
+/// Read the client's CONNECT request, then relay it through Tor until either
+/// side ends.
+pub async fn relay_socks_client(
+    client_conn: AuthenticatedClient,
     client: Arc<TorClient<PreferredRuntime>>,
     isolation: Arc<IsolationRegistry>,
 ) -> io::Result<()> {
-    let connect_result = if let Some(key) = parsed.isolation_key {
+    let AuthenticatedClient {
+        mut stream,
+        peer_addr,
+        isolation_key,
+    } = client_conn;
+    let tor_addr = handshake_step(read_connect_request(&mut stream, peer_addr)).await?;
+
+    let connect_result = if let Some(key) = isolation_key {
         let mut prefs = StreamPrefs::new();
         prefs.set_isolation(isolation.token_for(key));
-        client.connect_with_prefs(parsed.tor_addr, &prefs).await
+        client.connect_with_prefs(tor_addr, &prefs).await
     } else {
-        client.connect(parsed.tor_addr).await
+        client.connect(tor_addr).await
     };
 
     let mut tor_stream = match connect_result {
@@ -205,17 +219,17 @@ pub async fn relay_socks_request(
     // (client EOF propagates shutdown to Tor without truncating the response)
     // while closing completely idle streams after `SOCKS5_STREAM_IDLE_TIMEOUT`.
     if let Err(e) = proxy_bidirectional(&mut stream, &mut tor_stream).await {
-        tracing::debug!("SOCKS bidirectional copy error: {}", e);
+        tracing::debug!("SOCKS bidirectional copy error for {}: {}", peer_addr, e);
     }
 
     Ok(())
 }
 
-async fn read_socks5_request<S>(
+/// Returns the credentials that select an isolated circuit, if any were sent.
+async fn negotiate_auth<S>(
     stream: &mut S,
-    peer_addr: SocketAddr,
     expected_auth_secret: Option<&[u8]>,
-) -> io::Result<ParsedSocksRequest>
+) -> io::Result<Option<(Vec<u8>, Vec<u8>)>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -238,7 +252,7 @@ where
     // When a per-run auth secret is configured, require RFC 1929 username/password
     // auth and reject AUTH_NONE. Otherwise prefer userpass for circuit isolation
     // and fall back to no-auth for legacy callers.
-    let isolation_key = if methods.contains(&SOCKS5_AUTH_USERPASS) {
+    if methods.contains(&SOCKS5_AUTH_USERPASS) {
         stream.write_all(&[SOCKS5_VERSION, SOCKS5_AUTH_USERPASS]).await?;
 
         let mut auth_hdr = [0u8; 2];
@@ -272,23 +286,27 @@ where
 
         stream.write_all(&[SOCKS5_USERPASS_VERSION, 0x00]).await?;
         if uname.is_empty() && passwd.is_empty() {
-            None
+            Ok(None)
         } else {
-            Some((uname, passwd))
+            Ok(Some((uname, passwd)))
         }
     } else if expected_auth_secret.is_none() && methods.contains(&SOCKS5_AUTH_NONE) {
         stream.write_all(&[SOCKS5_VERSION, SOCKS5_AUTH_NONE]).await?;
-        None
+        Ok(None)
     } else {
         // Send failure: no acceptable methods
         stream.write_all(&[SOCKS5_VERSION, 0xFF]).await?;
-        return Err(io::Error::new(
+        Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "No acceptable auth methods",
-        ));
-    };
+        ))
+    }
+}
 
-    // --- Request ---
+async fn read_connect_request<S>(stream: &mut S, peer_addr: SocketAddr) -> io::Result<TorAddr>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // Client sends: VER | CMD | RSV | ATYP | DST.ADDR | DST.PORT
     let mut request_header = [0u8; 4];
     stream.read_exact(&mut request_header).await?;
@@ -365,10 +383,7 @@ where
     match tor_addr_result {
         Ok(addr) => {
             tracing::debug!("SOCKS5 CONNECT from {} to {:?}", peer_addr, addr);
-            Ok(ParsedSocksRequest {
-                tor_addr: addr,
-                isolation_key,
-            })
+            Ok(addr)
         }
         Err(e) => {
             tracing::debug!("Invalid Tor address: {}", e);
@@ -652,13 +667,8 @@ mod tests {
         let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
 
         let server = tokio::spawn(async move {
-            read_socks5_request(&mut server_end, peer, None).await
+            read_connect_request(&mut server_end, peer).await
         });
-
-        client_end.write_all(&[SOCKS5_VERSION, 1, SOCKS5_AUTH_NONE]).await.unwrap();
-        let mut method_reply = [0u8; 2];
-        client_end.read_exact(&mut method_reply).await.unwrap();
-        assert_eq!(method_reply, [SOCKS5_VERSION, SOCKS5_AUTH_NONE]);
 
         // CONNECT 127.0.0.1:0 -> must fail with SOCKS5_REP_FAILURE
         client_end
@@ -679,7 +689,9 @@ mod tests {
         let peer: SocketAddr = "127.0.0.1:50001".parse().unwrap();
 
         let server = tokio::spawn(async move {
-            read_socks5_request(&mut server_end, peer, None).await
+            let key = negotiate_auth(&mut server_end, None).await?;
+            read_connect_request(&mut server_end, peer).await?;
+            io::Result::Ok(key)
         });
 
         // Offer both no-auth and RFC 1929 userpass -> server prefers userpass.
@@ -709,8 +721,8 @@ mod tests {
         req.extend_from_slice(&443u16.to_be_bytes());
         client_end.write_all(&req).await.unwrap();
 
-        let parsed = server.await.unwrap().unwrap();
-        assert_eq!(parsed.isolation_key, Some((b"geo:9q8yy".to_vec(), b"s1".to_vec())));
+        let isolation_key = server.await.unwrap().unwrap();
+        assert_eq!(isolation_key, Some((b"geo:9q8yy".to_vec(), b"s1".to_vec())));
 
         let registry = IsolationRegistry::new();
         let t1 = registry.token_for((b"geo:9q8yy".to_vec(), b"s1".to_vec()));
@@ -729,7 +741,7 @@ mod tests {
         {
             let (mut client_end, mut server_end) = tokio::io::duplex(256);
             let server = tokio::spawn(async move {
-                read_socks5_request(&mut server_end, peer, Some(secret)).await
+                negotiate_auth(&mut server_end, Some(secret)).await
             });
             client_end
                 .write_all(&[SOCKS5_VERSION, 1, SOCKS5_AUTH_NONE])
@@ -746,7 +758,7 @@ mod tests {
         {
             let (mut client_end, mut server_end) = tokio::io::duplex(256);
             let server = tokio::spawn(async move {
-                read_socks5_request(&mut server_end, peer, Some(secret)).await
+                negotiate_auth(&mut server_end, Some(secret)).await
             });
             client_end
                 .write_all(&[SOCKS5_VERSION, 2, SOCKS5_AUTH_NONE, SOCKS5_AUTH_USERPASS])
@@ -775,7 +787,9 @@ mod tests {
         {
             let (mut client_end, mut server_end) = tokio::io::duplex(256);
             let server = tokio::spawn(async move {
-                read_socks5_request(&mut server_end, peer, Some(secret)).await
+                let key = negotiate_auth(&mut server_end, Some(secret)).await?;
+                read_connect_request(&mut server_end, peer).await?;
+                io::Result::Ok(key)
             });
             client_end
                 .write_all(&[SOCKS5_VERSION, 2, SOCKS5_AUTH_NONE, SOCKS5_AUTH_USERPASS])
@@ -809,11 +823,8 @@ mod tests {
             req.extend_from_slice(&443u16.to_be_bytes());
             client_end.write_all(&req).await.unwrap();
 
-            let parsed = server.await.unwrap().unwrap();
-            assert_eq!(
-                parsed.isolation_key,
-                Some((user.to_vec(), pass.to_vec()))
-            );
+            let isolation_key = server.await.unwrap().unwrap();
+            assert_eq!(isolation_key, Some((user.to_vec(), pass.to_vec())));
 
             let registry = IsolationRegistry::new();
             let dm_t1 = registry.token_for((user.to_vec(), pass.to_vec()));
