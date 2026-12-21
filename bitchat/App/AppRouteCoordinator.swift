@@ -100,38 +100,47 @@ final class AppRouteCoordinator {
 
     /// Adds the crew link's inviter as a favorite, so they can add us to the
     /// crew. Runs from the Add button in Add Friend, not on opening the link.
-    func acceptCrewInvite(_ crewInvite: CrewInvite) {
+    /// Returns why the link was refused, so that sheet can show it.
+    func acceptCrewInvite(_ crewInvite: CrewInvite) -> FriendInviteError? {
         // Like an invite link, a crew link does not replace a stored npub,
         // and stored npubs are compared only after their stores finish loading.
-        chatViewModel.runAfterNostrBindingStoresLoad { [weak self] in
-            guard let self else { return }
-            let decision = self.chatViewModel.nostrBindingDecision(
-                noiseKey: crewInvite.inviterNoisePublicKey,
-                signingKey: crewInvite.inviterSigningPublicKey,
-                nostrNpub: crewInvite.inviterNostrNpub,
-                hasVerifiedEd25519Binding: crewInvite.hasVerifiedEd25519Binding
-            )
-            guard decision == .allowed else {
-                let reason: FriendInviteError = decision == .needsVerification
-                    ? .identityNotVerified(nickname: crewInvite.inviterNickname)
-                    : .invalidLink
-                self.chatViewModel.addSystemMessage(reason.localizedDescription)
-                return
+        guard chatViewModel.nostrBindingStoresLoaded else {
+            chatViewModel.runAfterNostrBindingStoresLoad { [weak self] in
+                // The sheet is closed by now.
+                guard let self, let refusal = self.addCrewInviter(crewInvite) else { return }
+                self.chatViewModel.addSystemMessage(refusal.localizedDescription)
             }
-            self.dependencies.addCrewInviteFavorite(
-                crewInvite.inviterNoisePublicKey,
-                crewInvite.inviterNostrNpub,
-                crewInvite.inviterNickname
-            )
-            self.chatViewModel.addSystemMessage(
-                String(
-                    format: String(localized: "crew.invite.accepted", defaultValue: "Added %@ for crew #%@ — they can now add you over mesh or Nostr", comment: "System notice after opening a Crew invite link"),
-                    locale: .current,
-                    crewInvite.inviterNickname,
-                    crewInvite.groupName
-                )
-            )
+            return nil
         }
+        return addCrewInviter(crewInvite)
+    }
+
+    private func addCrewInviter(_ crewInvite: CrewInvite) -> FriendInviteError? {
+        let decision = chatViewModel.nostrBindingDecision(
+            noiseKey: crewInvite.inviterNoisePublicKey,
+            signingKey: crewInvite.inviterSigningPublicKey,
+            nostrNpub: crewInvite.inviterNostrNpub,
+            hasVerifiedEd25519Binding: crewInvite.hasVerifiedEd25519Binding
+        )
+        guard decision == .allowed else {
+            return decision == .needsVerification
+                ? .identityNotVerified(nickname: crewInvite.inviterNickname)
+                : .invalidLink
+        }
+        dependencies.addCrewInviteFavorite(
+            crewInvite.inviterNoisePublicKey,
+            crewInvite.inviterNostrNpub,
+            crewInvite.inviterNickname
+        )
+        chatViewModel.addSystemMessage(
+            String(
+                format: String(localized: "crew.invite.accepted", defaultValue: "Added %@ for crew #%@ — they can now add you over mesh or Nostr", comment: "System notice after opening a Crew invite link"),
+                locale: .current,
+                crewInvite.inviterNickname,
+                crewInvite.groupName
+            )
+        )
+        return nil
     }
 
     func handleOpenURL(_ url: URL, inviteSceneID: UUID? = nil) {

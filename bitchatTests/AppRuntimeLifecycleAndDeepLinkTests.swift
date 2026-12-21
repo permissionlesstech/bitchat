@@ -232,7 +232,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         }
     }
 
-    @Test("A refused crew link says why")
+    @Test("A refused crew link tells the Add Friend sheet why")
     func refusedCrewLinkShowsReason() async throws {
         try await SharedStateTestGate.shared.withSharedAccess {
             let crewInvites = Box<[(Data, String?, String)]>([])
@@ -272,11 +272,13 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
                 claimedNickname: "Bob"
             )
 
-            _ = runtime.appChromeModel.acceptFriendInvite(from: try #require(invite.universalURL).absoluteString)
+            // The Add Friend sheet shows this error and stays open.
+            #expect(await runtime.chatViewModel.waitForNostrBindingStores())
+            let refusal = FriendInviteError.identityNotVerified(nickname: "Bob")
+            let link = try #require(invite.universalURL).absoluteString
+            #expect(runtime.appChromeModel.acceptFriendInvite(from: link) == .failure(refusal))
+            #expect(refusal.localizedDescription.contains("Bob"))
             #expect(crewInvites.withLock { $0 }.isEmpty)
-            let reason = FriendInviteError.identityNotVerified(nickname: "Bob").localizedDescription
-            #expect(reason.contains("Bob"))
-            #expect(runtime.chatViewModel.messages.contains { $0.sender == "system" && $0.content == reason })
         }
     }
 
