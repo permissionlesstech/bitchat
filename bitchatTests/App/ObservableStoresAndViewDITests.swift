@@ -56,6 +56,7 @@ struct ObservableStoresAndViewDITests {
             peerIdentityStore: peerIdentityStore,
             locationPresenceStore: locationPresenceStore,
             locationManager: locationManager ?? makeLocationManager(),
+            favoritesService: FavoritesPersistenceService(keychain: keychain),
             userDefaults: defaults,
             panicMediaWipe: {}
         )
@@ -313,9 +314,10 @@ struct ObservableStoresAndViewDITests {
             peerIdentityStore: peerIdentityStore,
             locationPresenceStore: locationPresenceStore
         )
-        let peerID = PeerID(str: "0011223344556677")
-        let relayPeerID = PeerID(str: "8899aabbccddeeff")
-        let noiseKey = Data(repeating: 0x42, count: 32)
+        let noiseKey = withUnsafeBytes(of: (UUID().uuid, UUID().uuid)) { Data($0) }
+        let relayNoiseKey = withUnsafeBytes(of: (UUID().uuid, UUID().uuid)) { Data($0) }
+        let peerID = PeerID(publicKey: noiseKey)
+        let relayPeerID = PeerID(publicKey: relayNoiseKey)
         let fingerprint = noiseKey.sha256Fingerprint()
         transport.peerFingerprints[peerID] = fingerprint
         transport.peerNicknames[peerID] = "alice"
@@ -326,7 +328,7 @@ struct ObservableStoresAndViewDITests {
                 peerID: relayPeerID,
                 nickname: "relay",
                 isConnected: true,
-                noisePublicKey: Data(repeating: 0x24, count: 32),
+                noisePublicKey: relayNoiseKey,
                 lastSeen: Date()
             ),
             TransportPeerSnapshot(
