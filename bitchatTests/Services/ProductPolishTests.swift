@@ -646,7 +646,7 @@ struct ProductPolishTests {
                         isNetworkActivationAllowed: { true },
                         performRequest: { _, _, _ in
                             await MainActor.run {
-                                serviceRef?.resetForPanic()
+                                _ = serviceRef?.resetForPanic()
                             }
                             return (sealed.ciphertext, 200)
                         },
@@ -769,7 +769,7 @@ struct ProductPolishTests {
                         isNetworkActivationAllowed: { true },
                         performRequest: { _, _, _ in
                             await MainActor.run {
-                                serviceRef?.invalidateAndClearEncryptedRemoteMediaCache()
+                                _ = serviceRef?.invalidateAndClearEncryptedRemoteMediaCache()
                             }
                             return (sealed.ciphertext, 200)
                         },
@@ -1207,8 +1207,11 @@ struct ProductPolishTests {
             )
         )
 
-        #expect(invite.sharePayloadText.contains("https://bitchat.free/invite?"))
+        #expect(invite.sharePayloadText.contains("https://bitchat.free/invite#"))
+        #expect(!invite.sharePayloadText.contains("https://bitchat.free/invite?"))
         let universal = try #require(invite.universalURL)
+        #expect(universal.query == nil)
+        #expect(universal.fragment != nil)
         #expect(FriendInvite.parse(url: universal) == invite)
 
         let wwwString = universal.absoluteString.replacingOccurrences(
