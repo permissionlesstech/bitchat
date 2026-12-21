@@ -17,6 +17,9 @@ enum ChromeMetrics {
     static let barHeight: CGFloat = 46
     static let iconSize: CGFloat = 16
     static let iconTapSize: CGFloat = 36
+    /// Icon boxes in the bars do not grow with the text size. A larger icon
+    /// would cover the next control.
+    static let maxIconTypeSize: DynamicTypeSize = .xxxLarge
     static let backChevronSize: CGFloat = 15
     static let rowChevronSize: CGFloat = 12
     #if os(iOS)
@@ -169,6 +172,7 @@ struct SectionNavMenu<Tab: Hashable>: View {
 
                 Image(systemName: "chevron.down")
                     .font(.bitchatSystem(size: ChromeMetrics.rowChevronSize, weight: .semibold))
+                    .dynamicTypeSize(...ChromeMetrics.maxIconTypeSize)
                     .foregroundColor(palette.secondary)
 
                 if hasUnreadElsewhere {
@@ -200,6 +204,8 @@ struct StablePeerCountPill: View {
         HStack(spacing: 4) {
             Image(systemName: icon)
                 .font(.bitchatSystem(size: 12, weight: .semibold))
+                // The 14 pt box fits the icon only up to the default size.
+                .dynamicTypeSize(...DynamicTypeSize.large)
                 .frame(width: 14, alignment: .center)
             Text(count, format: .number)
                 .bitchatFont(size: 12, weight: .semibold)
@@ -329,6 +335,7 @@ struct TopBarIconButton: View {
             ZStack(alignment: .topTrailing) {
                 Image(systemName: systemImage)
                     .font(.bitchatSystem(size: ChromeMetrics.iconSize, weight: .medium))
+                    .dynamicTypeSize(...ChromeMetrics.maxIconTypeSize)
                     .foregroundColor(color ?? palette.primary)
                     .frame(width: ChromeMetrics.iconTapSize, height: ChromeMetrics.iconTapSize)
                     .contentShape(Rectangle().inset(by: -4))

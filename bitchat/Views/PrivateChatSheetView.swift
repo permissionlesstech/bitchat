@@ -225,6 +225,7 @@ struct ContentPrivateChatSheetView: View {
                     }) {
                         Image(systemName: "chevron.left")
                             .font(.bitchatSystem(size: ChromeMetrics.backChevronSize, weight: .semibold))
+                            .dynamicTypeSize(...ChromeMetrics.maxIconTypeSize)
                             .flipsForRightToLeftLayoutDirection(true)
                             .foregroundColor(palette.primary)
                             .frame(minWidth: 36, minHeight: ChromeMetrics.iconTapSize)
@@ -308,6 +309,7 @@ struct ContentPrivateChatSheetView: View {
                 } label: {
                     Image(systemName: activeTimer.iconName)
                         .font(.bitchatSystem(size: ChromeMetrics.iconSize, weight: .medium))
+                        .dynamicTypeSize(...ChromeMetrics.maxIconTypeSize)
                         .foregroundColor(activeTimer == .off ? palette.secondary : Color.orange)
                         .frame(width: ChromeMetrics.iconTapSize, height: ChromeMetrics.iconTapSize)
                         .contentShape(Rectangle())
