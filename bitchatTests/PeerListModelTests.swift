@@ -237,41 +237,47 @@ struct PeerListModelTests {
     /// location thread there, but their account thread is a different
     /// conversation and keeps its row.
     @Test func rosterPersonHidesOnlyTheirLocationThreadRow() async {
-        let viewModel = makeViewModel()
-        let locationModel = LocationChannelsModel(manager: viewModel.locationManager)
-        let model = PeerListModel(
-            chatViewModel: viewModel,
-            conversations: viewModel.conversations,
-            locationChannelsModel: locationModel
-        )
-        let pubkey = String(repeating: "ab", count: 32)
-        let accountThread = PeerID(nostr_: pubkey)
-        let locationThread = PeerID(nostr_: pubkey, geohash: "u4pruy")
-        let channel = ChannelID.location(GeohashChannel(level: .city, geohash: "u4pruy"))
-        viewModel.locationManager.select(channel)
-        #expect(await TestHelpers.waitUntil({ locationModel.selectedChannel == channel }, timeout: TestConstants.longTimeout))
-        await drainMainQueue()
-        for thread in [accountThread, locationThread] {
-            viewModel.registerNostrKeyMapping(pubkey, for: thread)
-            viewModel.conversations.append(
-                BitchatMessage(
-                    id: "dm-\(thread.id)", sender: "alice", content: "hello", timestamp: Date(),
-                    isRelay: false, isPrivate: true, senderPeerID: thread
-                ),
-                to: .directPeer(thread)
+        // Gate access to shared singletons configured by `makeViewModel()` and
+        // touched when switching location channels (`NostrRelayManager.shared`,
+        // `LocalWebOfTrustService.shared`, `NostrFollowsStore.shared`) so parallel
+        // exclusive-access tests cannot race or starve main-queue delivery.
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let viewModel = makeViewModel()
+            let locationModel = LocationChannelsModel(manager: viewModel.locationManager)
+            let model = PeerListModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                locationChannelsModel: locationModel
             )
+            let pubkey = String(repeating: "ab", count: 32)
+            let accountThread = PeerID(nostr_: pubkey)
+            let locationThread = PeerID(nostr_: pubkey, geohash: "u4pruy")
+            let channel = ChannelID.location(GeohashChannel(level: .city, geohash: "u4pruy"))
+            viewModel.locationManager.select(channel)
+            #expect(await TestHelpers.waitUntil { locationModel.selectedChannel == channel })
+            await drainMainQueue()
+            for thread in [accountThread, locationThread] {
+                viewModel.registerNostrKeyMapping(pubkey, for: thread)
+                viewModel.conversations.append(
+                    BitchatMessage(
+                        id: "dm-\(thread.id)", sender: "alice", content: "hello", timestamp: Date(),
+                        isRelay: false, isPrivate: true, senderPeerID: thread
+                    ),
+                    to: .directPeer(thread)
+                )
+            }
+
+            await drainMainQueue()
+            viewModel.participantTracker.setActiveGeohash("u4pruy")
+            _ = viewModel.participantTracker.recordParticipant(pubkeyHex: pubkey)
+            model.refreshNow()
+
+            // The roster also lists my own location identity.
+            #expect(model.geohashPeople.map(\.id).contains(pubkey))
+            let rowPeerIDs = model.recentChatRows.map(\.peerID)
+            #expect(rowPeerIDs.contains(accountThread))
+            #expect(!rowPeerIDs.contains(locationThread))
         }
-
-        await drainMainQueue()
-        viewModel.participantTracker.setActiveGeohash("u4pruy")
-        _ = viewModel.participantTracker.recordParticipant(pubkeyHex: pubkey)
-        model.refreshNow()
-
-        // The roster also lists my own location identity.
-        #expect(model.geohashPeople.map(\.id).contains(pubkey))
-        let rowPeerIDs = model.recentChatRows.map(\.peerID)
-        #expect(rowPeerIDs.contains(accountThread))
-        #expect(!rowPeerIDs.contains(locationThread))
     }
 
     @Test func inboxPreviewsFormatMediaAndReactionsCleanly() async throws {

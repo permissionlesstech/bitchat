@@ -296,7 +296,10 @@ struct ContentPresentationModifier: ViewModifier {
             }
             .sheet(isPresented: $sheets.showWalkieTalkie) {
                 if let models = appEnvironmentModels.require("ContentView.walkieTalkieSheet") {
-                    WalkieTalkieSheetView(voiceRecordingVM: voiceRecordingVM)
+                    WalkieTalkieSheetView(
+                        voiceRecordingVM: voiceRecordingVM,
+                        services: models.viewServices
+                    )
                         .installAppEnvironment(models)
                         #if os(iOS)
                         .presentationDetents(WalkieTalkieSheetView.iOSPresentationDetents)

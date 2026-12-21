@@ -1422,7 +1422,8 @@ final class ChatPrivateConversationCoordinator {
                   nickname: context.nickname,
                   noisePublicKey: myNoiseKey,
                   signingPublicKey: mySigningKey,
-                  nostrIdentity: myNostrIdentity
+                  nostrIdentity: myNostrIdentity,
+                  signWithEd25519: { context.noiseSignData($0) }
               ) else {
             return
         }
@@ -1624,15 +1625,21 @@ final class ChatPrivateConversationCoordinator {
                 SecureLogger.warning("🚫 Rejecting invite acceptance claiming an npub already bound to another peer", category: .security)
                 return
             }
-            // A stored npub for this Noise key changes only over a Noise session.
-            if context.storedNostrPubkeyDiffers(
-                forNoiseKey: verifiedInvite.noisePublicKey,
-                from: verifiedInvite.nostrNpub
-            ) {
-                SecureLogger.warning("🚫 Rejecting invite acceptance with a different npub for a known Noise key", category: .security)
+            // Reject conflicting npub bindings and block unauthenticated Nostr
+            // hijacking of locally known BLE-only peers/favorites/group members.
+            guard context.canBindNostrIdentityFromUnauthenticatedChannel(
+                noiseKey: verifiedInvite.noisePublicKey,
+                signingKey: verifiedInvite.signingPublicKey,
+                nostrNpub: verifiedInvite.nostrNpub,
+                hasVerifiedEd25519Binding: verifiedInvite.hasVerifiedEd25519Binding
+            ) else {
+                SecureLogger.warning("🚫 Rejecting invite acceptance with conflicting or unverified binding for a known Noise key", category: .security)
                 return
             }
-            context.registerVerifiedFriendInviteIdentity(verifiedInvite)
+            context.registerVerifiedFriendInviteIdentity(
+                verifiedInvite,
+                pinSigningKey: verifiedInvite.hasVerifiedEd25519Binding
+            )
             resolvedNoiseKey = verifiedInvite.noisePublicKey
             nostrPubkey = verifiedInvite.nostrNpub
         }
