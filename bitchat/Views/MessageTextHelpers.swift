@@ -75,6 +75,8 @@ extension String {
     // Extract up to `max` distinct Cashu tokens (cashuA/cashuB), as the bare
     // bearer strings. Allow dot '.' and shorter lengths. The `cashu:` URI
     // form matches too — the token embedded after the scheme is the match.
+    // Group 1 leaves out any `=` padding, so a token is the same string, and
+    // one chip, with or without it.
     func extractCashuLinks(max: Int = 3) -> [String] {
         guard utf8.count >= 46, MessageFormattingEngine.scanContentHints(in: self).hasCashu else {
             return []
@@ -83,8 +85,8 @@ extension String {
         let ns = self as NSString
         let range = NSRange(location: 0, length: ns.length)
         var found: [String] = []
-        for m in regex.matches(in: self, range: range) where m.numberOfRanges > 0 {
-            let token = ns.substring(with: m.range(at: 0))
+        for m in regex.matches(in: self, range: range) where m.numberOfRanges > 1 {
+            let token = ns.substring(with: m.range(at: 1))
             // Dedup: repeated tokens are one bearer instrument (and duplicate
             // ForEach IDs) — one chip is enough.
             if !found.contains(token) {

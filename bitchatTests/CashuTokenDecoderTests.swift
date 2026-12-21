@@ -915,14 +915,14 @@ struct CashuTokenDecoderTests {
         #expect("cashuAshort".extractCashuLinks().isEmpty)
     }
 
-    /// A token from bitchat's own V4 encoder whose text ends in `-`. With no
-    /// DLEQ, the encoder ends the payload with the proof's `C` bytes, so when
-    /// the payload is a whole number of 3-byte groups the last character is
-    /// the low six bits of `C`'s last byte. `0x3E` is 62, which base64url
-    /// writes as `-`. About one token in 192 ends this way.
-    private func encodedV4TokenEndingInDash() throws -> String {
-        // Lengthen the secret a byte at a time to reach a whole group.
-        let candidates = try (0..<3).map { extra in
+    /// Tokens from bitchat's own V4 encoder with payloads of 3n, 3n+1 and 3n+2
+    /// bytes, which take no padding, `==` and `=`. With no DLEQ, the encoder
+    /// ends the payload with the proof's `C` bytes, so the last character of the
+    /// 3n token is the low six bits of `C`'s last byte. `0x3E` is 62, which
+    /// base64url writes as `-`. About one token in 192 ends this way.
+    private func encodedV4Tokens() throws -> [String] {
+        // Lengthen the secret a byte at a time to reach each length.
+        try (0..<3).map { extra in
             try CashuProtocol.encodeV4Token(CashuToken(
                 mintURL: "https://mint.example.com",
                 unit: "sat",
@@ -935,11 +935,11 @@ struct CashuTokenDecoderTests {
                 )]
             ))
         }
-        return try #require(candidates.first { $0.hasSuffix("-") })
     }
 
     @Test func detectionKeepsTheTrailingDashOfAToken() throws {
-        let token = try encodedV4TokenEndingInDash()
+        let tokens = try encodedV4Tokens()
+        let token = try #require(tokens.first { $0.hasSuffix("-") })
         let truncated = String(token.dropLast())
         // The chip's amount and the Claim button both decode the token. One
         // character short, the chip has no amount and Claim fails.
@@ -961,44 +961,39 @@ struct CashuTokenDecoderTests {
         }
     }
 
-    /// Tokens with `=` padding, as CDK-based wallets write them. NUT-00 lets a
-    /// token keep its padding and requires clients to accept it.
-    private func paddedV4Tokens() throws -> [String] {
-        // Payload lengths of 3n+1 and 3n+2 bytes take `==` and `=`.
-        try (0..<3).compactMap { extra in
-            let token = try CashuProtocol.encodeV4Token(CashuToken(
-                mintURL: "https://mint.example.com",
-                unit: "sat",
-                memo: nil,
-                proofs: [CashuProof(
-                    id: "00ad268c4d1f5826",
-                    amount: 8,
-                    secret: "secret" + String(repeating: "x", count: extra),
-                    C: "02" + String(repeating: "ab", count: 32)
-                )]
-            ))
-            let padding = (4 - (token.utf8.count - 6) % 4) % 4
-            return padding == 0 ? nil : token + String(repeating: "=", count: padding)
+    /// NUT-00 lets a token keep its `=` padding, and CDK-based wallets write it.
+    /// The chip gets the token without it, so its `cashu:` link has no `%3D`.
+    @Test func detectionLeavesThePaddingOutOfTheToken() throws {
+        let tokens = try encodedV4Tokens()
+        let paddings = tokens.map { token in
+            String(repeating: "=", count: (4 - (token.utf8.count - 6) % 4) % 4)
         }
-    }
+        #expect(Set(paddings) == ["", "=", "=="])
 
-    @Test func detectionKeepsTheTokensPadding() throws {
-        let tokens = try paddedV4Tokens()
-        #expect(Set(tokens.map { token in token.reversed().prefix { $0 == "=" }.count }) == [1, 2])
-
-        for token in tokens {
-            // The padded token is what can be claimed and what the sender wrote.
+        for (token, padding) in zip(tokens, paddings) {
+            let padded = token + padding
+            // What the sender wrote and what the chip holds are both claimable.
+            #expect(try CashuProtocol.decodeTokens(from: padded).first?.totalAmount == 8)
             #expect(try CashuProtocol.decodeTokens(from: token).first?.totalAmount == 8)
             for message in [
-                token,
-                "here you go: \(token)",
-                "here you go: \(token).",
-                "(\(token))",
-                "cashu:\(token) enjoy!",
-                "https://redeem.cashu.me/?token=\(token)&lang=en"
+                padded,
+                "here you go: \(padded)",
+                "here you go: \(padded).",
+                "(\(padded))",
+                "cashu:\(padded) enjoy!",
+                "https://redeem.cashu.me/?token=\(padded)&lang=en",
+                // One token, so one chip, however it is padded.
+                "\(padded) or \(token)",
+                // The wrong number of `=` does not cost the chip its amount.
+                "\(token)=",
+                "\(token)=="
             ] {
                 #expect(message.extractCashuLinks() == [token], "\(message)")
             }
+
+            let chipToken = try #require(padded.extractCashuLinks().first)
+            #expect(CashuTokenDecoder.decode(chipToken)?.amount == 8)
+            #expect(PaymentChipView.PaymentType.cashu(chipToken).url?.absoluteString == "cashu:\(token)")
         }
     }
 }
