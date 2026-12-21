@@ -44,6 +44,10 @@ final class BoardStore: @unchecked Sendable {
         /// is entirely sender-controlled; cap them like posts.
         static let maxOrphanTombstones = 100
         static let maxOrphanTombstonesPerAuthor = 5
+        /// Matched tombstones correspond to posts previously seen and deleted,
+        /// kept in a separate pool so orphan floods cannot evict real deletes.
+        static let maxMatchedTombstones = 200
+        static let maxMatchedTombstonesPerAuthor = 25
         /// Allowance for clock skew between peers when judging received
         /// timestamps against local time.
         static let clockSkewMs: UInt64 = 60 * 60 * 1000
@@ -60,17 +64,18 @@ final class BoardStore: @unchecked Sendable {
         let packet: BitchatPacket
         let rawPacket: Data
         let retainUntil: UInt64
-        /// True when no matching post was known at ingest time; only these
-        /// count against the orphan caps.
+        /// True when no matching post was known at ingest time; orphan and
+        /// matched tombstones are capped in separate pools.
         let isOrphan: Bool
     }
 
-    /// On-disk entry: the raw signed packet, plus the retention deadline for
-    /// tombstones (derived from the deleted post's original expiry, which is
-    /// no longer recoverable once the post is gone).
+    /// On-disk entry: the raw signed packet, plus the retention deadline and
+    /// pool flag for tombstones (derived from the deleted post's original
+    /// expiry, which is no longer recoverable once the post is gone).
     private struct PersistedEntry: Codable {
         let packet: Data
         let retainUntil: UInt64?
+        let isOrphan: Bool?
     }
 
     static let shared = BoardStore()
@@ -157,18 +162,23 @@ final class BoardStore: @unchecked Sendable {
         guard let rawPacket = packet.toBinaryData(padding: false) else { return .rejected }
         let nowMs = currentMs()
         return queue.sync {
+            if diskLoadDeferred {
+                _ = resolveDeferredLoadLocked()
+            }
             let postIDsBefore = posts.map(\.post.postID)
+            let orphansBefore = orphanCountLocked()
             let result = ingestLocked(wire, packet: packet, rawPacket: rawPacket, nowMs: nowMs)
             if posts.map(\.post.postID) != postIDsBefore {
                 publishSnapshotLocked()
             }
-            if result == .accepted {
+            if result == .accepted || orphanCountLocked() != orphansBefore {
                 persistLocked()
-                if case .post(let post) = wire,
-                   posts.contains(where: { $0.post.postID == post.postID }) {
-                    DispatchQueue.main.async { [weak self] in
-                        self?.postArrivals.send(post)
-                    }
+            }
+            if result == .accepted,
+               case .post(let post) = wire,
+               posts.contains(where: { $0.post.postID == post.postID }) {
+                DispatchQueue.main.async { [weak self] in
+                    self?.postArrivals.send(post)
                 }
             }
             return result
@@ -256,7 +266,8 @@ final class BoardStore: @unchecked Sendable {
         packet: BitchatPacket,
         rawPacket: Data,
         nowMs: UInt64,
-        retainUntilOverride: UInt64? = nil
+        retainUntilOverride: UInt64? = nil,
+        isOrphanOverride: Bool? = nil
     ) -> BoardIngestResult {
         pruneExpiredLocked(nowMs: nowMs)
         switch wire {
@@ -273,7 +284,8 @@ final class BoardStore: @unchecked Sendable {
                 packet: packet,
                 rawPacket: rawPacket,
                 nowMs: nowMs,
-                retainUntilOverride: retainUntilOverride
+                retainUntilOverride: retainUntilOverride,
+                isOrphanOverride: isOrphanOverride
             )
         }
     }
@@ -293,7 +305,12 @@ final class BoardStore: @unchecked Sendable {
               post.expiresAt <= nowMs &+ BoardWireConstants.maxLifetimeMs &+ Limits.clockSkewMs else {
             return .rejected
         }
-        if tombstones.contains(where: { $0.tombstone.postID == post.postID && $0.tombstone.authorSigningKey == post.authorSigningKey }) {
+        if let index = tombstones.firstIndex(where: { $0.tombstone.postID == post.postID && $0.tombstone.authorSigningKey == post.authorSigningKey }) {
+            // Receiving the genuine signed post proves the tombstone matched a
+            // real post, so promote it out of the orphan pool and tighten retention.
+            if tombstones[index].isOrphan {
+                promoteOrphanTombstoneLocked(at: index, retainUntilLimit: post.expiresAt)
+            }
             return .rejected
         }
         guard !posts.contains(where: { $0.post.postID == post.postID }) else { return .duplicate }
@@ -318,15 +335,23 @@ final class BoardStore: @unchecked Sendable {
         packet: BitchatPacket,
         rawPacket: Data,
         nowMs: UInt64,
-        retainUntilOverride: UInt64? = nil
+        retainUntilOverride: UInt64? = nil,
+        isOrphanOverride: Bool? = nil
     ) -> BoardIngestResult {
         // Dedup by (postID, authorSigningKey) so an attacker's orphan tombstone
         // signed with a different key cannot block the genuine author's
         // tombstone from deleting their post.
-        guard !tombstones.contains(where: {
+        if let existingIndex = tombstones.firstIndex(where: {
             $0.tombstone.postID == tombstone.postID
                 && $0.tombstone.authorSigningKey == tombstone.authorSigningKey
-        }) else { return .duplicate }
+        }) {
+            if tombstones[existingIndex].isOrphan,
+               isOrphanOverride == false,
+               let retainUntilOverride {
+                promoteOrphanTombstoneLocked(at: existingIndex, retainUntilLimit: retainUntilOverride)
+            }
+            return .duplicate
+        }
 
         // Cap retention by both the claimed deletion time (so a doctored file
         // cannot pin a tombstone past any legal expiry) and the receive time:
@@ -357,9 +382,11 @@ final class BoardStore: @unchecked Sendable {
         } else if let retainUntilOverride {
             // Restored from disk: the post is long gone, so trust the
             // retention deadline recorded when the delete was first applied.
-            // Orphans were already capped when first ingested off the air.
+            // Preserve the persisted orphan flag; legacy entries without one
+            // default to matched so upgrades do not evict prior real deletes,
+            // while still enforcing the matched-tombstone caps.
             retainUntil = min(retainUntilOverride, maxRetain)
-            isOrphan = false
+            isOrphan = isOrphanOverride ?? false
         } else {
             // Post unknown (tombstone raced ahead); keep it around so the
             // post is suppressed if it arrives later.
@@ -368,32 +395,49 @@ final class BoardStore: @unchecked Sendable {
         }
         guard retainUntil > nowMs else { return .rejected }
         tombstones.append(StoredTombstone(tombstone: tombstone, packet: packet, rawPacket: rawPacket, retainUntil: retainUntil, isOrphan: isOrphan))
-        if isOrphan {
-            enforceOrphanTombstoneCapsLocked(author: tombstone.authorSigningKey)
-        }
+        enforceTombstoneCapsLocked(author: tombstone.authorSigningKey, isOrphan: isOrphan)
         // Like posts, a locally evicted tombstone stays valid mesh-wide.
         return .accepted
     }
 
-    /// Orphan tombstones reference posts we never saw, so a peer can mint
-    /// unlimited valid ones for random IDs; bound them per author and
-    /// globally, evicting the oldest received first (array order).
-    private func enforceOrphanTombstoneCapsLocked(author: Data) {
-        let authorOrphans = tombstones.filter { $0.isOrphan && $0.tombstone.authorSigningKey == author }
-        if authorOrphans.count > Limits.maxOrphanTombstonesPerAuthor {
-            removeTombstonesLocked(authorOrphans.prefix(authorOrphans.count - Limits.maxOrphanTombstonesPerAuthor))
+    private func orphanCountLocked() -> Int {
+        tombstones.reduce(0) { $0 + ($1.isOrphan ? 1 : 0) }
+    }
+
+    private func promoteOrphanTombstoneLocked(at index: Int, retainUntilLimit: UInt64) {
+        let existing = tombstones[index]
+        tombstones[index] = StoredTombstone(
+            tombstone: existing.tombstone,
+            packet: existing.packet,
+            rawPacket: existing.rawPacket,
+            retainUntil: min(existing.retainUntil, retainUntilLimit),
+            isOrphan: false
+        )
+        enforceTombstoneCapsLocked(author: existing.tombstone.authorSigningKey, isOrphan: false)
+    }
+
+    /// Bounds tombstones per author and globally within their own pool
+    /// (orphan vs matched) so a flood in one pool cannot evict entries from
+    /// the other. Evicts the oldest received first (array order).
+    private func enforceTombstoneCapsLocked(author: Data, isOrphan: Bool) {
+        let perAuthorCap = isOrphan ? Limits.maxOrphanTombstonesPerAuthor : Limits.maxMatchedTombstonesPerAuthor
+        let globalCap = isOrphan ? Limits.maxOrphanTombstones : Limits.maxMatchedTombstones
+        let authorPool = tombstones.filter { $0.isOrphan == isOrphan && $0.tombstone.authorSigningKey == author }
+        if authorPool.count > perAuthorCap {
+            removeTombstonesLocked(authorPool.prefix(authorPool.count - perAuthorCap), isOrphan: isOrphan)
         }
-        let orphans = tombstones.filter(\.isOrphan)
-        if orphans.count > Limits.maxOrphanTombstones {
-            removeTombstonesLocked(orphans.prefix(orphans.count - Limits.maxOrphanTombstones))
+        let pool = tombstones.filter { $0.isOrphan == isOrphan }
+        if pool.count > globalCap {
+            removeTombstonesLocked(pool.prefix(pool.count - globalCap), isOrphan: isOrphan)
         }
     }
 
-    private func removeTombstonesLocked(_ victims: ArraySlice<StoredTombstone>) {
+    private func removeTombstonesLocked(_ victims: ArraySlice<StoredTombstone>, isOrphan: Bool) {
         guard !victims.isEmpty else { return }
         let victimKeys = Set(victims.map { $0.tombstone.postID + $0.tombstone.authorSigningKey })
         tombstones.removeAll {
-            $0.isOrphan && victimKeys.contains($0.tombstone.postID + $0.tombstone.authorSigningKey)
+            $0.isOrphan == isOrphan
+                && victimKeys.contains($0.tombstone.postID + $0.tombstone.authorSigningKey)
         }
     }
 
@@ -430,8 +474,8 @@ final class BoardStore: @unchecked Sendable {
             return
         }
         needsPersistAfterDeferredLoad = false
-        let payloads = posts.map { PersistedEntry(packet: $0.rawPacket, retainUntil: nil) }
-            + tombstones.map { PersistedEntry(packet: $0.rawPacket, retainUntil: $0.retainUntil) }
+        let payloads = posts.map { PersistedEntry(packet: $0.rawPacket, retainUntil: nil, isOrphan: nil) }
+            + tombstones.map { PersistedEntry(packet: $0.rawPacket, retainUntil: $0.retainUntil, isOrphan: $0.isOrphan) }
         do {
             try fileStore.saveJSON(payloads, isEmpty: payloads.isEmpty)
         } catch {
@@ -440,10 +484,7 @@ final class BoardStore: @unchecked Sendable {
     }
 
     private func handleProtectedDataAvailableLocked() {
-        guard diskLoadDeferred else { return }
-        if resolveDeferredLoadLocked() && needsPersistAfterDeferredLoad {
-            persistLocked()
-        }
+        _ = resolveDeferredLoadLocked()
     }
 
     private func loadFromDiskLocked() {
@@ -453,7 +494,11 @@ final class BoardStore: @unchecked Sendable {
     @discardableResult
     private func resolveDeferredLoadLocked() -> Bool {
         guard diskLoadDeferred else { return true }
-        return attemptDiskMergeLocked()
+        let resolved = attemptDiskMergeLocked()
+        if resolved && needsPersistAfterDeferredLoad {
+            persistLocked()
+        }
+        return resolved
     }
 
     @discardableResult
@@ -467,7 +512,14 @@ final class BoardStore: @unchecked Sendable {
                 diskLoadDeferred = false
                 return true
             }
+            // Replay older durable entries before entries received while locked
+            // so eviction, retention, and pool promotion hold.
             let nowMs = currentMs()
+            pruneExpiredLocked(nowMs: nowMs)
+            let deferredTombstones = tombstones
+            let deferredPosts = posts
+            posts.removeAll()
+            tombstones.removeAll()
             for entry in payloads {
                 guard let packet = BitchatPacket.from(entry.packet),
                       packet.type == MessageType.boardPost.rawValue,
@@ -478,7 +530,26 @@ final class BoardStore: @unchecked Sendable {
                     packet: packet,
                     rawPacket: entry.packet,
                     nowMs: nowMs,
-                    retainUntilOverride: entry.retainUntil
+                    retainUntilOverride: entry.retainUntil,
+                    isOrphanOverride: entry.isOrphan
+                )
+            }
+            for item in deferredTombstones {
+                _ = ingestLocked(
+                    .tombstone(item.tombstone),
+                    packet: item.packet,
+                    rawPacket: item.rawPacket,
+                    nowMs: nowMs,
+                    retainUntilOverride: item.retainUntil,
+                    isOrphanOverride: item.isOrphan
+                )
+            }
+            for item in deferredPosts {
+                _ = ingestLocked(
+                    .post(item.post),
+                    packet: item.packet,
+                    rawPacket: item.rawPacket,
+                    nowMs: nowMs
                 )
             }
             diskLoadDeferred = false

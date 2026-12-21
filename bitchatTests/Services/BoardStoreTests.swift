@@ -20,6 +20,15 @@ struct BoardStoreTests {
         init(now: Date) { self.now = now }
     }
 
+    private final class LockFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = true
+        var isLocked: Bool {
+            get { lock.withLock { value } }
+            set { lock.withLock { value = newValue } }
+        }
+    }
+
     private let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
     private var baseMs: UInt64 { UInt64(baseDate.timeIntervalSince1970 * 1000) }
 
@@ -93,6 +102,40 @@ struct BoardStoreTests {
             signature: nil,
             ttl: 7
         )
+    }
+
+    @discardableResult
+    private func ingestMatchedDelete(
+        into store: BoardStore,
+        author: Curve25519.Signing.PrivateKey,
+        createdAt: UInt64
+    ) throws -> (wire: BoardWire, packet: BitchatPacket, post: BoardPostPacket) {
+        let entry = try makePost(author: author, createdAt: createdAt)
+        #expect(store.ingest(entry.wire, packet: entry.packet) == .accepted)
+        let tombstone = try makeTombstone(for: entry.post, author: author, deletedAt: createdAt + 1)
+        #expect(store.ingest(tombstone.wire, packet: tombstone.packet) == .accepted)
+        return entry
+    }
+
+    @discardableResult
+    private func ingestOrphans(
+        into store: BoardStore,
+        count: Int,
+        startingAt startMs: UInt64
+    ) throws -> (wire: BoardWire, packet: BitchatPacket, post: BoardPostPacket) {
+        var first: (wire: BoardWire, packet: BitchatPacket, post: BoardPostPacket)?
+        var author = Curve25519.Signing.PrivateKey()
+        for index in 0..<count {
+            if index % BoardStore.Limits.maxOrphanTombstonesPerAuthor == 0 {
+                author = Curve25519.Signing.PrivateKey()
+            }
+            let ts = startMs + UInt64(index) * 1000
+            let unseen = try makePost(author: author, createdAt: ts)
+            if index == 0 { first = unseen }
+            let orphan = try makeTombstone(for: unseen.post, author: author, deletedAt: ts)
+            #expect(store.ingest(orphan.wire, packet: orphan.packet) == .accepted)
+        }
+        return try #require(first)
     }
 
     // MARK: - Ingest basics
@@ -337,6 +380,61 @@ struct BoardStoreTests {
         #expect(store.syncCandidates().count == cycles)
     }
 
+    @Test func matchedTombstonePerAuthorCapEvictsOldestWithoutAffectingOtherAuthors() throws {
+        let store = makeStore(clock: MutableClock(now: baseDate))
+        let honest = Curve25519.Signing.PrivateKey()
+        let flooder = Curve25519.Signing.PrivateKey()
+        let honestPost = try ingestMatchedDelete(into: store, author: honest, createdAt: baseMs)
+        let deleted = try (0..<(BoardStore.Limits.maxMatchedTombstonesPerAuthor + 1)).map {
+            try ingestMatchedDelete(into: store, author: flooder, createdAt: baseMs + UInt64($0 + 1) * 1000)
+        }
+
+        #expect(store.syncCandidates().count == BoardStore.Limits.maxMatchedTombstonesPerAuthor + 1)
+        #expect(store.ingest(honestPost.wire, packet: honestPost.packet) == .rejected)
+        #expect(store.ingest(deleted[1].wire, packet: deleted[1].packet) == .rejected)
+        #expect(store.ingest(deleted[0].wire, packet: deleted[0].packet) == .accepted)
+    }
+
+    @Test func matchedTombstoneGlobalCapEvictsOldest() throws {
+        let store = makeStore(clock: MutableClock(now: baseDate))
+        var author = Curve25519.Signing.PrivateKey()
+        var deleted: [(wire: BoardWire, packet: BitchatPacket, post: BoardPostPacket)] = []
+        for index in 0..<(BoardStore.Limits.maxMatchedTombstones + 1) {
+            if index % BoardStore.Limits.maxMatchedTombstonesPerAuthor == 0 {
+                author = Curve25519.Signing.PrivateKey()
+            }
+            deleted.append(try ingestMatchedDelete(into: store, author: author, createdAt: baseMs + UInt64(index) * 1000))
+        }
+
+        #expect(store.syncCandidates().count == BoardStore.Limits.maxMatchedTombstones)
+        #expect(store.ingest(deleted[1].wire, packet: deleted[1].packet) == .rejected)
+        #expect(store.ingest(deleted[0].wire, packet: deleted[0].packet) == .accepted)
+    }
+
+    @Test func orphanAndMatchedTombstonePoolsDoNotEvictEachOther() throws {
+        let orphanFloodStore = makeStore(clock: MutableClock(now: baseDate))
+        let alice = Curve25519.Signing.PrivateKey()
+        let aliceMatched = try ingestMatchedDelete(into: orphanFloodStore, author: alice, createdAt: baseMs)
+        try ingestOrphans(into: orphanFloodStore, count: BoardStore.Limits.maxOrphanTombstones + 1, startingAt: baseMs + 1000)
+        #expect(orphanFloodStore.syncCandidates().count == BoardStore.Limits.maxOrphanTombstones + 1)
+        #expect(orphanFloodStore.ingest(aliceMatched.wire, packet: aliceMatched.packet) == .rejected)
+
+        let matchedFloodStore = makeStore(clock: MutableClock(now: baseDate))
+        let bob = Curve25519.Signing.PrivateKey()
+        let bobUnseen = try makePost(author: bob, createdAt: baseMs)
+        let bobOrphan = try makeTombstone(for: bobUnseen.post, author: bob, deletedAt: baseMs + 1)
+        #expect(matchedFloodStore.ingest(bobOrphan.wire, packet: bobOrphan.packet) == .accepted)
+        var author = bob
+        for index in 0..<(BoardStore.Limits.maxMatchedTombstones + 1) {
+            if index > 0 && index % BoardStore.Limits.maxMatchedTombstonesPerAuthor == 0 {
+                author = Curve25519.Signing.PrivateKey()
+            }
+            try ingestMatchedDelete(into: matchedFloodStore, author: author, createdAt: baseMs + UInt64(index + 1) * 1000)
+        }
+        #expect(matchedFloodStore.syncCandidates().count == BoardStore.Limits.maxMatchedTombstones + 1)
+        #expect(matchedFloodStore.ingest(bobUnseen.wire, packet: bobUnseen.packet) == .rejected)
+    }
+
     // MARK: - Persistence and wipe
 
     @Test func persistsAcrossRestart() throws {
@@ -365,6 +463,125 @@ struct BoardStoreTests {
         let third = makeStore(clock: clock, fileURL: fileURL)
         #expect(third.posts(forGeohash: "9q8yy").isEmpty)
         #expect(third.syncCandidates().isEmpty)
+    }
+
+    @Test func persistsOrphanFlagAcrossRestartWithoutPromotingOrphans() throws {
+        let fileURL = tempFileURL()
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let clock = MutableClock(now: baseDate)
+
+        let first = makeStore(clock: clock, fileURL: fileURL)
+        let oldestOrphan = try ingestOrphans(into: first, count: BoardStore.Limits.maxOrphanTombstones, startingAt: baseMs)
+        let matchedAuthor = Curve25519.Signing.PrivateKey()
+        let matchedCycles = BoardStore.Limits.maxOrphanTombstonesPerAuthor + 2
+        let firstMatched = try (0..<matchedCycles).map {
+            try ingestMatchedDelete(into: first, author: matchedAuthor, createdAt: baseMs + UInt64($0) * 1000)
+        }[0]
+        AppSupportFileStore.drainPendingWrites()
+
+        let second = makeStore(clock: clock, fileURL: fileURL)
+        let expectedTotal = BoardStore.Limits.maxOrphanTombstones + matchedCycles
+        #expect(second.syncCandidates().count == expectedTotal)
+        try ingestOrphans(into: second, count: 1, startingAt: baseMs + 10_000)
+        #expect(second.syncCandidates().count == expectedTotal)
+        #expect(second.ingest(firstMatched.wire, packet: firstMatched.packet) == .rejected)
+        #expect(second.ingest(oldestOrphan.wire, packet: oldestOrphan.packet) == .accepted)
+    }
+
+    @Test func legacyPersistedTombstonesWithoutOrphanFlagDecodeAndRespectMatchedCap() throws {
+        let fileURL = tempFileURL()
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let author = Curve25519.Signing.PrivateKey()
+        let retainUntil = baseMs + 24 * 60 * 60 * 1000
+        var entries: [[String: Any]] = []
+        var posts: [(wire: BoardWire, packet: BitchatPacket, post: BoardPostPacket)] = []
+        for index in 0..<(BoardStore.Limits.maxMatchedTombstonesPerAuthor + 2) {
+            let entry = try makePost(author: author, createdAt: baseMs + UInt64(index))
+            posts.append(entry)
+            let tombstone = try makeTombstone(for: entry.post, author: author, deletedAt: baseMs + UInt64(index))
+            let raw = try #require(tombstone.packet.toBinaryData(padding: false))
+            entries.append(["packet": raw.base64EncodedString(), "retainUntil": retainUntil])
+        }
+        try JSONSerialization.data(withJSONObject: entries).write(to: fileURL)
+
+        let store = makeStore(clock: MutableClock(now: baseDate), fileURL: fileURL)
+        #expect(store.syncCandidates().count == BoardStore.Limits.maxMatchedTombstonesPerAuthor)
+        #expect(store.ingest(posts[2].wire, packet: posts[2].packet) == .rejected)
+        #expect(store.ingest(posts[0].wire, packet: posts[0].packet) == .accepted)
+    }
+
+    @Test func lateGenuinePostPromotesOrphanTombstoneToMatchedAndTightensRetention() throws {
+        let fileURL = tempFileURL()
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let clock = MutableClock(now: baseDate)
+        let author = Curve25519.Signing.PrivateKey()
+        let store = makeStore(clock: clock, fileURL: fileURL)
+
+        let entry = try makePost(author: author, createdAt: baseMs, lifetimeMs: 24 * 60 * 60 * 1000)
+        let tombstone = try makeTombstone(for: entry.post, author: author, deletedAt: baseMs + 365 * 24 * 60 * 60 * 1000)
+        #expect(store.ingest(tombstone.wire, packet: tombstone.packet) == .accepted)
+        #expect(store.ingest(entry.wire, packet: entry.packet) == .rejected)
+        AppSupportFileStore.drainPendingWrites()
+
+        let reopened = makeStore(clock: clock, fileURL: fileURL)
+        try ingestOrphans(into: reopened, count: BoardStore.Limits.maxOrphanTombstones + 1, startingAt: baseMs + 1000)
+        #expect(reopened.syncCandidates().count == BoardStore.Limits.maxOrphanTombstones + 1)
+        #expect(reopened.ingest(entry.wire, packet: entry.packet) == .rejected)
+
+        clock.now = baseDate.addingTimeInterval(25 * 60 * 60)
+        let remaining = reopened.syncCandidates()
+        #expect(remaining.count == BoardStore.Limits.maxOrphanTombstones)
+        #expect(!remaining.contains { $0.payload == tombstone.packet.payload })
+    }
+
+    @Test func deferredUnlockMergesMatchedCapsPromotesOrphansAndFlushesToDisk() throws {
+        let fileURL = tempFileURL()
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let clock = MutableClock(now: baseDate)
+        let authorA = Curve25519.Signing.PrivateKey()
+        let authorB = Curve25519.Signing.PrivateKey()
+
+        let writer = makeStore(clock: clock, fileURL: fileURL)
+        let durableDeletes = try (0..<BoardStore.Limits.maxMatchedTombstonesPerAuthor).map {
+            try ingestMatchedDelete(into: writer, author: authorA, createdAt: baseMs + UInt64($0) * 1000)
+        }
+        let durableLive = try makePost(author: authorB, createdAt: baseMs)
+        let durableOrphanPost = try makePost(author: authorB, createdAt: baseMs + 1000)
+        let durableOrphan = try makeTombstone(for: durableOrphanPost.post, author: authorB, deletedAt: baseMs + 1001)
+        #expect(writer.ingest(durableLive.wire, packet: durableLive.packet) == .accepted)
+        #expect(writer.ingest(durableOrphan.wire, packet: durableOrphan.packet) == .accepted)
+        AppSupportFileStore.drainPendingWrites()
+
+        let bfu = LockFlag()
+        let lockedStore = BoardStore(
+            persistsToDisk: true,
+            fileURL: fileURL,
+            now: { clock.now },
+            readData: { url in
+                if bfu.isLocked { throw NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoPermissionError) }
+                return try Data(contentsOf: url)
+            },
+            notificationCenter: NotificationCenter()
+        )
+        let bfuDeleteA = try ingestMatchedDelete(into: lockedStore, author: authorA, createdAt: baseMs + 40_000)
+        let bfuDeleteLive = try makeTombstone(for: durableLive.post, author: authorB, deletedAt: baseMs + 41_000)
+        #expect(lockedStore.ingest(bfuDeleteLive.wire, packet: bfuDeleteLive.packet) == .accepted)
+        #expect(lockedStore.ingest(durableOrphanPost.wire, packet: durableOrphanPost.packet) == .accepted)
+        #expect(lockedStore.ingest(durableOrphan.wire, packet: durableOrphan.packet) == .accepted)
+
+        // Resolve unlock via read (before protected-data notification fires).
+        bfu.isLocked = false
+        #expect(lockedStore.posts(forGeohash: "9q8yy").isEmpty)
+        AppSupportFileStore.drainPendingWrites()
+
+        let reopened = makeStore(clock: clock, fileURL: fileURL)
+        try ingestOrphans(into: reopened, count: BoardStore.Limits.maxOrphanTombstones + 1, startingAt: baseMs + 50_000)
+        #expect(reopened.syncCandidates().count == BoardStore.Limits.maxOrphanTombstones + BoardStore.Limits.maxMatchedTombstonesPerAuthor + 2)
+        #expect(reopened.ingest(bfuDeleteA.wire, packet: bfuDeleteA.packet) == .rejected)
+        #expect(reopened.ingest(durableDeletes[1].wire, packet: durableDeletes[1].packet) == .rejected)
+        #expect(reopened.ingest(durableDeletes[0].wire, packet: durableDeletes[0].packet) == .accepted)
+        #expect(reopened.ingest(durableLive.wire, packet: durableLive.packet) == .rejected)
+        #expect(reopened.ingest(durableOrphanPost.wire, packet: durableOrphanPost.packet) == .rejected)
     }
 
     @Test func wipeClearsMemoryAndDisk() throws {
