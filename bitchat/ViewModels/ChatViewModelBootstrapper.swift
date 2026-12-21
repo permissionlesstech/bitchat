@@ -18,6 +18,7 @@ struct ChatViewModelServiceBundle {
         idBridge: NostrIdentityBridge,
         identityManager: SecureIdentityStateManagerProtocol,
         meshService: Transport,
+        favoritesService: FavoritesPersistenceService = .shared,
         outboxStore: MessageOutboxStore? = nil,
         nostrTransport: NostrTransport? = nil
     ) {
@@ -25,7 +26,8 @@ struct ChatViewModelServiceBundle {
         let privateChatManager = PrivateChatManager(meshService: meshService)
         let unifiedPeerService = UnifiedPeerService(
             meshService: meshService,
-            identityManager: identityManager
+            identityManager: identityManager,
+            favoritesService: favoritesService
         )
         struct WeakTransportBox: @unchecked Sendable {
             weak var value: Transport?

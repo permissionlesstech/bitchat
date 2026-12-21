@@ -1,6 +1,86 @@
 import Foundation
 import SwiftUI
 
+/// Service singletons composed once at the app root so primary views and
+/// sheets receive explicit dependencies instead of binding `.shared` directly.
+@MainActor
+struct AppViewServices: Equatable {
+    let bridgeService: BridgeService
+    let cashuWalletStore: CashuWalletStore
+    let triBandRadioCoordinator: TriBandRadioCoordinator
+    let crewRadarStore: CrewRadarStore
+    let locationStateManager: LocationStateManager
+    let networkActivationService: NetworkActivationService
+    let pttPreferences: PTTPreferences
+    let pushWakeupService: PushWakeupService
+    #if os(iOS)
+    let systemPTTChannelManager: SystemPTTChannelManager
+    #endif
+
+    #if os(iOS)
+    init(
+        bridgeService: BridgeService = .shared,
+        cashuWalletStore: CashuWalletStore = .shared,
+        triBandRadioCoordinator: TriBandRadioCoordinator = .shared,
+        crewRadarStore: CrewRadarStore = .shared,
+        locationStateManager: LocationStateManager = .shared,
+        networkActivationService: NetworkActivationService = .shared,
+        pttPreferences: PTTPreferences = .shared,
+        pushWakeupService: PushWakeupService = .shared,
+        systemPTTChannelManager: SystemPTTChannelManager = .shared
+    ) {
+        self.bridgeService = bridgeService
+        self.cashuWalletStore = cashuWalletStore
+        self.triBandRadioCoordinator = triBandRadioCoordinator
+        self.crewRadarStore = crewRadarStore
+        self.locationStateManager = locationStateManager
+        self.networkActivationService = networkActivationService
+        self.pttPreferences = pttPreferences
+        self.pushWakeupService = pushWakeupService
+        self.systemPTTChannelManager = systemPTTChannelManager
+    }
+    #else
+    init(
+        bridgeService: BridgeService = .shared,
+        cashuWalletStore: CashuWalletStore = .shared,
+        triBandRadioCoordinator: TriBandRadioCoordinator = .shared,
+        crewRadarStore: CrewRadarStore = .shared,
+        locationStateManager: LocationStateManager = .shared,
+        networkActivationService: NetworkActivationService = .shared,
+        pttPreferences: PTTPreferences = .shared,
+        pushWakeupService: PushWakeupService = .shared
+    ) {
+        self.bridgeService = bridgeService
+        self.cashuWalletStore = cashuWalletStore
+        self.triBandRadioCoordinator = triBandRadioCoordinator
+        self.crewRadarStore = crewRadarStore
+        self.locationStateManager = locationStateManager
+        self.networkActivationService = networkActivationService
+        self.pttPreferences = pttPreferences
+        self.pushWakeupService = pushWakeupService
+    }
+    #endif
+
+    static var live: AppViewServices { AppViewServices() }
+
+    nonisolated static func == (lhs: AppViewServices, rhs: AppViewServices) -> Bool {
+        let sharedMatch = lhs.bridgeService === rhs.bridgeService
+            && lhs.cashuWalletStore === rhs.cashuWalletStore
+            && lhs.triBandRadioCoordinator === rhs.triBandRadioCoordinator
+            && lhs.crewRadarStore === rhs.crewRadarStore
+            && lhs.locationStateManager === rhs.locationStateManager
+            && lhs.networkActivationService === rhs.networkActivationService
+            && lhs.pttPreferences === rhs.pttPreferences
+            && lhs.pushWakeupService === rhs.pushWakeupService
+        #if os(iOS)
+        return sharedMatch
+            && lhs.systemPTTChannelManager === rhs.systemPTTChannelManager
+        #else
+        return sharedMatch
+        #endif
+    }
+}
+
 /// Non-observing bundle of feature models injected once at the app root.
 ///
 /// Views that only need to forward models into `.sheet` presentations (#1558)
@@ -20,6 +100,35 @@ struct AppEnvironmentModels: Equatable {
     let appChromeModel: AppChromeModel
     let boardAlertsModel: BoardAlertsModel
     let sharedContentImportModel: SharedContentImportModel
+    let viewServices: AppViewServices
+
+    init(
+        publicChatModel: PublicChatModel,
+        privateInboxModel: PrivateInboxModel,
+        privateConversationModel: PrivateConversationModel,
+        verificationModel: VerificationModel,
+        conversationUIModel: ConversationUIModel,
+        composerAutocompleteModel: ComposerAutocompleteModel,
+        locationChannelsModel: LocationChannelsModel,
+        peerListModel: PeerListModel,
+        appChromeModel: AppChromeModel,
+        boardAlertsModel: BoardAlertsModel,
+        sharedContentImportModel: SharedContentImportModel,
+        viewServices: AppViewServices? = nil
+    ) {
+        self.publicChatModel = publicChatModel
+        self.privateInboxModel = privateInboxModel
+        self.privateConversationModel = privateConversationModel
+        self.verificationModel = verificationModel
+        self.conversationUIModel = conversationUIModel
+        self.composerAutocompleteModel = composerAutocompleteModel
+        self.locationChannelsModel = locationChannelsModel
+        self.peerListModel = peerListModel
+        self.appChromeModel = appChromeModel
+        self.boardAlertsModel = boardAlertsModel
+        self.sharedContentImportModel = sharedContentImportModel
+        self.viewServices = viewServices ?? .live
+    }
 
     nonisolated static func == (lhs: AppEnvironmentModels, rhs: AppEnvironmentModels) -> Bool {
         lhs.publicChatModel === rhs.publicChatModel
@@ -33,6 +142,7 @@ struct AppEnvironmentModels: Equatable {
             && lhs.appChromeModel === rhs.appChromeModel
             && lhs.boardAlertsModel === rhs.boardAlertsModel
             && lhs.sharedContentImportModel === rhs.sharedContentImportModel
+            && lhs.viewServices == rhs.viewServices
     }
 }
 

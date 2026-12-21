@@ -675,13 +675,19 @@ final class GeohashSubscriptionManager {
         guard let context, let identity = context.currentNostrIdentity() else { return }
         let relayManager = relayManager(for: context)
         guard relayManager.isNetworkActivationAllowed else { return }
-        let relays = relayManager.defaultRelays
+        let publishRelays = relayManager.defaultRelays
+        // Hand-added custom relays are sensitive local routing state; never
+        // advertise them publicly in signed kind-10050 events unless the user
+        // has explicitly opted in.
+        let advertisedRelays: [String] = NostrRelaySettings.shouldPublishCustomRelaysInDMList()
+            ? publishRelays
+            : NostrRelayManager.builtInRelays.compactMap { NostrRelayURL.normalized($0) }
         dmRelayListPublisher.publishIfChanged(
             identity: identity,
-            relays: relays,
+            relays: advertisedRelays,
             mode: PrivacyModeSettings.mode,
             send: { event, completion in
-                relayManager.sendEventImmediately(event, to: relays, isolationContext: .nostrDM, completion: completion)
+                relayManager.sendEventImmediately(event, to: publishRelays, isolationContext: .nostrDM, completion: completion)
             },
             isStillCurrent: { [weak self] in
                 PrivacyModeSettings.mode != .stealth
