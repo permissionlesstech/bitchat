@@ -61,8 +61,10 @@ struct ArtiRuntime: Sendable {
     var restartCooldown: TimeInterval = 0
     var rebuildURLSession: @Sendable () -> Void = {}
     var beforeRegisterReadyWaiter: (@Sendable () async -> Void)? = nil
-    var goDormant: @Sendable () -> Int32 = { -1 }
-    var wake: @Sendable () -> Int32 = { -1 }
+    // Not -1: idle Arti returns -1, so the live FFI smoke test could not tell
+    // a missing `.live` closure from the real one.
+    var goDormant: @Sendable () -> Int32 = { 0 }
+    var wake: @Sendable () -> Int32 = { 0 }
     var startAuthenticated: (@Sendable (String, UInt16, String) -> Int32)? = nil
     var boundPort: @Sendable () -> Int32 = { Int32(TorProxyDefaults.port) }
     var requestedSocksPort: UInt16 = 0
