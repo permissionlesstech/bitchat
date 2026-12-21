@@ -23,6 +23,12 @@ in the SwiftUI tree. A view can observe the feature it renders, such as
 that only forward the models into a sheet can pass the non-observing
 `appEnvironmentModels` bundle through `installAppEnvironment(_:)`.
 
+The bundle also carries `viewServices`, the service singletons that views and
+sheets use. A new view should take a service from there instead of reading
+`.shared`, so a UI-test runtime can pass isolated ones. Read the bundle with
+`appEnvironmentModels.require(_:)`, which asserts in debug builds when
+`installAppEnvironment(_:)` is missing.
+
 ## Following a message
 
 1. A transport sends a typed `TransportEvent` to the main-actor

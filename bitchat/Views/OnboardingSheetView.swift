@@ -453,7 +453,7 @@ struct OnboardingSheetView: View {
     }
 
     private func finish(openAddFriend: Bool) {
-        let services = appEnvironmentModels?.viewServices ?? .live
+        let services = appEnvironmentModels.require("OnboardingSheetView.finish")?.viewServices ?? .live
         draft.apply(
             confirmed: true,
             setNickname: { trimmed in

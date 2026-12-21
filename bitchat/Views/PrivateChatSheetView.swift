@@ -153,7 +153,7 @@ struct ContentPrivateChatSheetView: View {
             if let peerID = privateConversationModel.selectedPeerID,
                peerID.isGroup,
                let group = privateConversationModel.group(for: peerID) {
-                let services = appEnvironmentModels?.viewServices ?? .live
+                let services = appEnvironmentModels.require("ContentPrivateChatSheetView.crewRadar")?.viewServices ?? .live
                 CrewRadarSheetView(
                     group: group,
                     crewInviteURL: privateConversationModel.crewInviteURL(for: group),

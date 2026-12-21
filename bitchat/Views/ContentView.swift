@@ -712,7 +712,7 @@ struct ContentView: View {
 
             case .settings:
                 AppInfoView(
-                    services: appEnvironmentModels?.viewServices,
+                    services: appEnvironmentModels.require("ContentView.settings")?.viewServices,
                     topologyProvider: { appChromeModel.meshTopologyDisplayModel() },
                     onPanicWipe: { appChromeModel.panicClearAllData() },
                     onClearPersistedHistory: { appChromeModel.clearPersistedPrivateHistory() },

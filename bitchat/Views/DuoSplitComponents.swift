@@ -346,7 +346,7 @@ struct NearbyCockpitPane: View {
                     voiceRecordingVM: voiceRecordingVM,
                     allowsChannelSwitching: true,
                     isEmbedded: true,
-                    services: appEnvironmentModels?.viewServices
+                    services: appEnvironmentModels.require("NearbyCockpitPane.walkieTalkie")?.viewServices
                 )
             }
         }
