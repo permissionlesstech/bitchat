@@ -74,6 +74,7 @@ final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked 
         return data
     }
 
+    // periphery:ignore - exercised by unit tests with stub URLProtocol sessions
     /// Executes `request` on `session` enforcing `maximumBytes` on the response
     /// body and returning both body bytes and `HTTPURLResponse`.
     ///
@@ -85,7 +86,6 @@ final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked 
     /// which follows at most 3 `GET` redirects whose targets pass
     /// `NostrProtocol.validatedRemoteHTTPSURL` while stripping `Authorization`
     /// and `Cookie` headers.
-    // periphery:ignore - exercised by unit tests with stub URLProtocol sessions
     static func fetchResponse(
         request: URLRequest,
         using session: URLSession,
