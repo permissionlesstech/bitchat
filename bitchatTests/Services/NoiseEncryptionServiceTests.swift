@@ -1564,6 +1564,67 @@ struct NoiseEncryptionServiceTests {
         }
     }
 
+    @Test("Concurrent callback registration and invocation are thread-safe")
+    func concurrentCallbackRegistrationAndInvocation() throws {
+        let alice = makeNoiseService()
+        let bob = makeNoiseService()
+        let bobPeerID = PeerID(publicKey: bob.getStaticPublicKeyData())
+        let unestablishedPeerID = PeerID(str: "0123456789abcdef")
+
+        try establishSessions(alice: alice, bob: bob)
+
+        final class InvocationCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var handshakeRequests = 0
+            private var rekeyReadyCount = 0
+            func recordHandshake() { lock.withLock { handshakeRequests += 1 } }
+            func recordRekey() { lock.withLock { rekeyReadyCount += 1 } }
+            var total: Int { lock.withLock { handshakeRequests + rekeyReadyCount } }
+        }
+        let counter = InvocationCounter()
+
+        DispatchQueue.concurrentPerform(iterations: 80) { index in
+            switch index % 4 {
+            case 0:
+                alice.onHandshakeRequired = { _ in
+                    counter.recordHandshake()
+                }
+                alice.onRekeyHandshakeReady = { _, _ in
+                    counter.recordRekey()
+                }
+                alice.onHandshakeRecoveryRequired = { _ in }
+                alice.onSessionRestoredWithGeneration = { _, _, _ in }
+            case 1:
+                alice.onHandshakeRequired = nil
+                alice.onRekeyHandshakeReady = nil
+                alice.onHandshakeRecoveryRequired = nil
+                alice.onSessionRestoredWithGeneration = nil
+            case 2:
+                _ = try? alice.encrypt(Data("probe".utf8), for: unestablishedPeerID)
+            default:
+                _ = alice.onHandshakeRequired
+                _ = alice.onRekeyHandshakeReady
+                _ = alice.onHandshakeRecoveryRequired
+                _ = alice.onSessionRestoredWithGeneration
+            }
+        }
+
+        // After concurrent churn settles, registering a callback works deterministically.
+        var finalHandshakePeer: PeerID?
+        var finalRekeyPeer: PeerID?
+        alice.onHandshakeRequired = { finalHandshakePeer = $0 }
+        alice.onRekeyHandshakeReady = { peerID, _ in finalRekeyPeer = peerID }
+
+        #expect(throws: NoiseEncryptionError.handshakeRequired) {
+            _ = try alice.encrypt(Data("final".utf8), for: unestablishedPeerID)
+        }
+        #expect(finalHandshakePeer == unestablishedPeerID)
+
+        try alice._test_initiateAutomaticRekey(for: bobPeerID)
+        #expect(finalRekeyPeer == bobPeerID)
+        _ = counter.total
+    }
+
     private func establishSessions(
         alice: NoiseEncryptionService,
         bob: NoiseEncryptionService

@@ -126,23 +126,56 @@ final class NoiseEncryptionService: @unchecked Sendable {
     private let rekeyCheckInterval: TimeInterval = 60.0 // Check every minute
     
     // Callbacks
+    private let callbackLock = NSLock()
     private var onPeerAuthenticatedHandlers: [((PeerID, String) -> Void)] = [] // Array of handlers for peer authentication
     private var onPeerAuthenticatedWithGenerationHandlers: [((PeerID, String, UUID) -> Void)] = []
-    var onHandshakeRequired: ((PeerID) -> Void)? // peerID needs handshake
+    private var _onHandshakeRequired: ((PeerID) -> Void)?
+    private var _onRekeyHandshakeReady:
+        ((_ peerID: PeerID, _ initiation: NoiseHandshakeInitiation) -> Void)?
+    private var _onHandshakeRecoveryRequired:
+        ((_ request: NoiseHandshakeRecoveryRequest) -> Void)?
+    private var _onSessionRestoredWithGeneration:
+        ((_ peerID: PeerID, _ generation: UUID, _ reason: NoiseSessionRestoreReason) -> Void)?
+
+    var onHandshakeRequired: ((PeerID) -> Void)? { // peerID needs handshake
+        get { callbackLock.withLock { _onHandshakeRequired } }
+        set { setCallback(\._onHandshakeRequired, to: newValue) }
+    }
     /// Automatic rekey prepared XX message 1. The transport must claim the
     /// exact attempt at its actual BLE handoff; a crossed inbound initiation
     /// can invalidate the token before that point.
     var onRekeyHandshakeReady:
-        ((_ peerID: PeerID, _ initiation: NoiseHandshakeInitiation) -> Void)?
+        ((_ peerID: PeerID, _ initiation: NoiseHandshakeInitiation) -> Void)? {
+        get { callbackLock.withLock { _onRekeyHandshakeReady } }
+        set { setCallback(\._onRekeyHandshakeReady, to: newValue) }
+    }
     var onHandshakeRecoveryRequired:
-        ((_ request: NoiseHandshakeRecoveryRequest) -> Void)?
+        ((_ request: NoiseHandshakeRecoveryRequest) -> Void)? {
+        get { callbackLock.withLock { _onHandshakeRecoveryRequired } }
+        set { setCallback(\._onHandshakeRecoveryRequired, to: newValue) }
+    }
     /// An unauthenticated reconnect attempt failed or timed out and the
     /// receive-only rollback session became the active transport again.
     /// Transport queues may only be drained for this exact restored
     /// generation when the reason is terminal; a restore that owns a pending
     /// convergence retry must keep them parked until the retry concludes.
     var onSessionRestoredWithGeneration:
-        ((_ peerID: PeerID, _ generation: UUID, _ reason: NoiseSessionRestoreReason) -> Void)?
+        ((_ peerID: PeerID, _ generation: UUID, _ reason: NoiseSessionRestoreReason) -> Void)? {
+        get { callbackLock.withLock { _onSessionRestoredWithGeneration } }
+        set { setCallback(\._onSessionRestoredWithGeneration, to: newValue) }
+    }
+
+    private func setCallback<T>(
+        _ keyPath: ReferenceWritableKeyPath<NoiseEncryptionService, T>,
+        to newValue: T
+    ) {
+        let previous = callbackLock.withLock {
+            let old = self[keyPath: keyPath]
+            self[keyPath: keyPath] = newValue
+            return old
+        }
+        withExtendedLifetime(previous) {}
+    }
     
     // Add a handler for peer authentication
     func addOnPeerAuthenticatedHandler(_ handler: @escaping (PeerID, String) -> Void) {
