@@ -222,7 +222,7 @@ extension ChatViewModel: ChatGroupContext {
             : peerID
         let candidates = identityManager.getCryptoIdentitiesByPeerIDPrefix(lookupPeerID)
         guard let identity = candidates.first(where: { $0.fingerprint == fingerprint }),
-              let signingKey = identity.signingPublicKey else { return nil }
+              let signingKey = identity.crewSigningPublicKey else { return nil }
         return (fingerprint, signingKey)
     }
 

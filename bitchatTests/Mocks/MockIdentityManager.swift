@@ -34,6 +34,8 @@ final class MockIdentityManager: SecureIdentityStateManagerProtocol, @unchecked 
     }
     
     func upsertCryptographicIdentity(fingerprint: String, noisePublicKey: Data, signingPublicKey: Data?, claimedNickname: String?) {}
+
+    func recordInviteSigningKey(_ signingPublicKey: Data, fingerprint: String, noisePublicKey: Data, claimedNickname: String) {}
     
     func getCryptoIdentitiesByPeerIDPrefix(_ peerID: PeerID) -> [CryptographicIdentity] {
         []

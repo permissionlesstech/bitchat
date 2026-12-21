@@ -323,7 +323,7 @@ extension ChatViewModel {
     ///    Ed25519 + BIP-340 Schnorr `SignedNostrBinding` in `groupStore` (never an
     ///    unverified third-party `GroupStatePayload.memberRouting` assertion), and
     /// 2. `identityManager` holds a verified `CryptoIdentity` for `member.fingerprint`
-    ///    whose Ed25519 `signingPublicKey` matches `member.signingKey` (so a rogue
+    ///    whose Ed25519 `crewSigningPublicKey` matches `member.signingKey` (so a rogue
     ///    group creator cannot pair a victim's Noise fingerprint with a fake signing key), and
     /// 3. `pubkeyHex` is not already bound to a different Noise static key in
     ///    `FavoritesPersistenceService` or `nostrPeerRouteStore`.
@@ -341,7 +341,7 @@ extension ChatViewModel {
         let shortID = PeerID(str: String(member.fingerprint.prefix(16)))
         guard let identity = identityManager.getCryptoIdentitiesByPeerIDPrefix(shortID)
             .first(where: { $0.fingerprint == member.fingerprint }),
-              identity.signingPublicKey == member.signingKey else {
+              identity.crewSigningPublicKey == member.signingKey else {
             return nil
         }
         if let favoriteOwner = FavoritesPersistenceService.shared.noisePublicKey(forNostrPubkey: pubkeyHex),

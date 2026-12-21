@@ -24,6 +24,8 @@ protocol SecureIdentityStateManagerProtocol {
     
     // MARK: Cryptographic Identities
     func upsertCryptographicIdentity(fingerprint: String, noisePublicKey: Data, signingPublicKey: Data?, claimedNickname: String?)
+    /// Stores the signing key from an invite without pinning it.
+    func recordInviteSigningKey(_ signingPublicKey: Data, fingerprint: String, noisePublicKey: Data, claimedNickname: String)
     func getCryptoIdentitiesByPeerIDPrefix(_ peerID: PeerID) -> [CryptographicIdentity]
     func updateSocialIdentity(_ identity: SocialIdentity)
     
@@ -184,6 +186,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
     /// can be applied again to the persisted cache once it can.
     private enum DeferredMutation {
         case upsertCryptographicIdentity(fingerprint: String, noisePublicKey: Data, signingPublicKey: Data?, claimedNickname: String?)
+        case recordInviteSigningKey(Data, fingerprint: String, noisePublicKey: Data, claimedNickname: String)
         case applyAuthenticatedPeerState(fingerprint: String, noisePublicKey: Data, signingPublicKey: Data, markPrivateMediaCapable: Bool)
         case markPrivateMediaCapable(fingerprint: String)
         case bindAuthenticatedSigningPublicKey(Data, fingerprint: String)
@@ -461,6 +464,13 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
                 signingPublicKey: signingPublicKey,
                 claimedNickname: claimedNickname
             )
+        case let .recordInviteSigningKey(signingPublicKey, fingerprint, noisePublicKey, claimedNickname):
+            recordInviteSigningKey(
+                signingPublicKey,
+                fingerprint: fingerprint,
+                noisePublicKey: noisePublicKey,
+                claimedNickname: claimedNickname
+            )
         case let .applyAuthenticatedPeerState(fingerprint, noisePublicKey, signingPublicKey, markCapable):
             applyAuthenticatedPeerState(
                 fingerprint: fingerprint,
@@ -642,6 +652,10 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
     /// not touch it). Recovering from a legitimate signing re-key requires the
     /// peer to establish a new noise identity (new peerID) or the local user
     /// to wipe all identity data (`clearAllIdentityData`, e.g. panic wipe).
+    ///
+    /// A signing key that differs from the one in an invite is not pinned:
+    /// neither is proven, and only a Noise session can settle it
+    /// (`applyAuthenticatedPeerState`).
     /// - Parameters:
     ///   - fingerprint: SHA-256 hex of the Noise static public key
     ///   - noisePublicKey: Noise static public key data
@@ -659,7 +673,10 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
                     return
                 }
                 // Update keys only if changed
-                let nextSigningKey = signingPublicKey ?? existing.signingPublicKey
+                let conflictsWithInvite = existing.signingPublicKey == nil
+                    && existing.inviteSigningPublicKey != nil
+                    && existing.inviteSigningPublicKey != signingPublicKey
+                let nextSigningKey = conflictsWithInvite ? nil : signingPublicKey ?? existing.signingPublicKey
                 if existing.publicKey != noisePublicKey {
                     existing = CryptographicIdentity(
                         fingerprint: fingerprint,
@@ -688,25 +705,8 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
             }
 
             // Optionally persist claimed nickname into social identity
-            if let claimed = claimedNickname {
-                if var identity = self.cache.socialIdentities[fingerprint] {
-                    if identity.claimedNickname != claimed {
-                        identity.claimedNickname = claimed
-                        self.cache.socialIdentities[fingerprint] = identity
-                        changed = true
-                    }
-                } else {
-                    self.cache.socialIdentities[fingerprint] = SocialIdentity(
-                        fingerprint: fingerprint,
-                        localPetname: nil,
-                        claimedNickname: claimed,
-                        trustLevel: .unknown,
-                        isFavorite: false,
-                        isBlocked: false,
-                        notes: nil
-                    )
-                    changed = true
-                }
+            if let claimed = claimedNickname, self.setClaimedNicknameLocked(claimed, fingerprint: fingerprint) {
+                changed = true
             }
 
             // Periodic peer announces re-submit identical keys and nicknames;
@@ -720,6 +720,51 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
                 claimedNickname: claimedNickname
             ))
         }
+    }
+
+    func recordInviteSigningKey(_ signingPublicKey: Data, fingerprint: String, noisePublicKey: Data, claimedNickname: String) {
+        withExclusiveAccess {
+            var identity = self.cache.cryptographicIdentities[fingerprint] ?? CryptographicIdentity(
+                fingerprint: fingerprint,
+                publicKey: noisePublicKey,
+                firstSeen: Date()
+            )
+            if let pinned = identity.signingPublicKey, pinned != signingPublicKey { return }
+            var changed = self.setClaimedNicknameLocked(claimedNickname, fingerprint: fingerprint)
+            if identity.signingPublicKey == nil, identity.inviteSigningPublicKey != signingPublicKey {
+                identity.inviteSigningPublicKey = signingPublicKey
+                self.cache.cryptographicIdentities[fingerprint] = identity
+                self.indexShortPrefixLocked(for: fingerprint)
+                changed = true
+            }
+            guard changed || self.pendingSave else { return }
+            self.saveIdentityCache(recording: .recordInviteSigningKey(
+                signingPublicKey,
+                fingerprint: fingerprint,
+                noisePublicKey: noisePublicKey,
+                claimedNickname: claimedNickname
+            ))
+        }
+    }
+
+    /// Returns `false` when the nickname is already stored.
+    private func setClaimedNicknameLocked(_ claimed: String, fingerprint: String) -> Bool {
+        if var identity = cache.socialIdentities[fingerprint] {
+            guard identity.claimedNickname != claimed else { return false }
+            identity.claimedNickname = claimed
+            cache.socialIdentities[fingerprint] = identity
+        } else {
+            cache.socialIdentities[fingerprint] = SocialIdentity(
+                fingerprint: fingerprint,
+                localPetname: nil,
+                claimedNickname: claimed,
+                trustLevel: .unknown,
+                isFavorite: false,
+                isBlocked: false,
+                notes: nil
+            )
+        }
+        return true
     }
 
     private func rebuildShortPrefixIndexLocked() {
