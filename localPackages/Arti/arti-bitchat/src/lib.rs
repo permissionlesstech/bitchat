@@ -3,6 +3,7 @@
 //! Provides a C-compatible interface for embedding Arti (Rust Tor) in iOS/macOS apps.
 //! Exposes a SOCKS5 proxy on localhost that Swift code can route traffic through.
 
+use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, CStr};
 use std::net::SocketAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -16,7 +17,7 @@ use once_cell::sync::OnceCell;
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tor_rtcompat::PreferredRuntime;
 
 mod socks;
@@ -27,6 +28,10 @@ const LOCAL_RESOURCE_TIMEOUT: Duration = Duration::from_secs(5);
 const BOOTSTRAP_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_CONCURRENT_SOCKS_TASKS: usize = 128;
+/// Clients that have not finished the SOCKS5 handshake. Any local process can
+/// open these, so they do not count toward `MAX_CONCURRENT_SOCKS_TASKS`, and a
+/// new one replaces the oldest when the limit is reached.
+const MAX_PENDING_HANDSHAKES: usize = 64;
 const STOPPING_SUMMARY: &str = "Stopping (awaiting runtime teardown)...";
 
 /// Synchronization barrier signaling that a spawned Arti run has fully unwound
@@ -866,29 +871,29 @@ async fn serve_socks_connections(
     expected_auth_secret: Option<Arc<socks::AuthSecret>>,
     mut shutdown_rx: oneshot::Receiver<()>,
 ) {
+    let mut handshakes = JoinSet::new();
+    let mut pending_handshakes: VecDeque<AbortHandle> = VecDeque::new();
     let mut socks_tasks = JoinSet::new();
 
     loop {
+        let has_free_slot = socks_tasks.len() < MAX_CONCURRENT_SOCKS_TASKS;
         tokio::select! {
-            accept_result = listener.accept(), if socks_tasks.len() < MAX_CONCURRENT_SOCKS_TASKS => {
+            accept_result = listener.accept(), if has_free_slot => {
                 match accept_result {
                     Ok((stream, peer_addr)) => {
-                        let task_client = client.clone();
-                        let task_isolation = isolation.clone();
-                        let task_auth = expected_auth_secret.clone();
-                        socks_tasks.spawn(async move {
-                            if let Err(e) = socks::handle_socks_connection(
+                        pending_handshakes.retain(|handshake| !handshake.is_finished());
+                        if pending_handshakes.len() >= MAX_PENDING_HANDSHAKES {
+                            if let Some(oldest) = pending_handshakes.pop_front() {
+                                oldest.abort();
+                            }
+                        }
+                        pending_handshakes.push_back(handshakes.spawn(
+                            socks::accept_socks_request(
                                 stream,
                                 peer_addr,
-                                task_client,
-                                task_isolation,
-                                task_auth,
-                            )
-                            .await
-                            {
-                                tracing::debug!("SOCKS connection error from {}: {}", peer_addr, e);
-                            }
-                        });
+                                expected_auth_secret.clone(),
+                            ),
+                        ));
                     }
                     Err(_) => {
                         // Back off briefly on transient accept errors (such as
@@ -899,6 +904,28 @@ async fn serve_socks_connections(
                             _ = &mut shutdown_rx => break,
                         }
                     }
+                }
+            }
+            Some(handshake) = handshakes.join_next(), if has_free_slot => {
+                match handshake {
+                    Ok(Ok((stream, request))) => {
+                        let task_client = client.clone();
+                        let task_isolation = isolation.clone();
+                        socks_tasks.spawn(async move {
+                            if let Err(e) = socks::relay_socks_request(
+                                stream,
+                                request,
+                                task_client,
+                                task_isolation,
+                            )
+                            .await
+                            {
+                                tracing::debug!("SOCKS relay error: {}", e);
+                            }
+                        });
+                    }
+                    Ok(Err(e)) => tracing::debug!("SOCKS handshake error: {}", e),
+                    Err(_) => {} // Replaced by a newer handshake.
                 }
             }
             Some(_) = socks_tasks.join_next(), if !socks_tasks.is_empty() => {}
@@ -914,6 +941,8 @@ async fn serve_socks_connections(
     drop(client);
     drop(isolation);
     drop(expected_auth_secret);
+    handshakes.abort_all();
+    while handshakes.join_next().await.is_some() {}
     socks_tasks.abort_all();
     while socks_tasks.join_next().await.is_some() {}
 }
@@ -1103,10 +1132,8 @@ mod tests {
                 serve_socks_connections(listener, client, isolation, None, shutdown_rx).await;
             });
 
-            // Open a SOCKS5 TCP connection that sends a complete greeting and
-            // waits for the server's 2-byte method selection reply, proving
-            // `handle_socks_connection` has been spawned with an `Arc<TorClient>`
-            // clone and is parked mid-request handshake.
+            // Send a complete CONNECT request and wait until the relay task holds
+            // its own `Arc<TorClient>` clone.
             let mut tcp_client = TcpStream::connect(addr).await.unwrap();
             tokio::io::AsyncWriteExt::write_all(&mut tcp_client, &[0x05, 0x01, 0x00])
                 .await
@@ -1116,8 +1143,19 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(method_reply, [0x05, 0x00]);
-
-            assert!(weak_client.upgrade().is_some());
+            let mut request = vec![0x05, 0x01, 0x00, 0x03, 15];
+            request.extend_from_slice(b"example.invalid");
+            request.extend_from_slice(&443u16.to_be_bytes());
+            tokio::io::AsyncWriteExt::write_all(&mut tcp_client, &request)
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while weak_client.strong_count() < 2 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("relay task should hold a TorClient clone");
             assert!(
                 !try_exclusive_flock(&state_lock),
                 "active SOCKS task must keep FsStateMgr state.lock held"
@@ -1643,6 +1681,74 @@ mod tests {
                     .unwrap();
                 assert_eq!(auth_reply, [0x01, 0x00]);
             }
+
+            let _ = shutdown_tx.send(());
+            server.await.unwrap();
+        });
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn silent_clients_are_replaced_and_do_not_block_an_authenticated_client() {
+        let (dir, _c_path, _state_lock, _cache_lock) = make_temp_arti_dir("socks-silent");
+        let rt = Runtime::new().unwrap();
+        rt.block_on(async {
+            let config = build_tor_config(&dir).unwrap();
+            let client = Arc::new(
+                TorClient::builder()
+                    .config(config)
+                    .local_resource_timeout(Duration::from_millis(200))
+                    .create_unbootstrapped_async()
+                    .await
+                    .unwrap(),
+            );
+            let isolation = Arc::new(socks::IsolationRegistry::new());
+            let secret = Arc::new(socks::AuthSecret::new(b"secret".to_vec()));
+            let (listener, addr) = bind_socks_listener(0).await.unwrap();
+            let (shutdown_tx, shutdown_rx) = oneshot::channel();
+            let server = tokio::spawn(serve_socks_connections(
+                listener,
+                client,
+                isolation,
+                Some(secret),
+                shutdown_rx,
+            ));
+
+            // Local clients that connect and never send a byte.
+            let mut silent = Vec::new();
+            for _ in 0..MAX_PENDING_HANDSHAKES {
+                silent.push(TcpStream::connect(addr).await.unwrap());
+            }
+
+            let mut conn = TcpStream::connect(addr).await.unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut conn, &[0x05, 0x01, 0x02])
+                .await
+                .unwrap();
+            let mut method = [0u8; 2];
+            tokio::io::AsyncReadExt::read_exact(&mut conn, &mut method)
+                .await
+                .unwrap();
+            assert_eq!(method, [0x05, 0x02]);
+            tokio::io::AsyncWriteExt::write_all(&mut conn, b"\x01\x02dm\x06secret")
+                .await
+                .unwrap();
+            let mut auth_reply = [0u8; 2];
+            tokio::io::AsyncReadExt::read_exact(&mut conn, &mut auth_reply)
+                .await
+                .unwrap();
+            assert_eq!(auth_reply, [0x01, 0x00]);
+
+            // The oldest silent client made room, well before its handshake timeout.
+            let mut byte = [0u8; 1];
+            let closed = tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::io::AsyncReadExt::read(&mut silent[0], &mut byte),
+            )
+            .await
+            .expect("oldest silent client should be dropped");
+            assert!(matches!(closed, Ok(0) | Err(_)));
 
             let _ = shutdown_tx.send(());
             server.await.unwrap();

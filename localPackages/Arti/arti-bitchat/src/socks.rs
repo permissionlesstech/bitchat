@@ -142,19 +142,17 @@ impl IsolationRegistry {
 }
 
 #[derive(Debug)]
-struct ParsedSocksRequest {
+pub struct ParsedSocksRequest {
     tor_addr: TorAddr,
     isolation_key: Option<(Vec<u8>, Vec<u8>)>,
 }
 
-/// Handle a single SOCKS5 connection.
-pub async fn handle_socks_connection(
+/// Authenticate a local SOCKS5 client and read its CONNECT request.
+pub async fn accept_socks_request(
     mut stream: TcpStream,
     peer_addr: SocketAddr,
-    client: Arc<TorClient<PreferredRuntime>>,
-    isolation: Arc<IsolationRegistry>,
     expected_auth_secret: Option<Arc<AuthSecret>>,
-) -> io::Result<()> {
+) -> io::Result<(TcpStream, ParsedSocksRequest)> {
     // Disable Nagle on the local loopback socket to avoid delayed-ACK stalls on
     // small SOCKS5 handshake replies and WebSocket control/event frames.
     let _ = stream.set_nodelay(true);
@@ -168,7 +166,16 @@ pub async fn handle_socks_connection(
     )
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 handshake timed out"))??;
+    Ok((stream, parsed))
+}
 
+/// Connect an accepted request through Tor and relay it until either side ends.
+pub async fn relay_socks_request(
+    mut stream: TcpStream,
+    parsed: ParsedSocksRequest,
+    client: Arc<TorClient<PreferredRuntime>>,
+    isolation: Arc<IsolationRegistry>,
+) -> io::Result<()> {
     let connect_result = if let Some(key) = parsed.isolation_key {
         let mut prefs = StreamPrefs::new();
         prefs.set_isolation(isolation.token_for(key));
@@ -198,7 +205,7 @@ pub async fn handle_socks_connection(
     // (client EOF propagates shutdown to Tor without truncating the response)
     // while closing completely idle streams after `SOCKS5_STREAM_IDLE_TIMEOUT`.
     if let Err(e) = proxy_bidirectional(&mut stream, &mut tor_stream).await {
-        tracing::debug!("SOCKS bidirectional copy error for {}: {}", peer_addr, e);
+        tracing::debug!("SOCKS bidirectional copy error: {}", e);
     }
 
     Ok(())
