@@ -325,7 +325,7 @@ struct GroupNoiseBlossomFixTests {
                 defer { defaults.removePersistentDomain(forName: suiteName) }
                 defaults.set("https://blossom.example.com", forKey: BlossomMediaService.serverURLKey)
 
-                let secretBytes = Data("stealth-ephemeral-secret-audio-\(UUID().uuidString)".utf8)
+                let secretBytes = try TestAudioFixtures.makeM4A()
                 let sealed = try EncryptedRemoteMedia.seal(plaintext: secretBytes)
                 let descriptor = EncryptedRemoteMediaDescriptor(
                     v: EncryptedRemoteMediaDescriptor.currentVersion,

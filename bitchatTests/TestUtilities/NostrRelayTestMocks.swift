@@ -133,7 +133,10 @@ final class MockRelaySessionFactory: NostrRelaySessionProtocol, @unchecked Senda
 final class MockRelayConnection: NostrRelayConnectionProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private let pingError: Error?
-    private let sendError: Error?
+    private var _sendError: Error?
+    func setSendError(_ error: Error?) {
+        lock.withLock { _sendError = error }
+    }
     private var receiveHandler: (@Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void)?
     private var _cancelCallCount = 0
     var cancelCallCount: Int { lock.withLock { _cancelCallCount } }
@@ -152,7 +155,7 @@ final class MockRelayConnection: NostrRelayConnectionProtocol, @unchecked Sendab
 
     init(pingError: Error? = nil, sendError: Error? = nil) {
         self.pingError = pingError
-        self.sendError = sendError
+        self._sendError = sendError
     }
 
     func resume() {}
@@ -181,7 +184,7 @@ final class MockRelayConnection: NostrRelayConnectionProtocol, @unchecked Sendab
                 deferredSendCompletions.append(completionHandler)
                 return (false, nil)
             }
-            return (true, sendError)
+            return (true, _sendError)
         }
         if immediateError.shouldCall {
             completionHandler(immediateError.error)
@@ -192,7 +195,7 @@ final class MockRelayConnection: NostrRelayConnectionProtocol, @unchecked Sendab
         let (pending, error): ([@Sendable (Error?) -> Void], Error?) = lock.withLock {
             let copy = deferredSendCompletions
             deferredSendCompletions = []
-            return (copy, errorOverride ?? sendError)
+            return (copy, errorOverride ?? _sendError)
         }
         pending.forEach { $0(error) }
     }
