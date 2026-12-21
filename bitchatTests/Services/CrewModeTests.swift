@@ -155,6 +155,22 @@ struct CrewModeTests {
         #expect(silentEnvelope.isSilentTelemetry)
     }
 
+    @Test func crewLocationBeaconClampsTTLToSafeBoundsOnInitAndWireDecode() throws {
+        // Too-short TTL clamps up to 60s; oversize TTL clamps down to 3600s.
+        let tooShort = CrewLocationBeacon(latitude: 37.7749, longitude: -122.4194, ttlSeconds: 5)
+        #expect(tooShort.ttlSeconds == CrewLocationBeacon.minTTLSeconds)
+
+        let tooLong = CrewLocationBeacon(latitude: 37.7749, longitude: -122.4194, ttlSeconds: UInt16.max)
+        #expect(tooLong.ttlSeconds == CrewLocationBeacon.maxTTLSeconds)
+
+        // Raw wire beacon claiming ttlSeconds = 65535 (18.2 hours) clamps to 3600s on decode.
+        var rawWire = tooLong.encode()
+        rawWire[13] = 0xFF
+        rawWire[14] = 0xFF
+        let decoded = try #require(CrewLocationBeacon.decode(rawWire))
+        #expect(decoded.ttlSeconds == CrewLocationBeacon.maxTTLSeconds)
+    }
+
     @Test func oversizedCrewCheckInDoesNotTrapAndIsRejected() throws {
         let alice = makeTestMember("Alice")
         let groupID = Data(repeating: 0xAB, count: 16)
