@@ -1646,7 +1646,18 @@ public final class RelayWatcher: @unchecked Sendable {
         return slots
     }
 
+    /// True when a relay complains about what is inside one filter, for example
+    /// "too many tags in filter". Larger chunks would make that worse.
+    internal static func isFilterClosedReason(_ reason: String) -> Bool {
+        let words = Set(reason.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init))
+        return !words.isDisjoint(with: [
+            "filter", "filters", "tag", "tags", "pubkey", "pubkeys", "author", "authors",
+            "value", "values", "item", "items", "element", "elements"
+        ])
+    }
+
     internal static func isSubscriptionLimitClosedReason(_ reason: String) -> Bool {
+        guard !isFilterClosedReason(reason) else { return false }
         let lowered = reason.lowercased()
         if lowered.contains("too many")
             || lowered.contains("max_sub")
@@ -2580,10 +2591,14 @@ public final class RelayWatcher: @unchecked Sendable {
             // coalesce chunks adaptively for this relay, and back off recovery
             // instead of force-reconnecting in a tight thrash loop with identical chunks.
             state.preferCloseBeforeOpen = true
-            state.subscriptionLimitClosedCount += 1
-            let currentEffective = max(maxPubkeysPerSubscription, state.adaptiveChunkSize ?? maxPubkeysPerSubscription)
-            let cap = max(Self.maxAdaptivePubkeysPerSubscription, maxPubkeysPerSubscription)
-            state.adaptiveChunkSize = min(cap, currentEffective * 2)
+            // A relay sends one CLOSED per rejected chunk. Until the scheduled
+            // recovery runs, they all describe the same attempt: count it once.
+            if closedRecoveryWorkItemsByRelay[relayKey] == nil {
+                state.subscriptionLimitClosedCount += 1
+                let currentEffective = max(maxPubkeysPerSubscription, state.adaptiveChunkSize ?? maxPubkeysPerSubscription)
+                let cap = max(Self.maxAdaptivePubkeysPerSubscription, maxPubkeysPerSubscription)
+                state.adaptiveChunkSize = min(cap, currentEffective * 2)
+            }
             if state.liveSubIDs.isEmpty && state.subscriptionLimitClosedCount >= 5 && hasRealTransport {
                 shouldForceReconnect = true
             } else {
@@ -2592,10 +2607,16 @@ public final class RelayWatcher: @unchecked Sendable {
                     backoffExponent: state.subscriptionLimitClosedCount - 1
                 )
             }
-        } else if state.consecutiveClosedCount >= 3 && hasRealTransport {
-            shouldForceReconnect = true
         } else {
-            scheduleClosedRecoveryLocked(forRelayKey: relayKey)
+            if Self.isFilterClosedReason(reason) {
+                // The grown chunks may be too large for this relay.
+                state.adaptiveChunkSize = nil
+            }
+            if state.consecutiveClosedCount >= 3 && hasRealTransport {
+                shouldForceReconnect = true
+            } else {
+                scheduleClosedRecoveryLocked(forRelayKey: relayKey)
+            }
         }
         subStateByRelay[relayKey] = state
         return (closeFrames, shouldForceReconnect)

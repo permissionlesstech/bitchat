@@ -5493,6 +5493,70 @@ struct PushGatewayTests {
         try await waitUntil(timeout: 2.0) { boundedServer.activeInFlightCount == 0 }
     }
 
+    @Test("CLOSED reasons about the filter are not subscription limits", arguments: [
+        ("error: too many subscriptions", true),
+        ("rate-limited: slow down", true),
+        ("error: max_subscriptions reached", true),
+        ("error: too many tags in filter", false),
+        ("invalid: too many values in #p filter", false),
+        ("error: too many pubkeys", false),
+        ("auth-required: sign in first", false)
+    ])
+    func closedReasonClassification(reason: String, isSubscriptionLimit: Bool) {
+        #expect(RelayWatcher.isSubscriptionLimitClosedReason(reason) == isSubscriptionLimit)
+    }
+
+    /// Eight pubkeys in eight chunks. The relay rejects every chunk for `reason`;
+    /// returns how many REQs the first recovery sends.
+    private func recoveryREQCount(afterRejectingAllChunksWith reason: String) async throws -> Int {
+        let baseNow = Date(timeIntervalSince1970: 1_760_000_000)
+        let store = RegistrationStore(now: { baseNow })
+        for idx in 1...8 {
+            store.register(
+                pubkeyHex: String(format: "%064x", idx),
+                device: Self.hashDevice(String(format: "%064x", idx + 100), updatedAt: baseNow),
+                now: baseNow
+            )
+        }
+        let watcher = RelayWatcher(
+            relayURLs: [],
+            store: store,
+            apns: try APNSClient(config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: P256.Signing.PrivateKey().pemRepresentation
+            )),
+            maxPubkeysPerSubscription: 1,
+            closedRecoveryDelaySeconds: 0.2,
+            now: { baseNow }
+        )
+        defer { watcher.stop() }
+        let frames = LockedList<String>()
+        let relayKey = "wss://rejects-all.example"
+        let subs = watcher.attachSimulatedRelayAll(key: relayKey) { frames.append($0) }
+        #expect(subs.count == 8)
+        let sentBefore = frames.snapshot.count
+        for sub in subs {
+            watcher.handleRelayMessage(#"["CLOSED","\#(sub)","\#(reason)"]"#, fromRelay: relayKey)
+        }
+        let recoveryREQs = { frames.snapshot.dropFirst(sentBefore).filter { $0.hasPrefix(#"["REQ""#) } }
+        try await waitUntil(timeout: 5.0) { !recoveryREQs().isEmpty }
+        // A simulated relay gets the frames one by one, so wait for the last one:
+        // together the REQs name every pubkey.
+        try await waitUntil(timeout: 5.0) {
+            let sent = recoveryREQs().joined()
+            return (1...8).allSatisfy { sent.contains(String(format: "%064x", $0)) }
+        }
+        return recoveryREQs().count
+    }
+
+    @Test("A burst of CLOSED doubles the chunk size once, and filter complaints never grow it")
+    func closedBurstGrowsChunksOnce() async throws {
+        #expect(try await recoveryREQCount(afterRejectingAllChunksWith: "error: too many subscriptions") == 4)
+        #expect(try await recoveryREQCount(afterRejectingAllChunksWith: "error: too many tags in filter") == 8)
+    }
+
     @Test("Tier-1 #9: Sybil new-pubkey rate limit, device-token reuse cap, optional NIP-13 PoW, and RelayWatcher CLOSED coalescing")
     func sybilRegistrationDefensesAndSubscriptionLimitCoalescing() async throws {
         let baseNow = Date(timeIntervalSince1970: 1_760_000_000)
