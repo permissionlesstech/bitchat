@@ -340,7 +340,7 @@ struct HomeFeedView: View {
                     let isSelected = filter == .vouched
                     HStack(spacing: 4) {
                         Image(systemName: "checkmark.seal.fill")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.bitchatSystem(size: 10, weight: .semibold))
                         Text(String(localized: "place_feed.filter.vouched", defaultValue: "Vouched", comment: "Filter option showing posts from in-person verified or vouched authors"))
                             .bitchatFont(size: 12, weight: isSelected ? .semibold : .medium)
                     }
@@ -358,7 +358,7 @@ struct HomeFeedView: View {
                 if locationChannelsModel.userTorEnabled {
                     HStack(spacing: 3) {
                         Image(systemName: "shield.lefthalf.filled")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.bitchatSystem(size: 10, weight: .semibold))
                         Text(String(localized: "place_feed.badge.tor", defaultValue: "Tor", comment: "Tor indicator badge"))
                             .bitchatFont(size: 11, weight: .semibold)
                     }
@@ -376,7 +376,7 @@ struct HomeFeedView: View {
     private var emptyStateCard: some View {
         VStack(spacing: 12) {
             Image(systemName: hasAnySources ? "text.bubble" : "globe.americas.fill")
-                .font(.system(size: 24, weight: .medium))
+                .font(.bitchatSystem(size: 24, weight: .medium))
                 .foregroundColor(palette.secondary)
                 .frame(width: 52, height: 52)
                 .background(palette.cardBackground)
@@ -554,7 +554,7 @@ private struct HomeFeedComposerBar: View {
                     Button(action: onOpenProfileSheet) {
                         HStack(spacing: 4) {
                             Image(systemName: "person.crop.circle.fill")
-                                .font(.system(size: 11))
+                                .font(.bitchatSystem(size: 11))
                                 .foregroundColor(palette.accent)
                             Text(
                                 String(
@@ -599,7 +599,7 @@ private struct HomeFeedComposerBar: View {
                                 .frame(width: 32, height: 32)
                         } else {
                             Image(systemName: "arrow.up.circle.fill")
-                                .font(.system(size: 26, weight: .medium))
+                                .font(.bitchatSystem(size: 26, weight: .medium))
                                 .foregroundColor(sendEnabled ? palette.accent : palette.secondary.opacity(0.4))
                                 .frame(width: 32, height: 32)
                         }
@@ -617,14 +617,14 @@ private struct HomeFeedComposerBar: View {
             Button(action: onOpenProfileSheet) {
                 HStack(spacing: 8) {
                     Image(systemName: "person.crop.circle.badge.plus")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.bitchatSystem(size: 15, weight: .semibold))
                         .foregroundColor(palette.accent)
                     Text(String(localized: "home_feed.composer.enable_handle_cta", defaultValue: "Enable Public Handle to post globally", comment: "CTA bar shown in Home Feed when user has not opted into a persistent public handle"))
                         .bitchatFont(size: 13, weight: .medium)
                         .foregroundColor(palette.primary)
                     Spacer()
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.bitchatSystem(size: 12, weight: .semibold))
                         .flipsForRightToLeftLayoutDirection(true)
                         .foregroundColor(palette.secondary)
                 }

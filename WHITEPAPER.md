@@ -109,7 +109,7 @@ Public broadcast messages are cached (1000 packets) and reconciled between peers
 
 ### 6.4 Nostr Mailboxes
 
-BitChat private envelopes rest on Nostr relays; clients re-subscribe with a 24-hour lookback on reconnect, covering the both-devices-offline case for mutual favorites whenever either side touches the internet.
+BitChat private envelopes rest on Nostr relays; clients re-subscribe to `kind 1059` gift wraps with a **72.5-hour** NIP-59 inbox lookback on reconnect (`24 h` accepted rumor window + `48 h` NIP-59 outer gift-wrap back-dating + `2 × 15 m` clock skew, `TransportConfig.nostrNIP59SubscribeLookbackSeconds`), covering the both-devices-offline case for mutual favorites and linked devices whenever either side touches the internet.
 
 ## 7. Application Layer
 
