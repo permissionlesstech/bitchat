@@ -207,7 +207,7 @@ struct MessageFormattingEngineTests {
         #expect(content.isLongForDisplay())
     }
 
-    @Test func contentScan_matchesTheStringScansAndIsCachedOnTheMessage() {
+    @Test @MainActor func contentScan_matchesTheStringScansAndIsCachedInRenderCache() {
         let cashu = "cashuA" + String(repeating: "a", count: 40)
         let invoice = "lnbc1" + String(repeating: "q", count: 60)
         let long = String(repeating: "a", count: TransportConfig.uiLongMessageLengthThreshold + 1)
@@ -220,30 +220,59 @@ struct MessageFormattingEngineTests {
 
         for content in contents {
             let message = BitchatMessage(sender: "alice", content: content, timestamp: Date(), isRelay: false)
-            #expect(message.getCachedContentScan() == nil)
+            #expect(MessageRenderCache.shared.contentScan(for: message) == nil)
 
             let scan = message.contentScan
             #expect(scan.cashuLinks == content.extractCashuLinks())
             #expect(scan.lightningLinks == content.extractLightningLinks())
             #expect(scan.isLongForDisplay == content.isLongForDisplay())
-            #expect(message.getCachedContentScan() == scan)
+            #expect(MessageRenderCache.shared.contentScan(for: message) == scan)
         }
     }
 
-    @Test func contentScan_servesTheCachedScanWithoutRescanning() {
+    @Test @MainActor func contentScan_servesTheCachedScanWithoutRescanning() {
         let cashu = "cashuA" + String(repeating: "a", count: 40)
         let message = BitchatMessage(sender: "alice", content: "pay \(cashu)", timestamp: Date(), isRelay: false)
         // A sentinel no scan of this content could produce.
         let sentinel = BitchatMessage.ContentScan(cashuLinks: [], lightningLinks: ["lightning:sentinel"], isLongForDisplay: true)
 
-        message.setCachedContentScan(sentinel)
+        MessageRenderCache.shared.setContentScan(sentinel, for: message)
 
         #expect(message.contentScan == sentinel)
     }
 
+    @Test @MainActor func renderCache_evictsBoundedEntriesInvalidatesEditedContentAndClearsOnPanic() {
+        let cache = MessageRenderCache(formattedTextCapacity: 2, contentScanCapacity: 2)
+        let ts = Date(timeIntervalSince1970: 1_700_000_000)
+        let m1 = BitchatMessage(id: "cache-1", sender: "alice", content: "first", timestamp: ts, isRelay: false)
+        let m2 = BitchatMessage(id: "cache-2", sender: "alice", content: "second", timestamp: ts, isRelay: false)
+        let m3 = BitchatMessage(id: "cache-3", sender: "alice", content: "third", timestamp: ts, isRelay: false)
+
+        cache.setFormattedText(AttributedString("one"), for: m1, isDark: true, isSelf: false, variant: "v")
+        cache.setFormattedText(AttributedString("two"), for: m2, isDark: true, isSelf: false, variant: "v")
+        cache.setFormattedText(AttributedString("three"), for: m3, isDark: true, isSelf: false, variant: "v")
+
+        #expect(cache.formattedText(for: m1, isDark: true, isSelf: false, variant: "v") == nil)
+        #expect(cache.formattedText(for: m2, isDark: true, isSelf: false, variant: "v") == AttributedString("two"))
+        #expect(cache.formattedText(for: m3, isDark: true, isSelf: false, variant: "v") == AttributedString("three"))
+
+        // Reusing the same message ID with different content must never hit a stale entry.
+        let editedM2 = BitchatMessage(id: "cache-2", sender: "alice", content: "second-edited", timestamp: ts, isRelay: false)
+        #expect(cache.formattedText(for: editedM2, isDark: true, isSelf: false, variant: "v") == nil)
+
+        let scan1 = BitchatMessage.ContentScan(cashuLinks: [], lightningLinks: [], isLongForDisplay: false)
+        cache.setContentScan(scan1, for: m2)
+        #expect(cache.contentScan(for: m2) == scan1)
+        #expect(cache.contentScan(for: editedM2) == nil)
+
+        cache.resetForPanic()
+        #expect(cache.formattedText(for: m2, isDark: true, isSelf: false, variant: "v") == nil)
+        #expect(cache.contentScan(for: m2) == nil)
+    }
+
     // MARK: - Lightning Link Extraction Tests
 
-    @Test func extractLightningLinks_deduplicatesSchemeWithBolt11() {
+    @Test @MainActor func extractLightningLinks_deduplicatesSchemeWithBolt11() {
         let invoice = "lnbc10u1pjexampleinvoice0000000000000000000000000000000000000000000"
         let uriContent = "Pay lightning:\(invoice)"
         let mixedContent = "Pay lightning:\(invoice) or \(invoice)"
