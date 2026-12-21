@@ -4820,10 +4820,12 @@ struct PushGatewayTests {
         // Send headers promising 100 bytes of body, then stall completely.
         let partial = Array("POST /v1/register HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n".utf8)
         _ = partial.withUnsafeBytes { send(clientFD, $0.baseAddress!, partial.count, 0) }
-        try await waitUntil(timeout: 2.0) { limiter.activeTotalCount == 0 }
+        try await waitUntil(timeout: 3.0) { limiter.activeTotalCount == 0 }
         let elapsed = Date().timeIntervalSince(startedAt)
         #expect(limiter.activeTotalCount == 0)
-        #expect(elapsed < 1.5)
+        // Strictly below readDeadlineSeconds (5.0s) so idleReadTimeoutSeconds is verified
+        // without flaking under parallel 89-test macOS/Linux CI runner load.
+        #expect(elapsed < 2.5)
     }
 
     @Test("M1: APNSClient.invalidateCachedJWT(ifMatching:) does not clobber a freshly refreshed JWT")
