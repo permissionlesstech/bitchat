@@ -21,6 +21,11 @@ import Foundation
 import Tor
 
 struct CashuKeysetInfo: Codable, Equatable, Sendable {
+    /// Upper bound on NUT-02 `input_fee_ppk` (parts per thousand per input proof:
+    /// 1_000_000 ppk = 1_000 base units per proof). Rejects malicious mints that
+    /// advertise absurd fee rates (e.g. `Int.max`) to trigger overflow traps.
+    static let maxInputFeePPK = 1_000_000
+
     let id: String
     let unit: String
     let active: Bool
@@ -36,7 +41,7 @@ struct CashuKeysetInfo: Codable, Equatable, Sendable {
         self.id = id
         self.unit = unit
         self.active = active
-        self.inputFeePPK = max(0, inputFeePPK)
+        self.inputFeePPK = min(Self.maxInputFeePPK, max(0, inputFeePPK))
     }
 
     init(from decoder: Decoder) throws {
@@ -45,6 +50,13 @@ struct CashuKeysetInfo: Codable, Equatable, Sendable {
         unit = try c.decode(String.self, forKey: .unit)
         active = try c.decode(Bool.self, forKey: .active)
         let rawFee = try c.decodeIfPresent(Int.self, forKey: .inputFeePPK) ?? 0
+        guard rawFee <= Self.maxInputFeePPK else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .inputFeePPK,
+                in: c,
+                debugDescription: "input_fee_ppk exceeds maximum allowed bound (\(Self.maxInputFeePPK))"
+            )
+        }
         inputFeePPK = max(0, rawFee)
     }
 }
@@ -137,11 +149,11 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
                 await TorManager.shared.awaitReady()
             },
             performRequest: { request in
-                let session = TorURLSession.shared.session(for: .cashu)
                 do {
                     return try await BoundedHTTPDataReader.fetchResponse(
                         request: request,
-                        using: session,
+                        using: TorURLSession.shared,
+                        context: .cashu,
                         maximumBytes: CashuMintClient.maxResponseBytes
                     )
                 } catch let error as URLError where error.code == .dataLengthExceedsMaximum {
@@ -360,6 +372,9 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
                 throw CashuMintError.invalidResponse
             }
         } else if normalizedID.hasPrefix("01") {
+            if let fee = entry.inputFeePPK, fee > CashuKeysetInfo.maxInputFeePPK {
+                throw CashuMintError.invalidResponse
+            }
             guard normalizedID.count == 66,
                   let unit = entry.unit,
                   Self.deriveNUT02V2KeysetID(
