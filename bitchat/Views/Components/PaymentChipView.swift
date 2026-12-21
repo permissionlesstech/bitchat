@@ -14,10 +14,6 @@ import AppKit
 #endif
 
 struct PaymentChipView: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.openURL) private var openURL
-    @ThemedPalette private var palette
-
     enum PaymentType {
         case cashu(String)
         case lightning(String)
@@ -85,140 +81,34 @@ struct PaymentChipView: View {
     /// cheap, and rows re-render often enough that lazy decode in `body`
     /// would just repeat the work.
     private let cashuInfo: CashuTokenDecoder.TokenInfo?
-    @ObservedObject private var wallet = CashuWalletStore.shared
-    @State private var showWebRedeemConfirmation = false
-    @State private var isClaiming = false
-    @State private var claimStatusText: String?
-    @State private var claimErrorText: String?
+    /// Pre-stripped bare `cashuA…`/`cashuB…` token computed once in `init`
+    /// instead of re-parsing the URI wrapper 4–5× per SwiftUI render pass.
+    private let bareCashuToken: String?
 
     init(paymentType: PaymentType, isOwnMessage: Bool = false) {
         self.paymentType = paymentType
         self.isOwnMessage = isOwnMessage
         if case .cashu(let link) = paymentType {
             self.cashuInfo = CashuTokenDecoder.decode(link)
+            self.bareCashuToken = CashuTokenDecoder.bareToken(from: link)
         } else {
             self.cashuInfo = nil
+            self.bareCashuToken = nil
         }
     }
-
-    private var isAlreadyInWallet: Bool {
-        guard let token = paymentType.cashuToken else { return false }
-        return wallet.isTokenClaimed(token)
-    }
-
-    private var isPendingOfflineInWallet: Bool {
-        guard let token = paymentType.cashuToken else { return false }
-        return wallet.transactions.contains {
-            $0.tokenString == token && $0.direction == .received && $0.state == .pendingOffline
-        }
-    }
-
-    private var fgColor: Color { palette.primary }
-    private var bgColor: Color {
-        palette.secondary.opacity(colorScheme == .dark ? 0.18 : 0.12)
-    }
-    private var border: Color { fgColor.opacity(0.25) }
-
-    /// "500 sat · mint.example.com", degrading to the generic label when the
-    /// token didn't decode (V4 payloads we can't walk, malformed input…).
-    private var primaryLabel: String {
-        guard let info = cashuInfo else { return paymentType.label }
-        var parts: [String] = []
-        if let amount = info.displayAmount { parts.append(amount) }
-        if let host = info.mintHost { parts.append(host) }
-        return parts.isEmpty ? paymentType.label : parts.joined(separator: " · ")
-    }
-
-    private var memoLabel: String? { cashuInfo?.memo }
 
     var body: some View {
-        let alreadyClaimed = isAlreadyInWallet
-        Button {
-            primaryAction()
-        } label: {
-            HStack(spacing: 6) {
-                Text(paymentType.emoji)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(primaryLabel)
-                        .bitchatFont(size: 12, weight: .semibold)
-                    if let statusLine = claimStatusText ?? claimErrorText ?? (alreadyClaimed ? String(localized: "cashu.chip.claimed", defaultValue: "Claimed in pocket wallet", comment: "Status shown on a Cashu payment chip after claiming into the built-in wallet") : nil) {
-                        Text(verbatim: statusLine)
-                            .bitchatFont(size: 10, weight: .medium)
-                            .foregroundColor(claimErrorText != nil ? .orange : palette.accent)
-                            .lineLimit(1)
-                    } else if let memoLabel {
-                        Text(memoLabel)
-                            .bitchatFont(size: 10)
-                            .opacity(0.7)
-                            .lineLimit(1)
-                    }
-                }
-                if isClaiming {
-                    ProgressView()
-                        .controlSize(.mini)
-                } else if Self.offersClaim(hasCashuToken: paymentType.cashuToken != nil, isOwnMessage: isOwnMessage, isAlreadyClaimed: alreadyClaimed) {
-                    Text(String(localized: "cashu.chip.claim_action", defaultValue: "Claim", comment: "Short button label on a Cashu chip to claim into the built-in pocket wallet"))
-                        .bitchatFont(size: 11, weight: .semibold)
-                        .foregroundColor(palette.accent)
-                } else if alreadyClaimed {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 12))
-                        .foregroundColor(palette.accent)
-                }
-            }
-            .padding(.vertical, 6)
-            .padding(.horizontal, 12)
-            .background(
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(bgColor)
+        switch paymentType {
+        case .cashu:
+            CashuPaymentChipBody(
+                paymentType: paymentType,
+                isOwnMessage: isOwnMessage,
+                cashuInfo: cashuInfo,
+                bareCashuToken: bareCashuToken
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12)
-                    .stroke(border, lineWidth: 1)
-            )
-            .foregroundColor(fgColor)
+        case .lightning:
+            LightningPaymentChipBody(paymentType: paymentType)
         }
-        .buttonStyle(.plain)
-        .contextMenu {
-            if let token = paymentType.cashuToken {
-                Button {
-                    copyToPasteboard(token)
-                } label: {
-                    Label(String(localized: "content.payment.copy_token", comment: "Context menu action copying a Cashu token to the pasteboard"), systemImage: "doc.on.doc")
-                }
-                Button {
-                    redeemCashu()
-                } label: {
-                    Label(String(localized: "content.payment.redeem_wallet", comment: "Context menu action opening a Cashu token in an ecash wallet app"), systemImage: "wallet.pass")
-                }
-                if paymentType.cashuWebRedeemURL != nil {
-                    Button {
-                        showWebRedeemConfirmation = true
-                    } label: {
-                        Label(String(localized: "content.payment.redeem_web", comment: "Context menu action opening a Cashu token in the web redemption page"), systemImage: "safari")
-                    }
-                }
-            }
-        }
-        .alert(
-            String(localized: "content.payment.redeem_web", comment: "Context menu action opening a Cashu token in the web redemption page"),
-            isPresented: $showWebRedeemConfirmation
-        ) {
-            if let token = paymentType.cashuToken {
-                Button(String(localized: "content.payment.copy_token", comment: "Context menu action copying a Cashu token to the pasteboard")) {
-                    copyToPasteboard(token)
-                }
-            }
-            if let webURL = paymentType.cashuWebRedeemURL {
-                Button(String(localized: "content.payment.redeem_web", comment: "Context menu action opening a Cashu token in the web redemption page")) {
-                    openExternalURL(webURL)
-                }
-            }
-            Button(String(localized: "common.cancel", comment: "Cancel button"), role: .cancel) {}
-        } message: {
-            Text(verbatim: "https://redeem.cashu.me")
-        }
-        .accessibilityLabel(Text(verbatim: accessibilityText))
     }
 
     static func buildAccessibilityText(
@@ -264,54 +154,274 @@ struct PaymentChipView: View {
         return parts.joined(separator: ", ")
     }
 
-    private var accessibilityText: String {
-        Self.buildAccessibilityText(
-            typeLabel: paymentType.label,
-            primaryLabel: primaryLabel,
-            memo: memoLabel,
-            isClaiming: isClaiming,
-            claimStatus: claimStatusText,
-            claimError: claimErrorText,
-            isAlreadyClaimed: isAlreadyInWallet,
-            isPendingOfflineSwap: isPendingOfflineInWallet,
-            isClaimableCashu: paymentType.cashuToken != nil && !isOwnMessage
-        )
-    }
-
     /// Whether a tap claims the token into the built-in wallet. Never on the
     /// sender's own chip, where a claim would silently cancel the payment.
     static func offersClaim(hasCashuToken: Bool, isOwnMessage: Bool, isAlreadyClaimed: Bool) -> Bool {
         hasCashuToken && !isOwnMessage && !isAlreadyClaimed
     }
+}
 
-    // MARK: - Actions
+/// Lightweight Lightning chip that does not subscribe to `CashuWalletStore.shared`,
+/// so Cashu wallet syncs/swaps never invalidate Lightning chips in message history.
+private struct LightningPaymentChipBody: View {
+    @Environment(\.colorScheme) private var colorScheme
+    #if os(iOS)
+    @Environment(\.openURL) private var openURL
+    #endif
+    @ThemedPalette private var palette
 
-    private func primaryAction() {
-        switch paymentType {
-        case .cashu:
-            claimIntoNativeWallet()
-        case .lightning:
+    let paymentType: PaymentChipView.PaymentType
+
+    private var fgColor: Color { palette.primary }
+    private var bgColor: Color {
+        palette.secondary.opacity(colorScheme == .dark ? 0.18 : 0.12)
+    }
+    private var border: Color { fgColor.opacity(0.25) }
+
+    var body: some View {
+        let label = paymentType.label
+        Button {
             #if os(iOS)
             if let url = paymentType.url { openURL(url) }
             #else
             if let url = paymentType.url { NSWorkspace.shared.open(url) }
             #endif
+        } label: {
+            HStack(spacing: 6) {
+                Text(paymentType.emoji)
+                Text(label)
+                    .bitchatFont(size: 12, weight: .semibold)
+            }
+            .padding(.vertical, 6)
+            .padding(.horizontal, 12)
+            .background(
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(bgColor)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(border, lineWidth: 1)
+            )
+            .foregroundColor(fgColor)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(verbatim: PaymentChipView.buildAccessibilityText(
+            typeLabel: label,
+            primaryLabel: label,
+            memo: nil,
+            isClaiming: false,
+            claimStatus: nil,
+            claimError: nil,
+            isAlreadyClaimed: false,
+            isPendingOfflineSwap: false,
+            isClaimableCashu: false
+        )))
+    }
+}
+
+private struct CashuPaymentChipBody: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @ThemedPalette private var palette
+
+    let paymentType: PaymentChipView.PaymentType
+    let isOwnMessage: Bool
+    let cashuInfo: CashuTokenDecoder.TokenInfo?
+    let bareCashuToken: String?
+
+    private enum ActiveAlert: Equatable {
+        case webRedeem
+        case untrustedMint([String])
+    }
+
+    @ObservedObject private var wallet = CashuWalletStore.shared
+    @State private var activeAlert: ActiveAlert?
+    @State private var isClaiming = false
+    @State private var claimStatusText: String?
+    @State private var claimErrorText: String?
+
+    private var activeAlertTitle: String {
+        switch activeAlert {
+        case .webRedeem, .none:
+            return String(localized: "content.payment.redeem_web", comment: "Context menu action opening a Cashu token in the web redemption page")
+        case .untrustedMint:
+            return String(localized: "cashu.wallet.receive_title", defaultValue: "Claim Cashu Token", comment: "Section title for claiming a Cashu bearer token")
         }
     }
 
-    private func claimIntoNativeWallet() {
-        guard let token = paymentType.cashuToken else {
+    private var isAlreadyInWallet: Bool {
+        guard let token = bareCashuToken else { return false }
+        return wallet.isTokenClaimed(token)
+    }
+
+    private var isPendingOfflineInWallet: Bool {
+        guard let token = bareCashuToken else { return false }
+        return wallet.isTokenPendingOffline(token)
+    }
+
+    private var fgColor: Color { palette.primary }
+    private var bgColor: Color {
+        palette.secondary.opacity(colorScheme == .dark ? 0.18 : 0.12)
+    }
+    private var border: Color { fgColor.opacity(0.25) }
+
+    /// "500 sat · mint.example.com", degrading to the generic label when the
+    /// token didn't decode (V4 payloads we can't walk, malformed input…).
+    private var primaryLabel: String {
+        guard let info = cashuInfo else { return paymentType.label }
+        var parts: [String] = []
+        if let amount = info.displayAmount { parts.append(amount) }
+        if let host = info.mintHost { parts.append(host) }
+        return parts.isEmpty ? paymentType.label : parts.joined(separator: " · ")
+    }
+
+    private var memoLabel: String? { cashuInfo?.memo }
+
+    var body: some View {
+        let alreadyClaimed = isAlreadyInWallet
+        let pendingOffline = isPendingOfflineInWallet
+        let label = primaryLabel
+        Button {
+            claimIntoNativeWallet(alreadyClaimed: alreadyClaimed)
+        } label: {
+            HStack(spacing: 6) {
+                Text(paymentType.emoji)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(label)
+                        .bitchatFont(size: 12, weight: .semibold)
+                    if let statusLine = claimStatusText ?? claimErrorText ?? (alreadyClaimed ? String(localized: "cashu.chip.claimed", defaultValue: "Claimed in pocket wallet", comment: "Status shown on a Cashu payment chip after claiming into the built-in wallet") : nil) {
+                        Text(verbatim: statusLine)
+                            .bitchatFont(size: 10, weight: .medium)
+                            .foregroundColor(claimErrorText != nil ? .orange : palette.accent)
+                            .lineLimit(1)
+                    } else if let memoLabel {
+                        Text(memoLabel)
+                            .bitchatFont(size: 10)
+                            .opacity(0.7)
+                            .lineLimit(1)
+                    }
+                }
+                if isClaiming {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else if PaymentChipView.offersClaim(hasCashuToken: bareCashuToken != nil, isOwnMessage: isOwnMessage, isAlreadyClaimed: alreadyClaimed) {
+                    Text(String(localized: "cashu.chip.claim_action", defaultValue: "Claim", comment: "Short button label on a Cashu chip to claim into the built-in pocket wallet"))
+                        .bitchatFont(size: 11, weight: .semibold)
+                        .foregroundColor(palette.accent)
+                } else if alreadyClaimed {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.bitchatSystem(size: 12))
+                        .foregroundColor(palette.accent)
+                }
+            }
+            .padding(.vertical, 6)
+            .padding(.horizontal, 12)
+            .background(
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(bgColor)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(border, lineWidth: 1)
+            )
+            .foregroundColor(fgColor)
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            if let token = bareCashuToken {
+                Button {
+                    copyToPasteboard(token)
+                } label: {
+                    Label(String(localized: "content.payment.copy_token", comment: "Context menu action copying a Cashu token to the pasteboard"), systemImage: "doc.on.doc")
+                }
+                Button {
+                    redeemCashu()
+                } label: {
+                    Label(String(localized: "content.payment.redeem_wallet", comment: "Context menu action opening a Cashu token in an ecash wallet app"), systemImage: "wallet.pass")
+                }
+                Button {
+                    activeAlert = .webRedeem
+                } label: {
+                    Label(String(localized: "content.payment.redeem_web", comment: "Context menu action opening a Cashu token in the web redemption page"), systemImage: "safari")
+                }
+            }
+        }
+        .alert(
+            activeAlertTitle,
+            isPresented: Binding(
+                get: { activeAlert != nil },
+                set: { presented in
+                    if !presented {
+                        activeAlert = nil
+                    }
+                }
+            )
+        ) {
+            switch activeAlert {
+            case .webRedeem:
+                if let token = bareCashuToken {
+                    Button(String(localized: "content.payment.copy_token", comment: "Context menu action copying a Cashu token to the pasteboard")) {
+                        copyToPasteboard(token)
+                    }
+                    Button(String(localized: "content.payment.redeem_web", comment: "Context menu action opening a Cashu token in the web redemption page")) {
+                        if let webURL = paymentType.cashuWebRedeemURL {
+                            openExternalURL(webURL)
+                        }
+                    }
+                }
+                Button(String(localized: "common.cancel", comment: "Cancel button"), role: .cancel) {}
+            case .untrustedMint:
+                Button(String(localized: "cashu.chip.claim_action", defaultValue: "Claim", comment: "Short button label on a Cashu chip to claim into the built-in pocket wallet")) {
+                    activeAlert = nil
+                    claimIntoNativeWallet(alreadyClaimed: isAlreadyInWallet, allowUntrustedMint: true)
+                }
+                Button(String(localized: "common.cancel", comment: "Cancel button"), role: .cancel) {
+                    activeAlert = nil
+                }
+            case .none:
+                Button(String(localized: "common.cancel", comment: "Cancel button"), role: .cancel) {}
+            }
+        } message: {
+            switch activeAlert {
+            case .webRedeem:
+                Text(verbatim: "https://redeem.cashu.me")
+            case .untrustedMint(let mintURLs):
+                Text(verbatim: CashuWalletStore.untrustedMintAlertMessage(for: mintURLs))
+            case .none:
+                EmptyView()
+            }
+        }
+        .accessibilityLabel(Text(verbatim: PaymentChipView.buildAccessibilityText(
+            typeLabel: paymentType.label,
+            primaryLabel: label,
+            memo: memoLabel,
+            isClaiming: isClaiming,
+            claimStatus: claimStatusText,
+            claimError: claimErrorText,
+            isAlreadyClaimed: alreadyClaimed,
+            isPendingOfflineSwap: pendingOffline,
+            isClaimableCashu: bareCashuToken != nil && !isOwnMessage
+        )))
+    }
+
+    // MARK: - Actions
+
+    private func claimIntoNativeWallet(alreadyClaimed: Bool, allowUntrustedMint: Bool = false) {
+        guard let token = bareCashuToken else {
             redeemCashu()
             return
         }
-        guard Self.offersClaim(hasCashuToken: true, isOwnMessage: isOwnMessage, isAlreadyClaimed: isAlreadyInWallet),
+        guard PaymentChipView.offersClaim(hasCashuToken: true, isOwnMessage: isOwnMessage, isAlreadyClaimed: alreadyClaimed),
               !isClaiming else { return }
         isClaiming = true
         claimErrorText = nil
         Task {
             defer { isClaiming = false }
             do {
-                let outcome = try await wallet.claimToken(token, attemptOnlineSwap: true)
+                let outcome = try await wallet.claimToken(
+                    token,
+                    attemptOnlineSwap: true,
+                    allowUntrustedMint: allowUntrustedMint
+                )
                 switch outcome {
                 case .claimedOnline(let amount, let unit, _):
                     claimStatusText = String(
@@ -337,6 +447,9 @@ struct PaymentChipView: View {
                 case .alreadyClaimed:
                     claimStatusText = String(localized: "cashu.chip.claimed", defaultValue: "Claimed in pocket wallet", comment: "Status shown on a Cashu payment chip after claiming into the built-in wallet")
                 }
+            } catch CashuWalletError.untrustedMint(let mintURL) {
+                let untrusted = wallet.untrustedMintURLs(in: token)
+                activeAlert = .untrustedMint(untrusted.isEmpty ? [mintURL] : untrusted)
             } catch {
                 claimErrorText = error.localizedDescription
             }
@@ -351,20 +464,20 @@ struct PaymentChipView: View {
         #if os(iOS)
         if let walletURL {
             UIApplication.shared.open(walletURL, options: [:]) { accepted in
-                if !accepted, paymentType.cashuWebRedeemURL != nil {
+                if !accepted, bareCashuToken != nil {
                     DispatchQueue.main.async {
-                        showWebRedeemConfirmation = true
+                        activeAlert = .webRedeem
                     }
                 }
             }
-        } else if paymentType.cashuWebRedeemURL != nil {
-            showWebRedeemConfirmation = true
+        } else if bareCashuToken != nil {
+            activeAlert = .webRedeem
         }
         #else
         if let walletURL, NSWorkspace.shared.urlForApplication(toOpen: walletURL) != nil {
             NSWorkspace.shared.open(walletURL)
-        } else if paymentType.cashuWebRedeemURL != nil {
-            showWebRedeemConfirmation = true
+        } else if bareCashuToken != nil {
+            activeAlert = .webRedeem
         }
         #endif
     }
