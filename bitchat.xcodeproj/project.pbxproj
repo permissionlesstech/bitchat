@@ -436,6 +436,7 @@
 				km,
 				kn,
 				ko,
+				lb,
 				ml,
 				mr,
 				ms,
