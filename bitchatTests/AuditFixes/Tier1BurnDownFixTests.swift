@@ -204,7 +204,8 @@ struct Tier1BurnDownFixTests {
             #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: bobNoise)?.peerNostrPublicKey == nil)
 
             // Crafted FriendInvite link claiming Bob's known BLE Noise key must also be rejected.
-            #expect(viewModel.acceptFriendInvite(forgedUnsignedBundle) == .failure(.invalidLink))
+            // Bob's own link from 2.2.3 looks the same, so it gets the same reason.
+            #expect(viewModel.acceptFriendInvite(forgedUnsignedBundle) == .failure(.identityNotVerified(nickname: "Bob")))
 
             // Control: once Bob's Ed25519 signing key is Noise-authenticated on Alice's device AND
             // Bob sends a dual-signed Schnorr + Ed25519 bundle, binding succeeds.
@@ -223,6 +224,9 @@ struct Tier1BurnDownFixTests {
             try await deliverAccountDM(genuineDualSigned.favoriteAcceptancePayload(), from: bobNostr, to: viewModel)
             #expect(viewModel.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: bobNoise) == bobNostr.publicKeyHex)
             #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: bobNoise)?.peerNostrPublicKey == bobNostr.npub)
+
+            // With Bob's npub stored, the crafted link is a conflict.
+            #expect(viewModel.acceptFriendInvite(forgedUnsignedBundle) == .failure(.invalidLink))
         }
     }
 

@@ -693,8 +693,9 @@ extension ChatViewModel {
     enum NostrBindingDecision {
         case allowed
         case refused
-        /// Refused only because we have no authenticated signing key for this
-        /// known peer yet. Their next mesh handshake can change that.
+        /// Refused because nothing proves that this known peer owns the `npub`.
+        /// Links from 2.2.3 and older are always like this. A favorite from
+        /// the peer over mesh gives the proof.
         case needsVerification
     }
 
@@ -766,7 +767,7 @@ extension ChatViewModel {
                     "🚫 Rejecting unauthenticated Nostr binding onto locally known BLE Noise key \(fingerprint.prefix(8))…",
                     category: .security
                 )
-                return hasVerifiedEd25519Binding && authSigningKey == nil ? .needsVerification : .refused
+                return .needsVerification
             }
         }
         return .allowed

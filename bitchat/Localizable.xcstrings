@@ -181056,6 +181056,378 @@
         }
       }
     },
+    "friend_invite.error.not_verified": {
+      "comment": "Error when an invite link names a mesh contact but cannot prove that it is theirs; placeholder is the nickname",
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "የ%@ ማንነትን ገና ማረጋገጥ አልተቻለም። በብሉቱዝ እርስ በርስ ወደ ተወዳጆች ተጨማመሩ፣ ከዚያ እንደገና ይሞክሩ።"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "لا يمكن التحقق من هوية %@ بعد. أضيفا بعضكما إلى المفضلة عبر بلوتوث، ثم حاول مجددًا."
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ kimliyi hələ təsdiqlənə bilmir. Bluetooth ilə bir-birinizi seçilmişlərə əlavə edin, sonra yenidən cəhd edin."
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Пакуль нельга пацвердзіць асобу %@. Дадайце адно аднаго ў выбраныя праз Bluetooth, потым паспрабуйце зноў."
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Самоличността на %@ все още не може да се потвърди. Добавете се взаимно в любими чрез Bluetooth, след което опитайте отново."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@-এর পরিচয় এখনো যাচাই করা যাচ্ছে না। ব্লুটুথে একে অপরকে প্রিয়তে যোগ করুন, তারপর আবার চেষ্টা করুন।"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "هێشتا ناتوانرێت ناسنامەی %@ پشتڕاست بکرێتەوە. لە ڕێگەی بلوتووسەوە یەکتر بۆ دڵخوازەکان زیاد بکەن، پاشان هەوڵ بدەرەوە."
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Identitu kontaktu %@ zatím nelze ověřit. Přidejte se navzájem do oblíbených přes Bluetooth a pak to zkuste znovu."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kan endnu ikke bekræfte identiteten for %@. Føj hinanden til favoritter via Bluetooth, og prøv så igen."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@s Identität kann noch nicht verifiziert werden. Fügt euch gegenseitig über Bluetooth zu Favoriten hinzu und versucht es dann erneut."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Δεν είναι ακόμη δυνατή η επαλήθευση ταυτότητας για %@. Προσθέστε ο ένας τον άλλον στα αγαπημένα μέσω Bluetooth και δοκιμάστε ξανά."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Can't verify %@'s identity yet. Favorite each other over Bluetooth, then try again."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aún no se puede verificar la identidad de %@. Agréguense mutuamente a favoritos por Bluetooth y luego inténtalo de nuevo."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aún no se puede verificar la identidad de %@. Agréguense mutuamente a favoritos por Bluetooth y luego intenta de nuevo."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "هویت %@ هنوز قابل تأیید نیست. یکدیگر را از طریق بلوتوث به موردعلاقه‌ها اضافه کنید، سپس دوباره امتحان کنید."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Käyttäjän %@ identiteettiä ei voi vielä vahvistaa. Lisätkää toisenne suosikkeihin Bluetoothin kautta ja yritä sitten uudelleen."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hindi pa ma-beripika ang pagkakakilanlan ni %@. Idagdag ang isa't isa sa mga paborito sa pamamagitan ng Bluetooth, pagkatapos ay subukan muli."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossible de vérifier l'identité de %@ pour l'instant. Ajoutez-vous mutuellement aux favoris via Bluetooth, puis réessayez."
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ ની ઓળખ હજુ ચકાસી શકાતી નથી. બ્લૂટૂથ પર એકબીજાને મનપસંદમાં ઉમેરો, પછી ફરી પ્રયાસ કરો."
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ba za a iya tabbatar da shaidar %@ tukuna ba. Ku ƙara juna zuwa zaɓaɓɓu ta Bluetooth, sannan ku sake gwadawa."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "לא ניתן לאמת את הזהות של %@ עדיין. הוסיפו זה את זה למועדפים דרך Bluetooth, ואז נסו שוב."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ की पहचान अभी सत्यापित नहीं की जा सकती। ब्लूटूथ पर एक-दूसरे को पसंदीदा में जोड़ें, फिर पुनः प्रयास करें।"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Identitet korisnika %@ još se ne može potvrditi. Dodajte jedno drugo u omiljene putem Bluetootha, a zatim pokušajte ponovno."
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ személyazonossága még nem ellenőrizhető. Adjátok hozzá egymást a kedvencekhez Bluetoothon, majd próbáld újra."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Belum bisa memverifikasi identitas %@. Saling tambahkan ke favorit lewat Bluetooth, lalu coba lagi."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossibile verificare ancora l'identità di %@. Aggiungetevi a vicenda ai preferiti via Bluetooth, poi riprova."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ の身元をまだ確認できません。Bluetooth でお互いをお気に入りに追加してから、もう一度お試しください。"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "მონაწილის (%@) იდენტობის დადასტურება ჯერ შეუძლებელია. დაამატეთ ერთმანეთი რჩეულებში Bluetooth-ით, შემდეგ კვლავ სცადეთ."
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ сәйкестігін әлі растау мүмкін емес. Bluetooth арқылы бір-біріңізді таңдаулыларға қосыңыз, содан кейін қайталап көріңіз."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "មិនទាន់អាចផ្ទៀងផ្ទាត់អត្តសញ្ញាណរបស់ %@ បានទេ។ សូមបន្ថែមគ្នាទៅវិញទៅមកទៅចំណូលចិត្តតាមប៊្លូធូស រួចសាកល្បងម្ដងទៀត។"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ ಅವರ ಗುರುತನ್ನು ಇನ್ನೂ ಪರಿಶೀಲಿಸಲು ಸಾಧ್ಯವಿಲ್ಲ. ಬ್ಲೂಟೂತ್ ಮೂಲಕ ಪರಸ್ಪರ ಮೆಚ್ಚಿನವುಗಳಿಗೆ ಸೇರಿಸಿ, ನಂತರ ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 님의 신원을 아직 확인할 수 없습니다. 블루투스로 서로를 즐겨찾기에 추가한 다음 다시 시도해 주세요."
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@-ന്റെ ഐഡന്റിറ്റി ഇതുവരെ സ്ഥിരീകരിക്കാനാകില്ല. ബ്ലൂടൂത്ത് വഴി പരസ്പരം പ്രിയപ്പെട്ടവയിൽ ചേർക്കുക, തുടർന്ന് വീണ്ടും ശ്രമിക്കുക."
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ ची ओळख अद्याप पडताळता येत नाही. ब्लूटूथद्वारे एकमेकांना आवडत्यांमध्ये जोडा, नंतर पुन्हा प्रयत्न करा."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Belum boleh mengesahkan identiti %@. Tambah satu sama lain ke favorit melalui Bluetooth, kemudian cuba lagi."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ ၏ အမှတ်အသားကို အတည်မပြုနိုင်သေးပါ။ Bluetooth ဖြင့် အချင်းချင်း အကြိုက်ဆုံးများသို့ ထည့်ပြီးနောက် ထပ်စမ်းကြည့်ပါ။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kan ikke verifisere identiteten til %@ ennå. Legg hverandre til i favoritter over Bluetooth, og prøv igjen."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ को पहिचान अझै प्रमाणित गर्न सकिँदैन। ब्लुटुथमा एकअर्कालाई मनपर्नेमा थप्नुहोस्, त्यसपछि फेरि प्रयास गर्नुहोस्।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kan de identiteit van %@ nog niet verifiëren. Voeg elkaar via Bluetooth toe aan favorieten en probeer het dan opnieuw."
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ਅਜੇ %@ ਦੀ ਪਛਾਣ ਦੀ ਪੁਸ਼ਟੀ ਨਹੀਂ ਹੋ ਸਕੀ। ਬਲੂਟੁੱਥ ਰਾਹੀਂ ਇੱਕ-ਦੂਜੇ ਨੂੰ ਮਨਪਸੰਦ ਵਿੱਚ ਸ਼ਾਮਲ ਕਰੋ, ਫਿਰ ਦੁਬਾਰਾ ਕੋਸ਼ਿਸ਼ ਕਰੋ।"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nie można jeszcze zweryfikować tożsamości %@. Dodajcie się nawzajem do ulubionych przez Bluetooth, a potem spróbuj ponownie."
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "د %@ هویت لا نه شي تاییدېدای. د بلوتوت له لارې یو بل غوره کسانو ته اضافه کړئ، او بیا هڅه وکړئ."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ainda não é possível verificar a identidade de %@. Adicionem um ao outro aos favoritos via Bluetooth e tente novamente."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ainda não é possível verificar a identidade de %@. Adicionem-se um ao outro aos favoritos por Bluetooth e tenta novamente."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Identitatea pentru %@ nu poate fi verificată încă. Adăugați-vă reciproc la favorite prin Bluetooth, apoi încearcă din nou."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Пока нельзя проверить личность %@. Добавьте друг друга в избранное по Bluetooth, затем повторите попытку."
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ ගේ අනන්‍යතාව තවම සත්‍යාපනය කළ නොහැක. බ්ලූටූත් හරහා එකිනෙකා ප්‍රියතමයන්ට එක් කර නැවත උත්සාහ කරන්න."
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Идентитет корисника %@ још не може да се потврди. Додајте једно друго у омиљене преко Bluetooth-а, а затим покушајте поново."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kan inte verifiera %@:s identitet än. Lägg till varandra i favoriter via Bluetooth och försök sedan igen."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Haiwezi kuthibitisha utambulisho wa %@ bado. Ongezaneni kwenye vipendwa kupitia Bluetooth, kisha jaribu tena."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ இன் அடையாளத்தை இன்னும் சரிபார்க்க முடியவில்லை. Bluetooth வழியாக ஒருவரையொருவர் பிரியப்பட்டதில் சேர்த்து, மீண்டும் முயற்சிக்கவும்."
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ గుర్తింపును ఇంకా ధృవీకరించలేము. బ్లూటూత్ ద్వారా ఒకరినొకరు ఇష్టమైన వాటికి జోడించుకుని, మళ్ళీ ప్రయత్నించండి."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ยังไม่สามารถยืนยันตัวตนของ %@ เพิ่มกันและกันในรายการโปรดผ่าน Bluetooth แล้วลองใหม่อีกครั้ง"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ kimliği henüz doğrulanamıyor. Bluetooth üzerinden birbirinizi favorilere ekleyin, ardından tekrar deneyin."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Поки не можна підтвердити особу %@. Додайте одне одного до вибраного через Bluetooth, потім спробуйте знову."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ کی شناخت ابھی تصدیق نہیں ہو سکتی۔ Bluetooth کے ذریعے ایک دوسرے کو پسندیدہ میں شامل کریں، پھر دوبارہ کوشش کریں۔"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ ning shaxsiyatini hali tasdiqlab bo‘lmaydi. Bluetooth orqali bir-biringizni sevimlilarga qo‘shing, so‘ng qayta urinib ko‘ring."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chưa thể xác minh danh tính của %@. Hãy thêm nhau vào mục yêu thích qua Bluetooth, rồi thử lại."
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚無法驗證 %@ 的身份。請透過藍牙互相加入收藏，然後再試。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂时无法验证 %@ 的身份。请通过蓝牙互相加入收藏，然后再试。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚無法驗證 %@ 的身份。請透過藍牙互相加入收藏，然後再試。"
+          }
+        }
+      }
+    },
     "friend_invite.error.self": {
       "comment": "Error when a user scans or pastes their own invite link",
       "extractionState": "manual",
