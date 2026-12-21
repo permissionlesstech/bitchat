@@ -1310,6 +1310,8 @@ struct CommandProcessorTests {
         _ = processor.process("/group remove @bob")
         _ = processor.process("/group leave")
         _ = processor.process("/group list")
+        #expect(context.groupCommands.map(\.subcommand) == ["create", "invite", "remove", "leave", "list"])
+        #expect(context.groupCommands.map(\.argument) == ["alpha", "@bob", "@bob", "", ""])
 
         // Verify /help also returns help text without crashing.
         if case .success(let help) = processor.process("/help") {

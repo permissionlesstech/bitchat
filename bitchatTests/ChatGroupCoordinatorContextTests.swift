@@ -1565,11 +1565,13 @@ struct ChatGroupCoordinatorContextTests {
             Issue.record("Expected leaveGroup() to succeed")
         }
 
-        // Sending into an unknown group posts a local private system message without crashing.
+        // Sending into an unknown group posts one system message in that thread and no outgoing row.
         let unknownGroupPeer = PeerID(groupID: Data(repeating: 0xEE, count: 16))
         let messagesBefore = ctx.appendedMessages.count
+        let systemMessagesBefore = ctx.localPrivateSystemMessages.count
         coord.sendGroupMessage("hello?", to: unknownGroupPeer)
-        #expect(ctx.appendedMessages.count >= messagesBefore)
+        #expect(ctx.appendedMessages.count == messagesBefore)
+        #expect(ctx.localPrivateSystemMessages.dropFirst(systemMessagesBefore).map(\.peerID) == [unknownGroupPeer])
     }
 
     @Test

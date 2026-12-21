@@ -172,26 +172,12 @@ struct BLEServiceHandlersAndCourierTests {
     }
 
     @Test("handleRequestSync enforces link-local TTL=0, peer Ed25519 signature, and payload decoding")
-    func requestSyncSecurityGates() {
+    func requestSyncSecurityGates() throws {
         let receiver = makeService()
         let sender = makeService()
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
 
         let reqPayload = RequestSyncPacket(p: 10, m: 1024, data: Data([0x00, 0x01])).encode()
-
-        // 1. Nonzero TTL -> rejected before signature check
-        let nonZeroTTL = BitchatPacket(
-            type: MessageType.requestSync.rawValue,
-            senderID: sender.myPeerIDData,
-            recipientID: nil,
-            timestamp: nowMs,
-            payload: reqPayload,
-            signature: nil,
-            ttl: 1
-        )
-        receiver.handleRequestSync(nonZeroTTL, from: sender.myPeerID)
-
-        // 2. TTL=0 but peer has no known signing key / unsigned -> rejected
         let unsignedSync = BitchatPacket(
             type: MessageType.requestSync.rawValue,
             senderID: sender.myPeerIDData,
@@ -201,7 +187,10 @@ struct BLEServiceHandlersAndCourierTests {
             signature: nil,
             ttl: 0
         )
-        receiver.handleRequestSync(unsignedSync, from: sender.myPeerID)
+        let signedSync = try #require(sender.signPacketForTest(unsignedSync))
+
+        // 1. Valid signature, but the receiver does not know the sender's signing key -> rejected
+        #expect(!receiver.handleRequestSync(signedSync, from: sender.myPeerID))
 
         // Register sender's signing key in receiver's peer registry.
         receiver.peerRegistry.mutate { registry in
@@ -216,8 +205,17 @@ struct BLEServiceHandlersAndCourierTests {
             ))
         }
 
-        // 3. TTL=0 + valid signature + malformed payload -> safely rejected
-        if let signedMalformed = sender.signPacketForTest(BitchatPacket(
+        // 2. Known sender, but no signature -> rejected
+        #expect(!receiver.handleRequestSync(unsignedSync, from: sender.myPeerID))
+
+        // 3. Nonzero TTL -> rejected. The signature does not cover the TTL, so
+        // it stays valid and only the TTL check can reject this packet.
+        var nonZeroTTL = signedSync
+        nonZeroTTL.ttl = 1
+        #expect(!receiver.handleRequestSync(nonZeroTTL, from: sender.myPeerID))
+
+        // 4. TTL=0 + valid signature + malformed payload -> rejected
+        let signedMalformed = try #require(sender.signPacketForTest(BitchatPacket(
             type: MessageType.requestSync.rawValue,
             senderID: sender.myPeerIDData,
             recipientID: nil,
@@ -225,15 +223,11 @@ struct BLEServiceHandlersAndCourierTests {
             payload: Data([0xFF]),
             signature: nil,
             ttl: 0
-        )) {
-            receiver.handleRequestSync(signedMalformed, from: sender.myPeerID)
-        }
+        )))
+        #expect(!receiver.handleRequestSync(signedMalformed, from: sender.myPeerID))
 
-        // 4. TTL=0 + valid signature + valid RequestSyncPacket -> dispatched cleanly
-        if let signedValid = sender.signPacketForTest(unsignedSync) {
-            receiver.handleRequestSync(signedValid, from: sender.myPeerID)
-        }
-        #expect(receiver.peerRegistry.info(for: sender.myPeerID)?.signingPublicKey == sender.noiseService.getSigningPublicKeyData())
+        // 5. TTL=0 + valid signature + valid RequestSyncPacket -> accepted
+        #expect(receiver.handleRequestSync(signedSync, from: sender.myPeerID))
     }
 
     @Test("handleGroupMessage enforces broadcast recipient, freshness window, and envelope framing")
