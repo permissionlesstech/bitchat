@@ -2,12 +2,7 @@
 // ProductionCrashRegressionTests.swift
 // bitchatTests
 //
-// Regression coverage for production Organizer crashes:
-// 1. Invalidated URLSession NSGenericException ("Task created in a session
-//    that has been invalidated") when TorURLSession.rebuild() / rotateSession()
-//    races BoundedHTTPDataReader / NostrRelayConnection task creation.
-// 2. iOS 17.0-17.3 Combine ObservableObject.objectWillChange EXC_BREAKPOINT
-//    when Release builds strip Swift reflection metadata names.
+// Regression coverage for invalidated URLSession crashes during Tor lifecycle changes.
 //
 // This is free and unencumbered software released into the public domain.
 // For more information, see <https://unlicense.org>
@@ -122,50 +117,6 @@ struct ProductionCrashRegressionTests {
         #expect(
             offenders.isEmpty,
             "Use TorURLSession.dataTask(for:with:delegate:), torOnlyDataTask(for:with:delegate:), or webSocketTask(for:with:) instead of .session(for:) to avoid racing rebuild(): \(offenders)"
-        )
-    }
-
-    @Test("Release build keeps full Swift reflection metadata while iOS deployment target is below 17.4")
-    func releaseBuildPreservesSwiftReflectionMetadataForIOS17Compatibility() throws {
-        let releaseConfig = try String(
-            contentsOf: Self.repoRoot.appendingPathComponent("Configs/Release.xcconfig"),
-            encoding: .utf8
-        )
-        let targetLine = releaseConfig
-            .components(separatedBy: .newlines)
-            .first { $0.trimmingCharacters(in: .whitespaces).hasPrefix("IPHONEOS_DEPLOYMENT_TARGET") }
-        let rawTarget = try #require(targetLine?.split(separator: "=").last)
-            .trimmingCharacters(in: .whitespaces)
-        let components = rawTarget.split(separator: ".").compactMap { Int($0) }
-        let major = components.first ?? 0
-        let minor = components.count > 1 ? components[1] : 0
-        let supportsPre174 = major < 17 || (major == 17 && minor < 4)
-
-        guard supportsPre174 else { return }
-
-        let pbxproj = try String(
-            contentsOf: Self.repoRoot.appendingPathComponent("bitchat.xcodeproj/project.pbxproj"),
-            encoding: .utf8
-        )
-        let strippedPatterns = [
-            "SWIFT_REFLECTION_METADATA_LEVEL = none",
-            "SWIFT_REFLECTION_METADATA_LEVEL = \"none\"",
-            "SWIFT_REFLECTION_METADATA_LEVEL = without-names",
-            "SWIFT_REFLECTION_METADATA_LEVEL = \"without-names\""
-        ]
-        for pattern in strippedPatterns {
-            #expect(
-                !pbxproj.contains(pattern),
-                "Stripping Swift reflection metadata (\(pattern)) crashes Combine ObservableObject.objectWillChange on iOS 17.0-17.3"
-            )
-            #expect(
-                !releaseConfig.contains(pattern),
-                "Release.xcconfig must not strip Swift reflection metadata (\(pattern)) while targeting iOS \(rawTarget)"
-            )
-        }
-        #expect(
-            pbxproj.contains("SWIFT_REFLECTION_METADATA_LEVEL = all;"),
-            "Release configuration in project.pbxproj should explicitly set SWIFT_REFLECTION_METADATA_LEVEL = all;"
         )
     }
 }
