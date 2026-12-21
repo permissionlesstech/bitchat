@@ -5289,8 +5289,8 @@ struct PushGatewayTests {
             maxConcurrentConnections: 32,
             maxConcurrentReads: 4,
             maxConcurrentWrites: 4,
-            readDeadlineSeconds: 5.0,
-            idleReadTimeoutSeconds: 2.0,
+            readDeadlineSeconds: 30.0,
+            idleReadTimeoutSeconds: 30.0,
             shutdownDrainTimeoutSeconds: 1.0
         )
         #expect(server.maxConnectionsPerIP == 2)
@@ -5325,9 +5325,9 @@ struct PushGatewayTests {
         #expect(server.acceptClientSocket(fd: fastServerFD, peerIP: "127.0.0.1", trustProxy: true))
         let fastReply = await readAllAndCloseFD(fastClientFD)
         #expect(fastReply.hasPrefix("HTTP/1.1 200 OK\r\n"))
-        // Strictly below the 2.0s slow-socket idleReadTimeoutSeconds while leaving
-        // headroom for 2-vCPU CI containers running the full suite in parallel.
-        #expect(Date().timeIntervalSince(fastStart) < 1.5)
+        // Stalled sockets hold their workers for 30s from accept, before `fastStart`. A 10s bound
+        // stays far below that even when a busy runner delays the setup above or this reply.
+        #expect(Date().timeIntervalSince(fastStart) < 10.0)
 
         // Fragmented legitimate header arrives in 2 chunks while attackers remain stalled,
         // parks cleanly without hogging a worker, and completes once the second chunk arrives.
