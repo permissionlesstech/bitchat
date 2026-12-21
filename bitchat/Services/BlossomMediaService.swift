@@ -1664,26 +1664,26 @@ final class BlossomMediaService {
             && (mayWriteDisk?() ?? true)
         let testOverrideDir = BlossomMediaCacheTestScope.directoryOverride
         let defaultsBox = SendableDefaultsRef(defaults)
-        let stored: (wroteDisk: Bool, localURL: URL?)? = await Task.detached(priority: .userInitiated) {
-            let runStore: () -> (wroteDisk: Bool, localURL: URL?)? = {
-                BlossomMediaService.cacheState.performStoreIfCurrent(token: downloadToken) {
-                    if canWriteDiskNow {
-                        let localURL = BlossomMediaService.precacheDecryptedFile(
-                            plaintext: plaintext,
-                            descriptor: descriptor,
-                            defaults: defaultsBox.defaults,
-                            allowDiskCache: true
-                        )
-                        return (true, localURL)
-                    } else {
-                        _ = BlossomMediaService.precacheDecryptedFile(
-                            plaintext: plaintext,
-                            descriptor: descriptor,
-                            defaults: defaultsBox.defaults,
-                            allowDiskCache: false
-                        )
-                        return (false, nil)
+        // `.none` when a wipe dropped the token; `.some(nil)` when the media is
+        // only in RAM, because it must not go to disk or the write failed.
+        let stored: URL?? = await Task.detached(priority: .userInitiated) {
+            let runStore: () -> URL?? = {
+                BlossomMediaService.cacheState.performStoreIfCurrent(token: downloadToken) { () -> URL? in
+                    if canWriteDiskNow,
+                       let localURL = BlossomMediaService.precacheDecryptedFile(
+                           plaintext: plaintext,
+                           descriptor: descriptor,
+                           defaults: defaultsBox.defaults,
+                           allowDiskCache: true
+                       ) {
+                        return localURL
                     }
+                    return BlossomMediaService.precacheDecryptedFile(
+                        plaintext: plaintext,
+                        descriptor: descriptor,
+                        defaults: defaultsBox.defaults,
+                        allowDiskCache: false
+                    )
                 }
             }
             if let testOverrideDir {
@@ -1696,16 +1696,10 @@ final class BlossomMediaService {
         guard panicGeneration == generation, !Task.isCancelled else {
             throw CancellationError()
         }
-        guard let stored else {
+        guard let localURL = stored else {
             throw CancellationError()
         }
-        if stored.wroteDisk {
-            guard let localURL = stored.localURL else {
-                throw BlossomMediaError.invalidResponse
-            }
-            return (plaintext, localURL)
-        }
-        return (plaintext, nil)
+        return (plaintext, localURL)
     }
 
     /// Downloads an encrypted Blossom blob, verifies its ciphertext SHA-256,
