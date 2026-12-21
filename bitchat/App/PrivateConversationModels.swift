@@ -170,6 +170,7 @@ final class PrivateConversationModel {
     @ObservationIgnored private let linkingService: DeviceLinkingService
     @ObservationIgnored private let verificationService: VerificationService
     @ObservationIgnored private let triBandRadioCoordinator: TriBandRadioCoordinator
+    @ObservationIgnored private let crewRadarStore: CrewRadarStore
     @ObservationIgnored private let notificationCenter: NotificationCenter
     @ObservationIgnored private let hasLinkedDevicesProvider: @MainActor () -> Bool
     @ObservationIgnored private let nostrFollowsStore: NostrFollowsStore
@@ -191,6 +192,7 @@ final class PrivateConversationModel {
         linkingService: DeviceLinkingService? = nil,
         verificationService: VerificationService? = nil,
         triBandRadioCoordinator: TriBandRadioCoordinator? = nil,
+        crewRadarStore: CrewRadarStore? = nil,
         notificationCenter: NotificationCenter = .default,
         hasLinkedDevicesProvider: (@MainActor () -> Bool)? = nil,
         nostrFollowsStore: NostrFollowsStore? = nil,
@@ -211,6 +213,7 @@ final class PrivateConversationModel {
         self.linkingService = resolvedLinkingService
         self.verificationService = verificationService ?? .shared
         self.triBandRadioCoordinator = triBandRadioCoordinator ?? .shared
+        self.crewRadarStore = crewRadarStore ?? .shared
         self.notificationCenter = notificationCenter
         self.hasLinkedDevicesProvider = hasLinkedDevicesProvider ?? { resolvedLinkingService.hasLinkedDevices }
         self.nostrFollowsStore = nostrFollowsStore ?? .shared
@@ -378,9 +381,9 @@ final class PrivateConversationModel {
             if !TestEnvironment.isRunningTests {
                 _ = GossipMessageArchive.wipeDefault()
             }
-            CrewRadarStore.shared.wipe()
+            crewRadarStore.wipe()
             triBandRadioCoordinator.resetForIdentityChange()
-            LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
+            chatViewModel.locationManager.setCrewCoordinateCaptureEnabled(false)
             chatViewModel.clearNostrKeyMappingsForPanic()
             NostrPeerInteropStore.shared.resetForPanic()
             NostrTransport.sharedAckPacer.resetForPanic()

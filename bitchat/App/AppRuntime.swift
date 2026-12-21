@@ -165,6 +165,11 @@ final class AppRuntime {
             conversations: conversations,
             locationChannelsModel: self.locationChannelsModel,
             peerIdentityStore: peerIdentityStore,
+            pttPreferences: resolvedViewServices.pttPreferences,
+            pushWakeupService: resolvedViewServices.pushWakeupService,
+            networkActivationService: resolvedViewServices.networkActivationService,
+            triBandRadioCoordinator: resolvedViewServices.triBandRadioCoordinator,
+            crewRadarStore: resolvedViewServices.crewRadarStore,
             hasLinkedDevicesProvider: dependencies.hasLinkedDevices
         )
         self.verificationModel = VerificationModel(
