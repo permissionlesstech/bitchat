@@ -189,10 +189,14 @@ final class AppRuntime {
             resolvedSharedContentStore = nil
         }
         let sharedContentImportModel = SharedContentImportModel(store: resolvedSharedContentStore)
+        var cancelPendingHandoffDrain: (@MainActor () -> Void)?
         self.appChromeModel = AppChromeModel(
             chatViewModel: self.chatViewModel,
             privateInboxModel: self.privateInboxModel,
-            onPanicWipe: { sharedContentImportModel.discardAll() }
+            onPanicWipe: {
+                cancelPendingHandoffDrain?()
+                sharedContentImportModel.discardAll()
+            }
         )
         let chatViewModel = self.chatViewModel
         self.boardAlertsModel = BoardAlertsModel(
@@ -237,11 +241,15 @@ final class AppRuntime {
                 clearDeliveredNotificationIDs: dependencies.clearDeliveredNotificationIDs,
                 consumePushAuthenticatedHandoff: dependencies.consumePushAuthenticatedHandoff,
                 drainPushAuthenticatedHandoffs: dependencies.drainPushAuthenticatedHandoffs,
-                addCrewInviteFavorite: dependencies.addCrewInviteFavorite
+                addCrewInviteFavorite: dependencies.addCrewInviteFavorite,
+                pushHandoffStoreWaitTimeout: dependencies.pushHandoffStoreWaitTimeout
             )
         )
         appChromeModel.acceptCrewInvite = { [weak routes = self.routes] crewInvite in
             routes?.acceptCrewInvite(crewInvite)
+        }
+        cancelPendingHandoffDrain = { [weak routes = self.routes] in
+            routes?.cancelPendingHandoffDrain()
         }
         bindRuntimeObservers()
         dependencies.attachNotificationDelegate(self)

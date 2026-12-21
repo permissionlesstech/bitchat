@@ -140,7 +140,13 @@ extension ChatViewModel {
         encryptedHistoryStore.wipe()
         PrivacyModeSettings.resetForPanic(in: userDefaults)
         messageRouter.wipeOutbox()
-        GossipMessageArchive.wipeDefault()
+        let gossipArchiveWipeCompleted = GossipMessageArchive.wipeDefault()
+        if !gossipArchiveWipeCompleted {
+            SecureLogger.error(
+                "Panic gossip archive cleanup incomplete; recovery remains pending",
+                category: .security
+            )
+        }
 
         // Ambient-liveliness bookkeeping and persisted preference resets
         UserDefaults.standard.removeObject(forKey: "chat.bitchat.storeAndForwardMetrics")
@@ -167,7 +173,7 @@ extension ChatViewModel {
         // Note: PushWakeupService.shared.preparePanicRevocation() already ran above
         // before Keychain wipe; the pre-signed revocation request is dispatched after
         // `panicNetworkLifecycle.restart()` below.
-        PanicWipeRegistry.shared.wipeAll()
+        let registryWipeCompleted = PanicWipeRegistry.shared.wipeAll()
 
         // Drop private group outbox, keys, and rosters (keychain + disk)
         groupCoordinator.resetForPanic()
@@ -257,7 +263,10 @@ extension ChatViewModel {
         let panicCompleted: Bool
         do {
             try panicRecoveryOperations.wipeMedia(recoveryIntent)
-            if keychainWipeCompleted && torStateWipeCompleted {
+            if keychainWipeCompleted
+                && torStateWipeCompleted
+                && gossipArchiveWipeCompleted
+                && registryWipeCompleted {
                 try panicRecoveryOperations.complete()
                 panicCompleted = true
                 SecureLogger.info(
@@ -332,6 +341,39 @@ extension ChatViewModel {
             String(localized: "system.panic.completed", defaultValue: "all data wiped — new identity created", comment: "System message confirming a successful panic wipe")
         )
 
+        return true
+    }
+
+    /// Re-evaluates panic-recovery state after an indeterminate startup check
+    /// (when storage was unreadable at launch). Never initiates a destructive
+    /// wipe without an affirmative `true` from `panicRecoveryOperations.isPending()`.
+    /// Returns `true` when services are unblocked (either no wipe was pending
+    /// or a confirmed pending wipe completed cleanly).
+    @MainActor
+    @discardableResult
+    func retryPanicRecoveryCheck(restartServices: Bool = true) -> Bool {
+        let isPending: Bool
+        do {
+            isPending = try panicRecoveryOperations.isPending()
+        } catch {
+            setPanicRecoveryBlocked(true)
+            SecureLogger.error(
+                "Panic-recovery recheck still indeterminate; keeping services suspended: \(error)",
+                category: .security
+            )
+            return false
+        }
+
+        if isPending {
+            return panicClearAllData(restartServices: restartServices)
+        }
+
+        setPanicRecoveryBlocked(false)
+        if let panicTransport = meshService as? PanicResettingTransport {
+            panicTransport.completePanicReset(restartServices: restartServices)
+        } else if restartServices {
+            meshService.startServices()
+        }
         return true
     }
 

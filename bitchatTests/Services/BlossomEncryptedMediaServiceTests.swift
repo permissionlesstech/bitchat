@@ -201,7 +201,7 @@ struct BlossomEncryptedMediaServiceTests {
                 isNetworkActivationAllowed: { true },
                 performRequest: { req, _ in
                     let svc = panicServiceRef.withLock { $0 }
-                    await MainActor.run { svc?.resetForPanic() }
+                    await MainActor.run { _ = svc?.resetForPanic() }
                     let hash = Data(SHA256.hash(data: req.httpBody ?? Data())).hexEncodedString()
                     return (Data(#"{"url":"https://cdn.example.com/x","sha256":"\#(hash)"}"#.utf8), 200)
                 },
@@ -534,7 +534,7 @@ struct BlossomEncryptedMediaServiceTests {
                 panicAttempts.withLock { $0.append(request.url?.absoluteString ?? "") }
                 if shouldTriggerPanic.withLock({ let v = $0; $0 = false; return v }) {
                     let svc = panicServiceRef.withLock { $0 }
-                    await MainActor.run { svc?.resetForPanic() }
+                    await MainActor.run { _ = svc?.resetForPanic() }
                     return (Data(), 503)
                 }
                 let body = try #require(request.httpBody)

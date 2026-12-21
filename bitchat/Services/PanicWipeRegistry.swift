@@ -9,6 +9,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import BitLogger
 import Foundation
 
 /// Ordered execution phases drained synchronously during a panic wipe.
@@ -34,6 +35,19 @@ protocol PanicWipeable: AnyObject {
     /// Synchronously wipes in-memory and/or persisted state owned by this participant.
     @MainActor
     func wipeForPanic()
+    /// Synchronously wipes state and reports whether durable on-disk removal
+    /// was confirmed. Participants with verified disk-removal paths override
+    /// this so panic recovery refuses to commit when cleanup fails.
+    @MainActor
+    func wipeForPanicVerified() -> Bool
+}
+
+extension PanicWipeable {
+    @MainActor
+    func wipeForPanicVerified() -> Bool {
+        wipeForPanic()
+        return true
+    }
 }
 
 /// Thread-safe registry of `PanicWipeable` participants drained deterministically by phase.
@@ -82,9 +96,11 @@ final class PanicWipeRegistry: @unchecked Sendable {
 
     /// Drains all registered participants deterministically by `PanicWipePhase`
     /// (`.caches` -> `.persistentStores` -> `.runtimeState`), preserving
-    /// registration order within each phase.
+    /// registration order within each phase. Returns `true` only when every
+    /// participant reports verified cleanup completion.
+    @discardableResult
     @MainActor
-    func wipeAll() {
+    func wipeAll() -> Bool {
         if let defaultParticipantsProvider {
             for participant in defaultParticipantsProvider() {
                 register(participant)
@@ -113,9 +129,17 @@ final class PanicWipeRegistry: @unchecked Sendable {
             }
             return live.compactMap(\.participant)
         }()
+        var allSucceeded = true
         for participant in orderedParticipants {
-            participant.wipeForPanic()
+            if !participant.wipeForPanicVerified() {
+                allSucceeded = false
+                SecureLogger.error(
+                    "Panic wipe participant \(participant.panicWipeID) cleanup incomplete; recovery remains pending",
+                    category: .security
+                )
+            }
         }
+        return allSucceeded
     }
 
     @MainActor
@@ -167,7 +191,8 @@ final class PanicWipeRegistry: @unchecked Sendable {
 extension BlossomMediaService: PanicWipeable {
     nonisolated var panicWipeID: String { "BlossomMediaService" }
     nonisolated var panicWipePhase: PanicWipePhase { .caches }
-    func wipeForPanic() { resetForPanic() }
+    func wipeForPanic() { _ = resetForPanic() }
+    func wipeForPanicVerified() -> Bool { resetForPanic() }
 }
 
 extension ImageDownsampler.DownsampledCache: PanicWipeable {
@@ -269,7 +294,8 @@ extension PrekeyBundleStore: PanicWipeable {
 extension BoardStore: PanicWipeable {
     nonisolated var panicWipeID: String { "BoardStore" }
     nonisolated var panicWipePhase: PanicWipePhase { .persistentStores }
-    @MainActor func wipeForPanic() { wipe() }
+    @MainActor func wipeForPanic() { _ = wipe() }
+    @MainActor func wipeForPanicVerified() -> Bool { wipe() }
 }
 
 extension GeoRelayDirectory: PanicWipeable {

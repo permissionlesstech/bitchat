@@ -755,14 +755,16 @@ final class BlossomMediaService {
 
     /// Panic-wipe hook: clears cached decrypted/verified remote images,
     /// invalidates in-flight remote-media cache writes, and resets any custom
-    /// Blossom server preference.
-    func resetForPanic() {
+    /// Blossom server preference. Returns `true` only when the decrypted
+    /// on-disk cache directory is confirmed absent.
+    @discardableResult
+    func resetForPanic() -> Bool {
         panicGeneration &+= 1
         failedHostCooldownUntil.removeAll(keepingCapacity: false)
         lastCooldownObservationAt = nil
         cache.reset()
         defaults.removeObject(forKey: Self.serverURLKey)
-        invalidateAndClearEncryptedRemoteMediaCache()
+        return invalidateAndClearEncryptedRemoteMediaCache()
     }
 
     // MARK: - End-to-End Encrypted Remote Media (1:1 DMs & Groups)
@@ -1358,15 +1360,24 @@ final class BlossomMediaService {
         purgeDecodedCaches(targets: purgeTargets)
     }
 
-    nonisolated static func clearEncryptedRemoteMediaCache() {
+    @discardableResult
+    nonisolated static func clearEncryptedRemoteMediaCache() -> Bool {
         let scope = cacheScopeKey()
+        var removed = true
         cacheState.performWipe(scope: scope) {
             ephemeralPlaintextCache.reset()
             legacySweepState.reset(scope: scope)
             #if os(macOS)
             macOSCacheKeyStore.wipe(scope: scope)
             #endif
-            guard let dir = try? rawEncryptedMediaCacheDirectory(create: false) else { return }
+            let dir: URL
+            do {
+                dir = try rawEncryptedMediaCacheDirectory(create: false)
+            } catch {
+                removed = false
+                SecureLogger.error("Failed to resolve encrypted media cache directory during wipe: \(error)", category: .security)
+                return
+            }
             let urls = (try? FileManager.default.contentsOfDirectory(
                 at: dir,
                 includingPropertiesForKeys: nil,
@@ -1376,15 +1387,27 @@ final class BlossomMediaService {
             let purgeTargets = urls
                 .flatMap { decodedCachePurgeTargets(for: $0, in: dir) }
                 .filter { seenPaths.insert($0.path).inserted }
-            try? FileManager.default.removeItem(at: dir)
+            do {
+                try FileManager.default.removeItem(at: dir)
+            } catch {
+                if !AppSupportFileStore.isMissingFileError(error) {
+                    removed = !FileManager.default.fileExists(atPath: dir.path)
+                    if !removed {
+                        SecureLogger.error("Failed to delete encrypted remote media cache directory: \(error)", category: .security)
+                    }
+                }
+            }
             purgeDecodedCaches(targets: purgeTargets)
         }
+        return removed
     }
 
     /// Invalidates any in-flight downloads before clearing RAM and disk caches so a
     /// racing download started before Stealth backgrounding or history clear cannot
-    /// re-populate disk or RAM caches after cleanup.
-    func invalidateAndClearEncryptedRemoteMediaCache() {
+    /// re-populate disk or RAM caches after cleanup. Returns `true` only when the
+    /// on-disk cache directory is confirmed absent.
+    @discardableResult
+    func invalidateAndClearEncryptedRemoteMediaCache() -> Bool {
         Self.clearEncryptedRemoteMediaCache()
     }
 

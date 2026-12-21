@@ -8,6 +8,7 @@
 //
 
 import Testing
+import CryptoKit
 import Foundation
 import BitFoundation
 @testable import bitchat
@@ -202,7 +203,8 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     var nostrRelayConnected = true
     var nostrOutboundAllowed = true
     var myNostrIdentityOverride: NostrIdentity?
-    var mySigningKeyOverride = Data(repeating: 0x55, count: 32)
+    let mySigningPrivateKey = Curve25519.Signing.PrivateKey()
+    lazy var mySigningKeyOverride: Data = mySigningPrivateKey.publicKey.rawRepresentation
     private(set) var sentNostrRouteExchanges: [(payload: Data, peerID: PeerID)] = []
     private(set) var storedNostrPeerRoutes: [(noiseKey: Data, nostrPubkey: String, nickname: String)] = []
 
@@ -222,6 +224,9 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
         }
     }
     func mySigningPublicKey() -> Data { mySigningKeyOverride }
+    func noiseSignData(_ data: Data) -> Data? {
+        try? mySigningPrivateKey.signature(for: data)
+    }
     func sendNostrRouteExchangePayload(_ payload: Data, to peerID: PeerID) {
         sentNostrRouteExchanges.append((payload, peerID))
     }

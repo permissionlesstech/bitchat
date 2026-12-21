@@ -174,6 +174,8 @@ public final class PushGatewayRouter: @unchecked Sendable {
     private var rateBuckets: [String: RateBucket] = [:]
     private var preAuthIPBuckets: [String: TokenBucket] = [:]
     private var preAuthGlobalBucket: TokenBucket?
+    private var newPubkeyIPBuckets: [String: TokenBucket] = [:]
+    private var newPubkeyGlobalBucket: TokenBucket?
     private var healthIPBuckets: [String: TokenBucket] = [:]
     private var healthGlobalBucket: TokenBucket?
     private var cachedHealthCounts: (storeGen: UInt64, cachedAt: Date, registered: Int, owned: Int)?
@@ -181,6 +183,9 @@ public final class PushGatewayRouter: @unchecked Sendable {
     private let maxTestPushesPerMinutePerPubkey: Int
     private let preAuthPerIPCapacity: Double
     private let preAuthGlobalCapacity: Double
+    private let newPubkeyPerIPPerHourCapacity: Double
+    private let newPubkeyGlobalPerHourCapacity: Double
+    private let minRegisterPoWBits: Int
     private let healthPerIPCapacity: Double
     private let healthGlobalCapacity: Double
     private let maxRateBuckets: Int
@@ -225,6 +230,9 @@ public final class PushGatewayRouter: @unchecked Sendable {
         maxTestPushesPerMinutePerPubkey: Int = 5,
         preAuthPerIPRatePerMinute: Int = 60,
         preAuthGlobalRatePerMinute: Int = 1_200,
+        newPubkeyPerIPRatePerHour: Int = 20,
+        newPubkeyGlobalRatePerHour: Int = 600,
+        minRegisterPoWBits: Int = 0,
         healthPerIPRatePerMinute: Int? = nil,
         healthGlobalRatePerMinute: Int? = nil,
         maxRateBuckets: Int = PushGatewayRouter.defaultMaxRateBuckets,
@@ -253,6 +261,9 @@ public final class PushGatewayRouter: @unchecked Sendable {
         self.maxTestPushesPerMinutePerPubkey = max(1, maxTestPushesPerMinutePerPubkey)
         self.preAuthPerIPCapacity = Double(max(1, preAuthPerIPRatePerMinute))
         self.preAuthGlobalCapacity = Double(max(1, preAuthGlobalRatePerMinute))
+        self.newPubkeyPerIPPerHourCapacity = Double(max(1, newPubkeyPerIPRatePerHour))
+        self.newPubkeyGlobalPerHourCapacity = Double(max(1, newPubkeyGlobalRatePerHour))
+        self.minRegisterPoWBits = max(0, min(32, minRegisterPoWBits))
         self.healthPerIPCapacity = Double(max(1, healthPerIPRatePerMinute ?? preAuthPerIPRatePerMinute))
         self.healthGlobalCapacity = Double(max(1, healthGlobalRatePerMinute ?? preAuthGlobalRatePerMinute))
         self.maxRateBuckets = max(1, maxRateBuckets)
@@ -298,12 +309,13 @@ public final class PushGatewayRouter: @unchecked Sendable {
         clientIP: String,
         perIPCapacity: Double,
         globalCapacity: Double,
+        windowSeconds: Double = 60.0,
         ipBuckets: inout [String: TokenBucket],
         globalBucketStorage: inout TokenBucket?,
         now: Date
     ) -> Bool {
-        let perIPRefillPerSec = perIPCapacity / 60.0
-        let globalRefillPerSec = globalCapacity / 60.0
+        let perIPRefillPerSec = perIPCapacity / windowSeconds
+        let globalRefillPerSec = globalCapacity / windowSeconds
 
         var ipBucket = ipBuckets[clientIP] ?? TokenBucket(tokens: perIPCapacity, lastRefill: now)
         let ipElapsed = max(0, now.timeIntervalSince(ipBucket.lastRefill))
@@ -367,6 +379,45 @@ public final class PushGatewayRouter: @unchecked Sendable {
                 now: now
             )
         }
+    }
+
+    /// Enforces stricter per-IP and global hourly admission quotas exclusively
+    /// on brand-new pubkey registrations so Sybil attacks cannot exhaust
+    /// `maxPubkeys` in minutes while existing users refresh uninterrupted.
+    private func allowNewPubkeyRegistration(_ request: HTTPRequest, now: Date) -> Bool {
+        let clientIP = resolvedClientIP(for: request)
+        return guardLock.withLock {
+            consumeTokenBucket(
+                clientIP: clientIP,
+                perIPCapacity: newPubkeyPerIPPerHourCapacity,
+                globalCapacity: newPubkeyGlobalPerHourCapacity,
+                windowSeconds: 3600.0,
+                ipBuckets: &newPubkeyIPBuckets,
+                globalBucketStorage: &newPubkeyGlobalBucket,
+                now: now
+            )
+        }
+    }
+
+    /// Counts leading zero bits in a lowercase 64-hex NIP-01 event ID (NIP-13 PoW).
+    public static func leadingZeroBits(hex: String) -> Int {
+        var bits = 0
+        for byte in hex.utf8 {
+            let nibble: UInt8
+            switch byte {
+            case 0x30...0x39: nibble = byte - 0x30
+            case 0x61...0x66: nibble = byte - 0x61 + 10
+            case 0x41...0x46: nibble = byte - 0x41 + 10
+            default: return bits
+            }
+            if nibble == 0 {
+                bits += 4
+            } else {
+                bits += Int(nibble.leadingZeroBitCount - 4)
+                return bits
+            }
+        }
+        return bits
     }
 
     /// Enforces dedicated pre-auth per-IP and global rate limits on `GET /health` without
@@ -875,11 +926,23 @@ public final class PushGatewayRouter: @unchecked Sendable {
             silentOnly: payload.silent_only ?? false,
             updatedAt: now
         )
+        let isExistingPubkey = store.hasPubkey(authPubkey, now: now)
+        if !isExistingPubkey {
+            if minRegisterPoWBits > 0,
+               Self.leadingZeroBits(hex: verified.eventID) < minRegisterPoWBits {
+                return HTTPResponse(statusCode: 400, json: ["error": "Registration requires NIP-13 proof of work."])
+            }
+            guard allowNewPubkeyRegistration(request, now: now) else {
+                return HTTPResponse(statusCode: 429, json: ["error": "New registration rate limit exceeded."])
+            }
+        }
         let isNew: Bool
         let storedDevice: DeviceRegistration
         switch store.registerChecked(pubkeyHex: authPubkey, device: device, now: now) {
         case .capacityReached:
             return HTTPResponse(statusCode: 503, json: ["error": "Gateway registration capacity reached."])
+        case .tokenLimitReached:
+            return HTTPResponse(statusCode: 429, json: ["error": "Device token registration limit reached."])
         case .registered(let registeredAsNew, let effectiveDevice):
             isNew = registeredAsNew
             storedDevice = effectiveDevice

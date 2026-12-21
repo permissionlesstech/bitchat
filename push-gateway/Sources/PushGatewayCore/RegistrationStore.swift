@@ -358,6 +358,7 @@ public final class RegistrationStore: @unchecked Sendable {
     /// multi-region failovers never re-push already delivered DMs.
     public static let defaultSeenEventTTL: TimeInterval = 3 * 24 * 60 * 60
     public static let defaultMaxPubkeys = 50_000
+    public static let defaultMaxPubkeysPerDeviceToken = 8
     public static let defaultMaxTombstones = 50_000
     public static let defaultPersistDebounceInterval: TimeInterval = 2.0
     public static let defaultSyncPageLimit = 1_000
@@ -552,6 +553,7 @@ public final class RegistrationStore: @unchecked Sendable {
     private var completedDiskWrites = 0
     private static let maxSeenEvents = 8192
     private static let maxDevicesPerPubkey = 8
+    private let maxPubkeysPerDeviceToken: Int
     private static let inFlightDeliveryTTL: TimeInterval = 60
 
     /// Resolves the SQLite database path corresponding to a configured `persistenceURL`
@@ -566,6 +568,7 @@ public final class RegistrationStore: @unchecked Sendable {
         registrationTTL: TimeInterval = defaultRegistrationTTL,
         seenEventTTL: TimeInterval = defaultSeenEventTTL,
         maxPubkeys: Int = defaultMaxPubkeys,
+        maxPubkeysPerDeviceToken: Int = defaultMaxPubkeysPerDeviceToken,
         replicationHeadroom: Int? = nil,
         maxTombstones: Int = defaultMaxTombstones,
         persistDebounceInterval: TimeInterval = defaultPersistDebounceInterval,
@@ -583,6 +586,7 @@ public final class RegistrationStore: @unchecked Sendable {
         self.seenEventTTL = clampedSeenTTL
         let clampedMaxPubkeys = max(1, maxPubkeys)
         self.maxPubkeys = clampedMaxPubkeys
+        self.maxPubkeysPerDeviceToken = max(1, maxPubkeysPerDeviceToken)
         let resolvedHeadroom: Int
         if let replicationHeadroom {
             resolvedHeadroom = max(0, replicationHeadroom)
@@ -659,9 +663,19 @@ public final class RegistrationStore: @unchecked Sendable {
         }
     }
 
+    public func hasPubkey(_ pubkeyHex: String, now: Date? = nil) -> Bool {
+        let key = pubkeyHex.lowercased()
+        let current = now ?? clock()
+        return lock.withLock {
+            _ = pruneSinglePubkeyLocked(key, at: current)
+            return devicesByPubkey[key]?.isEmpty == false
+        }
+    }
+
     public enum RegisterResult: Equatable, Sendable {
         case registered(isNewPubkey: Bool, device: DeviceRegistration)
         case capacityReached
+        case tokenLimitReached
     }
 
     public func registerChecked(
@@ -682,6 +696,18 @@ public final class RegistrationStore: @unchecked Sendable {
             }
             guard existed || devicesByPubkey.count < maxPubkeys else {
                 return .capacityReached
+            }
+            if !existed {
+                let normalizedToken = device.token.lowercased()
+                var distinctPubkeysForToken = 0
+                for (existingPubkey, existingDevices) in devicesByPubkey where existingPubkey != key {
+                    if existingDevices.contains(where: { $0.token.lowercased() == normalizedToken }) {
+                        distinctPubkeysForToken += 1
+                        if distinctPubkeysForToken >= maxPubkeysPerDeviceToken {
+                            return .tokenLimitReached
+                        }
+                    }
+                }
             }
             let pairKey = Self.tombstoneKey(pubkeyHex: key, token: device.token)
 
@@ -716,7 +742,7 @@ public final class RegistrationStore: @unchecked Sendable {
         switch registerChecked(pubkeyHex: pubkeyHex, device: device, now: now) {
         case .registered(let isNewPubkey, _):
             return isNewPubkey
-        case .capacityReached:
+        case .capacityReached, .tokenLimitReached:
             return false
         }
     }

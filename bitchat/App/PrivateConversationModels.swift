@@ -320,7 +320,8 @@ final class PrivateConversationModel {
                   inviterNickname: chatViewModel.nickname,
                   inviterNoisePublicKey: noisePub,
                   inviterSigningPublicKey: signingPub,
-                  inviterNostrIdentity: nostrID
+                  inviterNostrIdentity: nostrID,
+                  signWithEd25519: { [chatViewModel] in chatViewModel.meshService.noiseSignData($0) }
               ) else {
             return nil
         }
@@ -370,6 +371,13 @@ final class PrivateConversationModel {
             InboxPinnedChats.clear()
             InboxMutedChats.clear()
             BridgeCourierService.shared.wipe()
+            CourierStore.shared.wipe()
+            _ = BoardStore.shared.wipe()
+            _ = BlossomMediaService.shared.resetForPanic()
+            BLEIncomingFileStore.activeForLifecycle?.clearAllMedia()
+            if !TestEnvironment.isRunningTests {
+                _ = GossipMessageArchive.wipeDefault()
+            }
             CrewRadarStore.shared.wipe()
             triBandRadioCoordinator.resetForIdentityChange()
             LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)

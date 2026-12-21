@@ -5490,6 +5490,156 @@ struct PushGatewayTests {
         _ = await readAllAndCloseFD(wedgedClientFD)
         try await waitUntil(timeout: 2.0) { boundedServer.activeInFlightCount == 0 }
     }
+
+    @Test("Tier-1 #9: Sybil new-pubkey rate limit, device-token reuse cap, optional NIP-13 PoW, and RelayWatcher CLOSED coalescing")
+    func sybilRegistrationDefensesAndSubscriptionLimitCoalescing() async throws {
+        let baseNow = Date(timeIntervalSince1970: 1_760_000_000)
+        let p256 = P256.Signing.PrivateKey()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            )
+        )
+        let origin = "https://push.example"
+        let registerURL = "\(origin)/v1/register"
+
+        // 1. Per-IP new-pubkey hourly limit blocks Sybil flooding while allowing existing pubkeys to refresh.
+        let sybilStore = RegistrationStore(maxPubkeysPerDeviceToken: 2, now: { baseNow })
+        let sybilRouter = PushGatewayRouter(
+            store: sybilStore,
+            apns: apns,
+            allowedOrigins: [origin],
+            preAuthPerIPRatePerMinute: 100,
+            preAuthGlobalRatePerMinute: 1_000,
+            newPubkeyPerIPRatePerHour: 2,
+            newPubkeyGlobalRatePerHour: 100
+        )
+
+        func register(
+            key: BitSecp256k1.SchnorrPrivateKey,
+            token: String,
+            ip: String,
+            on router: PushGatewayRouter,
+            now: Date = baseNow
+        ) async throws -> HTTPResponse {
+            let pubHex = key.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
+            let body = try JSONSerialization.data(withJSONObject: [
+                "platform": "ios",
+                "token": token,
+                "pubkey": pubHex,
+                "sandbox": false
+            ])
+            let auth = try makeSignedNIP98Header(
+                key: key,
+                url: registerURL,
+                method: "POST",
+                body: body,
+                createdAt: Int(now.timeIntervalSince1970)
+            )
+            return await router.handle(
+                HTTPRequest(
+                    method: "POST",
+                    path: "/v1/register",
+                    headers: ["host": "push.example", "authorization": auth],
+                    body: body,
+                    remoteAddress: ip
+                ),
+                now: now
+            )
+        }
+
+        let k1 = try BitSecp256k1.SchnorrPrivateKey()
+        let k2 = try BitSecp256k1.SchnorrPrivateKey()
+        let k3 = try BitSecp256k1.SchnorrPrivateKey()
+        let sharedToken = String(repeating: "a", count: 64)
+
+        let r1 = try await register(key: k1, token: sharedToken, ip: "198.51.100.10", on: sybilRouter)
+        #expect(r1.statusCode == 200)
+        let r2 = try await register(key: k2, token: sharedToken, ip: "198.51.100.10", on: sybilRouter)
+        #expect(r2.statusCode == 200)
+
+        // 3rd brand-new pubkey from same IP hits hourly new-pubkey limit (429).
+        let r3 = try await register(key: k3, token: String(repeating: "b", count: 64), ip: "198.51.100.10", on: sybilRouter)
+        #expect(r3.statusCode == 429)
+
+        // Existing pubkey k1 refreshing from the same IP still succeeds (200).
+        let refresh1 = try await register(
+            key: k1,
+            token: sharedToken,
+            ip: "198.51.100.10",
+            on: sybilRouter,
+            now: baseNow.addingTimeInterval(2)
+        )
+        #expect(refresh1.statusCode == 200)
+
+        // 3rd distinct pubkey from a DIFFERENT IP reusing `sharedToken` hits `maxPubkeysPerDeviceToken == 2` (429).
+        let r3ReuseToken = try await register(key: k3, token: sharedToken, ip: "198.51.100.11", on: sybilRouter)
+        #expect(r3ReuseToken.statusCode == 429)
+
+        // 2. Optional NIP-13 PoW floor rejects low-PoW new registrations.
+        #expect(PushGatewayRouter.leadingZeroBits(hex: "000f" + String(repeating: "a", count: 60)) == 12)
+        let powStore = RegistrationStore(now: { baseNow })
+        let powRouter = PushGatewayRouter(
+            store: powStore,
+            apns: apns,
+            allowedOrigins: [origin],
+            minRegisterPoWBits: 24
+        )
+        let powReject = try await register(
+            key: try BitSecp256k1.SchnorrPrivateKey(),
+            token: String(repeating: "c", count: 64),
+            ip: "198.51.100.20",
+            on: powRouter
+        )
+        #expect(powReject.statusCode == 400)
+
+        // 3. RelayWatcher `CLOSED` with subscription limit switches to close-before-open and coalesces chunks.
+        let watcherStore = RegistrationStore(now: { baseNow })
+        for idx in 1...4 {
+            watcherStore.register(
+                pubkeyHex: String(format: "%064x", idx),
+                device: Self.hashDevice(String(format: "%064x", idx + 100), updatedAt: baseNow),
+                now: baseNow
+            )
+        }
+        let frames = LockedList<String>()
+        let watcher = RelayWatcher(
+            relayURLs: [],
+            store: watcherStore,
+            apns: apns,
+            maxPubkeysPerSubscription: 1,
+            closedRecoveryDelaySeconds: 0.03,
+            now: { baseNow }
+        )
+        let relayKey = "wss://strict-limit.example"
+        let subs = watcher.attachSimulatedRelayAll(key: relayKey) { frames.append($0) }
+        #expect(subs.count == 4)
+        // Relay EOSEs first 2 chunks and rejects chunks 2 & 3 with `too many subscriptions`.
+        watcher.handleRelayMessage(#"["EOSE","\#(subs[0])"]"#, fromRelay: relayKey)
+        watcher.handleRelayMessage(#"["EOSE","\#(subs[1])"]"#, fromRelay: relayKey)
+        let beforeClosedCount = frames.snapshot.count
+        watcher.handleRelayMessage(#"["CLOSED","\#(subs[2])","error: too many subscriptions"]"#, fromRelay: relayKey)
+        watcher.handleRelayMessage(#"["CLOSED","\#(subs[3])","error: too many subscriptions"]"#, fromRelay: relayKey)
+
+        // Wait for recovery: must emit CLOSE for live subs BEFORE opening fewer coalesced REQs (<= 2 chunks for 4 pubkeys).
+        try await waitUntil(timeout: 2.0) {
+            frames.snapshot.dropFirst(beforeClosedCount).contains(where: { $0.hasPrefix(#"["REQ""#) })
+        }
+        let recoveryFrames = Array(frames.snapshot.dropFirst(beforeClosedCount))
+        let firstCloseIdx = recoveryFrames.firstIndex(where: { $0.hasPrefix(#"["CLOSE""#) })
+        let firstReqIdx = recoveryFrames.firstIndex(where: { $0.hasPrefix(#"["REQ""#) })
+        let recoveryReqs = recoveryFrames.filter { $0.hasPrefix(#"["REQ""#) }
+        #expect(firstCloseIdx != nil)
+        #expect(firstReqIdx != nil)
+        if let c = firstCloseIdx, let r = firstReqIdx {
+            #expect(c < r)
+        }
+        #expect(recoveryReqs.count <= 2)
+        watcher.stop()
+    }
 }
 
 private final class LockedValue<T: Sendable>: @unchecked Sendable {
