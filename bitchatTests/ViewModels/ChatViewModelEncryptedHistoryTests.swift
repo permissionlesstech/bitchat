@@ -10,6 +10,8 @@ import BitFoundation
 import Combine
 import CryptoKit
 import Foundation
+import Observation
+import os
 import Testing
 import UserNotifications
 @testable import bitchat
@@ -24,6 +26,8 @@ struct ChatViewModelEncryptedHistoryTests {
         readReceiptsDefaults: UserDefaults? = nil,
         encryptedHistoryStore: EncryptedHistoryStore? = nil,
         identityManager: (any SecureIdentityStateManagerProtocol)? = nil,
+        nostrTransport: NostrTransport? = nil,
+        nostrActivationAllowed: @escaping @MainActor () -> Bool = { true },
         notificationService: NotificationService = .shared
     ) -> (ChatViewModel, MockKeychain, URL, UserDefaults, String) {
         let suiteName = "cvm-hist-\(UUID().uuidString)"
@@ -48,6 +52,8 @@ struct ChatViewModelEncryptedHistoryTests {
             userDefaults: defaults,
             readReceiptsDefaults: defaults,
             encryptedHistoryStore: historyStore,
+            nostrTransport: nostrTransport,
+            nostrActivationAllowed: nostrActivationAllowed,
             notificationService: notificationService
         )
         return (vm, keychain, url, defaults, suiteName)
@@ -140,13 +146,40 @@ struct ChatViewModelEncryptedHistoryTests {
             sender: "system", content: "local notice", timestamp: Date(), isRelay: false, isPrivate: true
         )
         vm.appendPrivateMessage(systemRow, to: short)
-        var selections: [PeerID?] = []
-        let observation = vm.conversations.$selectedPrivatePeerID.sink { selections.append($0) }
-        defer { observation.cancel() }
+        #expect(vm.conversations.selectedPrivatePeerID == short)
+        let selectionChanges = ObservationCounter()
+        @MainActor
+        final class SelectionTracker {
+            let store: ConversationStore
+            let counter: ObservationCounter
+            var active = true
+
+            init(store: ConversationStore, counter: ObservationCounter) {
+                self.store = store
+                self.counter = counter
+            }
+
+            func arm() {
+                withObservationTracking {
+                    _ = store.selectedPrivatePeerID
+                } onChange: { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.active else { return }
+                        self.counter.increment()
+                        self.arm()
+                    }
+                }
+            }
+        }
+        let tracker = SelectionTracker(store: vm.conversations, counter: selectionChanges)
+        tracker.arm()
+        defer { tracker.active = false }
 
         vm.didReceiveTransportEvent(.peerDisconnected(short))
 
-        #expect(selections == [short, stable])
+        // Selection hands off directly from `short` to `stable` in a single write (no nil flicker).
+        #expect(selectionChanges.value == 1)
+        #expect(vm.conversations.selectedPrivatePeerID == stable)
         #expect(vm.disappearingTimer(for: stable) == .hours24)
         #expect(vm.disappearingTimer(for: short) == .off)
         #expect(vm.privateMessages(for: stable).contains { $0.id == systemRow.id && $0.senderPeerID == nil })
@@ -216,6 +249,63 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(vm.disappearingTimer(for: peer) == .off)
     }
 
+    @Test("A deleted route contact stays deleted when the peer sends its Nostr route again")
+    func deletedRouteContactDoesNotReturnAfterRouteExchange() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (vm, _, url, defaults, suiteName) = makeViewModel()
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            let signingKey = TestHelpers.generateRandomData(length: 32)
+            let fingerprint = noiseKey.sha256Fingerprint()
+            let stablePeerID = PeerID(hexData: noiseKey)
+            let remoteNostr = try NostrIdentity.generate()
+            defer {
+                vm.nostrPeerRouteStore.removeRoute(forFingerprint: fingerprint)
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            // The peer's signed route bundle. The peer sends it on each new
+            // Noise session while it still has the chat.
+            let signed = try #require(FriendInvite.makeSigned(
+                nickname: "Alice",
+                noisePublicKey: noiseKey,
+                signingPublicKey: signingKey,
+                nostrIdentity: remoteNostr
+            ))
+            let payload = try #require(signed.favoriteAcceptancePayload().data(using: .utf8))
+
+            // We sent a DM to the peer, so the first route exchange is accepted.
+            _ = vm.conversations.append(
+                BitchatMessage(
+                    id: "route-return-1",
+                    sender: vm.nickname,
+                    content: "hello",
+                    timestamp: Date().addingTimeInterval(-30),
+                    isRelay: false,
+                    isPrivate: true,
+                    recipientNickname: "Alice",
+                    senderPeerID: vm.meshService.myPeerID
+                ),
+                to: .directPeer(stablePeerID)
+            )
+            vm.privateConversationCoordinator.handleNostrRouteExchangePayload(from: stablePeerID, payload: payload)
+            #expect(vm.nostrPeerRouteStore.route(forFingerprint: fingerprint) != nil)
+
+            let model = PeerListModel(chatViewModel: vm, conversations: vm.conversations)
+            let row = try #require(model.inboxRows.first(where: { $0.pinKey == fingerprint }))
+            model.deleteInboxChat(row)
+            #expect(vm.nostrPeerRouteStore.route(forFingerprint: fingerprint) == nil)
+
+            // After the delete we have no sent DM and no favorite. The same
+            // bundle must not store the route again.
+            vm.privateConversationCoordinator.handleNostrRouteExchangePayload(from: stablePeerID, payload: payload)
+
+            #expect(vm.nostrPeerRouteStore.route(forFingerprint: fingerprint) == nil)
+            let freshModel = PeerListModel(chatViewModel: vm, conversations: vm.conversations)
+            #expect(!freshModel.inboxRows.contains(where: { $0.pinKey == fingerprint }))
+        }
+    }
+
     @Test("deleteInboxConversation removes learned Nostr route, favorite, alias conversations, and records replay tombstones")
     func deleteInboxConversationRemovesLearnedNostrRouteAndAliases() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
@@ -227,7 +317,7 @@ struct ChatViewModelEncryptedHistoryTests {
             let remoteNostr = try NostrIdentity.generate()
             let accountPeerID = PeerID(nostr_: remoteNostr.publicKeyHex)
             defer {
-                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: noiseKey)
                 InboxPinnedChats.unpin(fingerprint)
                 InboxMutedChats.unmute(fingerprint)
                 InboxMutedChats.unmute(stablePeerID.id)
@@ -361,7 +451,7 @@ struct ChatViewModelEncryptedHistoryTests {
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
 
         let sender = try NostrIdentity.generate()
-        let peer = PeerID(nostr_: sender.publicKeyHex)
+        let peer = PeerID(nostr_: sender.publicKeyHex, geohash: "u4pru")
         let convID = ConversationID.directPeer(peer)
 
         let (vm1, _, _, d1, s1) = makeViewModel(keychain: keychain, historyURL: url)
@@ -377,11 +467,8 @@ struct ChatViewModelEncryptedHistoryTests {
             to: convID
         )
         vm1.conversations.markUnread(convID, firstUnreadMessageID: "persist-1")
-        // Cold-launch `loadAsync` defers saves until it settles, so flush until sealed on disk.
-        #expect(await TestHelpers.waitUntil({
-            vm1.flushPersistedPrivateHistorySynchronously()
-            return FileManager.default.fileExists(atPath: url.path)
-        }, timeout: TestConstants.settleTimeout))
+        vm1.flushPersistedPrivateHistorySynchronously()
+        #expect(FileManager.default.fileExists(atPath: url.path))
 
         let (vm2, _, _, d2, s2) = makeViewModel(keychain: keychain, historyURL: url)
         defer { d2.removePersistentDomain(forName: s2) }
@@ -403,6 +490,66 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(!FileManager.default.fileExists(atPath: url.path))
     }
 
+    @Test("A stored location thread on the shared nostr_ key moves to its geohash key at load")
+    func restoreMovesALegacyLocationThreadOffTheAccountKey() async throws {
+        let keychain = MockKeychain()
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cvm-legacy-geodm-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("history.enc")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        let locationPeer = try NostrIdentity.generate()
+        let accountPeer = try NostrIdentity.generate()
+        let legacyLocation = PeerID(nostr_: locationPeer.publicKeyHex)
+        let accountThread = PeerID(nostr_: accountPeer.publicKeyHex)
+        let movedLocation = PeerID(nostr_: locationPeer.publicKeyHex, geohash: "u4pru")
+
+        // Older builds kept the location thread on the bare `nostr_` key.
+        let (vm1, _, _, d1, s1) = makeViewModel(keychain: keychain, historyURL: url)
+        defer { d1.removePersistentDomain(forName: s1) }
+        vm1.registerGeoDMGeohash("u4pru", for: legacyLocation)
+        vm1.registerNostrKeyMapping(locationPeer.publicKeyHex, for: legacyLocation)
+        vm1.registerNostrKeyMapping(accountPeer.publicKeyHex, for: accountThread)
+        let now = Date()
+        _ = vm1.conversations.append(
+            BitchatMessage(id: "geo-in", sender: "alice", content: "hi", timestamp: now.addingTimeInterval(-2), isRelay: false, isPrivate: true, senderPeerID: legacyLocation),
+            to: .directPeer(legacyLocation)
+        )
+        _ = vm1.conversations.append(
+            BitchatMessage(id: "geo-out", sender: vm1.nickname, content: "hey", timestamp: now.addingTimeInterval(-1), isRelay: false, isPrivate: true, senderPeerID: vm1.myPeerID),
+            to: .directPeer(legacyLocation)
+        )
+        _ = vm1.conversations.append(
+            BitchatMessage(id: "account-in", sender: "bob", content: "yo", timestamp: now, isRelay: false, isPrivate: true, senderPeerID: accountThread),
+            to: .directPeer(accountThread)
+        )
+        vm1.conversations.markUnread(.directPeer(legacyLocation))
+        #expect(await TestHelpers.waitUntil({
+            vm1.flushPersistedPrivateHistorySynchronously()
+            return FileManager.default.fileExists(atPath: url.path)
+        }, timeout: TestConstants.settleTimeout))
+
+        let (vm2, _, _, d2, s2) = makeViewModel(keychain: keychain, historyURL: url)
+        defer { d2.removePersistentDomain(forName: s2) }
+        #expect(await TestHelpers.waitUntil(
+            { vm2.conversations.conversationsByID[.directPeer(movedLocation)]?.messages.count == 2 },
+            timeout: TestConstants.settleTimeout
+        ))
+        let moved = vm2.conversations.conversationsByID[.directPeer(movedLocation)]?.messages ?? []
+        #expect(moved.map(\.id) == ["geo-in", "geo-out"])
+        // Incoming rows follow the thread key; my own rows keep my sender ID.
+        #expect(moved.map(\.senderPeerID) == [movedLocation, vm1.myPeerID])
+        #expect(vm2.conversations.unreadConversations.contains(.directPeer(movedLocation)))
+        #expect(vm2.geoDMGeohashByPeerID[movedLocation] == "u4pru")
+        #expect(vm2.nostrKeyMapping[movedLocation] == locationPeer.publicKeyHex)
+        #expect(vm2.geoDMGeohashByPeerID[legacyLocation] == nil)
+        #expect(vm2.nostrKeyMapping[legacyLocation] == nil)
+        #expect(vm2.conversations.conversationsByID[.directPeer(legacyLocation)]?.messages.isEmpty ?? true)
+        // The account thread keeps its key and gets no geohash.
+        #expect(vm2.conversations.conversationsByID[.directPeer(accountThread)]?.messages.map(\.id) == ["account-in"])
+        #expect(vm2.geoDMGeohashByPeerID[accountThread] == nil)
+    }
+
     @Test("Thread read records survive a save and restore, and only for a thread that is saved")
     func threadReadRecordsRoundTripPerThread() async throws {
         let keychain = MockKeychain()
@@ -411,11 +558,13 @@ struct ChatViewModelEncryptedHistoryTests {
             .appendingPathComponent("history.enc")
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
 
-        let locationPeer = PeerID(nostr_: String(repeating: "a1", count: 32))
+        let locationPubkey = String(repeating: "a1", count: 32)
+        let locationPeer = PeerID(nostr_: locationPubkey, geohash: "u4pru")
         let otherThread = PeerID(nostr_: String(repeating: "b2", count: 32))
         let (vm1, _, _, d1, s1) = makeViewModel(keychain: keychain, historyURL: url)
         defer { d1.removePersistentDomain(forName: s1) }
         vm1.registerGeoDMGeohash("u4pru", for: locationPeer)
+        vm1.registerNostrKeyMapping(locationPubkey, for: locationPeer)
         for id in ["read-1", "held-1"] {
             _ = vm1.conversations.append(
                 BitchatMessage(id: id, sender: "alice", content: id, timestamp: Date(),
@@ -501,8 +650,12 @@ struct ChatViewModelEncryptedHistoryTests {
             try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
             defaults.removePersistentDomain(forName: suiteName)
         }
-        let location = PeerID(nostr_: String(repeating: "a1", count: 32))
-        let account = PeerID(nostr_: String(repeating: "c3", count: 32))
+        let pubkey = String(repeating: "a1", count: 32)
+        let location = PeerID(nostr_: pubkey, geohash: "u4pru")
+        let account = PeerID(nostr_: pubkey)
+        vm.registerGeoDMGeohash("u4pru", for: location)
+        vm.registerNostrKeyMapping(pubkey, for: location)
+        vm.registerNostrKeyMapping(pubkey, for: account)
         let mesh = PeerID(str: "0011223344556677")
         for peer in [location, account, mesh] {
             _ = vm.conversations.append(
@@ -512,7 +665,13 @@ struct ChatViewModelEncryptedHistoryTests {
             )
         }
 
+        let beforeDelete = Date().addingTimeInterval(-1)
         vm.deleteInboxConversation(peerID: location, pinKey: location.id, isGroup: false)
+        #expect(vm.conversations.conversationsByID[.directPeer(location)] == nil)
+        #expect(vm.conversations.conversationsByID[.directPeer(account)]?.messages.map(\.id) == ["same-id"])
+        #expect(vm.nostrKeyMapping[account] == pubkey)
+        #expect(vm.isDeletedPrivateMessage(messageID: "unseen-old", peerID: location, senderPubkey: pubkey, timestamp: beforeDelete))
+        #expect(!vm.isDeletedPrivateMessage(messageID: "unseen-old", peerID: account, senderPubkey: pubkey, timestamp: beforeDelete))
 
         // A copy that arrives after the delete time passes the time cutoffs,
         // so only the per-message tombstones decide.
@@ -578,6 +737,151 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(vm.changeAffectsDirectConversation(.statusChanged(direct, messageID: "m1", .delivered(to: "A", at: Date()))))
         #expect(vm.changeAffectsDirectConversation(.migrated(from: mesh, to: direct)))
         #expect(!vm.changeAffectsDirectConversation(.cleared(mesh)))
+    }
+
+    @Test("flushPersistedPrivateHistorySynchronously during cold-launch loadAsync merges existing disk history and honors deletions")
+    func flushPersistedPrivateHistorySynchronouslyDuringColdLaunchMergesDiskAndHonorsDeletions() async throws {
+        let keychain = MockKeychain()
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cvm-cold-sync-flush-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("history.enc")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        let alice = try NostrIdentity.generate()
+        let bob = try NostrIdentity.generate()
+        let alicePeer = PeerID(nostr_: alice.publicKeyHex)
+        let bobPeer = PeerID(nostr_: bob.publicKeyHex)
+        let aliceConv = ConversationID.directPeer(alicePeer)
+        let bobConv = ConversationID.directPeer(bobPeer)
+        let baseTime = Date()
+
+        // Seed durable history with both Alice and Bob.
+        let (seeder, _, _, d0, s0) = makeViewModel(keychain: keychain, historyURL: url)
+        defer { d0.removePersistentDomain(forName: s0) }
+        seeder.registerNostrKeyMapping(alice.publicKeyHex, for: alicePeer)
+        seeder.registerNostrKeyMapping(bob.publicKeyHex, for: bobPeer)
+        _ = seeder.conversations.append(
+            BitchatMessage(id: "alice-disk-1", sender: "Alice", content: "from yesterday", timestamp: baseTime.addingTimeInterval(-60), isRelay: false, isPrivate: true, senderPeerID: alicePeer),
+            to: aliceConv
+        )
+        _ = seeder.conversations.append(
+            BitchatMessage(id: "bob-disk-1", sender: "Bob", content: "delete me", timestamp: baseTime.addingTimeInterval(-30), isRelay: false, isPrivate: true, senderPeerID: bobPeer),
+            to: bobConv
+        )
+        seeder.flushPersistedPrivateHistorySynchronously()
+        #expect(FileManager.default.fileExists(atPath: url.path))
+
+        // Cold-launch a new ViewModel (`loadAsync` still in flight), append a live message
+        // to Alice, delete Bob's conversation, and flush synchronously before `loadAsync` settles.
+        let (coldVM, _, _, d1, s1) = makeViewModel(keychain: keychain, historyURL: url)
+        defer { d1.removePersistentDomain(forName: s1) }
+        #expect(coldVM.isInitialPrivateHistoryRestorePending)
+        _ = coldVM.conversations.append(
+            BitchatMessage(id: "alice-live-2", sender: "Alice", content: "arrived cold", timestamp: baseTime, isRelay: false, isPrivate: true, senderPeerID: alicePeer),
+            to: aliceConv
+        )
+        await SharedStateTestGate.shared.withSharedAccess {
+            coldVM.deleteInboxConversation(peerID: bobPeer, pinKey: bobPeer.id, isGroup: false)
+        }
+        #expect(!coldVM.isInitialPrivateHistoryRestorePending)
+
+        // Verify disk immediately contains both Alice messages and zero Bob messages without waiting.
+        let verifier = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: url,
+            persistenceEnabledProvider: { true }
+        )
+        let onDisk = try #require(verifier.load())
+        #expect(onDisk.messagesByPeerID[alicePeer.id]?.map(\.id) == ["alice-disk-1", "alice-live-2"])
+        #expect(onDisk.messagesByPeerID[bobPeer.id] == nil)
+
+        // Let the superseded off-main `loadAsync` callback hop back to @MainActor and verify
+        // it neither resurrects Bob nor duplicates Alice.
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(coldVM.conversations.conversationsByID[aliceConv]?.messages.map(\.id) == ["alice-disk-1", "alice-live-2"])
+        #expect(coldVM.conversations.conversationsByID[bobConv]?.messages.isEmpty ?? true)
+    }
+
+    @Test("EncryptedHistoryStore.save(synchronous: true) while loadAsync is in flight merges disk and live snapshots")
+    func encryptedHistoryStoreSynchronousSaveWhileLoadInFlightMergesDiskAndLiveSnapshots() async throws {
+        let keychain = MockKeychain()
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ehs-sync-inflight-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("history.enc")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+
+        let peer = PeerID(str: "0123456789abcdef")
+        let conv = ConversationID.directPeer(peer)
+        let removedThread = PeerID(nostr_: String(repeating: "a", count: 64))
+        let keptThread = PeerID(nostr_: String(repeating: "b", count: 64))
+        let sharedID = "shared-id"
+        let receipt = ScopedReadReceipt(threadID: keptThread.id, messageID: sharedID)
+        let tombstone = EncryptedHistoryStore.ThreadTombstone(threadID: removedThread.id, messageID: sharedID)
+        let t0 = Date()
+
+        let seededConversations = ConversationStore()
+        _ = seededConversations.append(
+            BitchatMessage(id: "disk-1", sender: "Alice", content: "seeded", timestamp: t0.addingTimeInterval(-20), isRelay: false, isPrivate: true, senderPeerID: peer),
+            to: conv
+        )
+        for thread in [removedThread, keptThread] {
+            _ = seededConversations.append(
+                BitchatMessage(id: sharedID, sender: "Alice", content: "seeded", timestamp: t0, isRelay: false, isPrivate: true, senderPeerID: thread),
+                to: .directPeer(thread)
+            )
+        }
+        let writer = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: url,
+            persistenceEnabledProvider: { true }
+        )
+        writer.save(from: seededConversations, nostrKeyMapping: [:], synchronous: true)
+
+        let reader = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: url,
+            persistenceEnabledProvider: { true }
+        )
+        var asyncCallbackFired = false
+        reader.loadAsync { _ in
+            asyncCallbackFired = true
+        }
+
+        let liveConversations = ConversationStore()
+        _ = liveConversations.append(
+            BitchatMessage(id: "live-2", sender: "Alice", content: "live", timestamp: t0, isRelay: false, isPrivate: true, senderPeerID: peer),
+            to: conv
+        )
+        _ = liveConversations.append(
+            BitchatMessage(id: sharedID, sender: "Alice", content: "seeded", timestamp: t0, isRelay: false, isPrivate: true, senderPeerID: keptThread),
+            to: .directPeer(keptThread)
+        )
+        reader.recordDeletedPrivateMessages(messageIDs: [], threadMessages: [tombstone], keys: [])
+        reader.save(
+            from: liveConversations, nostrKeyMapping: [:],
+            scopedReadReceipts: [receipt], scopedWithheldReadReceipts: [receipt], synchronous: true
+        )
+
+        let verifier = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: url,
+            persistenceEnabledProvider: { true }
+        )
+        let merged = try #require(verifier.load())
+        #expect(merged.messagesByPeerID[peer.id]?.map(\.id) == ["disk-1", "live-2"])
+
+        #expect(merged.messagesByPeerID[removedThread.id] == nil)
+        #expect(merged.messagesByPeerID[keptThread.id]?.map(\.id) == [sharedID])
+        #expect(merged.deletedThreadMessages == [tombstone])
+        #expect(merged.scopedReadReceipts == [receipt])
+        #expect(merged.scopedWithheldReadReceipts == [receipt])
+
+        // Standalone `loadAsync` callers still receive their completion callback.
+        #expect(await TestHelpers.waitUntil({ asyncCallbackFired }, timeout: TestConstants.settleTimeout))
     }
 
     @Test("Cold-launch pruning, ephemeral switch, and Everyday termination clean expired and ephemeral Blossom cache files")
@@ -834,9 +1138,10 @@ struct ChatViewModelEncryptedHistoryTests {
                 #expect(vmUnavailable.encryptedHistoryStore.isLoadUnavailable)
                 #expect(BlossomMediaService.cachedDecryptedFileURL(for: orphanDesc) != nil)
 
-                // 2. History corrupt (.failed: invalid ciphertext bytes): isLoadUnavailable is false, must still NOT wipe cache.
+                // 2. History corrupt (.failed: invalid ciphertext bytes): marks store unavailable so subsequent saves cannot silently overwrite corrupt history, while still preserving cached Blossom media.
                 try FileManager.default.createDirectory(at: corruptHistoryURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try Data("not-valid-chacha-ciphertext".utf8).write(to: corruptHistoryURL, options: .atomic)
+                let rawCorruptBytes = Data("not-valid-chacha-ciphertext".utf8)
+                try rawCorruptBytes.write(to: corruptHistoryURL, options: .atomic)
                 let (vmCorrupt, _, _, dCorrupt, sCorrupt) = makeViewModel(historyURL: corruptHistoryURL)
                 defer { dCorrupt.removePersistentDomain(forName: sCorrupt) }
                 let settledCorrupt = await TestHelpers.waitUntil(
@@ -844,8 +1149,9 @@ struct ChatViewModelEncryptedHistoryTests {
                     timeout: TestConstants.settleTimeout
                 )
                 #expect(settledCorrupt)
-                #expect(!vmCorrupt.encryptedHistoryStore.isLoadUnavailable)
+                #expect(vmCorrupt.encryptedHistoryStore.isLoadUnavailable)
                 #expect(BlossomMediaService.cachedDecryptedFileURL(for: orphanDesc) != nil)
+                #expect(try Data(contentsOf: corruptHistoryURL) == rawCorruptBytes)
 
                 // 3. Stale-generation protected-data recovery after clearPersistedHistory() must NOT fire onProtectedDataRecovery.
                 let staleHistoryURL = FileManager.default.temporaryDirectory
@@ -1471,6 +1777,14 @@ struct ChatViewModelEncryptedHistoryTests {
 
     @Test("Pending push-handoff DELIVERED ACK persists across restarts, skips ephemeral chats, and clears after replay")
     func pushHandoffPendingDeliveryAckSurvivesRestartAndClearsAfterReplay() async throws {
+        // Cleanup resets the process-wide ACK queue. Reserve it for the
+        // entire replay so we cannot cancel another fixture's pending ACK.
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            try await verifyPushHandoffReplay()
+        }
+    }
+
+    private func verifyPushHandoffReplay() async throws {
         let keychain = MockKeychain()
         let (vm1, _, url, d1, s1) = makeViewModel(keychain: keychain)
         defer {
@@ -1597,6 +1911,700 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(vm3.pendingPushHandoffAckIDs == ["push-panic-1"])
         vm3.clearGeoDeliveryAcksForPanic()
         #expect(vm3.pendingPushHandoffAckIDs.isEmpty)
+    }
+
+    private func makeGeoDMTestViewModel(
+        senderIdentity: NostrIdentity,
+        allowNostr: OSAllocatedUnfairLock<Bool>,
+        sentGeoRecipients: OSAllocatedUnfairLock<[String]>
+    ) -> (vm: ChatViewModel, dmTransport: NostrTransport, cleanup: () -> Void) {
+        let keychain = MockKeychain()
+        let dmNostrTransport = NostrTransport(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: keychain),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { senderIdentity },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { _, completion in completion(true) },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                peerInteropStore: NostrPeerInteropStore(),
+                geohashForIdentity: { _ in nil }
+            )
+        )
+        let geoNostrTransport = NostrTransport(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: keychain),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { senderIdentity },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { event, completion in
+                    let recipient = event.tags.first(where: { $0.first == "p" && $0.count > 1 })?[1] ?? ""
+                    sentGeoRecipients.withLock { $0.append(recipient) }
+                    completion(true)
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                peerInteropStore: NostrPeerInteropStore(),
+                geohashForIdentity: { _ in "u4pru" }
+            )
+        )
+        let (vm, _, url, defaults, suiteName) = makeViewModel(
+            keychain: keychain,
+            nostrTransport: dmNostrTransport,
+            nostrActivationAllowed: { allowNostr.withLock { $0 } }
+        )
+        vm.geohashNostrTransportStorage = geoNostrTransport
+        return (vm, dmNostrTransport, {
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            defaults.removePersistentDomain(forName: suiteName)
+        })
+    }
+
+    @Test("Blocking a geohash peer prunes queued GeoDMs across UI block, command block, and block notification")
+    func pendingGeohashDMsPrunedAcrossBlockPaths() async throws {
+        let senderIdentity = try NostrIdentity.generate()
+        let blockUIRecipient = try NostrIdentity.generate()
+        let blockCmdRecipient = try NostrIdentity.generate()
+        let blockNotifRecipient = try NostrIdentity.generate()
+        let allowedRecipient = try NostrIdentity.generate()
+
+        let allowNostr = OSAllocatedUnfairLock(initialState: false)
+        let sentGeoRecipients = OSAllocatedUnfairLock(initialState: [String]())
+        let (vm, dmTransport, cleanup) = makeGeoDMTestViewModel(
+            senderIdentity: senderIdentity,
+            allowNostr: allowNostr,
+            sentGeoRecipients: sentGeoRecipients
+        )
+        defer { cleanup() }
+
+        let relayReady = await TestHelpers.waitUntil(
+            { dmTransport.hasConnectedDMRelay },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(relayReady)
+
+        let uiPeer = PeerID(nostr_: blockUIRecipient.publicKeyHex)
+        let cmdPeer = PeerID(nostr_: blockCmdRecipient.publicKeyHex)
+        let notifPeer = PeerID(nostr_: blockNotifRecipient.publicKeyHex)
+        let allowedPeer = PeerID(nostr_: allowedRecipient.publicKeyHex)
+        for (peer, recipient) in [
+            (uiPeer, blockUIRecipient),
+            (cmdPeer, blockCmdRecipient),
+            (notifPeer, blockNotifRecipient),
+            (allowedPeer, allowedRecipient)
+        ] {
+            vm.registerGeoDMGeohash("u4pru", for: peer)
+            vm.registerNostrKeyMapping(recipient.publicKeyHex, for: peer)
+            vm.sendGeohashDM("queued", to: peer)
+        }
+        #expect(sentGeoRecipients.withLock { $0 }.isEmpty)
+        let notifMsgID = try #require(vm.conversations.conversationsByID[.directPeer(notifPeer)]?.messages.first?.id)
+
+        // 1. UI block via blockGeohashUser -> unblocking before reconnect must not resurrect.
+        vm.blockGeohashUser(pubkeyHexLowercased: blockUIRecipient.publicKeyHex, displayName: "ui-blocked")
+        vm.unblockGeohashUser(pubkeyHexLowercased: blockUIRecipient.publicKeyHex, displayName: "ui-blocked")
+
+        // 2. `/block` path via geohashBlockListDidChange -> unblocking before reconnect must not resurrect.
+        vm.identityManager.setNostrBlocked(blockCmdRecipient.publicKeyHex, isBlocked: true)
+        vm.geohashBlockListDidChange()
+        vm.identityManager.setNostrBlocked(blockCmdRecipient.publicKeyHex, isBlocked: false)
+
+        // 3. Feed / mesh-associated block notification path -> unblocking before reconnect must not resurrect.
+        vm.identityManager.setNostrBlocked(blockNotifRecipient.publicKeyHex, isBlocked: true)
+        NotificationCenter.default.post(name: SecureIdentityStateManager.blockedUsersDidChangeNotification, object: nil)
+        let notifPruned = await TestHelpers.waitUntil(
+            {
+                if case .failed = vm.conversations.deliveryStatus(forMessageID: notifMsgID) {
+                    return true
+                }
+                return false
+            },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(notifPruned)
+        vm.identityManager.setNostrBlocked(blockNotifRecipient.publicKeyHex, isBlocked: false)
+
+        // Reconnect relays and flush: only the unblocked peer's GeoDM is sent.
+        allowNostr.withLock { $0 = true }
+        vm.privateConversationCoordinator.flushPendingGeohashDMs()
+        let flushed = await TestHelpers.waitUntil(
+            { sentGeoRecipients.withLock { $0.count } == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(flushed)
+        #expect(sentGeoRecipients.withLock { $0 } == [allowedRecipient.publicKeyHex])
+    }
+
+    @Test("Clearing or deleting a GeoDM conversation discards its queued GeoDMs across /clear, clearHistory, and inbox delete")
+    func pendingGeohashDMsDiscardedAcrossClearAndDeletePaths() async throws {
+        let senderIdentity = try NostrIdentity.generate()
+        let slashClearRecipient = try NostrIdentity.generate()
+        let sheetClearRecipient = try NostrIdentity.generate()
+        let inboxDeleteRecipient = try NostrIdentity.generate()
+        let survivingRecipient = try NostrIdentity.generate()
+
+        let allowNostr = OSAllocatedUnfairLock(initialState: false)
+        let sentGeoRecipients = OSAllocatedUnfairLock(initialState: [String]())
+        let (vm, dmTransport, cleanup) = makeGeoDMTestViewModel(
+            senderIdentity: senderIdentity,
+            allowNostr: allowNostr,
+            sentGeoRecipients: sentGeoRecipients
+        )
+        defer { cleanup() }
+
+        let relayReady = await TestHelpers.waitUntil(
+            { dmTransport.hasConnectedDMRelay },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(relayReady)
+
+        let slashClearPeer = PeerID(nostr_: slashClearRecipient.publicKeyHex)
+        let sheetClearPeer = PeerID(nostr_: sheetClearRecipient.publicKeyHex)
+        let inboxDeletePeer = PeerID(nostr_: inboxDeleteRecipient.publicKeyHex)
+        let survivingPeer = PeerID(nostr_: survivingRecipient.publicKeyHex)
+        for (peer, recipient) in [
+            (slashClearPeer, slashClearRecipient),
+            (sheetClearPeer, sheetClearRecipient),
+            (inboxDeletePeer, inboxDeleteRecipient),
+            (survivingPeer, survivingRecipient)
+        ] {
+            vm.registerGeoDMGeohash("u4pru", for: peer)
+            vm.registerNostrKeyMapping(recipient.publicKeyHex, for: peer)
+            vm.sendGeohashDM("queued", to: peer)
+        }
+        #expect(sentGeoRecipients.withLock { $0 }.isEmpty)
+
+        // 1. `/clear` path
+        vm.clearPrivateChat(slashClearPeer)
+        // 2. Contact detail "Clear Chat" (`PrivateConversationModel.clearHistory` -> `conversations.clear`)
+        vm.conversations.clear(.directPeer(sheetClearPeer))
+        // 3. Inbox swipe delete
+        vm.deleteInboxConversation(peerID: inboxDeletePeer, pinKey: inboxDeletePeer.id, isGroup: false)
+
+        allowNostr.withLock { $0 = true }
+        vm.privateConversationCoordinator.flushPendingGeohashDMs()
+        let flushed = await TestHelpers.waitUntil(
+            { sentGeoRecipients.withLock { $0.count } == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(flushed)
+        #expect(sentGeoRecipients.withLock { $0 } == [survivingRecipient.publicKeyHex])
+    }
+
+    @Test("Disappearing-message expiration discards queued offline GeoDMs before relay reconnect")
+    func pendingGeohashDM_discardedWhenDisappearingMessageExpiresOffline() async throws {
+        let senderIdentity = try NostrIdentity.generate()
+        let expiredRecipient = try NostrIdentity.generate()
+        let survivingRecipient = try NostrIdentity.generate()
+
+        let allowNostr = OSAllocatedUnfairLock(initialState: false)
+        let sentGeoRecipients = OSAllocatedUnfairLock(initialState: [String]())
+        let (vm, dmTransport, cleanup) = makeGeoDMTestViewModel(
+            senderIdentity: senderIdentity,
+            allowNostr: allowNostr,
+            sentGeoRecipients: sentGeoRecipients
+        )
+        defer { cleanup() }
+
+        let relayReady = await TestHelpers.waitUntil(
+            { dmTransport.hasConnectedDMRelay },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(relayReady)
+
+        let expiredPeer = PeerID(nostr_: expiredRecipient.publicKeyHex)
+        let survivingPeer = PeerID(nostr_: survivingRecipient.publicKeyHex)
+        for (peer, recipient) in [
+            (expiredPeer, expiredRecipient),
+            (survivingPeer, survivingRecipient)
+        ] {
+            vm.registerGeoDMGeohash("u4pru", for: peer)
+            vm.registerNostrKeyMapping(recipient.publicKeyHex, for: peer)
+            vm.sendGeohashDM("queued", to: peer)
+        }
+        #expect(sentGeoRecipients.withLock { $0 }.isEmpty)
+
+        // Expire the message in `expiredPeer`'s thread via disappearing timer pruning
+        // (`pruneAllExpiredPrivateMessages` uses a future reference date to force expiry
+        // while `survivingPeer` remains `.off`).
+        vm.setDisappearingTimer(.hours24, for: expiredPeer)
+        vm.pruneAllExpiredPrivateMessages(now: Date().addingTimeInterval(25 * 3600))
+        #expect(vm.privateMessages(for: expiredPeer).isEmpty)
+
+        allowNostr.withLock { $0 = true }
+        vm.privateConversationCoordinator.flushPendingGeohashDMs()
+        let flushed = await TestHelpers.waitUntil(
+            { sentGeoRecipients.withLock { $0.count } == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(flushed)
+        #expect(sentGeoRecipients.withLock { $0 } == [survivingRecipient.publicKeyHex])
+    }
+
+    @Test("clearPersistedPrivateHistory wipes local BLE images, voice notes, receipts, and decoded cache without arming panic recovery")
+    func clearPersistedPrivateHistoryWipesLocalBLEMediaAndReceipts() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let mediaRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cvm-ble-media-wipe-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: mediaRoot) }
+
+            let fileStore = BLEIncomingFileStore(
+                baseDirectory: mediaRoot,
+                persistenceEnabledProvider: { true }
+            )
+            let (vm, _, url, defaults, suiteName) = makeViewModel()
+            defer {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            try LocalBLEMediaTestScope.$storeOverride.withValue(fileStore) {
+                let incomingImage = try #require(fileStore.save(
+                    data: TestImageFixtures.makeJPEG(width: 4, height: 4),
+                    preferredName: "ble_in.jpg",
+                    subdirectory: "images/incoming",
+                    fallbackExtension: "jpg",
+                    defaultPrefix: "img"
+                ))
+                let incomingVoice = try #require(fileStore.save(
+                    data: Data([0x01, 0x02, 0x03]),
+                    preferredName: "voice_in.m4a",
+                    subdirectory: "voicenotes/incoming",
+                    fallbackExtension: "m4a",
+                    defaultPrefix: "voice"
+                ))
+                let outgoingDir = try BLEIncomingFileStore.createMediaDirectoryTree(
+                    in: mediaRoot,
+                    subdirectory: "images/outgoing"
+                )
+                let outgoingImage = outgoingDir.appendingPathComponent("ble_out.jpg")
+                try TestImageFixtures.makeJPEG(width: 2, height: 2).write(to: outgoingImage, options: .atomic)
+                let outgoingVoiceDir = try BLEIncomingFileStore.createMediaDirectoryTree(
+                    in: mediaRoot,
+                    subdirectory: "voicenotes/outgoing"
+                )
+                let outgoingVoice = outgoingVoiceDir.appendingPathComponent("voice_out.m4a")
+                try Data([0x04, 0x05]).write(to: outgoingVoice, options: .atomic)
+
+                defer { ImageDownsampler.purge(url: incomingImage) }
+
+                let messageID = "media-00112233445566778899aabbccddeeff"
+                #expect(fileStore.commitPrivateMediaFile(messageID: messageID, storedURL: incomingImage))
+                #expect(
+                    ImageDownsampler.loadDownsampledImage(
+                        from: incomingImage,
+                        maxPixelSize: ImageDownsampler.inlineMaxPixelSize
+                    ) != nil
+                )
+                let ledgerURL = mediaRoot
+                    .appendingPathComponent("files", isDirectory: true)
+                    .appendingPathComponent(BLEPrivateMediaReceiptStore.ledgerFileName)
+                #expect(FileManager.default.fileExists(atPath: ledgerURL.path))
+
+                vm.clearPersistedPrivateHistory()
+
+                for removedURL in [incomingImage, incomingVoice, outgoingImage, outgoingVoice, ledgerURL] {
+                    #expect(!FileManager.default.fileExists(atPath: removedURL.path))
+                }
+                #expect(fileStore.privateMediaReceiptState(messageID: messageID) == .absent)
+                #expect(
+                    ImageDownsampler.cachedImage(
+                        for: incomingImage,
+                        maxPixelSize: ImageDownsampler.inlineMaxPixelSize
+                    ) == nil
+                )
+                #expect(try !fileStore.isPanicRecoveryPending())
+            }
+        }
+    }
+
+    @Test("clearPersistedPrivateHistory joins in-flight outgoing image prep and stops active live voice bursts")
+    func clearPersistedPrivateHistoryFencesImagePrepAndLiveVoice() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let mediaRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cvm-fence-media-\(UUID().uuidString)", isDirectory: true)
+            let sourceURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cvm-source-\(UUID().uuidString).jpg")
+            defer {
+                try? FileManager.default.removeItem(at: mediaRoot)
+                try? FileManager.default.removeItem(at: sourceURL)
+            }
+            try TestImageFixtures.makeJPEG(width: 4, height: 4).write(to: sourceURL, options: .atomic)
+
+            let fileStore = BLEIncomingFileStore(
+                baseDirectory: mediaRoot,
+                persistenceEnabledProvider: { true }
+            )
+            let (vm, _, url, defaults, suiteName) = makeViewModel()
+            defer {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            final class PrepGate: @unchecked Sendable {
+                private let lock = NSLock()
+                let started = DispatchSemaphore(value: 0)
+                let release = DispatchSemaphore(value: 0)
+                var finished = false
+                let outputURL: URL
+
+                init(outputURL: URL) {
+                    self.outputURL = outputURL
+                }
+
+                var hasFinished: Bool {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    return finished
+                }
+
+                func run() throws -> ChatPreparedImage {
+                    started.signal()
+                    release.wait()
+                    let dir = outputURL.deletingLastPathComponent()
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    let data = TestImageFixtures.makeJPEG(width: 2, height: 2)
+                    try data.write(to: outputURL, options: .atomic)
+                    lock.lock()
+                    finished = true
+                    lock.unlock()
+                    let packet = BitchatFilePacket(
+                        fileName: outputURL.lastPathComponent,
+                        fileSize: UInt64(data.count),
+                        mimeType: "image/jpeg",
+                        content: data
+                    )
+                    return ChatPreparedImage(outputURL: outputURL, packet: packet)
+                }
+            }
+
+            let outgoingDir = try BLEIncomingFileStore.createMediaDirectoryTree(
+                in: mediaRoot,
+                subdirectory: "images/outgoing"
+            )
+            let preparedOutputURL = outgoingDir.appendingPathComponent("image_inflight.jpg")
+            let gate = PrepGate(outputURL: preparedOutputURL)
+
+            vm.mediaTransferCoordinator = ChatMediaTransferCoordinator(
+                context: vm,
+                prepareImagePacket: { _ in try gate.run() }
+            )
+            let voiceCoordinator = ChatLiveVoiceCoordinator(
+                context: vm,
+                fileStore: fileStore,
+                sweepsOnInit: false,
+                asyncStartupSweep: false
+            )
+            voiceCoordinator.liveVoiceEnabled = { true }
+            vm.liveVoiceCoordinator = voiceCoordinator
+
+            try await LocalBLEMediaTestScope.$storeOverride.withValue(fileStore) {
+                let burstID = Data(repeating: 0x33, count: VoiceBurstPacket.burstIDSize)
+                let peer = PeerID(str: "1122334455667788")
+                let startPacket = try #require(VoiceBurstPacket(burstID: burstID, seq: 0, kind: .start(codec: .aacLC16kMono)))
+                let dataPacket = try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .frames([Data(repeating: 0xAA, count: 16)])))
+                voiceCoordinator.handleVoiceFramePayload(from: peer, payload: startPacket.encode(), timestamp: Date())
+                voiceCoordinator.handleVoiceFramePayload(from: peer, payload: dataPacket.encode(), timestamp: Date())
+
+                let incomingVoiceDir = try fileStore.incomingDirectory(subdirectory: "voicenotes/incoming")
+                #expect(await TestHelpers.waitUntil({
+                    let files = (try? FileManager.default.contentsOfDirectory(
+                        at: incomingVoiceDir,
+                        includingPropertiesForKeys: nil,
+                        options: [.skipsHiddenFiles]
+                    )) ?? []
+                    return files.contains { $0.lastPathComponent.hasPrefix(BLEIncomingFileStore.liveCapturePrefix) }
+                }))
+
+                vm.mediaTransferCoordinator.sendImage(from: sourceURL)
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        gate.started.wait()
+                        continuation.resume()
+                    }
+                }
+                Thread.detachNewThread {
+                    Thread.sleep(forTimeInterval: 0.02)
+                    gate.release.signal()
+                }
+
+                vm.clearPersistedPrivateHistory()
+
+                #expect(gate.hasFinished)
+                #expect(!FileManager.default.fileExists(atPath: preparedOutputURL.path))
+                let remainingLiveFiles = (try? FileManager.default.contentsOfDirectory(
+                    at: incomingVoiceDir,
+                    includingPropertiesForKeys: nil,
+                    options: [.skipsHiddenFiles]
+                )) ?? []
+                #expect(remainingLiveFiles.isEmpty)
+                #expect(vm.activePublicVoiceTalker == nil)
+                #expect(vm.privateMessages(for: peer).isEmpty)
+
+                await Task.yield()
+                #expect(!vm.messages.contains { $0.content.contains("image_inflight.jpg") })
+                #expect(!FileManager.default.fileExists(atPath: preparedOutputURL.path))
+            }
+        }
+    }
+
+    @Test("EncryptedHistoryStore.clearPersistedHistory crypto-shreds the Keychain key and rotates cleanly when Everyday Mode resumes")
+    func encryptedHistoryStoreClearPersistedHistoryCryptoShredsAndRotatesKey() throws {
+        let keychain = MockKeychain()
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ehs-crypto-shred-\(UUID().uuidString)", isDirectory: true)
+        let fileURL = dir.appendingPathComponent("private-chats.sealed")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        let peer = PeerID(str: "0102030405060708")
+        let conversations = ConversationStore()
+        _ = conversations.append(
+            BitchatMessage(
+                id: "shred-1",
+                sender: "Alice",
+                content: "stealth-shredded secret",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peer
+            ),
+            to: .directPeer(peer)
+        )
+        store.setTimer(.hours24, for: peer)
+        store.save(from: conversations, nostrKeyMapping: [:], synchronous: true)
+
+        let originalKeyData = try #require(keychain.getIdentityKey(forKey: "privateHistoryEncryptionKey"))
+        let backupSealedBytes = try Data(contentsOf: fileURL)
+
+        // Transition to Stealth Mode: deletes sealed file AND crypto-shreds Keychain key
+        // while preserving in-memory timer configuration.
+        store.clearPersistedHistory()
+
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+        #expect(keychain.getIdentityKey(forKey: "privateHistoryEncryptionKey") == nil)
+        #expect(store.timer(for: peer) == .hours24)
+
+        // Even if the old sealed file is restored from disk snapshots, it cannot be decrypted.
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try backupSealedBytes.write(to: fileURL, options: .atomic)
+        #expect(store.load() == nil)
+        #expect(store.isLoadUnavailable)
+
+        // Clearing resets availability; resuming Everyday Mode mints a brand-new 256-bit key.
+        store.clearPersistedHistory()
+        #expect(!store.isLoadUnavailable)
+        let resumedConversations = ConversationStore()
+        _ = resumedConversations.append(
+            BitchatMessage(
+                id: "resumed-1",
+                sender: "Alice",
+                content: "fresh key after stealth",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peer
+            ),
+            to: .directPeer(peer)
+        )
+        store.save(from: resumedConversations, nostrKeyMapping: [:], synchronous: true)
+
+        let rotatedKeyData = try #require(keychain.getIdentityKey(forKey: "privateHistoryEncryptionKey"))
+        #expect(rotatedKeyData.count == 32)
+        #expect(rotatedKeyData != originalKeyData)
+
+        let reloaded = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        let snapshot = try #require(reloaded.load())
+        #expect(snapshot.messagesByPeerID[peer.id]?.map(\.content) == ["fresh key after stealth"])
+    }
+
+    @Test("EncryptedHistoryStore binds explicit domain AAD on seal, migrates legacy empty-AAD files, and rejects wrong AAD")
+    func encryptedHistoryStoreExplicitAADAndLegacyFallback() async throws {
+        let keychain = MockKeychain()
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ehs-aad-\(UUID().uuidString)", isDirectory: true)
+        let fileURL = dir.appendingPathComponent("private-chats.sealed")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let peer = PeerID(str: "aabbccddeeff0011")
+        let message = BitchatMessage(
+            id: "aad-1",
+            sender: "Alice",
+            content: "domain-separated history",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            senderPeerID: peer
+        )
+        let conversations = ConversationStore()
+        _ = conversations.append(message, to: .directPeer(peer))
+
+        // 1. Current store seals with explicit domain-separated AAD (`bitchat.private-history.v1`).
+        let writer = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        writer.save(from: conversations, nostrKeyMapping: [:], synchronous: true)
+
+        let keyData = try #require(keychain.getIdentityKey(forKey: "privateHistoryEncryptionKey"))
+        let key = SymmetricKey(data: keyData)
+        let sealedBytes = try Data(contentsOf: fileURL)
+        let sealedBox = try ChaChaPoly.SealedBox(combined: sealedBytes)
+
+        // Opening without AAD must fail, proving explicit AAD is authenticated.
+        #expect(throws: Error.self) {
+            _ = try ChaChaPoly.open(sealedBox, using: key)
+        }
+        // Opening with the explicit domain AAD succeeds.
+        let openedWithAAD = try ChaChaPoly.open(
+            sealedBox,
+            using: key,
+            authenticating: Data("bitchat.private-history.v1".utf8)
+        )
+        let decodedDirect = try JSONDecoder().decode(EncryptedHistoryStore.Snapshot.self, from: openedWithAAD)
+        #expect(decodedDirect.messagesByPeerID[peer.id]?.map(\.id) == ["aad-1"])
+
+        // 2. Legacy file sealed WITHOUT AAD loads seamlessly via both sync `load()` and `loadAsync`.
+        let legacySnapshot = EncryptedHistoryStore.Snapshot(
+            messagesByPeerID: [peer.id: [message]]
+        )
+        let legacyPlaintext = try JSONEncoder().encode(legacySnapshot)
+        let legacySealed = try ChaChaPoly.seal(legacyPlaintext, using: key)
+        try legacySealed.combined.write(to: fileURL, options: .atomic)
+
+        let syncLegacyReader = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        let syncLoaded = try #require(syncLegacyReader.load())
+        #expect(syncLoaded.messagesByPeerID[peer.id]?.map(\.content) == ["domain-separated history"])
+
+        let asyncLegacyReader = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        let asyncLoaded: EncryptedHistoryStore.Snapshot? = await withCheckedContinuation { continuation in
+            asyncLegacyReader.loadAsync { snapshot in
+                continuation.resume(returning: snapshot)
+            }
+        }
+        #expect(asyncLoaded?.messagesByPeerID[peer.id]?.map(\.content) == ["domain-separated history"])
+
+        // 3. Ciphertext sealed with a mismatched foreign AAD fails closed and sets `isLoadUnavailable`.
+        let wrongAADSealed = try ChaChaPoly.seal(
+            legacyPlaintext,
+            using: key,
+            authenticating: Data("bitchat.other-store.v1".utf8)
+        )
+        try wrongAADSealed.combined.write(to: fileURL, options: .atomic)
+
+        let wrongAADReader = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        #expect(wrongAADReader.load() == nil)
+        #expect(wrongAADReader.isLoadUnavailable)
+    }
+
+    @Test("EncryptedHistoryStore preserves corrupted ciphertext and corrupted JSON files without overwriting on subsequent save")
+    func encryptedHistoryStoreCorruptFileProtectionPreservesDiskBytes() async throws {
+        let keychain = MockKeychain()
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ehs-corrupt-protect-\(UUID().uuidString)", isDirectory: true)
+        let fileURL = dir.appendingPathComponent("private-chats.sealed")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Seed a valid encryption key in Keychain.
+        let key = SymmetricKey(size: .bits256)
+        let rawKey = key.withUnsafeBytes { Data($0) }
+        #expect(keychain.saveIdentityKey(rawKey, forKey: "privateHistoryEncryptionKey"))
+
+        let peer = PeerID(str: "1122334455667788")
+        let liveConversations = ConversationStore()
+        _ = liveConversations.append(
+            BitchatMessage(
+                id: "live-after-corrupt",
+                sender: "Bob",
+                content: "must not clobber corrupt disk file",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peer
+            ),
+            to: .directPeer(peer)
+        )
+
+        // 1. Corrupt ciphertext bytes (fails ChaChaPoly open) -> both sync and async mark unavailable and refuse overwrite.
+        let corruptCiphertext = Data("corrupted-ciphertext-bytes-\(UUID().uuidString)".utf8)
+        try corruptCiphertext.write(to: fileURL, options: .atomic)
+
+        let syncStore = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        #expect(syncStore.load() == nil)
+        #expect(syncStore.isLoadUnavailable)
+        syncStore.save(from: liveConversations, nostrKeyMapping: [:], synchronous: true)
+        #expect(try Data(contentsOf: fileURL) == corruptCiphertext)
+
+        // 2. Valid ChaChaPoly envelope wrapping corrupt JSON (fails JSONDecoder) -> async load marks unavailable and refuses overwrite.
+        let corruptJSONSealed = try ChaChaPoly.seal(
+            Data("{not-valid-json".utf8),
+            using: key,
+            authenticating: Data("bitchat.private-history.v1".utf8)
+        ).combined
+        try corruptJSONSealed.write(to: fileURL, options: .atomic)
+
+        let asyncStore = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        let (snapshot, shouldPrune): (EncryptedHistoryStore.Snapshot?, Bool) = await withCheckedContinuation { continuation in
+            asyncStore.loadAsyncWithOutcome { snap, prune in
+                continuation.resume(returning: (snap, prune))
+            }
+        }
+        #expect(snapshot == nil)
+        #expect(!shouldPrune)
+        #expect(asyncStore.isLoadUnavailable)
+
+        asyncStore.save(from: liveConversations, nostrKeyMapping: [:], synchronous: true)
+        #expect(try Data(contentsOf: fileURL) == corruptJSONSealed)
     }
 }
 
