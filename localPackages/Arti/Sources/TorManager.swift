@@ -19,9 +19,9 @@ private func arti_start(_ dataDir: UnsafePointer<CChar>, _ socksPort: UInt16) ->
 
 @_silgen_name("arti_start_authenticated")
 private func arti_start_authenticated(
-    _ dataDir: UnsafePointer<CChar>,
-    _ socksPort: UInt16,
-    _ authSecret: UnsafePointer<CChar>
+    _: UnsafePointer<CChar>,
+    _: UInt16,
+    _: UnsafePointer<CChar>
 ) -> Int32
 
 @_silgen_name("arti_stop")
@@ -132,8 +132,6 @@ public final class TorManager: ObservableObject {
     // SOCKS endpoint where Arti listens
     let socksHost: String = TorProxyDefaults.host
     private(set) var socksPort: Int = TorProxyDefaults.port
-    /// Live loopback SOCKS5 port currently bound by Arti.
-    public var currentSocksPort: Int { socksPort }
     /// Per-run 128-bit hex SOCKS5 authentication secret shared with Arti.
     private(set) var socksAuthSecret: String?
 
@@ -619,7 +617,7 @@ public final class TorManager: ObservableObject {
                     self.socksPort = Int(readyPort)
                     self.runtime.configureURLSession(readyPort, self.socksAuthSecret)
                     self.socksReady = true
-                    SecureLogger.info("TorManager: SOCKS ready at \(self.socksHost):\(readyPort)", category: .tor)
+                    SecureLogger.info("TorManager: SOCKS ready at \(self.socksHost):\(self.socksPort)", category: .tor)
                 } else {
                     self.socksReady = false
                     SecureLogger.error("TorManager: SOCKS not reachable (timeout or early exit)", category: .tor)

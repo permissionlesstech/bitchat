@@ -168,8 +168,8 @@ public final class TorURLSession: @unchecked Sendable {
     public static let shared = TorURLSession()
 
     private let socksHost: String
-    private var socksPort: UInt16
-    private var socksAuthSecret: String?
+    private(set) var socksPort: UInt16
+    private(set) var socksAuthSecret: String?
     private let maxCachedGeoSessions: Int
 
     public convenience init() {
@@ -228,20 +228,6 @@ public final class TorURLSession: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return useTorProxy
-    }
-
-    /// Current loopback SOCKS5 port configured for Tor-routed sessions.
-    public var currentSocksPort: UInt16 {
-        lock.lock()
-        defer { lock.unlock() }
-        return socksPort
-    }
-
-    /// Whether a per-run SOCKS5 authentication secret is configured.
-    public var hasSocksAuthSecret: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return socksAuthSecret != nil
     }
 
     /// Updates the live Arti loopback SOCKS5 port and per-run authentication

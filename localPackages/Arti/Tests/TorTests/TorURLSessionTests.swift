@@ -614,15 +614,15 @@ struct TorURLSessionTests {
         let manager = TorURLSession(socksHost: "127.0.0.1", socksPort: 39050)
         defer { manager.rebuild() }
         manager.setProxyMode(useTor: true)
-        #expect(manager.currentSocksPort == 39050)
-        #expect(!manager.hasSocksAuthSecret)
+        #expect(manager.socksPort == 39050)
+        #expect(manager.socksAuthSecret == nil)
 
         let sessionBefore = manager.session(for: .nostrDM)
         let secret = "0123456789abcdef0123456789abcdef"
         manager.configureProxy(port: boundPort, authSecret: secret)
 
-        #expect(manager.currentSocksPort == boundPort)
-        #expect(manager.hasSocksAuthSecret)
+        #expect(manager.socksPort == boundPort)
+        #expect(manager.socksAuthSecret != nil)
         let sessionAfter = manager.session(for: .nostrDM)
         #expect(sessionAfter !== sessionBefore)
 
@@ -653,8 +653,8 @@ struct TorURLSessionTests {
 
         // Full rebuild preserves live bound port and auth secret while rotating the epoch.
         manager.rebuild()
-        #expect(manager.currentSocksPort == boundPort)
-        #expect(manager.hasSocksAuthSecret)
+        #expect(manager.socksPort == boundPort)
+        #expect(manager.socksAuthSecret != nil)
         let expectedEpoch2 = manager.currentEpochNonce
         #expect(expectedEpoch2 != expectedEpoch1)
         #expect(manager.currentPassword(for: .nostrDM) == "\(secret):\(expectedEpoch2)")
@@ -766,23 +766,23 @@ struct TorURLSessionTests {
         #expect(firstStart.port == 0)
         #expect(firstStart.secret.count == 32)
         #expect(firstStart.secret.allSatisfy { $0.isHexDigit })
-        #expect(manager.currentSocksPort == 54321)
+        #expect(manager.socksPort == 54321)
         #expect(manager.socksAuthSecret == firstStart.secret)
-        #expect(torSession.currentSocksPort == 54321)
+        #expect(torSession.socksPort == 54321)
         #expect(torSession.currentPassword(for: .nostrDM).hasPrefix("\(firstStart.secret):"))
 
         // Restart must generate a fresh auth secret and pick up the newly bound ephemeral port.
         manager.ensureRunningOnForeground(forceRestart: true)
         try #require(await waitUntilMainActor { state.snapshot().starts.count == 2 })
         state.finishBind(port: 54322)
-        try #require(await waitUntilMainActor { manager.isReady && manager.currentSocksPort == 54322 })
+        try #require(await waitUntilMainActor { manager.isReady && manager.socksPort == 54322 })
 
         let secondStart = try #require(state.snapshot().starts.last)
         #expect(secondStart.port == 0)
         #expect(secondStart.secret.count == 32)
         #expect(secondStart.secret != firstStart.secret)
         #expect(manager.socksAuthSecret == secondStart.secret)
-        #expect(torSession.currentSocksPort == 54322)
+        #expect(torSession.socksPort == 54322)
         #expect(torSession.currentPassword(for: .nostrDM).hasPrefix("\(secondStart.secret):"))
 
         manager.shutdownCompletely()
