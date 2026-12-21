@@ -13,6 +13,9 @@
 
 import BitFoundation
 import BitLogger
+#if os(macOS)
+import CryptoKit
+#endif
 import Foundation
 import ImageIO
 import Tor
@@ -28,6 +31,7 @@ enum BlossomMediaError: Error, LocalizedError, Equatable {
     case networkDisabled
     case invalidServerURL
     case invalidImage
+    case invalidAudio
     case payloadTooLarge
     case uploadFailed(Int)
     case downloadFailed(Int)
@@ -45,6 +49,8 @@ enum BlossomMediaError: Error, LocalizedError, Equatable {
             return "Invalid Blossom server URL"
         case .invalidImage:
             return "Could not process image"
+        case .invalidAudio:
+            return "Could not process audio"
         case .payloadTooLarge:
             return "Media exceeds size limit"
         case .uploadFailed(let status):
@@ -827,6 +833,115 @@ final class BlossomMediaService {
 
     private nonisolated static let ephemeralPlaintextCache = EphemeralDecryptedMediaCache()
 
+    #if os(macOS)
+    /// 6-byte header prepended to ChaChaPoly-sealed macOS media cache files so
+    /// encrypted cache entries are unambiguously distinguished from regular files.
+    nonisolated static let macOSCacheMagic = Data("BCBM1\0".utf8)
+    private nonisolated static let macOSCacheKeyName = "blossomMediaCacheKey"
+
+    enum EncryptedCacheReadResult {
+        case notEncryptedCache
+        case decrypted(Data)
+        case unreadable
+    }
+
+    /// Thread-safe Keychain-backed 256-bit ChaChaPoly key store encrypting
+    /// cached private Blossom media at rest on macOS. Keyed by cache scope so
+    /// isolated test directories never collide while production (`scope == ""`)
+    /// uses Keychain account `identity_blossomMediaCacheKey`.
+    private final class MacOSCacheKeyStore: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cachedKeysByScope: [String: SymmetricKey] = [:]
+
+        private static func keychainAccount(for scope: String) -> String {
+            guard !scope.isEmpty else { return macOSCacheKeyName }
+            return "\(macOSCacheKeyName).\(Data(scope.utf8).sha256Fingerprint().prefix(16))"
+        }
+
+        func resolveExistingKey(scope: String) -> SymmetricKey? {
+            lock.lock()
+            defer { lock.unlock() }
+            if let cached = cachedKeysByScope[scope] {
+                return cached
+            }
+            let account = Self.keychainAccount(for: scope)
+            guard case .success(let keyData) = KeychainManager.makeDefault().getIdentityKeyWithResult(forKey: account),
+                  keyData.count == 32 else {
+                return nil
+            }
+            let key = SymmetricKey(data: keyData)
+            cachedKeysByScope[scope] = key
+            return key
+        }
+
+        func resolveOrCreateKey(scope: String) -> SymmetricKey? {
+            lock.lock()
+            defer { lock.unlock() }
+            if let cached = cachedKeysByScope[scope] {
+                return cached
+            }
+            let account = Self.keychainAccount(for: scope)
+            let keychain = KeychainManager.makeDefault()
+            switch keychain.getIdentityKeyWithResult(forKey: account) {
+            case .success(let keyData) where keyData.count == 32:
+                let key = SymmetricKey(data: keyData)
+                cachedKeysByScope[scope] = key
+                return key
+            case .success, .itemNotFound:
+                let newKey = SymmetricKey(size: .bits256)
+                var raw = newKey.withUnsafeBytes { Data($0) }
+                defer {
+                    raw.withUnsafeMutableBytes { buf in
+                        if let base = buf.baseAddress, buf.count > 0 {
+                            _ = memset_s(base, buf.count, 0, buf.count)
+                        }
+                    }
+                    raw = Data()
+                }
+                guard keychain.saveIdentityKey(raw, forKey: account) else {
+                    SecureLogger.error("Failed to save macOS Blossom media cache key in keychain", category: .security)
+                    return nil
+                }
+                cachedKeysByScope[scope] = newKey
+                return newKey
+            case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+                SecureLogger.warning("macOS Blossom media cache key unavailable; refusing plaintext cache write", category: .security)
+                return nil
+            }
+        }
+
+        func wipe(scope: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            cachedKeysByScope.removeValue(forKey: scope)
+            let account = Self.keychainAccount(for: scope)
+            _ = KeychainManager.makeDefault().deleteIdentityKey(forKey: account)
+        }
+    }
+
+    private nonisolated static let macOSCacheKeyStore = MacOSCacheKeyStore()
+
+    private nonisolated static func macOSCacheAAD(for fileName: String) -> Data {
+        Data("bitchat.blossom-media-cache.v1|\(fileName.lowercased())".utf8)
+    }
+
+    private nonisolated static func cacheScopeForURL(_ url: URL) -> String {
+        let activeScope = cacheScopeKey()
+        if !activeScope.isEmpty {
+            return activeScope
+        }
+        if TestEnvironment.isRunningTests {
+            let parentPath = ImageDownsampler.canonicalFileURL(for: url.deletingLastPathComponent()).path
+            if let defaultDir = try? rawDefaultEncryptedMediaCacheDirectory(create: false),
+               parentPath == ImageDownsampler.canonicalFileURL(for: defaultDir).path {
+                return ""
+            }
+            return parentPath
+        }
+        return ""
+    }
+    #endif
+
     nonisolated static let decryptedCacheFilenamePrefix = "v2-"
 
     /// Derives a 64-character hex cache key binding ciphertext digest (`h`),
@@ -871,13 +986,7 @@ final class BlossomMediaService {
         #endif
     }
 
-    nonisolated private static func rawEncryptedMediaCacheDirectory(create: Bool) throws -> URL {
-        if TestEnvironment.isRunningTests, let override = BlossomMediaCacheTestScope.directoryOverride {
-            if create {
-                try FileManager.default.createDirectory(at: override, withIntermediateDirectories: true)
-            }
-            return override
-        }
+    nonisolated private static func rawDefaultEncryptedMediaCacheDirectory(create: Bool) throws -> URL {
         let base = try FileManager.default.url(
             for: .cachesDirectory,
             in: .userDomainMask,
@@ -892,6 +1001,16 @@ final class BlossomMediaService {
             #endif
         }
         return dir
+    }
+
+    nonisolated private static func rawEncryptedMediaCacheDirectory(create: Bool) throws -> URL {
+        if TestEnvironment.isRunningTests, let override = BlossomMediaCacheTestScope.directoryOverride {
+            if create {
+                try FileManager.default.createDirectory(at: override, withIntermediateDirectories: true)
+            }
+            return override
+        }
+        return try rawDefaultEncryptedMediaCacheDirectory(create: create)
     }
 
     nonisolated static func encryptedMediaCacheDirectory(create: Bool) throws -> URL {
@@ -1039,6 +1158,50 @@ final class BlossomMediaService {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
+    /// Reads plaintext bytes from a cached private Blossom media file, decrypting
+    /// the ChaChaPoly-sealed envelope at rest on macOS.
+    nonisolated static func readCachedDecryptedData(at url: URL) -> Data? {
+        guard let raw = try? Data(contentsOf: url) else { return nil }
+        #if os(macOS)
+        guard raw.starts(with: macOSCacheMagic) else { return nil }
+        let scope = cacheScopeForURL(url)
+        guard let key = macOSCacheKeyStore.resolveExistingKey(scope: scope) else { return nil }
+        let payload = raw.dropFirst(macOSCacheMagic.count)
+        do {
+            let box = try ChaChaPoly.SealedBox(combined: payload)
+            return try ChaChaPoly.open(
+                box,
+                using: key,
+                authenticating: macOSCacheAAD(for: url.lastPathComponent)
+            )
+        } catch {
+            return nil
+        }
+        #else
+        return raw
+        #endif
+    }
+
+    #if os(macOS)
+    /// Inspects a file URL for macOS ChaChaPoly-sealed Blossom cache entries so
+    /// `ImageDownsampler` and `ImagePreviewView` decrypt cached private media in
+    /// RAM while passing ordinary local files through untouched.
+    nonisolated static func encryptedCachePayload(at url: URL) -> EncryptedCacheReadResult {
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return .notEncryptedCache
+        }
+        defer { try? handle.close() }
+        guard let header = try? handle.read(upToCount: macOSCacheMagic.count),
+              header == macOSCacheMagic else {
+            return .notEncryptedCache
+        }
+        guard let plaintext = readCachedDecryptedData(at: url) else {
+            return .unreadable
+        }
+        return .decrypted(plaintext)
+    }
+    #endif
+
     /// A claim on the decrypted-media cache for media the user is sending.
     /// Take it before the upload starts, and release it when the send ends.
     /// A wipe or RAM-only clear that runs during the upload drops the claim,
@@ -1092,7 +1255,19 @@ final class BlossomMediaService {
             #if os(iOS)
             try plaintext.write(to: target, options: [.atomic, .completeFileProtection])
             #else
-            try plaintext.write(to: target, options: [.atomic])
+            let scope = cacheScopeKey()
+            guard let key = macOSCacheKeyStore.resolveOrCreateKey(scope: scope) else {
+                return nil
+            }
+            let sealed = try ChaChaPoly.seal(
+                plaintext,
+                using: key,
+                authenticating: macOSCacheAAD(for: target.lastPathComponent)
+            )
+            var envelope = Data(capacity: macOSCacheMagic.count + sealed.combined.count)
+            envelope.append(macOSCacheMagic)
+            envelope.append(sealed.combined)
+            try envelope.write(to: target, options: [.atomic])
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
             #endif
             enforceEncryptedMediaCacheCap(in: dir, preserving: target)
@@ -1188,6 +1363,9 @@ final class BlossomMediaService {
         cacheState.performWipe(scope: scope) {
             ephemeralPlaintextCache.reset()
             legacySweepState.reset(scope: scope)
+            #if os(macOS)
+            macOSCacheKeyStore.wipe(scope: scope)
+            #endif
             guard let dir = try? rawEncryptedMediaCacheDirectory(create: false) else { return }
             let urls = (try? FileManager.default.contentsOfDirectory(
                 at: dir,
@@ -1352,7 +1530,7 @@ final class BlossomMediaService {
         if effectiveAllowDiskCache,
            let cached = Self.cachedDecryptedFileURL(for: descriptor) {
             let cachedData = await Task.detached(priority: .userInitiated) {
-                try? Data(contentsOf: cached)
+                BlossomMediaService.readCachedDecryptedData(at: cached)
             }.value
             guard isDownloadValid(panicGen: generation, token: downloadToken) else {
                 throw CancellationError()
@@ -1418,18 +1596,38 @@ final class BlossomMediaService {
         }
 
         if descriptor.isImage {
+            let mimeType = descriptor.m
             let validImage = await Task.detached(priority: .userInitiated) {
-                let options = [kCGImageSourceShouldCache: false] as CFDictionary
-                guard let source = CGImageSourceCreateWithData(plaintext as CFData, options) else {
+                guard let mime = MimeType(mimeType),
+                      mime.category == .image,
+                      mime.isAllowed,
+                      mime.matches(data: plaintext) else {
                     return false
                 }
-                return ImageContainerValidator.validateDimensions(of: source) == nil
+                return ImageContainerValidator.validate(data: plaintext, mime: mime) == nil
             }.value
             guard isDownloadValid(panicGen: generation, token: downloadToken) else {
                 throw CancellationError()
             }
             guard validImage else {
                 throw BlossomMediaError.invalidImage
+            }
+        } else if descriptor.isAudio {
+            let mimeType = descriptor.m
+            let validAudio = await Task.detached(priority: .userInitiated) {
+                guard let mime = MimeType(mimeType),
+                      mime.category == .audio,
+                      mime.isAllowed,
+                      mime.matches(data: plaintext) else {
+                    return false
+                }
+                return AudioContainerValidator.validate(data: plaintext, mime: mime) == nil
+            }.value
+            guard isDownloadValid(panicGen: generation, token: downloadToken) else {
+                throw CancellationError()
+            }
+            guard validAudio else {
+                throw BlossomMediaError.invalidAudio
             }
         }
 

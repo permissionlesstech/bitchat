@@ -64,7 +64,7 @@ struct BlossomEncryptedMediaServiceTests {
             defer { defaults.removePersistentDomain(forName: suiteName) }
 
             let sender = try NostrIdentity.generate()
-            let plaintext = Data("secret-voice-note-\(UUID().uuidString)".utf8)
+            let plaintext = try TestAudioFixtures.makeM4A()
             let uploadedCiphertext = Box<Data?>(nil)
             let requestCount = Box<Int>(0)
 
@@ -110,7 +110,14 @@ struct BlossomEncryptedMediaServiceTests {
             // First download hits network, verifies hashes, decrypts, and caches locally.
             try await SharedStateTestGate.shared.withSharedAccess {
                 let localURL = try await service.downloadAndDecryptBlob(descriptor)
+                #if os(macOS)
+                let rawOnDisk = try Data(contentsOf: localURL)
+                #expect(rawOnDisk.starts(with: BlossomMediaService.macOSCacheMagic))
+                #expect(rawOnDisk != plaintext)
+                #expect(BlossomMediaService.readCachedDecryptedData(at: localURL) == plaintext)
+                #else
                 #expect(try Data(contentsOf: localURL) == plaintext)
+                #endif
                 #expect(requestCount.withLock { $0 } == 2)
 
                 // Second download hits disk cache without a network request.
@@ -246,7 +253,14 @@ struct BlossomEncryptedMediaServiceTests {
             let pngURL = try await SharedStateTestGate.shared.withSharedAccess {
                 try await okService.downloadAndDecryptBlob(pngDesc)
             }
+            #if os(macOS)
+            let rawPNGOnDisk = try Data(contentsOf: pngURL)
+            #expect(rawPNGOnDisk.starts(with: BlossomMediaService.macOSCacheMagic))
+            #expect(rawPNGOnDisk != png)
+            #expect(BlossomMediaService.readCachedDecryptedData(at: pngURL) == png)
+            #else
             #expect(try Data(contentsOf: pngURL) == png)
+            #endif
 
             // 2. Non-image bytes disguised as image/png -> .invalidImage.
             let bogus = Data("not-actually-a-png-\(UUID().uuidString)".utf8)
@@ -1089,7 +1103,7 @@ struct BlossomEncryptedMediaServiceTests {
 
                 let sender = try NostrIdentity.generate()
                 let pngData = makeMinimalValidPNG()
-                let dmPlaintext = Data("isolated-dm-media-\(UUID().uuidString)".utf8)
+                let dmPlaintext = try TestAudioFixtures.makeM4A()
                 let recordedContexts = Box<[TorURLSession.IsolationContext]>([])
                 let uploadedPublicBlob = Box<Data?>(nil)
                 let uploadedEncryptedBlob = Box<Data?>(nil)
@@ -1146,7 +1160,11 @@ struct BlossomEncryptedMediaServiceTests {
 
                 BlossomMediaService.clearEncryptedRemoteMediaCache()
                 let blobURL = try await service.downloadAndDecryptBlob(descriptor)
+                #if os(macOS)
+                #expect(BlossomMediaService.readCachedDecryptedData(at: blobURL) == dmPlaintext)
+                #else
                 #expect(try Data(contentsOf: blobURL) == dmPlaintext)
+                #endif
 
                 let expectedContexts: [TorURLSession.IsolationContext] = [
                     .blossomPublicUpload,
@@ -1291,6 +1309,218 @@ struct BlossomEncryptedMediaServiceTests {
             }
         }
     }
+
+    @Test("downloadAndDecryptData enforces strict image UTI matching and audio container validation")
+    func downloadAndDecryptDataEnforcesStrictImageAndAudioContainerValidation() async throws {
+        let isolatedCache = FileManager.default.temporaryDirectory
+            .appendingPathComponent("blossom-strict-containers-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: isolatedCache) }
+
+        try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+            let (defaults, suiteName) = try makeIsolatedDefaults()
+            defer {
+                defaults.removePersistentDomain(forName: suiteName)
+                BlossomMediaService.clearEncryptedRemoteMediaCache()
+            }
+
+            @MainActor
+            func makeDownloadService(ciphertext: Data) -> BlossomMediaService {
+                BlossomMediaService(
+                    defaults: defaults,
+                    dependencies: BlossomMediaDependencies(
+                        awaitTorReady: { true },
+                        isNetworkActivationAllowed: { true },
+                        performRequest: { _, _ in (ciphertext, 200) },
+                        now: { Date() }
+                    )
+                )
+            }
+
+            // 1. Valid JPEG disguised as `image/png` (UTI mismatch) -> rejected with `.invalidImage`.
+            let jpegBytes = TestImageFixtures.makeJPEG(width: 4, height: 4)
+            let sealedSpoofedPNG = try EncryptedRemoteMedia.seal(plaintext: jpegBytes)
+            let spoofedPNGDesc = EncryptedRemoteMediaDescriptor(
+                v: 1,
+                u: "https://cdn.example.com/\(sealedSpoofedPNG.cipherSha256Hex).bin",
+                k: Base64URLCoding.encode(sealedSpoofedPNG.keyData),
+                h: sealedSpoofedPNG.cipherSha256Hex,
+                p: sealedSpoofedPNG.plainSha256Hex,
+                m: "image/png",
+                n: "spoofed.png",
+                s: jpegBytes.count
+            )
+            await #expect(throws: BlossomMediaError.invalidImage) {
+                _ = try await makeDownloadService(ciphertext: sealedSpoofedPNG.ciphertext)
+                    .downloadAndDecryptData(spoofedPNGDesc, allowDiskCache: false)
+            }
+
+            // 2. Unsupported image MIME (`image/tiff`) -> rejected with `.invalidImage`.
+            let tiffHeader = Data([0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00])
+            let sealedTIFF = try EncryptedRemoteMedia.seal(plaintext: tiffHeader)
+            let tiffDesc = EncryptedRemoteMediaDescriptor(
+                v: 1,
+                u: "https://cdn.example.com/\(sealedTIFF.cipherSha256Hex).bin",
+                k: Base64URLCoding.encode(sealedTIFF.keyData),
+                h: sealedTIFF.cipherSha256Hex,
+                p: sealedTIFF.plainSha256Hex,
+                m: "image/tiff",
+                n: "bad.tiff",
+                s: tiffHeader.count
+            )
+            await #expect(throws: BlossomMediaError.invalidImage) {
+                _ = try await makeDownloadService(ciphertext: sealedTIFF.ciphertext)
+                    .downloadAndDecryptData(tiffDesc, allowDiskCache: false)
+            }
+
+            // 3. Plain text / non-audio bytes disguised as `audio/mp4` -> rejected with `.invalidAudio`.
+            let bogusAudio = Data("not-an-m4a-voice-note-\(UUID().uuidString)".utf8)
+            let sealedBogusAudio = try EncryptedRemoteMedia.seal(plaintext: bogusAudio)
+            let bogusAudioDesc = EncryptedRemoteMediaDescriptor(
+                v: 1,
+                u: "https://cdn.example.com/\(sealedBogusAudio.cipherSha256Hex).bin",
+                k: Base64URLCoding.encode(sealedBogusAudio.keyData),
+                h: sealedBogusAudio.cipherSha256Hex,
+                p: sealedBogusAudio.plainSha256Hex,
+                m: "audio/mp4",
+                n: "fake.m4a",
+                s: bogusAudio.count
+            )
+            await #expect(throws: BlossomMediaError.invalidAudio) {
+                _ = try await makeDownloadService(ciphertext: sealedBogusAudio.ciphertext)
+                    .downloadAndDecryptData(bogusAudioDesc, allowDiskCache: false)
+            }
+
+            // 4. Oversized-duration WAV (> 600s cap) -> rejected with `.invalidAudio`.
+            let oversizedWAV = TestAudioFixtures.makeWAV(sampleRate: 10, sampleCount: 7_000)
+            let sealedOversizedWAV = try EncryptedRemoteMedia.seal(plaintext: oversizedWAV)
+            let oversizedWAVDesc = EncryptedRemoteMediaDescriptor(
+                v: 1,
+                u: "https://cdn.example.com/\(sealedOversizedWAV.cipherSha256Hex).bin",
+                k: Base64URLCoding.encode(sealedOversizedWAV.keyData),
+                h: sealedOversizedWAV.cipherSha256Hex,
+                p: sealedOversizedWAV.plainSha256Hex,
+                m: "audio/wav",
+                n: "giant.wav",
+                s: oversizedWAV.count
+            )
+            await #expect(throws: BlossomMediaError.invalidAudio) {
+                _ = try await makeDownloadService(ciphertext: sealedOversizedWAV.ciphertext)
+                    .downloadAndDecryptData(oversizedWAVDesc, allowDiskCache: false)
+            }
+
+            // 5. Valid WAV container with matching `audio/wav` MIME succeeds.
+            let validWAV = TestAudioFixtures.makeWAV()
+            let sealedValidWAV = try EncryptedRemoteMedia.seal(plaintext: validWAV)
+            let validWAVDesc = EncryptedRemoteMediaDescriptor(
+                v: 1,
+                u: "https://cdn.example.com/\(sealedValidWAV.cipherSha256Hex).bin",
+                k: Base64URLCoding.encode(sealedValidWAV.keyData),
+                h: sealedValidWAV.cipherSha256Hex,
+                p: sealedValidWAV.plainSha256Hex,
+                m: "audio/wav",
+                n: "ok.wav",
+                s: validWAV.count
+            )
+            let (downloadedWAV, _) = try await makeDownloadService(ciphertext: sealedValidWAV.ciphertext)
+                .downloadAndDecryptData(validWAVDesc, allowDiskCache: false)
+            #expect(downloadedWAV == validWAV)
+        }
+    }
+
+    #if os(macOS)
+    @Test("macOS private Blossom cache encrypts files at rest with ChaChaPoly, decrypts for downsampling, and crypto-shreds on panic wipe")
+    func macOSEncryptedPrivateCacheRoundTripAndPanicWipe() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let isolatedCache = FileManager.default.temporaryDirectory
+                .appendingPathComponent("blossom-macos-enc-cache-\(UUID().uuidString)", isDirectory: true)
+            let backupDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("blossom-macos-enc-backup-\(UUID().uuidString)", isDirectory: true)
+            defer {
+                try? FileManager.default.removeItem(at: isolatedCache)
+                try? FileManager.default.removeItem(at: backupDir)
+            }
+
+            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+                let (defaults, suiteName) = try makeIsolatedDefaults()
+                PrivacyModeSettings.setMode(.everyday, in: defaults)
+                PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
+                defer {
+                    defaults.removePersistentDomain(forName: suiteName)
+                    BlossomMediaService.clearEncryptedRemoteMediaCache()
+                }
+
+                let markerSecret = Data("TOP-SECRET-JPEG-COMMENT-PAYLOAD".utf8)
+                let jpegBytes = TestImageFixtures.makeJPEG(width: 8, height: 8, comment: markerSecret)
+                let sealed = try EncryptedRemoteMedia.seal(plaintext: jpegBytes)
+                let descriptor = EncryptedRemoteMediaDescriptor(
+                    v: 1,
+                    u: "https://cdn.example.com/\(sealed.cipherSha256Hex).bin",
+                    k: Base64URLCoding.encode(sealed.keyData),
+                    h: sealed.cipherSha256Hex,
+                    p: sealed.plainSha256Hex,
+                    m: "image/jpeg",
+                    n: "secret.jpg",
+                    s: jpegBytes.count
+                )
+
+                let networkHits = Box<Int>(0)
+                let service = BlossomMediaService(
+                    defaults: defaults,
+                    dependencies: BlossomMediaDependencies(
+                        awaitTorReady: { true },
+                        isNetworkActivationAllowed: { true },
+                        performRequest: { _, _ in
+                            networkHits.withLock { $0 += 1 }
+                            return (sealed.ciphertext, 200)
+                        },
+                        now: { Date() }
+                    )
+                )
+
+                let (firstPlaintext, cachedURLOpt) = try await service.downloadAndDecryptData(descriptor, allowDiskCache: true)
+                let cachedURL = try #require(cachedURLOpt)
+                #expect(firstPlaintext == jpegBytes)
+                #expect(networkHits.withLock { $0 } == 1)
+
+                // On-disk bytes must be ChaChaPoly-sealed with magic header, 0o600 permissions, and zero plaintext leakage.
+                let rawOnDisk = try Data(contentsOf: cachedURL)
+                #expect(rawOnDisk.starts(with: BlossomMediaService.macOSCacheMagic))
+                #expect(rawOnDisk != jpegBytes)
+                #expect(rawOnDisk.range(of: markerSecret) == nil)
+                let attrs = try FileManager.default.attributesOfItem(atPath: cachedURL.path)
+                #expect((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+
+                // Disk cache hit decrypts transparently without network I/O.
+                let (cachedPlaintext, secondURL) = try await service.downloadAndDecryptData(descriptor, allowDiskCache: true)
+                #expect(cachedPlaintext == jpegBytes)
+                #expect(secondURL == cachedURL)
+                #expect(networkHits.withLock { $0 } == 1)
+
+                // ImageDownsampler transparently decrypts the sealed cache file in memory.
+                let downsampled = ImageDownsampler.loadDownsampledImage(from: cachedURL, maxPixelSize: 64)
+                #expect(downsampled != nil)
+
+                // Moving/renaming the sealed file breaks its filename-bound AAD and fails closed.
+                try FileManager.default.createDirectory(at: backupDir, withIntermediateDirectories: true)
+                let renamedCopy = backupDir.appendingPathComponent("renamed-other.jpg")
+                try rawOnDisk.write(to: renamedCopy, options: .atomic)
+                #expect(BlossomMediaService.readCachedDecryptedData(at: renamedCopy) == nil)
+                #expect(ImageDownsampler.loadDownsampledImage(from: renamedCopy, maxPixelSize: 64) == nil)
+
+                // Keep a same-named backup copy prior to panic wipe.
+                let sameNameCopy = backupDir.appendingPathComponent(cachedURL.lastPathComponent)
+                try rawOnDisk.write(to: sameNameCopy, options: .atomic)
+                #expect(BlossomMediaService.readCachedDecryptedData(at: sameNameCopy) == jpegBytes)
+
+                // Panic wipe deletes cache directory AND crypto-shreds the macOS cache Keychain key.
+                service.resetForPanic()
+                #expect(!FileManager.default.fileExists(atPath: cachedURL.path))
+                #expect(BlossomMediaService.readCachedDecryptedData(at: sameNameCopy) == nil)
+                #expect(ImageDownsampler.loadDownsampledImage(from: sameNameCopy, maxPixelSize: 64) == nil)
+            }
+        }
+    }
+    #endif
 }
 
 private struct CapturedSocksAuth: Equatable, Sendable {

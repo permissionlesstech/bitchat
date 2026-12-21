@@ -186,7 +186,20 @@ enum ImageDownsampler {
             let sourceOptions: CFDictionary = [
                 kCGImageSourceShouldCache: false
             ] as CFDictionary
-            guard let source = CGImageSourceCreateWithURL(standardizedURL as CFURL, sourceOptions) else {
+            let source: CGImageSource?
+            #if os(macOS)
+            switch BlossomMediaService.encryptedCachePayload(at: standardizedURL) {
+            case .decrypted(let decryptedData):
+                source = CGImageSourceCreateWithData(decryptedData as CFData, sourceOptions)
+            case .unreadable:
+                return nil
+            case .notEncryptedCache:
+                source = CGImageSourceCreateWithURL(standardizedURL as CFURL, sourceOptions)
+            }
+            #else
+            source = CGImageSourceCreateWithURL(standardizedURL as CFURL, sourceOptions)
+            #endif
+            guard let source else {
                 return nil
             }
             guard ImageUtils.validateDimensions(of: source) == nil else {
@@ -388,25 +401,25 @@ enum ImageDownsampler {
         }
     }
 
-    private static let cache = DownsampledCache()
+    static let shared = DownsampledCache()
 
     static func cachedImage(for url: URL, maxPixelSize: Int) -> PlatformImage? {
-        cache.cachedImage(for: url, maxPixelSize: maxPixelSize)
+        shared.cachedImage(for: url, maxPixelSize: maxPixelSize)
     }
 
     static func cachedImage(for url: URL, maxPixelSizes: [Int]) -> (image: PlatformImage, maxPixelSize: Int)? {
-        cache.cachedImage(for: url, maxPixelSizes: maxPixelSizes)
+        shared.cachedImage(for: url, maxPixelSizes: maxPixelSizes)
     }
 
     static func purge(url: URL) {
-        cache.purge(url: url)
+        shared.purge(url: url)
     }
 
     static func resetForPanic() {
-        cache.reset()
+        shared.reset()
     }
 
     static func loadDownsampledImage(from url: URL, maxPixelSize: Int) -> PlatformImage? {
-        cache.loadDownsampledImage(from: url, maxPixelSize: maxPixelSize)
+        shared.loadDownsampledImage(from: url, maxPixelSize: maxPixelSize)
     }
 }
