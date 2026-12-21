@@ -586,7 +586,14 @@ final class EncryptedHistoryStore: ObservableObject {
             return nil
         }
 
-        guard let key = resolveExistingKey() else {
+        let key: SymmetricKey
+        switch resolveExistingKey() {
+        case .found(let existing):
+            key = existing
+        case .missing:
+            discardHistoryWithLostKey()
+            return nil
+        case .unavailable:
             loadUnavailable = true
             return nil
         }
@@ -629,6 +636,7 @@ final class EncryptedHistoryStore: ObservableObject {
                 case loaded(Snapshot, [EncryptedRemoteMediaDescriptor], SymmetricKey)
                 case unavailable(Error)
                 case keyUnavailable
+                case keyLost
                 case failed
             }
 
@@ -638,20 +646,19 @@ final class EncryptedHistoryStore: ObservableObject {
                 case .success(nil):
                     return .empty
                 case .success(let sealedBytes?):
-                    let resolvedKey: SymmetricKey?
+                    let key: SymmetricKey
                     if let existingCachedKey {
-                        resolvedKey = existingCachedKey
+                        key = existingCachedKey
                     } else {
                         switch keychainRef.getIdentityKeyWithResult(forKey: Self.encryptionKeyName) {
                         case .success(let keyData) where keyData.count == 32:
-                            resolvedKey = SymmetricKey(data: keyData)
+                            key = SymmetricKey(data: keyData)
                         case .success, .itemNotFound:
-                            resolvedKey = nil
+                            return .keyLost
                         case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
                             return .keyUnavailable
                         }
                     }
-                    guard let key = resolvedKey else { return .failed }
                     do {
                         var plaintext = try Self.openSealedHistory(sealedBytes, using: key)
                         defer { Self.wipe(&plaintext) }
@@ -734,6 +741,12 @@ final class EncryptedHistoryStore: ObservableObject {
                     self.isLoadInFlight = false
                     SecureLogger.warning("Private history key unavailable; deferring load/save", category: .security)
                     completion(nil, false)
+                case .keyLost:
+                    self.discardHistoryWithLostKey()
+                    self.isLoadInFlight = false
+                    runWithTestCacheScope {
+                        completion(nil, true)
+                    }
                 case .failed:
                     self.loadUnavailable = true
                     self.isLoadInFlight = false
@@ -793,6 +806,15 @@ final class EncryptedHistoryStore: ObservableObject {
                 self.persistSnapshot(merged, synchronous: false)
             }
         }
+    }
+
+    /// Without its key the file can never be opened again, so keeping it would
+    /// only block every later save. Files that fail to decrypt with a present
+    /// key are kept.
+    private func discardHistoryWithLostKey() {
+        SecureLogger.warning("Private history key is gone; removing the unreadable file and starting clean", category: .security)
+        clearDiskFileOnly()
+        loadUnavailable = false
     }
 
     private func decodeAndPrune(sealedBytes: Data, key: SymmetricKey, now: Date) -> Snapshot? {
@@ -1511,21 +1533,26 @@ final class EncryptedHistoryStore: ObservableObject {
         }
     }
 
-    private func resolveExistingKey() -> SymmetricKey? {
+    private enum ExistingKey {
+        case found(SymmetricKey)
+        case missing
+        case unavailable
+    }
+
+    private func resolveExistingKey() -> ExistingKey {
         if let cachedKey {
-            return cachedKey
+            return .found(cachedKey)
         }
         switch keychain.getIdentityKeyWithResult(forKey: Self.encryptionKeyName) {
         case .success(let data) where data.count == 32:
             let key = SymmetricKey(data: data)
             cachedKey = key
-            return key
+            return .found(key)
         case .success, .itemNotFound:
-            return nil
+            return .missing
         case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
-            loadUnavailable = true
             SecureLogger.warning("Private history key unavailable; deferring load/save", category: .security)
-            return nil
+            return .unavailable
         }
     }
 
