@@ -49,21 +49,23 @@ struct NostrProcessedEventStoreRecoveryTests {
         #expect(NostrProcessedEventStore(fileURL: fileURL).load() == ["evt-1", "evt-2", "evt-3", "evt-4"])
     }
 
-    @Test func append_afterTornTailKeepsNewRecordSeparate() throws {
+    /// A crash in the middle of an append leaves no final newline.
+    @Test(arguments: [
+        (log: "evt-1\nevt-2\npart", intact: ["evt-1", "evt-2"]),
+        (log: "part", intact: [])
+    ])
+    func append_afterTornTailDropsPartialRecord(log: String, intact: [String]) throws {
         let fileURL = makeFileURL("nostr-torn-tail")
         defer { try? FileManager.default.removeItem(at: fileURL) }
-        // A crash in the middle of an append leaves no final newline.
-        try Data("evt-1\nevt-2\npart".utf8).write(to: fileURL, options: [.atomic])
+        try Data(log.utf8).write(to: fileURL, options: [.atomic])
 
         let store = NostrProcessedEventStore(fileURL: fileURL)
+        #expect(store.load() == intact)
         store.append(["evt-3"], cap: 100)
         // Reading through the same store waits for the append to finish.
-        #expect(store.load().contains("evt-3"))
+        #expect(store.load() == intact + ["evt-3"])
 
-        let reopened = NostrProcessedEventStore(fileURL: fileURL).load()
-        #expect(Array(reopened.prefix(2)) == ["evt-1", "evt-2"])
-        #expect(reopened.contains("evt-3"))
-        #expect(!reopened.contains("partevt-3"))
+        #expect(NostrProcessedEventStore(fileURL: fileURL).load() == intact + ["evt-3"])
     }
 
     @Test func append_toIntactLogStaysAppendOnly() throws {
