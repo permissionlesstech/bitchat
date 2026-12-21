@@ -22,9 +22,15 @@ struct AppInfoView: View {
     @ObservedObject private var bridgeService: BridgeService
     #if os(iOS)
     @ObservedObject private var pushWakeupService: PushWakeupService
+    private let systemPTTChannelManager: SystemPTTChannelManager
+    #else
+    private let pushWakeupService: PushWakeupService
     #endif
     @ObservedObject private var cashuWallet: CashuWalletStore
     @ObservedObject private var triBandRadio: TriBandRadioCoordinator
+    private let crewRadarStore: CrewRadarStore
+    private let locationStateManager: LocationStateManager
+    private let networkActivationService: NetworkActivationService
 
     /// Supplies the mesh topology map data. Nil (previews, missing wiring)
     /// hides the topology row entirely.
@@ -105,9 +111,15 @@ struct AppInfoView: View {
         _bridgeService = ObservedObject(wrappedValue: resolvedServices.bridgeService)
         #if os(iOS)
         _pushWakeupService = ObservedObject(wrappedValue: resolvedServices.pushWakeupService)
+        self.systemPTTChannelManager = resolvedServices.systemPTTChannelManager
+        #else
+        self.pushWakeupService = resolvedServices.pushWakeupService
         #endif
         _cashuWallet = ObservedObject(wrappedValue: resolvedServices.cashuWalletStore)
         _triBandRadio = ObservedObject(wrappedValue: resolvedServices.triBandRadioCoordinator)
+        self.crewRadarStore = resolvedServices.crewRadarStore
+        self.locationStateManager = resolvedServices.locationStateManager
+        self.networkActivationService = resolvedServices.networkActivationService
         self.pttPreferences = resolvedServices.pttPreferences
         self.topologyProvider = topologyProvider
         self.onPanicWipe = onPanicWipe
@@ -505,8 +517,19 @@ struct AppInfoView: View {
 
     private func applyPrivacyMode(_ newMode: PrivacyMode) {
         privacyMode = newMode
+        #if os(iOS)
+        let systemPTT: SystemPTTChannelManager? = systemPTTChannelManager
+        #else
+        let systemPTT: SystemPTTChannelManager? = nil
+        #endif
         PrivacyModeSettings.applyMode(
             newMode,
+            networkActivation: networkActivationService,
+            systemPTT: systemPTT,
+            crewRadarStore: crewRadarStore,
+            locationStateManager: locationStateManager,
+            pushWakeupService: pushWakeupService,
+            cashuWallet: cashuWallet,
             onClearPersistedHistory: onClearPersistedHistory
         )
         persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory

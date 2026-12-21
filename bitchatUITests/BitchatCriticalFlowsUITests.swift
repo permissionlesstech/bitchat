@@ -122,22 +122,48 @@ final class BitchatCriticalFlowsUITests: XCTestCase {
         let everydaySegment = privacyModeControl.buttons["Everyday"]
         XCTAssertTrue(everydaySegment.exists, "Everyday privacy mode option should exist")
         XCTAssertTrue(stealthSegment.exists, "Stealth privacy mode option should exist")
+        XCTAssertTrue(
+            waitForSelection(of: everydaySegment, isSelected: true, timeout: 5),
+            "Settings should launch in Everyday privacy mode"
+        )
+        XCTAssertFalse(stealthSegment.isSelected, "Stealth should not be selected initially")
 
-        // Switching from Everyday (with local history on) to Stealth presents a confirmation alert.
+        // Switching from Everyday (with local history enabled) to Stealth requires confirmation.
         stealthSegment.tap()
-        let switchAlert = app.alerts.firstMatch
-        if switchAlert.waitForExistence(timeout: 5) {
-            let confirmSwitch = switchAlert.buttons["Switch & Delete History"]
-            if confirmSwitch.exists {
-                confirmSwitch.tap()
-            } else {
-                switchAlert.buttons["Cancel"].tap()
-            }
-        }
+        let switchAlert = app.alerts["Switch to Stealth Mode?"]
+        XCTAssertTrue(
+            switchAlert.waitForExistence(timeout: 5),
+            "Switching from Everyday with saved history to Stealth must present the confirmation alert"
+        )
+        let confirmSwitch = switchAlert.buttons["Switch & Delete History"]
+        XCTAssertTrue(
+            confirmSwitch.exists,
+            "Stealth switch confirmation alert must include 'Switch & Delete History'"
+        )
+        confirmSwitch.tap()
+        XCTAssertTrue(
+            waitForDisappearance(of: switchAlert, timeout: 5),
+            "Confirming Stealth switch should dismiss the alert"
+        )
+        XCTAssertTrue(
+            waitForSelection(of: stealthSegment, isSelected: true, timeout: 5),
+            "Stealth mode must become selected after confirming the switch"
+        )
+        XCTAssertFalse(
+            everydaySegment.isSelected,
+            "Everyday mode must be deselected while Stealth mode is active"
+        )
 
-        // Switch back to Everyday so both segments are exercised cleanly.
-        XCTAssertTrue(everydaySegment.waitForExistence(timeout: 5))
+        // Switch back to Everyday and verify the mode transition completes cleanly.
         everydaySegment.tap()
+        XCTAssertTrue(
+            waitForSelection(of: everydaySegment, isSelected: true, timeout: 5),
+            "Everyday mode must become selected after switching back from Stealth"
+        )
+        XCTAssertFalse(
+            stealthSegment.isSelected,
+            "Stealth mode must be deselected after switching back to Everyday"
+        )
 
         let panicWipeButton = app.buttons[AccessibilityID.settingsPanicWipe]
         XCTAssertTrue(
@@ -284,6 +310,17 @@ final class BitchatCriticalFlowsUITests: XCTestCase {
             container.swipeUp()
         }
         return element.exists && element.isHittable
+    }
+
+    @MainActor
+    private func waitForSelection(
+        of element: XCUIElement,
+        isSelected: Bool,
+        timeout: TimeInterval
+    ) -> Bool {
+        let predicate = NSPredicate(format: "isSelected == %@", NSNumber(value: isSelected))
+        let expectation = XCTNSPredicateExpectation(predicate: predicate, object: element)
+        return XCTWaiter.wait(for: [expectation], timeout: timeout) == .completed
     }
 
     @MainActor

@@ -10,9 +10,10 @@ struct AppViewServices: Equatable {
     let triBandRadioCoordinator: TriBandRadioCoordinator
     let crewRadarStore: CrewRadarStore
     let locationStateManager: LocationStateManager
+    let networkActivationService: NetworkActivationService
     let pttPreferences: PTTPreferences
-    #if os(iOS)
     let pushWakeupService: PushWakeupService
+    #if os(iOS)
     let systemPTTChannelManager: SystemPTTChannelManager
     #endif
 
@@ -23,6 +24,7 @@ struct AppViewServices: Equatable {
         triBandRadioCoordinator: TriBandRadioCoordinator = .shared,
         crewRadarStore: CrewRadarStore = .shared,
         locationStateManager: LocationStateManager = .shared,
+        networkActivationService: NetworkActivationService = .shared,
         pttPreferences: PTTPreferences = .shared,
         pushWakeupService: PushWakeupService = .shared,
         systemPTTChannelManager: SystemPTTChannelManager = .shared
@@ -32,6 +34,7 @@ struct AppViewServices: Equatable {
         self.triBandRadioCoordinator = triBandRadioCoordinator
         self.crewRadarStore = crewRadarStore
         self.locationStateManager = locationStateManager
+        self.networkActivationService = networkActivationService
         self.pttPreferences = pttPreferences
         self.pushWakeupService = pushWakeupService
         self.systemPTTChannelManager = systemPTTChannelManager
@@ -43,14 +46,18 @@ struct AppViewServices: Equatable {
         triBandRadioCoordinator: TriBandRadioCoordinator = .shared,
         crewRadarStore: CrewRadarStore = .shared,
         locationStateManager: LocationStateManager = .shared,
-        pttPreferences: PTTPreferences = .shared
+        networkActivationService: NetworkActivationService = .shared,
+        pttPreferences: PTTPreferences = .shared,
+        pushWakeupService: PushWakeupService = .shared
     ) {
         self.bridgeService = bridgeService
         self.cashuWalletStore = cashuWalletStore
         self.triBandRadioCoordinator = triBandRadioCoordinator
         self.crewRadarStore = crewRadarStore
         self.locationStateManager = locationStateManager
+        self.networkActivationService = networkActivationService
         self.pttPreferences = pttPreferences
+        self.pushWakeupService = pushWakeupService
     }
     #endif
 
@@ -62,10 +69,11 @@ struct AppViewServices: Equatable {
             && lhs.triBandRadioCoordinator === rhs.triBandRadioCoordinator
             && lhs.crewRadarStore === rhs.crewRadarStore
             && lhs.locationStateManager === rhs.locationStateManager
+            && lhs.networkActivationService === rhs.networkActivationService
             && lhs.pttPreferences === rhs.pttPreferences
+            && lhs.pushWakeupService === rhs.pushWakeupService
         #if os(iOS)
         return sharedMatch
-            && lhs.pushWakeupService === rhs.pushWakeupService
             && lhs.systemPTTChannelManager === rhs.systemPTTChannelManager
         #else
         return sharedMatch

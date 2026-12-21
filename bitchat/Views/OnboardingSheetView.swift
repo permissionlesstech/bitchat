@@ -144,6 +144,7 @@ struct OnboardingSetupDraft: Equatable, Sendable {
 struct OnboardingSheetView: View {
     @Environment(AppChromeModel.self) private var appChromeModel
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
+    @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.dismiss) private var dismiss
     @ThemedPalette private var palette
 
@@ -452,6 +453,7 @@ struct OnboardingSheetView: View {
     }
 
     private func finish(openAddFriend: Bool) {
+        let services = appEnvironmentModels?.viewServices ?? .live
         draft.apply(
             confirmed: true,
             setNickname: { trimmed in
@@ -459,8 +461,19 @@ struct OnboardingSheetView: View {
                 appChromeModel.validateAndSaveNickname()
             },
             applyPrivacyMode: { mode in
+                #if os(iOS)
+                let systemPTT: SystemPTTChannelManager? = services.systemPTTChannelManager
+                #else
+                let systemPTT: SystemPTTChannelManager? = nil
+                #endif
                 PrivacyModeSettings.applyMode(
                     mode,
+                    networkActivation: services.networkActivationService,
+                    systemPTT: systemPTT,
+                    crewRadarStore: services.crewRadarStore,
+                    locationStateManager: services.locationStateManager,
+                    pushWakeupService: services.pushWakeupService,
+                    cashuWallet: services.cashuWalletStore,
                     onClearPersistedHistory: { appChromeModel.clearPersistedPrivateHistory() }
                 )
             },
@@ -473,7 +486,7 @@ struct OnboardingSheetView: View {
                 #if os(iOS)
                 if wantsPush || PushWakeupSettings.isEnabled() {
                     Task { @MainActor in
-                        await PushWakeupService.shared.configure(
+                        await services.pushWakeupService.configure(
                             enabled: wantsPush,
                             gatewayURL: PushWakeupSettings.effectiveGatewayURL()
                         )

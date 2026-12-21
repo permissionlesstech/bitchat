@@ -163,9 +163,13 @@ struct AppRuntimeDependencies {
     /// Suppresses CoreLocation, Notification Center, Tor/Arti, Nostr relays,
     /// and push registration so XCUITest never blocks on system prompts or
     /// network I/O.
-    static func uiTesting() -> AppRuntimeDependencies {
+    static func uiTesting(
+        locationManager: LocationChannelManager? = nil
+    ) -> AppRuntimeDependencies {
+        let isolatedLocationManager = locationManager
+            ?? LocationChannelManager(storage: TestEnvironment.appUserDefaults)
         var dependencies = AppRuntimeDependencies(
-            locationManager: { LocationChannelManager(storage: TestEnvironment.appUserDefaults) },
+            locationManager: { isolatedLocationManager },
             boardArrivals: { Empty().eraseToAnyPublisher() },
             boardWipes: { Empty().eraseToAnyPublisher() },
             prefetchGeoRelays: {},

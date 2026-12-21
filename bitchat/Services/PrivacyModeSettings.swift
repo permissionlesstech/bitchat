@@ -257,11 +257,18 @@ enum PrivacyModeSettings {
         networkActivation: NetworkActivationService? = nil,
         notificationService: NotificationService = .shared,
         systemPTT: SystemPTTChannelManager? = nil,
+        crewRadarStore: CrewRadarStore? = nil,
+        locationStateManager: LocationStateManager? = nil,
+        pushWakeupService: PushWakeupService? = nil,
         cashuWallet: CashuWalletStore? = nil,
         onClearPersistedHistory: (() -> Void)? = nil
     ) {
         let activation = networkActivation ?? .shared
         let ptt = systemPTT ?? .shared
+        let radar = crewRadarStore ?? .shared
+        let location = locationStateManager ?? .shared
+        let push = pushWakeupService ?? .shared
+        let wallet = cashuWallet ?? .shared
         setMode(newMode, in: defaults)
         switch newMode {
         case .everyday:
@@ -273,14 +280,14 @@ enum PrivacyModeSettings {
             NotificationPrivacySettings.setHideMessagePreviews(true, in: defaults)
             notificationService.clearNearbyNotificationsForStealth()
             ptt.leaveCurrentChannel()
-            CrewRadarStore.shared.wipe()
-            LocationStateManager.shared.handleStealthModeActivated()
-            let stealthRevocation = PushWakeupService.shared.activateStealthModeSynchronously()
+            radar.wipe()
+            location.handleStealthModeActivated()
+            let stealthRevocation = push.activateStealthModeSynchronously()
             if let stealthRevocation {
-                Task { await PushWakeupService.shared.dispatchPresignedStealthUnregister(stealthRevocation) }
+                Task { await push.dispatchPresignedStealthUnregister(stealthRevocation) }
             }
             PublicChatModel.clearPersistedLastViewedMeshTimestamp(in: defaults)
-            (cashuWallet ?? .shared).scrubPersistedTransactionMetadataForStealth()
+            wallet.scrubPersistedTransactionMetadataForStealth()
             onClearPersistedHistory?()
         }
     }
