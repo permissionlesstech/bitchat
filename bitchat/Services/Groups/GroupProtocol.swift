@@ -637,14 +637,11 @@ struct GroupStatePayload: Equatable {
             return false
         }
         let routingBlob = Self.encodeMemberRouting(members)
-        // Require `signatureV3` whenever `memberRouting` is present OR on an unpinned
-        // multi-admin / co-admin invite (`authorizedAdmins == nil`), because legacy v2
-        // signing content does not bind `creatorFingerprint` and without a stored creator
-        // pin a MITM could strip TLV 0x0C and rewrite `creatorFingerprint` to another admin.
-        let requiresV3ForCreatorBinding = authorizedAdmins == nil
-            && (adminFingerprints.count > 1 || signerFingerprint != creatorFingerprint)
-        let requiresV3 = hasMemberRoutingField || routingBlob != nil || requiresV3ForCreatorBinding
-        if requiresV3 || signatureV3 != nil {
+        // Only v3 signs `memberRouting`, so routing requires it. Any other state may come
+        // without it: v2.1.0 admins send co-admin invites with only `signature`. Requiring
+        // v3 there would not protect `creatorFingerprint`. For a new group the signer's key
+        // comes from this same roster, so whoever may send the invite can also sign v3.
+        if hasMemberRoutingField || routingBlob != nil || signatureV3 != nil {
             guard let signatureV3, signatureV3.count == 64 else { return false }
             let v3Content = GroupStatePayload.signingContentV3(
                 groupID: groupID,
