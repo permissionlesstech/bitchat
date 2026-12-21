@@ -350,7 +350,8 @@ struct ObservableStoresAndViewDITests {
             conversations: viewModel.conversations,
             locationChannelsModel: locationChannelsModel,
             peerIdentityStore: peerIdentityStore,
-            locationPresenceStore: locationPresenceStore
+            locationPresenceStore: locationPresenceStore,
+            favoritesProvider: { [:] }
         )
 
         privateConversationModel.openConversation(for: peerID)
