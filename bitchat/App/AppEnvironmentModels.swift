@@ -6,7 +6,10 @@ import SwiftUI
 @MainActor
 struct AppViewServices: Equatable {
     let bridgeService: BridgeService
-    let cashuWalletStore: CashuWalletStore
+    /// The wallet that the caller passed in, or nil for the shared one. Building
+    /// this struct must not create the shared wallet: that reads the Keychain
+    /// and opens the wallet file, and `AppRuntime` builds it on every launch.
+    let injectedCashuWalletStore: CashuWalletStore?
     let triBandRadioCoordinator: TriBandRadioCoordinator
     let crewRadarStore: CrewRadarStore
     let locationStateManager: LocationStateManager
@@ -20,7 +23,7 @@ struct AppViewServices: Equatable {
     #if os(iOS)
     init(
         bridgeService: BridgeService = .shared,
-        cashuWalletStore: CashuWalletStore = .shared,
+        cashuWalletStore: CashuWalletStore? = nil,
         triBandRadioCoordinator: TriBandRadioCoordinator = .shared,
         crewRadarStore: CrewRadarStore = .shared,
         locationStateManager: LocationStateManager = .shared,
@@ -30,7 +33,7 @@ struct AppViewServices: Equatable {
         systemPTTChannelManager: SystemPTTChannelManager = .shared
     ) {
         self.bridgeService = bridgeService
-        self.cashuWalletStore = cashuWalletStore
+        self.injectedCashuWalletStore = cashuWalletStore
         self.triBandRadioCoordinator = triBandRadioCoordinator
         self.crewRadarStore = crewRadarStore
         self.locationStateManager = locationStateManager
@@ -42,7 +45,7 @@ struct AppViewServices: Equatable {
     #else
     init(
         bridgeService: BridgeService = .shared,
-        cashuWalletStore: CashuWalletStore = .shared,
+        cashuWalletStore: CashuWalletStore? = nil,
         triBandRadioCoordinator: TriBandRadioCoordinator = .shared,
         crewRadarStore: CrewRadarStore = .shared,
         locationStateManager: LocationStateManager = .shared,
@@ -51,7 +54,7 @@ struct AppViewServices: Equatable {
         pushWakeupService: PushWakeupService = .shared
     ) {
         self.bridgeService = bridgeService
-        self.cashuWalletStore = cashuWalletStore
+        self.injectedCashuWalletStore = cashuWalletStore
         self.triBandRadioCoordinator = triBandRadioCoordinator
         self.crewRadarStore = crewRadarStore
         self.locationStateManager = locationStateManager
@@ -63,9 +66,11 @@ struct AppViewServices: Equatable {
 
     static var live: AppViewServices { AppViewServices() }
 
+    var cashuWalletStore: CashuWalletStore { injectedCashuWalletStore ?? .shared }
+
     nonisolated static func == (lhs: AppViewServices, rhs: AppViewServices) -> Bool {
         let sharedMatch = lhs.bridgeService === rhs.bridgeService
-            && lhs.cashuWalletStore === rhs.cashuWalletStore
+            && lhs.injectedCashuWalletStore === rhs.injectedCashuWalletStore
             && lhs.triBandRadioCoordinator === rhs.triBandRadioCoordinator
             && lhs.crewRadarStore === rhs.crewRadarStore
             && lhs.locationStateManager === rhs.locationStateManager
