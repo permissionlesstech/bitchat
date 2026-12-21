@@ -715,10 +715,11 @@ enum NotificationServiceProcessor {
         mutable.userInfo = updatedInfo
     }
 
-    /// When a gift wrap genuinely exceeded APNs's 4 KB limit, sender block/mute
-    /// status cannot be verified inline: downgrade to quiet passive delivery
-    /// rather than ringing loud time-sensitive alerts.
-    private static func applyQuietUnverifiedDelivery(to mutable: UNMutableNotificationContent) {
+    /// When a notification cannot be authenticated inline (e.g. `gw_oversized`
+    /// exceeded APNs's 4 KB limit, missing `gw`, or extension timeout fallback),
+    /// downgrade to quiet passive delivery rather than ringing loud
+    /// Focus/DND-bypassing `.timeSensitive` alerts.
+    static func applyQuietUnverifiedDelivery(to mutable: UNMutableNotificationContent) {
         mutable.sound = nil
         mutable.interruptionLevel = .passive
         mutable.relevanceScore = 0
@@ -757,7 +758,6 @@ enum NotificationServiceProcessor {
         let incomingUserInfo = mutable.userInfo as? [String: Any]
         let incomingEventID = incomingUserInfo?["event_id"] as? String
         let incomingGiftWrap = incomingUserInfo?["gw"] as? [String: Any]
-        let isOversizedGiftWrap = (incomingUserInfo?["gw_oversized"] as? Bool) == true
 
         // Unconditionally sanitize gateway-supplied userInfo, banner strings, and
         // thread grouping before decryption so missing `gw`, decrypt failure,
@@ -817,11 +817,10 @@ enum NotificationServiceProcessor {
             case .lockUnavailable:
                 // A lock failure is not a wipe. The lock file is unreadable
                 // after a reboot until first unlock, for example. Write and
-                // attach nothing, and keep the sanitized generic alert, as
-                // when the message cannot be decrypted.
-                if incomingGiftWrap == nil && isOversizedGiftWrap {
-                    applyQuietUnverifiedDelivery(to: mutable)
-                }
+                // attach nothing, keep the sanitized generic alert, and
+                // downgrade off `.timeSensitive` since sender/blocklist state
+                // cannot be verified.
+                applyQuietUnverifiedDelivery(to: mutable)
                 return nil
             case .ready(let baseline, let metadata, let rawSealed, let deliveredSet, let seenSet):
                 baselineGeneration = baseline
@@ -856,7 +855,17 @@ enum NotificationServiceProcessor {
                   recipientPrivateKey: recipientPrivateKey,
                   now: now
               ) else {
-            if incomingGiftWrap == nil && isOversizedGiftWrap {
+            if incomingGiftWrap != nil {
+                // An inline `gw` payload was delivered but failed cryptographic
+                // decryption/authentication (forged, malformed, wrong recipient,
+                // or garbage ciphertext). Suppress it completely so blocked,
+                // muted, or unknown senders cannot spam loud `.timeSensitive`
+                // alerts by publishing undecryptable kind-1059 events.
+                applySuppressedContent(to: mutable, baseInfo: sanitizedInfo)
+            } else {
+                // Oversized (`gw_oversized`) or non-`gw` wakeup without inline
+                // cryptographic sender verification: keep generic alert text
+                // while downgrading off `.timeSensitive` and removing sound.
                 applyQuietUnverifiedDelivery(to: mutable)
             }
             return nil
@@ -1007,7 +1016,8 @@ enum NotificationServiceProcessor {
                 return nil
             case .lockUnavailable:
                 // Nothing was committed, so nothing decrypted may be shown or
-                // handed off. The sanitized generic alert stays.
+                // handed off. Keep the sanitized generic alert quietly.
+                applyQuietUnverifiedDelivery(to: mutable)
                 return nil
             case .suppressed:
                 applySuppressedContent(to: mutable, baseInfo: sanitizedInfo)

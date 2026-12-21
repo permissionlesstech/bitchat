@@ -24,7 +24,7 @@ import UIKit
 #endif
 
 /// Per-conversation message retention window.
-enum DisappearingTimer: String, Codable, CaseIterable, Identifiable, Equatable {
+enum DisappearingTimer: String, Codable, CaseIterable, Identifiable, Equatable, Sendable {
     case off
     case hours24
     case days7
@@ -96,7 +96,7 @@ final class EncryptedHistoryStore: ObservableObject {
         let messageID: String
     }
 
-    struct Snapshot: Codable, Equatable, @unchecked Sendable {
+    struct Snapshot: Codable, Equatable, Sendable {
         static let currentVersion = 1
 
         let version: Int
@@ -281,6 +281,7 @@ final class EncryptedHistoryStore: ObservableObject {
     nonisolated static let maxDeletedMessageIDs = 512
     nonisolated static let deletedTombstoneTTL: TimeInterval = 7 * 24 * 60 * 60
     private nonisolated static let encryptionKeyName = "privateHistoryEncryptionKey"
+    private nonisolated static let sealingAAD = Data("bitchat.private-history.v1".utf8)
     #if os(iOS)
     nonisolated static let protectedDataDidBecomeAvailableNotification = UIApplication.protectedDataDidBecomeAvailableNotification
     #else
@@ -609,6 +610,7 @@ final class EncryptedHistoryStore: ObservableObject {
         }
 
         guard let key = resolveExistingKey() else {
+            loadUnavailable = true
             return nil
         }
 
@@ -674,8 +676,7 @@ final class EncryptedHistoryStore: ObservableObject {
                     }
                     guard let key = resolvedKey else { return .failed }
                     do {
-                        let sealedBox = try ChaChaPoly.SealedBox(combined: sealedBytes)
-                        var plaintext = try ChaChaPoly.open(sealedBox, using: key)
+                        var plaintext = try Self.openSealedHistory(sealedBytes, using: key)
                         defer { Self.wipe(&plaintext) }
                         let decoded = try JSONDecoder().decode(Snapshot.self, from: plaintext)
                             .movingLocationThreadsToGeohashKeys()
@@ -757,6 +758,7 @@ final class EncryptedHistoryStore: ObservableObject {
                     SecureLogger.warning("Private history key unavailable; deferring load/save", category: .security)
                     completion(nil, false)
                 case .failed:
+                    self.loadUnavailable = true
                     self.isLoadInFlight = false
                     completion(nil, false)
                 }
@@ -818,8 +820,7 @@ final class EncryptedHistoryStore: ObservableObject {
 
     private func decodeAndPrune(sealedBytes: Data, key: SymmetricKey, now: Date) -> Snapshot? {
         do {
-            let sealedBox = try ChaChaPoly.SealedBox(combined: sealedBytes)
-            var plaintext = try ChaChaPoly.open(sealedBox, using: key)
+            var plaintext = try Self.openSealedHistory(sealedBytes, using: key)
             defer { Self.wipe(&plaintext) }
             let decoded = try JSONDecoder().decode(Snapshot.self, from: plaintext)
                 .movingLocationThreadsToGeohashKeys()
@@ -836,6 +837,7 @@ final class EncryptedHistoryStore: ObservableObject {
             )
             return pruned
         } catch {
+            loadUnavailable = true
             SecureLogger.error("Failed to decrypt or decode private history: \(error)", category: .security)
             return nil
         }
@@ -994,46 +996,28 @@ final class EncryptedHistoryStore: ObservableObject {
             let bounded = retained.count > Self.maxMessagesPerConversation
                 ? Array(retained.suffix(Self.maxMessagesPerConversation))
                 : retained
-            // Capture independent message snapshots on @MainActor so off-main
-            // JSONEncoder never races with concurrent `deliveryStatus` writes
-            // on the live reference-typed `BitchatMessage` instances.
-            var detached: [BitchatMessage] = []
-            detached.reserveCapacity(bounded.count)
             let scopedThreadID = ScopedReadReceipt.threadID(for: peerID)
             let recordPlain = trackPlainReadIDs && scopedThreadID == nil
             // READ records need only `nostr_` threads. A pending push ACK can
             // belong to any direct thread.
             let recordThread = trackPendingHandoffIDs || (trackScopedReadIDs && scopedThreadID != nil)
-            var threadMessageIDs = Set<String>(minimumCapacity: recordThread ? bounded.count : 0)
-
-            for message in bounded {
-                if recordPlain {
-                    plainThreadIDs.insert(message.id)
+            if recordPlain || recordThread {
+                var threadMessageIDs = Set<String>(minimumCapacity: recordThread ? bounded.count : 0)
+                for message in bounded {
+                    if recordPlain {
+                        plainThreadIDs.insert(message.id)
+                    }
+                    if recordThread {
+                        threadMessageIDs.insert(message.id)
+                    }
                 }
                 if recordThread {
-                    threadMessageIDs.insert(message.id)
+                    persistedIDsByThreadID[rawPeerID] = threadMessageIDs
                 }
-                detached.append(
-                    BitchatMessage(
-                        id: message.id,
-                        sender: message.sender,
-                        content: message.content,
-                        timestamp: message.timestamp,
-                        isRelay: message.isRelay,
-                        originalSender: message.originalSender,
-                        isPrivate: message.isPrivate,
-                        recipientNickname: message.recipientNickname,
-                        senderPeerID: message.senderPeerID,
-                        mentions: message.mentions,
-                        deliveryStatus: message.deliveryStatus,
-                        isBridged: message.isBridged
-                    )
-                )
             }
-            messagesByPeerID[rawPeerID] = detached
-            if recordThread {
-                persistedIDsByThreadID[rawPeerID] = threadMessageIDs
-            }
+            // `BitchatMessage` is a `Sendable` value type, so `bounded` is
+            // already an isolated snapshot safe for off-main encoding.
+            messagesByPeerID[rawPeerID] = bounded
 
             if conversation.isUnread {
                 unreadPeerIDs.append(rawPeerID)
@@ -1116,8 +1100,10 @@ final class EncryptedHistoryStore: ObservableObject {
         return wasDeferred && !loadUnavailable
     }
 
-    /// Removes persisted history from disk while leaving the encryption key
-    /// untouched (e.g., when switching to Stealth Mode).
+    /// Crypto-shreds persisted history on disk and deletes the Keychain
+    /// encryption key while keeping in-memory timer preferences intact
+    /// (e.g., when switching to Stealth Mode). Returning to Everyday Mode later
+    /// generates a fresh 256-bit key on the next save.
     func clearPersistedHistory() {
         generationGate.bump()
         loadGate.bump()
@@ -1126,12 +1112,14 @@ final class EncryptedHistoryStore: ObservableObject {
         deferredSaveWhileUnavailable = false
         pendingUnavailableSnapshot = nil
         loadUnavailable = false
+        cachedKey = nil
         deletedMessageIDs.removeAll()
         deletedMessageIDSet.removeAll()
         deletedThreadMessages.removeAll()
         deletedThreadMessageSet.removeAll()
         deletedBeforeByKey.removeAll()
         clearDiskFileOnly()
+        _ = keychain.deleteIdentityKey(forKey: Self.encryptionKeyName)
     }
 
     /// Panic wipe: destroys disk file, Keychain encryption key, and timer state.
@@ -1373,7 +1361,7 @@ final class EncryptedHistoryStore: ObservableObject {
                 if let pubkeyCutoff, msg.timestamp <= pubkeyCutoff { continue }
                 if let existing = byID[msg.id] {
                     if !Conversation.shouldSkipStatusUpdate(current: existing.deliveryStatus, new: msg.deliveryStatus) {
-                        existing.deliveryStatus = msg.deliveryStatus
+                        byID[msg.id] = existing.withDeliveryStatus(msg.deliveryStatus)
                     }
                 } else {
                     byID[msg.id] = msg
@@ -1518,7 +1506,7 @@ final class EncryptedHistoryStore: ObservableObject {
                 var plaintext = try JSONEncoder().encode(snapshot)
                 defer { Self.wipe(&plaintext) }
                 guard shouldExecute() else { return }
-                let sealed = try ChaChaPoly.seal(plaintext, using: key)
+                let sealed = try ChaChaPoly.seal(plaintext, using: key, authenticating: Self.sealingAAD)
                 guard shouldExecute() else { return }
                 try store.writeRaw(sealed.combined)
             } catch {
@@ -1581,6 +1569,20 @@ final class EncryptedHistoryStore: ObservableObject {
             loadUnavailable = true
             SecureLogger.warning("Private history key unavailable; skipping write", category: .security)
             return nil
+        }
+    }
+
+    private nonisolated static func openSealedHistory(
+        _ sealedBytes: Data,
+        using key: SymmetricKey
+    ) throws -> Data {
+        let sealedBox = try ChaChaPoly.SealedBox(combined: sealedBytes)
+        do {
+            return try ChaChaPoly.open(sealedBox, using: key, authenticating: sealingAAD)
+        } catch {
+            // Seamless read migration for pre-existing `private-chats.sealed`
+            // files sealed without explicit domain-separated AAD.
+            return try ChaChaPoly.open(sealedBox, using: key)
         }
     }
 

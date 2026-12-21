@@ -181,7 +181,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         if let cached = visibleMessagesCache { return cached }
         // Read-only lookup (never creates the conversation): this getter
         // runs during SwiftUI renders, where mutating the store's
-        // `@Published` collections would publish mid-view-update.
+        // observed collections would invalidate mid-view-update.
         let current = conversations.conversationsByID[ConversationID(channelID: activeChannel)]?.messages ?? []
         visibleMessagesCache = current
         return current
@@ -1147,20 +1147,53 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         nostrActivationAllowed: @escaping @MainActor () -> Bool = { NetworkActivationService.shared.activationAllowed }
     ) {
         let livePanicRecoveryOperations = PanicRecoveryOperations.live()
-        let startSuspendedForRecovery: Bool
+        enum PanicPreflightStatus {
+            case clear
+            case pending
+            case indeterminate(Error)
+        }
+        let preflightStatus: PanicPreflightStatus
         do {
-            startSuspendedForRecovery =
-                try livePanicRecoveryOperations.isPending()
+            preflightStatus = try livePanicRecoveryOperations.isPending() ? .pending : .clear
         } catch {
+            preflightStatus = .indeterminate(error)
+        }
+        let startSuspendedForRecovery: Bool
+        switch preflightStatus {
+        case .clear:
+            startSuspendedForRecovery = false
+        case .pending, .indeterminate:
             startSuspendedForRecovery = true
         }
-        // Preserve the preflight decision used to defer CoreBluetooth. A
-        // transiently successful second read must not skip recovery and leave
-        // the service permanently suspended without running the wipe.
+        // Preserve the preflight decision used to defer CoreBluetooth on the
+        // initial check:
+        // - `.pending` affirms a user-initiated wipe so startup completes it.
+        // - `.indeterminate` rethrows the lookup failure so startup suspends
+        //   sensitive services WITHOUT initiating an unsolicited destructive
+        //   wipe, while subsequent retries can re-query live storage.
+        final class PreflightLatch: @unchecked Sendable {
+            private let lock = NSLock()
+            private var consumed = false
+            func take(_ status: PanicPreflightStatus) -> PanicPreflightStatus? {
+                lock.lock()
+                defer { lock.unlock() }
+                guard !consumed else { return nil }
+                consumed = true
+                return status
+            }
+        }
+        let preflightLatch = PreflightLatch()
         let panicRecoveryOperations = PanicRecoveryOperations(
             isPending: {
-                if startSuspendedForRecovery {
-                    return true
+                if let initial = preflightLatch.take(preflightStatus) {
+                    switch initial {
+                    case .pending:
+                        return true
+                    case .indeterminate(let error):
+                        throw error
+                    case .clear:
+                        return false
+                    }
                 }
                 return try livePanicRecoveryOperations.isPending()
             },
@@ -1205,6 +1238,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         peerIdentityStore: PeerIdentityStore? = nil,
         locationPresenceStore: LocationPresenceStore? = nil,
         locationManager: LocationChannelManager = .shared,
+        favoritesService: FavoritesPersistenceService = .shared,
         userDefaults: UserDefaults = .standard,
         readReceiptsDefaults: UserDefaults? = nil,
         outboxStore: MessageOutboxStore? = nil,
@@ -1228,6 +1262,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             idBridge: idBridge,
             identityManager: identityManager,
             meshService: transport,
+            favoritesService: favoritesService,
             outboxStore: outboxStore,
             nostrTransport: nostrTransport
         )
@@ -1330,26 +1365,37 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             }
             .store(in: &cancellables)
 
-        let recoveryRequired: Bool
+        enum StartupRecoveryDisposition {
+            case clear
+            case pending
+            case indeterminate
+        }
+        let recoveryDisposition: StartupRecoveryDisposition
         do {
-            recoveryRequired = try self.panicRecoveryOperations.isPending()
+            recoveryDisposition = try self.panicRecoveryOperations.isPending() ? .pending : .clear
         } catch {
-            // Failure to read the latch cannot fail open. Re-run the complete
-            // transaction; a persistent storage failure leaves services
-            // blocked below.
-            recoveryRequired = true
+            // A storage lookup failure is NOT affirmative evidence that the
+            // user requested a panic wipe. Fail safe by suspending sensitive
+            // transports/network until storage becomes readable rather than
+            // destroying identity, history, groups, and wallet state.
+            recoveryDisposition = .indeterminate
             SecureLogger.error(
-                "Could not read panic-recovery state; retrying the full wipe before startup: \(error)",
+                "Could not determine panic-recovery state; suspending services without wiping until storage is readable: \(error)",
                 category: .security
             )
         }
 
-        if recoveryRequired {
+        switch recoveryDisposition {
+        case .pending:
             SecureLogger.warning(
                 "Pending panic recovery detected; wiping before runtime services start",
                 category: .security
             )
             _ = panicClearAllData(restartServices: false)
+        case .indeterminate:
+            setPanicRecoveryBlocked(true)
+        case .clear:
+            break
         }
 
         // Eagerly initialize coordinators before transports attach so an

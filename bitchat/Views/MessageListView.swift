@@ -104,7 +104,7 @@ struct PrivateMessageListView: View {
         MessageListContentView(
             privatePeer: privatePeer,
             messages: privateInboxModel.messages(for: privatePeer),
-            timelineRevision: privateInboxModel.selectedTimelineRevision,
+            timelineRevision: privateInboxModel.timelineRevision(for: privatePeer),
             contextKey: Self.contextKey(for: privatePeer),
             selectedPublicChannel: nil,
             topContentInset: 0,
@@ -152,11 +152,9 @@ private struct MessageListContentView: View {
 
     let privatePeer: PeerID?
     let messages: [BitchatMessage]
-    /// Monotonic revision token from the owning timeline model. `BitchatMessage`
-    /// is a reference type whose `deliveryStatus` is mutated in place by
-    /// `ConversationStore`, so status-only changes (sending → sent → delivered
-    /// → read) leave `messages` element-by-element pointer-equal; carrying the
-    /// revision here prevents SwiftUI from skipping `body` until the next append.
+    /// Monotonic revision token from the owning `@Observable` timeline model so
+    /// SwiftUI invalidates `body` whenever `ConversationStore` updates the
+    /// timeline (appends, edits, or delivery status transitions).
     let timelineRevision: UInt64
     let contextKey: String
     let selectedPublicChannel: ChannelID?
@@ -479,18 +477,25 @@ private struct MessageListContentView: View {
                                     }
                                     MessageRowView(
                                         message: message,
-                                        deliveryStatus: message.deliveryStatus,
                                         privatePeer: privatePeer,
                                         reactions: reactionSummary.reactionsByMessageID[message.id] ?? [],
                                         isHighlighted: activeHighlightID == message.id,
                                         groupPosition: item.groupPosition,
+                                        actionsTargetThisList: actionsTargetThisList,
+                                        isSplitLayout: isSplitLayout,
+                                        conversationTarget: listConversationTarget,
                                         showSidebar: $showSidebar,
-                                        onInsertMention: insertMention,
+                                        onInsertMention: { sender in
+                                            guard actionsTargetThisList else { return }
+                                            insertMention(sender)
+                                        },
                                         onReply: { target in
+                                            guard actionsTargetThisList else { return }
                                             composerDraftModel?.setReplyTarget(target)
                                             isTextFieldFocused.wrappedValue = true
                                         },
                                         onReact: { emoji in
+                                            guard actionsTargetThisList else { return }
                                             let payload = MessageInteractionCodec.encodeReaction(
                                                 emoji: emoji,
                                                 toMessageID: MessageInteractionCodec.reactionTargetID(for: message)
@@ -592,6 +597,7 @@ private struct MessageListContentView: View {
         }
         .modifier(ChatDefaultScrollAnchorModifier())
         .scrollDismissesKeyboard(.interactively)
+        .accessibilityIdentifier("bitchat.messages.list")
         .modifier(ScrollChromeInsetsModifier(top: topContentInset, bottom: bottomContentInset))
         .background {
             if isEmptyPublic {
@@ -843,6 +849,7 @@ private extension MessageListContentView {
         .padding(.trailing, 12)
         .padding(.bottom, 10)
         .accessibilityLabel(jumpToLatestAccessibilityLabel)
+        .accessibilityIdentifier("bitchat.messages.scroll_to_bottom")
     }
 
     var jumpToLatestAccessibilityLabel: String {

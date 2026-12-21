@@ -255,8 +255,16 @@ final class NoiseSessionManager: @unchecked Sendable {
 
     // MARK: - Slot Helpers (must run on managerQueue)
 
+    /// Normalizes 64-hex Noise static key IDs to their 16-hex short routing ID
+    /// so every alias for the same peer shares one session slot, while leaving
+    /// short wire IDs and non-64-hex identifiers intact.
+    private func slotKey(for peerID: PeerID) -> PeerID {
+        peerID.toShort()
+    }
+
     @discardableResult
     private func mutateSlot<T>(for peerID: PeerID, _ body: (inout PeerSessionSlot) -> T) -> T {
+        let peerID = slotKey(for: peerID)
         var slot = slots[peerID] ?? PeerSessionSlot()
         let result = body(&slot)
         if slot.isEmpty {
@@ -270,6 +278,7 @@ final class NoiseSessionManager: @unchecked Sendable {
     // MARK: - Session Management
 
     func getSession(for peerID: PeerID) -> NoiseSession? {
+        let peerID = slotKey(for: peerID)
         return managerQueue.sync {
             return slots[peerID]?.session
         }
@@ -278,7 +287,8 @@ final class NoiseSessionManager: @unchecked Sendable {
     /// Whether this peer has an inbound ordinary XX responder that still
     /// needs message 3 before its receive keys can become authoritative.
     func isAwaitingResponderHandshakeCompletion(for peerID: PeerID) -> Bool {
-        managerQueue.sync {
+        let peerID = slotKey(for: peerID)
+        return managerQueue.sync {
             guard let session = slots[peerID]?.session else { return false }
             return session.role == .responder
                 && session.getState() == .handshaking
@@ -294,7 +304,7 @@ final class NoiseSessionManager: @unchecked Sendable {
         authorizeAttempt: () throws -> Void
     ) throws -> NoiseHandshakeRecoveryPreparation? {
         try managerQueue.sync {
-            let peerID = request.peerID
+            let peerID = slotKey(for: request.peerID)
             guard slots[peerID]?.pendingHandshakeRecoveryID == request.recoveryID else {
                 return nil
             }
@@ -388,13 +398,14 @@ final class NoiseSessionManager: @unchecked Sendable {
     }
 
     func removeSession(for peerID: PeerID) {
+        let peerID = slotKey(for: peerID)
         managerQueue.sync {
             removeSessionLocked(for: peerID)
         }
     }
 
     private func removeSessionLocked(for peerID: PeerID) {
-        if var slot = slots.removeValue(forKey: peerID) {
+        if var slot = slots.removeValue(forKey: slotKey(for: peerID)) {
             slot.resetAll()
         }
     }
@@ -411,6 +422,7 @@ final class NoiseSessionManager: @unchecked Sendable {
     // MARK: - Handshake Helpers
 
     func initiateHandshake(with peerID: PeerID) throws -> Data {
+        let peerID = slotKey(for: peerID)
         return try managerQueue.sync {
             // Check if we already have an established session
             if let existingSession = slots[peerID]?.session, existingSession.isEstablished() {
@@ -464,7 +476,8 @@ final class NoiseSessionManager: @unchecked Sendable {
         notifyOnTimeout: Bool,
         authorize: () throws -> Void
     ) throws -> NoiseHandshakeInitiation? {
-        try managerQueue.sync {
+        let peerID = slotKey(for: peerID)
+        return try managerQueue.sync {
             guard slots[peerID]?.session == nil,
                   slots[peerID]?.quarantinedTransport == nil else {
                 return nil
@@ -514,7 +527,8 @@ final class NoiseSessionManager: @unchecked Sendable {
         notifyOnTimeout: Bool,
         authorize: () throws -> Void
     ) throws -> NoiseHandshakeInitiation {
-        try managerQueue.sync {
+        let peerID = slotKey(for: peerID)
+        return try managerQueue.sync {
             guard let established = slots[peerID]?.session,
                   established.isEstablished() else {
                 throw NoiseSessionError.notEstablished
@@ -572,7 +586,8 @@ final class NoiseSessionManager: @unchecked Sendable {
         _ initiation: NoiseHandshakeInitiation,
         for peerID: PeerID
     ) -> Data? {
-        managerQueue.sync {
+        let peerID = slotKey(for: peerID)
+        return managerQueue.sync {
             guard let slot = slots[peerID],
                   slot.ordinaryInitiationID == initiation.attemptID,
                   let session = slot.session,
@@ -610,6 +625,8 @@ final class NoiseSessionManager: @unchecked Sendable {
         from peerID: PeerID,
         message: Data
     ) throws -> NoiseHandshakeProcessingResult {
+        let claimedPeerID = peerID
+        let peerID = slotKey(for: claimedPeerID)
         // Process everything within the synchronized block to prevent race conditions.
         // Return establishment metadata and publish the callback only after the
         // manager queue lock is released, avoiding both a deadlock and a window in
@@ -791,7 +808,7 @@ final class NoiseSessionManager: @unchecked Sendable {
                 )?
                 if session.isEstablished() {
                     guard let remoteKey = session.getRemoteStaticPublicKey(),
-                          authenticatedRemoteKey(remoteKey, matches: peerID) else {
+                          authenticatedRemoteKey(remoteKey, matches: claimedPeerID) else {
                         throw NoiseSessionError.peerIdentityMismatch
                     }
 
@@ -1155,7 +1172,8 @@ final class NoiseSessionManager: @unchecked Sendable {
         id idKeyPath: KeyPath<PeerSessionSlot, UUID?>,
         fire: (NoiseSession, UUID) -> Void
     ) -> Bool {
-        managerQueue.sync {
+        let peerID = slotKey(for: peerID)
+        return managerQueue.sync {
             guard let slot = slots[peerID],
                   let pending = slot[keyPath: workItemKeyPath],
                   !pending.isCancelled,
@@ -1174,6 +1192,7 @@ final class NoiseSessionManager: @unchecked Sendable {
     /// period too large to lose against a starved runner and still exercise
     /// the recovery path deterministically.
     func _test_fireSuppressedInitiationRecovery(for peerID: PeerID) {
+        let peerID = slotKey(for: peerID)
         _ = firePendingTimer(
             for: peerID,
             workItem: \.suppressedInitiationRecoveryTimeout,
@@ -1196,7 +1215,8 @@ final class NoiseSessionManager: @unchecked Sendable {
     /// Returns whether a timeout was armed, so a test can also assert that
     /// none is.
     func _test_fireOrdinaryInitiatorTimeout(for peerID: PeerID) -> Bool {
-        firePendingTimer(
+        let peerID = slotKey(for: peerID)
+        return firePendingTimer(
             for: peerID,
             workItem: \.ordinaryInitiatorTimeout,
             id: \.ordinaryInitiatorTimeoutID
@@ -1212,7 +1232,8 @@ final class NoiseSessionManager: @unchecked Sendable {
     /// Responder counterpart of `_test_fireOrdinaryInitiatorTimeout`. Also
     /// expires the rollback quarantine, which shares the responder deadline.
     func _test_fireOrdinaryResponderTimeout(for peerID: PeerID) -> Bool {
-        firePendingTimer(
+        let peerID = slotKey(for: peerID)
+        return firePendingTimer(
             for: peerID,
             workItem: \.ordinaryResponderTimeout,
             id: \.ordinaryResponderTimeoutID
@@ -1228,7 +1249,8 @@ final class NoiseSessionManager: @unchecked Sendable {
     /// The deadline the pending ordinary responder timeout is scheduled for,
     /// so tests can assert it is preserved rather than wait it out.
     func _test_ordinaryResponderDeadline(for peerID: PeerID) -> DispatchTime? {
-        managerQueue.sync {
+        let peerID = slotKey(for: peerID)
+        return managerQueue.sync {
             slots[peerID]?.ordinaryResponderDeadline
         }
     }
@@ -1237,7 +1259,8 @@ final class NoiseSessionManager: @unchecked Sendable {
     /// cancelled. The request is recorded before its callback is dispatched,
     /// so a test can assert "no further retry" without waiting for one.
     func _test_hasPendingHandshakeRecovery(for peerID: PeerID) -> Bool {
-        managerQueue.sync {
+        let peerID = slotKey(for: peerID)
+        return managerQueue.sync {
             slots[peerID]?.pendingHandshakeRecoveryID != nil
         }
     }
@@ -1262,7 +1285,8 @@ final class NoiseSessionManager: @unchecked Sendable {
         _ request: NoiseHandshakeRecoveryRequest,
         after delay: TimeInterval
     ) {
-        guard slots[request.peerID]?.pendingHandshakeRecoveryID
+        let peerID = slotKey(for: request.peerID)
+        guard slots[peerID]?.pendingHandshakeRecoveryID
                 == request.recoveryID else {
             return
         }
@@ -1273,7 +1297,7 @@ final class NoiseSessionManager: @unchecked Sendable {
         _ request: NoiseHandshakeRecoveryRequest,
         after delay: TimeInterval
     ) {
-        let peerID = request.peerID
+        let peerID = slotKey(for: request.peerID)
         guard slots[peerID]?.pendingHandshakeRecoveryID == request.recoveryID else {
             return
         }
@@ -1300,7 +1324,7 @@ final class NoiseSessionManager: @unchecked Sendable {
         _ request: NoiseHandshakeRecoveryRequest,
         expectedCallbackID: UUID
     ) {
-        let peerID = request.peerID
+        let peerID = slotKey(for: request.peerID)
         guard let slot = slots[peerID],
               slot.pendingHandshakeRecoveryID == request.recoveryID,
               slot.handshakeRecoveryCallbackID == expectedCallbackID,
@@ -1320,7 +1344,7 @@ final class NoiseSessionManager: @unchecked Sendable {
     private func consumeHandshakeRecoveryLocked(
         _ request: NoiseHandshakeRecoveryRequest
     ) {
-        let peerID = request.peerID
+        let peerID = slotKey(for: request.peerID)
         guard slots[peerID]?.pendingHandshakeRecoveryID == request.recoveryID else {
             return
         }
@@ -1348,7 +1372,8 @@ final class NoiseSessionManager: @unchecked Sendable {
     // MARK: - Encryption/Decryption
 
     func encrypt(_ plaintext: Data, for peerID: PeerID) throws -> Data {
-        try managerQueue.sync {
+        let peerID = slotKey(for: peerID)
+        return try managerQueue.sync {
             guard let session = slots[peerID]?.session else {
                 throw NoiseSessionError.sessionNotFound
             }
@@ -1364,7 +1389,8 @@ final class NoiseSessionManager: @unchecked Sendable {
         for peerID: PeerID,
         expectedSessionGeneration expected: UUID
     ) throws -> Data {
-        try managerQueue.sync {
+        let peerID = slotKey(for: peerID)
+        return try managerQueue.sync {
             guard let slot = slots[peerID],
                   let session = slot.session,
                   session.isEstablished(),
@@ -1380,7 +1406,8 @@ final class NoiseSessionManager: @unchecked Sendable {
     }
 
     func sessionGeneration(for peerID: PeerID) -> UUID? {
-        managerQueue.sync {
+        let peerID = slotKey(for: peerID)
+        return managerQueue.sync {
             guard let slot = slots[peerID],
                   slot.session?.isEstablished() == true else { return nil }
             return slot.generation
@@ -1396,7 +1423,8 @@ final class NoiseSessionManager: @unchecked Sendable {
         establishedGenerationIsReady: (UUID) -> Bool = { _ in true },
         authorizeDecrypt: () throws -> Void = {}
     ) throws -> (plaintext: Data, sessionGeneration: UUID) {
-        try managerQueue.sync {
+        let peerID = slotKey(for: peerID)
+        return try managerQueue.sync {
             let slot = slots[peerID]
             if let session = slot?.session,
                session.isEstablished(),
@@ -1435,7 +1463,8 @@ final class NoiseSessionManager: @unchecked Sendable {
     }
 
     func hasReceiveSession(for peerID: PeerID) -> Bool {
-        managerQueue.sync {
+        let peerID = slotKey(for: peerID)
+        return managerQueue.sync {
             guard let slot = slots[peerID] else { return false }
             if slot.session?.isEstablished() == true {
                 return true
@@ -1456,7 +1485,8 @@ final class NoiseSessionManager: @unchecked Sendable {
         expected: UUID,
         _ body: () -> Result
     ) -> Result? {
-        managerQueue.sync {
+        let peerID = slotKey(for: peerID)
+        return managerQueue.sync {
             guard let slot = slots[peerID],
                   slot.session?.isEstablished() == true,
                   slot.generation == expected else { return nil }

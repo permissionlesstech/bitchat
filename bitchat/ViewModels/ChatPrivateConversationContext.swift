@@ -158,6 +158,15 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     /// True when this device stores a Nostr pubkey for `noiseKey` (favorite,
     /// Nostr route or verified group binding) that differs from `nostrPubkey`.
     func storedNostrPubkeyDiffers(forNoiseKey noiseKey: Data, from nostrPubkey: String) -> Bool
+    /// Validates whether an unauthenticated-for-Noise Nostr invite/acceptance
+    /// may bind `(noiseKey, signingKey)` to `nostrNpub` without hijacking an
+    /// already-known BLE contact or pinned identity.
+    func canBindNostrIdentityFromUnauthenticatedChannel(
+        noiseKey: Data,
+        signingKey: Data,
+        nostrNpub: String,
+        hasVerifiedEd25519Binding: Bool
+    ) -> Bool
     /// True once the stores behind `storedNostrPubkeyDiffers` finished their first load.
     var nostrBindingStoresLoaded: Bool { get }
     /// Waits for that first load; `false` when a store stays unreadable.
@@ -189,6 +198,11 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     func myNoisePublicKey() -> Data
     /// Our own 32-byte Ed25519 signing public key (used to sign mutual-DM Nostr route bindings).
     func mySigningPublicKey() -> Data
+    /// Signs `data` with our Ed25519 mesh signing key (used to co-sign bidirectional invite bindings).
+    func noiseSignData(_ data: Data) -> Data?
+    /// Registers an accepted/verified invite identity; `pinSigningKey` should be
+    /// false for unsolicited Nostr bundles lacking an Ed25519 co-signature.
+    func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite, pinSigningKey: Bool)
     /// Persists that the peer favorited/unfavorited us (favorites store write).
     func updatePeerFavoritedUs(noiseKey: Data, favorited: Bool, nickname: String, nostrPublicKey: String?)
     /// Posts the incoming-private-message local notification.
@@ -230,8 +244,25 @@ extension ChatPrivateConversationContext {
     func currentNostrIdentity() -> NostrIdentity? { nil }
     func geohashForGeoDM(_ peerID: PeerID) -> String? { nil }
     func reconcileDisappearingTimer(from sourcePeerID: PeerID, to destinationPeerID: PeerID) {}
-    func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite) {}
+    func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite) {
+        registerVerifiedFriendInviteIdentity(invite, pinSigningKey: true)
+    }
+    func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite, pinSigningKey: Bool) {}
     func mySigningPublicKey() -> Data { Data() }
+    func noiseSignData(_ data: Data) -> Data? { nil }
+    func canBindNostrIdentityFromUnauthenticatedChannel(
+        noiseKey: Data,
+        signingKey: Data,
+        nostrNpub: String,
+        hasVerifiedEd25519Binding: Bool
+    ) -> Bool {
+        guard nostrBindingStoresLoaded else { return false }
+        if let existingOwner = favoriteNoiseKey(forNostrPubkey: nostrNpub),
+           existingOwner != noiseKey {
+            return false
+        }
+        return !storedNostrPubkeyDiffers(forNoiseKey: noiseKey, from: nostrNpub)
+    }
     func sendNostrRouteExchangePayload(_ payload: Data, to peerID: PeerID) {}
     func storeNostrPeerRoute(noiseKey: Data, nostrPubkey: String, nickname: String, authenticatedOverNoise: Bool) {}
     func hasStoredNostrPeerRoute(forNoiseKey noiseKey: Data) -> Bool { false }

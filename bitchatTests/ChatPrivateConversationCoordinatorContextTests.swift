@@ -8,6 +8,7 @@
 //
 
 import Testing
+import CryptoKit
 import Foundation
 import BitFoundation
 @testable import bitchat
@@ -128,7 +129,7 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
 
     @discardableResult
     func setPrivateDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String, peerID: PeerID) -> Bool {
-        guard let chat = privateChats[peerID],
+        guard var chat = privateChats[peerID],
               let index = chat.firstIndex(where: { $0.id == messageID }) else {
             return false
         }
@@ -202,7 +203,8 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     var nostrRelayConnected = true
     var nostrOutboundAllowed = true
     var myNostrIdentityOverride: NostrIdentity?
-    var mySigningKeyOverride = Data(repeating: 0x55, count: 32)
+    let mySigningPrivateKey = Curve25519.Signing.PrivateKey()
+    lazy var mySigningKeyOverride: Data = mySigningPrivateKey.publicKey.rawRepresentation
     private(set) var sentNostrRouteExchanges: [(payload: Data, peerID: PeerID)] = []
     private(set) var storedNostrPeerRoutes: [(noiseKey: Data, nostrPubkey: String, nickname: String)] = []
 
@@ -222,6 +224,9 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
         }
     }
     func mySigningPublicKey() -> Data { mySigningKeyOverride }
+    func noiseSignData(_ data: Data) -> Data? {
+        try? mySigningPrivateKey.signature(for: data)
+    }
     func sendNostrRouteExchangePayload(_ payload: Data, to peerID: PeerID) {
         sentNostrRouteExchanges.append((payload, peerID))
     }
@@ -1000,14 +1005,14 @@ struct ChatPrivateConversationCoordinatorContextTests {
         let stablePeerID = PeerID(hexData: noiseKey)
         let shortPeerID = stablePeerID.toShort()
         let senderPubkey = "feedface00112233"
-        let olderSource = makeIncomingMessage(
+        var olderSource = makeIncomingMessage(
             id: "duplicate-history",
             sender: "bob",
             content: "older source copy",
             senderPeerID: shortPeerID
         )
         olderSource.deliveryStatus = .delivered(to: "me", at: Date(timeIntervalSince1970: 10))
-        let newerDestination = makeIncomingMessage(
+        var newerDestination = makeIncomingMessage(
             id: "duplicate-history",
             sender: "bob",
             content: "newer destination copy",
@@ -1105,7 +1110,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
         let context = MockChatPrivateConversationContext()
         let coordinator = ChatPrivateConversationCoordinator(context: context)
         let stablePeerID = PeerID(hexData: Data(repeating: 0xE2, count: 32))
-        let message = makeIncomingMessage(id: "already-read", sender: "me")
+        var message = makeIncomingMessage(id: "already-read", sender: "me")
         message.deliveryStatus = .read(by: "bob", at: Date())
         context.privateChats[stablePeerID] = [message]
         context.queuedMessageIDsByPeerID[stablePeerID] = ["already-read"]
