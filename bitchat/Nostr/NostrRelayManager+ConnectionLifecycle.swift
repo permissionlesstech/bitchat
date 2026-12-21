@@ -607,6 +607,9 @@ extension NostrRelayManager {
         _ batch: [(subId: String, event: NostrEvent, expectedResetEpoch: UInt64)],
         from poolKey: RelayPoolKey
     ) {
+        if !batch.isEmpty, invalidSignatureStrikes[poolKey] != nil {
+            maybeResetInvalidSignatureEscalationForHealthyConnection(for: poolKey, now: dependencies.now())
+        }
         for item in batch {
             deliverVerifiedInboundEvent(
                 subscriptionID: item.subId,
@@ -682,6 +685,7 @@ extension NostrRelayManager {
             }
         case .ok(let eventId, let success, let reason):
             resolveConfirmedSend(eventID: eventId, poolKey: poolKey, accepted: success)
+            resolveFireAndForgetOK(eventID: eventId, poolKey: poolKey, accepted: success)
             if success {
                 _ = Self.removePendingGiftWrap(id: eventId)
                 SecureLogger.debug("✅ Accepted id=\(eventId.prefix(16))… relay=\(poolKey.pipelineKey)", category: .nostr)
@@ -737,6 +741,7 @@ extension NostrRelayManager {
     }
 
     func updateRelayStatus(_ poolKey: RelayPoolKey, isConnected: Bool, error: Error? = nil) {
+        let now = dependencies.now()
         if let index = relayIndexByKey[poolKey] {
             relayStates[index].isConnected = isConnected
             relayStates[index].lastError = error
@@ -744,7 +749,15 @@ extension NostrRelayManager {
                 relayStates[index].reconnectAttempts = 0
                 relayStates[index].nextReconnectTime = nil
             } else {
-                relayStates[index].lastDisconnectedAt = dependencies.now()
+                relayStates[index].lastDisconnectedAt = now
+            }
+        }
+        if invalidSignatureStrikes[poolKey] != nil {
+            if isConnected {
+                invalidSignatureStrikes[poolKey]?.connectedAt = now
+                invalidSignatureStrikes[poolKey]?.cooldownUntil = nil
+            } else {
+                invalidSignatureStrikes[poolKey]?.connectedAt = nil
             }
         }
         updateConnectionStatus()
@@ -832,6 +845,12 @@ extension NostrRelayManager {
         if let connection, connections[poolKey] !== connection { return }
         let removedConnection = removeConnection(for: poolKey)
         removedConnection?.cancel(with: .goingAway, reason: nil)
+        if let removedConnection {
+            requeueInFlightFireAndForgetWrites(for: poolKey, connectionID: ObjectIdentifier(removedConnection))
+        }
+        if invalidSignatureStrikes[poolKey] != nil {
+            maybeResetInvalidSignatureEscalationForHealthyConnection(for: poolKey, now: dependencies.now())
+        }
         syncActiveGeohashContexts()
         idleTeardownTokens.removeValue(forKey: poolKey)
         cancelConnectTimeoutTask(for: poolKey)
@@ -1033,6 +1052,7 @@ extension NostrRelayManager {
             relayStates[index].reconnectAttempts = 0
             relayStates[index].nextReconnectTime = nil
             relayStates[index].lastError = nil
+            invalidSignatureStrikes.removeValue(forKey: poolKey)
             subscriptions.removeValue(forKey: poolKey)
             idleTeardownTokens.removeValue(forKey: poolKey)
             cancelConnectTimeoutTask(for: poolKey)
@@ -1045,6 +1065,7 @@ extension NostrRelayManager {
             }
 
             if let connection = removeConnection(for: poolKey) {
+                requeueInFlightFireAndForgetWrites(for: poolKey, connectionID: ObjectIdentifier(connection))
                 connection.cancel(with: .goingAway, reason: nil)
                 teardownRelayInboundPipeline(for: poolKey)
             }
@@ -1070,6 +1091,15 @@ extension NostrRelayManager {
     #if DEBUG
     var debugPendingMessageQueueCount: Int {
         messageQueue.count
+    }
+
+    var debugInFlightFireAndForgetWriteCount: Int {
+        inFlightFireAndForgetWrites.count
+    }
+
+    func debugInvalidSignatureStrikeCount(for relayUrl: String) -> Int {
+        let normalized = NostrRelayURL.normalized(relayUrl) ?? relayUrl
+        return invalidSignatureStrikes[RelayPoolKey(url: normalized, context: .nostrDM)]?.strikeTimestamps.count ?? 0
     }
 
     func debugPendingSubscriptionCount(
@@ -1133,8 +1163,189 @@ extension NostrRelayManager {
         connect()
     }
 
+    // MARK: - Forged-Signature Strike Tracking & Cooldown
+
+    nonisolated static func invalidSignatureCooldownSeconds(forEscalation escalation: Int) -> TimeInterval {
+        let ladder = TransportConfig.nostrInvalidSignatureCooldownLadderSeconds
+        guard !ladder.isEmpty else { return 60.0 }
+        let index = min(max(escalation - 1, 0), ladder.count - 1)
+        return ladder[index]
+    }
+
+    func isStrikeCooldownActive(_ poolKey: RelayPoolKey) -> Bool {
+        guard let cooldownUntil = invalidSignatureStrikes[poolKey]?.cooldownUntil else { return false }
+        let now = dependencies.now()
+        if now >= cooldownUntil {
+            invalidSignatureStrikes[poolKey]?.cooldownUntil = nil
+            return false
+        }
+        let maxCooldown = TransportConfig.nostrInvalidSignatureCooldownLadderSeconds.last ?? 300.0
+        if cooldownUntil.timeIntervalSince(now) > maxCooldown {
+            let clamped = now.addingTimeInterval(maxCooldown)
+            invalidSignatureStrikes[poolKey]?.cooldownUntil = clamped
+            if let index = relayIndexByKey[poolKey] {
+                relayStates[index].nextReconnectTime = clamped
+            }
+        }
+        return true
+    }
+
+    func maybeResetInvalidSignatureEscalationForHealthyConnection(for poolKey: RelayPoolKey, now: Date) {
+        guard var state = invalidSignatureStrikes[poolKey] else { return }
+        let window = TransportConfig.nostrInvalidSignatureStrikeWindowSeconds
+        state.strikeTimestamps.removeAll { ts in
+            let age = now.timeIntervalSince(ts)
+            return age < 0 || age >= window
+        }
+        if let connectedAt = state.connectedAt {
+            let uptime = now.timeIntervalSince(connectedAt)
+            if uptime < 0 {
+                state.connectedAt = now
+            } else if state.strikeTimestamps.isEmpty,
+                      uptime >= TransportConfig.nostrInvalidSignatureHealthyResetSeconds {
+                state.escalationCount = 0
+            }
+        }
+        if state.strikeTimestamps.isEmpty && state.escalationCount == 0 && state.cooldownUntil == nil {
+            invalidSignatureStrikes.removeValue(forKey: poolKey)
+        } else {
+            invalidSignatureStrikes[poolKey] = state
+        }
+    }
+
+    /// Records a Schnorr signature verification failure for `poolKey`.
+    /// Returns `true` when the relay pool exceeded the rolling strike threshold
+    /// and has been disconnected into cooldown so the inbound consumer stops
+    /// processing remaining frames immediately.
+    func recordInvalidSignatureStrike(
+        for poolKey: RelayPoolKey,
+        connectionID: ObjectIdentifier,
+        expectedResetEpoch: UInt64
+    ) -> Bool {
+        guard inboundRouter.currentResetEpoch() == expectedResetEpoch,
+              let activeConnection = connections[poolKey],
+              ObjectIdentifier(activeConnection) == connectionID else {
+            return false
+        }
+        let now = dependencies.now()
+        let window = TransportConfig.nostrInvalidSignatureStrikeWindowSeconds
+        var state = invalidSignatureStrikes[poolKey] ?? InvalidSignatureStrikeState()
+        if state.connectedAt == nil,
+           let index = relayIndexByKey[poolKey],
+           relayStates[index].isConnected {
+            state.connectedAt = now
+        }
+        state.strikeTimestamps.removeAll { ts in
+            let age = now.timeIntervalSince(ts)
+            return age < 0 || age >= window
+        }
+        if state.strikeTimestamps.isEmpty, let connectedAt = state.connectedAt {
+            let uptime = now.timeIntervalSince(connectedAt)
+            if uptime < 0 {
+                state.connectedAt = now
+            } else if uptime >= TransportConfig.nostrInvalidSignatureHealthyResetSeconds {
+                state.escalationCount = 0
+            }
+        }
+        state.strikeTimestamps.append(now)
+        if state.strikeTimestamps.count < TransportConfig.nostrInvalidSignatureStrikeThreshold {
+            invalidSignatureStrikes[poolKey] = state
+            return false
+        }
+
+        state.strikeTimestamps.removeAll(keepingCapacity: false)
+        state.connectedAt = nil
+        state.escalationCount += 1
+        let cooldown = Self.invalidSignatureCooldownSeconds(forEscalation: state.escalationCount)
+        let cooldownUntil = now.addingTimeInterval(cooldown)
+        state.cooldownUntil = cooldownUntil
+        invalidSignatureStrikes[poolKey] = state
+
+        quarantineRelayPoolForForgedSignatures(
+            poolKey: poolKey,
+            connection: activeConnection,
+            cooldown: cooldown,
+            cooldownUntil: cooldownUntil,
+            escalation: state.escalationCount,
+            now: now
+        )
+        return true
+    }
+
+    private func quarantineRelayPoolForForgedSignatures(
+        poolKey: RelayPoolKey,
+        connection: NostrRelayConnectionProtocol,
+        cooldown: TimeInterval,
+        cooldownUntil: Date,
+        escalation: Int,
+        now: Date
+    ) {
+        guard connections[poolKey] === connection else { return }
+        SecureLogger.warning(
+            "🚫 Quarantining Nostr relay \(poolKey.pipelineKey) after \(TransportConfig.nostrInvalidSignatureStrikeThreshold) invalid signatures in \(Int(TransportConfig.nostrInvalidSignatureStrikeWindowSeconds))s (ban #\(escalation), cooldown \(Int(cooldown))s)",
+            category: .nostr
+        )
+        let removedConnection = removeConnection(for: poolKey)
+        removedConnection?.cancel(with: .policyViolation, reason: nil)
+        let quarantinedWriteKeys = inFlightFireAndForgetWrites.keys.filter { $0.poolKey == poolKey }
+        for key in quarantinedWriteKeys {
+            inFlightFireAndForgetWrites.removeValue(forKey: key)
+        }
+        syncActiveGeohashContexts()
+        idleTeardownTokens.removeValue(forKey: poolKey)
+        cancelConnectTimeoutTask(for: poolKey)
+        cancelKeepaliveTask(for: poolKey)
+        teardownRelayInboundPipeline(for: poolKey, dropBuffered: true, cancelTask: true)
+        subscriptions.removeValue(forKey: poolKey)
+        let awaitingConfirmation = confirmedSends.compactMap { eventID, state in
+            (state.awaitingPools.contains(poolKey) || state.awaitingConnectPools.contains(poolKey)) ? eventID : nil
+        }
+        for eventID in awaitingConfirmation {
+            resolveConfirmedSend(eventID: eventID, poolKey: poolKey, accepted: false)
+        }
+        if let index = relayIndexByKey[poolKey] {
+            relayStates[index].isConnected = false
+            relayStates[index].lastError = RelaySecurityError.forgedSignatureFlood
+            relayStates[index].lastDisconnectedAt = now
+            relayStates[index].nextReconnectTime = cooldownUntil
+        }
+        updateConnectionStatus()
+        settleEOSETrackers(droppingPoolKey: poolKey)
+
+        guard dependencies.activationAllowed(), relayIndexByKey[poolKey] != nil else { return }
+        scheduleStrikeCooldownReconnect(for: poolKey, cooldown: cooldown, cooldownUntil: cooldownUntil)
+    }
+
+    private func scheduleStrikeCooldownReconnect(
+        for poolKey: RelayPoolKey,
+        cooldown: TimeInterval,
+        cooldownUntil: Date
+    ) {
+        let gen = connectionGeneration
+        dependencies.scheduleAfter(cooldown) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      gen == self.connectionGeneration,
+                      self.dependencies.activationAllowed(),
+                      let index = self.relayIndexByKey[poolKey],
+                      self.invalidSignatureStrikes[poolKey]?.cooldownUntil == cooldownUntil,
+                      !self.relayStates[index].isConnected,
+                      self.connections[poolKey] == nil else {
+                    return
+                }
+                self.invalidSignatureStrikes[poolKey]?.cooldownUntil = nil
+                self.relayStates[index].nextReconnectTime = nil
+                self.relayStates[index].lastError = nil
+                self.connectToRelayPool(poolKey)
+            }
+        }
+    }
+
     // MARK: - Failure classification
     func isPermanentlyFailed(_ poolKey: RelayPoolKey) -> Bool {
+        if isStrikeCooldownActive(poolKey) {
+            return true
+        }
         guard let index = relayIndexByKey[poolKey] else { return false }
         let r = relayStates[index]
         return backoffPolicy.isPermanentlyFailed(

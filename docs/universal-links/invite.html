@@ -40,7 +40,7 @@
   </noscript>
   <script>
     (function () {
-      const path = location.pathname.replace(/\/+$/, '');
+      const path = location.pathname.replace(/\/+$/, '').toLowerCase();
       const isCrew = path === '/crew';
       const scheme = isCrew ? 'bitchat://crew' : 'bitchat://invite';
       const allowedKeys = isCrew
@@ -78,8 +78,8 @@
       const hashIsInvite = fromHash.some((pair) => pair.startsWith('b='));
       const pairs = hashIsInvite || fromSearch.length === 0 ? fromHash : fromSearch;
 
-      // Leave the address bar as it is. Released apps read only `?` links, so a
-      // copied `#` link would not work for them. A reload keeps the invite.
+      // Leave the address bar as it is so reloads keep the invite and any
+      // legacy `?` link remains copyable without rewriting history.
       const encodedParams = pairs.join('&');
       const openBtn = document.getElementById('open-app');
       if (openBtn) {
