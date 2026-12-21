@@ -609,13 +609,13 @@ private struct PlaceFeedContent: View {
                         HStack(spacing: 4) {
                             if option == .localOnly {
                                 Image(systemName: "location.fill")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.bitchatSystem(size: 10, weight: .semibold))
                             } else if option == .verifiedPoW {
                                 Image(systemName: "bolt.shield.fill")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.bitchatSystem(size: 10, weight: .semibold))
                             } else if option == .vouched {
                                 Image(systemName: "checkmark.seal.fill")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.bitchatSystem(size: 10, weight: .semibold))
                             }
                             Text(filterTitle(option))
                                 .bitchatFont(size: 12, weight: isSelected ? .semibold : .medium)
@@ -635,7 +635,7 @@ private struct PlaceFeedContent: View {
                 if userTorEnabled {
                     HStack(spacing: 3) {
                         Image(systemName: "shield.lefthalf.filled")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.bitchatSystem(size: 10, weight: .semibold))
                         Text(String(localized: "place_feed.badge.tor", defaultValue: "Tor", comment: "Indicator that Place Feed traffic is routed over Tor"))
                             .bitchatFont(size: 11, weight: .semibold)
                     }
@@ -690,7 +690,7 @@ private struct PlaceFeedContent: View {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundColor(palette.alertRed)
-                        .font(.system(size: 12))
+                        .font(.bitchatSystem(size: 12))
                     Text(error)
                         .bitchatFont(size: 12)
                         .foregroundColor(palette.primary)
@@ -709,7 +709,7 @@ private struct PlaceFeedContent: View {
     private var emptyStateCard: some View {
         VStack(spacing: 10) {
             Image(systemName: isFiltering ? "line.3.horizontal.decrease.circle" : "text.bubble")
-                .font(.system(size: 24, weight: .medium))
+                .font(.bitchatSystem(size: 24, weight: .medium))
                 .foregroundColor(palette.secondary)
                 .frame(width: 52, height: 52)
                 .background(palette.cardBackground)
@@ -886,7 +886,7 @@ private struct PlaceFeedComposerBar: View {
                 Button(action: onToggleIdentity) {
                     HStack(spacing: 4) {
                         Image(systemName: isPublicHandleActive ? "person.crop.circle.fill" : "theatermasks.fill")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.bitchatSystem(size: 10, weight: .semibold))
                             .foregroundColor(isPublicHandleActive ? palette.accent : PeerColorContrast.selfColor(isDark: colorScheme == .dark))
                         Text(
                             String(
@@ -899,7 +899,7 @@ private struct PlaceFeedComposerBar: View {
                         .foregroundColor(palette.secondary)
                         .lineLimit(1)
                         Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.bitchatSystem(size: 9, weight: .semibold))
                             .foregroundColor(palette.secondary.opacity(0.75))
                     }
                     .padding(.horizontal, 7)
@@ -940,7 +940,7 @@ private struct PlaceFeedComposerBar: View {
                             .foregroundColor(palette.secondary)
                     } else if !pendingAttachments.isEmpty {
                         Image(systemName: "photo.badge.checkmark")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.bitchatSystem(size: 11, weight: .semibold))
                             .foregroundColor(palette.locationAccent)
                         Text(
                             pendingAttachments.count == 1
@@ -954,7 +954,7 @@ private struct PlaceFeedComposerBar: View {
                             pendingAttachments.removeAll()
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 13))
+                                .font(.bitchatSystem(size: 13))
                                 .foregroundColor(palette.secondary)
                         }
                         .buttonStyle(.plain)
@@ -962,7 +962,7 @@ private struct PlaceFeedComposerBar: View {
                         .accessibilityHint(Text(verbatim: "Removes attached photos from this post"))
                     } else if let mediaUploadError {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 11))
+                            .font(.bitchatSystem(size: 11))
                             .foregroundColor(palette.alertRed)
                         Text(mediaUploadError)
                             .bitchatFont(size: 11)
@@ -973,7 +973,7 @@ private struct PlaceFeedComposerBar: View {
                             self.mediaUploadError = nil
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 13))
+                                .font(.bitchatSystem(size: 13))
                                 .foregroundColor(palette.secondary)
                         }
                         .buttonStyle(.plain)
@@ -987,7 +987,7 @@ private struct PlaceFeedComposerBar: View {
             HStack(alignment: .bottom, spacing: 8) {
                 Button(action: onAttachPhoto) {
                     Image(systemName: "photo")
-                        .font(.system(size: 17, weight: .medium))
+                        .font(.bitchatSystem(size: 17, weight: .medium))
                         .foregroundColor(pendingAttachments.isEmpty ? palette.secondary : palette.locationAccent)
                         .frame(width: 32, height: 32)
                 }
@@ -1024,7 +1024,7 @@ private struct PlaceFeedComposerBar: View {
                             .frame(width: 32, height: 32)
                     } else {
                         Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 26, weight: .medium))
+                            .font(.bitchatSystem(size: 26, weight: .medium))
                             .foregroundColor(sendEnabled ? palette.accent : palette.secondary.opacity(0.4))
                             .frame(width: 32, height: 32)
                     }

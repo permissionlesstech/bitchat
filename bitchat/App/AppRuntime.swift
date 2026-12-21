@@ -64,7 +64,8 @@ final class AppRuntime {
         dependencies: AppRuntimeDependencies? = nil,
         transport: Transport? = nil,
         nostrTransport: NostrTransport? = nil,
-        userDefaults: UserDefaults = .standard
+        userDefaults: UserDefaults = .standard,
+        viewServices: AppViewServices? = nil
     ) {
         if !TestEnvironment.isRunningTests {
             PrivacyModeSettings.migrateLegacyInstallIfNeeded()
@@ -153,8 +154,12 @@ final class AppRuntime {
                 chatVMForPublicModel?.meshService.myPeerID
             }
         )
+        let resolvedViewServices = viewServices ?? AppViewServices(locationStateManager: locationManager)
         self.privateInboxModel = PrivateInboxModel(conversations: conversations)
-        self.locationChannelsModel = LocationChannelsModel(manager: locationManager)
+        self.locationChannelsModel = LocationChannelsModel(
+            manager: locationManager,
+            network: resolvedViewServices.networkActivationService
+        )
         self.privateConversationModel = PrivateConversationModel(
             chatViewModel: self.chatViewModel,
             conversations: conversations,
@@ -189,10 +194,14 @@ final class AppRuntime {
             resolvedSharedContentStore = nil
         }
         let sharedContentImportModel = SharedContentImportModel(store: resolvedSharedContentStore)
+        var cancelPendingHandoffDrain: (@MainActor () -> Void)?
         self.appChromeModel = AppChromeModel(
             chatViewModel: self.chatViewModel,
             privateInboxModel: self.privateInboxModel,
-            onPanicWipe: { sharedContentImportModel.discardAll() }
+            onPanicWipe: {
+                cancelPendingHandoffDrain?()
+                sharedContentImportModel.discardAll()
+            }
         )
         let chatViewModel = self.chatViewModel
         self.boardAlertsModel = BoardAlertsModel(
@@ -223,7 +232,8 @@ final class AppRuntime {
             peerListModel: peerListModel,
             appChromeModel: appChromeModel,
             boardAlertsModel: boardAlertsModel,
-            sharedContentImportModel: sharedContentImportModel
+            sharedContentImportModel: sharedContentImportModel,
+            viewServices: resolvedViewServices
         )
         if !dependencies.isApplicationBackgrounded() && chatViewModel.networkActivationAllowed {
             dependencies.prefetchGeoRelays()
@@ -236,11 +246,15 @@ final class AppRuntime {
                 clearDeliveredNotificationIDs: dependencies.clearDeliveredNotificationIDs,
                 consumePushAuthenticatedHandoff: dependencies.consumePushAuthenticatedHandoff,
                 drainPushAuthenticatedHandoffs: dependencies.drainPushAuthenticatedHandoffs,
-                addCrewInviteFavorite: dependencies.addCrewInviteFavorite
+                addCrewInviteFavorite: dependencies.addCrewInviteFavorite,
+                pushHandoffStoreWaitTimeout: dependencies.pushHandoffStoreWaitTimeout
             )
         )
         appChromeModel.acceptCrewInvite = { [weak routes = self.routes] crewInvite in
             routes?.acceptCrewInvite(crewInvite)
+        }
+        cancelPendingHandoffDrain = { [weak routes = self.routes] in
+            routes?.cancelPendingHandoffDrain()
         }
         bindRuntimeObservers()
         appChromeModel.setOnRetryTor { [weak self] in
@@ -249,6 +263,82 @@ final class AppRuntime {
         dependencies.attachNotificationDelegate(self)
         dependencies.registerNotificationCategories()
     }
+
+    #if DEBUG
+    /// Constructs an isolated runtime for `--ui-testing` launches using an
+    /// ephemeral in-memory keychain, per-launch `UserDefaults` suite, and a
+    /// `BLEService` with CoreBluetooth managers disabled so system permission
+    /// alerts and background networking never interfere with XCUITest.
+    static func makeForUITesting() -> AppRuntime {
+        let keychain = PreviewKeychainManager()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let identityManager = SecureIdentityStateManager(keychain)
+        let transport = BLEService(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: identityManager,
+            initializeBluetoothManagers: false
+        )
+        let defaults = TestEnvironment.appUserDefaults
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bitchat-ui-tests-\(UUID().uuidString)")
+        let wallet = CashuWalletStore(
+            keychain: keychain,
+            fileStore: AppSupportFileStore(
+                fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+                subdirectory: "cashu",
+                fileName: "wallet.sealed",
+                protection: .untilFirstUserAuthentication
+            )
+        )
+        let radarStore = CrewRadarStore()
+        let triBand = TriBandRadioCoordinator(
+            uwbService: UWBRangingService(userDefaults: defaults),
+            wifiBulkService: WiFiBulkTransferService(userDefaults: defaults),
+            loraBridgeService: LoRaBridgeService(userDefaults: defaults),
+            crewRadarStore: radarStore
+        )
+        let locationManager = LocationChannelManager(storage: defaults)
+        let networkActivation = NetworkActivationService.makeForUITesting(storage: defaults)
+        let pushWakeup = PushWakeupService(
+            keychain: keychain,
+            defaults: defaults,
+            dependencies: .uiTesting
+        )
+        #if os(iOS)
+        let isolatedServices = AppViewServices(
+            bridgeService: BridgeService(defaults: defaults),
+            cashuWalletStore: wallet,
+            triBandRadioCoordinator: triBand,
+            crewRadarStore: radarStore,
+            locationStateManager: locationManager,
+            networkActivationService: networkActivation,
+            pushWakeupService: pushWakeup,
+            systemPTTChannelManager: SystemPTTChannelManager(isRuntimeAvailable: { false })
+        )
+        #else
+        let isolatedServices = AppViewServices(
+            bridgeService: BridgeService(defaults: defaults),
+            cashuWalletStore: wallet,
+            triBandRadioCoordinator: triBand,
+            crewRadarStore: radarStore,
+            locationStateManager: locationManager,
+            networkActivationService: networkActivation,
+            pushWakeupService: pushWakeup
+        )
+        #endif
+        return AppRuntime(
+            keychain: keychain,
+            idBridge: idBridge,
+            sharedContentStore: SharedContentStore(defaults: defaults),
+            dependencies: .uiTesting(locationManager: locationManager),
+            transport: transport,
+            nostrTransport: nil,
+            userDefaults: defaults,
+            viewServices: isolatedServices
+        )
+    }
+    #endif
 
     func retryTorBootstrap() {
         guard chatViewModel.networkActivationAllowed,

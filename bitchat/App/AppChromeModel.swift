@@ -7,7 +7,9 @@ import Observation
 @Observable
 @MainActor
 final class AppChromeModel {
-    private(set) var hasUnreadPrivateMessages = false
+    var hasUnreadPrivateMessages: Bool {
+        privateInboxModel.hasUnreadConversations
+    }
     var nickname: String
     var showingFingerprintFor: PeerID?
     var isAppInfoPresented = false
@@ -84,6 +86,7 @@ final class AppChromeModel {
     #endif
 
     @ObservationIgnored private let chatViewModel: ChatViewModel
+    @ObservationIgnored private let privateInboxModel: PrivateInboxModel
     @ObservationIgnored private let onPanicWipe: () -> Void
     @ObservationIgnored private var onRetryTorHandler: () -> Void
     /// Adds a crew link's inviter as a favorite. Set by `AppRuntime`.
@@ -104,10 +107,10 @@ final class AppChromeModel {
         onRetryTor: @escaping () -> Void = {}
     ) {
         self.chatViewModel = chatViewModel
+        self.privateInboxModel = privateInboxModel
         self.onPanicWipe = onPanicWipe
         self.onRetryTorHandler = onRetryTor
         self.nickname = chatViewModel.nickname
-        self.hasUnreadPrivateMessages = !privateInboxModel.unreadPeerIDs.isEmpty
         self.showBluetoothAlert = chatViewModel.showBluetoothAlert
         self.bluetoothAlertMessage = chatViewModel.bluetoothAlertMessage
         self.bluetoothState = chatViewModel.bluetoothState
@@ -115,7 +118,7 @@ final class AppChromeModel {
         self.torTransientStatus = chatViewModel.torTransientStatus
         self.panicWipeBlocked = chatViewModel.panicRecoveryBlocked
 
-        bind(privateInboxModel: privateInboxModel)
+        bind()
     }
 
     func setNickname(_ nickname: String) {
@@ -295,23 +298,7 @@ final class AppChromeModel {
         chatViewModel.panicClearAllData()
     }
 
-    private func bind(privateInboxModel: PrivateInboxModel) {
-        privateInboxModel.unreadConversationsPublisher
-            .map { ids in
-                ids.contains { id in
-                    if case .direct = id { return true }
-                    return false
-                }
-            }
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] hasUnread in
-                guard let self, self.hasUnreadPrivateMessages != hasUnread else { return }
-                self.hasUnreadPrivateMessages = hasUnread
-            }
-            .store(in: &cancellables)
-
+    private func bind() {
         chatViewModel.nicknamePublisher
             .removeDuplicates(by: { $0.utf8.elementsEqual($1.utf8) })
             .dropFirst()
