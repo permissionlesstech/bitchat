@@ -417,15 +417,24 @@ final class InboundFrameRouter: @unchecked Sendable {
         }
     }
 
-    /// Finish a relay's stream. The consumer drains any already-buffered frames
-    /// before exiting, so in-flight verified events are still delivered.
-    func finishPipeline(for relayUrl: String) {
+    /// Finish a relay's stream. By default the consumer drains any already-buffered
+    /// frames before exiting so in-flight verified events are still delivered;
+    /// quarantined relays pass `dropBuffered: true, cancelTask: true` to stop
+    /// verifying queued forged frames immediately.
+    func finishPipeline(
+        for relayUrl: String,
+        dropBuffered: Bool = false,
+        cancelTask: Bool = false
+    ) {
         lock.lock()
         activeConnections.removeValue(forKey: relayUrl)
         let queue = queues.removeValue(forKey: relayUrl)
-        tasks.removeValue(forKey: relayUrl)
+        let task = tasks.removeValue(forKey: relayUrl)
         lock.unlock()
-        queue?.finish()
+        queue?.finish(dropBuffered: dropBuffered)
+        if cancelTask {
+            task?.cancel()
+        }
     }
 
     func finishAll(cancelTasks: Bool = false) {

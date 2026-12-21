@@ -628,7 +628,10 @@ final class NostrTransport: Transport, @unchecked Sendable {
     ) {
         let generation = dependencies.ackPacer.fastGeneration()
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self else {
+                completion(false, nil)
+                return
+            }
             guard dependencies.ackPacer.fastGeneration() == generation else {
                 completion(false, nil)
                 return
