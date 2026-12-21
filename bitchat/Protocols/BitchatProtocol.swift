@@ -71,7 +71,7 @@ import Foundation
 /// Types of payloads embedded within noiseEncrypted messages.
 /// The first byte of decrypted Noise payload indicates the type.
 /// This provides privacy - observers can't distinguish message types.
-enum NoisePayloadType: UInt8 {
+enum NoisePayloadType: UInt8, Sendable {
     // Messages and status
     case privateMessage = 0x01      // Private chat message
     case readReceipt = 0x02         // Message was read
@@ -97,7 +97,7 @@ enum NoisePayloadType: UInt8 {
     // Tri-Band Radio signaling (authenticated inside an established Noise XX session):
     // UWB NearbyInteraction discovery token + proximity-verify challenge exchange.
     case uwbHandshake = 0x23
-    // P2P Wi-Fi bulk transfer offer (ephemeral Bonjour/Wi-Fi Aware rendezvous + ChaChaPoly key).
+    // P2P Wi-Fi bulk transfer offer (ephemeral AWDL/Bonjour rendezvous + ChaChaPoly key).
     case wifiBulkOffer = 0x24
     // P2P Wi-Fi bulk transfer accept/decline response.
     case wifiBulkAccept = 0x25
@@ -119,6 +119,13 @@ enum NoisePayloadType: UInt8 {
     static func isPrivateFile(rawValue: UInt8?) -> Bool {
         guard let rawValue else { return false }
         return rawValue == privateFile.rawValue || rawValue == prereleasePrivateFileRawValue
+    }
+
+    static func isTriBandControl(rawValue: UInt8?) -> Bool {
+        guard let rawValue else { return false }
+        return rawValue == uwbHandshake.rawValue
+            || rawValue == wifiBulkOffer.rawValue
+            || rawValue == wifiBulkAccept.rawValue
     }
 
     var description: String {

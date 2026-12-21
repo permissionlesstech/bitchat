@@ -10,6 +10,7 @@ struct ContentPeopleSheetModalPresentationState {
     var isImagePreviewPresented = false
     var isVerificationSheetPresented = false
     var isContactDetailPresented = false
+    var isSenderProfilePresented = false
     var legacyPrivateMediaConsentRequest: LegacyPrivateMediaConsentRequest? = nil
     var isVoiceAlertPresented = false
     var isShareImportAlertPresented = false
@@ -20,6 +21,7 @@ struct ContentPeopleSheetModalPresentationState {
         isImagePreviewPresented
             || isVerificationSheetPresented
             || isContactDetailPresented
+            || isSenderProfilePresented
             || legacyPrivateMediaConsentRequest != nil
             || isVoiceAlertPresented
             || isShareImportAlertPresented
@@ -46,6 +48,7 @@ struct ContentPeopleSheetView: View {
     @State private var showVerifySheet = false
     @State private var showWalkieTalkieSheet = false
     @State private var isImagePreviewPresented = false
+    @State private var activeChildModalIDs: Set<UUID> = []
     @ThemedPalette private var palette
 
     let headerHeight: CGFloat
@@ -69,6 +72,7 @@ struct ContentPeopleSheetView: View {
             isImagePreviewPresented: isImagePreviewPresented,
             isVerificationSheetPresented: showVerifySheet,
             isContactDetailPresented: appChromeModel.showingFingerprintFor != nil,
+            isSenderProfilePresented: !activeChildModalIDs.isEmpty,
             legacyPrivateMediaConsentRequest:
                 conversationUIModel.legacyPrivateMediaConsentRequest,
             isVoiceAlertPresented: includingVoiceAlert && voiceRecordingVM.showAlert,
@@ -110,11 +114,13 @@ struct ContentPeopleSheetView: View {
             get: {
                 scenePhase == .active
                     && appChromeModel.showBluetoothAlert
+                    && !appChromeModel.isFriendInviteHoldingAlerts
                     && !hasModalPresentation
             },
             set: { isPresented in
                 guard !isPresented,
                       scenePhase == .active,
+                      !appChromeModel.isFriendInviteHoldingAlerts,
                       !hasModalPresentation else {
                     return
                 }
@@ -211,8 +217,16 @@ struct ContentPeopleSheetView: View {
             }
         }
         .environment(\.composerDraftModel, draftModel)
+        .environment(\.reportChildModalPresentation, ChildModalPresentationAction { id, presented in
+            if presented {
+                activeChildModalIDs.insert(id)
+            } else {
+                activeChildModalIDs.remove(id)
+            }
+        })
         .foregroundColor(palette.primary)
         .modifier(LegacyPrivateMediaConsentAlertModifier(isActive: true))
+        .modifier(PendingFriendInviteSheet(isActive: !hasModalPresentation))
         #if os(macOS)
         .frame(minWidth: 420, minHeight: 520)
         #endif
@@ -303,6 +317,7 @@ struct ContentPeopleListView: View {
                                 action: { showVerifySheet = true }
                             )
                             .help(String(localized: "content.help.verification", comment: "Help text for verification button"))
+                            .accessibilityIdentifier("bitchat.peers.verify_qr")
                         }
                     },
                     onClose: {
@@ -431,6 +446,7 @@ struct ContentPeopleListView: View {
                 // ordering.
                 .id(activeChannelID)
             }
+            .accessibilityIdentifier("bitchat.peers.list")
             #if os(iOS)
             .scrollDismissesKeyboard(.interactively)
             #endif

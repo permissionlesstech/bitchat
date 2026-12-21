@@ -73,7 +73,7 @@ struct BridgePeopleList: View {
 
                                 HStack(spacing: 4) {
                                     Image(systemName: "network")
-                                        .font(.system(size: 11, weight: .medium))
+                                        .font(.bitchatSystem(size: 11, weight: .medium))
                                         .foregroundColor(Color.cyan.opacity(0.9))
                                     Text(verbatim: Strings.sectionTitle)
                                         .bitchatFont(size: 12)

@@ -357,6 +357,7 @@ final class MessageRouter {
         for peerID: PeerID,
         recipientKey: Data
     ) {
+        guard routes.isNostrDeliveryAllowed?() ?? true else { return }
         let inFlightKey = PeerMessageKey(peerID: peerID, messageID: message.messageID)
         guard !message.bridgeAccepted, let bridgeCourierDeposit,
               let token = attempts[inFlightKey, default: .init()].beginBridgeDeposit() else { return }
@@ -585,8 +586,18 @@ final class MessageRouter {
         favorites.removeAll()
     }
 
-    func sendFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {
-        favorites.send(to: peerID, isFavorite: isFavorite)
+    func sendFavoriteNotification(
+        to peerID: PeerID,
+        isFavorite: Bool,
+        recipientNpubHint: String? = nil,
+        customFavoritePayload: String? = nil
+    ) {
+        favorites.send(
+            to: peerID,
+            isFavorite: isFavorite,
+            recipientNpubHint: recipientNpubHint,
+            customFavoritePayload: customFavoritePayload
+        )
     }
 
     private func canTransmit(
@@ -797,40 +808,40 @@ final class MessageRouter {
     func flushOutbox(for peerID: PeerID) {
         favorites.flush(for: peerID)
         let aliases = outbox.aliases(for: peerID)
-        guard !aliases.isEmpty else { return }
-        if aliases.count == 1, let single = aliases.first {
-            _ = flushOutbox(for: single, fallbackPeerID: peerID, persist: true)
-            return
-        }
-
-        let entries = outbox.entries(for: aliases)
-        let currentDate = now()
-        var outboxChanged = false
-        for entry in entries {
-            if flushQueuedMessage(entry.message, for: entry.peerID, fallbackPeerID: peerID, now: currentDate) {
-                outboxChanged = true
-            }
-        }
-        if outboxChanged {
+        if flushOutboxAliases(aliases, fallbackPeerID: peerID, now: now()) {
             persistOutbox()
         }
     }
 
-    private func flushOutbox(for peerID: PeerID, fallbackPeerID: PeerID? = nil, persist: Bool) -> Bool {
-        guard let queued = outbox.snapshot[peerID], !queued.isEmpty else { return false }
-        SecureLogger.debug("Flushing outbox for \(peerID.id.prefix(8))… count=\(queued.count)", category: .routing)
+    private func flushOutboxAliases(
+        _ aliases: [PeerID],
+        fallbackPeerID: PeerID?,
+        now currentDate: Date
+    ) -> Bool {
+        guard !aliases.isEmpty else { return false }
+        if aliases.count == 1, let single = aliases.first {
+            guard let queued = outbox.snapshot[single], !queued.isEmpty else { return false }
+            SecureLogger.debug("Flushing outbox for \(single.id.prefix(8))… count=\(queued.count)", category: .routing)
 
-        let currentDate = now()
-        var outboxChanged = false
-
-        for message in queued {
-            if flushQueuedMessage(message, for: peerID, fallbackPeerID: fallbackPeerID, now: currentDate) {
-                outboxChanged = true
+            var outboxChanged = false
+            for message in queued {
+                if flushQueuedMessage(message, for: single, fallbackPeerID: fallbackPeerID, now: currentDate) {
+                    outboxChanged = true
+                }
             }
+            return outboxChanged
         }
 
-        if persist && outboxChanged {
-            persistOutbox()
+        let entries = outbox.entries(for: aliases)
+        guard !entries.isEmpty else { return false }
+        SecureLogger.debug("Flushing outbox across \(aliases.count) aliases count=\(entries.count)", category: .routing)
+
+        var outboxChanged = false
+        for entry in entries {
+            let effectiveFallback = fallbackPeerID ?? aliases.first(where: { $0 != entry.peerID })
+            if flushQueuedMessage(entry.message, for: entry.peerID, fallbackPeerID: effectiveFallback, now: currentDate) {
+                outboxChanged = true
+            }
         }
         return outboxChanged
     }
@@ -1046,8 +1057,13 @@ final class MessageRouter {
     func flushAllOutbox() {
         favorites.flush()
         var anyChanged = false
-        for key in Array(outbox.snapshot.keys) {
-            if flushOutbox(for: key, persist: false) {
+        var visited = Set<PeerID>()
+        let currentDate = now()
+        for key in outbox.snapshot.keys.sorted() {
+            guard visited.insert(key).inserted else { continue }
+            let aliases = outbox.aliases(for: key)
+            visited.formUnion(aliases)
+            if flushOutboxAliases(aliases, fallbackPeerID: nil, now: currentDate) {
                 anyChanged = true
             }
         }

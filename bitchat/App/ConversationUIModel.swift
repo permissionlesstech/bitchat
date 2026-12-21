@@ -20,15 +20,17 @@ final class ConversationUIModel {
     private(set) var activeLiveVoiceTalker: String?
     /// Peer talking live in a direct message right now, if any.
     private(set) var activeDirectLiveVoiceTalker: LiveVoiceTalker?
-    /// Bumped when verified fingerprints change so message rows reading
-    /// `formatMessage`/`formatMessageHeader` re-render their inline verified
-    /// seal without invalidating composers or headers.
-    private(set) var verifiedRenderRevision: UInt64 = 0
+    /// Tracks `PeerIdentityStore.verifiedFingerprintsRevision` directly under
+    /// `@Observable` so message rows reading `formatMessage`/`formatMessageHeader`
+    /// re-render their inline verified seal without Combine bridging or
+    /// invalidating composers or headers.
+    var verifiedRenderRevision: UInt64 {
+        chatViewModel.peerIdentityStore.verifiedFingerprintsRevision
+    }
 
     @ObservationIgnored private let chatViewModel: ChatViewModel
     @ObservationIgnored private let privateConversationModel: PrivateConversationModel
     @ObservationIgnored private let conversations: ConversationStore
-    private var activeChannel: ChannelID
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
     /// My geochat sender ID for the location channel on screen, kept with the
     /// public key it was built from. `publicKeyHex` hex-encodes on every
@@ -48,11 +50,14 @@ final class ConversationUIModel {
         self.chatViewModel = chatViewModel
         self.privateConversationModel = privateConversationModel
         self.conversations = conversations
-        self.activeChannel = conversations.activeChannel
         self.currentNickname = chatViewModel.nickname
-        self.canSendMediaInCurrentContext = chatViewModel.canSendMediaInCurrentContext
-        self.canSendVoiceInCurrentContext = chatViewModel.canSendMediaInCurrentContext
-            || (privateConversationModel.selectedPeerID?.isGroup == true)
+        let capabilities = Self.sendCapabilities(
+            selectedPeerID: conversations.selectedPrivatePeerID,
+            activeChannel: conversations.activeChannel,
+            isActiveGroup: { chatViewModel.isActiveGroup($0) }
+        )
+        self.canSendMediaInCurrentContext = capabilities.canSendMedia
+        self.canSendVoiceInCurrentContext = capabilities.canSendVoice
         self.activeLiveVoiceTalker = chatViewModel.activePublicVoiceTalker
         self.activeDirectLiveVoiceTalker = chatViewModel.activeDirectVoiceTalker
         self.legacyPrivateMediaConsentRequest = chatViewModel.legacyPrivateMediaConsentRequest
@@ -66,6 +71,10 @@ final class ConversationUIModel {
 
     func setCurrentTheme(_ theme: AppTheme) {
         chatViewModel.currentTheme = theme
+    }
+
+    func setVoiceCapturePanicHandler(_ handler: (@MainActor () -> Void)?, id: UUID) {
+        chatViewModel.setVoiceCapturePanicHandler(handler, id: id)
     }
 
     @discardableResult
@@ -235,8 +244,6 @@ final class ConversationUIModel {
     /// My geochat sender ID in the location channel on screen (nil on #mesh),
     /// memoized in `ownGeoChatSender`.
     private func ownGeoChatPeerID() -> PeerID? {
-        // The store's channel, not the mirrored `activeChannel`, which trails
-        // a switch by a runloop turn.
         guard case .location(let channel) = conversations.activeChannel,
               let identity = chatViewModel.geohashIdentity(for: channel.geohash)
         else { return nil }
@@ -295,7 +302,7 @@ final class ConversationUIModel {
 
     /// Availability of live push-to-talk for the currently active conversation.
     func currentLiveVoiceAvailability() -> ChatViewModel.LiveVoiceAvailability {
-        _ = activeChannel
+        _ = conversations.activeChannel
         _ = privateConversationModel.selectedPeerID
         _ = privateConversationModel.selectedHeaderState
         return chatViewModel.currentLiveVoiceAvailability()
@@ -324,7 +331,7 @@ final class ConversationUIModel {
             }
             return direct.nickname
         }
-        guard activeChannel == .mesh else { return nil }
+        guard conversations.activeChannel == .mesh else { return nil }
         return activeLiveVoiceTalker
     }
 
@@ -384,63 +391,69 @@ final class ConversationUIModel {
             }
             .store(in: &cancellables)
 
-        conversations.$activeChannel
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] channel in
-                self?.activeChannel = channel
-                if channel == .mesh {
-                    self?.ownGeoChatSender = nil
-                }
-                self?.refreshComputedState()
-            }
-            .store(in: &cancellables)
+        observeConversationContext()
 
-        conversations.$selectedPrivatePeerID
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refreshComputedState()
-            }
-            .store(in: &cancellables)
-
-        // Verify/unverify while a public timeline is open must repaint
-        // existing rows so the inline verified checkmark updates immediately.
-        chatViewModel.peerIdentityStore.$verifiedFingerprints
-            .removeDuplicates()
+        chatViewModel.groupStore.$groups
             .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.verifiedRenderRevision &+= 1
+                self?.refreshComputedState()
             }
             .store(in: &cancellables)
     }
 
-    private func refreshComputedState() {
-        let canSendMedia: Bool
-        let canSendVoice: Bool
-        if let selectedPeerID = privateConversationModel.selectedPeerID {
-            // Image transfer is not wired for groups in v1; live voice PTT is.
-            canSendMedia = !(selectedPeerID.isGeoDM || selectedPeerID.isGeoChat || selectedPeerID.isGroup)
-            canSendVoice = !(selectedPeerID.isGeoDM || selectedPeerID.isGeoChat)
-        } else {
-            switch activeChannel {
-            case .mesh:
-                canSendMedia = true
-                canSendVoice = true
-            case .location:
-                canSendMedia = false
-                canSendVoice = false
+    private static func sendCapabilities(
+        selectedPeerID: PeerID?,
+        activeChannel: ChannelID,
+        isActiveGroup: (PeerID) -> Bool
+    ) -> (canSendMedia: Bool, canSendVoice: Bool) {
+        if let selectedPeerID {
+            // Image transfer is not wired for groups in v1; live voice PTT is
+            // available only while this device is an active group member.
+            let canSendMedia = !(selectedPeerID.isGeoDM || selectedPeerID.isGeoChat || selectedPeerID.isGroup)
+            let canSendVoice = selectedPeerID.isGroup
+                ? isActiveGroup(selectedPeerID)
+                : !(selectedPeerID.isGeoDM || selectedPeerID.isGeoChat)
+            return (canSendMedia, canSendVoice)
+        }
+        switch activeChannel {
+        case .mesh:
+            return (true, true)
+        case .location:
+            return (false, false)
+        }
+    }
+
+    private func observeConversationContext() {
+        withObservationTracking {
+            _ = conversations.activeChannel
+            _ = conversations.selectedPrivatePeerID
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.observeConversationContext()
+                if self.conversations.activeChannel == .mesh {
+                    self.ownGeoChatSender = nil
+                }
+                self.refreshComputedState()
             }
         }
+    }
+
+    private func refreshComputedState() {
+        let capabilities = Self.sendCapabilities(
+            selectedPeerID: conversations.selectedPrivatePeerID,
+            activeChannel: conversations.activeChannel,
+            isActiveGroup: { chatViewModel.isActiveGroup($0) }
+        )
         // Every write republishes to every message row, and most triggers
         // (each peer, favorite or status refresh of the selection) leave the
         // value as it was.
-        if canSendMediaInCurrentContext != canSendMedia {
-            canSendMediaInCurrentContext = canSendMedia
+        if canSendMediaInCurrentContext != capabilities.canSendMedia {
+            canSendMediaInCurrentContext = capabilities.canSendMedia
         }
-        if canSendVoiceInCurrentContext != canSendVoice {
-            canSendVoiceInCurrentContext = canSendVoice
+        if canSendVoiceInCurrentContext != capabilities.canSendVoice {
+            canSendVoiceInCurrentContext = capabilities.canSendVoice
         }
     }
 }
