@@ -18,7 +18,7 @@ import Foundation
 import Network
 import os
 import Testing
-import Tor
+@testable import Tor
 import UserNotifications
 @testable import bitchat
 

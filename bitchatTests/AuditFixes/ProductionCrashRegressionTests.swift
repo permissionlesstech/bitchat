@@ -102,29 +102,6 @@ struct ProductionCrashRegressionTests {
         }
     }
 
-    @Test("Production code does not call TorURLSession.session(for:) directly outside Tor package")
-    func productionCodeAvoidsDirectTorURLSessionLookups() throws {
-        let appSourcesRoot = Self.repoRoot.appendingPathComponent("bitchat")
-        let enumerator = FileManager.default.enumerator(
-            at: appSourcesRoot,
-            includingPropertiesForKeys: nil
-        )
-        var offenders: [String] = []
-        while let url = enumerator?.nextObject() as? URL {
-            guard url.pathExtension == "swift" else { continue }
-            let contents = try String(contentsOf: url, encoding: .utf8)
-            for (index, line) in contents.components(separatedBy: .newlines).enumerated() {
-                if line.contains("TorURLSession.shared.session(") || line.contains("torURLSession.session(") {
-                    offenders.append("\(url.lastPathComponent):\(index + 1): \(line.trimmingCharacters(in: .whitespaces))")
-                }
-            }
-        }
-        #expect(
-            offenders.isEmpty,
-            "Use TorURLSession.dataTask(for:with:delegate:), torOnlyDataTask(for:with:delegate:), or webSocketTask(for:with:) instead of .session(for:) to avoid racing rebuild(): \(offenders)"
-        )
-    }
-
     @Test("Release build keeps full Swift reflection metadata while iOS deployment target is below 17.4")
     func releaseBuildPreservesSwiftReflectionMetadataForIOS17Compatibility() throws {
         let releaseConfig = try String(

@@ -211,11 +211,6 @@ public final class TorURLSession: @unchecked Sendable {
     private var contextCircuitGenerations: [IsolationContext: UInt64] = [:]
     private var useTorProxy: Bool = true
 
-    // periphery:ignore - public convenience accessor on Tor package
-    public var session: URLSession {
-        session(for: .defaultContext)
-    }
-
     /// Current SOCKS5 isolation epoch nonce (rotated on every `rebuild()`).
     public var currentEpochNonce: String {
         lock.lock()
@@ -306,22 +301,30 @@ public final class TorURLSession: @unchecked Sendable {
     /// sessions are evicted and invalidated immediately.
     public func markContextIdle(_ context: IsolationContext) {
         guard context.isDynamicGeohash else { return }
+        withSessionLock { evictedSessions in
+            if let count = activeGeoContextCounts[context] {
+                if count <= 1 {
+                    activeGeoContextCounts.removeValue(forKey: context)
+                } else {
+                    activeGeoContextCounts[context] = count - 1
+                }
+            }
+            evictIdleGeoSessionsLocked(preserving: nil, into: &evictedSessions)
+        }
+    }
+
+    /// Retire sessions under the same lock as task creation, then let Foundation
+    /// cancel them outside the lock. Only run internal, synchronous work here.
+    private func withSessionLock<Result>(_ body: (inout [URLSession]) -> Result) -> Result {
         var evictedSessions: [URLSession] = []
+        lock.lock()
         defer {
+            lock.unlock()
             for evicted in evictedSessions {
                 evicted.invalidateAndCancel()
             }
         }
-        lock.lock()
-        defer { lock.unlock() }
-        if let count = activeGeoContextCounts[context] {
-            if count <= 1 {
-                activeGeoContextCounts.removeValue(forKey: context)
-            } else {
-                activeGeoContextCounts[context] = count - 1
-            }
-        }
-        evictIdleGeoSessionsLocked(preserving: nil, into: &evictedSessions)
+        return body(&evictedSessions)
     }
 
     private func sessionLocked(
@@ -363,17 +366,12 @@ public final class TorURLSession: @unchecked Sendable {
         }
     }
 
-    public func session(for context: IsolationContext) -> URLSession {
-        var evictedSessions: [URLSession] = []
-        defer {
-            for evicted in evictedSessions {
-                evicted.invalidateAndCancel()
-            }
+    /// Exposed to @testable clients for inspecting session identity and configuration.
+    /// App code must create tasks through the factories below.
+    func session(for context: IsolationContext) -> URLSession {
+        withSessionLock { evictedSessions in
+            sessionLocked(for: context, evictedSessions: &evictedSessions)
         }
-
-        lock.lock()
-        defer { lock.unlock() }
-        return sessionLocked(for: context, evictedSessions: &evictedSessions)
     }
 
     /// Atomically looks up (or creates) the `URLSession` for `context`, creates a
@@ -389,19 +387,12 @@ public final class TorURLSession: @unchecked Sendable {
         with request: URLRequest,
         delegate: URLSessionTaskDelegate? = nil
     ) -> URLSessionDataTask {
-        var evictedSessions: [URLSession] = []
-        defer {
-            for evicted in evictedSessions {
-                evicted.invalidateAndCancel()
-            }
+        withSessionLock { evictedSessions in
+            let session = sessionLocked(for: context, evictedSessions: &evictedSessions)
+            let task = session.dataTask(with: request)
+            task.delegate = delegate
+            return task
         }
-
-        lock.lock()
-        defer { lock.unlock() }
-        let session = sessionLocked(for: context, evictedSessions: &evictedSessions)
-        let task = session.dataTask(with: request)
-        task.delegate = delegate
-        return task
     }
 
     /// Fail-closed variant of `dataTask(for:with:delegate:)` that atomically
@@ -412,20 +403,13 @@ public final class TorURLSession: @unchecked Sendable {
         with request: URLRequest,
         delegate: URLSessionTaskDelegate? = nil
     ) -> URLSessionDataTask? {
-        var evictedSessions: [URLSession] = []
-        defer {
-            for evicted in evictedSessions {
-                evicted.invalidateAndCancel()
-            }
+        withSessionLock { evictedSessions in
+            guard useTorProxy else { return nil }
+            let session = sessionLocked(for: context, evictedSessions: &evictedSessions)
+            let task = session.dataTask(with: request)
+            task.delegate = delegate
+            return task
         }
-
-        lock.lock()
-        defer { lock.unlock() }
-        guard useTorProxy else { return nil }
-        let session = sessionLocked(for: context, evictedSessions: &evictedSessions)
-        let task = session.dataTask(with: request)
-        task.delegate = delegate
-        return task
     }
 
     /// Atomically looks up (or creates) the `URLSession` for `context` and creates
@@ -436,17 +420,10 @@ public final class TorURLSession: @unchecked Sendable {
         for context: IsolationContext,
         with url: URL
     ) -> URLSessionWebSocketTask {
-        var evictedSessions: [URLSession] = []
-        defer {
-            for evicted in evictedSessions {
-                evicted.invalidateAndCancel()
-            }
+        withSessionLock { evictedSessions in
+            let session = sessionLocked(for: context, evictedSessions: &evictedSessions)
+            return session.webSocketTask(with: url)
         }
-
-        lock.lock()
-        defer { lock.unlock() }
-        let session = sessionLocked(for: context, evictedSessions: &evictedSessions)
-        return session.webSocketTask(with: url)
     }
 
     /// Rotates the SOCKS5 circuit isolation credential for `context` so the

@@ -12,7 +12,7 @@ import Foundation
 import Network
 import os
 import Testing
-import Tor
+@testable import Tor
 @testable import bitchat
 
 @Suite("Blossom Encrypted Media Service Tests", .serialized)
