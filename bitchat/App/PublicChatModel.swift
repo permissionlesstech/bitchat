@@ -31,12 +31,18 @@ final class PublicChatModel {
 
     /// Monotonic revision for the active public conversation's timeline.
     var timelineRevision: UInt64 {
-        activeConversationForRead()?.timelineRevision ?? 0
+        activeConversation?.timelineRevision ?? 0
     }
 
     /// The active public conversation's timeline.
     var messages: [BitchatMessage] {
-        activeConversationForRead()?.messages ?? []
+        activeConversation?.messages ?? []
+    }
+
+    /// `nil` until the active channel's conversation exists, for example after
+    /// `clearAll()` or when a location channel is selected while a DM is open.
+    private var activeConversation: Conversation? {
+        conversations.observedConversation(for: ConversationID(channelID: conversations.activeChannel))
     }
 
     @ObservationIgnored private let conversations: ConversationStore
@@ -154,18 +160,6 @@ final class PublicChatModel {
                 }
             }
             .store(in: &cancellables)
-    }
-
-    private func activeConversationForRead() -> Conversation? {
-        let targetID = ConversationID(channelID: conversations.activeChannel)
-        if let conversation = conversations.conversationsByID[targetID] {
-            return conversation
-        }
-        // Conversation not yet created (e.g. post-clearAll or freshly selected
-        // location channel while a DM is open): observe `conversationIDs` only
-        // until it exists so the first append switches to per-conversation tracking.
-        _ = conversations.conversationIDs
-        return nil
     }
 
     private func recordInboundMeshMessageIfUnread(_ message: BitchatMessage, now: Date = Date()) {

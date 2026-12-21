@@ -59,22 +59,12 @@ final class PrivateInboxModel {
 
     func timelineRevision(for peerID: PeerID?) -> UInt64 {
         guard let peerID else { return 0 }
-        return conversationForRead(peerID: peerID)?.timelineRevision ?? 0
+        return conversations.observedConversation(for: .directPeer(peerID))?.timelineRevision ?? 0
     }
 
     func messages(for peerID: PeerID?) -> [BitchatMessage] {
         guard let peerID else { return [] }
-        return conversationForRead(peerID: peerID)?.messages ?? []
-    }
-
-    private func conversationForRead(peerID: PeerID) -> Conversation? {
-        if let conversation = conversations.conversationsByID[.directPeer(peerID)] {
-            return conversation
-        }
-        // Conversation not yet created: observe `conversationIDs` only until
-        // it exists so the first append switches to per-conversation tracking.
-        _ = conversations.conversationIDs
-        return nil
+        return conversations.observedConversation(for: .directPeer(peerID))?.messages ?? []
     }
 }
 

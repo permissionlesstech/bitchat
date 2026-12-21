@@ -30,6 +30,11 @@ import Observation
 ///
 /// Mutations are `fileprivate` by design — only `ConversationStore`'s intent
 /// API may mutate a conversation, keeping the store the sole writer.
+///
+/// In this file, `_messages`, `_isUnread` and the other underscored names read
+/// the storage that `@Observable` generates, without registering a dependency.
+/// Use them only inside mutations and invariant checks. A getter that a view
+/// can reach must read the plain name, or the view never refreshes.
 @MainActor
 @Observable
 final class Conversation: Identifiable {
@@ -48,7 +53,8 @@ final class Conversation: Identifiable {
     /// and mirrored republishes). Tracks `messages` so every timeline mutation
     /// pays only a single observation notification while still giving SwiftUI
     /// views an Equatable value token across in-place `BitchatMessage` status
-    /// mutations.
+    /// mutations. It counts per object: two conversations can hold the same
+    /// value, and a conversation created again after removal restarts at 0.
     @ObservationIgnored private var _timelineRevision: UInt64 = 0
     var timelineRevision: UInt64 {
         access(keyPath: \.messages)
@@ -612,6 +618,24 @@ final class ConversationStore {
     @ObservationIgnored private(set) var appendCount: Int = 0
 
     @ObservationIgnored let changes = PassthroughSubject<ConversationChange, Never>()
+
+    // MARK: Observed reads
+
+    /// The conversation for `id`, or `nil` without creating it. For getters
+    /// that a view can reach.
+    ///
+    /// `conversationsByID` is untracked, so that creating or removing one chat
+    /// never refreshes the readers of the others. A view that finds nothing
+    /// there would also never learn that its own conversation was created. This
+    /// observes `conversationIDs`, but only while the conversation is missing.
+    /// After that, the caller depends on what it reads from the result.
+    func observedConversation(for id: ConversationID) -> Conversation? {
+        if let conversation = conversationsByID[id] {
+            return conversation
+        }
+        _ = conversationIDs
+        return nil
+    }
 
     // MARK: Intent API
 

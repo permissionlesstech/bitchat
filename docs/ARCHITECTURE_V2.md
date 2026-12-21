@@ -32,10 +32,12 @@ that only forward the models into a sheet can pass the non-observing
 2. The public or private conversation coordinator applies the relevant
    [conversation operation](../bitchat/ViewModels/Extensions/ChatViewModel+ConversationIntents.swift).
    The store updates the affected conversation and emits `ConversationChange`.
-3. `PublicChatModel` observes the active public conversation.
-   `PrivateInboxModel` tracks unread peers and republishes changes for the
-   selected conversation. `PrivateConversationModel` resolves the selected
-   peer's header and availability.
+3. `ConversationStore` and `Conversation` are `@Observable`, and the models
+   keep no copy of a timeline. `PublicChatModel` reads the active public
+   conversation. `PrivateInboxModel` reads unread peers and any direct
+   conversation. Both use `observedConversation(for:)`, so a view also
+   refreshes when a missing conversation is created. `PrivateConversationModel`
+   resolves the selected peer's header and availability.
 4. For outgoing messages, a delivery update changes the row by message ID.
    The router tracks outstanding sends separately from the visible timeline.
 

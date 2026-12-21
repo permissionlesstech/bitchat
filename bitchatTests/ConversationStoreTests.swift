@@ -1632,6 +1632,34 @@ struct ConversationStoreTests {
         #expect(storeMetaInvalidations.value == 0)
     }
 
+    @Test("observedConversation follows the creation of a missing conversation, then only that conversation")
+    @MainActor
+    func observedConversationTracksCreationThenOnlyItsConversation() {
+        let store = ConversationStore()
+        let id = makeDirectConversationID("observed")
+
+        let whileMissing = ObservationCounter()
+        withObservationTracking {
+            #expect(store.observedConversation(for: id) == nil)
+        } onChange: {
+            whileMissing.increment()
+        }
+        #expect(store.conversationIDs.isEmpty)
+        store.append(makeMessage(id: "m1", timestamp: 1, isPrivate: true), to: id)
+        #expect(whileMissing.value == 1)
+
+        let onceCreated = ObservationCounter()
+        withObservationTracking {
+            #expect(store.observedConversation(for: id)?.messages.map(\.id) == ["m1"])
+        } onChange: {
+            onceCreated.increment()
+        }
+        store.append(makeMessage(id: "m2", timestamp: 2, isPrivate: true), to: makeDirectConversationID("other"))
+        #expect(onceCreated.value == 0)
+        store.append(makeMessage(id: "m3", timestamp: 3, isPrivate: true), to: id)
+        #expect(onceCreated.value == 1)
+    }
+
     @Test("PublicChatModel and PrivateInboxModel invalidate cleanly across clearAll and re-creation")
     @MainActor
     func featureModelsTrackClearAllAndRecreation() {
