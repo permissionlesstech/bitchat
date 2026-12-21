@@ -16,18 +16,26 @@ enum OnboardingState {
     static let completedKey = "bitchat.onboarding.completed.v2"
 
     static func shouldPresent(
-        in defaults: UserDefaults = .standard,
+        in defaults: UserDefaults = TestEnvironment.appUserDefaults,
         isRunningTests: Bool = TestEnvironment.isRunningTests
     ) -> Bool {
+        #if DEBUG
+        if TestEnvironment.uiTestingSkipOnboarding {
+            return false
+        }
+        if TestEnvironment.uiTestingShowOnboarding {
+            return !defaults.bool(forKey: completedKey)
+        }
+        #endif
         guard !isRunningTests else { return false }
         return !defaults.bool(forKey: completedKey)
     }
 
-    static func markCompleted(in defaults: UserDefaults = .standard) {
+    static func markCompleted(in defaults: UserDefaults = TestEnvironment.appUserDefaults) {
         defaults.set(true, forKey: completedKey)
     }
 
-    static func reset(in defaults: UserDefaults = .standard) {
+    static func reset(in defaults: UserDefaults = TestEnvironment.appUserDefaults) {
         defaults.removeObject(forKey: completedKey)
     }
 }

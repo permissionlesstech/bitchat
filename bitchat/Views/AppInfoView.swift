@@ -167,7 +167,7 @@ struct AppInfoView: View {
     /// specific pane (e.g., the Chats nickname button opens settings) uses this so the
     /// sheet doesn't land first-time users on the Info default instead.
     static func setSelectedPane(_ pane: Pane) {
-        UserDefaults.standard.set(pane.rawValue, forKey: selectedPaneStorageKey)
+        TestEnvironment.appUserDefaults.set(pane.rawValue, forKey: selectedPaneStorageKey)
     }
 
     var selectedTheme: AppTheme {

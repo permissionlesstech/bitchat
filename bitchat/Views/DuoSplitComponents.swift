@@ -268,6 +268,7 @@ struct DuoVerticalRail<Tab: Hashable>: View {
                         : ""
                 )
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
+                .accessibilityIdentifier(item.accessibilityID ?? "bitchat.nav.tab.\(item.title.lowercased())")
             }
         }
         .padding(4)

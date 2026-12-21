@@ -301,6 +301,7 @@ struct ContentHeaderView: View {
                 }
             }
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("bitchat.header.bar")
         #if os(iOS)
         .onChange(of: shareRequestToken) { _, _ in

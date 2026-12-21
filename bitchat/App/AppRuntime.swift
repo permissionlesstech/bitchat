@@ -256,6 +256,34 @@ final class AppRuntime {
         dependencies.registerNotificationCategories()
     }
 
+    #if DEBUG
+    /// Constructs an isolated runtime for `--ui-testing` launches using an
+    /// ephemeral in-memory keychain, per-launch `UserDefaults` suite, and a
+    /// `BLEService` with CoreBluetooth managers disabled so system permission
+    /// alerts and background networking never interfere with XCUITest.
+    static func makeForUITesting() -> AppRuntime {
+        let keychain = PreviewKeychainManager()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let identityManager = SecureIdentityStateManager(keychain)
+        let transport = BLEService(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: identityManager,
+            initializeBluetoothManagers: false
+        )
+        let defaults = TestEnvironment.appUserDefaults
+        return AppRuntime(
+            keychain: keychain,
+            idBridge: idBridge,
+            sharedContentStore: SharedContentStore(defaults: defaults),
+            dependencies: .uiTesting(),
+            transport: transport,
+            nostrTransport: nil,
+            userDefaults: defaults
+        )
+    }
+    #endif
+
     func start() {
         if !dependencies.isApplicationBackgrounded() && (didEnterBackground || !chatViewModel.isAppActive) {
             restoreForegroundFromBackground(includeActiveNotifications: false)
