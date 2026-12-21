@@ -47,94 +47,116 @@ struct BitchatApp: App {
     }
 
     @State private var runtime: AppRuntime
-    @AppStorage(AppTheme.storageKey) private var appThemeRawValue = AppTheme.liquidGlass.rawValue
+    @AppStorage(AppTheme.storageKey, store: TestEnvironment.appUserDefaults) private var appThemeRawValue = AppTheme.liquidGlass.rawValue
     #if os(iOS)
-    @Environment(\.scenePhase) var scenePhase
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     #elseif os(macOS)
     @NSApplicationDelegateAdaptor(MacAppDelegate.self) var appDelegate
     #endif
 
     init() {
+        #if DEBUG
+        let initialRuntime: AppRuntime
+        if TestEnvironment.isUITesting {
+            initialRuntime = AppRuntime.makeForUITesting()
+        } else {
+            // Must run before AppRuntime/KeychainManager/ChatViewModel write any
+            // first-launch defaults or initialize networking, so 1.x upgrades keep
+            // their existing Tor and RAM-only posture until the user chooses a mode.
+            PrivacyModeSettings.migrateLegacyInstallIfNeeded()
+            AppLanguageSettings.migrateLegacyOverrideIfNeeded()
+            initialRuntime = AppRuntime()
+        }
+        #else
         // Must run before AppRuntime/KeychainManager/ChatViewModel write any
         // first-launch defaults or initialize networking, so 1.x upgrades keep
         // their existing Tor and RAM-only posture until the user chooses a mode.
         PrivacyModeSettings.migrateLegacyInstallIfNeeded()
         AppLanguageSettings.migrateLegacyOverrideIfNeeded()
         let initialRuntime = AppRuntime()
+        #endif
         #if os(iOS)
         AppDelegate.registeredRuntime = initialRuntime
         #endif
         _runtime = State(initialValue: initialRuntime)
+        #if DEBUG
+        if !TestEnvironment.isUITesting {
+            UNUserNotificationCenter.current().delegate = NotificationDelegate.shared
+        }
+        #else
         UNUserNotificationCenter.current().delegate = NotificationDelegate.shared
+        #endif
     }
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
-                .environment(\.appTheme, AppTheme(rawValue: appThemeRawValue) ?? .liquidGlass)
-                .installAppEnvironment(runtime.environmentModels)
-                .onAppear {
-                    appDelegate.runtime = runtime
-                    runtime.start()
-                }
-                .onOpenURL { url in
-                    runtime.handleOpenURL(url)
-                }
-                .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
-                    if let url = activity.webpageURL {
-                        runtime.handleOpenURL(url)
-                    }
-                }
-                #if os(iOS)
-                .onChange(of: scenePhase) { _, newPhase in
-                    runtime.handleScenePhaseChange(newPhase)
-                }
-                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-                    runtime.handleDidBecomeActiveNotification()
-                }
-                #elseif os(macOS)
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                    runtime.handleMacDidBecomeActiveNotification()
-                }
-                #endif
+            AppWindowContent(runtime: runtime, appThemeRawValue: appThemeRawValue) {
+                appDelegate.runtime = runtime
+                runtime.start()
+            }
+            .defaultAppStorage(TestEnvironment.appUserDefaults)
         }
         #if os(macOS)
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 960, height: 680)
         .windowResizability(.contentMinSize)
-        .commands {
-            CommandGroup(replacing: .appSettings) {
-                Button(String(localized: "chats.accessibility.settings", defaultValue: "Settings…", comment: "macOS Settings menu command")) {
-                    NotificationCenter.default.post(name: .bitchatSelectRootTab, object: AppRootTab.settings.rawValue)
-                }
-                .keyboardShortcut(",", modifiers: .command)
-            }
-            CommandMenu(String(localized: "commands.menu.navigate", defaultValue: "Navigate", comment: "macOS Navigate menu title")) {
-                Button(String(localized: "tabs.chats", defaultValue: "Chats", comment: "macOS Navigate menu item for Chats tab")) {
-                    NotificationCenter.default.post(name: .bitchatSelectRootTab, object: AppRootTab.chats.rawValue)
-                }
-                .keyboardShortcut("1", modifiers: .command)
-
-                Button(String(localized: "tabs.nearby", defaultValue: "Nearby", comment: "macOS Navigate menu item for Nearby tab")) {
-                    NotificationCenter.default.post(name: .bitchatSelectRootTab, object: AppRootTab.nearby.rawValue)
-                }
-                .keyboardShortcut("2", modifiers: .command)
-
-                Button(String(localized: "tabs.places", defaultValue: "Places", comment: "macOS Navigate menu item for Places tab")) {
-                    NotificationCenter.default.post(name: .bitchatSelectRootTab, object: AppRootTab.places.rawValue)
-                }
-                .keyboardShortcut("3", modifiers: .command)
-
-                Button(String(localized: "chats.accessibility.settings", defaultValue: "Settings", comment: "macOS Navigate menu item for Settings tab")) {
-                    NotificationCenter.default.post(name: .bitchatSelectRootTab, object: AppRootTab.settings.rawValue)
-                }
-                .keyboardShortcut("4", modifiers: .command)
-            }
-        }
+        .commands { RootTabCommands() }
         #endif
     }
 }
+
+#if os(macOS)
+private struct RootTabSelectionKey: FocusedValueKey {
+    typealias Value = @MainActor (AppRootTab) -> Void
+}
+
+extension FocusedValues {
+    var selectBitchatTab: (@MainActor (AppRootTab) -> Void)? {
+        get { self[RootTabSelectionKey.self] }
+        set { self[RootTabSelectionKey.self] = newValue }
+    }
+}
+
+/// Each window publishes its own handler, including when a text field has focus.
+private struct RootTabCommands: Commands {
+    @FocusedValue(\.selectBitchatTab) private var selectTab
+
+    var body: some Commands {
+        CommandGroup(replacing: .appSettings) {
+            Button(String(localized: "chats.accessibility.settings", defaultValue: "Settings…", comment: "macOS Settings menu command")) {
+                selectTab?(.settings)
+            }
+            .keyboardShortcut(",", modifiers: .command)
+            .disabled(selectTab == nil)
+        }
+        CommandMenu(String(localized: "commands.menu.navigate", defaultValue: "Navigate", comment: "macOS Navigate menu title")) {
+            Button(String(localized: "tabs.chats", defaultValue: "Chats", comment: "macOS Navigate menu item for Chats tab")) {
+                selectTab?(.chats)
+            }
+            .keyboardShortcut("1", modifiers: .command)
+            .disabled(selectTab == nil)
+
+            Button(String(localized: "tabs.nearby", defaultValue: "Nearby", comment: "macOS Navigate menu item for Nearby tab")) {
+                selectTab?(.nearby)
+            }
+            .keyboardShortcut("2", modifiers: .command)
+            .disabled(selectTab == nil)
+
+            Button(String(localized: "tabs.places", defaultValue: "Places", comment: "macOS Navigate menu item for Places tab")) {
+                selectTab?(.places)
+            }
+            .keyboardShortcut("3", modifiers: .command)
+            .disabled(selectTab == nil)
+
+            Button(String(localized: "chats.accessibility.settings", defaultValue: "Settings", comment: "macOS Navigate menu item for Settings tab")) {
+                selectTab?(.settings)
+            }
+            .keyboardShortcut("4", modifiers: .command)
+            .disabled(selectTab == nil)
+        }
+    }
+}
+#endif
 
 #if os(iOS)
 import BackgroundTasks
@@ -152,7 +174,21 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         runtime ?? Self.registeredRuntime
     }
 
+    /// Fails closed when the runtime is not attached yet or while persisted
+    /// disappearing timers are still loading, and checks open or in-memory
+    /// RAM-only conversations across short/stable peer-ID aliases.
+    @MainActor
+    static func hasActiveRAMOnlySurface(in runtime: AppRuntime?) -> Bool {
+        guard let runtime else { return true }
+        return runtime.chatViewModel.hasActiveRAMOnlyConversation()
+    }
+
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        #if DEBUG
+        if TestEnvironment.isUITesting {
+            return true
+        }
+        #endif
         // Clear any unencrypted snapshots cached under builds where Everyday
         // Mode defaulted the cover off, wire up per-conversation RAM-only
         // detection, and install before the first background transition.
@@ -160,8 +196,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             PrivacyScreen.shared.clearPreMigrationSnapshotsIfNeeded()
         }
         PrivacyScreen.shared.setSensitiveSurfaceProvider { [weak self] in
-            guard let runtime = self?.resolvedRuntime else { return false }
-            return runtime.chatViewModel.encryptedHistoryStore.hasActiveEphemeralChat(in: runtime.conversations)
+            Self.hasActiveRAMOnlySurface(in: self?.resolvedRuntime)
         }
         PrivacyScreen.shared.install()
         BGTaskScheduler.shared.register(
@@ -182,6 +217,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         }
         Task { @MainActor in
             PushWakeupService.shared.syncExtensionBridgeIfAvailable()
+        }
+        let restoredCentrals = (launchOptions?[.bluetoothCentrals] as? [String]) ?? []
+        let restoredPeripherals = (launchOptions?[.bluetoothPeripherals] as? [String]) ?? []
+        if !restoredCentrals.isEmpty || !restoredPeripherals.isEmpty {
+            resolvedRuntime?.handleBluetoothBackgroundRestorationLaunch(
+                centralIdentifiers: restoredCentrals,
+                peripheralIdentifiers: restoredPeripherals
+            )
         }
         return true
     }
@@ -239,9 +282,57 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
 }
 #endif
 
+struct NotificationPayload: Equatable, Sendable {
+    var peerID: String?
+    var isWakeup = false
+    var handoffID: String?
+    var hasHandoffID = false
+    var target: String?
+    var deepLink: String?
+    var isSilentControl = false
+    var eventID: String?
+
+    nonisolated init(
+        peerID: String? = nil,
+        isWakeup: Bool = false,
+        handoffID: String? = nil,
+        hasHandoffID: Bool? = nil,
+        target: String? = nil,
+        deepLink: String? = nil,
+        isSilentControl: Bool = false,
+        eventID: String? = nil
+    ) {
+        self.peerID = peerID
+        self.isWakeup = isWakeup
+        self.handoffID = handoffID
+        self.hasHandoffID = hasHandoffID ?? (handoffID != nil)
+        self.target = target
+        self.deepLink = deepLink
+        self.isSilentControl = isSilentControl
+        self.eventID = eventID
+    }
+
+    nonisolated init(userInfo: [AnyHashable: Any]) {
+        self.peerID = userInfo["peerID"] as? String
+        self.isWakeup = (userInfo["bitchat_wakeup"] as? Bool) == true
+        self.handoffID = userInfo["bitchat_handoff_id"] as? String
+        self.hasHandoffID = userInfo["bitchat_handoff_id"] != nil
+        self.target = userInfo["target"] as? String
+        self.deepLink = userInfo["deeplink"] as? String
+        self.isSilentControl = (userInfo["bitchat_silent_control"] as? Bool) == true
+        self.eventID = userInfo["event_id"] as? String
+    }
+}
+
 final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
     static let shared = NotificationDelegate()
     @MainActor weak var runtime: AppRuntime?
+    let waveFlushDelay: Duration
+
+    init(waveFlushDelay: Duration = .milliseconds(350)) {
+        self.waveFlushDelay = waveFlushDelay
+        super.init()
+    }
 
     func userNotificationCenter(
         _ center: UNUserNotificationCenter,
@@ -251,7 +342,7 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @u
         handleReceivedNotification(
             identifier: response.notification.request.identifier,
             actionIdentifier: response.actionIdentifier,
-            userInfo: response.notification.request.content.userInfo,
+            payload: NotificationPayload(userInfo: response.notification.request.content.userInfo),
             isRemote: response.notification.request.trigger is UNPushNotificationTrigger,
             completionHandler: completionHandler
         )
@@ -264,7 +355,7 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @u
     ) {
         handleWillPresentNotification(
             identifier: notification.request.identifier,
-            userInfo: notification.request.content.userInfo,
+            payload: NotificationPayload(userInfo: notification.request.content.userInfo),
             completionHandler: completionHandler
         )
     }
@@ -272,12 +363,12 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @u
     func handleReceivedNotification(
         identifier: String,
         actionIdentifier: String,
-        userInfo: [AnyHashable: Any],
+        payload: NotificationPayload,
         isRemote: Bool = false,
         completionHandler: @escaping () -> Void
     ) {
-        nonisolated(unsafe) let userInfo = userInfo
         nonisolated(unsafe) let finish = completionHandler
+        let waveFlushDelay = self.waveFlushDelay
 
         // Complete on the main actor after the response is handled: UIKit's
         // completion handler asserts main-thread execution (the nonisolated
@@ -285,16 +376,17 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @u
         // aborts), and for a background wave action the system may suspend the
         // app as soon as the handler runs, which would drop the queued BLE send.
         Task { @MainActor in
-            self.runtime?.handleNotificationResponse(
+            await self.runtime?.handleNotificationResponse(
                 identifier: identifier,
                 actionIdentifier: actionIdentifier,
-                userInfo: userInfo,
+                payload: payload,
                 isRemote: isRemote
             )
-            if actionIdentifier == NotificationService.waveActionID {
+            if actionIdentifier == NotificationService.waveActionID,
+               waveFlushDelay > .zero {
                 // Give CoreBluetooth a brief window to flush the queued GATT
                 // write before returning control to the system.
-                try? await Task.sleep(for: .milliseconds(350))
+                try? await Task.sleep(for: waveFlushDelay)
             }
             finish()
         }
@@ -302,18 +394,68 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @u
 
     func handleWillPresentNotification(
         identifier: String,
-        userInfo: [AnyHashable: Any],
+        payload: NotificationPayload,
         completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        nonisolated(unsafe) let userInfo = userInfo
         nonisolated(unsafe) let finish = completionHandler
 
         Task { @MainActor in
             let options = await self.runtime?.presentationOptions(
                 forNotificationIdentifier: identifier,
-                userInfo: userInfo
+                payload: payload
             ) ?? [.banner, .sound]
             finish(options)
         }
+    }
+}
+
+private struct FriendInviteSceneIDKey: EnvironmentKey {
+    static let defaultValue: UUID? = nil
+}
+
+extension EnvironmentValues {
+    var friendInviteSceneID: UUID? {
+        get { self[FriendInviteSceneIDKey.self] }
+        set { self[FriendInviteSceneIDKey.self] = newValue }
+    }
+}
+
+private struct AppWindowContent: View {
+    let runtime: AppRuntime
+    let appThemeRawValue: String
+    let onAppear: () -> Void
+    @State private var sceneID = UUID()
+    #if os(iOS)
+    @Environment(\.scenePhase) private var scenePhase
+    #endif
+
+    var body: some View {
+        ContentView()
+            .environment(\.friendInviteSceneID, sceneID)
+            .environment(\.appTheme, AppTheme(rawValue: appThemeRawValue) ?? .liquidGlass)
+            .installAppEnvironment(runtime.environmentModels)
+            .onAppear {
+                onAppear()
+            }
+            .onOpenURL { url in
+                runtime.handleOpenURL(url, inviteSceneID: sceneID)
+            }
+            .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
+                if let url = activity.webpageURL {
+                    runtime.handleOpenURL(url, inviteSceneID: sceneID)
+                }
+            }
+            #if os(iOS)
+            .onChange(of: scenePhase) { _, newPhase in
+                runtime.handleScenePhaseChange(newPhase)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+                runtime.handleDidBecomeActiveNotification()
+            }
+            #elseif os(macOS)
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                runtime.handleMacDidBecomeActiveNotification()
+            }
+            #endif
     }
 }

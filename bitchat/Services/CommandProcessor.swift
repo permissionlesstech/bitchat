@@ -61,6 +61,10 @@ protocol CommandContextProvider: AnyObject {
     func blockUser(_ peerID: PeerID, nickname: String) -> String?
     @discardableResult
     func unblockUser(_ peerID: PeerID, fingerprint: String) -> Bool
+    func isPeerBlocked(_ peerID: PeerID) -> Bool
+    func isGeoDMBlocked(_ peerID: PeerID) -> Bool
+    func hasGeoDMRecipientKey(_ peerID: PeerID) -> Bool
+    func isGroupMember(_ groupPeerID: PeerID) -> Bool
 
     // MARK: - Chat Actions
     func startPrivateChat(with peerID: PeerID)
@@ -181,6 +185,10 @@ final class CommandProcessor {
     /// Remembers peers blocked via `/block` in this session so `/unblock` still
     /// resolves offline contacts whose favorite/route entries were removed on block.
     private var recentlyBlockedPeersByNickname: [String: (peerID: PeerID, fingerprint: String)] = [:]
+    private var inFlightPayTasks: [UUID: Task<Void, Never>] = [:]
+    private(set) var activePayTaskCount = 0
+    private var wipeGeneration: UInt64 = 0
+    private var panicGeneration: UInt64 = 0
     var cashuSpendableBalance: (String) -> Int = { unit in
         CashuWalletStore.shared.spendableBalance(unit: unit)
     }
@@ -193,11 +201,32 @@ final class CommandProcessor {
             maxEncodedUTF8Bytes: maxEncodedUTF8Bytes
         )
     }
+    var cancelPreparedCashuSendToken: (String) -> Void = { rawToken in
+        CashuWalletStore.shared.cancelUnsentPreparedToken(rawToken)
+    }
 
     init(contextProvider: CommandContextProvider? = nil, meshService: Transport? = nil, identityManager: SecureIdentityStateManagerProtocol) {
         self.contextProvider = contextProvider
         self.meshService = meshService
         self.identityManager = identityManager
+    }
+
+    /// Cancels all in-flight async `/pay` tasks on panic wipe without rolling
+    /// back tokens into an already-wiped wallet.
+    func resetForPanic() {
+        panicGeneration &+= 1
+        cancelInFlightPayTasks()
+    }
+
+    /// Cancels all in-flight async `/pay` tasks on identity change so prepared
+    /// tokens are rolled back and never sent under the restored identity.
+    func cancelInFlightPayTasks() {
+        wipeGeneration &+= 1
+        for task in inFlightPayTasks.values {
+            task.cancel()
+        }
+        inFlightPayTasks.removeAll(keepingCapacity: false)
+        recentlyBlockedPeersByNickname.removeAll(keepingCapacity: false)
     }
     
     /// Process a command string
@@ -242,8 +271,6 @@ final class CommandProcessor {
             return handleTrace(args)
         case "/pay":
             return handlePay(args)
-        case "/drop":
-            return handleDrop(args)
         case "/help":
             return .success(message: Self.helpText)
         default:
@@ -255,37 +282,7 @@ final class CommandProcessor {
     /// suggestion panel hides once arguments are typed, and typos used to
     /// dead-end in a bare "unknown command" — this is the way out.
     static var helpText: String {
-        String(localized: "command.help.text", defaultValue: "commands:\n/msg @name [message] — start a private chat\n/who — list who's here\n/clear — clear this chat\n/hug @name — send a hug\n/slap @name — slap with a large trout\n/block @name · /unblock @name\n/group create <name> — start an encrypted group\n/group invite @name · /group remove @name — manage members (creator)\n/group leave · /group list — leave or list your groups\n/ping @name — measure round-trip time (mesh only)\n/trace @name — estimated mesh path (mesh only)\n/pay <token> — send a cashu ecash token in this chat\n/drop <message> — pin a note to this place for 24h (needs location)\n/help — this list", comment: "The /help reference list; command syntax stays verbatim, only the descriptions after each dash are translated")
-    }
-
-    /// /drop <text> — a dead drop: pins a note to the current building-level
-    /// geohash with a 24h NIP-40 expiry. Anyone who passes through here and
-    /// looks at notices (or hits the empty-timeline "notes left here" hint)
-    /// reads it.
-    private func handleDrop(_ args: String) -> CommandResult {
-        guard LocationNotesSettings.enabled else {
-            return .error(message: String(localized: "command.drop.notes_off", defaultValue: "location notes are off — enable them in the info screen", comment: "Error when /drop is used while location notes are disabled"))
-        }
-        guard let content = args.trimmedOrNilIfEmpty else {
-            return .error(message: String(localized: "command.drop.usage", defaultValue: "usage: /drop <message>", comment: "Usage hint for /drop"))
-        }
-        let location = LocationChannelManager.shared
-        guard location.permissionState == .authorized else {
-            return .error(message: String(localized: "command.drop.needs_location", defaultValue: "leaving a note needs location — enable it in the info screen", comment: "Error when /drop is used without location permission"))
-        }
-        guard let geohash = location.availableChannels.first(where: { $0.level == .building })?.geohash else {
-            location.refreshChannels()
-            return .error(message: String(localized: "command.drop.finding_place", defaultValue: "still finding this place — try again in a moment", comment: "Error when /drop runs before a location fix arrives"))
-        }
-        guard let nickname = contextProvider?.nickname,
-              LocationNotesManager.postDrop(content: content, nickname: nickname, geohash: geohash) else {
-            return .error(message: String(localized: "command.drop.no_relays", defaultValue: "no geo relays reachable — note not left", comment: "Error when /drop finds no reachable geo relays"))
-        }
-        // Leaving a note is an explicit notes act: it unlocks the passive
-        // nearby-notes counter (tap-to-reveal) so the sender sees their own
-        // drop counted on the timeline.
-        NearbyNotesCounter.shared.reveal()
-        return .success(message: String(localized: "command.drop.left", defaultValue: "📍 note left here — it fades in 24h", comment: "Confirmation after /drop pins a note"))
+        String(localized: "command.help.text", defaultValue: "commands:\n/msg @name [message] — start a private chat\n/who — list who's here\n/clear — clear this chat\n/hug @name — send a hug\n/slap @name — slap with a large trout\n/block @name · /unblock @name\n/group create <name> — start an encrypted group\n/group invite @name · /group remove @name — manage members (creator)\n/group leave · /group list — leave or list your groups\n/ping @name — measure round-trip time (mesh only)\n/trace @name — estimated mesh path (mesh only)\n/pay <token> — send a cashu ecash token in this chat\n/help — this list", comment: "The /help reference list; command syntax stays verbatim, only the descriptions after each dash are translated")
     }
 
     // MARK: - Command Handlers
@@ -712,6 +709,11 @@ final class CommandProcessor {
             if targetPeerID == nil && !confirmedPublic {
                 return .error(message: String(localized: "command.pay.public_confirm", defaultValue: "this is a public channel — anyone reading it can redeem the token. send anyway: /pay <token> public", comment: "Confirmation gate before sending a cashu token to a public channel"))
             }
+            if let targetPeerID,
+               let provider = contextProvider,
+               let refusal = privatePayRefusalMessage(for: targetPeerID, provider: provider) {
+                return .error(message: refusal)
+            }
             let available = cashuSpendableBalance("sat")
             guard available >= amount else {
                 return .error(message: CashuWalletError.insufficientBalance(available: available, requested: amount).localizedDescription)
@@ -721,7 +723,25 @@ final class CommandProcessor {
                 : nil
             let currentProvider = contextProvider
             let prepareToken = prepareCashuSendToken
-            Task { @MainActor [weak currentProvider] in
+            let cancelPreparedToken = cancelPreparedCashuSendToken
+            let generation = wipeGeneration
+            let panicGen = panicGeneration
+            let taskID = UUID()
+            activePayTaskCount += 1
+            let task = Task { @MainActor [weak self, weak currentProvider] in
+                defer {
+                    if let self {
+                        self.inFlightPayTasks.removeValue(forKey: taskID)
+                        self.activePayTaskCount = max(0, self.activePayTaskCount - 1)
+                    }
+                }
+                guard !Task.isCancelled,
+                      let self,
+                      self.wipeGeneration == generation,
+                      let initialProvider = currentProvider,
+                      self.canDeliverPay(to: targetPeerID, provider: initialProvider) else {
+                    return
+                }
                 do {
                     let encodedToken = try await prepareToken(
                         amount,
@@ -730,14 +750,27 @@ final class CommandProcessor {
                         true,
                         maxWireBytes
                     )
-                    guard let provider = currentProvider else { return }
+                    guard !Task.isCancelled,
+                          self.wipeGeneration == generation,
+                          let provider = currentProvider,
+                          self.canDeliverPay(to: targetPeerID, provider: provider) else {
+                        if self.panicGeneration == panicGen {
+                            cancelPreparedToken(encodedToken)
+                        }
+                        return
+                    }
                     if let targetPeerID {
                         provider.sendPrivateMessage(encodedToken, to: targetPeerID)
                     } else {
                         provider.sendPublicMessage(encodedToken, to: originChannel, teleported: originTeleported)
                     }
                 } catch {
-                    guard let provider = currentProvider else { return }
+                    guard !Task.isCancelled,
+                          self.wipeGeneration == generation,
+                          let provider = currentProvider,
+                          self.canDeliverPay(to: targetPeerID, provider: provider) else {
+                        return
+                    }
                     if let targetPeerID {
                         provider.addLocalPrivateSystemMessage(error.localizedDescription, to: targetPeerID)
                     } else {
@@ -745,6 +778,7 @@ final class CommandProcessor {
                     }
                 }
             }
+            inFlightPayTasks[taskID] = task
             return .success(message: String(
                 format: String(localized: "cashu.command.sending", defaultValue: "preparing %lld sat from pocket wallet…", comment: "Status message when sending Cashu from the built-in wallet via /pay"),
                 locale: .current,
@@ -762,6 +796,10 @@ final class CommandProcessor {
         let summary = info.displayAmount ?? "a cashu token"
 
         if let peerID = contextProvider?.selectedPrivateChatPeer {
+            if let provider = contextProvider,
+               let refusal = privatePayRefusalMessage(for: peerID, provider: provider) {
+                return .error(message: refusal)
+            }
             guard PrivateMessagePacket.contentFitsOnWire(token) else {
                 return .error(message: String(localized: "content.delivery.reason.too_long", defaultValue: "message too long", comment: "Failure reason when a private message exceeds the wire size limit"))
             }
@@ -775,6 +813,43 @@ final class CommandProcessor {
 
         contextProvider?.sendPublicMessage(token)
         return .success(message: String(format: String(localized: "command.pay.sent_public", defaultValue: "sent %@ to the public channel — anyone here can redeem it", comment: "Confirmation after sending a cashu token to a public channel; placeholder is the amount summary"), locale: .current, summary))
+    }
+
+    private func privatePayRefusalMessage(for targetPeerID: PeerID, provider: CommandContextProvider) -> String? {
+        if targetPeerID.isGroup {
+            guard provider.isGroupMember(targetPeerID) else {
+                return String(localized: "system.group.unknown", comment: "System message when sending into an unknown group")
+            }
+            return nil
+        }
+        if isPrivatePayPeerBlocked(targetPeerID, provider: provider) {
+            return String(localized: "system.dm.blocked_generic", comment: "System message when sending fails because the person is blocked")
+        }
+        if targetPeerID.isGeoDM && !provider.hasGeoDMRecipientKey(targetPeerID) {
+            return String(localized: "content.delivery.reason.unknown_recipient", comment: "Failure reason when the recipient is unknown")
+        }
+        return nil
+    }
+
+    private func canDeliverPay(to targetPeerID: PeerID?, provider: CommandContextProvider) -> Bool {
+        guard let targetPeerID else { return true }
+        return privatePayRefusalMessage(for: targetPeerID, provider: provider) == nil
+    }
+
+    private func isPrivatePayPeerBlocked(_ peerID: PeerID, provider: CommandContextProvider) -> Bool {
+        if peerID.isGeoDM || peerID.isGeoChat {
+            return provider.isGeoDMBlocked(peerID) || provider.isPeerBlocked(peerID)
+        }
+        if provider.isPeerBlocked(peerID) {
+            return true
+        }
+        if let fingerprint = provider.resolvePeerFingerprint(for: peerID)
+            ?? meshService?.getFingerprint(for: peerID)
+            ?? peerID.noiseKey?.sha256Fingerprint(),
+           identityManager.isBlocked(fingerprint: fingerprint) {
+            return true
+        }
+        return false
     }
 
     fileprivate static func fallbackNoiseKey(
@@ -974,6 +1049,27 @@ extension ChatViewModel {
             in: conversationID
         )
         recordContentKey(contentKey, timestamp: message.timestamp)
+    }
+
+    func isGeoDMBlocked(_ peerID: PeerID) -> Bool {
+        guard peerID.isGeoDM || peerID.isGeoChat,
+              let hex = fullNostrHex(forSenderPeerID: peerID) else {
+            return false
+        }
+        return isGeohashUserBlocked(pubkeyHexLowercased: hex.lowercased())
+    }
+
+    func hasGeoDMRecipientKey(_ peerID: PeerID) -> Bool {
+        guard peerID.isGeoDM else { return true }
+        return fullNostrHex(forSenderPeerID: peerID) != nil
+    }
+
+    func isGroupMember(_ groupPeerID: PeerID) -> Bool {
+        guard let group = groupStore.group(for: groupPeerID),
+              groupStore.key(forGroupID: group.groupID) != nil else {
+            return false
+        }
+        return group.isMember(fingerprint: myNoiseFingerprint())
     }
 
     func sendPrivateEmote(
@@ -1230,6 +1326,7 @@ extension ChatViewModel {
         nostrPeerRouteStore.removeRoute(forFingerprint: fingerprint)
         syncDirectNostrRoutes()
         unifiedPeerService.refreshPeers()
+        handleTriBandPeerBlocked(peerID)
         return fingerprint
     }
 

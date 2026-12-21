@@ -676,7 +676,7 @@ struct NostrProtocol {
         recipientPubkeyHex: String,
         format: EnvelopeFormat
     ) throws -> NostrEvent {
-        let plaintext: Data
+        var plaintext: Data
         switch format {
         case .legacyV2:
             plaintext = try decryptRawBytes(
@@ -696,6 +696,7 @@ struct NostrProtocol {
             )
             plaintext = Data(decrypted.utf8)
         }
+        defer { zeroize(&plaintext) }
         return try decodeInnerNostrEvent(from: plaintext)
     }
 
@@ -706,7 +707,7 @@ struct NostrProtocol {
         format: EnvelopeFormat,
         expectedCacheGeneration: UInt64
     ) throws -> NostrEvent {
-        let plaintext: Data
+        var plaintext: Data
         switch format {
         case .legacyV2:
             plaintext = try decryptRawBytes(
@@ -728,6 +729,7 @@ struct NostrProtocol {
             )
             plaintext = Data(decrypted.utf8)
         }
+        defer { zeroize(&plaintext) }
         return try decodeInnerNostrEvent(from: plaintext)
     }
 
@@ -783,6 +785,17 @@ struct NostrProtocol {
 
     // MARK: - Standard NIP-44 v2 Encryption
 
+    private static func zeroize(_ data: inout Data) {
+        let count = data.count
+        guard count > 0 else { return }
+        data.withUnsafeMutableBytes { raw in
+            if let base = raw.baseAddress {
+                _ = memset_s(base, count, 0, count)
+            }
+        }
+        data = Data()
+    }
+
     private static func encryptNIP44(
         plaintext: String,
         recipientPubkey: String,
@@ -794,31 +807,37 @@ struct NostrProtocol {
             throw NostrError.invalidPublicKey
         }
         do {
-            let convKey: Data
             if cacheKey {
                 let expectedGen = expectedCacheGeneration ?? sharedKeyCache.currentGeneration()
                 let pairKey = SharedKeyCache.PairKey(
                     localPubkeyHex: senderKey.xonlyPublicKey.hexEncodedString(),
                     peerPubkeyHex: recipientPubkey
                 )
+                let convKey: Data
                 if let cached = sharedKeyCache.entry(for: pairKey)?.nip44ConversationKey {
                     convKey = cached
                 } else {
+                    var senderSecret = senderKey.dataRepresentation
+                    defer { zeroize(&senderSecret) }
                     convKey = try NIP44v2.conversationKey(
-                        privateKey: senderKey.dataRepresentation,
+                        privateKey: senderSecret,
                         peerXOnlyPublicKey: recipientData
                     )
                     sharedKeyCache.update(for: pairKey, expectedGeneration: expectedGen) { entry in
                         entry.nip44ConversationKey = convKey
                     }
                 }
+                return try NIP44v2.encrypt(plaintext: plaintext, conversationKey: convKey)
             } else {
-                convKey = try NIP44v2.conversationKey(
-                    privateKey: senderKey.dataRepresentation,
+                var senderSecret = senderKey.dataRepresentation
+                defer { zeroize(&senderSecret) }
+                var convKey = try NIP44v2.conversationKey(
+                    privateKey: senderSecret,
                     peerXOnlyPublicKey: recipientData
                 )
+                defer { zeroize(&convKey) }
+                return try NIP44v2.encrypt(plaintext: plaintext, conversationKey: convKey)
             }
-            return try NIP44v2.encrypt(plaintext: plaintext, conversationKey: convKey)
         } catch {
             throw NostrError.cryptographicFailure
         }
@@ -839,13 +858,13 @@ struct NostrProtocol {
             throw NostrError.invalidCiphertext
         }
         do {
-            let convKey: Data
             if cacheKey {
                 let expectedGen = expectedCacheGeneration ?? sharedKeyCache.currentGeneration()
                 let pairKey = SharedKeyCache.PairKey(
                     localPubkeyHex: recipientPubkeyHex,
                     peerPubkeyHex: senderPubkey
                 )
+                let convKey: Data
                 if let cached = sharedKeyCache.entry(for: pairKey)?.nip44ConversationKey {
                     convKey = cached
                 } else {
@@ -857,13 +876,15 @@ struct NostrProtocol {
                         entry.nip44ConversationKey = convKey
                     }
                 }
+                return try NIP44v2.decrypt(payload: ciphertext, conversationKey: convKey)
             } else {
-                convKey = try NIP44v2.conversationKey(
+                var convKey = try NIP44v2.conversationKey(
                     privateKey: recipientPrivateKey,
                     peerXOnlyPublicKey: senderData
                 )
+                defer { zeroize(&convKey) }
+                return try NIP44v2.decrypt(payload: ciphertext, conversationKey: convKey)
             }
-            return try NIP44v2.decrypt(payload: ciphertext, conversationKey: convKey)
         } catch {
             throw NostrError.invalidCiphertext
         }
@@ -966,7 +987,8 @@ struct NostrProtocol {
             throw NostrError.invalidPublicKey
         }
 
-        let key: Data
+        var key: Data
+        let shouldWipeKey: Bool
         let expectedGen = expectedCacheGeneration ?? sharedKeyCache.currentGeneration()
         let senderPubkeyHex = senderKey.xonlyPublicKey.hexEncodedString()
         let pairKey = SharedKeyCache.PairKey(localPubkeyHex: senderPubkeyHex, peerPubkeyHex: recipientPubkey)
@@ -974,16 +996,28 @@ struct NostrProtocol {
            recipientPubkeyData.count == 32,
            let cached = sharedKeyCache.entry(for: pairKey)?.evenKey {
             key = cached
+            shouldWipeKey = false
         } else {
-            let sharedSecret = try deriveSharedSecret(
-                privateKey: senderKey.dataRepresentation,
+            var senderSecret = senderKey.dataRepresentation
+            defer { zeroize(&senderSecret) }
+            var sharedSecret = try deriveSharedSecret(
+                privateKey: senderSecret,
                 publicKey: recipientPubkeyData
             )
+            defer { zeroize(&sharedSecret) }
             key = try derivePrivateEnvelopeKey(from: sharedSecret)
             if cacheKey, recipientPubkeyData.count == 32 {
                 sharedKeyCache.update(for: pairKey, expectedGeneration: expectedGen) { entry in
                     entry.evenKey = key
                 }
+                shouldWipeKey = false
+            } else {
+                shouldWipeKey = true
+            }
+        }
+        defer {
+            if shouldWipeKey {
+                zeroize(&key)
             }
         }
 
@@ -998,7 +1032,8 @@ struct NostrProtocol {
             throw NostrError.cryptographicFailure
         }
 
-        let pt = Data(plaintext.utf8)
+        var pt = Data(plaintext.utf8)
+        defer { zeroize(&pt) }
         let sealed = try XChaCha20Poly1305Compat.seal(plaintext: pt, key: key, nonce24: nonce24)
 
         // v2: base64url(nonce24 || ciphertext || tag)
@@ -1036,14 +1071,31 @@ struct NostrProtocol {
         let ct = Data(rest.dropLast(16))
 
         func deriveKeyForCompressed(_ compressedPub: Data) throws -> Data {
-            let ss = try deriveSharedSecret(privateKey: recipientPrivateKey, publicKey: compressedPub)
+            var ss = try deriveSharedSecret(privateKey: recipientPrivateKey, publicKey: compressedPub)
+            defer { zeroize(&ss) }
             return try derivePrivateEnvelopeKey(from: ss)
         }
 
         if senderPubkeyData.count == 32 {
+            if !cacheKey {
+                var compressed = Data(capacity: 33)
+                compressed.append(0x02)
+                compressed.append(senderPubkeyData)
+                if var firstKey = try? deriveKeyForCompressed(compressed) {
+                    defer { zeroize(&firstKey) }
+                    if let pt = try? XChaCha20Poly1305Compat.open(ciphertext: ct, tag: tag, key: firstKey, nonce24: nonce24) {
+                        return pt
+                    }
+                }
+                compressed[0] = 0x03
+                var secondKey = try deriveKeyForCompressed(compressed)
+                defer { zeroize(&secondKey) }
+                return try XChaCha20Poly1305Compat.open(ciphertext: ct, tag: tag, key: secondKey, nonce24: nonce24)
+            }
+
             let expectedGen = expectedCacheGeneration ?? sharedKeyCache.currentGeneration()
             let pairKey = SharedKeyCache.PairKey(localPubkeyHex: recipientPubkeyHex, peerPubkeyHex: senderPubkey)
-            var entry = cacheKey ? (sharedKeyCache.entry(for: pairKey) ?? SharedKeyCache.Entry()) : SharedKeyCache.Entry()
+            var entry = sharedKeyCache.entry(for: pairKey) ?? SharedKeyCache.Entry()
             let tryOddFirst = entry.preferredParity == 0x03
             let firstParity: UInt8 = tryOddFirst ? 0x03 : 0x02
             let secondParity: UInt8 = tryOddFirst ? 0x02 : 0x03
@@ -1055,15 +1107,13 @@ struct NostrProtocol {
                 compressed.append(parity)
                 compressed.append(senderPubkeyData)
                 let derived = try deriveKeyForCompressed(compressed)
-                if cacheKey {
-                    if parity == 0x02 { entry.evenKey = derived } else { entry.oddKey = derived }
-                }
+                if parity == 0x02 { entry.evenKey = derived } else { entry.oddKey = derived }
                 return derived
             }
 
             if let firstKey = try? keyFor(parity: firstParity),
                let pt = try? XChaCha20Poly1305Compat.open(ciphertext: ct, tag: tag, key: firstKey, nonce24: nonce24) {
-                if cacheKey && entry.preferredParity != firstParity {
+                if entry.preferredParity != firstParity {
                     let evenKey = entry.evenKey
                     let oddKey = entry.oddKey
                     sharedKeyCache.update(for: pairKey, expectedGeneration: expectedGen) { stored in
@@ -1077,18 +1127,17 @@ struct NostrProtocol {
 
             let secondKey = try keyFor(parity: secondParity)
             let pt = try XChaCha20Poly1305Compat.open(ciphertext: ct, tag: tag, key: secondKey, nonce24: nonce24)
-            if cacheKey {
-                let evenKey = entry.evenKey
-                let oddKey = entry.oddKey
-                sharedKeyCache.update(for: pairKey, expectedGeneration: expectedGen) { stored in
-                    if let evenKey { stored.evenKey = evenKey }
-                    if let oddKey { stored.oddKey = oddKey }
-                    stored.preferredParity = secondParity
-                }
+            let evenKey = entry.evenKey
+            let oddKey = entry.oddKey
+            sharedKeyCache.update(for: pairKey, expectedGeneration: expectedGen) { stored in
+                if let evenKey { stored.evenKey = evenKey }
+                if let oddKey { stored.oddKey = oddKey }
+                stored.preferredParity = secondParity
             }
             return pt
         } else {
-            let key = try deriveKeyForCompressed(senderPubkeyData)
+            var key = try deriveKeyForCompressed(senderPubkeyData)
+            defer { zeroize(&key) }
             return try XChaCha20Poly1305Compat.open(ciphertext: ct, tag: tag, key: key, nonce24: nonce24)
         }
     }

@@ -44,6 +44,72 @@ final class NotificationPostGeneration: @unchecked Sendable {
     }
 }
 
+#if os(iOS)
+/// Brief `UIApplication` background-task assertion protecting an async
+/// `UNUserNotificationCenter.add(_:)` XPC handoff during background BLE wakes
+/// so iOS does not re-suspend the process mid-delivery.
+private final class NotificationBackgroundTaskLease: @unchecked Sendable {
+    private let lock = NSLock()
+    private var taskID: UIBackgroundTaskIdentifier = .invalid
+    private var ended = false
+
+    init() {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                self.acquireOnMain()
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                self?.acquireOnMain()
+            }
+        }
+    }
+
+    @MainActor
+    private func acquireOnMain() {
+        let alreadyEnded = lock.withLock { ended }
+        guard !alreadyEnded else { return }
+        let app = UIApplication.shared
+        let id = app.beginBackgroundTask(withName: "chat.bitchat.notification") { [weak self] in
+            self?.end()
+        }
+        let shouldEndImmediately = lock.withLock { () -> Bool in
+            if ended {
+                return id != .invalid
+            }
+            taskID = id
+            return false
+        }
+        if shouldEndImmediately {
+            app.endBackgroundTask(id)
+        }
+    }
+
+    func end() {
+        let idToEnd: UIBackgroundTaskIdentifier = lock.withLock {
+            ended = true
+            let current = taskID
+            taskID = .invalid
+            return current
+        }
+        guard idToEnd != .invalid else { return }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                UIApplication.shared.endBackgroundTask(idToEnd)
+            }
+        } else {
+            Task { @MainActor in
+                UIApplication.shared.endBackgroundTask(idToEnd)
+            }
+        }
+    }
+
+    deinit {
+        end()
+    }
+}
+#endif
+
 final class NotificationService: @unchecked Sendable {
     struct Dependencies: @unchecked Sendable {
         var requestAuthorization: (UNAuthorizationOptions, @escaping @Sendable (Bool, Error?) -> Void) -> Void
@@ -77,6 +143,20 @@ final class NotificationService: @unchecked Sendable {
                     let postedIn = generation.current
                     let isNearby = request.identifier == NotificationService.nearbyNotificationID
                     let nearbyPostedIn = isNearby ? nearbyGeneration.current : nil
+                    #if os(iOS)
+                    let lease = NotificationBackgroundTaskLease()
+                    Task {
+                        defer { lease.end() }
+                        await NotificationService.deliver(
+                            request,
+                            postedIn: postedIn,
+                            to: center,
+                            generation: generation,
+                            nearbyPostedIn: nearbyPostedIn,
+                            nearbyGeneration: isNearby ? nearbyGeneration : nil
+                        )
+                    }
+                    #else
                     Task {
                         await NotificationService.deliver(
                             request,
@@ -87,6 +167,7 @@ final class NotificationService: @unchecked Sendable {
                             nearbyGeneration: isNearby ? nearbyGeneration : nil
                         )
                     }
+                    #endif
                 },
                 setCategories: { categories in
                     center.setNotificationCategories(categories)
@@ -102,7 +183,7 @@ final class NotificationService: @unchecked Sendable {
                     Task {
                         let delivered = await center.deliveredNotifications()
                         let matchingIDs = delivered
-                            .filter { threadIdentifiers.contains($0.request.content.threadIdentifier) }
+                            .filter { NotificationService.matchesClearedThreads(content: $0.request.content, threadIdentifiers: threadIdentifiers) }
                             .map(\.request.identifier)
                         if !matchingIDs.isEmpty {
                             center.removeDeliveredNotifications(withIdentifiers: matchingIDs)
@@ -158,8 +239,45 @@ final class NotificationService: @unchecked Sendable {
     static func groupThreadID(for peerID: PeerID) -> String { "group-\(peerID.id)" }
     static func geohashThreadID(for geohash: String) -> String { "geo-\(geohash.lowercased())" }
     static func verificationThreadID(for peerID: PeerID) -> String { "verify-\(peerID.id)" }
+    static let redactedPrivateThreadID = "bitchat-private"
+    static let redactedGeohashThreadID = "bitchat-geohash"
     static let meshMentionsThreadID = "mesh-mentions"
     static let nearbyThreadID = "mesh-nearby"
+    private static let maxTrackedSoundThreads = 256
+
+    /// Matches both canonical per-conversation thread identifiers and redacted
+    /// generic thread identifiers (via their routing `userInfo`) so opening a
+    /// chat or geohash channel clears its delivered alerts even when previews
+    /// and thread grouping are hidden.
+    static func matchesClearedThreads(
+        content: UNNotificationContent,
+        threadIdentifiers: Set<String>
+    ) -> Bool {
+        if threadIdentifiers.contains(content.threadIdentifier) {
+            return true
+        }
+        if content.threadIdentifier == redactedPrivateThreadID,
+           let peerID = content.userInfo["peerID"] as? String,
+           !peerID.isEmpty {
+            let parsedPeerID = PeerID(str: peerID)
+            if threadIdentifiers.contains(directThreadID(for: peerID))
+                || threadIdentifiers.contains(groupThreadID(for: parsedPeerID))
+                || threadIdentifiers.contains(verificationThreadID(for: parsedPeerID)) {
+                return true
+            }
+        }
+        if content.threadIdentifier == redactedGeohashThreadID,
+           let deeplink = content.userInfo["deeplink"] as? String {
+            let prefix = "bitchat://geohash/"
+            if deeplink.hasPrefix(prefix) {
+                let geohash = String(deeplink.dropFirst(prefix.count))
+                if !geohash.isEmpty && threadIdentifiers.contains(geohashThreadID(for: geohash)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
 
     /// Minimum interval between alert chimes on the same notification thread,
     /// preventing rapid-fire bursts (multi-message typing or Nostr catch-up)
@@ -290,6 +408,11 @@ final class NotificationService: @unchecked Sendable {
         dependencies.removeDeliveredForThreads(threadIdentifiers)
     }
 
+    func removeDeliveredNotifications(withIdentifiers identifiers: [String]) {
+        guard !isRunningTests, !identifiers.isEmpty else { return }
+        dependencies.removeNotificationsByIDs(identifiers)
+    }
+
     func requestAuthorization() {
         guard !isRunningTests else { return }
         registerCategories()
@@ -378,7 +501,7 @@ final class NotificationService: @unchecked Sendable {
         case .location(let geohashChannel):
             let geohash = geohashChannel.geohash
             userInfo = ["deeplink": "bitchat://geohash/\(geohash)"]
-            threadIdentifier = Self.geohashThreadID(for: geohash)
+            threadIdentifier = hidePreviews ? Self.redactedGeohashThreadID : Self.geohashThreadID(for: geohash)
         }
 
         sendLocalNotification(
@@ -412,11 +535,12 @@ final class NotificationService: @unchecked Sendable {
                 sender
             )
         let body = shouldRedact ? Redacted.body : MessageInteractionCodec.formattedPreview(for: message)
-        let threadIdentifier = Self.directThreadID(for: threadKey ?? peerID.id)
+        let canonicalThreadID = Self.directThreadID(for: threadKey ?? peerID.id)
+        let threadIdentifier = shouldRedact ? Self.redactedPrivateThreadID : canonicalThreadID
         // Coalesce offline catch-up bursts (e.g. Nostr reconnect replay) into
         // one updatable notification per thread instead of stacking N banners.
         let identifier = isCatchUp
-            ? "private-catchup-\(threadIdentifier)"
+            ? "private-catchup-\(canonicalThreadID)"
             : "private-\(UUID().uuidString)"
         // Routing payload, not display copy: `userInfo` never reaches the lock
         // screen, and the conversation to open still has to be identifiable.
@@ -454,9 +578,10 @@ final class NotificationService: @unchecked Sendable {
                 groupName
             )
         let body = shouldRedact ? Redacted.body : MessageInteractionCodec.formattedPreview(for: message)
-        let threadIdentifier = Self.groupThreadID(for: groupPeerID)
+        let canonicalThreadID = Self.groupThreadID(for: groupPeerID)
+        let threadIdentifier = shouldRedact ? Self.redactedPrivateThreadID : canonicalThreadID
         let identifier = isCatchUp
-            ? "private-catchup-\(threadIdentifier)"
+            ? "private-catchup-\(canonicalThreadID)"
             : "private-\(UUID().uuidString)"
         let userInfo = ["peerID": groupPeerID.id]
 
@@ -489,7 +614,7 @@ final class NotificationService: @unchecked Sendable {
                 groupName
             )
         let body = shouldRedact ? Redacted.body : notice
-        let threadIdentifier = Self.groupThreadID(for: groupPeerID)
+        let threadIdentifier = shouldRedact ? Self.redactedPrivateThreadID : Self.groupThreadID(for: groupPeerID)
         let identifier = "private-group-invite-\(groupPeerID.id)"
         let userInfo = ["peerID": groupPeerID.id]
 
@@ -518,7 +643,7 @@ final class NotificationService: @unchecked Sendable {
             identifier: identifier,
             userInfo: userInfo,
             interruptionLevel: .active,
-            threadIdentifier: Self.geohashThreadID(for: geohash)
+            threadIdentifier: hidePreviews ? Self.redactedGeohashThreadID : Self.geohashThreadID(for: geohash)
         )
     }
 
@@ -531,7 +656,9 @@ final class NotificationService: @unchecked Sendable {
         let resolvedTitle = hidePreviews ? Redacted.verificationTitle : title
         let resolvedBody = hidePreviews ? Redacted.body : body
         let userInfo: [String: Any]? = peerID.map { ["peerID": $0.id] }
-        let threadIdentifier = peerID.map { Self.verificationThreadID(for: $0) }
+        let threadIdentifier: String? = peerID.map {
+            hidePreviews ? Self.redactedPrivateThreadID : Self.verificationThreadID(for: $0)
+        }
         sendLocalNotification(
             title: resolvedTitle,
             body: resolvedBody,
@@ -552,8 +679,14 @@ final class NotificationService: @unchecked Sendable {
         let body = peerCount == 1
             ? String(localized: "notification.nearby.body_one", defaultValue: "1 person around", comment: "Body of the nearby notification for exactly one peer")
             : String(format: String(localized: "notification.nearby.body_many", defaultValue: "%lld people around", comment: "Body of the nearby notification; placeholder is the peer count"), locale: .current, peerCount)
-        // Fixed identifier so iOS updates the existing notification instead of creating new ones
+        // Fixed identifier prevents stacking duplicate nearby banners, but
+        // clear any previously delivered/pending banner first so iOS raises a
+        // fresh alert (screen wake, banner, and sound) instead of silently
+        // updating an old un-dismissed entry in Notification Center.
         let identifier = Self.nearbyNotificationID
+        if !isRunningTests {
+            dependencies.removeNotificationsByIDs([identifier])
+        }
 
         sendLocalNotification(
             title: title,
@@ -574,6 +707,18 @@ final class NotificationService: @unchecked Sendable {
             if let last = lastSoundAtByThread[threadIdentifier],
                now.timeIntervalSince(last) < soundThrottleSeconds {
                 return false
+            }
+            if lastSoundAtByThread.count >= Self.maxTrackedSoundThreads {
+                let expiredKeys = lastSoundAtByThread.compactMap { key, timestamp in
+                    now.timeIntervalSince(timestamp) >= soundThrottleSeconds ? key : nil
+                }
+                for key in expiredKeys {
+                    lastSoundAtByThread.removeValue(forKey: key)
+                }
+                if lastSoundAtByThread.count >= Self.maxTrackedSoundThreads,
+                   let oldestKey = lastSoundAtByThread.min(by: { $0.value < $1.value })?.key {
+                    lastSoundAtByThread.removeValue(forKey: oldestKey)
+                }
             }
             lastSoundAtByThread[threadIdentifier] = now
             return true

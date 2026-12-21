@@ -202,7 +202,7 @@ final class BoardManager: ObservableObject {
     }
 
     private static func livePublishToNostr(content: String, geohash: String, nickname: String, expiresAtMs: UInt64, urgent: Bool) -> String? {
-        guard LocationNotesSettings.enabled, NetworkActivationService.shared.activationAllowed else {
+        guard NetworkActivationService.shared.activationAllowed else {
             return nil
         }
         let relays = GeoRelayDirectory.shared.closestRelays(toGeohash: geohash, count: TransportConfig.nostrGeoRelayCount)
