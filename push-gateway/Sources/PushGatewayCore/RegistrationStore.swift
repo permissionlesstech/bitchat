@@ -439,7 +439,7 @@ public final class RegistrationStore: @unchecked Sendable {
         }
     }
 
-    private enum WALRecord: Codable {
+    private enum LegacyWALRecord: Decodable {
         case upsertDevice(pubkey: String, device: DeviceRegistration)
         case seenEvent(key: String, seenAt: Date)
         case tombstone(pairKey: String, deletedAt: Date)
@@ -447,17 +447,9 @@ public final class RegistrationStore: @unchecked Sendable {
 
     private enum PersistAction {
         case none
-        case fullSnapshot(DurableRegistrationSnapshot)
-        case appendWAL([WALRecord])
-    }
-
-    /// Disk format extending `RegistrationSnapshot` without promoting unmatched
-    /// tombstones to verified on restart. Older readers ignore `unmatchedTombstones`.
-    private struct DurableRegistrationSnapshot: Encodable {
-        let devicesByPubkey: [String: [DeviceRegistration]]
-        let tombstones: [String: Date]
-        let seenEventIDs: [String: Date]
-        let unmatchedTombstones: [String: Date]
+        case checkpointOnly
+        case incremental(SQLitePendingMutations, markMigratedLegacy: Bool)
+        case fullSync(SQLiteFullSnapshot, markMigratedLegacy: Bool)
     }
 
     private struct DurableUnmatchedTombstones: Decodable {
@@ -494,7 +486,12 @@ public final class RegistrationStore: @unchecked Sendable {
     private let lock = NSLock()
     private let ioQueue = DispatchQueue(label: "chat.bitchat.push-gateway.store-io")
     private let persistenceURL: URL?
-    private let walURL: URL?
+    private let databaseURL: URL?
+    private let legacyJSONURL: URL?
+    private let legacyWALURL: URL?
+    private var sqliteBacking: SQLiteRegistrationBacking?
+    private var seenEventHMACKeyData: Data?
+    private var seenEventHMACKey: SymmetricKey?
     private let persistDebounceInterval: TimeInterval
     public let registrationTTL: TimeInterval
     public let seenEventTTL: TimeInterval
@@ -518,6 +515,14 @@ public final class RegistrationStore: @unchecked Sendable {
     private var seenEventTimestamps: [String: Date] = [:]
     private var seenKeysByEventID: [String: Set<String>] = [:]
     private var seenOrderHeap = TimestampMinHeap()
+    /// Persisted one-way HMAC-SHA256 seen event hashes loaded from SQLite on restart.
+    /// Kept separate from replicable `seenEventTimestamps` so restarts retain full local
+    /// deduplication without storing plaintext kind-1059 event IDs on disk or leaking
+    /// per-database HMAC hashes to cluster peers.
+    private var persistedSeenHashes: [String: Date] = [:]
+    private var persistedBaseHashByEventHash: [String: String] = [:]
+    private var persistedSeenByBaseHash: [String: Set<String>] = [:]
+    private var persistedSeenOrderHeap = TimestampMinHeap()
     private var inFlightDeliveries: [String: Date] = [:]
     private var inFlightKeysByEventID: [String: Set<String>] = [:]
     private var inFlightOrderHeap = TimestampMinHeap()
@@ -535,12 +540,12 @@ public final class RegistrationStore: @unchecked Sendable {
     private var cachedSortedTombstoneKeys: (gen: UInt64, keys: [String])?
     private var cachedSortedSeenKeys: (gen: UInt64, keys: [String])?
     private var lastPruneAt: Date?
+    private var isLoading = false
     private var isDirty = false
-    private var hasBaseSnapshotOnDisk = false
-    private var needsFullSnapshot = true
-    private var pendingWALRecords: [WALRecord] = []
-    private var walRecordsSinceSnapshot = 0
-    private var walBytesSinceSnapshot = 0
+    private var needsFullSync = false
+    private var pendingMutations = SQLitePendingMutations()
+    private var hasUncheckpointedWrites = false
+    private var pendingLegacyCleanup = false
     private var scheduledPersistWorkItem: DispatchWorkItem?
     private var scheduledPersistIsUnmatchedOnly = false
     private static let unmatchedPersistDebounceSeconds: TimeInterval = 5
@@ -548,8 +553,13 @@ public final class RegistrationStore: @unchecked Sendable {
     private static let maxSeenEvents = 8192
     private static let maxDevicesPerPubkey = 8
     private static let inFlightDeliveryTTL: TimeInterval = 60
-    private static let walCompactionRecordThreshold = 512
-    private static let walCompactionByteThreshold = 256 * 1024
+
+    /// Resolves the SQLite database path corresponding to a configured `persistenceURL`
+    /// (e.g., `/data/registrations.json` -> `/data/registrations.sqlite`, while `.sqlite`/`.db`
+    /// paths are used directly).
+    public static func databaseURL(for persistenceURL: URL) -> URL {
+        SQLiteRegistrationBacking.databaseURL(for: persistenceURL)
+    }
 
     public init(
         persistenceURL: URL? = nil,
@@ -562,9 +572,10 @@ public final class RegistrationStore: @unchecked Sendable {
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.persistenceURL = persistenceURL
-        self.walURL = persistenceURL.map { url in
-            url.deletingLastPathComponent().appendingPathComponent("\(url.lastPathComponent).wal")
-        }
+        self.databaseURL = persistenceURL.map { SQLiteRegistrationBacking.databaseURL(for: $0) }
+        let legacyJSON = persistenceURL.map { SQLiteRegistrationBacking.legacyJSONURL(for: $0) }
+        self.legacyJSONURL = legacyJSON
+        self.legacyWALURL = legacyJSON.map { SQLiteRegistrationBacking.legacyWALURL(for: $0) }
         self.persistDebounceInterval = max(0.01, persistDebounceInterval)
         let clampedRegTTL = max(60, registrationTTL)
         let clampedSeenTTL = max(60, seenEventTTL)
@@ -588,18 +599,41 @@ public final class RegistrationStore: @unchecked Sendable {
         load()
     }
 
+    deinit {
+        scheduledPersistWorkItem?.cancel()
+    }
+
     internal var diskWriteCount: Int {
         lock.withLock { completedDiskWrites }
+    }
+
+    internal var sqliteDatabaseURL: URL? {
+        databaseURL
+    }
+
+    internal func sqliteDiagnosticsForTesting() -> SQLiteDiagnostics? {
+        guard databaseURL != nil else { return nil }
+        return ioQueue.sync {
+            try? self.sqliteBacking?.diagnostics()
+        }
+    }
+
+    internal func sqliteTombstoneVerifiedForTesting(pairKey: String) -> Bool? {
+        guard databaseURL != nil else { return nil }
+        return ioQueue.sync {
+            try? self.sqliteBacking?.tombstoneVerifiedFlag(forPairKey: pairKey)
+        }
     }
 
     internal func currentTime() -> Date {
         clock()
     }
 
-    /// Synchronously flushes any pending coalesced registration snapshot to disk outside `lock`
-    /// and waits for any in-flight background write to finish. Call on graceful shutdown and in tests.
+    /// Synchronously flushes any pending coalesced SQLite mutations to disk outside `lock`,
+    /// waits for any in-flight background write to finish, and truncates the SQLite WAL cleanly.
+    /// Call on graceful shutdown and in tests.
     public func flush() {
-        guard persistenceURL != nil else { return }
+        guard databaseURL != nil else { return }
         let pendingItem: DispatchWorkItem? = lock.withLock {
             let item = scheduledPersistWorkItem
             scheduledPersistWorkItem = nil
@@ -607,7 +641,7 @@ public final class RegistrationStore: @unchecked Sendable {
         }
         pendingItem?.cancel()
         ioQueue.sync {
-            self.writeSnapshotToDiskIfDirty(forceFullSnapshot: true)
+            self.writeChangesToDiskIfDirty(forceCheckpoint: true)
         }
     }
 
@@ -672,7 +706,6 @@ public final class RegistrationStore: @unchecked Sendable {
             if !existed {
                 pubkeySetGeneration &+= 1
             }
-            recordWALLocked(.upsertDevice(pubkey: key, device: effectiveDevice))
             persistLocked()
             return .registered(isNewPubkey: !existed, device: effectiveDevice)
         }
@@ -706,6 +739,7 @@ public final class RegistrationStore: @unchecked Sendable {
                     if item.token.caseInsensitiveCompare(token) == .orderedSame {
                         devicesDigestAcc.subtract(Self.deviceDigestEntry(pubkeyHex: key, device: item))
                         deviceOwnerByTombstoneKey.removeValue(forKey: Self.tombstoneKey(pubkeyHex: key, token: item.token))
+                        recordDeleteDeviceLocked(pubkey: key, token: item.token)
                     } else {
                         remaining.append(item)
                     }
@@ -728,7 +762,6 @@ public final class RegistrationStore: @unchecked Sendable {
                 let updatedDeletedAt = max(current, tombstones[pairKey] ?? current)
                 setTombstoneLocked(key: pairKey, deletedAt: updatedDeletedAt, verified: true)
                 _ = trimTombstonesLocked()
-                markNeedsFullSnapshotLocked()
                 persistLocked()
                 return true
             }
@@ -737,14 +770,12 @@ public final class RegistrationStore: @unchecked Sendable {
                 if current > existingTombstone {
                     let isVerified = verifiedTombstones.contains(pairKey)
                     setTombstoneLocked(key: pairKey, deletedAt: current, verified: isVerified)
-                    markNeedsFullSnapshotLocked()
                     persistLocked(unmatchedOnly: !isVerified)
                 }
             } else if verifiedTombstones.count < maxTombstones {
                 setTombstoneLocked(key: pairKey, deletedAt: current, verified: false)
                 _ = trimTombstonesLocked()
                 if tombstones[pairKey] != nil {
-                    markNeedsFullSnapshotLocked()
                     persistLocked(unmatchedOnly: true)
                 }
             }
@@ -765,13 +796,9 @@ public final class RegistrationStore: @unchecked Sendable {
             let pruneResult = pruneIfDueLocked(at: current, persistIfChanged: false)
             var mutated = pruneResult.removedAny
             var pubkeySetChanged = pruneResult.removedPubkeys > 0
-            if pruneResult.removedDevices > 0 {
-                markNeedsFullSnapshotLocked()
-            }
             if devicesByPubkey[key] == nil && devicesByPubkey.count >= replicationMaxPubkeys {
                 let capPrune = pruneLockedDetailed(at: current, persistIfChanged: false)
                 if capPrune.removedAny { mutated = true }
-                if capPrune.removedDevices > 0 { markNeedsFullSnapshotLocked() }
                 if capPrune.removedPubkeys > 0 { pubkeySetChanged = true }
             }
             let existedBefore = devicesByPubkey[key] != nil
@@ -779,14 +806,12 @@ public final class RegistrationStore: @unchecked Sendable {
             switch mergeDeviceLocked(pubkeyHex: key, device: device, at: current) {
             case .merged:
                 mutated = true
-                recordWALLocked(.upsertDevice(pubkey: key, device: device))
                 if !existedBefore && devicesByPubkey[key] != nil {
                     pubkeySetGeneration &+= 1
                     pubkeySetChanged = true
                 }
             case .promotedTombstone:
                 mutated = true
-                markNeedsFullSnapshotLocked()
             case .capacityRejected:
                 capacityRejected = true
             case .unchanged:
@@ -842,7 +867,6 @@ public final class RegistrationStore: @unchecked Sendable {
                 }
             }
             if mutated {
-                markNeedsFullSnapshotLocked()
                 persistLocked()
             }
             return pubkeySetChanged
@@ -876,8 +900,6 @@ public final class RegistrationStore: @unchecked Sendable {
             var addedNewPubkey = false
             var didCapacityPrune = false
             var capacityRejected = false
-            var forceFullSnapshot = pruneResult.removedAny
-            var walBatch: [WALRecord] = []
 
             // Apply tombstones first so deletions win deterministically over older devices.
             // Fast-path known canonical tombstones before running hex/legacy key parsing.
@@ -890,7 +912,6 @@ public final class RegistrationStore: @unchecked Sendable {
                 let existedBefore = owner.map { devicesByPubkey[$0.pubkey] != nil } ?? false
                 if mergeTombstoneLocked(key: pairKey, owner: owner, deletedAt: deletedAt, at: current) {
                     mutated = true
-                    forceFullSnapshot = true
                     if let owner, existedBefore, devicesByPubkey[owner.pubkey] == nil {
                         removedByTombstone.insert(owner.pubkey)
                     }
@@ -905,7 +926,6 @@ public final class RegistrationStore: @unchecked Sendable {
                     let capPrune = pruneLockedDetailed(at: current, persistIfChanged: false)
                     if capPrune.removedAny {
                         mutated = true
-                        forceFullSnapshot = true
                     }
                     if capPrune.removedPubkeys > 0 { pubkeySetChangedFromPrune = true }
                 }
@@ -916,14 +936,8 @@ public final class RegistrationStore: @unchecked Sendable {
                     case .merged:
                         mutated = true
                         mergedForPubkey = true
-                        if !forceFullSnapshot && walBatch.count < 64 {
-                            walBatch.append(.upsertDevice(pubkey: pubkey, device: device))
-                        } else {
-                            forceFullSnapshot = true
-                        }
                     case .promotedTombstone:
                         mutated = true
-                        forceFullSnapshot = true
                     case .capacityRejected:
                         capacityRejected = true
                     case .unchanged:
@@ -938,19 +952,18 @@ public final class RegistrationStore: @unchecked Sendable {
             }
 
             if !remote.seenEventIDs.isEmpty {
-                if seenEventTimestamps.count >= Self.maxSeenEvents,
+                if totalSeenCountLocked() >= Self.maxSeenEvents,
                    let oldest = oldestLiveSeenTimestampLocked(),
                    isSeenEventExpired(oldest, at: current) {
                     if pruneSeenEventsLocked(at: current) > 0 {
                         mutated = true
-                        forceFullSnapshot = true
                     }
                 }
                 for (storedKey, seenAt) in remote.seenEventIDs {
                     guard !storedKey.isEmpty, !isSeenEventExpired(seenAt, at: current) else { continue }
                     // Fast cutoff at capacity: strictly older than the minimum live timestamp
                     // can neither update an existing key nor survive eviction.
-                    if seenEventTimestamps.count >= Self.maxSeenEvents,
+                    if totalSeenCountLocked() >= Self.maxSeenEvents,
                        let oldest = oldestLiveSeenTimestampLocked(),
                        seenAt < oldest {
                         continue
@@ -960,23 +973,24 @@ public final class RegistrationStore: @unchecked Sendable {
                         if seenAt > existing {
                             insertSeenKeyLocked(eventID, at: seenAt)
                             mutated = true
-                            if !forceFullSnapshot && walBatch.count < 64 {
-                                walBatch.append(.seenEvent(key: eventID, seenAt: seenAt))
-                            } else {
-                                forceFullSnapshot = true
-                            }
+                        }
+                    } else if let hashes = seenEventHashesLocked(for: eventID),
+                              let persistedTS = persistedSeenHashes[hashes.eventHash] {
+                        // Promote pre-restart persisted hash into in-memory replicable set
+                        // so cluster digests converge; only persist if remote timestamp is newer.
+                        let effectiveTS = max(seenAt, persistedTS)
+                        removePersistedSeenHashLocked(hashes.eventHash, recordPersistence: false)
+                        let shouldWrite = seenAt > persistedTS
+                        insertSeenKeyLocked(eventID, at: effectiveTS, recordPersistence: shouldWrite)
+                        if shouldWrite {
+                            mutated = true
                         }
                     } else {
                         insertSeenKeyLocked(eventID, at: seenAt)
-                        if seenEventTimestamps.count > Self.maxSeenEvents {
+                        if totalSeenCountLocked() > Self.maxSeenEvents {
                             _ = trimSeenEventsLocked()
                         }
                         mutated = true
-                        if !forceFullSnapshot && walBatch.count < 64 {
-                            walBatch.append(.seenEvent(key: eventID, seenAt: seenAt))
-                        } else {
-                            forceFullSnapshot = true
-                        }
                     }
                 }
                 if trimSeenEventsLocked() {
@@ -985,13 +999,6 @@ public final class RegistrationStore: @unchecked Sendable {
             }
 
             if mutated {
-                if forceFullSnapshot {
-                    markNeedsFullSnapshotLocked()
-                } else {
-                    for rec in walBatch {
-                        recordWALLocked(rec)
-                    }
-                }
                 persistLocked()
             }
             let mergePubkeySetChanged = !removedByTombstone.isEmpty || addedNewPubkey
@@ -1534,10 +1541,12 @@ public final class RegistrationStore: @unchecked Sendable {
         if verified {
             verifiedTombstones.insert(key)
         }
+        let finalVerified = verified || wasVerified
         if let existing = tombstones[key] {
             if existing == deletedAt {
                 if verified && !wasVerified {
                     verifiedTombstoneOrderHeap.push(key: key, timestamp: deletedAt)
+                    recordUpsertTombstoneLocked(pairKey: key, deletedAt: deletedAt, verified: true)
                 }
                 return
             }
@@ -1546,12 +1555,13 @@ public final class RegistrationStore: @unchecked Sendable {
         tombstones[key] = deletedAt
         tombstonesDigestAcc.add(Self.tombstoneDigestEntry(pairKey: key, deletedAt: deletedAt))
         tombstoneOrderHeap.push(key: key, timestamp: deletedAt)
-        if verified || wasVerified {
+        if finalVerified {
             verifiedTombstoneOrderHeap.push(key: key, timestamp: deletedAt)
         } else {
             unmatchedTombstoneOrderHeap.push(key: key, timestamp: deletedAt)
         }
         tombstonesStateGeneration &+= 1
+        recordUpsertTombstoneLocked(pairKey: key, deletedAt: deletedAt, verified: finalVerified)
     }
 
     private func rebuildTombstoneHeapsLocked() {
@@ -1575,10 +1585,55 @@ public final class RegistrationStore: @unchecked Sendable {
         if let removed = tombstones.removeValue(forKey: key) {
             tombstonesDigestAcc.subtract(Self.tombstoneDigestEntry(pairKey: key, deletedAt: removed))
             tombstonesStateGeneration &+= 1
+            recordDeleteTombstoneLocked(pairKey: key)
         }
     }
 
-    private func insertSeenKeyLocked(_ key: String, at timestamp: Date) {
+    private func seenEventHashesLocked(for key: String) -> (eventHash: String, baseEventHash: String)? {
+        guard let hmacKey = seenEventHMACKey else { return nil }
+        let normalizedKey = key.lowercased()
+        let base = Self.baseEventID(fromSeenKey: normalizedKey)
+        return (
+            eventHash: SQLiteRegistrationBacking.hmacSeenKey(normalizedKey, using: hmacKey),
+            baseEventHash: SQLiteRegistrationBacking.hmacBaseEventID(base, using: hmacKey)
+        )
+    }
+
+    private func totalSeenCountLocked() -> Int {
+        seenEventTimestamps.count + persistedSeenHashes.count
+    }
+
+    private func insertPersistedSeenHashLocked(
+        eventHash: String,
+        baseEventHash: String,
+        seenAt: Date
+    ) {
+        if let existing = persistedSeenHashes[eventHash], existing >= seenAt {
+            return
+        }
+        persistedSeenHashes[eventHash] = seenAt
+        persistedBaseHashByEventHash[eventHash] = baseEventHash
+        persistedSeenByBaseHash[baseEventHash, default: []].insert(eventHash)
+        persistedSeenOrderHeap.push(key: eventHash, timestamp: seenAt)
+    }
+
+    private func removePersistedSeenHashLocked(_ eventHash: String, recordPersistence: Bool = true) {
+        guard persistedSeenHashes.removeValue(forKey: eventHash) != nil else { return }
+        if let baseHash = persistedBaseHashByEventHash.removeValue(forKey: eventHash),
+           var set = persistedSeenByBaseHash[baseHash] {
+            set.remove(eventHash)
+            if set.isEmpty {
+                persistedSeenByBaseHash.removeValue(forKey: baseHash)
+            } else {
+                persistedSeenByBaseHash[baseHash] = set
+            }
+        }
+        if recordPersistence {
+            recordDeleteSeenEventLocked(eventHash: eventHash)
+        }
+    }
+
+    private func insertSeenKeyLocked(_ key: String, at timestamp: Date, recordPersistence: Bool = true) {
         if let existing = seenEventTimestamps[key] {
             if existing == timestamp { return }
             seenEventsDigestAcc.subtract(Self.seenEventDigestEntry(seenKey: key, seenAt: existing))
@@ -1588,12 +1643,27 @@ public final class RegistrationStore: @unchecked Sendable {
         seenKeysByEventID[Self.baseEventID(fromSeenKey: key), default: []].insert(key)
         seenOrderHeap.push(key: key, timestamp: timestamp)
         seenEventsStateGeneration &+= 1
+        if let hashes = seenEventHashesLocked(for: key) {
+            if persistedSeenHashes[hashes.eventHash] != nil {
+                removePersistedSeenHashLocked(hashes.eventHash, recordPersistence: false)
+            }
+            if recordPersistence {
+                recordUpsertSeenEventLocked(
+                    eventHash: hashes.eventHash,
+                    baseEventHash: hashes.baseEventHash,
+                    seenAt: timestamp
+                )
+            }
+        }
     }
 
-    private func removeSeenKeyLocked(_ key: String) {
+    private func removeSeenKeyLocked(_ key: String, recordPersistence: Bool = true) {
         if let removed = seenEventTimestamps.removeValue(forKey: key) {
             seenEventsDigestAcc.subtract(Self.seenEventDigestEntry(seenKey: key, seenAt: removed))
             seenEventsStateGeneration &+= 1
+            if recordPersistence, let hashes = seenEventHashesLocked(for: key) {
+                recordDeleteSeenEventLocked(eventHash: hashes.eventHash)
+            }
         }
         let base = Self.baseEventID(fromSeenKey: key)
         if var set = seenKeysByEventID[base] {
@@ -1606,7 +1676,7 @@ public final class RegistrationStore: @unchecked Sendable {
         }
     }
 
-    private func oldestLiveSeenTimestampLocked() -> Date? {
+    private func oldestLiveInMemorySeenTimestampLocked() -> Date? {
         while let top = seenOrderHeap.minEntry {
             if let currentTS = seenEventTimestamps[top.key], currentTS == top.timestamp {
                 return top.timestamp
@@ -1618,6 +1688,33 @@ public final class RegistrationStore: @unchecked Sendable {
         return seenOrderHeap.minEntry?.timestamp
     }
 
+    private func oldestLivePersistedSeenTimestampLocked() -> Date? {
+        while let top = persistedSeenOrderHeap.minEntry {
+            if let currentTS = persistedSeenHashes[top.key], currentTS == top.timestamp {
+                return top.timestamp
+            }
+            _ = persistedSeenOrderHeap.popMin()
+        }
+        guard !persistedSeenHashes.isEmpty else { return nil }
+        persistedSeenOrderHeap.rebuild(from: persistedSeenHashes)
+        return persistedSeenOrderHeap.minEntry?.timestamp
+    }
+
+    private func oldestLiveSeenTimestampLocked() -> Date? {
+        let memOldest = oldestLiveInMemorySeenTimestampLocked()
+        let diskOldest = oldestLivePersistedSeenTimestampLocked()
+        switch (memOldest, diskOldest) {
+        case (.some(let a), .some(let b)):
+            return min(a, b)
+        case (.some(let a), .none):
+            return a
+        case (.none, .some(let b)):
+            return b
+        case (.none, .none):
+            return nil
+        }
+    }
+
     private func rebuildSeenIndexLocked() {
         var rebuilt: [String: Set<String>] = [:]
         rebuilt.reserveCapacity(seenEventTimestamps.count)
@@ -1626,6 +1723,7 @@ public final class RegistrationStore: @unchecked Sendable {
         }
         seenKeysByEventID = rebuilt
         seenOrderHeap.rebuild(from: seenEventTimestamps)
+        persistedSeenOrderHeap.rebuild(from: persistedSeenHashes)
     }
 
     private func rebuildDeviceIndexesLocked() {
@@ -1747,6 +1845,22 @@ public final class RegistrationStore: @unchecked Sendable {
                 removeSeenKeyLocked(globalCandidate)
             }
         }
+        if let hmacKey = seenEventHMACKey {
+            let pairHash = SQLiteRegistrationBacking.hmacSeenKey(pairKey.lowercased(), using: hmacKey)
+            if let deliveredAt = persistedSeenHashes[pairHash] {
+                if !isSeenEventExpired(deliveredAt, at: current) {
+                    return true
+                }
+                removePersistedSeenHashLocked(pairHash)
+            }
+            let globalHash = SQLiteRegistrationBacking.hmacSeenKey(cleanEvent.lowercased(), using: hmacKey)
+            if let globalSeenAt = persistedSeenHashes[globalHash] {
+                if !isSeenEventExpired(globalSeenAt, at: current) {
+                    return true
+                }
+                removePersistedSeenHashLocked(globalHash)
+            }
+        }
         return false
     }
 
@@ -1786,7 +1900,6 @@ public final class RegistrationStore: @unchecked Sendable {
             _ = pruneSeenEventsLocked(at: current)
             insertSeenKeyLocked(pairKey, at: current)
             _ = trimSeenEventsLocked()
-            recordWALLocked(.seenEvent(key: pairKey, seenAt: current))
             persistLocked()
         }
     }
@@ -1861,9 +1974,14 @@ public final class RegistrationStore: @unchecked Sendable {
             if let existing = seenEventTimestamps[eventID], !isSeenEventExpired(existing, at: current) {
                 return false
             }
+            if let hmacKey = seenEventHMACKey {
+                let hash = SQLiteRegistrationBacking.hmacSeenKey(eventID.lowercased(), using: hmacKey)
+                if let existing = persistedSeenHashes[hash], !isSeenEventExpired(existing, at: current) {
+                    return false
+                }
+            }
             insertSeenKeyLocked(eventID, at: current)
             _ = trimSeenEventsLocked()
-            recordWALLocked(.seenEvent(key: eventID, seenAt: current))
             persistLocked()
             return true
         }
@@ -1886,6 +2004,20 @@ public final class RegistrationStore: @unchecked Sendable {
                 for key in keys {
                     if let seenAt = seenEventTimestamps[key], !isSeenEventExpired(seenAt, at: current) {
                         return true
+                    }
+                }
+            }
+            if let hmacKey = seenEventHMACKey {
+                let directHash = SQLiteRegistrationBacking.hmacSeenKey(lower, using: hmacKey)
+                if let seenAt = persistedSeenHashes[directHash], !isSeenEventExpired(seenAt, at: current) {
+                    return true
+                }
+                let baseHash = SQLiteRegistrationBacking.hmacBaseEventID(lower, using: hmacKey)
+                if let hashes = persistedSeenByBaseHash[baseHash] {
+                    for hash in hashes {
+                        if let seenAt = persistedSeenHashes[hash], !isSeenEventExpired(seenAt, at: current) {
+                            return true
+                        }
                     }
                 }
             }
@@ -1943,6 +2075,7 @@ public final class RegistrationStore: @unchecked Sendable {
             if isExpired(d.updatedAt, at: date) {
                 devicesDigestAcc.subtract(Self.deviceDigestEntry(pubkeyHex: key, device: d))
                 deviceOwnerByTombstoneKey.removeValue(forKey: Self.tombstoneKey(pubkeyHex: key, token: d.token))
+                recordDeleteDeviceLocked(pubkey: key, token: d.token)
             } else {
                 kept.append(d)
             }
@@ -1954,7 +2087,6 @@ public final class RegistrationStore: @unchecked Sendable {
             devicesByPubkey[key] = kept
         }
         devicesStateGeneration &+= 1
-        markNeedsFullSnapshotLocked()
         return true
     }
 
@@ -1971,6 +2103,18 @@ public final class RegistrationStore: @unchecked Sendable {
             }
             _ = seenOrderHeap.popMin()
             removeSeenKeyLocked(top.key)
+            removed += 1
+        }
+        while let top = persistedSeenOrderHeap.minEntry {
+            guard let currentTS = persistedSeenHashes[top.key], currentTS == top.timestamp else {
+                _ = persistedSeenOrderHeap.popMin()
+                continue
+            }
+            guard isSeenEventExpired(top.timestamp, at: date) else {
+                break
+            }
+            _ = persistedSeenOrderHeap.popMin()
+            removePersistedSeenHashLocked(top.key)
             removed += 1
         }
         return removed
@@ -1996,23 +2140,39 @@ public final class RegistrationStore: @unchecked Sendable {
 
     @discardableResult
     private func trimSeenEventsLocked() -> Bool {
-        guard seenEventTimestamps.count > Self.maxSeenEvents else {
+        guard totalSeenCountLocked() > Self.maxSeenEvents else {
             if seenOrderHeap.count > max(Self.maxSeenEvents * 2, seenEventTimestamps.count * 2 + 128) {
                 seenOrderHeap.rebuild(from: seenEventTimestamps)
+            }
+            if persistedSeenOrderHeap.count > max(Self.maxSeenEvents * 2, persistedSeenHashes.count * 2 + 128) {
+                persistedSeenOrderHeap.rebuild(from: persistedSeenHashes)
             }
             return false
         }
         var evicted = false
-        while seenEventTimestamps.count > Self.maxSeenEvents {
-            if let entry = seenOrderHeap.popMin() {
-                if seenEventTimestamps[entry.key] == entry.timestamp {
-                    removeSeenKeyLocked(entry.key)
+        while totalSeenCountLocked() > Self.maxSeenEvents {
+            let memOldest = oldestLiveInMemorySeenTimestampLocked()
+            let diskOldest = oldestLivePersistedSeenTimestampLocked()
+            let evictPersisted: Bool
+            switch (memOldest, diskOldest) {
+            case (.some(let m), .some(let d)):
+                evictPersisted = d < m
+            case (.none, .some):
+                evictPersisted = true
+            case (.some, .none):
+                evictPersisted = false
+            case (.none, .none):
+                return evicted
+            }
+            if evictPersisted {
+                if let entry = persistedSeenOrderHeap.popMin(),
+                   persistedSeenHashes[entry.key] == entry.timestamp {
+                    removePersistedSeenHashLocked(entry.key)
                     evicted = true
                 }
             } else {
-                seenOrderHeap.rebuild(from: seenEventTimestamps)
-                guard let entry = seenOrderHeap.popMin() else { break }
-                if seenEventTimestamps[entry.key] == entry.timestamp {
+                if let entry = seenOrderHeap.popMin(),
+                   seenEventTimestamps[entry.key] == entry.timestamp {
                     removeSeenKeyLocked(entry.key)
                     evicted = true
                 }
@@ -2020,6 +2180,9 @@ public final class RegistrationStore: @unchecked Sendable {
         }
         if seenOrderHeap.count > max(Self.maxSeenEvents * 2, seenEventTimestamps.count * 2 + 128) {
             seenOrderHeap.rebuild(from: seenEventTimestamps)
+        }
+        if persistedSeenOrderHeap.count > max(Self.maxSeenEvents * 2, persistedSeenHashes.count * 2 + 128) {
+            persistedSeenOrderHeap.rebuild(from: persistedSeenHashes)
         }
         return evicted
     }
@@ -2102,6 +2265,7 @@ public final class RegistrationStore: @unchecked Sendable {
                 deviceOwnerByTombstoneKey.removeValue(
                     forKey: Self.tombstoneKey(pubkeyHex: pubkeyHex, token: evicted.token)
                 )
+                recordDeleteDeviceLocked(pubkey: pubkeyHex, token: evicted.token)
             }
             list.removeFirst(overflow)
         }
@@ -2111,6 +2275,7 @@ public final class RegistrationStore: @unchecked Sendable {
                 let pairKey = Self.tombstoneKey(pubkeyHex: pubkeyHex, token: active.token)
                 deviceOwnerByTombstoneKey[pairKey] = (pubkeyHex, active.token)
                 deviceOrderHeap.push(key: pairKey, timestamp: active.updatedAt)
+                recordUpsertDeviceLocked(pubkey: pubkeyHex, device: active)
                 break
             }
         }
@@ -2131,6 +2296,7 @@ public final class RegistrationStore: @unchecked Sendable {
             if let deletedAt = tombstones[pairKey], deletedAt >= device.updatedAt {
                 if verifiedTombstones.insert(pairKey).inserted {
                     verifiedTombstoneOrderHeap.push(key: pairKey, timestamp: deletedAt)
+                    recordUpsertTombstoneLocked(pairKey: pairKey, deletedAt: deletedAt, verified: true)
                     _ = trimTombstonesLocked()
                     return .promotedTombstone
                 }
@@ -2142,6 +2308,7 @@ public final class RegistrationStore: @unchecked Sendable {
         if let deletedAt = tombstones[pairKey], deletedAt >= device.updatedAt {
             if verifiedTombstones.insert(pairKey).inserted {
                 verifiedTombstoneOrderHeap.push(key: pairKey, timestamp: deletedAt)
+                recordUpsertTombstoneLocked(pairKey: pairKey, deletedAt: deletedAt, verified: true)
                 _ = trimTombstonesLocked()
                 return .promotedTombstone
             }
@@ -2171,6 +2338,7 @@ public final class RegistrationStore: @unchecked Sendable {
                     deviceOwnerByTombstoneKey.removeValue(
                         forKey: Self.tombstoneKey(pubkeyHex: owner.pubkey, token: item.token)
                     )
+                    recordDeleteDeviceLocked(pubkey: owner.pubkey, token: item.token)
                     removedDevice = true
                 } else {
                     remaining.append(item)
@@ -2198,11 +2366,11 @@ public final class RegistrationStore: @unchecked Sendable {
                 if isVerified {
                     mutated = true
                 } else {
-                    markNeedsFullSnapshotLocked()
                     persistLocked(unmatchedOnly: true)
                 }
             } else if removedDevice {
                 verifiedTombstoneOrderHeap.push(key: pairKey, timestamp: existingTombstone)
+                recordUpsertTombstoneLocked(pairKey: pairKey, deletedAt: existingTombstone, verified: true)
             }
         } else {
             // Only record tombstone if no strictly newer device registration exists.
@@ -2217,7 +2385,6 @@ public final class RegistrationStore: @unchecked Sendable {
                 if verifiedTombstones.contains(pairKey) {
                     mutated = true
                 } else if tombstones[pairKey] != nil {
-                    markNeedsFullSnapshotLocked()
                     persistLocked(unmatchedOnly: true)
                 }
             }
@@ -2268,6 +2435,7 @@ public final class RegistrationStore: @unchecked Sendable {
             let expiredDevice = list[idx]
             devicesDigestAcc.subtract(Self.deviceDigestEntry(pubkeyHex: owner.pubkey, device: expiredDevice))
             deviceOwnerByTombstoneKey.removeValue(forKey: top.key)
+            recordDeleteDeviceLocked(pubkey: owner.pubkey, token: expiredDevice.token)
             var updatedList = list
             updatedList.remove(at: idx)
             removedDevices += 1
@@ -2298,13 +2466,8 @@ public final class RegistrationStore: @unchecked Sendable {
             removedTombstones: removedTombstones,
             removedSeenEvents: removedSeenEvents
         )
-        if result.removedAny {
-            if removedDevices > 0 || removedTombstones > 0 {
-                markNeedsFullSnapshotLocked()
-            }
-            if persistIfChanged {
-                persistLocked()
-            }
+        if result.removedAny && persistIfChanged {
+            persistLocked()
         }
         return result
     }
@@ -2434,105 +2597,41 @@ public final class RegistrationStore: @unchecked Sendable {
         }
     }
 
-    private static func truncateWAL(at walURL: URL, toBytes length: Int) -> Bool {
-        guard length >= 0 else { return false }
-        #if canImport(Darwin) || canImport(Glibc)
-        let fd = walURL.path.withCString { pathPtr in
-            open(pathPtr, O_WRONLY)
-        }
-        guard fd >= 0 else {
-            let err = errno
-            logError("failed opening WAL file for truncation (errno=\(err))")
-            return false
-        }
-        var fdClosed = false
-        defer {
-            if !fdClosed {
-                _ = close(fd)
-            }
-        }
-        while ftruncate(fd, off_t(length)) < 0 {
-            let err = errno
-            if err == EINTR { continue }
-            logError("ftruncate failed on WAL file (errno=\(err))")
-            return false
-        }
-        while fsync(fd) < 0 {
-            let err = errno
-            if err == EINTR { continue }
-            if err == EINVAL || err == EOPNOTSUPP || err == EROFS {
-                break
-            }
-            logError("fsync failed after WAL truncation (errno=\(err))")
-            return false
-        }
-        let closeRC = close(fd)
-        fdClosed = true
-        guard closeRC == 0 else {
-            let err = errno
-            logError("close failed after WAL truncation (errno=\(err))")
-            return false
-        }
-        return true
-        #else
-        do {
-            let handle = try FileHandle(forUpdating: walURL)
-            defer { try? handle.close() }
-            try handle.truncate(atOffset: UInt64(length))
-            return true
-        } catch {
-            let nsErr = error as NSError
-            logError("failed truncating WAL file (domain=\(nsErr.domain), code=\(nsErr.code))")
-            return false
-        }
-        #endif
-    }
-
-    private func replayWALLocked(
-        from walURL: URL,
-        at current: Date
-    ) -> (records: Int, bytes: Int, needsFullSnapshot: Bool) {
+    private func replayLegacyWALLocked(from walURL: URL, at current: Date) -> Int {
         guard FileManager.default.fileExists(atPath: walURL.path) else {
-            return (0, 0, false)
+            return 0
         }
         let data: Data
         do {
             data = try Data(contentsOf: walURL)
         } catch {
             let nsErr = error as NSError
-            Self.logError("failed reading WAL file (domain=\(nsErr.domain), code=\(nsErr.code))")
-            return (0, 0, true)
+            Self.logError("failed reading legacy WAL file (domain=\(nsErr.domain), code=\(nsErr.code))")
+            return 0
         }
         guard !data.isEmpty else {
-            return (0, 0, false)
+            return 0
         }
         let decoder = JSONDecoder()
         var replayed = 0
         let newline: UInt8 = 0x0A
         var lineStart = data.startIndex
-        var validEndOffset = data.startIndex
-        var hadCorruptTail = false
-        var hadUnterminatedLine = false
         while lineStart < data.endIndex {
             let lineEnd = data[lineStart...].firstIndex(of: newline) ?? data.endIndex
             let hasNewline = lineEnd < data.endIndex
             let nextLineStart = hasNewline ? data.index(after: lineEnd) : data.endIndex
             let slice = data[lineStart..<lineEnd]
             lineStart = nextLineStart
-            guard !slice.isEmpty else {
-                if hasNewline {
-                    validEndOffset = nextLineStart
-                }
-                continue
-            }
-            guard let record = try? decoder.decode(WALRecord.self, from: Data(slice)) else {
+            guard !slice.isEmpty else { continue }
+            guard let record = try? decoder.decode(LegacyWALRecord.self, from: Data(slice)) else {
                 // Stop cleanly at any partial/corrupt trailing line from an unclean crash.
-                hadCorruptTail = true
+                Self.logError("stopped legacy WAL replay at corrupt tail after \(replayed) record(s)")
                 break
             }
             switch record {
             case .upsertDevice(let pubkey, let device):
                 let normalizedPubkey = pubkey.lowercased()
+                guard Self.isHexPubkey(normalizedPubkey) else { break }
                 let existedBefore = devicesByPubkey[normalizedPubkey] != nil
                 if case .merged = mergeDeviceLocked(pubkeyHex: normalizedPubkey, device: device, at: current) {
                     if !existedBefore && devicesByPubkey[normalizedPubkey] != nil {
@@ -2542,12 +2641,12 @@ public final class RegistrationStore: @unchecked Sendable {
             case .seenEvent(let key, let seenAt):
                 guard !key.isEmpty, !isSeenEventExpired(seenAt, at: current) else { break }
                 let seenKey = Self.hashedSeenKey(key)
-                if let existing = seenEventTimestamps[seenKey] {
-                    if seenAt > existing {
-                        insertSeenKeyLocked(seenKey, at: seenAt)
-                    }
-                } else {
-                    insertSeenKeyLocked(seenKey, at: seenAt)
+                if let hashes = seenEventHashesLocked(for: seenKey) {
+                    insertPersistedSeenHashLocked(
+                        eventHash: hashes.eventHash,
+                        baseEventHash: hashes.baseEventHash,
+                        seenAt: seenAt
+                    )
                 }
             case .tombstone(let pairKey, let deletedAt):
                 guard let canonicalKey = Self.tombstoneDigest(fromStoredKey: pairKey) else { break }
@@ -2560,53 +2659,139 @@ public final class RegistrationStore: @unchecked Sendable {
                 }
             }
             replayed += 1
-            if hasNewline {
-                validEndOffset = nextLineStart
-            } else {
-                hadUnterminatedLine = true
-            }
         }
-        if hadCorruptTail {
-            let validByteCount = data.distance(from: data.startIndex, to: validEndOffset)
-            if Self.truncateWAL(at: walURL, toBytes: validByteCount) {
-                Self.logError("truncated corrupt WAL tail from \(data.count) to \(validByteCount) bytes")
-                return (replayed, validByteCount, false)
-            }
-            // Fall back to forcing a full snapshot compaction before allowing any WAL appends.
-            return (replayed, data.count, true)
-        }
-        if hadUnterminatedLine {
-            // The final valid record lacked a trailing newline; compact via full snapshot
-            // before accepting append-only writes so the next record cannot concatenate onto it.
-            return (replayed, data.count, true)
-        }
-        return (replayed, data.count, false)
+        return replayed
     }
 
     private func load() {
-        guard let url = persistenceURL else {
+        guard let dbURL = databaseURL,
+              let legacyJSONURL,
+              let legacyWALURL else {
             return
         }
-        Self.sweepStaleTempFiles(near: url)
+        Self.sweepStaleTempFiles(near: legacyJSONURL)
         let current = clock()
-        let baseExists = FileManager.default.fileExists(atPath: url.path)
-        let walExists = walURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
-        guard baseExists || walExists else {
+        let fm = FileManager.default
+        let dbExists = fm.fileExists(atPath: dbURL.path)
+        let legacyJSONExists = fm.fileExists(atPath: legacyJSONURL.path)
+        let legacyWALExists = fm.fileExists(atPath: legacyWALURL.path)
+
+        guard dbExists || legacyJSONExists || legacyWALExists else {
+            let keyData = SQLiteRegistrationBacking.generateRandomHMACKeyData()
+            lock.withLock {
+                seenEventHMACKeyData = keyData
+                seenEventHMACKey = SymmetricKey(data: keyData)
+            }
             return
         }
+
+        var loadedFromSQLite = false
+        var migratedLegacyV1 = false
+        if dbExists {
+            do {
+                let backing = try SQLiteRegistrationBacking(databaseURL: dbURL)
+                let loaded = try backing.loadAllState()
+                self.sqliteBacking = backing
+                loadedFromSQLite = true
+                migratedLegacyV1 = loaded.migratedLegacyV1
+                lock.withLock {
+                    isLoading = true
+                    defer { isLoading = false }
+                    seenEventHMACKeyData = loaded.hmacKeyData
+                    seenEventHMACKey = SymmetricKey(data: loaded.hmacKeyData)
+                    devicesByPubkey = loaded.devicesByPubkey.filter { Self.isHexPubkey($0.key) }
+                    tombstones = loaded.tombstones
+                    verifiedTombstones = loaded.verifiedTombstones
+                    for (eventHash, row) in loaded.seenEvents {
+                        insertPersistedSeenHashLocked(
+                            eventHash: eventHash,
+                            baseEventHash: row.baseEventHash,
+                            seenAt: row.seenAt
+                        )
+                    }
+                    rebuildDeviceIndexesLocked()
+                    rebuildTombstoneHeapsLocked()
+                    rebuildSeenIndexLocked()
+                    rebuildDigestAccumulatorsLocked()
+                    pubkeySetGeneration &+= 1
+                    devicesStateGeneration &+= 1
+                    tombstonesStateGeneration &+= 1
+                    seenEventsStateGeneration &+= 1
+                }
+            } catch {
+                Self.logError("failed opening/loading SQLite store: \(error)")
+                let keyData = SQLiteRegistrationBacking.generateRandomHMACKeyData()
+                lock.withLock {
+                    seenEventHMACKeyData = keyData
+                    seenEventHMACKey = SymmetricKey(data: keyData)
+                }
+                return
+            }
+        } else {
+            let keyData = SQLiteRegistrationBacking.generateRandomHMACKeyData()
+            lock.withLock {
+                seenEventHMACKeyData = keyData
+                seenEventHMACKey = SymmetricKey(data: keyData)
+            }
+        }
+
+        if !migratedLegacyV1 && (legacyJSONExists || legacyWALExists) {
+            migrateLegacyFiles(
+                legacyJSONURL: legacyJSONURL,
+                legacyWALURL: legacyWALURL,
+                dbURL: dbURL,
+                hadExistingSQLite: loadedFromSQLite,
+                at: current
+            )
+        }
+
+        lock.withLock {
+            let trimmedSeen = trimSeenEventsLocked()
+            let trimmedTombs = trimTombstonesLocked()
+            let pruned = pruneLockedDetailed(at: current, persistIfChanged: false)
+            if trimmedSeen || trimmedTombs || pruned.removedAny {
+                persistLocked()
+            }
+        }
+    }
+
+    private func migrateLegacyFiles(
+        legacyJSONURL: URL,
+        legacyWALURL: URL,
+        dbURL: URL,
+        hadExistingSQLite: Bool,
+        at current: Date
+    ) {
+        let fm = FileManager.default
+        let baseExists = fm.fileExists(atPath: legacyJSONURL.path)
+        let walExists = fm.fileExists(atPath: legacyWALURL.path)
+        var decodedAnyLegacy = false
 
         if baseExists {
             let data: Data
             do {
-                data = try Data(contentsOf: url)
+                data = try Data(contentsOf: legacyJSONURL)
             } catch {
                 let nsErr = error as NSError
-                Self.logError("failed reading persisted snapshot (domain=\(nsErr.domain), code=\(nsErr.code))")
+                Self.logError("failed reading legacy snapshot (domain=\(nsErr.domain), code=\(nsErr.code))")
                 return
             }
             if let decodedSnapshot = try? JSONDecoder().decode(RegistrationSnapshot.self, from: data) {
+                decodedAnyLegacy = true
                 lock.withLock {
-                    devicesByPubkey = decodedSnapshot.devicesByPubkey.filter { Self.isHexPubkey($0.key) }
+                    isLoading = true
+                    defer { isLoading = false }
+                    for (rawPubkey, devices) in decodedSnapshot.devicesByPubkey {
+                        let pubkey = rawPubkey.lowercased()
+                        guard Self.isHexPubkey(pubkey) else { continue }
+                        if hadExistingSQLite {
+                            for device in devices {
+                                _ = mergeDeviceLocked(pubkeyHex: pubkey, device: device, at: current)
+                            }
+                        } else {
+                            devicesByPubkey[pubkey] = devices
+                        }
+                    }
                     for (storedKey, deletedAt) in decodedSnapshot.tombstones {
                         guard let pairKey = Self.tombstoneDigest(fromStoredKey: storedKey) else { continue }
                         tombstones[pairKey] = max(deletedAt, tombstones[pairKey] ?? deletedAt)
@@ -2620,113 +2805,196 @@ public final class RegistrationStore: @unchecked Sendable {
                     }
                     for (storedKey, seenAt) in decodedSnapshot.seenEventIDs {
                         let seenKey = Self.hashedSeenKey(storedKey)
-                        seenEventTimestamps[seenKey] = max(seenAt, seenEventTimestamps[seenKey] ?? seenAt)
-                    }
-                    hasBaseSnapshotOnDisk = true
-                    needsFullSnapshot = false
-                    // Rewrite a file from an older version: plain-text keys, or a pubkey that is not hex.
-                    if devicesByPubkey.count != decodedSnapshot.devicesByPubkey.count
-                        || verifiedTombstones != Set(decodedSnapshot.tombstones.keys)
-                        || Set(seenEventTimestamps.keys) != Set(decodedSnapshot.seenEventIDs.keys) {
-                        markNeedsFullSnapshotLocked()
-                        persistLocked()
+                        if let hashes = seenEventHashesLocked(for: seenKey) {
+                            insertPersistedSeenHashLocked(
+                                eventHash: hashes.eventHash,
+                                baseEventHash: hashes.baseEventHash,
+                                seenAt: seenAt
+                            )
+                        }
                     }
                     rebuildDeviceIndexesLocked()
                     rebuildTombstoneHeapsLocked()
                     rebuildSeenIndexLocked()
                     rebuildDigestAccumulatorsLocked()
-                    if let walURL, walExists {
-                        let replayed = replayWALLocked(from: walURL, at: current)
-                        walRecordsSinceSnapshot = replayed.records
-                        walBytesSinceSnapshot = replayed.bytes
-                        if replayed.needsFullSnapshot {
-                            markNeedsFullSnapshotLocked()
-                            persistLocked()
-                        }
-                    }
-                    pubkeySetGeneration &+= 1
-                    devicesStateGeneration &+= 1
-                    tombstonesStateGeneration &+= 1
-                    seenEventsStateGeneration &+= 1
-                    _ = trimSeenEventsLocked()
-                    _ = trimTombstonesLocked()
-                    _ = pruneLockedDetailed(at: current, persistIfChanged: true)
                 }
-                return
             } else if let legacy = try? JSONDecoder().decode([String: [DeviceRegistration]].self, from: data) {
-                // Backwards-compatible migration from pre-cluster single-region volumes.
+                decodedAnyLegacy = true
                 lock.withLock {
-                    devicesByPubkey = legacy.filter { Self.isHexPubkey($0.key) }
-                    tombstones = [:]
-                    verifiedTombstones = []
-                    rebuildTombstoneHeapsLocked()
-                    seenEventTimestamps = [:]
-                    seenKeysByEventID = [:]
-                    seenOrderHeap.rebuild(from: [:])
-                    hasBaseSnapshotOnDisk = true
-                    needsFullSnapshot = false
-                    rebuildDeviceIndexesLocked()
-                    rebuildDigestAccumulatorsLocked()
-                    if let walURL, walExists {
-                        let replayed = replayWALLocked(from: walURL, at: current)
-                        walRecordsSinceSnapshot = replayed.records
-                        walBytesSinceSnapshot = replayed.bytes
-                        if replayed.needsFullSnapshot {
-                            markNeedsFullSnapshotLocked()
-                            persistLocked()
+                    isLoading = true
+                    defer { isLoading = false }
+                    for (rawPubkey, devices) in legacy {
+                        let pubkey = rawPubkey.lowercased()
+                        guard Self.isHexPubkey(pubkey) else { continue }
+                        if hadExistingSQLite {
+                            for device in devices {
+                                _ = mergeDeviceLocked(pubkeyHex: pubkey, device: device, at: current)
+                            }
+                        } else {
+                            devicesByPubkey[pubkey] = devices
                         }
                     }
-                    pubkeySetGeneration &+= 1
-                    devicesStateGeneration &+= 1
-                    tombstonesStateGeneration &+= 1
-                    seenEventsStateGeneration &+= 1
-                    _ = pruneLockedDetailed(at: current, persistIfChanged: true)
+                    rebuildDeviceIndexesLocked()
+                    rebuildTombstoneHeapsLocked()
+                    rebuildSeenIndexLocked()
+                    rebuildDigestAccumulatorsLocked()
                 }
-                return
             } else {
-                Self.logError("failed decoding persisted snapshot JSON (bytes=\(data.count)); starting with empty store")
+                Self.logError("failed decoding legacy snapshot JSON (bytes=\(data.count)); starting with empty store")
+                if !walExists {
+                    return
+                }
             }
         }
 
-        if let walURL, walExists {
+        if walExists {
+            let replayed: Int = lock.withLock {
+                isLoading = true
+                defer { isLoading = false }
+                return replayLegacyWALLocked(from: legacyWALURL, at: current)
+            }
+            if replayed > 0 || decodedAnyLegacy {
+                decodedAnyLegacy = true
+            }
+        }
+
+        guard decodedAnyLegacy || walExists else { return }
+
+        let (initialKeyData, fullSnapshot): (Data?, SQLiteFullSnapshot) = lock.withLock {
+            isLoading = true
+            defer { isLoading = false }
+            _ = trimSeenEventsLocked()
+            _ = trimTombstonesLocked()
+            _ = pruneLockedDetailed(at: current, persistIfChanged: false)
+            rebuildDeviceIndexesLocked()
+            rebuildTombstoneHeapsLocked()
+            rebuildSeenIndexLocked()
+            rebuildDigestAccumulatorsLocked()
+            pubkeySetGeneration &+= 1
+            devicesStateGeneration &+= 1
+            tombstonesStateGeneration &+= 1
+            seenEventsStateGeneration &+= 1
+            pendingMutations.removeAll(keepingCapacity: true)
+            return (seenEventHMACKeyData, captureFullSQLiteSnapshotLocked(markMigratedLegacyV1: true))
+        }
+
+        do {
+            let backing: SQLiteRegistrationBacking
+            if let existing = sqliteBacking {
+                backing = existing
+            } else {
+                let opened = try SQLiteRegistrationBacking(
+                    databaseURL: dbURL,
+                    initialHMACKeyData: initialKeyData
+                )
+                self.sqliteBacking = opened
+                backing = opened
+            }
+            try backing.replaceAllState(fullSnapshot, checkpointTruncate: true)
+            Self.removeLegacyFiles(legacyJSONURL: legacyJSONURL, legacyWALURL: legacyWALURL)
             lock.withLock {
-                let replayed = replayWALLocked(from: walURL, at: current)
-                walRecordsSinceSnapshot = replayed.records
-                walBytesSinceSnapshot = replayed.bytes
-                if replayed.needsFullSnapshot {
-                    markNeedsFullSnapshotLocked()
-                    persistLocked()
-                }
-                if replayed.records > 0 {
-                    pubkeySetGeneration &+= 1
-                    devicesStateGeneration &+= 1
-                    tombstonesStateGeneration &+= 1
-                    seenEventsStateGeneration &+= 1
-                    _ = trimSeenEventsLocked()
-                    _ = trimTombstonesLocked()
-                    _ = pruneLockedDetailed(at: current, persistIfChanged: true)
-                }
+                isDirty = false
+                needsFullSync = false
+                pendingMutations.removeAll(keepingCapacity: true)
+                hasUncheckpointedWrites = false
+                pendingLegacyCleanup = false
+            }
+            fputs("RegistrationStore: migrated legacy JSON/WAL state into SQLite\n", stderr)
+        } catch {
+            Self.logError("failed migrating legacy JSON/WAL into SQLite: \(error)")
+            lock.withLock {
+                isDirty = true
+                needsFullSync = true
+                pendingLegacyCleanup = true
+                pendingMutations.removeAll(keepingCapacity: true)
             }
         }
     }
 
-    private func markNeedsFullSnapshotLocked() {
-        needsFullSnapshot = true
-        if !pendingWALRecords.isEmpty {
-            pendingWALRecords.removeAll(keepingCapacity: true)
+    private static func removeLegacyFiles(legacyJSONURL: URL, legacyWALURL: URL) {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: legacyJSONURL.path) {
+            try? fm.removeItem(at: legacyJSONURL)
+        }
+        if fm.fileExists(atPath: legacyWALURL.path) {
+            try? fm.removeItem(at: legacyWALURL)
         }
     }
 
-    private func recordWALLocked(_ record: WALRecord) {
-        guard persistenceURL != nil, hasBaseSnapshotOnDisk, !needsFullSnapshot else { return }
-        pendingWALRecords.append(record)
-        if pendingWALRecords.count >= Self.walCompactionRecordThreshold {
-            markNeedsFullSnapshotLocked()
+    private func recordUpsertDeviceLocked(pubkey: String, device: DeviceRegistration) {
+        guard databaseURL != nil, !needsFullSync else { return }
+        pendingMutations.upsertDevice(pubkey: pubkey, device: device)
+    }
+
+    private func recordDeleteDeviceLocked(pubkey: String, token: String) {
+        guard databaseURL != nil, !needsFullSync else { return }
+        pendingMutations.deleteDevice(pubkey: pubkey, token: token)
+    }
+
+    private func recordUpsertTombstoneLocked(pairKey: String, deletedAt: Date, verified: Bool) {
+        guard databaseURL != nil, !needsFullSync else { return }
+        pendingMutations.upsertTombstone(pairKey: pairKey, deletedAt: deletedAt, verified: verified)
+    }
+
+    private func recordDeleteTombstoneLocked(pairKey: String) {
+        guard databaseURL != nil, !needsFullSync else { return }
+        pendingMutations.deleteTombstone(pairKey: pairKey)
+    }
+
+    private func recordUpsertSeenEventLocked(eventHash: String, baseEventHash: String, seenAt: Date) {
+        guard databaseURL != nil, !needsFullSync else { return }
+        pendingMutations.upsertSeenEvent(eventHash: eventHash, baseEventHash: baseEventHash, seenAt: seenAt)
+    }
+
+    private func recordDeleteSeenEventLocked(eventHash: String) {
+        guard databaseURL != nil, !needsFullSync else { return }
+        pendingMutations.deleteSeenEvent(eventHash: eventHash)
+    }
+
+    private func captureFullSQLiteSnapshotLocked(markMigratedLegacyV1: Bool) -> SQLiteFullSnapshot {
+        var deviceRows: [(pubkey: String, device: DeviceRegistration)] = []
+        deviceRows.reserveCapacity(deviceOwnerByTombstoneKey.count)
+        for (pubkey, devices) in devicesByPubkey {
+            for device in devices {
+                deviceRows.append((pubkey: pubkey, device: device))
+            }
         }
+
+        var tombstoneRows: [(pairKey: String, deletedAt: Date, verified: Bool)] = []
+        tombstoneRows.reserveCapacity(tombstones.count)
+        for (pairKey, deletedAt) in tombstones {
+            tombstoneRows.append((
+                pairKey: pairKey,
+                deletedAt: deletedAt,
+                verified: verifiedTombstones.contains(pairKey)
+            ))
+        }
+
+        var seenByHash: [String: (baseEventHash: String, seenAt: Date)] = [:]
+        seenByHash.reserveCapacity(persistedSeenHashes.count + seenEventTimestamps.count)
+        for (eventHash, seenAt) in persistedSeenHashes {
+            let baseHash = persistedBaseHashByEventHash[eventHash] ?? eventHash
+            seenByHash[eventHash] = (baseEventHash: baseHash, seenAt: seenAt)
+        }
+        for (seenKey, seenAt) in seenEventTimestamps {
+            guard let hashes = seenEventHashesLocked(for: seenKey) else { continue }
+            if let existing = seenByHash[hashes.eventHash], existing.seenAt >= seenAt {
+                continue
+            }
+            seenByHash[hashes.eventHash] = (baseEventHash: hashes.baseEventHash, seenAt: seenAt)
+        }
+        let seenRows = seenByHash.map { (eventHash: $0.key, baseEventHash: $0.value.baseEventHash, seenAt: $0.value.seenAt) }
+
+        return SQLiteFullSnapshot(
+            devices: deviceRows,
+            tombstones: tombstoneRows,
+            seenEvents: seenRows,
+            markMigratedLegacyV1: markMigratedLegacyV1
+        )
     }
 
     private func persistLocked(unmatchedOnly: Bool = false) {
-        guard persistenceURL != nil else { return }
+        guard databaseURL != nil, !isLoading else { return }
         isDirty = true
         if let scheduledPersistWorkItem {
             // Coalesce churn from unmatched IDs without holding up verified work.
@@ -2734,7 +3002,7 @@ public final class RegistrationStore: @unchecked Sendable {
             scheduledPersistWorkItem.cancel()
         }
         let workItem = DispatchWorkItem { [weak self] in
-            self?.writeSnapshotToDiskIfDirty(forceFullSnapshot: false)
+            self?.writeChangesToDiskIfDirty(forceCheckpoint: false)
         }
         scheduledPersistWorkItem = workItem
         scheduledPersistIsUnmatchedOnly = unmatchedOnly
@@ -2744,281 +3012,141 @@ public final class RegistrationStore: @unchecked Sendable {
         ioQueue.asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 
-    private func writeSnapshotToDiskIfDirty(forceFullSnapshot: Bool = false) {
-        guard let url = persistenceURL else { return }
+    private func writeChangesToDiskIfDirty(forceCheckpoint: Bool) {
+        guard let dbURL = databaseURL else { return }
         let action: PersistAction = lock.withLock {
             scheduledPersistWorkItem = nil
-            let hasPendingWALToCompact = forceFullSnapshot && walRecordsSinceSnapshot > 0
-            guard isDirty || hasPendingWALToCompact else { return .none }
-            let shouldWriteFull = forceFullSnapshot
-                || !hasBaseSnapshotOnDisk
-                || needsFullSnapshot
-                || pendingWALRecords.isEmpty
-                || (walRecordsSinceSnapshot + pendingWALRecords.count) >= Self.walCompactionRecordThreshold
-                || walBytesSinceSnapshot >= Self.walCompactionByteThreshold
-            isDirty = false
-            if shouldWriteFull {
-                needsFullSnapshot = false
-                pendingWALRecords.removeAll(keepingCapacity: true)
-                return .fullSnapshot(
-                    DurableRegistrationSnapshot(
-                        devicesByPubkey: devicesByPubkey,
-                        tombstones: tombstones.filter { verifiedTombstones.contains($0.key) },
-                        seenEventIDs: seenEventTimestamps,
-                        unmatchedTombstones: tombstones.filter { !verifiedTombstones.contains($0.key) }
-                    )
-                )
-            } else {
-                let batch = pendingWALRecords
-                pendingWALRecords.removeAll(keepingCapacity: true)
-                return .appendWAL(batch)
+            if !isDirty {
+                if forceCheckpoint && hasUncheckpointedWrites {
+                    hasUncheckpointedWrites = false
+                    return .checkpointOnly
+                }
+                return .none
             }
+            isDirty = false
+            let shouldMarkLegacy = pendingLegacyCleanup
+            if needsFullSync {
+                needsFullSync = false
+                pendingMutations.removeAll(keepingCapacity: true)
+                return .fullSync(
+                    captureFullSQLiteSnapshotLocked(markMigratedLegacyV1: shouldMarkLegacy),
+                    markMigratedLegacy: shouldMarkLegacy
+                )
+            }
+            let batch = pendingMutations
+            pendingMutations.removeAll(keepingCapacity: true)
+            if batch.isEmpty {
+                if forceCheckpoint && hasUncheckpointedWrites {
+                    hasUncheckpointedWrites = false
+                    return .checkpointOnly
+                }
+                return .none
+            }
+            return .incremental(batch, markMigratedLegacy: shouldMarkLegacy)
         }
+
         switch action {
         case .none:
             return
-        case .fullSnapshot(let snapshot):
-            let written = Self.writeSnapshot(snapshot, to: url)
-            if written, let walURL {
-                _ = walURL.path.withCString { unlink($0) }
+        case .checkpointOnly:
+            if let backing = sqliteBacking {
+                _ = backing.checkpoint(truncate: true)
             }
-            lock.withLock {
-                if written {
-                    completedDiskWrites += 1
-                    hasBaseSnapshotOnDisk = true
-                    walRecordsSinceSnapshot = 0
-                    walBytesSinceSnapshot = 0
-                } else {
-                    // Keep the change pending for the next write or flush. The file
-                    // on disk can still hold plain-text keys.
-                    isDirty = true
-                    markNeedsFullSnapshotLocked()
-                }
+            return
+        case .incremental(let batch, let markMigratedLegacy):
+            guard let (backing, adoptedDifferentKey) = ensureSQLiteBackingOpen(at: dbURL) else {
+                markPersistFailedLocked()
+                return
             }
-        case .appendWAL(let batch):
-            guard let walURL else { return }
-            let appendedBytes = Self.appendWALRecords(batch, to: walURL)
-            lock.withLock {
-                if let bytes = appendedBytes {
-                    completedDiskWrites += 1
-                    walRecordsSinceSnapshot += batch.count
-                    walBytesSinceSnapshot += bytes
+            do {
+                let didTruncate: Bool
+                if adoptedDifferentKey {
+                    let fullSnap = lock.withLock {
+                        captureFullSQLiteSnapshotLocked(markMigratedLegacyV1: markMigratedLegacy)
+                    }
+                    try backing.replaceAllState(fullSnap, checkpointTruncate: true)
+                    didTruncate = true
                 } else {
-                    isDirty = true
-                    markNeedsFullSnapshotLocked()
+                    try backing.applyMutations(batch, checkpointTruncate: forceCheckpoint)
+                    didTruncate = forceCheckpoint || batch.hasDeviceDeletion
                 }
+                if markMigratedLegacy, let legacyJSONURL, let legacyWALURL {
+                    Self.removeLegacyFiles(legacyJSONURL: legacyJSONURL, legacyWALURL: legacyWALURL)
+                }
+                lock.withLock {
+                    completedDiskWrites += 1
+                    hasUncheckpointedWrites = !didTruncate
+                    if markMigratedLegacy {
+                        pendingLegacyCleanup = false
+                    }
+                }
+            } catch {
+                Self.logError("SQLite incremental write failed: \(error)")
+                markPersistFailedLocked()
+            }
+        case .fullSync(let snapshot, let markMigratedLegacy):
+            guard let (backing, adoptedDifferentKey) = ensureSQLiteBackingOpen(at: dbURL) else {
+                markPersistFailedLocked()
+                return
+            }
+            do {
+                let effectiveSnapshot: SQLiteFullSnapshot
+                if adoptedDifferentKey {
+                    effectiveSnapshot = lock.withLock {
+                        captureFullSQLiteSnapshotLocked(markMigratedLegacyV1: markMigratedLegacy)
+                    }
+                } else {
+                    effectiveSnapshot = snapshot
+                }
+                try backing.replaceAllState(effectiveSnapshot, checkpointTruncate: true)
+                if markMigratedLegacy, let legacyJSONURL, let legacyWALURL {
+                    Self.removeLegacyFiles(legacyJSONURL: legacyJSONURL, legacyWALURL: legacyWALURL)
+                }
+                lock.withLock {
+                    completedDiskWrites += 1
+                    hasUncheckpointedWrites = false
+                    if markMigratedLegacy {
+                        pendingLegacyCleanup = false
+                    }
+                }
+            } catch {
+                Self.logError("SQLite full sync write failed: \(error)")
+                markPersistFailedLocked()
             }
         }
     }
 
-    private static func appendWALRecords(_ records: [WALRecord], to walURL: URL) -> Int? {
-        guard !records.isEmpty else { return 0 }
-        let encoder = JSONEncoder()
-        var payload = Data()
-        payload.reserveCapacity(records.count * 160)
-        for record in records {
-            guard let line = try? encoder.encode(record) else {
-                logError("failed encoding WAL record")
-                return nil
-            }
-            payload.append(line)
-            payload.append(0x0A)
+    private func ensureSQLiteBackingOpen(at dbURL: URL) -> (backing: SQLiteRegistrationBacking, adoptedDifferentKey: Bool)? {
+        if let existing = sqliteBacking {
+            return (existing, false)
         }
-        #if canImport(Darwin) || canImport(Glibc)
-        let fd = walURL.path.withCString { pathPtr in
-            open(pathPtr, O_WRONLY | O_CREAT | O_APPEND, mode_t(0o600))
-        }
-        guard fd >= 0 else {
-            let err = errno
-            logError("failed opening WAL file (errno=\(err))")
-            return nil
-        }
-        var fdClosed = false
-        defer {
-            if !fdClosed {
-                _ = close(fd)
-            }
-        }
-        _ = fchmod(fd, mode_t(0o600))
-        let writeOK: Bool = payload.withUnsafeBytes { rawBuffer in
-            guard let base = rawBuffer.baseAddress else { return payload.isEmpty }
-            var totalWritten = 0
-            while totalWritten < payload.count {
-                let n = write(fd, base.advanced(by: totalWritten), payload.count - totalWritten)
-                if n < 0 {
-                    let err = errno
-                    if err == EINTR { continue }
-                    logError("failed appending WAL records (errno=\(err))")
-                    return false
-                }
-                if n == 0 {
-                    logError("short write on WAL file (0 bytes written)")
-                    return false
-                }
-                totalWritten += n
-            }
-            return true
-        }
-        guard writeOK else { return nil }
-        while fsync(fd) < 0 {
-            let err = errno
-            if err == EINTR { continue }
-            if err == EINVAL || err == EOPNOTSUPP || err == EROFS {
-                break
-            }
-            logError("fsync failed on WAL file (errno=\(err))")
-            return nil
-        }
-        let closeRC = close(fd)
-        fdClosed = true
-        guard closeRC == 0 else {
-            let err = errno
-            logError("close failed on WAL file (errno=\(err))")
-            return nil
-        }
-        return payload.count
-        #else
+        let initialKeyData = lock.withLock { seenEventHMACKeyData }
         do {
-            if FileManager.default.fileExists(atPath: walURL.path) {
-                let handle = try FileHandle(forWritingTo: walURL)
-                defer { try? handle.close() }
-                try handle.seekToEnd()
-                try handle.write(contentsOf: payload)
-            } else {
-                try payload.write(to: walURL, options: .atomic)
-                try? FileManager.default.setAttributes(
-                    [.posixPermissions: NSNumber(value: 0o600)],
-                    ofItemAtPath: walURL.path
-                )
+            let opened = try SQLiteRegistrationBacking(
+                databaseURL: dbURL,
+                initialHMACKeyData: initialKeyData
+            )
+            self.sqliteBacking = opened
+            var adoptedDifferent = false
+            if let initialKeyData, opened.hmacKeyData != initialKeyData {
+                adoptedDifferent = true
+                lock.withLock {
+                    seenEventHMACKeyData = opened.hmacKeyData
+                    seenEventHMACKey = opened.hmacKey
+                }
             }
-            return payload.count
+            return (opened, adoptedDifferent)
         } catch {
-            let nsErr = error as NSError
-            logError("failed appending WAL records (domain=\(nsErr.domain), code=\(nsErr.code))")
+            Self.logError("failed opening SQLite database: \(error)")
             return nil
         }
-        #endif
     }
 
-    private static func writeSnapshot(_ snapshot: DurableRegistrationSnapshot, to url: URL) -> Bool {
-        let dir = url.deletingLastPathComponent()
-        do {
-            try FileManager.default.createDirectory(
-                at: dir,
-                withIntermediateDirectories: true
-            )
-        } catch {
-            let nsErr = error as NSError
-            logError("failed creating snapshot directory (domain=\(nsErr.domain), code=\(nsErr.code))")
-            return false
+    private func markPersistFailedLocked() {
+        lock.withLock {
+            isDirty = true
+            needsFullSync = true
+            pendingMutations.removeAll(keepingCapacity: true)
         }
-
-        let data: Data
-        do {
-            data = try JSONEncoder().encode(snapshot)
-        } catch {
-            let nsErr = error as NSError
-            logError("failed encoding snapshot JSON (domain=\(nsErr.domain), code=\(nsErr.code))")
-            return false
-        }
-
-        let tmpURL = dir.appendingPathComponent(".\(url.lastPathComponent).tmp.\(UUID().uuidString)")
-        #if canImport(Darwin) || canImport(Glibc)
-        let fd = tmpURL.path.withCString { pathPtr in
-            open(pathPtr, O_WRONLY | O_CREAT | O_EXCL, mode_t(0o600))
-        }
-        guard fd >= 0 else {
-            let err = errno
-            logError("failed creating temp snapshot file (errno=\(err))")
-            return false
-        }
-
-        var fdClosed = false
-        var succeeded = false
-        defer {
-            if !fdClosed {
-                _ = close(fd)
-            }
-            if !succeeded {
-                _ = tmpURL.path.withCString { unlink($0) }
-            }
-        }
-
-        // Enforce 0600 explicitly regardless of process umask.
-        _ = fchmod(fd, mode_t(0o600))
-
-        let writeOK: Bool = data.withUnsafeBytes { rawBuffer in
-            guard let base = rawBuffer.baseAddress else { return data.isEmpty }
-            var totalWritten = 0
-            while totalWritten < data.count {
-                let n = write(fd, base.advanced(by: totalWritten), data.count - totalWritten)
-                if n < 0 {
-                    let err = errno
-                    if err == EINTR { continue }
-                    logError("failed writing temp snapshot (errno=\(err))")
-                    return false
-                }
-                if n == 0 {
-                    logError("short write on temp snapshot (0 bytes written)")
-                    return false
-                }
-                totalWritten += n
-            }
-            return true
-        }
-        guard writeOK else { return false }
-
-        while fsync(fd) < 0 {
-            let err = errno
-            if err == EINTR { continue }
-            if err == EINVAL || err == EOPNOTSUPP || err == EROFS {
-                break
-            }
-            logError("fsync failed on temp snapshot (errno=\(err))")
-            return false
-        }
-
-        let closeRC = close(fd)
-        fdClosed = true
-        if closeRC != 0 {
-            let err = errno
-            logError("close failed on temp snapshot (errno=\(err))")
-            return false
-        }
-
-        let renameResult = tmpURL.path.withCString { src in
-            url.path.withCString { dst in
-                rename(src, dst)
-            }
-        }
-        guard renameResult == 0 else {
-            let err = errno
-            logError("atomic rename failed on snapshot (errno=\(err))")
-            return false
-        }
-
-        // Best-effort directory fsync so the atomic rename is durable across power loss.
-        let dirFD = dir.path.withCString { open($0, O_RDONLY) }
-        if dirFD >= 0 {
-            while fsync(dirFD) < 0 && errno == EINTR {}
-            _ = close(dirFD)
-        }
-
-        succeeded = true
-        return true
-        #else
-        do {
-            try data.write(to: url, options: .atomic)
-            try? FileManager.default.setAttributes(
-                [.posixPermissions: NSNumber(value: 0o600)],
-                ofItemAtPath: url.path
-            )
-            return true
-        } catch {
-            let nsErr = error as NSError
-            logError("failed writing snapshot (domain=\(nsErr.domain), code=\(nsErr.code))")
-            return false
-        }
-        #endif
     }
 }

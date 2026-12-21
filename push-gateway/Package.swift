@@ -22,6 +22,7 @@ packageDependencies += [
     .package(url: "https://github.com/vapor/websocket-kit.git", from: "2.16.0")
 ]
 coreDependencies += [
+    "CSQLite3",
     .product(name: "Crypto", package: "swift-crypto"),
     .product(name: "NIOCore", package: "swift-nio"),
     .product(name: "NIOPosix", package: "swift-nio"),
@@ -37,6 +38,40 @@ testDependencies += [
 ]
 #endif
 
+var packageTargets: [Target] = [
+    .target(
+        name: "PushGatewayCore",
+        dependencies: coreDependencies,
+        swiftSettings: [
+            .enableExperimentalFeature("StrictConcurrency")
+        ]
+    ),
+    .executableTarget(
+        name: "bitchat-push-gateway",
+        dependencies: ["PushGatewayCore"],
+        swiftSettings: [
+            .enableExperimentalFeature("StrictConcurrency")
+        ]
+    ),
+    .testTarget(
+        name: "PushGatewayTests",
+        dependencies: testDependencies,
+        swiftSettings: [
+            .enableExperimentalFeature("StrictConcurrency")
+        ]
+    )
+]
+
+#if os(Linux)
+packageTargets.insert(
+    .systemLibrary(
+        name: "CSQLite3",
+        pkgConfig: "sqlite3"
+    ),
+    at: 0
+)
+#endif
+
 let package = Package(
     name: "bitchat-push-gateway",
     platforms: [
@@ -47,27 +82,5 @@ let package = Package(
         .executable(name: "bitchat-push-gateway", targets: ["bitchat-push-gateway"])
     ],
     dependencies: packageDependencies,
-    targets: [
-        .target(
-            name: "PushGatewayCore",
-            dependencies: coreDependencies,
-            swiftSettings: [
-                .enableExperimentalFeature("StrictConcurrency")
-            ]
-        ),
-        .executableTarget(
-            name: "bitchat-push-gateway",
-            dependencies: ["PushGatewayCore"],
-            swiftSettings: [
-                .enableExperimentalFeature("StrictConcurrency")
-            ]
-        ),
-        .testTarget(
-            name: "PushGatewayTests",
-            dependencies: testDependencies,
-            swiftSettings: [
-                .enableExperimentalFeature("StrictConcurrency")
-            ]
-        )
-    ]
+    targets: packageTargets
 )
