@@ -186,15 +186,6 @@ enum IdentityRecoveryKit {
         data = Data()
     }
 
-    private static func wipeOptional(_ data: inout Data?) {
-        data?.withUnsafeMutableBytes { raw in
-            if let base = raw.baseAddress, raw.count > 0 {
-                _ = memset_s(base, raw.count, 0, raw.count)
-            }
-        }
-        data = nil
-    }
-
     // MARK: - Seal & Open
 
     /// Seals an identity backup in the hardened v2 format using memory-hard
@@ -390,36 +381,23 @@ enum IdentityRecoveryKit {
         groupStore: GroupStore? = nil
     ) throws -> IdentityBackupPayload {
         let favorites = providedFavorites ?? .shared
-        var noiseKey = keychain.getIdentityKey(forKey: noiseStaticKeyAccount)
-        var ed25519Key = keychain.getIdentityKey(forKey: ed25519SigningKeyAccount)
-        var exportedSuccessfully = false
-        defer {
-            if !exportedSuccessfully {
-                wipeOptional(&noiseKey)
-                wipeOptional(&ed25519Key)
-            }
-        }
-        guard let resolvedNoiseKey = noiseKey,
+        guard let resolvedNoiseKey = keychain.getIdentityKey(forKey: noiseStaticKeyAccount),
               resolvedNoiseKey.count == 32,
-              let resolvedEd25519Key = ed25519Key,
+              let resolvedEd25519Key = keychain.getIdentityKey(forKey: ed25519SigningKeyAccount),
               resolvedEd25519Key.count == 32,
               let nostrIdentity = try idBridge.getCurrentNostrIdentity() else {
             throw IdentityRecoveryError.missingLocalIdentity
         }
 
         let backedUpGroups: [BackedUpGroup] = (groupStore?.groups ?? []).compactMap { group in
-            guard var symKey = groupStore?.key(forGroupID: group.groupID) else {
-                return nil
-            }
-            guard symKey.count == BitchatGroup.keyLength else {
-                wipe(&symKey)
+            guard let symKey = groupStore?.key(forGroupID: group.groupID),
+                  symKey.count == BitchatGroup.keyLength else {
                 return nil
             }
             return BackedUpGroup(group: group, symmetricKey: symKey)
         }
 
         let prekeysV1 = LocalPrekeyStore(keychain: keychain).exportSerialized(mintIfNeeded: true)
-        exportedSuccessfully = true
 
         return IdentityBackupPayload(
             nickname: nickname,
@@ -450,28 +428,18 @@ enum IdentityRecoveryKit {
 
         // Snapshot previous identity keys so a mid-restore keychain failure rolls back
         // cleanly instead of leaving mixed Noise / Ed25519 / Nostr / prekey keys on next launch.
-        var previousNoiseKey = keychain.getIdentityKey(forKey: noiseStaticKeyAccount)
-        var previousEd25519Key = keychain.getIdentityKey(forKey: ed25519SigningKeyAccount)
+        let previousNoiseKey = keychain.getIdentityKey(forKey: noiseStaticKeyAccount)
+        let previousEd25519Key = keychain.getIdentityKey(forKey: ed25519SigningKeyAccount)
         let hadExistingIdentity = previousNoiseKey != nil || previousEd25519Key != nil
         let previousNostrIdentity: NostrIdentity? = hadExistingIdentity ? (try? idBridge.getCurrentNostrIdentity()) : nil
-        var previousDeviceSeed = idBridge.exportDeviceSeedIfPresent()
-        var previousPrekeys = keychain.getIdentityKey(forKey: LocalPrekeyStore.keychainKey)
-        var didRollback = false
-        defer {
-            if !didRollback {
-                wipeOptional(&previousNoiseKey)
-                wipeOptional(&previousEd25519Key)
-                wipeOptional(&previousDeviceSeed)
-                wipeOptional(&previousPrekeys)
-            }
-        }
+        let previousDeviceSeed = idBridge.exportDeviceSeedIfPresent()
+        let previousPrekeys = keychain.getIdentityKey(forKey: LocalPrekeyStore.keychainKey)
         let isReplacingDifferentIdentity =
             (previousNoiseKey != nil && previousNoiseKey != payload.noiseStaticPrivateKey)
             || (previousEd25519Key != nil && previousEd25519Key != payload.ed25519SigningPrivateKey)
             || (previousNostrIdentity != nil && previousNostrIdentity?.privateKey != payload.nostrPrivateKey)
 
         func rollbackIdentityKeys() {
-            didRollback = true
             if let previousNoiseKey {
                 _ = keychain.saveIdentityKey(previousNoiseKey, forKey: noiseStaticKeyAccount)
             } else {
