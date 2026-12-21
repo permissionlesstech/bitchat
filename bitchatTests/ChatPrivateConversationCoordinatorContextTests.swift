@@ -2433,6 +2433,31 @@ struct ChatPrivateConversationCoordinatorContextTests {
         }
     }
 
+    @Test(arguments: [true, false]) @MainActor
+    func geoDMRelayConfirmation_noOpsAfterContextDeallocates(accepted: Bool) throws {
+        weak var weakContext: MockChatPrivateConversationContext?
+        let coordinator: ChatPrivateConversationCoordinator
+        let confirm: @MainActor (Bool) -> Void
+
+        do {
+            let context = MockChatPrivateConversationContext()
+            weakContext = context
+            coordinator = ChatPrivateConversationCoordinator(context: context)
+            let recipientHex = try NostrIdentity.generate().publicKeyHex
+            let peerID = PeerID(nostr_: recipientHex)
+            context.nostrKeyMapping[peerID] = recipientHex
+            context.geohashesByGeoDM[peerID] = "u4pru"
+            context.nostrRelayConnected = true
+            context.deferGeoDMConfirmation = true
+            coordinator.sendGeohashDM("late confirmation", to: peerID)
+            confirm = try #require(context.pendingGeoDMConfirmations.first)
+        }
+
+        #expect(weakContext == nil)
+        confirm(accepted)
+        _ = coordinator
+    }
+
     @Test @MainActor
     func handlePrivateMessage_formatsValidActionMessagesAsSystemAcrossBLEAndNostr() async throws {
         let context = MockChatPrivateConversationContext()
