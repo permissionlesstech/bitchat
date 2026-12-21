@@ -252,7 +252,8 @@ extension FavoritesPersistenceService: PanicWipeable {
 extension CourierStore: PanicWipeable {
     nonisolated var panicWipeID: String { "CourierStore" }
     nonisolated var panicWipePhase: PanicWipePhase { .persistentStores }
-    @MainActor func wipeForPanic() { wipe() }
+    @MainActor func wipeForPanic() { _ = wipe() }
+    @MainActor func wipeForPanicVerified() -> Bool { wipe() }
 }
 
 extension BridgeCourierService: PanicWipeable {
@@ -288,7 +289,8 @@ extension CrewRadarStore: PanicWipeable {
 extension PrekeyBundleStore: PanicWipeable {
     nonisolated var panicWipeID: String { "PrekeyBundleStore" }
     nonisolated var panicWipePhase: PanicWipePhase { .persistentStores }
-    @MainActor func wipeForPanic() { wipe() }
+    @MainActor func wipeForPanic() { _ = wipe() }
+    @MainActor func wipeForPanicVerified() -> Bool { wipe() }
 }
 
 extension BoardStore: PanicWipeable {

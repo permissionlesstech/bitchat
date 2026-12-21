@@ -366,6 +366,51 @@ final class PanicWipeCoverageTests: XCTestCase {
         XCTAssertTrue(store.load().isEmpty)
     }
 
+    /// Courier mail, prekey bundles and processed event IDs are plain files, so
+    /// a panic wipe must not commit while one of them is still on disk.
+    func test_plainFileStores_reportFailedRemovalToPanicWipe() throws {
+        let files = FileManager.default
+        let dir = files.temporaryDirectory
+            .appendingPathComponent("panic-verified-wipe-\(UUID().uuidString)", isDirectory: true)
+        try files.createDirectory(at: dir, withIntermediateDirectories: true)
+        func setPermissions(_ mode: Int) throws {
+            try files.setAttributes([.posixPermissions: mode], ofItemAtPath: dir.path)
+        }
+        defer {
+            try? setPermissions(0o700)
+            try? files.removeItem(at: dir)
+        }
+        let urls = ["envelopes.json", "bundles.json", "events.json"].map(dir.appendingPathComponent)
+        for url in urls {
+            try Data("[]".utf8).write(to: url)
+        }
+        let courier = CourierStore(persistsToDisk: true, fileURL: urls[0])
+        let bundles = PrekeyBundleStore(fileURL: urls[1])
+        let deduplication = MessageDeduplicationService(
+            contentCapacity: 10,
+            nostrEventCapacity: 10,
+            nostrEventStore: NostrProcessedEventStore(fileURL: urls[2])
+        )
+
+        // A read-only directory keeps its files from being deleted.
+        try setPermissions(0o500)
+        XCTAssertFalse(courier.wipeForPanicVerified())
+        XCTAssertFalse(bundles.wipeForPanicVerified())
+        XCTAssertFalse(deduplication.clearAll())
+
+        try setPermissions(0o700)
+        XCTAssertTrue(courier.wipeForPanicVerified())
+        XCTAssertTrue(bundles.wipeForPanicVerified())
+        XCTAssertTrue(deduplication.clearAll())
+        for url in urls {
+            XCTAssertFalse(files.fileExists(atPath: url.path))
+        }
+        // Nothing left to delete also counts as wiped.
+        XCTAssertTrue(courier.wipeForPanicVerified())
+        XCTAssertTrue(bundles.wipeForPanicVerified())
+        XCTAssertTrue(deduplication.clearAll())
+    }
+
     func test_privacyModeSettings_resetForPanic_clearsSendReadReceiptsPreference() {
         let suite = "PanicWipeReadReceipts-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
