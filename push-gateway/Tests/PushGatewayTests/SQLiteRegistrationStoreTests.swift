@@ -8,6 +8,11 @@
 // This is free and unencumbered software released into the public domain.
 //
 
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+import Crypto
+#endif
 import Foundation
 import Testing
 @testable import PushGatewayCore
@@ -424,6 +429,118 @@ struct SQLiteRegistrationStoreTests {
         #expect(restarted.devices(forPubkeyHex: decoyPubkey).isEmpty)
         #expect(restarted.hasDelivered(eventID: legacyEventID, deviceToken: tokBase, now: baseDate.addingTimeInterval(25)))
         #expect(restarted.hasSeenEvent(walEventID, now: baseDate.addingTimeInterval(25)))
+    }
+
+    @Test("A damaged database is replaced, so registrations are stored again")
+    func damagedDatabaseIsReplaced() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-sqlite-damaged-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let persistURL = tempDir.appendingPathComponent("registrations.json")
+        let dbURL = RegistrationStore.databaseURL(for: persistURL)
+        let garbage = Data(repeating: 0x5A, count: 8192)
+        let first = (pubkey: String(repeating: "a1", count: 32), token: String(repeating: "11", count: 32))
+        let second = (pubkey: String(repeating: "b2", count: 32), token: String(repeating: "22", count: 32))
+
+        // Damaged before startup.
+        try garbage.write(to: dbURL)
+        let store = RegistrationStore(persistenceURL: persistURL, now: { baseDate })
+        #expect(store.loadFailure == nil)
+        #expect(store.register(pubkeyHex: first.pubkey, device: Self.makeDevice(token: first.token, updatedAt: baseDate), now: baseDate))
+        store.flush()
+        #expect(store.isStorageHealthy)
+        #expect(RegistrationStore(persistenceURL: persistURL, now: { baseDate }).pubkeyCount == 1)
+
+        // Damaged between startup and the first write: memory is written to a new file at once.
+        for suffix in ["", "-wal", "-shm"] {
+            try? FileManager.default.removeItem(atPath: dbURL.path + suffix)
+        }
+        let running = RegistrationStore(persistenceURL: persistURL, now: { baseDate })
+        for pair in [first, second] {
+            #expect(running.register(pubkeyHex: pair.pubkey, device: Self.makeDevice(token: pair.token, updatedAt: baseDate), now: baseDate))
+        }
+        try garbage.write(to: dbURL)
+        running.flush()
+        #expect(running.isStorageHealthy)
+        #expect(RegistrationStore(persistenceURL: persistURL, now: { baseDate }).pubkeyCount == 2)
+    }
+
+    @Test("A database that a newer build wrote is reported and left unchanged")
+    func newerDatabaseIsLeftUnchanged() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-sqlite-newer-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let persistURL = tempDir.appendingPathComponent("registrations.json")
+        let dbURL = RegistrationStore.databaseURL(for: persistURL)
+        let pubkey = String(repeating: "a1", count: 32)
+        let device = Self.makeDevice(token: String(repeating: "11", count: 32), updatedAt: baseDate)
+        do {
+            let store = RegistrationStore(persistenceURL: persistURL, now: { baseDate })
+            #expect(store.register(pubkeyHex: pubkey, device: device, now: baseDate))
+            store.flush()
+        }
+        // `user_version` is the big-endian integer at byte 60 of the SQLite header.
+        var bytes = try Data(contentsOf: dbURL)
+        #expect(Array(bytes[60..<64]) == [0, 0, 0, 1])
+        bytes[63] = 2
+        try bytes.write(to: dbURL)
+
+        let older = RegistrationStore(persistenceURL: persistURL, now: { baseDate })
+        #expect(older.loadFailure?.contains("newerSchema") == true)
+        #expect(older.register(pubkeyHex: String(repeating: "b2", count: 32), device: device, now: baseDate))
+        older.flush()
+        #expect(older.diskWriteCount == 0)
+        #expect(try Data(contentsOf: dbURL) == bytes)
+    }
+
+    @Test("A failed write is reported by /health and retried without a new change")
+    func failedWriteIsReportedAndRetried() async throws {
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-sqlite-health-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let blocker = tempDir.appendingPathComponent("blocked-dir")
+        try Data("not-a-directory".utf8).write(to: blocker)
+        let persistURL = blocker.appendingPathComponent("registrations.json")
+
+        let store = RegistrationStore(persistenceURL: persistURL, now: { baseDate })
+        let apns = try APNSClient(config: APNSConfiguration(
+            keyID: "KEY1234567",
+            teamID: "TEAM123456",
+            defaultBundleID: "chat.bitchat",
+            privateKeyPEM: P256.Signing.PrivateKey().pemRepresentation
+        ))
+        let router = PushGatewayRouter(store: store, apns: apns)
+        let storageOK: () async throws -> Bool? = {
+            let response = await router.handle(
+                HTTPRequest(method: "GET", path: "/health", headers: [:], body: Data(), remoteAddress: "198.51.100.10"),
+                now: baseDate
+            )
+            #expect(response.statusCode == 200)
+            let json = try #require(JSONSerialization.jsonObject(with: response.body) as? [String: Any])
+            return json["storage_ok"] as? Bool
+        }
+
+        #expect(try await storageOK() == true)
+        #expect(store.register(
+            pubkeyHex: String(repeating: "a1", count: 32),
+            device: Self.makeDevice(token: String(repeating: "11", count: 32), updatedAt: baseDate),
+            now: baseDate
+        ))
+        store.flush()
+        #expect(try await storageOK() == false)
+        #expect(store.hasScheduledWriteForTesting)
+
+        try FileManager.default.removeItem(at: blocker)
+        try await Self.waitUntil(timeout: 30) { store.isStorageHealthy }
+        #expect(store.diskWriteCount == 1)
+        #expect(try await storageOK() == true)
+        #expect(RegistrationStore(persistenceURL: persistURL, now: { baseDate }).pubkeyCount == 1)
     }
 
     @Test("Failed SQLite write keeps all dirty devices, tombstones, and seen events pending for retry")

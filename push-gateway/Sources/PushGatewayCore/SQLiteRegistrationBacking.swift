@@ -132,6 +132,19 @@ internal enum SQLiteBackingError: Error, CustomStringConvertible {
     case prepareFailed(code: Int32, sql: String, message: String)
     case bindFailed(code: Int32, column: Int32)
     case stepFailed(code: Int32, sql: String, message: String)
+    case newerSchema(version: Int32)
+
+    /// `true` when SQLite found that the file is not a usable database. A retry cannot
+    /// succeed then. `openFailed` is left out because its code can be an `errno`.
+    var isDamagedDatabase: Bool {
+        switch self {
+        case .execFailed(let code, _, _), .prepareFailed(let code, _, _), .stepFailed(let code, _, _):
+            let primaryCode = code & 0xFF
+            return primaryCode == SQLITE_CORRUPT || primaryCode == SQLITE_NOTADB
+        case .directoryFailed, .openFailed, .bindFailed, .newerSchema:
+            return false
+        }
+    }
 
     var description: String {
         switch self {
@@ -147,6 +160,8 @@ internal enum SQLiteBackingError: Error, CustomStringConvertible {
             return "bindFailed(code=\(code), column=\(col))"
         case .stepFailed(let code, let sql, let msg):
             return "stepFailed(code=\(code), sql=\(sql), \(msg))"
+        case .newerSchema(let version):
+            return "newerSchema(version=\(version))"
         }
     }
 }
@@ -246,6 +261,13 @@ internal final class SQLiteRegistrationBacking: @unchecked Sendable {
         }
     }
 
+    /// Deletes the database and its `-wal` and `-shm` files. Close the connection first.
+    internal static func removeDatabaseFiles(at databaseURL: URL) {
+        for suffix in ["", "-wal", "-shm"] {
+            try? FileManager.default.removeItem(atPath: databaseURL.path + suffix)
+        }
+    }
+
     private static func prepareDirectoryAndFile(at url: URL) throws {
         let dir = url.deletingLastPathComponent()
         let fm = FileManager.default
@@ -311,6 +333,9 @@ internal final class SQLiteRegistrationBacking: @unchecked Sendable {
     private func initializeSchemaAndMeta(defaultHMACKeyData: Data) throws {
         let resolvedKey: Data = try withImmediateTransaction {
             let version = try querySingleInt32("PRAGMA user_version;") ?? 0
+            guard version <= Self.schemaVersion else {
+                throw SQLiteBackingError.newerSchema(version: version)
+            }
             if version < Self.schemaVersion {
                 try exec("""
                     CREATE TABLE IF NOT EXISTS meta (

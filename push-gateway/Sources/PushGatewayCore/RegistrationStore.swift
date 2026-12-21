@@ -547,6 +547,10 @@ public final class RegistrationStore: @unchecked Sendable {
     private var pendingMutations = SQLitePendingMutations()
     private var hasUncheckpointedWrites = false
     private var pendingLegacyCleanup = false
+    private var lastPersistError: String?
+    /// Why an existing database could not be read at startup, or `nil`. The file is left
+    /// alone and this store never writes, so the caller must not serve requests with it.
+    public private(set) var loadFailure: String?
     private var scheduledPersistWorkItem: DispatchWorkItem?
     private var scheduledPersistIsUnmatchedOnly = false
     private static let unmatchedPersistDebounceSeconds: TimeInterval = 5
@@ -609,6 +613,15 @@ public final class RegistrationStore: @unchecked Sendable {
 
     internal var diskWriteCount: Int {
         lock.withLock { completedDiskWrites }
+    }
+
+    /// `false` after a failed write, until a later write succeeds.
+    public var isStorageHealthy: Bool {
+        lock.withLock { lastPersistError == nil }
+    }
+
+    internal var hasScheduledWriteForTesting: Bool {
+        lock.withLock { scheduledPersistWorkItem != nil }
     }
 
     internal var sqliteDatabaseURL: URL? {
@@ -2698,7 +2711,7 @@ public final class RegistrationStore: @unchecked Sendable {
         Self.sweepStaleTempFiles(near: legacyJSONURL)
         let current = clock()
         let fm = FileManager.default
-        let dbExists = fm.fileExists(atPath: dbURL.path)
+        var dbExists = fm.fileExists(atPath: dbURL.path)
         let legacyJSONExists = fm.fileExists(atPath: legacyJSONURL.path)
         let legacyWALExists = fm.fileExists(atPath: legacyWALURL.path)
 
@@ -2744,16 +2757,20 @@ public final class RegistrationStore: @unchecked Sendable {
                     tombstonesStateGeneration &+= 1
                     seenEventsStateGeneration &+= 1
                 }
+            } catch let error as SQLiteBackingError where error.isDamagedDatabase {
+                // Replace the file, or every later write fails on it as well. Peers and the
+                // apps' weekly refresh fill the store again. No copy is kept: it would hold
+                // device tokens past their unregister and TTL.
+                Self.logError("registration database is damaged; starting with an empty one: \(error)")
+                SQLiteRegistrationBacking.removeDatabaseFiles(at: dbURL)
+                dbExists = false
             } catch {
                 Self.logError("failed opening/loading SQLite store: \(error)")
-                let keyData = SQLiteRegistrationBacking.generateRandomHMACKeyData()
-                lock.withLock {
-                    seenEventHMACKeyData = keyData
-                    seenEventHMACKey = SymmetricKey(data: keyData)
-                }
+                loadFailure = "\(error)"
                 return
             }
-        } else {
+        }
+        if !dbExists {
             let keyData = SQLiteRegistrationBacking.generateRandomHMACKeyData()
             lock.withLock {
                 seenEventHMACKeyData = keyData
@@ -3038,8 +3055,8 @@ public final class RegistrationStore: @unchecked Sendable {
         ioQueue.asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 
-    private func writeChangesToDiskIfDirty(forceCheckpoint: Bool) {
-        guard let dbURL = databaseURL else { return }
+    private func writeChangesToDiskIfDirty(forceCheckpoint: Bool, isRewriteAfterDamage: Bool = false) {
+        guard let dbURL = databaseURL, loadFailure == nil else { return }
         let action: PersistAction = lock.withLock {
             scheduledPersistWorkItem = nil
             if !isDirty {
@@ -3080,99 +3097,75 @@ public final class RegistrationStore: @unchecked Sendable {
             }
             return
         case .incremental(let batch, let markMigratedLegacy):
-            guard let (backing, adoptedDifferentKey) = ensureSQLiteBackingOpen(at: dbURL) else {
-                markPersistFailedLocked()
-                return
-            }
-            do {
-                let didTruncate: Bool
-                if adoptedDifferentKey {
-                    let fullSnap = lock.withLock {
-                        captureFullSQLiteSnapshotLocked(markMigratedLegacyV1: markMigratedLegacy)
-                    }
-                    try backing.replaceAllState(fullSnap, checkpointTruncate: true)
-                    didTruncate = true
-                } else {
-                    try backing.applyMutations(batch, checkpointTruncate: forceCheckpoint)
-                    didTruncate = forceCheckpoint || batch.hasDeviceDeletion
-                }
-                if markMigratedLegacy, let legacyJSONURL, let legacyWALURL {
-                    Self.removeLegacyFiles(legacyJSONURL: legacyJSONURL, legacyWALURL: legacyWALURL)
-                }
-                lock.withLock {
-                    completedDiskWrites += 1
-                    hasUncheckpointedWrites = !didTruncate
-                    if markMigratedLegacy {
-                        pendingLegacyCleanup = false
-                    }
-                }
-            } catch {
-                Self.logError("SQLite incremental write failed: \(error)")
-                markPersistFailedLocked()
+            write(markMigratedLegacy: markMigratedLegacy, forceCheckpoint: forceCheckpoint, isRewriteAfterDamage: isRewriteAfterDamage) {
+                try openSQLiteBacking(at: dbURL).applyMutations(batch, checkpointTruncate: forceCheckpoint)
+                return forceCheckpoint || batch.hasDeviceDeletion
             }
         case .fullSync(let snapshot, let markMigratedLegacy):
-            guard let (backing, adoptedDifferentKey) = ensureSQLiteBackingOpen(at: dbURL) else {
-                markPersistFailedLocked()
-                return
-            }
-            do {
-                let effectiveSnapshot: SQLiteFullSnapshot
-                if adoptedDifferentKey {
-                    effectiveSnapshot = lock.withLock {
-                        captureFullSQLiteSnapshotLocked(markMigratedLegacyV1: markMigratedLegacy)
-                    }
-                } else {
-                    effectiveSnapshot = snapshot
-                }
-                try backing.replaceAllState(effectiveSnapshot, checkpointTruncate: true)
-                if markMigratedLegacy, let legacyJSONURL, let legacyWALURL {
-                    Self.removeLegacyFiles(legacyJSONURL: legacyJSONURL, legacyWALURL: legacyWALURL)
-                }
-                lock.withLock {
-                    completedDiskWrites += 1
-                    hasUncheckpointedWrites = false
-                    if markMigratedLegacy {
-                        pendingLegacyCleanup = false
-                    }
-                }
-            } catch {
-                Self.logError("SQLite full sync write failed: \(error)")
-                markPersistFailedLocked()
+            write(markMigratedLegacy: markMigratedLegacy, forceCheckpoint: forceCheckpoint, isRewriteAfterDamage: isRewriteAfterDamage) {
+                try openSQLiteBacking(at: dbURL).replaceAllState(snapshot, checkpointTruncate: true)
+                return true
             }
         }
     }
 
-    private func ensureSQLiteBackingOpen(at dbURL: URL) -> (backing: SQLiteRegistrationBacking, adoptedDifferentKey: Bool)? {
-        if let existing = sqliteBacking {
-            return (existing, false)
-        }
-        let initialKeyData = lock.withLock { seenEventHMACKeyData }
+    /// Runs one write on `ioQueue` and records its result. `body` returns whether it truncated the WAL.
+    private func write(
+        markMigratedLegacy: Bool,
+        forceCheckpoint: Bool,
+        isRewriteAfterDamage: Bool,
+        _ body: () throws -> Bool
+    ) {
         do {
-            let opened = try SQLiteRegistrationBacking(
-                databaseURL: dbURL,
-                initialHMACKeyData: initialKeyData
-            )
-            self.sqliteBacking = opened
-            var adoptedDifferent = false
-            if let initialKeyData, opened.hmacKeyData != initialKeyData {
-                adoptedDifferent = true
-                lock.withLock {
-                    seenEventHMACKeyData = opened.hmacKeyData
-                    seenEventHMACKey = opened.hmacKey
-                }
+            let didTruncate = try body()
+            if markMigratedLegacy, let legacyJSONURL, let legacyWALURL {
+                Self.removeLegacyFiles(legacyJSONURL: legacyJSONURL, legacyWALURL: legacyWALURL)
             }
-            return (opened, adoptedDifferent)
+            let recovered: Bool = lock.withLock {
+                completedDiskWrites += 1
+                hasUncheckpointedWrites = !didTruncate
+                if markMigratedLegacy {
+                    pendingLegacyCleanup = false
+                }
+                defer { lastPersistError = nil }
+                return lastPersistError != nil
+            }
+            if recovered {
+                fputs("RegistrationStore: SQLite writes work again\n", stderr)
+            }
         } catch {
-            Self.logError("failed opening SQLite database: \(error)")
-            return nil
+            let isNewError: Bool = lock.withLock {
+                isDirty = true
+                needsFullSync = true
+                pendingMutations.removeAll(keepingCapacity: true)
+                // Retry without waiting for the next change. A new change replaces this slower retry.
+                persistLocked(unmatchedOnly: true)
+                defer { lastPersistError = "\(error)" }
+                return lastPersistError != "\(error)"
+            }
+            if isNewError {
+                Self.logError("SQLite write failed: \(error)")
+            }
+            if !isRewriteAfterDamage, let dbURL = databaseURL,
+               (error as? SQLiteBackingError)?.isDamagedDatabase == true {
+                // Memory holds every live row, so rewrite the file now instead of at the next retry.
+                Self.logError("registration database is damaged; rewriting it from memory")
+                sqliteBacking = nil
+                SQLiteRegistrationBacking.removeDatabaseFiles(at: dbURL)
+                writeChangesToDiskIfDirty(forceCheckpoint: forceCheckpoint, isRewriteAfterDamage: true)
+            }
         }
     }
 
-    private func markPersistFailedLocked() {
-        lock.withLock {
-            isDirty = true
-            needsFullSync = true
-            pendingMutations.removeAll(keepingCapacity: true)
+    private func openSQLiteBacking(at dbURL: URL) throws -> SQLiteRegistrationBacking {
+        if let existing = sqliteBacking {
+            return existing
         }
+        let opened = try SQLiteRegistrationBacking(
+            databaseURL: dbURL,
+            initialHMACKeyData: lock.withLock { seenEventHMACKeyData }
+        )
+        sqliteBacking = opened
+        return opened
     }
 }
