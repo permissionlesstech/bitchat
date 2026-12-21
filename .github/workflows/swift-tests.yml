@@ -130,8 +130,14 @@ jobs:
         # minutes (the suite passes in seconds when healthy; the build is
         # done by this step) and kills the run, so a hang fails fast with
         # stacks in the log instead of a silent timeout.
+        #
+        # Swift Testing starts every test at once by default. Each `await` that
+        # returns to the main actor then queues behind all other main actor
+        # tests, which on a slow runner can take longer than the 30 s that
+        # TestHelpers.waitUntil allows. The cap keeps that queue short.
         env:
           BITCHAT_SKIP_PERF_BASELINES: "1"
+          SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH: "16"
         run: |
           swift test --skip-build --parallel --quiet --enable-code-coverage \
             --skip PerformanceBaselineTests \
