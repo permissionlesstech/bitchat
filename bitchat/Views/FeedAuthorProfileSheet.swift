@@ -207,7 +207,7 @@ struct FeedAuthorProfileSheet: View {
                 if case .verified = trust {
                     HStack(spacing: 3) {
                         Image(systemName: "checkmark.seal.fill")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.bitchatSystem(size: 9, weight: .semibold))
                         Text(String(localized: "place_feed.badge.verified", defaultValue: "verified", comment: "Badge for an author directly verified in person"))
                             .bitchatFont(size: 10, weight: .semibold)
                     }
@@ -219,7 +219,7 @@ struct FeedAuthorProfileSheet: View {
                 } else if case .vouched = trust {
                     HStack(spacing: 3) {
                         Image(systemName: "person.badge.shield.checkmark.fill")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.bitchatSystem(size: 9, weight: .semibold))
                         Text(String(localized: "place_feed.badge.vouched", defaultValue: "vouched", comment: "Badge for an author transitively vouched by verified peers"))
                             .bitchatFont(size: 10, weight: .semibold)
                     }
@@ -233,7 +233,7 @@ struct FeedAuthorProfileSheet: View {
                 if let gh = normalizedSourceGeohash {
                     HStack(spacing: 3) {
                         Image(systemName: "mappin.and.ellipse")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.bitchatSystem(size: 9, weight: .semibold))
                         Text(verbatim: "#\(gh)")
                             .bitchatFont(size: 10, weight: .medium)
                     }
@@ -263,7 +263,7 @@ struct FeedAuthorProfileSheet: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: isFollowing ? "checkmark" : "person.badge.plus")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.bitchatSystem(size: 13, weight: .semibold))
                     Text(
                         isFollowing
                             ? String(localized: "public_profile.status.following", defaultValue: "Following", comment: "Button indicating author is currently followed")
@@ -332,7 +332,7 @@ struct FeedAuthorProfileSheet: View {
             } label: {
                 HStack(spacing: 12) {
                     Image(systemName: isBlocked ? "hand.raised.slash" : "hand.raised.fill")
-                        .font(.system(size: 14, weight: .medium))
+                        .font(.bitchatSystem(size: 14, weight: .medium))
                         .frame(width: 22)
                     Text(
                         isBlocked

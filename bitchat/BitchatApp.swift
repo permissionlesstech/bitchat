@@ -47,7 +47,7 @@ struct BitchatApp: App {
     }
 
     @State private var runtime: AppRuntime
-    @AppStorage(AppTheme.storageKey) private var appThemeRawValue = AppTheme.liquidGlass.rawValue
+    @AppStorage(AppTheme.storageKey, store: TestEnvironment.appUserDefaults) private var appThemeRawValue = AppTheme.liquidGlass.rawValue
     #if os(iOS)
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     #elseif os(macOS)
@@ -55,17 +55,37 @@ struct BitchatApp: App {
     #endif
 
     init() {
+        #if DEBUG
+        let initialRuntime: AppRuntime
+        if TestEnvironment.isUITesting {
+            initialRuntime = AppRuntime.makeForUITesting()
+        } else {
+            // Must run before AppRuntime/KeychainManager/ChatViewModel write any
+            // first-launch defaults or initialize networking, so 1.x upgrades keep
+            // their existing Tor and RAM-only posture until the user chooses a mode.
+            PrivacyModeSettings.migrateLegacyInstallIfNeeded()
+            AppLanguageSettings.migrateLegacyOverrideIfNeeded()
+            initialRuntime = AppRuntime()
+        }
+        #else
         // Must run before AppRuntime/KeychainManager/ChatViewModel write any
         // first-launch defaults or initialize networking, so 1.x upgrades keep
         // their existing Tor and RAM-only posture until the user chooses a mode.
         PrivacyModeSettings.migrateLegacyInstallIfNeeded()
         AppLanguageSettings.migrateLegacyOverrideIfNeeded()
         let initialRuntime = AppRuntime()
+        #endif
         #if os(iOS)
         AppDelegate.registeredRuntime = initialRuntime
         #endif
         _runtime = State(initialValue: initialRuntime)
+        #if DEBUG
+        if !TestEnvironment.isUITesting {
+            UNUserNotificationCenter.current().delegate = NotificationDelegate.shared
+        }
+        #else
         UNUserNotificationCenter.current().delegate = NotificationDelegate.shared
+        #endif
     }
 
     var body: some Scene {
@@ -74,6 +94,7 @@ struct BitchatApp: App {
                 appDelegate.runtime = runtime
                 runtime.start()
             }
+            .defaultAppStorage(TestEnvironment.appUserDefaults)
         }
         #if os(macOS)
         .windowStyle(.hiddenTitleBar)
@@ -163,6 +184,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     }
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        #if DEBUG
+        if TestEnvironment.isUITesting {
+            return true
+        }
+        #endif
         // Clear any unencrypted snapshots cached under builds where Everyday
         // Mode defaulted the cover off, wire up per-conversation RAM-only
         // detection, and install before the first background transition.

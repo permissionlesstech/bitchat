@@ -2919,6 +2919,45 @@ struct MessageRouterTests {
         #expect(EncryptedRemoteMedia.parseMarker(from: delivered) == descriptor)
     }
 
+    @Test @MainActor
+    func flushAllOutbox_merges16HexAnd64HexAliasesInChronologicalOrder() {
+        let clock = MutableTestClock()
+        let transport = MockTransport()
+        let router = MessageRouter(transports: [transport], now: { clock.now })
+
+        let noiseKey = Data(repeating: 0x5A, count: 32)
+        let stablePeerID = PeerID(hexData: noiseKey)
+        let shortPeerID = stablePeerID.toShort()
+
+        // Queue interleaved messages across the 64-hex stable key and 16-hex short key while offline.
+        router.sendPrivate("first", to: stablePeerID, recipientNickname: "Peer", messageID: "m1")
+        clock.now = clock.now.addingTimeInterval(1)
+        router.sendPrivate("second", to: shortPeerID, recipientNickname: "Peer", messageID: "m2")
+        clock.now = clock.now.addingTimeInterval(1)
+        router.sendPrivate("third", to: stablePeerID, recipientNickname: "Peer", messageID: "m3")
+        clock.now = clock.now.addingTimeInterval(1)
+        router.sendPrivate("fourth", to: shortPeerID, recipientNickname: "Peer", messageID: "m4")
+        #expect(transport.sentPrivateMessages.isEmpty)
+
+        // When the peer becomes reachable, flushAllOutbox must flush all aliases for the
+        // peer once in strict chronological order (never split by dictionary key hash order).
+        transport.connectedPeers = [shortPeerID, stablePeerID]
+        transport.securePeers = [shortPeerID, stablePeerID]
+        router.flushAllOutbox()
+
+        #expect(transport.sentPrivateMessages.map(\.messageID) == ["m1", "m2", "m3", "m4"])
+        #expect(transport.sentPrivateMessages.map(\.peerID) == [stablePeerID, shortPeerID, stablePeerID, shortPeerID])
+
+        // Also verify fallback when only the 16-hex short ID is connected on BLE.
+        transport.resetRecordings()
+        transport.connectedPeers = [shortPeerID]
+        transport.securePeers = [shortPeerID]
+        router.flushAllOutbox()
+
+        #expect(transport.sentPrivateMessages.map(\.messageID) == ["m1", "m2", "m3", "m4"])
+        #expect(transport.sentPrivateMessages.allSatisfy { $0.peerID == shortPeerID })
+    }
+
     @Test("Reconnect-grade retry rescues a BLE-sent DM whose failover timer expired while Nostr delivery was disallowed")
     @MainActor
     func retryWithOnRelayReconnectRescuesBLEFailoverDMQueuedWhileNostrDisallowed() async throws {
