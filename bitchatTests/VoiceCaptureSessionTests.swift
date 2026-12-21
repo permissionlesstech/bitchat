@@ -467,6 +467,23 @@ struct VoiceCaptureSessionTests {
         #expect(!viewModel.isLiveStreaming)
     }
 
+    @Test func panicSynchronouslyAbortsCaptureWhileCancelIsQueued() async {
+        let session = GatedVoiceCaptureSession()
+        let viewModel = VoiceRecordingViewModel()
+        viewModel.sessionProvider = { session }
+
+        viewModel.start(shouldShow: true)
+        await waitUntil { self.isRecording(viewModel.state) }
+
+        // No `await` until the wipe returns, so the queued cancel cannot run first.
+        viewModel.cancel()
+        #expect(viewModel.state == .idle)
+        viewModel.panicWipe()
+
+        #expect(session.cancelCount == 0)
+        #expect(session.panicCancelCount == 1)
+    }
+
     @Test func panicInvalidatesARecordingAlreadyFinalizing() async throws {
         let session = GatedVoiceCaptureSession()
         let viewModel = VoiceRecordingViewModel()
@@ -800,7 +817,8 @@ struct VoiceCaptureSessionTests {
             )
             let liveVM = VoiceRecordingViewModel()
             liveVM.now = { now }
-            liveVM.sessionProvider = { PermissionGrantedVoiceCaptureSession(wrapping: liveSession) }
+            let wrappedLiveSession = PermissionGrantedVoiceCaptureSession(wrapping: liveSession)
+            liveVM.sessionProvider = { wrappedLiveSession }
 
             liveVM.start(shouldShow: true, target: .publicMesh)
             await waitUntil { self.isRecording(liveVM.state) }
@@ -812,9 +830,7 @@ struct VoiceCaptureSessionTests {
             liveVM.finish { _, _ in liveDelivered = true }
             liveVM.panicWipe()
             _ = harness.viewModel.panicClearAllData()
-            for _ in 0..<20 {
-                await Task.yield()
-            }
+            await waitUntil { wrappedLiveSession.finishCompleted }
             await harness.ble._test_drainAllPipelines()
 
             #expect(cancelCountAtMediaWipe == 1)
