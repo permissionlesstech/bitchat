@@ -34,23 +34,36 @@ struct TextMessageViewEqualityTests {
     }
 
     @Test
-    func statusChangedInPlaceComparesDifferent() {
-        // The store changes the status on the same object, for example on a read receipt.
-        let message = makeMessage()
+    func statusChangedComparesDifferentAndDoesNotAliasEarlierRow() {
+        var message = makeMessage()
         let before = TextMessageView(message: message)
         message.deliveryStatus = .read(by: "builder", at: Date(timeIntervalSince1970: 20))
         let after = TextMessageView(message: message)
 
+        #expect(before.message.deliveryStatus == .sent)
+        #expect(after.message.deliveryStatus == .read(by: "builder", at: Date(timeIntervalSince1970: 20)))
         #expect(before != after)
     }
 
     @Test
-    func newObjectWithSameIDComparesDifferent() {
-        // Some code paths replace a message with a new object under the same id.
+    func equalValuesCompareEqualAndChangedContentWithSameIDComparesDifferent() {
         let before = TextMessageView(message: makeMessage())
-        let after = TextMessageView(message: makeMessage())
+        let identical = TextMessageView(message: makeMessage())
+        let edited = TextMessageView(
+            message: BitchatMessage(
+                id: "dm-equality-1",
+                sender: "anon",
+                content: "hello (edited)",
+                timestamp: Date(timeIntervalSince1970: 10),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "builder",
+                deliveryStatus: .sent
+            )
+        )
 
-        #expect(before != after)
+        #expect(before == identical)
+        #expect(before != edited)
     }
 
     @Test
@@ -114,12 +127,11 @@ struct TextMessageViewEqualityTests {
         let makeRow = { (actionsTarget: Bool, blockTarget: ConversationTarget?) in
             MessageRowView(
                 message: message,
-                deliveryStatus: .sent,
                 privatePeer: nil,
                 reactions: [],
                 isHighlighted: false,
                 actionsTargetThisList: actionsTarget,
-                blockTarget: blockTarget,
+                conversationTarget: blockTarget,
                 showSidebar: .constant(false),
                 onInsertMention: { _ in },
                 onReply: { _ in },
