@@ -30,9 +30,13 @@ struct TestTimingHygieneTests {
     /// Opt-out marker. Reviewers should expect a reason next to it.
     static let waiver = "test-timing-ok:"
 
-    private static let testsRoot = URL(fileURLWithPath: #filePath)
+    private static let repositoryRoot = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()  // TestUtilities
         .deletingLastPathComponent()  // bitchatTests
+        .deletingLastPathComponent()
+
+    /// The push gateway is its own package but runs on the same loaded runners.
+    private static let scannedDirectories = ["bitchatTests", "push-gateway/Tests"]
 
     private struct Line {
         let file: String
@@ -45,8 +49,16 @@ struct TestTimingHygieneTests {
     }
 
     private static func swiftLines() throws -> [Line] {
+        try scannedDirectories.flatMap { directory in
+            let lines = try swiftLines(in: repositoryRoot.appendingPathComponent(directory))
+            #expect(!lines.isEmpty, "hygiene scan found no test sources in \(directory)")
+            return lines
+        }
+    }
+
+    private static func swiftLines(in directory: URL) throws -> [Line] {
         let enumerator = FileManager.default.enumerator(
-            at: testsRoot,
+            at: directory,
             includingPropertiesForKeys: nil
         )
         var out: [Line] = []
@@ -174,7 +186,7 @@ struct TestTimingHygieneTests {
         let lines = try Self.swiftLines()
 
         let elapsedAssertion = try NSRegularExpression(
-            pattern: #"(?:(?:XCTAssertLessThan|XCTAssertLessThanOrEqual)\s*\(\s*(?:Date\(\)\.timeIntervalSince|[A-Za-z_][A-Za-z0-9_]*\.timeIntervalSince|ContinuousClock)|#expect\s*\(\s*(?:Date\(\)\.timeIntervalSince|[A-Za-z_][A-Za-z0-9_]*\.timeIntervalSince|elapsed)\s*<=?\s*)"#
+            pattern: #"(?:(?:XCTAssertLessThan|XCTAssertLessThanOrEqual)\s*\(\s*(?:Date\(\)\.timeIntervalSince|[A-Za-z_][A-Za-z0-9_]*\.timeIntervalSince|ContinuousClock)|#expect\s*\(\s*(?:(?:Date\(\)|[A-Za-z_][A-Za-z0-9_]*)\.timeIntervalSince\([^<]*\)|[A-Za-z_]*[eE]lapsed)\s*<=?\s*)"#
         )
 
         var offenders: [String] = []

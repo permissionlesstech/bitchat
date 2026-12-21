@@ -58,7 +58,7 @@ struct SQLiteRegistrationStoreTests {
     }
 
     private static func waitUntil(
-        timeout: TimeInterval = 2.0,
+        timeout: TimeInterval = TestConstants.settleTimeout,
         condition: @escaping @Sendable () -> Bool
     ) async throws {
         let deadline = Date().addingTimeInterval(timeout)

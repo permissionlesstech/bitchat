@@ -115,7 +115,7 @@ struct NIOHTTPServerTests {
     }
 
     private func waitUntil(
-        timeout: TimeInterval = 2.0,
+        timeout: TimeInterval = TestConstants.settleTimeout,
         pollMs: Int = 5,
         _ condition: @escaping @Sendable () -> Bool
     ) async throws {
@@ -408,9 +408,10 @@ struct NIOHTTPServerTests {
             port: 0,
             router: router,
             bindHost: "127.0.0.1",
-            readDeadlineSeconds: 10.0,
-            idleReadTimeoutSeconds: 10.0,
-            shutdownDrainTimeoutSeconds: 3.0,
+            // Out of reach, so only stop() can close the idle socket.
+            readDeadlineSeconds: TestConstants.unlosableInterval,
+            idleReadTimeoutSeconds: TestConstants.unlosableInterval,
+            shutdownDrainTimeoutSeconds: 2 * TestConstants.settleTimeout,
             numberOfThreads: 1
         )
         try server.startInBackground()
@@ -419,7 +420,7 @@ struct NIOHTTPServerTests {
         #expect(port > 0)
 
         // Open an idle socket that sends zero bytes so shutdown must close it immediately
-        // instead of stalling for the full 3s drain timeout.
+        // instead of stalling for the full drain timeout, which is longer than the wait below.
         let idleFD = try connectLoopback(port: port)
         defer { close(idleFD) }
 
@@ -427,11 +428,10 @@ struct NIOHTTPServerTests {
         let testPushReq = "POST /v1/test-push HTTP/1.1\r\nHost: bitchat-push.fly.dev\r\nAuthorization: \(authHeader)\r\nContent-Length: 0\r\n\r\n"
         sendAll(reqFD, testPushReq)
 
-        try await waitUntil(timeout: 2.0) { apnsEntered.value }
+        try await waitUntil { apnsEntered.value }
         #expect(apnsEntered.value == true)
 
         let stopFinished = LockedValue(false)
-        let stopStartedAt = Date()
         DispatchQueue.global(qos: .userInitiated).async {
             server.stop()
             stopFinished.value = true
@@ -446,9 +446,8 @@ struct NIOHTTPServerTests {
         #expect(json["ok"] as? Bool == true)
         #expect(json["delivered"] as? Int == 1)
 
-        try await waitUntil(timeout: 2.0) { stopFinished.value }
+        try await waitUntil { stopFinished.value }
         #expect(stopFinished.value == true)
-        #expect(Date().timeIntervalSince(stopStartedAt) < 2.0)
 
         // Calling stop() again is idempotent.
         server.stop()

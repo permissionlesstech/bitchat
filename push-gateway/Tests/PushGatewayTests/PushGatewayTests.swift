@@ -24,7 +24,7 @@ import Testing
 struct PushGatewayTests {
 
     private func waitUntil(
-        timeout: TimeInterval = 2.0,
+        timeout: TimeInterval = TestConstants.settleTimeout,
         pollIntervalMilliseconds: Int = 5,
         _ condition: @escaping @Sendable () -> Bool
     ) async throws {
@@ -2640,7 +2640,7 @@ struct PushGatewayTests {
             ),
             now: baseDate
         )
-        try await waitUntil(timeout: 2.0) { store.diskWriteCount >= 2 }
+        try await waitUntil { store.diskWriteCount >= 2 }
         #expect(store.diskWriteCount == 2)
 
         let attrsAfter = try FileManager.default.attributesOfItem(atPath: dbURL.path)
@@ -4184,7 +4184,7 @@ struct PushGatewayTests {
         )
 
         let firstTask = Task { await coord.refreshDiscoveryAndSync(syncAllPeers: false) }
-        try await waitUntil(timeout: 2.0) { gateEntered.value }
+        try await waitUntil { gateEntered.value }
 
         // Fire 3 overlapping ticks while the first sync is suspended in flight; all must return immediately.
         await withTaskGroup(of: Void.self) { group in
@@ -4560,7 +4560,7 @@ struct PushGatewayTests {
             debouncedStore.register(pubkeyHex: pk, device: Self.hashDevice(String(format: "a%063x", i + 1), updatedAt: baseDate), now: baseDate)
             debouncedWatcher.refreshSubscriptionsIfNeeded()
         }
-        try await waitUntil(timeout: 2.0) { debouncedFrames.snapshot.count >= 1 }
+        try await waitUntil { debouncedFrames.snapshot.count >= 1 }
         try await Task.sleep(for: .milliseconds(80))
         #expect(debouncedFrames.snapshot.count == 1)
         let burstFrame = try #require(debouncedFrames.snapshot.first)
@@ -4599,7 +4599,7 @@ struct PushGatewayTests {
         #expect(closedFrames.snapshot.dropFirst(countBeforeClosed).contains(#"["CLOSE","gw-sub-0"]"#))
 
         // Wait for recovery REQs to be emitted automatically after `closedRecoveryDelaySeconds`.
-        try await waitUntil(timeout: 2.0) {
+        try await waitUntil {
             closedFrames.snapshot.dropFirst(countBeforeClosed).contains(where: { $0.hasPrefix(#"["REQ""#) })
         }
         closedWatcher.stop()
@@ -4619,7 +4619,7 @@ struct PushGatewayTests {
         let relayStall = "wss://stalled.example"
         let stalledSub = try #require(eoseWatcher.attachSimulatedRelay(key: relayStall) { eoseFrames.append($0) })
         // Never send EOSE -> stall timer must emit CLOSE for stalledSub and re-subscribe!
-        try await waitUntil(timeout: 2.0) {
+        try await waitUntil {
             let snap = eoseFrames.snapshot
             return snap.contains(#"["CLOSE","\#(stalledSub)"]"#) && snap.filter({ $0.hasPrefix(#"["REQ""#) }).count >= 2
         }
@@ -4643,7 +4643,7 @@ struct PushGatewayTests {
         let t1 = Task.detached {
             coordinator.runOnceAndWait()
         }
-        try await waitUntil(timeout: 2.0) { flushStarted.value }
+        try await waitUntil { flushStarted.value }
         let t2 = Task.detached {
             coordinator.runOnceAndWait()
             secondCallerSawFlushFinished.value = flushFinished.value
@@ -4731,13 +4731,13 @@ struct PushGatewayTests {
             createdAt: Int(baseDate.timeIntervalSince1970) - 5
         )
         watcher.handleRelayMessage(frame)
-        try await waitUntil(timeout: 2.0) { apnsStarted.value }
+        try await waitUntil { apnsStarted.value }
         #expect(store.isDeliveredOrInFlight(eventID: eventID, deviceToken: token, now: baseDate))
 
         // Sibling relay delivers duplicate while first APNs send is still in flight -> skipped cleanly.
         watcher.handleRelayMessage(frame)
         apnsRelease.value = true
-        try await waitUntil(timeout: 2.0) { store.hasDelivered(eventID: eventID, deviceToken: token, now: baseDate) }
+        try await waitUntil { store.hasDelivered(eventID: eventID, deviceToken: token, now: baseDate) }
         #expect(apnsCalls.value == 1)
     }
 
@@ -4802,10 +4802,23 @@ struct PushGatewayTests {
         let serverFD = fds[1]
         defer { close(clientFD) }
 
+        // Send half of the promised body, then stall. 20,000 bytes stay above the 512 B/s trickle
+        // limit for 39s, which is longer than the wait below. The bytes go out before the server
+        // reads, so the socket buffers must hold them.
+        var bufferSize: Int32 = 64 * 1024
+        for fd in fds {
+            for option in [SO_SNDBUF, SO_RCVBUF] {
+                #expect(setsockopt(fd, SOL_SOCKET, option, &bufferSize, socklen_t(MemoryLayout<Int32>.size)) == 0)
+            }
+        }
+        sendAllBytes(
+            clientFD,
+            "POST /v1/register HTTP/1.1\r\nHost: x\r\nContent-Length: 40000\r\n\r\n" + String(repeating: "x", count: 20_000)
+        )
+
         let ioQueue = DispatchQueue(label: "test.slowbody.io", attributes: .concurrent)
         let limiter = POSIXHTTPServer.ConnectionLimiter(maxTotal: 4, maxPerIP: 2)
         #expect(limiter.tryAcquire(ip: "127.0.0.1"))
-        let startedAt = Date()
         ioQueue.async {
             POSIXHTTPServer.processConnectionOnIOQueue(
                 fd: serverFD,
@@ -4813,19 +4826,13 @@ struct PushGatewayTests {
                 router: router,
                 ioQueue: ioQueue,
                 limiter: limiter,
-                readDeadlineSeconds: 5.0,
+                // Out of reach, so only the idle timeout can close this socket during the wait.
+                readDeadlineSeconds: TestConstants.unlosableInterval,
                 idleReadTimeoutSeconds: 0.15
             )
         }
-        // Send headers promising 100 bytes of body, then stall completely.
-        let partial = Array("POST /v1/register HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n".utf8)
-        _ = partial.withUnsafeBytes { send(clientFD, $0.baseAddress!, partial.count, 0) }
-        try await waitUntil(timeout: 3.0) { limiter.activeTotalCount == 0 }
-        let elapsed = Date().timeIntervalSince(startedAt)
+        try await waitUntil { limiter.activeTotalCount == 0 }
         #expect(limiter.activeTotalCount == 0)
-        // Strictly below readDeadlineSeconds (5.0s) so idleReadTimeoutSeconds is verified
-        // without flaking under parallel 89-test macOS/Linux CI runner load.
-        #expect(elapsed < 2.5)
     }
 
     @Test("M1: APNSClient.invalidateCachedJWT(ifMatching:) does not clobber a freshly refreshed JWT")
@@ -4899,7 +4906,7 @@ struct PushGatewayTests {
             let (frame, _) = try makeSignedGiftWrapFrame(subID: "sub", recipientPubkeys: [pk], createdAt: ts, content: "c-\(idx)")
             watcher.handleRelayMessage(frame)
         }
-        try await waitUntil(timeout: 3.0) { totalAPNS.value == 8 }
+        try await waitUntil { totalAPNS.value == 8 }
         #expect(peakAPNS.value <= 2)
         #expect(totalAPNS.value == 8)
 
@@ -4910,7 +4917,7 @@ struct PushGatewayTests {
             let (frame, _) = try makeSignedGiftWrapFrame(subID: "sub", recipientPubkeys: [pubkeys[0]], createdAt: ts + j, content: "burst-\(j)")
             watcher.handleRelayMessage(frame)
         }
-        try await waitUntil(timeout: 2.0) { totalAPNS.value >= countBeforeBurst + 2 }
+        try await waitUntil { totalAPNS.value >= countBeforeBurst + 2 }
         try await Task.sleep(for: .milliseconds(60))
         #expect(totalAPNS.value == countBeforeBurst + 2)
         watcher.stop()
@@ -4978,13 +4985,12 @@ struct PushGatewayTests {
         #expect(coord.peerCount == 2)
 
         // Trigger failure #1 via a real-time mutation while peerB is down:
-        // fast suspect probes must evict peerB well under 1s (not 3 x 60s = 3 min!).
+        // fast suspect probes must evict peerB. The regular 60s sync alone would need
+        // minutes, which is longer than the wait below allows.
         peerBHealthy.value = false
-        let startFailover = Date()
         await coord.replicateRegister(pubkeyHex: Self.hashPubkey, device: Self.hashDevice(Self.hashToken, updatedAt: Date()))
-        try await waitUntil(timeout: 2.0) { coord.peerCount == 1 }
+        try await waitUntil { coord.peerCount == 1 }
         #expect(coord.peerCount == 1)
-        #expect(Date().timeIntervalSince(startFailover) < 1.5)
     }
 
     @Test("L3 + L4: /internal/sync sanitizes merged devices and truncated maxSyncPages skips watermark advancement")
@@ -5109,6 +5115,9 @@ struct PushGatewayTests {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 defer { close(fd) }
+                // A server that never answers fails the caller's assertion instead of hanging the run.
+                var limit = timeval(tv_sec: Int(TestConstants.settleTimeout), tv_usec: 0)
+                _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size))
                 var responseData = Data()
                 var buf = [UInt8](repeating: 0, count: 4096)
                 while true {
@@ -5289,8 +5298,10 @@ struct PushGatewayTests {
             maxConcurrentConnections: 32,
             maxConcurrentReads: 4,
             maxConcurrentWrites: 4,
-            readDeadlineSeconds: 5.0,
-            idleReadTimeoutSeconds: 2.0,
+            // The stalled sockets never time out, so a reply below cannot be
+            // explained by an attacker's worker becoming free.
+            readDeadlineSeconds: TestConstants.unlosableInterval,
+            idleReadTimeoutSeconds: TestConstants.unlosableInterval,
             shutdownDrainTimeoutSeconds: 1.0
         )
         #expect(server.maxConnectionsPerIP == 2)
@@ -5315,8 +5326,7 @@ struct PushGatewayTests {
         }
         try await Task.sleep(for: .milliseconds(40))
 
-        // Fast legitimate client completes immediately via fast-lane worker while all 6 attacker sockets remain stalled.
-        let fastStart = Date()
+        // Fast legitimate client completes via fast-lane worker while all 6 attacker sockets remain stalled.
         let (fastClientFD, fastServerFD) = try makeUnixSocketPair()
         sendAllBytes(
             fastClientFD,
@@ -5325,9 +5335,6 @@ struct PushGatewayTests {
         #expect(server.acceptClientSocket(fd: fastServerFD, peerIP: "127.0.0.1", trustProxy: true))
         let fastReply = await readAllAndCloseFD(fastClientFD)
         #expect(fastReply.hasPrefix("HTTP/1.1 200 OK\r\n"))
-        // Strictly below the 2.0s slow-socket idleReadTimeoutSeconds while leaving
-        // headroom for 2-vCPU CI containers running the full suite in parallel.
-        #expect(Date().timeIntervalSince(fastStart) < 1.5)
 
         // Fragmented legitimate header arrives in 2 chunks while attackers remain stalled,
         // parks cleanly without hogging a worker, and completes once the second chunk arrives.
@@ -5406,7 +5413,7 @@ struct PushGatewayTests {
             "POST /v1/test-push HTTP/1.1\r\nHost: push.bitchat.free\r\nAuthorization: \(authHeader)\r\nContent-Length: 0\r\n\r\n"
         )
         #expect(server.acceptClientSocket(fd: serverFD, peerIP: "127.0.0.1"))
-        try await waitUntil(timeout: 2.0) { handlerStarted.value }
+        try await waitUntil { handlerStarted.value }
         #expect(server.activeInFlightCount >= 1)
 
         let stopReturned = LockedValue(false)
@@ -5480,17 +5487,22 @@ struct PushGatewayTests {
             "POST /v1/test-push HTTP/1.1\r\nHost: push.bitchat.free\r\nAuthorization: \(authHeader2)\r\nContent-Length: 0\r\n\r\n"
         )
         #expect(boundedServer.acceptClientSocket(fd: wedgedServerFD, peerIP: "127.0.0.1"))
-        try await waitUntil(timeout: 2.0) { wedgedStarted.value }
+        try await waitUntil { wedgedStarted.value }
 
-        let stopStart = Date()
-        boundedServer.stop()
-        let stopElapsed = Date().timeIntervalSince(stopStart)
-        #expect(stopElapsed >= 0.10)
-        #expect(stopElapsed < 1.0)
-
+        // The handler stays wedged until `releaseWedged`, so stop() can only return through its drain timeout.
+        let stopElapsed = LockedValue<TimeInterval?>(nil)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let stopStart = Date()
+            boundedServer.stop()
+            stopElapsed.value = Date().timeIntervalSince(stopStart)
+        }
+        try await waitUntil { stopElapsed.value != nil }
+        let drained = stopElapsed.value
         releaseWedged.value = true
+        #expect((drained ?? 0) >= 0.10)
+
         _ = await readAllAndCloseFD(wedgedClientFD)
-        try await waitUntil(timeout: 2.0) { boundedServer.activeInFlightCount == 0 }
+        try await waitUntil { boundedServer.activeInFlightCount == 0 }
     }
 
     @Test("Tier-1 #9: Sybil new-pubkey rate limit, device-token reuse cap, optional NIP-13 PoW, and RelayWatcher CLOSED coalescing")
@@ -5627,7 +5639,7 @@ struct PushGatewayTests {
         watcher.handleRelayMessage(#"["CLOSED","\#(subs[3])","error: too many subscriptions"]"#, fromRelay: relayKey)
 
         // Wait for recovery: must emit CLOSE for live subs BEFORE opening fewer coalesced REQs (<= 2 chunks for 4 pubkeys).
-        try await waitUntil(timeout: 2.0) {
+        try await waitUntil {
             frames.snapshot.dropFirst(beforeClosedCount).contains(where: { $0.hasPrefix(#"["REQ""#) })
         }
         let recoveryFrames = Array(frames.snapshot.dropFirst(beforeClosedCount))
@@ -5705,7 +5717,7 @@ struct PushGatewayTests {
         let closedTargetSub = try #require(latestAdaptiveReqSub)
         let beforeAdaptiveRecovery = adaptiveFrames.snapshot.count
         incWatcher.handleRelayMessage(#"["CLOSED","\#(closedTargetSub)","error: too many subscriptions"]"#, fromRelay: adaptiveKey)
-        try await waitUntil(timeout: 2.0) {
+        try await waitUntil {
             adaptiveFrames.snapshot.dropFirst(beforeAdaptiveRecovery).contains(where: { $0.hasPrefix(#"["REQ""#) })
         }
         let coalescedReqs = adaptiveFrames.snapshot.dropFirst(beforeAdaptiveRecovery).filter { $0.hasPrefix(#"["REQ""#) }

@@ -20,5 +20,5 @@ This test suite uses deterministic in-memory harnesses so protocol, BLE mesh, No
 ## Writing New Tests
 
 - Prefer **Swift Testing** (`import Testing`, `@Test`, `#expect`) for new tests; XCTest remains supported for legacy suites.
-- Always use `TestConstants.settleTimeout` (≥ 10s) for positive async waits and never assert upper bounds on elapsed wall-clock time (`TestTimingHygieneTests` statically enforces both rules).
+- Always use `TestConstants.settleTimeout` (≥ 10s) for positive async waits and never assert upper bounds on elapsed wall-clock time (`TestTimingHygieneTests` statically enforces both rules, also in `push-gateway/Tests`).
 - Keep all security, crypto, and extension-processor changes covered by focused regression tests (`swift test` and `swift test --package-path push-gateway`).

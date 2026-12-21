@@ -114,7 +114,7 @@ struct RelayWatcherDedupRateLimitTests {
     }
 
     private func waitUntil(
-        timeout: TimeInterval = 2.0,
+        timeout: TimeInterval = TestConstants.settleTimeout,
         pollMs: Int = 5,
         _ condition: @escaping @Sendable () -> Bool
     ) async throws {

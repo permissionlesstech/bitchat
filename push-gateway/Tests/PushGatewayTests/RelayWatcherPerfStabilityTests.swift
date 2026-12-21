@@ -35,7 +35,7 @@ struct RelayWatcherPerfStabilityTests {
     }
 
     private func waitUntil(
-        timeout: TimeInterval = 2.0,
+        timeout: TimeInterval = TestConstants.settleTimeout,
         pollMs: Int = 5,
         _ condition: @escaping @Sendable () -> Bool
     ) async throws {
@@ -574,7 +574,7 @@ struct RelayWatcherPerfStabilityTests {
                 return ok
             })
         }
-        try await waitUntil(timeout: 2.0) { limiter.queuedSlotCountForTesting >= 200 }
+        try await waitUntil { limiter.queuedSlotCountForTesting >= 200 }
         for i in 0..<195 {
             burstTasks[i].cancel()
         }
@@ -725,7 +725,7 @@ struct RelayWatcherPerfStabilityTests {
         // Additive incremental mutations commit through SQLite WAL with 0600 permissions.
         _ = walStore.register(pubkeyHex: wPK2, device: makeDevice(wTok2, updatedAt: baseDate.addingTimeInterval(1)), now: baseDate.addingTimeInterval(1))
         walStore.markDelivered(eventID: "wal-evt-1", deviceToken: wTok2, now: baseDate.addingTimeInterval(1))
-        try await waitUntil(timeout: 2.0) { walStore.diskWriteCount >= 2 }
+        try await waitUntil { walStore.diskWriteCount >= 2 }
         let dbAttrs = try FileManager.default.attributesOfItem(atPath: dbURL.path)
         let dbPerms = try #require((dbAttrs[.posixPermissions] as? NSNumber)?.intValue)
         #expect((dbPerms & 0o777) == 0o600)
@@ -811,7 +811,7 @@ struct RelayWatcherPerfStabilityTests {
             now: baseDate.addingTimeInterval(3)
         )
         recovered.markDelivered(eventID: "wal-post-repair", deviceToken: tok3, now: baseDate.addingTimeInterval(3))
-        try await waitUntil(timeout: 2.0) { recovered.diskWriteCount >= 1 }
+        try await waitUntil { recovered.diskWriteCount >= 1 }
 
         let reloadedAfterAppend = RegistrationStore(
             persistenceURL: persistURL,
