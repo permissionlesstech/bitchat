@@ -1695,6 +1695,73 @@ struct BLEServiceCoreTests {
         await ble._test_drainAllPipelines()
         #expect(outbound.count(ofType: .pong) == budget * 2)
     }
+
+    @Test
+    func full64HexNoiseSessionQueriesAndTriggerReuseEstablished16HexSession() async throws {
+        let alice = makeService()
+        let bob = makeService()
+        let bobShortID = bob.myPeerID
+        let bobFull64Hex = PeerID(hexData: bob.noiseStaticPublicKeyData())
+        let expectedShortRecipientData = Data(hexString: bobShortID.id)
+
+        // Establish a Noise session under the 16-hex wire ID (as BLE discovery does).
+        let msg1 = try alice._test_noiseInitiateHandshake(with: bobShortID)
+        let msg2 = try #require(
+            try bob._test_noiseProcessHandshakeMessage(from: alice.myPeerID, message: msg1)
+        )
+        let msg3 = try #require(
+            try alice._test_noiseProcessHandshakeMessage(from: bobShortID, message: msg2)
+        )
+        _ = try bob._test_noiseProcessHandshakeMessage(from: alice.myPeerID, message: msg3)
+        await alice._test_drainAllPipelines()
+
+        let outbound = OutboundPacketTap()
+        alice._test_onOutboundPacket = outbound.record
+
+        // Opening a 64-hex private chat queries state/key and triggers handshake if not established.
+        let initialFullState = alice.getNoiseSessionState(for: bobFull64Hex)
+        if case .established = initialFullState {
+            // Expected
+        } else {
+            Issue.record("Expected established state for 64-hex alias, got \(initialFullState)")
+        }
+        #expect(alice.noiseSessionPublicKeyData(for: bobFull64Hex) == bob.noiseStaticPublicKeyData())
+
+        alice.triggerHandshake(with: bobFull64Hex)
+        alice.initiateNoiseHandshake(with: bobFull64Hex)
+        await alice._test_drainAllPipelines()
+
+        // Must NOT fire a duplicate Message 1 or disturb the established session.
+        #expect(outbound.count(ofType: .noiseHandshake) == 0)
+        if case .established = alice.getNoiseSessionState(for: bobShortID) {
+            // Expected
+        } else {
+            Issue.record("Expected established state for 16-hex short ID after 64-hex trigger")
+        }
+        if case .established = alice.getNoiseSessionState(for: bobFull64Hex) {
+            // Expected
+        } else {
+            Issue.record("Expected established state for 64-hex alias after 64-hex trigger")
+        }
+
+        // Live PTT voice frames addressed by 64-hex must reuse the 16-hex session
+        // and emit an 8-byte short wire recipient ID.
+        alice.sendVoiceFrame(Data("ptt-burst".utf8), to: bobFull64Hex)
+        await alice._test_drainAllPipelines()
+        let encryptedPackets = outbound.snapshot().filter { $0.type == MessageType.noiseEncrypted.rawValue }
+        #expect(encryptedPackets.count == 1)
+        #expect(encryptedPackets.first?.recipientID == expectedShortRecipientData)
+
+        // When no session exists, triggering a handshake via 64-hex still emits an
+        // 8-byte short wire recipient ID (not a 32-byte key).
+        let carol = makeService()
+        let carolFull64Hex = PeerID(hexData: carol.noiseStaticPublicKeyData())
+        alice.triggerHandshake(with: carolFull64Hex)
+        await alice._test_drainAllPipelines()
+        let handshakePackets = outbound.snapshot().filter { $0.type == MessageType.noiseHandshake.rawValue }
+        #expect(handshakePackets.count == 1)
+        #expect(handshakePackets.first?.recipientID == Data(hexString: carol.myPeerID.id))
+    }
 }
 
 /// Thread-safe capture of packets leaving the service under test.

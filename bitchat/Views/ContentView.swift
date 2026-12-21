@@ -342,7 +342,8 @@ struct ContentView: View {
                 title: String(localized: "tab.chats", defaultValue: "Chats", comment: "Navigation item for Chats inbox"),
                 systemImage: "bubble.left.and.bubble.right.fill",
                 badgeCount: unreadChatsCount,
-                showsAlertDot: unreadChatsCount > 0
+                showsAlertDot: unreadChatsCount > 0,
+                accessibilityID: "bitchat.nav.tab.chats"
             ),
             SectionNavItem(
                 tab: .nearby,
@@ -351,17 +352,20 @@ struct ContentView: View {
                 badgeCount: publicChatModel.unreadMeshMessageCount > 0
                     ? publicChatModel.unreadMeshMessageCount
                     : peerListModel.reachableMeshPeerCount,
-                showsAlertDot: publicChatModel.unreadMeshMessageCount > 0
+                showsAlertDot: publicChatModel.unreadMeshMessageCount > 0,
+                accessibilityID: "bitchat.nav.tab.nearby"
             ),
             SectionNavItem(
                 tab: .places,
                 title: String(localized: "tab.places", defaultValue: "Places", comment: "Navigation item for Places location channels"),
-                systemImage: "globe.americas.fill"
+                systemImage: "globe.americas.fill",
+                accessibilityID: "bitchat.nav.tab.places"
             ),
             SectionNavItem(
                 tab: .settings,
                 title: String(localized: "chats.accessibility.settings", defaultValue: "Settings", comment: "Navigation item for Settings"),
-                systemImage: "gearshape.fill"
+                systemImage: "gearshape.fill",
+                accessibilityID: "bitchat.nav.tab.settings"
             )
         ]
     }
@@ -710,6 +714,7 @@ struct ContentView: View {
 
             case .settings:
                 AppInfoView(
+                    services: appEnvironmentModels?.viewServices,
                     topologyProvider: { appChromeModel.meshTopologyDisplayModel() },
                     onPanicWipe: { appChromeModel.panicClearAllData() },
                     onClearPersistedHistory: { appChromeModel.clearPersistedPrivateHistory() },
@@ -727,6 +732,8 @@ struct ContentView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("bitchat.root.container")
     }
 
     private func publicConversation(

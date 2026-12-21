@@ -89,7 +89,7 @@ struct PlaceFeedPostCard: View {
                         }
                     } label: {
                         Image(systemName: "ellipsis")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.bitchatSystem(size: 12, weight: .semibold))
                             .foregroundColor(palette.secondary)
                             .frame(width: 28, height: 28)
                             .contentShape(Rectangle())
@@ -102,7 +102,7 @@ struct PlaceFeedPostCard: View {
                 if isOwn {
                     Button(action: onDelete) {
                         Image(systemName: "trash")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.bitchatSystem(size: 12, weight: .medium))
                             .foregroundColor(palette.secondary)
                             .frame(width: 28, height: 28)
                             .contentShape(Rectangle())
@@ -118,7 +118,7 @@ struct PlaceFeedPostCard: View {
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "mappin.and.ellipse")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.bitchatSystem(size: 10, weight: .semibold))
                         Text(verbatim: placeBadgeLabel)
                             .bitchatFont(size: 11, weight: .medium)
                             .lineLimit(1)
@@ -260,7 +260,7 @@ struct PlaceFeedPostCard: View {
                 if case .verified = trust {
                     HStack(spacing: 3) {
                         Image(systemName: "checkmark.seal.fill")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.bitchatSystem(size: 9, weight: .semibold))
                         Text(String(localized: "place_feed.badge.verified", defaultValue: "verified", comment: "Badge for an author directly verified in person"))
                             .bitchatFont(size: 10, weight: .semibold)
                     }
@@ -272,7 +272,7 @@ struct PlaceFeedPostCard: View {
                 } else if case .vouched = trust {
                     HStack(spacing: 3) {
                         Image(systemName: "person.badge.shield.checkmark.fill")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.bitchatSystem(size: 9, weight: .semibold))
                         Text(String(localized: "place_feed.badge.vouched", defaultValue: "vouched", comment: "Badge for an author transitively vouched by verified peers"))
                             .bitchatFont(size: 10, weight: .semibold)
                     }
@@ -285,7 +285,7 @@ struct PlaceFeedPostCard: View {
                 if item.isUrgent {
                     HStack(spacing: 3) {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.bitchatSystem(size: 9, weight: .semibold))
                         Text(String(localized: "board.urgent_badge", defaultValue: "urgent", comment: "Badge shown on urgent board posts"))
                             .bitchatFont(size: 10, weight: .semibold)
                     }
@@ -299,7 +299,7 @@ struct PlaceFeedPostCard: View {
                 if item.isBoardPost {
                     HStack(spacing: 3) {
                         Image(systemName: "antenna.radiowaves.left.and.right")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.bitchatSystem(size: 9, weight: .semibold))
                         Text(String(localized: "notices.source.mesh", defaultValue: "mesh", comment: "Source badge for notices carried by the mesh"))
                             .bitchatFont(size: 10, weight: .medium)
                     }
@@ -313,7 +313,7 @@ struct PlaceFeedPostCard: View {
                 if item.isTeleported {
                     HStack(spacing: 3) {
                         Image(systemName: "globe")
-                            .font(.system(size: 9, weight: .medium))
+                            .font(.bitchatSystem(size: 9, weight: .medium))
                         Text(String(localized: "place_feed.badge.teleported", defaultValue: "teleported", comment: "Badge indicating a post was published remotely while teleported"))
                             .bitchatFont(size: 10, weight: .medium)
                     }
@@ -327,7 +327,7 @@ struct PlaceFeedPostCard: View {
                 if item.powDifficulty >= NostrProtocol.verifiedPoWThresholdBits {
                     HStack(spacing: 2) {
                         Image(systemName: "bolt.shield.fill")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.bitchatSystem(size: 9, weight: .semibold))
                         Text(verbatim: "\(String(localized: "place_feed.badge.pow", defaultValue: "PoW", comment: "Proof of work badge label")) \(item.powDifficulty)")
                             .bitchatFont(size: 10, weight: .medium)
                     }
@@ -360,7 +360,7 @@ struct PlaceFeedPostCard: View {
                 Button(action: onOpenThread) {
                     HStack(spacing: 4) {
                         Image(systemName: replyCount > 0 ? "bubble.right.fill" : "bubble.right")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.bitchatSystem(size: 12, weight: .medium))
                         if replyCount > 0 {
                             Text(verbatim: "\(replyCount)")
                                 .bitchatFont(size: 12, weight: .semibold)
@@ -386,7 +386,7 @@ struct PlaceFeedPostCard: View {
                     } label: {
                         HStack(spacing: 3) {
                             Text(verbatim: reaction.emoji)
-                                .font(.system(size: 12))
+                                .font(.bitchatSystem(size: 12))
                             Text(verbatim: "\(reaction.count)")
                                 .bitchatFont(size: 11, weight: .semibold)
                         }
@@ -420,7 +420,7 @@ struct PlaceFeedPostCard: View {
                     }
                 } label: {
                     Image(systemName: "face.smiling")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.bitchatSystem(size: 13, weight: .medium))
                         .foregroundColor(palette.secondary)
                         .frame(width: 28, height: 24)
                         .background(palette.secondary.opacity(0.08))
