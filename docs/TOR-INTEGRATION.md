@@ -55,6 +55,21 @@ The settings UI states this while the toggle is off.
 
 Private messages target the built-in relay set plus any relays added by hand (`NostrRelaySettings`, capped at 8). The built-in set is four well-known clearnet hostnames, so adding custom `wss://` or `.onion` relays lets users work around filters blocking those hosts. Cleartext `ws://` is rejected on clearnet hosts and only permitted for `.onion` addresses; `arti-client` is built with `onion-service-client` (`allow_onion_addrs(true)`) so v3 `.onion` relays route natively over Tor. When every one of these DM relays fails over Tor, `NostrRelayManager` gives the `.nostrDM` context a fresh circuit (`TorURLSession.rotateSession(for:)`) and tries again. After two such failed rounds while the app is in the foreground and Tor still reports ready, it restarts Arti, on the theory that its guard connections went dead without Tor noticing. A second restart can follow 120 seconds after the first, and each later gap is twice the one before, up to 30 minutes, until a DM relay connects. This keeps a relay-side block, which a restart cannot fix, from restarting Arti every two minutes.
 
+## Restart notifications and session rebuilds
+
+For bootstrap retries, foreground recovery, and network interface changes, `TorManager` clears `isReady` and `socksReady` synchronously before scheduling a restart. This keeps callers from opening sockets on the old Arti instance while the restart task waits to run.
+
+1. **Disconnect before stopping Arti.** If the restart is still current, `restartArti()` clears readiness again, rebuilds `TorURLSession`, and posts `.TorWillRestart` in one uninterrupted turn on the main actor. `NostrRelayManager` must disconnect synchronously so cancellation callbacks from the old sockets cannot count as failed reconnects.
+2. **Wait for the new instance.** The relay manager clears reconnect backoff without opening sockets. If network activation is disabled, it fires pending end-of-stored-events (EOSE) callbacks immediately. Otherwise it restarts their fallback timers and, in the foreground, saves the relay keys for reconnection. The keys have no timeout of their own. If bootstrap stalls (`.TorBootstrapDidStall`), the EOSE timers still fire.
+3. **Reconnect when ready.** On the next start, `startIfNeeded()` posts `.TorWillStart`. `TorManager` passes the bound port and per-run secret to `configureProxy(port:authSecret:)` before setting `socksReady`. Once SOCKS is ready and bootstrap reaches 100%, it resumes waiters and posts `.TorDidBecomeReady`. The relay manager receives this asynchronously on the main queue and rechecks readiness before reconnecting.
+
+`configureProxy(port:authSecret:)` cancels cached Tor sessions and rotates the isolation nonce only when the port or secret changes. A full `TorURLSession.rebuild()` cancels **all** cached sessions, including the direct session, and rotates the nonce. It preserves the proxy settings and active geohash reference counts.
+
+- `TorManager` rebuilds on restart, in `shutdownCompletely()`, and in `wipeStateDirectoryForPanic()`. `NetworkActivationService.stopForPanic()` also rebuilds explicitly before shutdown.
+- `TorURLSession.setProxyMode(useTor:)` rebuilds when the mode changes.
+- On iOS foreground recovery and macOS wake, `AppRuntime` rebuilds **before** waiting for Tor or reconnecting directly. Rebuilding after the wait would cancel requests that started as soon as Tor became ready.
+- Background push wakes are the exception. If Tor was initially unready and the foreground has not taken over, `AppRuntime` rebuilds once after Tor becomes ready, then immediately resets the relay connections.
+
 ## Artifact maintenance
 
 - Binary provenance, rebuild steps, and current hashes: `docs/ARTI-BINARY-PROVENANCE.md`, enforced by `.github/workflows/arti-provenance.yml`.
