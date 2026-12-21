@@ -68,10 +68,8 @@ struct AppSupportFileStore {
     }
 
     static func defaultURL(subdirectory: String, fileName: String) -> URL? {
-        guard let base = try? FileManager.default.url(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
+        guard let base = try? TestEnvironment.appDirectory(
+            .applicationSupportDirectory,
             create: false
         ) else { return nil }
         return base
@@ -122,12 +120,7 @@ struct AppSupportFileStore {
     /// iCloud and local device backups so media, group state, Tor state, and
     /// sealed stores never leave the device in a cloud backup.
     static func excludeApplicationSupportRootFromBackup() {
-        guard let base = try? FileManager.default.url(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: true
-        ) else { return }
+        guard let base = try? TestEnvironment.appDirectory(.applicationSupportDirectory, create: true) else { return }
         excludeFromBackup(base)
     }
 

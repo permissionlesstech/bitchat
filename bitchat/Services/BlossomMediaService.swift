@@ -989,12 +989,7 @@ final class BlossomMediaService {
     }
 
     nonisolated private static func rawDefaultEncryptedMediaCacheDirectory(create: Bool) throws -> URL {
-        let base = try FileManager.default.url(
-            for: .cachesDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: create
-        )
+        let base = try TestEnvironment.appDirectory(.cachesDirectory, create: create)
         let dir = base.appendingPathComponent("bitchat-encrypted-media", isDirectory: true)
         if create {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

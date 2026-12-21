@@ -309,7 +309,7 @@ enum ImageUtils {
     }
 
     private static func applicationFilesDirectory() throws -> URL {
-        let base = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+        let base = try TestEnvironment.appDirectory(.applicationSupportDirectory, create: true)
         return base.appendingPathComponent("files", isDirectory: true)
     }
 }

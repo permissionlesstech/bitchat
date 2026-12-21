@@ -346,12 +346,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
 
         Task.detached(priority: .utility) {
             do {
-                let base = try FileManager.default.url(
-                    for: .applicationSupportDirectory,
-                    in: .userDomainMask,
-                    appropriateFor: nil,
-                    create: true
-                )
+                let base = try TestEnvironment.appDirectory(.applicationSupportDirectory, create: true)
                 let filesDir = base.appendingPathComponent("files", isDirectory: true)
                 let outgoingDirs = [
                     filesDir.appendingPathComponent("voicenotes/outgoing", isDirectory: true),

@@ -228,12 +228,7 @@ struct BLEIncomingFileStore: @unchecked Sendable {
         subdirectory: String? = nil,
         fileManager: FileManager = .default
     ) throws -> URL {
-        let root = try baseDirectory ?? fileManager.url(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: true
-        )
+        let root = try baseDirectory ?? TestEnvironment.appDirectory(.applicationSupportDirectory, create: true)
         try createProtectedDirectory(at: root, fileManager: fileManager)
         let filesDir = root.appendingPathComponent("files", isDirectory: true)
         try createProtectedDirectory(at: filesDir, fileManager: fileManager)
@@ -994,12 +989,7 @@ struct BLEIncomingFileStore: @unchecked Sendable {
     }
 
     private func rootDirectory() throws -> URL {
-        try baseDirectory ?? fileManager.url(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: true
-        )
+        try baseDirectory ?? TestEnvironment.appDirectory(.applicationSupportDirectory, create: true)
     }
 
     private func panicRecoveryPendingMarkerURL() throws -> URL {
