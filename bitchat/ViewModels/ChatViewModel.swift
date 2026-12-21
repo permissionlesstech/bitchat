@@ -390,6 +390,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     let peerIdentityStore: PeerIdentityStore
     let locationPresenceStore: LocationPresenceStore
     let locationManager: LocationChannelManager
+    let favoritesService: FavoritesPersistenceService
 
     var nostrRelayManager: NostrRelayManager?
     var geohashNostrTransportStorage: NostrTransport?
@@ -1326,6 +1327,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         self.peerIdentityStore = peerIdentityStore
         self.locationPresenceStore = locationPresenceStore
         self.locationManager = locationManager
+        self.favoritesService = favoritesService
         self.meshService = transport
         self.commandProcessor = services.commandProcessor
         self.messageRouter = services.messageRouter

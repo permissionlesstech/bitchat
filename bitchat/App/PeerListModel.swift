@@ -69,16 +69,15 @@ final class PeerListModel {
         locationChannelsModel: LocationChannelsModel? = nil,
         peerIdentityStore: PeerIdentityStore? = nil,
         locationPresenceStore: LocationPresenceStore? = nil,
-        favoritesProvider: @escaping @MainActor () -> [Data: FavoritesPersistenceService.FavoriteRelationship] = {
-            FavoritesPersistenceService.shared.favorites
-        }
+        favoritesProvider: (@MainActor () -> [Data: FavoritesPersistenceService.FavoriteRelationship])? = nil
     ) {
         self.chatViewModel = chatViewModel
         self.conversations = conversations
         self.locationChannelsModel = locationChannelsModel ?? LocationChannelsModel()
         self.peerIdentityStore = peerIdentityStore ?? chatViewModel.peerIdentityStore
         self.locationPresenceStore = locationPresenceStore ?? chatViewModel.locationPresenceStore
-        self.favoritesProvider = favoritesProvider
+        let favoritesService = chatViewModel.favoritesService
+        self.favoritesProvider = favoritesProvider ?? { favoritesService.favorites }
         self.allPeers = chatViewModel.allPeers
         self.lastVisibleDisplayNameRevision = chatViewModel.participantTracker.visibleDisplayNameRevision
         self.lastObservedTeleportedGeoRevision = self.locationPresenceStore.teleportedGeoRevision
