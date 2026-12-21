@@ -154,6 +154,15 @@ final class BitchatCriticalFlowsUITests: XCTestCase {
             "Everyday mode must be deselected while Stealth mode is active"
         )
 
+        // Settings selects the tapped mode before it applies the change. Leaving
+        // the tab rebuilds the screen, so the segment then shows the saved mode.
+        selectRootTab(identifier: AccessibilityID.navChats, title: "Chats", in: app)
+        selectRootTab(identifier: AccessibilityID.navSettings, title: "Settings", in: app)
+        XCTAssertTrue(
+            waitForSelection(of: stealthSegment, isSelected: true, timeout: 10),
+            "Stealth mode must still be selected after reopening Settings"
+        )
+
         // Switch back to Everyday and verify the mode transition completes cleanly.
         everydaySegment.tap()
         XCTAssertTrue(
@@ -242,7 +251,8 @@ final class BitchatCriticalFlowsUITests: XCTestCase {
     @MainActor
     private func launchApp(arguments: [String]) -> XCUIApplication {
         let app = XCUIApplication()
-        app.launchArguments = arguments
+        // The tests match English labels, so do not depend on the simulator language.
+        app.launchArguments = arguments + ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch()
         return app
     }
