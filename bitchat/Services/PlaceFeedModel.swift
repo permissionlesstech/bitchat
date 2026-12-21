@@ -108,8 +108,8 @@ enum PlaceFeedOrganizer {
             }
 
             if !trimmedQuery.isEmpty {
-                let matchesContent = item.content.localizedCaseInsensitiveContains(trimmedQuery)
-                let matchesAuthor = item.author.localizedCaseInsensitiveContains(trimmedQuery)
+                let matchesContent = Self.containsIgnoringCase(item.content, trimmedQuery)
+                let matchesAuthor = Self.containsIgnoringCase(item.author, trimmedQuery)
                 if !matchesContent && !matchesAuthor {
                     return false
                 }
@@ -155,5 +155,56 @@ enum PlaceFeedOrganizer {
                 return lhs.id < rhs.id
             }
         }
+    }
+
+    /// Case-insensitive substring match. ASCII haystacks and needles skip
+    /// Foundation's Unicode case folding, which dominated Place Feed search
+    /// on every keystroke. Non-ASCII input keeps the localized matcher so
+    /// `CAROL` still hits `carol` and accented text still follows locale rules.
+    static func containsIgnoringCase(_ haystack: String, _ needle: String) -> Bool {
+        if needle.isEmpty { return true }
+        var haystack = haystack
+        var needle = needle
+        let asciiHit: Bool? = haystack.withUTF8 { hayBuf in
+            needle.withUTF8 { nedBuf in
+                asciiCaseInsensitiveContains(hay: hayBuf, needle: nedBuf)
+            }
+        }
+        if let asciiHit { return asciiHit }
+        return haystack.localizedCaseInsensitiveContains(needle)
+    }
+
+    /// Returns nil when either string is non-ASCII, so the caller can fall
+    /// back to the localized matcher.
+    private static func asciiCaseInsensitiveContains(
+        hay: UnsafeBufferPointer<UInt8>,
+        needle: UnsafeBufferPointer<UInt8>
+    ) -> Bool? {
+        for byte in hay where byte >= 0x80 { return nil }
+        for byte in needle where byte >= 0x80 { return nil }
+        if needle.isEmpty { return true }
+        if needle.count > hay.count { return false }
+        func fold(_ byte: UInt8) -> UInt8 {
+            (byte >= 65 && byte <= 90) ? byte &+ 32 : byte
+        }
+        let first = fold(needle[0])
+        let lastStart = hay.count - needle.count
+        var start = 0
+        while start <= lastStart {
+            if fold(hay[start]) == first {
+                var matched = true
+                var offset = 1
+                while offset < needle.count {
+                    if fold(hay[start + offset]) != fold(needle[offset]) {
+                        matched = false
+                        break
+                    }
+                    offset += 1
+                }
+                if matched { return true }
+            }
+            start += 1
+        }
+        return false
     }
 }
