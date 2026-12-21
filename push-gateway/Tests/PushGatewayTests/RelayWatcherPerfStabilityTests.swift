@@ -780,9 +780,11 @@ struct RelayWatcherPerfStabilityTests {
         )
         try JSONEncoder().encode(baseSnapshot).write(to: persistURL)
 
-        let dev2JSON = try String(
-            decoding: JSONEncoder().encode(makeDevice(tok2, updatedAt: baseDate.addingTimeInterval(1))),
-            as: UTF8.self
+        let dev2JSON = try #require(
+            String(
+                bytes: JSONEncoder().encode(makeDevice(tok2, updatedAt: baseDate.addingTimeInterval(1))),
+                encoding: .utf8
+            )
         )
         let seenTS = baseDate.addingTimeInterval(1).timeIntervalSinceReferenceDate
         let walLine1 = #"{"upsertDevice":{"pubkey":"\#(pk2)","device":\#(dev2JSON)}}"#

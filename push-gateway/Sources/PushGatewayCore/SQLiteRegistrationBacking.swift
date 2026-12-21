@@ -916,7 +916,7 @@ internal final class SQLiteRegistrationBacking: @unchecked Sendable {
         }
         let byteCount = Int(sqlite3_column_bytes(stmt, column))
         guard byteCount > 0 else { return "" }
-        return String(decoding: UnsafeBufferPointer(start: ptr, count: byteCount), as: UTF8.self)
+        return String(bytes: UnsafeBufferPointer(start: ptr, count: byteCount), encoding: .utf8)
     }
 
     private static func readBlob(_ stmt: OpaquePointer, column: Int32) -> Data? {

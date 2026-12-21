@@ -368,9 +368,11 @@ struct SQLiteRegistrationStoreTests {
         try JSONEncoder().encode(legacyPayload).write(to: legacyJSONURL)
 
         // Write legacy WAL containing one new device, one seen event, and one corrupt trailing crash fragment.
-        let walDeviceJSON = try String(
-            decoding: JSONEncoder().encode(Self.makeDevice(token: tokWAL, updatedAt: baseDate.addingTimeInterval(5))),
-            as: UTF8.self
+        let walDeviceJSON = try #require(
+            String(
+                bytes: JSONEncoder().encode(Self.makeDevice(token: tokWAL, updatedAt: baseDate.addingTimeInterval(5))),
+                encoding: .utf8
+            )
         )
         let walSeenTS = baseDate.addingTimeInterval(5).timeIntervalSinceReferenceDate
         let walContent = """
