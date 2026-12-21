@@ -352,13 +352,18 @@ extension BLEService {
                  lastConnectedAt: $0.lastConnectedAt)
             }
         }
-        return physical.map {
-            BLERedundantLinkPolicy.PeripheralLink(
-                uuid: $0.uuid,
-                peerID: linkBindings.peer(forPeripheralID: $0.uuid),
-                isConnected: $0.isConnected,
-                hasCharacteristic: $0.hasCharacteristic,
-                lastConnectedAt: $0.lastConnectedAt
+        return physical.map { state in
+            let peerID = linkBindings.peer(forPeripheralID: state.uuid)
+            let isAuthenticated = peerID.map {
+                linkAuth.isAuthenticated(.peripheral(state.uuid), for: $0)
+            } ?? false
+            return BLERedundantLinkPolicy.PeripheralLink(
+                uuid: state.uuid,
+                peerID: peerID,
+                isConnected: state.isConnected,
+                hasCharacteristic: state.hasCharacteristic,
+                lastConnectedAt: state.lastConnectedAt,
+                isAuthenticated: isAuthenticated
             )
         }
     }

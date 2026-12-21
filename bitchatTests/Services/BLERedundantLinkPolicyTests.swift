@@ -7,8 +7,8 @@ struct BLERedundantLinkPolicyTests {
     private let peer = PeerID(str: "1122334455667788")
     private let otherPeer = PeerID(str: "8877665544332211")
 
-    private func link(_ uuid: String, _ peerID: PeerID?, connected: Bool = true, writable: Bool = true, connectedAt: Date? = nil) -> BLERedundantLinkPolicy.PeripheralLink {
-        BLERedundantLinkPolicy.PeripheralLink(uuid: uuid, peerID: peerID, isConnected: connected, hasCharacteristic: writable, lastConnectedAt: connectedAt)
+    private func link(_ uuid: String, _ peerID: PeerID?, connected: Bool = true, writable: Bool = true, connectedAt: Date? = nil, authenticated: Bool = false) -> BLERedundantLinkPolicy.PeripheralLink {
+        BLERedundantLinkPolicy.PeripheralLink(uuid: uuid, peerID: peerID, isConnected: connected, hasCharacteristic: writable, lastConnectedAt: connectedAt, isAuthenticated: authenticated)
     }
 
     @Test
@@ -270,5 +270,91 @@ struct BLERedundantLinkPolicyTests {
             peerID: peer
         )
         #expect(unanchored == "p-a")
+    }
+
+    // MARK: Noise-authenticated link preference
+
+    @Test
+    func olderOrRestoredAuthenticatedLinkWinsOverNewerUnauthenticatedDuplicate() {
+        let now = Date()
+        let timestamped = BLERedundantLinkPolicy.keptPeripheralUUID(
+            ingressPeripheralUUID: "p-unauth",
+            mostRecentlyBoundUUID: "p-unauth",
+            links: [
+                link("p-auth", peer, connectedAt: now.addingTimeInterval(-30), authenticated: true),
+                link("p-unauth", peer, connectedAt: now)
+            ],
+            peerID: peer
+        )
+        #expect(timestamped == "p-auth")
+
+        let restored = BLERedundantLinkPolicy.keptPeripheralUUID(
+            ingressPeripheralUUID: "p-fresh-unauth",
+            mostRecentlyBoundUUID: "p-fresh-unauth",
+            links: [
+                link("p-restored-auth", peer, authenticated: true),
+                link("p-fresh-unauth", peer, connectedAt: now)
+            ],
+            peerID: peer
+        )
+        #expect(restored == "p-restored-auth")
+    }
+
+    @Test
+    func unwritableAuthenticatedLinkDefersOnlyWhenWritableDuplicateExists() {
+        let now = Date()
+        let deferred = BLERedundantLinkPolicy.keptPeripheralUUID(
+            ingressPeripheralUUID: "p-unauth-writable",
+            mostRecentlyBoundUUID: "p-unauth-writable",
+            links: [
+                link("p-auth-bare", peer, writable: false, connectedAt: now.addingTimeInterval(-30), authenticated: true),
+                link("p-unauth-writable", peer, connectedAt: now)
+            ],
+            peerID: peer
+        )
+        #expect(deferred == nil)
+
+        let allBare = BLERedundantLinkPolicy.keptPeripheralUUID(
+            ingressPeripheralUUID: "p-unauth-bare",
+            mostRecentlyBoundUUID: "p-unauth-bare",
+            links: [
+                link("p-auth-bare", peer, writable: false, connectedAt: now.addingTimeInterval(-30), authenticated: true),
+                link("p-unauth-bare", peer, writable: false, connectedAt: now)
+            ],
+            peerID: peer
+        )
+        #expect(allBare == "p-auth-bare")
+    }
+
+    @Test
+    func multipleAuthenticatedLinksPreferNewestAndIgnoreUnauthenticated() {
+        let now = Date()
+        let kept = BLERedundantLinkPolicy.keptPeripheralUUID(
+            ingressPeripheralUUID: "p-unauth-newest",
+            mostRecentlyBoundUUID: "p-unauth-newest",
+            links: [
+                link("p-auth-older", peer, connectedAt: now.addingTimeInterval(-30), authenticated: true),
+                link("p-auth-newer", peer, connectedAt: now.addingTimeInterval(-10), authenticated: true),
+                link("p-unauth-newest", peer, writable: false, connectedAt: now)
+            ],
+            peerID: peer
+        )
+        #expect(kept == "p-auth-newer")
+    }
+
+    @Test
+    func newerAuthenticatedLinkMidDiscoveryDefersWithoutDroppingToOlderAuthenticated() {
+        let now = Date()
+        let kept = BLERedundantLinkPolicy.keptPeripheralUUID(
+            ingressPeripheralUUID: "p-unauth-writable",
+            mostRecentlyBoundUUID: "p-unauth-writable",
+            links: [
+                link("p-auth-older", peer, connectedAt: now.addingTimeInterval(-30), authenticated: true),
+                link("p-auth-newer-bare", peer, writable: false, connectedAt: now.addingTimeInterval(-10), authenticated: true),
+                link("p-unauth-writable", peer, connectedAt: now)
+            ],
+            peerID: peer
+        )
+        #expect(kept == nil)
     }
 }
