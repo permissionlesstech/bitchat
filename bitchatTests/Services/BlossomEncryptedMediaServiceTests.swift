@@ -13,6 +13,7 @@ import Network
 import os
 import Testing
 import Tor
+import UniformTypeIdentifiers
 @testable import bitchat
 
 @Suite("Blossom Encrypted Media Service Tests", .serialized)
@@ -979,6 +980,60 @@ struct BlossomEncryptedMediaServiceTests {
         #expect(locked.load() == nil)
         #expect(locked.requiresMemoryOnlyMedia(for: peer))
     }
+
+    #if os(macOS)
+    @Test("Sharing a sealed cache image exports the decrypted bytes")
+    func sealedCacheImageShareExportsDecryptedBytes() async throws {
+        let isolatedCache = FileManager.default.temporaryDirectory
+            .appendingPathComponent("blossom-share-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: isolatedCache) }
+
+        try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+            let (defaults, suiteName) = try makeIsolatedDefaults()
+            defer {
+                defaults.removePersistentDomain(forName: suiteName)
+                BlossomMediaService.clearEncryptedRemoteMediaCache()
+            }
+            let image = makeMinimalValidPNG()
+            let sealed = try EncryptedRemoteMedia.seal(plaintext: image)
+            let descriptor = EncryptedRemoteMediaDescriptor(
+                v: 1,
+                u: "https://nostr.download/\(sealed.cipherSha256Hex).bin",
+                k: Base64URLCoding.encode(sealed.keyData),
+                h: sealed.cipherSha256Hex,
+                p: sealed.plainSha256Hex,
+                m: "image/png",
+                n: "photo.png",
+                s: image.count
+            )
+            let cachedURL = try #require(BlossomMediaService.precacheDecryptedFile(
+                plaintext: image,
+                descriptor: descriptor,
+                defaults: defaults
+            ))
+            #expect(try Data(contentsOf: cachedURL) != image)
+
+            let item = try #require(SealedCacheImageShareItem(url: cachedURL))
+            let provider = NSItemProvider()
+            provider.register(item)
+            let shared: Data = try await withCheckedThrowingContinuation { continuation in
+                _ = provider.loadDataRepresentation(for: .png) { data, error in
+                    if let data {
+                        continuation.resume(returning: data)
+                    } else {
+                        continuation.resume(throwing: error ?? CocoaError(.fileReadUnknown))
+                    }
+                }
+            }
+            #expect(shared == image)
+
+            // An ordinary local image is still shared by its file URL.
+            let plainURL = isolatedCache.appendingPathComponent("local.png")
+            try image.write(to: plainURL)
+            #expect(SealedCacheImageShareItem(url: plainURL) == nil)
+        }
+    }
+    #endif
 
     @Test("upgrade sweep runs again after a legacy file could not be deleted")
     func upgradeSweepRetriesAfterAFailedDelete() async throws {
