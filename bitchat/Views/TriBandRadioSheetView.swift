@@ -19,10 +19,18 @@ import SwiftUI
 struct TriBandRadioSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @ThemedPalette private var palette
-    @ObservedObject private var coordinator = TriBandRadioCoordinator.shared
-    @ObservedObject private var uwb = UWBRangingService.shared
-    @ObservedObject private var wifiBulk = WiFiBulkTransferService.shared
-    @ObservedObject private var lora = LoRaBridgeService.shared
+    @ObservedObject private var coordinator: TriBandRadioCoordinator
+    @ObservedObject private var uwb: UWBRangingService
+    @ObservedObject private var wifiBulk: WiFiBulkTransferService
+    @ObservedObject private var lora: LoRaBridgeService
+
+    @MainActor
+    init(coordinator: TriBandRadioCoordinator) {
+        _coordinator = ObservedObject(wrappedValue: coordinator)
+        _uwb = ObservedObject(wrappedValue: coordinator.uwbService)
+        _wifiBulk = ObservedObject(wrappedValue: coordinator.wifiBulkService)
+        _lora = ObservedObject(wrappedValue: coordinator.loraBridgeService)
+    }
 
     private var isStealthMode: Bool {
         PrivacyModeSettings.mode == .stealth
@@ -90,7 +98,7 @@ struct TriBandRadioSheetView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: "antenna.radiowaves.left.and.right")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.bitchatSystem(size: 16, weight: .semibold))
                         .foregroundColor(palette.accent)
                     Text(String(
                         localized: "tri_band.overview.title",
@@ -158,7 +166,7 @@ struct TriBandRadioSheetView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: "dot.radiowaves.right")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.bitchatSystem(size: 15, weight: .semibold))
                         .foregroundColor(.cyan)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(String(
@@ -257,7 +265,7 @@ struct TriBandRadioSheetView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: "wifi")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.bitchatSystem(size: 15, weight: .semibold))
                         .foregroundColor(palette.accentBlue)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(String(
@@ -379,7 +387,7 @@ struct TriBandRadioSheetView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: "wave.3.forward.circle.fill")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.bitchatSystem(size: 16, weight: .semibold))
                         .foregroundColor(.orange)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(String(

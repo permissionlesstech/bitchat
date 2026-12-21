@@ -6,15 +6,27 @@
 // wraps the Noise static X25519 private key, Ed25519 signing private key
 // (preserving peer TOFU signing pins!), primary Nostr secp256k1 private key,
 // geohash device seed, contacts/favorites, and private group keys under
-// PBKDF2-HMAC-SHA256 + ChaCha20-Poly1305.
+// memory-hard scrypt (RFC 7914) + ChaCha20-Poly1305 (v2) with backward-compatible
+// decryption of legacy PBKDF2-HMAC-SHA256 (v1) backups.
 //
-// Format: `bitchat-backup-v1:` + Base64URL(
+// Format v2 (default): `bitchat-backup-v2:` + Base64URL(
+//   version: 1B (0x02) ||
+//   kdfID: 1B (0x01 = "scrypt") ||
+//   salt: 16B ||
+//   N: 4B BE ||
+//   r: 4B BE ||
+//   p: 4B BE ||
+//   ChaChaPoly.combined(nonce: 12B || ciphertext || tag: 16B)
+// )
+// AAD v2: "bitchat-backup-v2" || "scrypt" || salt || N_BE || r_BE || p_BE
+//
+// Format v1 (legacy): `bitchat-backup-v1:` + Base64URL(
 //   version: 1B (0x01) ||
 //   salt: 16B ||
 //   iterations: 4B BE ||
 //   ChaChaPoly.combined(nonce: 12B || ciphertext || tag: 16B)
 // )
-// AAD: "bitchat-backup-v1" || salt || iterationsBE
+// AAD v1: "bitchat-backup-v1" || salt || iterationsBE
 //
 // This is free and unencumbered software released into the public domain.
 // For more information, see <https://unlicense.org>
@@ -111,14 +123,57 @@ enum IdentityRecoveryError: Error, Equatable, LocalizedError {
 }
 
 enum IdentityRecoveryKit {
-    static let wirePrefix = "bitchat-backup-v1:"
-    static let formatVersion: UInt8 = 0x01
+    struct ScryptParameters: Equatable, Sendable {
+        let costN: UInt32
+        let blockSizeR: UInt32
+        let parallelizationP: UInt32
+
+        /// Default production parameters: N = 32,768 (2^15), r = 8, p = 1 (~32 MiB).
+        static let standard = ScryptParameters(costN: 32_768, blockSizeR: 8, parallelizationP: 1)
+
+        static let minCostN: UInt32 = 1_024
+        static let maxCostN: UInt32 = 131_072
+        static let minBlockSizeR: UInt32 = 8
+        static let maxBlockSizeR: UInt32 = 32
+        static let minParallelizationP: UInt32 = 1
+        static let maxParallelizationP: UInt32 = 16
+        static let maxMemoryBytes: UInt64 = 128 * 1024 * 1024
+        private static let maxWorkFactor: UInt64 = 131_072 * 8 * 4
+
+        var isValidForBackup: Bool {
+            guard costN >= Self.minCostN,
+                  costN <= Self.maxCostN,
+                  (costN & (costN - 1)) == 0,
+                  blockSizeR >= Self.minBlockSizeR,
+                  blockSizeR <= Self.maxBlockSizeR,
+                  parallelizationP >= Self.minParallelizationP,
+                  parallelizationP <= Self.maxParallelizationP else {
+                return false
+            }
+            let blockBytes = UInt64(blockSizeR) * 128
+            let (vBytes, vOverflow) = UInt64(costN).multipliedReportingOverflow(by: blockBytes)
+            let (bBytes, bOverflow) = UInt64(parallelizationP).multipliedReportingOverflow(by: blockBytes)
+            let (xyBytes, xyOverflow) = blockBytes.multipliedReportingOverflow(by: 2)
+            guard !vOverflow, !bOverflow, !xyOverflow else { return false }
+            let (vbBytes, sumOverflow1) = vBytes.addingReportingOverflow(bBytes)
+            let (totalBytes, sumOverflow2) = vbBytes.addingReportingOverflow(xyBytes)
+            let work = UInt64(costN) * UInt64(blockSizeR) * UInt64(parallelizationP)
+            return !sumOverflow1 && !sumOverflow2 && totalBytes <= Self.maxMemoryBytes && work <= Self.maxWorkFactor
+        }
+    }
+
+    static let wirePrefixV1 = "bitchat-backup-v1:"
+    static let wirePrefixV2 = "bitchat-backup-v2:"
+    static let formatVersionV1: UInt8 = 0x01
+    static let formatVersionV2: UInt8 = 0x02
+    static let kdfIDScrypt: UInt8 = 0x01
     static let defaultIterations: UInt32 = 600_000
     static let minIterations: UInt32 = 10_000
     static let maxIterations: UInt32 = 2_000_000
     static let minPassphraseLength = 8
     static let maxEncodedBytes = 512 * 1024
 
+    private static let kdfNameScrypt = "scrypt"
     private static let noiseStaticKeyAccount = "noiseStaticKey"
     private static let ed25519SigningKeyAccount = "ed25519SigningKey"
 
@@ -133,10 +188,55 @@ enum IdentityRecoveryKit {
 
     // MARK: - Seal & Open
 
+    /// Seals an identity backup in the hardened v2 format using memory-hard
+    /// RFC 7914 scrypt + ChaCha20-Poly1305.
     static func seal(
         payload: IdentityBackupPayload,
         passphrase: String,
-        iterations: UInt32 = defaultIterations
+        scryptParameters: ScryptParameters = .standard
+    ) throws -> String {
+        guard passphrase.count >= minPassphraseLength else {
+            throw IdentityRecoveryError.passphraseTooShort
+        }
+        guard scryptParameters.isValidForBackup else {
+            throw IdentityRecoveryError.invalidBackupFormat
+        }
+        try validateKeyMaterial(payload)
+
+        var salt = Data(count: 16)
+        let status = salt.withUnsafeMutableBytes { ptr in
+            SecRandomCopyBytes(kSecRandomDefault, 16, ptr.baseAddress!)
+        }
+        guard status == errSecSuccess else {
+            throw IdentityRecoveryError.randomGenerationFailed
+        }
+
+        let key = try deriveKeyV2(passphrase: passphrase, salt: salt, parameters: scryptParameters)
+        var plaintext = try JSONEncoder().encode(payload)
+        defer { wipe(&plaintext) }
+        let aad = buildAADV2(salt: salt, parameters: scryptParameters)
+        let sealed = try ChaChaPoly.seal(plaintext, using: key, authenticating: aad)
+
+        var costNBE = scryptParameters.costN.bigEndian
+        var blockRBE = scryptParameters.blockSizeR.bigEndian
+        var parallelPBE = scryptParameters.parallelizationP.bigEndian
+        var body = Data(capacity: 1 + 1 + 16 + 4 + 4 + 4 + sealed.combined.count)
+        body.append(formatVersionV2)
+        body.append(kdfIDScrypt)
+        body.append(salt)
+        withUnsafeBytes(of: &costNBE) { body.append(contentsOf: $0) }
+        withUnsafeBytes(of: &blockRBE) { body.append(contentsOf: $0) }
+        withUnsafeBytes(of: &parallelPBE) { body.append(contentsOf: $0) }
+        body.append(sealed.combined)
+
+        return wirePrefixV2 + Base64URLCoding.encode(body)
+    }
+
+    /// Seals an identity backup in the legacy v1 PBKDF2-HMAC-SHA256 format.
+    static func seal(
+        payload: IdentityBackupPayload,
+        passphrase: String,
+        iterations: UInt32
     ) throws -> String {
         guard passphrase.count >= minPassphraseLength else {
             throw IdentityRecoveryError.passphraseTooShort
@@ -162,12 +262,12 @@ enum IdentityRecoveryKit {
 
         var iterBE = iterations.bigEndian
         var body = Data(capacity: 1 + 16 + 4 + sealed.combined.count)
-        body.append(formatVersion)
+        body.append(formatVersionV1)
         body.append(salt)
         withUnsafeBytes(of: &iterBE) { body.append(contentsOf: $0) }
         body.append(sealed.combined)
 
-        return wirePrefix + Base64URLCoding.encode(body)
+        return wirePrefixV1 + Base64URLCoding.encode(body)
     }
 
     static func open(
@@ -175,23 +275,60 @@ enum IdentityRecoveryKit {
         passphrase: String
     ) throws -> IdentityBackupPayload {
         let trimmed = encoded.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.utf8.count <= maxEncodedBytes,
-              trimmed.hasPrefix(wirePrefix) else {
+        guard trimmed.utf8.count <= maxEncodedBytes else {
             throw IdentityRecoveryError.invalidBackupFormat
         }
-        let bodyString = String(trimmed.dropFirst(wirePrefix.count))
+        if trimmed.hasPrefix(wirePrefixV2) {
+            return try openV2(bodyString: String(trimmed.dropFirst(wirePrefixV2.count)), passphrase: passphrase)
+        }
+        if trimmed.hasPrefix(wirePrefixV1) {
+            return try openV1(bodyString: String(trimmed.dropFirst(wirePrefixV1.count)), passphrase: passphrase)
+        }
+        throw IdentityRecoveryError.invalidBackupFormat
+    }
+
+    private static func openV2(
+        bodyString: String,
+        passphrase: String
+    ) throws -> IdentityBackupPayload {
+        guard let body = Base64URLCoding.decode(bodyString),
+              body.count > (1 + 1 + 16 + 4 + 4 + 4 + 12 + 16),
+              body[0] == formatVersionV2,
+              body[1] == kdfIDScrypt else {
+            throw IdentityRecoveryError.invalidBackupFormat
+        }
+
+        let salt = Data(body[2..<18])
+        let costN = readUInt32BE(body, offset: 18)
+        let blockSizeR = readUInt32BE(body, offset: 22)
+        let parallelizationP = readUInt32BE(body, offset: 26)
+        let parameters = ScryptParameters(
+            costN: costN,
+            blockSizeR: blockSizeR,
+            parallelizationP: parallelizationP
+        )
+        guard parameters.isValidForBackup else {
+            throw IdentityRecoveryError.invalidBackupFormat
+        }
+
+        let combined = Data(body[30...])
+        let key = try deriveKeyV2(passphrase: passphrase, salt: salt, parameters: parameters)
+        let aad = buildAADV2(salt: salt, parameters: parameters)
+        return try decryptAndValidatePayload(combined: combined, key: key, aad: aad)
+    }
+
+    private static func openV1(
+        bodyString: String,
+        passphrase: String
+    ) throws -> IdentityBackupPayload {
         guard let body = Base64URLCoding.decode(bodyString),
               body.count > (1 + 16 + 4 + 12 + 16),
-              body[0] == formatVersion else {
+              body[0] == formatVersionV1 else {
             throw IdentityRecoveryError.invalidBackupFormat
         }
 
         let salt = Data(body[1..<17])
-        let iterations: UInt32 =
-            (UInt32(body[17]) << 24)
-            | (UInt32(body[18]) << 16)
-            | (UInt32(body[19]) << 8)
-            | UInt32(body[20])
+        let iterations = readUInt32BE(body, offset: 17)
         guard iterations >= minIterations, iterations <= maxIterations else {
             throw IdentityRecoveryError.invalidBackupFormat
         }
@@ -199,6 +336,14 @@ enum IdentityRecoveryKit {
         let combined = Data(body[21...])
         let key = try deriveKey(passphrase: passphrase, salt: salt, iterations: iterations)
         let aad = buildAAD(salt: salt, iterations: iterations)
+        return try decryptAndValidatePayload(combined: combined, key: key, aad: aad)
+    }
+
+    private static func decryptAndValidatePayload(
+        combined: Data,
+        key: SymmetricKey,
+        aad: Data
+    ) throws -> IdentityBackupPayload {
         var plaintext: Data
         do {
             let box = try ChaChaPoly.SealedBox(combined: combined)
@@ -218,6 +363,13 @@ enum IdentityRecoveryKit {
         return payload
     }
 
+    private static func readUInt32BE(_ data: Data, offset: Int) -> UInt32 {
+        (UInt32(data[offset]) << 24)
+            | (UInt32(data[offset + 1]) << 16)
+            | (UInt32(data[offset + 2]) << 8)
+            | UInt32(data[offset + 3])
+    }
+
     // MARK: - Live Export & Atomic Restore
 
     @MainActor
@@ -229,16 +381,17 @@ enum IdentityRecoveryKit {
         groupStore: GroupStore? = nil
     ) throws -> IdentityBackupPayload {
         let favorites = providedFavorites ?? .shared
-        guard let noiseKey = keychain.getIdentityKey(forKey: noiseStaticKeyAccount),
-              noiseKey.count == 32,
-              let ed25519Key = keychain.getIdentityKey(forKey: ed25519SigningKeyAccount),
-              ed25519Key.count == 32,
+        guard let resolvedNoiseKey = keychain.getIdentityKey(forKey: noiseStaticKeyAccount),
+              resolvedNoiseKey.count == 32,
+              let resolvedEd25519Key = keychain.getIdentityKey(forKey: ed25519SigningKeyAccount),
+              resolvedEd25519Key.count == 32,
               let nostrIdentity = try idBridge.getCurrentNostrIdentity() else {
             throw IdentityRecoveryError.missingLocalIdentity
         }
 
         let backedUpGroups: [BackedUpGroup] = (groupStore?.groups ?? []).compactMap { group in
-            guard let symKey = groupStore?.key(forGroupID: group.groupID), symKey.count == BitchatGroup.keyLength else {
+            guard let symKey = groupStore?.key(forGroupID: group.groupID),
+                  symKey.count == BitchatGroup.keyLength else {
                 return nil
             }
             return BackedUpGroup(group: group, symmetricKey: symKey)
@@ -248,8 +401,8 @@ enum IdentityRecoveryKit {
 
         return IdentityBackupPayload(
             nickname: nickname,
-            noiseStaticPrivateKey: noiseKey,
-            ed25519SigningPrivateKey: ed25519Key,
+            noiseStaticPrivateKey: resolvedNoiseKey,
+            ed25519SigningPrivateKey: resolvedEd25519Key,
             nostrPrivateKey: nostrIdentity.privateKey,
             nostrDeviceSeed: idBridge.exportDeviceSeedIfPresent(),
             favorites: Array(favorites.favorites.values),
@@ -381,10 +534,67 @@ enum IdentityRecoveryKit {
               BitSecp256k1.isValidPrivateKey(payload.nostrPrivateKey) else {
             throw IdentityRecoveryError.corruptedKeyMaterial
         }
+        if let deviceSeed = payload.nostrDeviceSeed, deviceSeed.count != 32 {
+            throw IdentityRecoveryError.corruptedKeyMaterial
+        }
+        for backedUpGroup in payload.groups {
+            guard backedUpGroup.symmetricKey.count == BitchatGroup.keyLength else {
+                throw IdentityRecoveryError.corruptedKeyMaterial
+            }
+        }
         if let prekeysData = payload.prekeysV1,
            !LocalPrekeyStore.isValidSerialized(prekeysData) {
             throw IdentityRecoveryError.corruptedKeyMaterial
         }
+    }
+
+    private static func buildAADV2(salt: Data, parameters: ScryptParameters) -> Data {
+        var costNBE = parameters.costN.bigEndian
+        var blockRBE = parameters.blockSizeR.bigEndian
+        var parallelPBE = parameters.parallelizationP.bigEndian
+        var aad = Data("bitchat-backup-v2".utf8)
+        aad.append(contentsOf: kdfNameScrypt.utf8)
+        aad.append(salt)
+        withUnsafeBytes(of: &costNBE) { aad.append(contentsOf: $0) }
+        withUnsafeBytes(of: &blockRBE) { aad.append(contentsOf: $0) }
+        withUnsafeBytes(of: &parallelPBE) { aad.append(contentsOf: $0) }
+        return aad
+    }
+
+    private static func deriveKeyV2(
+        passphrase: String,
+        salt: Data,
+        parameters: ScryptParameters
+    ) throws -> SymmetricKey {
+        var passwordBytes = Array(passphrase.utf8)
+        let saltBytes = Array(salt)
+        var derived: [UInt8] = []
+        defer {
+            if !passwordBytes.isEmpty {
+                passwordBytes.withUnsafeMutableBytes { raw in
+                    if let base = raw.baseAddress { _ = memset_s(base, raw.count, 0, raw.count) }
+                }
+            }
+            if !derived.isEmpty {
+                derived.withUnsafeMutableBytes { raw in
+                    if let base = raw.baseAddress { _ = memset_s(base, raw.count, 0, raw.count) }
+                }
+            }
+        }
+        do {
+            derived = try ScryptKDF.deriveKey(
+                password: passwordBytes,
+                salt: saltBytes,
+                costN: parameters.costN,
+                blockSizeR: parameters.blockSizeR,
+                parallelizationP: parameters.parallelizationP,
+                derivedKeyLength: 32,
+                maxMemoryBytes: ScryptParameters.maxMemoryBytes
+            )
+        } catch {
+            throw IdentityRecoveryError.decryptionFailed
+        }
+        return SymmetricKey(data: derived)
     }
 
     private static func buildAAD(salt: Data, iterations: UInt32) -> Data {
