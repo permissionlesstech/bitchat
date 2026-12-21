@@ -8,6 +8,8 @@
 	<string>$(DEVELOPMENT_TEAM)</string>
 	<key>PushKeychainGroup</key>
 	<string>$(PUSH_KEYCHAIN_GROUP)</string>
+	<key>ShareKeychainGroup</key>
+	<string>$(SHARE_KEYCHAIN_GROUP)</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
@@ -66,6 +68,8 @@
 	<string>bitchat uses the microphone while you record voice notes or hold live push-to-talk, then sends that audio to your selected mesh conversation.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>bitchat lets you pick images from your photo library to share with nearby peers.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>bitchat saves images to your photo library only when you choose to save an image.</string>
 	<key>NSNearbyInteractionUsageDescription</key>
 	<string>bitchat uses Ultra Wideband to show centimeter-accurate direction on Crew Radar and physically verify nearby peers.</string>
 	<key>NSLocalNetworkUsageDescription</key>
