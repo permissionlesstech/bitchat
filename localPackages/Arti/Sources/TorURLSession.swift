@@ -327,7 +327,6 @@ public final class TorURLSession: @unchecked Sendable {
         }
     }
 
-    // periphery:ignore - public API on Tor package exercised by TorTests
     public func session(for context: IsolationContext) -> URLSession {
         var evictedSessions: [URLSession] = []
         defer {
