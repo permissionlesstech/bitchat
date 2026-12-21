@@ -100,6 +100,9 @@ public final class RelayWatcher: @unchecked Sendable {
         var subscriptionLimitClosedCount: Int = 0
         var preferCloseBeforeOpen: Bool = false
         var adaptiveChunkSize: Int? = nil
+        /// `adaptiveChunkSize` was reset, but the open subscriptions still use the
+        /// larger chunks. Global slot diffs do not fit them until the next full rebuild.
+        var hasOutdatedChunkLayout: Bool = false
         var consecutiveEOSEStalls: Int = 0
         var pendingIsFullRebuild: Bool = true
         var slotLiveSubID: [Int: String] = [:]
@@ -1445,6 +1448,7 @@ public final class RelayWatcher: @unchecked Sendable {
         state.slotBySubID.removeAll()
         state.replacesLiveSubID.removeAll()
         state.pendingIsFullRebuild = true
+        state.hasOutdatedChunkLayout = false
         state.pendingGeneration &+= 1
         subStateByRelay[key] = state
         return allIDs.map { makeCloseFrame(subID: $0) }
@@ -1483,6 +1487,7 @@ public final class RelayWatcher: @unchecked Sendable {
         state.pendingSubIDs = Set(newChunks.map(\.subID))
         state.pendingEOSEDSubIDs.removeAll()
         state.pendingIsFullRebuild = true
+        state.hasOutdatedChunkLayout = false
         state.slotPendingSubID.removeAll()
         state.replacesLiveSubID.removeAll()
         for chunk in newChunks {
@@ -1587,6 +1592,11 @@ public final class RelayWatcher: @unchecked Sendable {
         }
         if isFullRebuild {
             return openPendingSubscriptionsLocked(newChunks: globalBuiltChunks, forRelayKey: relayKey)
+        }
+        if subStateByRelay[relayKey]?.hasOutdatedChunkLayout == true {
+            // The recovery rebuilds this relay from the current pubkeys.
+            scheduleClosedRecoveryLocked(forRelayKey: relayKey)
+            return []
         }
         return applyIncrementalChunkUpdateLocked(
             dirtyChunks: globalBuiltChunks,
@@ -2608,9 +2618,10 @@ public final class RelayWatcher: @unchecked Sendable {
                 )
             }
         } else {
-            if Self.isFilterClosedReason(reason) {
+            if Self.isFilterClosedReason(reason), state.adaptiveChunkSize != nil {
                 // The grown chunks may be too large for this relay.
                 state.adaptiveChunkSize = nil
+                state.hasOutdatedChunkLayout = true
             }
             if state.consecutiveClosedCount >= 3 && hasRealTransport {
                 shouldForceReconnect = true
