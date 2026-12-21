@@ -2,7 +2,7 @@
 # Build context must be the repository root (so localPackages/BitSecp256k1 is available):
 #   fly deploy . --config push-gateway/fly.toml --dockerfile push-gateway/Dockerfile
 
-FROM swift:6.0-noble AS build
+FROM swift:6.0-noble@sha256:2534616661192dcd95b129fa6f6a2b776ec1b3f38e31ef758f20f5b986d4f222 AS build
 WORKDIR /src
 
 # Copy only the local secp256k1 package and push-gateway sources.
@@ -12,7 +12,7 @@ COPY push-gateway /src/push-gateway
 WORKDIR /src/push-gateway
 RUN swift build -c release
 
-FROM swift:6.0-noble-slim
+FROM swift:6.0-noble-slim@sha256:8ca4bbb0bf9aa0e97f1a3f9e5aa3cd62387479696300c7d652a2897535aab526
 WORKDIR /app
 
 RUN apt-get update \
