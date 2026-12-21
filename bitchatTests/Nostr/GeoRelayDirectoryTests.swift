@@ -148,14 +148,26 @@ final class GeoRelayDirectoryTests: XCTestCase {
         ))
     }
 
-    func test_bundledReviewedCSV_passesStrictProductionValidation() throws {
+    private func reviewedCSV() throws -> Data {
         let repositoryRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-        let data = try Data(
+        return try Data(
             contentsOf: repositoryRoot.appendingPathComponent("relays/online_relays_gps.csv")
         )
+    }
+
+    func test_builtAppContainsReviewedCSV() throws {
+        try XCTSkipUnless(Bundle.main.bundlePath.hasSuffix(".app"), "Needs the app as the test host")
+        let bundledURL = try XCTUnwrap(
+            Bundle.main.url(forResource: "online_relays_gps", withExtension: "csv")
+        )
+        XCTAssertEqual(try Data(contentsOf: bundledURL), try reviewedCSV())
+    }
+
+    func test_bundledReviewedCSV_passesStrictProductionValidation() throws {
+        let data = try reviewedCSV()
 
         let entries = try XCTUnwrap(GeoRelayDirectory.validatedEntries(
             from: data,
