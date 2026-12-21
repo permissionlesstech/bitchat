@@ -170,7 +170,7 @@ enum UnifiedNotices {
                 let key = BridgeKey(
                     geohash: post.geohash,
                     content: post.content,
-                    nickname: post.authorNickname.trimmedOrNilIfEmpty ?? "anon"
+                    nickname: normalizedNickname(post.authorNickname)
                 )
                 postTimestampsByKey[key, default: []].append(TimeInterval(post.createdAt) / 1000)
             }
@@ -179,7 +179,7 @@ enum UnifiedNotices {
                 let key = BridgeKey(
                     geohash: note.geohash,
                     content: note.content,
-                    nickname: note.nickname?.trimmedOrNilIfEmpty ?? "anon"
+                    nickname: normalizedNickname(note.nickname)
                 )
                 let noteTimestamp = note.createdAt.timeIntervalSince1970
                 let isBridged = postTimestampsByKey[key]?.contains {
@@ -194,5 +194,18 @@ enum UnifiedNotices {
             if $0.isUrgent != $1.isUrgent { return $0.isUrgent }
             return $0.createdAt > $1.createdAt
         }
+    }
+
+    /// Empty or whitespace-only nicknames collapse to `anon`. Already-trimmed
+    /// names skip the Foundation trim allocation that ran for every post and
+    /// note on each merge.
+    private static func normalizedNickname(_ raw: String?) -> String {
+        guard let raw, !raw.isEmpty else { return "anon" }
+        let utf8 = raw.utf8
+        if let first = utf8.first, let last = utf8.last,
+           first > 0x20, last > 0x20, first < 0x80, last < 0x80 {
+            return raw
+        }
+        return raw.trimmedOrNilIfEmpty ?? "anon"
     }
 }
