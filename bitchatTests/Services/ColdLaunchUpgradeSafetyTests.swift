@@ -9,6 +9,11 @@
 import BitFoundation
 import Foundation
 import XCTest
+#if os(iOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 @testable import bitchat
 
 @MainActor
@@ -265,6 +270,127 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
         XCTAssertTrue(saved)
         let reloaded = NostrPeerRouteStore(keychain: keychain, fileURL: url, persistenceEnabledProvider: { true })
         XCTAssertEqual(reloaded.noisePublicKey(forNostrPubkey: pubkey), noise)
+    }
+
+    func test_nostrPeerRouteStore_retriesFailedKeyScrubOnProtectedDataUnlock() async {
+        let keychain = MockKeychain()
+        let center = NotificationCenter()
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("peer_routes.sealed")
+        let keyName = "nostrPeerRoutesEncryptionKey"
+        let noise = Data(repeating: 0x11, count: 32)
+        let pubkey = String(repeating: "a", count: 64)
+        var savesHistory = true
+        let store = NostrPeerRouteStore(
+            keychain: keychain, notificationCenter: center, fileURL: url,
+            persistenceEnabledProvider: { savesHistory }
+        )
+        XCTAssertTrue(store.upsert(noisePublicKey: noise, nostrPubkey: pubkey, nickname: "alice"))
+        AppSupportFileStore.drainPendingWrites()
+        XCTAssertNotNil(keychain.getIdentityKey(forKey: keyName))
+
+        keychain.simulatedIdentityDeleteFailure = true
+        savesHistory = false
+        center.post(name: PrivacyModeSettings.didChangeNotification, object: nil)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertNotNil(keychain.getIdentityKey(forKey: keyName))
+
+        keychain.simulatedIdentityDeleteFailure = false
+        center.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
+        let deleted = await TestHelpers.waitUntil {
+            keychain.getIdentityKey(forKey: keyName) == nil
+        }
+        XCTAssertTrue(deleted)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertEqual(store.nostrPubkeyHex(forNoiseKey: noise), pubkey)
+    }
+
+    func test_nostrPeerRouteStore_retriesFailedKeyScrubOnAppActivation() async {
+        let keychain = MockKeychain()
+        let center = NotificationCenter()
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("peer_routes.sealed")
+        let keyName = "nostrPeerRoutesEncryptionKey"
+
+        let seed = NostrPeerRouteStore(keychain: keychain, fileURL: url, persistenceEnabledProvider: { true })
+        XCTAssertTrue(seed.upsert(
+            noisePublicKey: Data(repeating: 0x22, count: 32),
+            nostrPubkey: String(repeating: "b", count: 64),
+            nickname: "bob"
+        ))
+        AppSupportFileStore.drainPendingWrites()
+        XCTAssertNotNil(keychain.getIdentityKey(forKey: keyName))
+
+        keychain.simulatedIdentityDeleteFailure = true
+        let ramOnly = NostrPeerRouteStore(
+            keychain: keychain, notificationCenter: center, fileURL: url,
+            persistenceEnabledProvider: { false }
+        )
+        XCTAssertNotNil(keychain.getIdentityKey(forKey: keyName))
+
+        keychain.simulatedIdentityDeleteFailure = false
+        #if os(iOS)
+        let activeNotification = UIApplication.didBecomeActiveNotification
+        #elseif os(macOS)
+        let activeNotification = NSApplication.didBecomeActiveNotification
+        #endif
+        center.post(name: activeNotification, object: nil)
+        let deleted = await TestHelpers.waitUntil {
+            keychain.getIdentityKey(forKey: keyName) == nil
+        }
+        XCTAssertTrue(deleted)
+        XCTAssertTrue(ramOnly.routes.isEmpty)
+    }
+
+    func test_nostrPeerRouteStore_reEnablingPersistenceFlushesPendingKeyScrubOnUnlock() async throws {
+        let keychain = MockKeychain()
+        let center = NotificationCenter()
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("peer_routes.sealed")
+        let keyName = "nostrPeerRoutesEncryptionKey"
+        let noise = Data(repeating: 0x33, count: 32)
+        let pubkey = String(repeating: "c", count: 64)
+        var savesHistory = true
+        let store = NostrPeerRouteStore(
+            keychain: keychain, notificationCenter: center, fileURL: url,
+            persistenceEnabledProvider: { savesHistory }
+        )
+        XCTAssertTrue(store.upsert(noisePublicKey: noise, nostrPubkey: pubkey, nickname: "carol"))
+        AppSupportFileStore.drainPendingWrites()
+        let oldKey = try XCTUnwrap(keychain.getIdentityKey(forKey: keyName))
+
+        keychain.simulatedIdentityDeleteFailure = true
+        savesHistory = false
+        center.post(name: PrivacyModeSettings.didChangeNotification, object: nil)
+        savesHistory = true
+        center.post(name: PrivacyModeSettings.didChangeNotification, object: nil)
+        AppSupportFileStore.drainPendingWrites()
+        XCTAssertEqual(keychain.getIdentityKey(forKey: keyName), oldKey)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertTrue(store.hasCompleteRouteState)
+
+        keychain.simulatedIdentityDeleteFailure = false
+        center.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
+        let resealed = await TestHelpers.waitUntil {
+            AppSupportFileStore.drainPendingWrites()
+            return FileManager.default.fileExists(atPath: url.path)
+        }
+        XCTAssertTrue(resealed)
+        let newKey = try XCTUnwrap(keychain.getIdentityKey(forKey: keyName))
+        XCTAssertNotEqual(newKey, oldKey)
+
+        // A later unlock notification must not delete the newly created Everyday key.
+        center.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        XCTAssertEqual(keychain.getIdentityKey(forKey: keyName), newKey)
+
+        let reloaded = NostrPeerRouteStore(keychain: keychain, fileURL: url, persistenceEnabledProvider: { true })
+        XCTAssertEqual(reloaded.nostrPubkeyHex(forNoiseKey: noise), pubkey)
     }
 
     func test_groupOutboxStore_asyncLoadPreservesDiskEntriesAndBlocksWipeResurrection() async {
