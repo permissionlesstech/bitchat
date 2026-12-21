@@ -67,6 +67,28 @@ struct CashuWalletSheetView: View {
         .onChange(of: onSendTokenToActiveChat != nil) { _, _ in
             controller.invalidatePendingSend()
         }
+        .alert(
+            String(localized: "cashu.wallet.receive_title", defaultValue: "Claim Cashu Token", comment: "Section title for claiming a Cashu bearer token"),
+            isPresented: Binding(
+                get: { controller.pendingUntrustedMintClaim != nil },
+                set: { presented in
+                    if !presented {
+                        controller.cancelPendingUntrustedMintClaim()
+                    }
+                }
+            )
+        ) {
+            Button(String(localized: "cashu.wallet.claim_button", defaultValue: "Claim to Wallet", comment: "Button to claim a pasted Cashu token")) {
+                controller.confirmPendingUntrustedMintClaim(wallet: wallet)
+            }
+            Button(String(localized: "common.cancel", comment: "Cancel button"), role: .cancel) {
+                controller.cancelPendingUntrustedMintClaim()
+            }
+        } message: {
+            if let pending = controller.pendingUntrustedMintClaim {
+                Text(verbatim: CashuWalletStore.untrustedMintAlertMessage(for: pending.mintURLs))
+            }
+        }
         #if os(macOS)
         .frame(minWidth: 440, minHeight: 540)
         #endif
@@ -84,7 +106,7 @@ struct CashuWalletSheetView: View {
         let lockedIDs = wallet.pendingSwapInputIDs
         var totals: [String: Int] = [:]
         for entry in wallet.proofs where entry.status == .unspent && !lockedIDs.contains(entry.id) {
-            totals[entry.unit, default: 0] += entry.proof.amount
+            totals[entry.unit] = CashuWalletStore.saturatingAdd(totals[entry.unit, default: 0], entry.proof.amount)
         }
         return totals
     }
@@ -417,12 +439,18 @@ struct CashuWalletSheetView: View {
     /// Owns wallet sheet action state and fences in-flight sends against dismissal and re-entry.
     @MainActor
     final class ActionCoordinator: ObservableObject {
+        struct PendingUntrustedMintClaim: Equatable {
+            let rawToken: String
+            let mintURLs: [String]
+        }
+
         @Published var receiveTokenInput = ""
         @Published var sendAmountInput = ""
         @Published var sendMemoInput = ""
         @Published private(set) var generatedToken: String?
         @Published private(set) var statusBanner: String?
         @Published private(set) var errorBanner: String?
+        @Published private(set) var pendingUntrustedMintClaim: PendingUntrustedMintClaim?
         @Published private(set) var isBusy = false
         private(set) var isPresented = true
 
@@ -445,6 +473,7 @@ struct CashuWalletSheetView: View {
 
         func onDisappear() {
             isPresented = false
+            pendingUntrustedMintClaim = nil
             invalidatePendingSend()
         }
 
@@ -475,11 +504,33 @@ struct CashuWalletSheetView: View {
             guard isPresented, !isBusy else { return }
             let raw = receiveTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !raw.isEmpty else { return }
+            performClaimInputToken(raw: raw, wallet: wallet, allowUntrustedMint: false)
+        }
+
+        func confirmPendingUntrustedMintClaim(wallet: CashuWalletStore) {
+            guard isPresented, !isBusy, let pending = pendingUntrustedMintClaim else { return }
+            pendingUntrustedMintClaim = nil
+            performClaimInputToken(raw: pending.rawToken, wallet: wallet, allowUntrustedMint: true)
+        }
+
+        func cancelPendingUntrustedMintClaim() {
+            pendingUntrustedMintClaim = nil
+        }
+
+        private func performClaimInputToken(
+            raw: String,
+            wallet: CashuWalletStore,
+            allowUntrustedMint: Bool
+        ) {
             let actionID = beginAction(isSend: false)
             Task { @MainActor [weak self] in
                 defer { self?.finishAction(actionID) }
                 do {
-                    let outcome = try await wallet.claimToken(raw, attemptOnlineSwap: true)
+                    let outcome = try await wallet.claimToken(
+                        raw,
+                        attemptOnlineSwap: true,
+                        allowUntrustedMint: allowUntrustedMint
+                    )
                     guard let self, self.isPresented, self.activeActionID == actionID else { return }
                     self.receiveTokenInput = ""
                     switch outcome {
@@ -500,6 +551,13 @@ struct CashuWalletSheetView: View {
                     case .alreadyClaimed:
                         self.statusBanner = String(localized: "cashu.chip.claimed", defaultValue: "Claimed in pocket wallet", comment: "Status shown on a Cashu payment chip after claiming into the built-in wallet")
                     }
+                } catch CashuWalletError.untrustedMint(let mintURL) {
+                    guard let self, self.isPresented, self.activeActionID == actionID else { return }
+                    let untrusted = wallet.untrustedMintURLs(in: raw)
+                    self.pendingUntrustedMintClaim = PendingUntrustedMintClaim(
+                        rawToken: raw,
+                        mintURLs: untrusted.isEmpty ? [mintURL] : untrusted
+                    )
                 } catch {
                     guard let self, self.isPresented, self.activeActionID == actionID else { return }
                     self.errorBanner = error.localizedDescription

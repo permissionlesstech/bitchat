@@ -253,6 +253,7 @@ enum PrivacyModeSettings {
         networkActivation: NetworkActivationService? = nil,
         notificationService: NotificationService = .shared,
         systemPTT: SystemPTTChannelManager? = nil,
+        cashuWallet: CashuWalletStore? = nil,
         onClearPersistedHistory: (() -> Void)? = nil
     ) {
         let activation = networkActivation ?? .shared
@@ -275,6 +276,7 @@ enum PrivacyModeSettings {
                 Task { await PushWakeupService.shared.dispatchPresignedStealthUnregister(stealthRevocation) }
             }
             PublicChatModel.clearPersistedLastViewedMeshTimestamp(in: defaults)
+            (cashuWallet ?? .shared).scrubPersistedTransactionMetadataForStealth()
             onClearPersistedHistory?()
         }
     }
