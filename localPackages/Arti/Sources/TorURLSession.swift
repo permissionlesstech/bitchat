@@ -168,13 +168,15 @@ public final class TorURLSession: @unchecked Sendable {
     public static let shared = TorURLSession()
 
     private let socksHost: String
-    private let socksPort: UInt16
+    private var socksPort: UInt16
+    private var socksAuthSecret: String?
     private let maxCachedGeoSessions: Int
 
     public convenience init() {
         self.init(
             socksHost: TorProxyDefaults.host,
             socksPort: TorProxyDefaults.port,
+            socksAuthSecret: nil,
             maxCachedGeoSessions: Self.defaultMaxCachedGeoSessions
         )
     }
@@ -182,10 +184,12 @@ public final class TorURLSession: @unchecked Sendable {
     public init(
         socksHost: String,
         socksPort: Int,
+        socksAuthSecret: String? = nil,
         maxCachedGeoSessions: Int = TorURLSession.defaultMaxCachedGeoSessions
     ) {
         self.socksHost = socksHost
         self.socksPort = UInt16(clamping: socksPort)
+        self.socksAuthSecret = (socksAuthSecret?.isEmpty == false) ? socksAuthSecret : nil
         self.maxCachedGeoSessions = max(1, maxCachedGeoSessions)
     }
 
@@ -226,8 +230,48 @@ public final class TorURLSession: @unchecked Sendable {
         return useTorProxy
     }
 
-    /// Current SOCKS5 RFC 1929 password for `context`, combining the session
-    /// epoch nonce with any per-context circuit rotation generation.
+    /// Current loopback SOCKS5 port configured for Tor-routed sessions.
+    public var currentSocksPort: UInt16 {
+        lock.lock()
+        defer { lock.unlock() }
+        return socksPort
+    }
+
+    /// Whether a per-run SOCKS5 authentication secret is configured.
+    public var hasSocksAuthSecret: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return socksAuthSecret != nil
+    }
+
+    /// Updates the live Arti loopback SOCKS5 port and per-run authentication
+    /// secret. When either changes, invalidates cached Tor sessions and rotates
+    /// the isolation epoch so subsequent connections target the live endpoint.
+    public func configureProxy(port: UInt16, authSecret: String?) {
+        let normalizedSecret = (authSecret?.isEmpty == false) ? authSecret : nil
+        var oldTorSessions: [URLSession] = []
+        lock.lock()
+        let changed = (socksPort != port) || (socksAuthSecret != normalizedSecret)
+        if changed {
+            socksPort = port
+            socksAuthSecret = normalizedSecret
+            oldTorSessions = Array(torSessions.values) + Array(geoTorSessions.values)
+            torSessions.removeAll()
+            geoTorSessions.removeAll()
+            geoLRUOrder.removeAll()
+            contextCircuitGenerations.removeAll()
+            isolationEpochNonce = UUID().uuidString
+        }
+        lock.unlock()
+
+        for oldTor in oldTorSessions {
+            oldTor.invalidateAndCancel()
+        }
+    }
+
+    /// Current SOCKS5 RFC 1929 password for `context`, combining the optional
+    /// per-run authentication secret, session epoch nonce, and any per-context
+    /// circuit rotation generation.
     public func currentPassword(for context: IsolationContext) -> String {
         lock.lock()
         defer { lock.unlock() }
@@ -235,10 +279,16 @@ public final class TorURLSession: @unchecked Sendable {
     }
 
     private func socksPasswordLocked(for context: IsolationContext) -> String {
+        let isolationToken: String
         if let gen = contextCircuitGenerations[context], gen > 0 {
-            return "\(isolationEpochNonce)-\(gen)"
+            isolationToken = "\(isolationEpochNonce)-\(gen)"
+        } else {
+            isolationToken = isolationEpochNonce
         }
-        return isolationEpochNonce
+        if let secret = socksAuthSecret, !secret.isEmpty {
+            return "\(secret):\(isolationToken)"
+        }
+        return isolationToken
     }
 
     /// Number of dynamic `.nostrGeo` Tor sessions currently cached.

@@ -603,6 +603,191 @@ struct TorURLSessionTests {
         manager.shutdownCompletely()
     }
 
+    @Test func configureProxyUpdatesPortAndAuthSecretAndTransmitsPrefixedPassword() async throws {
+        let (socksListener, socksBox) = try startHeaderProbeListener(socks5: true)
+        defer { socksListener.cancel() }
+
+        let listenerReady = await waitUntilHeaderProbe { socksBox.currentPort() != nil }
+        try #require(listenerReady)
+        let boundPort = try #require(socksBox.currentPort())
+
+        let manager = TorURLSession(socksHost: "127.0.0.1", socksPort: 39050)
+        defer { manager.rebuild() }
+        manager.setProxyMode(useTor: true)
+        #expect(manager.currentSocksPort == 39050)
+        #expect(!manager.hasSocksAuthSecret)
+
+        let sessionBefore = manager.session(for: .nostrDM)
+        let secret = "0123456789abcdef0123456789abcdef"
+        manager.configureProxy(port: boundPort, authSecret: secret)
+
+        #expect(manager.currentSocksPort == boundPort)
+        #expect(manager.hasSocksAuthSecret)
+        let sessionAfter = manager.session(for: .nostrDM)
+        #expect(sessionAfter !== sessionBefore)
+
+        // Calling configureProxy with unchanged port & secret is an idempotent no-op.
+        manager.configureProxy(port: boundPort, authSecret: secret)
+        #expect(manager.session(for: .nostrDM) === sessionAfter)
+
+        let expectedEpoch1 = manager.currentEpochNonce
+        #expect(manager.currentPassword(for: .nostrDM) == "\(secret):\(expectedEpoch1)")
+
+        let url = try #require(URL(string: "http://example.invalid/auth-probe"))
+        let task1 = manager.session(for: .nostrDM).dataTask(with: URLRequest(url: url))
+        task1.resume()
+        let firstCaptured = await waitUntilHeaderProbe { socksBox.snapshotCredentials().count >= 1 }
+        task1.cancel()
+        try #require(firstCaptured)
+
+        // Per-context rotation keeps `<secret>:` prefix while advancing the suffix.
+        manager.rotateSession(for: .nostrDM)
+        let expectedRotated = manager.currentPassword(for: .nostrDM)
+        #expect(expectedRotated == "\(secret):\(expectedEpoch1)-1")
+
+        let task2 = manager.session(for: .nostrDM).dataTask(with: URLRequest(url: url))
+        task2.resume()
+        let secondCaptured = await waitUntilHeaderProbe { socksBox.snapshotCredentials().count >= 2 }
+        task2.cancel()
+        try #require(secondCaptured)
+
+        // Full rebuild preserves live bound port and auth secret while rotating the epoch.
+        manager.rebuild()
+        #expect(manager.currentSocksPort == boundPort)
+        #expect(manager.hasSocksAuthSecret)
+        let expectedEpoch2 = manager.currentEpochNonce
+        #expect(expectedEpoch2 != expectedEpoch1)
+        #expect(manager.currentPassword(for: .nostrDM) == "\(secret):\(expectedEpoch2)")
+
+        let creds = socksBox.snapshotCredentials()
+        #expect(creds.count >= 2)
+        #expect(creds[0].username == "nostr-dm")
+        #expect(creds[0].password == "\(secret):\(expectedEpoch1)")
+        #expect(creds[1].username == "nostr-dm")
+        #expect(creds[1].password == expectedRotated)
+    }
+
+    @Test @MainActor
+    func torManagerWiresEphemeralBoundPortAndPerRunAuthSecretToTorURLSession() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("arti-auth-ephemeral-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        final class AuthRuntimeState: @unchecked Sendable {
+            private let lock = NSLock()
+            var running = false
+            var progress: Int32 = 0
+            var boundPort: Int32 = 0
+            var startRequests: [(port: UInt16, secret: String)] = []
+            var probedPorts: [Int] = []
+
+            func startAuth(port: UInt16, secret: String) -> Int32 {
+                lock.withLock {
+                    startRequests.append((port, secret))
+                    running = true
+                    progress = 50
+                    boundPort = 0
+                    return 0
+                }
+            }
+
+            func stop() -> Int32 {
+                lock.withLock {
+                    running = false
+                    progress = 0
+                    boundPort = 0
+                    return 0
+                }
+            }
+
+            func finishBind(port: UInt16) {
+                lock.withLock {
+                    boundPort = Int32(port)
+                    progress = 100
+                }
+            }
+
+            func recordProbe(port: Int) -> Bool {
+                lock.withLock {
+                    probedPorts.append(port)
+                    return boundPort > 0 && port == Int(boundPort)
+                }
+            }
+
+            func snapshot() -> (running: Bool, progress: Int32, boundPort: Int32, starts: [(port: UInt16, secret: String)], probes: [Int]) {
+                lock.withLock {
+                    (running: running, progress: progress, boundPort: boundPort, starts: startRequests, probes: probedPorts)
+                }
+            }
+        }
+
+        let state = AuthRuntimeState()
+        let torSession = TorURLSession(socksHost: "127.0.0.1", socksPort: 39050)
+        defer { torSession.rebuild() }
+
+        let runtime = ArtiRuntime(
+            start: { _, _ in -99 },
+            stop: { state.stop() },
+            isRunning: { state.snapshot().running ? 1 : 0 },
+            bootstrapProgress: { state.snapshot().progress },
+            bootstrapSummary: { state.snapshot().progress >= 100 ? "Ready" : "Bootstrapping" },
+            probeSocks: { port in state.recordProbe(port: port) },
+            dataDirectoryURL: { tempDir },
+            bootstrapTimeout: 2.0,
+            socksProbeTimeout: 2.0,
+            pollIntervalNanoseconds: 10_000_000,
+            stopPollIntervalNanoseconds: 5_000_000,
+            rebuildURLSession: { torSession.rebuild() },
+            startAuthenticated: { _, port, secret in state.startAuth(port: port, secret: secret) },
+            boundPort: { state.snapshot().boundPort },
+            requestedSocksPort: 0,
+            configureURLSession: { port, secret in
+                torSession.configureProxy(port: port, authSecret: secret)
+            }
+        )
+
+        let manager = TorManager(runtime: runtime, notificationCenter: NotificationCenter())
+        manager.setAutoStartAllowed(true)
+        manager.setAppForeground(true)
+        manager.startIfNeeded()
+
+        // Wait for startAuthenticated to run while boundPort is still 0.
+        try #require(await waitUntilMainActor { state.snapshot().starts.count == 1 })
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        #expect(!manager.isReady)
+        #expect(!state.snapshot().probes.contains(0))
+
+        // Simulate Arti finishing bootstrap and binding ephemeral port 54321.
+        state.finishBind(port: 54321)
+        try #require(await waitUntilMainActor { manager.isReady })
+
+        let firstStart = try #require(state.snapshot().starts.first)
+        #expect(firstStart.port == 0)
+        #expect(firstStart.secret.count == 32)
+        #expect(firstStart.secret.allSatisfy { $0.isHexDigit })
+        #expect(manager.currentSocksPort == 54321)
+        #expect(manager.socksAuthSecret == firstStart.secret)
+        #expect(torSession.currentSocksPort == 54321)
+        #expect(torSession.currentPassword(for: .nostrDM).hasPrefix("\(firstStart.secret):"))
+
+        // Restart must generate a fresh auth secret and pick up the newly bound ephemeral port.
+        manager.ensureRunningOnForeground(forceRestart: true)
+        try #require(await waitUntilMainActor { state.snapshot().starts.count == 2 })
+        state.finishBind(port: 54322)
+        try #require(await waitUntilMainActor { manager.isReady && manager.currentSocksPort == 54322 })
+
+        let secondStart = try #require(state.snapshot().starts.last)
+        #expect(secondStart.port == 0)
+        #expect(secondStart.secret.count == 32)
+        #expect(secondStart.secret != firstStart.secret)
+        #expect(manager.socksAuthSecret == secondStart.secret)
+        #expect(torSession.currentSocksPort == 54322)
+        #expect(torSession.currentPassword(for: .nostrDM).hasPrefix("\(secondStart.secret):"))
+
+        manager.shutdownCompletely()
+    }
+
 }
 
 @MainActor
@@ -619,9 +804,15 @@ private func waitUntilMainActor(
 }
 
 private final class HeaderProbeCaptureBox: @unchecked Sendable {
+    struct Credential: Equatable, Sendable {
+        let username: String
+        let password: String
+    }
+
     private let lock = NSLock()
     private var port: UInt16?
     private var requests: [String] = []
+    private var credentials: [Credential] = []
 
     func setPort(_ port: UInt16) {
         lock.lock()
@@ -645,6 +836,18 @@ private final class HeaderProbeCaptureBox: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return requests
+    }
+
+    func appendCredential(username: String, password: String) {
+        lock.lock()
+        credentials.append(Credential(username: username, password: password))
+        lock.unlock()
+    }
+
+    func snapshotCredentials() -> [Credential] {
+        lock.lock()
+        defer { lock.unlock() }
+        return credentials
     }
 }
 
@@ -763,6 +966,11 @@ private func handleProbeSOCKS5Connection(conn: NWConnection, box: HeaderProbeCap
                                 conn.cancel()
                                 return
                             }
+                            let unameData = authFull.subdata(in: 2..<(2 + ulen))
+                            let passData = authFull.subdata(in: (3 + ulen)..<(3 + ulen + plen))
+                            let username = String(data: unameData, encoding: .utf8) ?? ""
+                            let password = String(data: passData, encoding: .utf8) ?? ""
+                            box.appendCredential(username: username, password: password)
                             let afterAuth = Data(authFull.dropFirst(totalAuth))
                             conn.send(content: Data([0x01, 0x00]), completion: .contentProcessed { authSendErr in
                                 guard authSendErr == nil else {
