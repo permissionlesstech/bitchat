@@ -79,6 +79,7 @@ struct AppInfoView: View {
     @State private var hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
     @State private var spamFilterEnabled = SpamFilterSettings.isEnabled
     @State private var customRelays = NostrRelaySettings.customRelays()
+    @State private var publishesCustomRelays = NostrRelaySettings.shouldPublishCustomRelaysInDMList()
     @State private var relayInput = ""
     @State private var relayError: String?
     /// Sticky across opens: first-ever open lands on Info (the gentler
@@ -1517,6 +1518,22 @@ struct AppInfoView: View {
                     .foregroundColor(palette.alertRed)
                     .fixedSize(horizontal: false, vertical: true)
             }
+
+            // Stays visible while on, so a relay added later is not published unnoticed.
+            if !customRelays.isEmpty || publishesCustomRelays {
+                Divider().opacity(0.35)
+
+                settingToggle(
+                    title: Text(verbatim: Strings.Settings.relaysPublishTitle),
+                    subtitle: Text(verbatim: Strings.Settings.relaysPublishSubtitle),
+                    isOn: Binding(
+                        get: { publishesCustomRelays && privacyMode == .everyday },
+                        set: { NostrRelaySettings.setPublishCustomRelaysInDMList($0) }
+                    )
+                )
+                .disabled(privacyMode == .stealth)
+                .accessibilityIdentifier("bitchat.settings.publish_custom_relays")
+            }
         }
         // The store can change from outside this view — a panic wipe clears it —
         // so follow it rather than trusting the value read at creation.
@@ -1539,6 +1556,7 @@ struct AppInfoView: View {
 
     private func reloadCustomRelays() {
         customRelays = NostrRelaySettings.customRelays()
+        publishesCustomRelays = NostrRelaySettings.shouldPublishCustomRelaysInDMList()
     }
 
     private var torToggleBinding: Binding<Bool> {
