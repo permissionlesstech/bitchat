@@ -120,14 +120,12 @@ public struct BinaryProtocol {
         case incomplete
         case invalid
         case length(Int)
-        /// The header is whole and gives the frame's length, but the frame can
-        /// never decode: its compressed payload is too short to hold the
-        /// original-size field. A stream reader can skip exactly this frame.
-        case undecodable(Int)
     }
 
     /// Inspects a wire-format buffer prefix and computes the expected total
     /// unpadded frame length without decoding or decompressing the payload.
+    /// A length does not mean the frame decodes: `decode` rejects a bad payload,
+    /// and a stream reader can still step over exactly that frame.
     public static func expectedFrameLength(for data: Data) -> FrameLengthCheck {
         guard data.count >= v1HeaderSize + senderIDSize else {
             return .incomplete
@@ -145,7 +143,6 @@ public struct BinaryProtocol {
         let flags = data[start + Offsets.flags]
         let hasRecipient = (flags & Flags.hasRecipient) != 0
         let hasSignature = (flags & Flags.hasSignature) != 0
-        let isCompressed = (flags & Flags.isCompressed) != 0
         let hasRoute = (version >= 2) && (flags & Flags.hasRoute) != 0
 
         let lenStart = start + Offsets.flags + 1
@@ -162,8 +159,6 @@ public struct BinaryProtocol {
             payloadLength = Int(b0 | b1)
         }
 
-        let isUndecodable = isCompressed && payloadLength < lengthFieldSize(for: version)
-
         var required = framePrefix + (hasRecipient ? recipientIDSize : 0)
         if hasRoute {
             guard data.count > required else { return .incomplete }
@@ -174,7 +169,7 @@ public struct BinaryProtocol {
         guard !payloadOverflow else { return .invalid }
         let (total, sigOverflow) = withPayload.addingReportingOverflow(hasSignature ? signatureSize : 0)
         guard !sigOverflow, total > 0 else { return .invalid }
-        return isUndecodable ? .undecodable(total) : .length(total)
+        return .length(total)
     }
 
     private static func lengthFieldSize(for version: UInt8) -> Int {

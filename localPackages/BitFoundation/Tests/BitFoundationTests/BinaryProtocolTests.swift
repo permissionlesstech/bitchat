@@ -750,7 +750,7 @@ struct BinaryProtocolTests {
     // MARK: - Frame Length Pre-check
 
     @Test(arguments: [UInt8(1), UInt8(2)])
-    func compressedPayloadTooShortForItsSizeFieldIsUndecodableWithItsLength(version: UInt8) throws {
+    func compressedPayloadTooShortForItsSizeFieldStillReportsItsLength(version: UInt8) throws {
         var packet = BitchatPacket(
             type: 0x02,
             senderID: Data(repeating: 0x11, count: BinaryProtocol.senderIDSize),
@@ -771,12 +771,12 @@ struct BinaryProtocolTests {
         // 4-byte (v2) original-size field. The header still gives the length.
         frame[frame.startIndex + BinaryProtocol.Offsets.flags] |= BinaryProtocol.Flags.isCompressed
         #expect(BinaryProtocol.decode(frame) == nil)
-        #expect(BinaryProtocol.expectedFrameLength(for: frame) == .undecodable(frame.count))
+        #expect(BinaryProtocol.expectedFrameLength(for: frame) == .length(frame.count))
 
         // The length is reported as soon as the header is whole, before the rest arrives.
         let headerEnd = try #require(BinaryProtocol.headerSize(for: version)) + BinaryProtocol.senderIDSize
             + BinaryProtocol.recipientIDSize + (version == 2 ? 1 + 2 * 8 : 0)
-        #expect(BinaryProtocol.expectedFrameLength(for: frame.prefix(headerEnd)) == .undecodable(frame.count))
+        #expect(BinaryProtocol.expectedFrameLength(for: frame.prefix(headerEnd)) == .length(frame.count))
         if version == 2 {
             // The route count byte is still needed to know the length.
             #expect(BinaryProtocol.expectedFrameLength(for: frame.prefix(headerEnd - 17)) == .incomplete)

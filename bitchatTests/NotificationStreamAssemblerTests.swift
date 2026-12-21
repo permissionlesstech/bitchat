@@ -182,6 +182,7 @@ struct NotificationStreamAssemblerTests {
     }
 
     // MARK: - Undecodable frames (#2659)
+    // The assembler cuts these like any other frame, and `decode` rejects them.
 
     /// A v1 public message whose header is whole but whose compressed payload
     /// (1 byte) is shorter than its 2-byte original-size field, so it can
@@ -204,12 +205,12 @@ struct NotificationStreamAssemblerTests {
 
         var assembler = NotificationStreamAssembler()
         let result = assembler.append(bad + good)
-        #expect(result.frames == [good])
+        #expect(result.frames == [bad, good])
         #expect(result.droppedPrefixes.isEmpty)
         #expect(!result.reset)
     }
 
-    @Test func undecodableFrameIsSkippedWhereverTheStreamIsSplit() throws {
+    @Test func undecodableFrameIsCutOutWhereverTheStreamIsSplit() throws {
         let bad = undecodableV1Frame()
         let good = try #require(makePacket().toBinaryData(padding: false))
         let stream = bad + good
@@ -218,7 +219,7 @@ struct NotificationStreamAssemblerTests {
             var assembler = NotificationStreamAssembler()
             let first = assembler.append(stream.prefix(split))
             let second = assembler.append(stream.suffix(from: split))
-            #expect(first.frames + second.frames == [good], "split at \(split)")
+            #expect(first.frames + second.frames == [bad, good], "split at \(split)")
             #expect(!first.reset && !second.reset, "split at \(split)")
         }
     }
@@ -245,7 +246,7 @@ struct NotificationStreamAssemblerTests {
         }
     }
 
-    @Test func undecodableV2FrameWithRecipientRouteAndSignatureIsSkipped() throws {
+    @Test func undecodableV2FrameWithRecipientRouteAndSignatureIsCutOut() throws {
         // A real v2 frame with a 1-byte payload, then flagged as compressed:
         // too short for the 4-byte original-size field, same length as before.
         var packet = BitchatPacket(
@@ -267,9 +268,10 @@ struct NotificationStreamAssemblerTests {
 
         var assembler = NotificationStreamAssembler()
         let result = assembler.append(bad + good)
-        #expect(result.frames.count == 1)
+        #expect(result.frames.count == 2)
+        #expect(result.frames.first == bad)
         #expect(!result.reset)
-        let decoded = try #require(result.frames.first.flatMap { BinaryProtocol.decode($0) })
+        let decoded = try #require(result.frames.last.flatMap { BinaryProtocol.decode($0) })
         #expect(decoded.timestamp == 0x333)
     }
 }
