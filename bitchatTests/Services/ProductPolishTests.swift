@@ -1207,8 +1207,11 @@ struct ProductPolishTests {
             )
         )
 
-        #expect(invite.sharePayloadText.contains("https://bitchat.free/invite?"))
+        #expect(invite.sharePayloadText.contains("https://bitchat.free/invite#"))
+        #expect(!invite.sharePayloadText.contains("https://bitchat.free/invite?"))
         let universal = try #require(invite.universalURL)
+        #expect(universal.query == nil)
+        #expect(universal.fragment != nil)
         #expect(FriendInvite.parse(url: universal) == invite)
 
         let wwwString = universal.absoluteString.replacingOccurrences(
