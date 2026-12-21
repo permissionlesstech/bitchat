@@ -123,6 +123,25 @@ final class KeychainTransientReadSafetyTests: XCTestCase {
         XCTAssertNil(
             KeychainManager.pushKeychainAccessGroup(primaryService: "chat.bitchat", appIdentifierPrefix: "")
         )
+        XCTAssertEqual(
+            KeychainManager.shareKeychainAccessGroup(primaryService: "chat.bitchat", appIdentifierPrefix: "TEAM123456."),
+            "TEAM123456.chat.bitchat.share"
+        )
+        XCTAssertEqual(
+            KeychainManager.shareKeychainAccessGroup(
+                primaryService: "chat.bitchat",
+                appIdentifierPrefix: nil,
+                developmentTeamID: "TEAM123456",
+                shareKeychainGroup: "chat.bitchat.customShare"
+            ),
+            "TEAM123456.chat.bitchat.customShare"
+        )
+        XCTAssertNil(
+            KeychainManager.shareKeychainAccessGroup(primaryService: "chat.bitchat", appIdentifierPrefix: "$(AppIdentifierPrefix)")
+        )
+        XCTAssertNil(
+            KeychainManager.shareKeychainAccessGroup(primaryService: "chat.bitchat", appIdentifierPrefix: "")
+        )
         #if os(iOS)
         XCTAssertEqual(
             PushNotificationExtensionBridge.resolvedKeychainAccessGroup(
@@ -226,5 +245,39 @@ final class KeychainTransientReadSafetyTests: XCTestCase {
         #else
         XCTAssertNil(AppSupportFileStore.sharedRoot(forApplicationSupport: shared))
         #endif
+    }
+
+    func test_keychainManager_deleteApplicationOwnedAccessGroups_clearsShareAccessGroupFallback() {
+        var deletedGroups: [String] = []
+        let succeeded = KeychainManager.deleteApplicationOwnedAccessGroups(
+            appGroup: "group.chat.bitchat",
+            pushAccessGroup: "TEAM123456.chat.bitchat.push",
+            shareAccessGroup: "TEAM123456.chat.bitchat.share"
+        ) { group in
+            deletedGroups.append(group)
+            return group == "group.chat.bitchat" ? -34018 : errSecSuccess
+        }
+        XCTAssertTrue(succeeded)
+        XCTAssertEqual(
+            deletedGroups,
+            ["group.chat.bitchat", "TEAM123456.chat.bitchat.push", "TEAM123456.chat.bitchat.share"]
+        )
+
+        // A failure on pushAccessGroup must still attempt shareAccessGroup deletion,
+        // and a failure on shareAccessGroup must mark cleanup incomplete.
+        var shareFailureAttempted: [String] = []
+        let failedShare = KeychainManager.deleteApplicationOwnedAccessGroups(
+            appGroup: "group.chat.bitchat",
+            pushAccessGroup: "TEAM123456.chat.bitchat.push",
+            shareAccessGroup: "TEAM123456.chat.bitchat.share"
+        ) { group in
+            shareFailureAttempted.append(group)
+            return group == "TEAM123456.chat.bitchat.share" ? errSecInteractionNotAllowed : errSecItemNotFound
+        }
+        XCTAssertFalse(failedShare)
+        XCTAssertEqual(
+            shareFailureAttempted,
+            ["group.chat.bitchat", "TEAM123456.chat.bitchat.push", "TEAM123456.chat.bitchat.share"]
+        )
     }
 }
