@@ -190,6 +190,10 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     var currentColorScheme: ColorScheme = .light
     var currentTheme: AppTheme = .matrix
     @Published private(set) var panicRecoveryBlocked = false
+    /// Blocked only because the recovery marker could not be read, not because
+    /// a wipe is known to be incomplete. `AppRuntime` rechecks on activation.
+    private(set) var panicRecoveryIndeterminate = false
+    private(set) var hasCompletedRuntimeStartup = false
     var networkActivationAllowed: Bool { !panicRecoveryBlocked }
     @Published private var canonicalNicknameStorage: String = ""
     var nicknamePublisher: Published<String>.Publisher { $canonicalNicknameStorage }
@@ -726,7 +730,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     }
 
     @MainActor
-    func setPanicRecoveryBlocked(_ blocked: Bool) {
+    func setPanicRecoveryBlocked(_ blocked: Bool, indeterminate: Bool = false) {
+        panicRecoveryIndeterminate = blocked && indeterminate
         panicRecoveryBlocked = blocked
     }
 
@@ -1406,7 +1411,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             )
             _ = panicClearAllData(restartServices: false)
         case .indeterminate:
-            setPanicRecoveryBlocked(true)
+            setPanicRecoveryBlocked(true, indeterminate: true)
         case .clear:
             break
         }
@@ -1416,10 +1421,17 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         _ = transportEventCoordinator
         _ = peerListCoordinator
 
-        if networkActivationAllowed {
-            restorePersistedPrivateHistoryIfEnabled()
-            ChatViewModelBootstrapper(viewModel: self).configure()
-        }
+        completeRuntimeStartupIfNeeded()
+    }
+
+    /// Restores history and starts the services, once. Panic recovery can block
+    /// this at launch; `retryPanicRecoveryCheck` then runs it later.
+    @MainActor
+    func completeRuntimeStartupIfNeeded() {
+        guard networkActivationAllowed, !hasCompletedRuntimeStartup else { return }
+        hasCompletedRuntimeStartup = true
+        restorePersistedPrivateHistoryIfEnabled()
+        ChatViewModelBootstrapper(viewModel: self).configure()
     }
 
     /// Tracks whether the app is currently active in the foreground so an open

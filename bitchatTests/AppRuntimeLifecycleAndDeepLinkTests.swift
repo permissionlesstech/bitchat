@@ -84,6 +84,58 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         return deps
     }
 
+    @Test("An unreadable recovery marker at launch is checked again on activation, and startup then runs once")
+    func activationRetriesIndeterminatePanicRecovery() throws {
+        enum StorageError: Error { case unavailable }
+        let isReadable = Box(false)
+        let wipes = Box(0)
+        let networkStarts = Box(0)
+        var deps = makeDeps(locationManager: makeLocationManager())
+        deps.startNetworkActivation = { networkStarts.withLock { $0 += 1 } }
+        deps.isApplicationBackgrounded = { false }
+        deps.panicRecoveryOperations = {
+            PanicRecoveryOperations(
+                isPending: {
+                    guard isReadable.withLock({ $0 }) else { throw StorageError.unavailable }
+                    return false
+                },
+                begin: {
+                    wipes.withLock { $0 += 1 }
+                    return PanicRecoveryIntent(fileMarkerEstablished: true, externalMarkerEstablished: true)
+                },
+                wipeMedia: { _ in },
+                complete: {}
+            )
+        }
+        let transport = MockTransport()
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps,
+            transport: transport
+        )
+        runtime.start()
+
+        // Still unreadable: coming back to the foreground must not start the mesh.
+        runtime.chatViewModel.setAppActive(false)
+        runtime.handleDidBecomeActiveNotification()
+        #expect(!runtime.chatViewModel.networkActivationAllowed)
+        #expect(transport.startServicesCallCount == 0)
+        #expect(networkStarts.withLock { $0 } == 0)
+
+        isReadable.withLock { $0 = true }
+        runtime.handleDidBecomeActiveNotification()
+        #expect(runtime.chatViewModel.networkActivationAllowed)
+        #expect(runtime.chatViewModel.hasCompletedRuntimeStartup)
+        #expect(transport.startServicesCallCount == 1)
+        #expect(networkStarts.withLock { $0 } == 1)
+
+        runtime.handleDidBecomeActiveNotification()
+        #expect(transport.startServicesCallCount == 1)
+        #expect(networkStarts.withLock { $0 } == 1)
+        #expect(wipes.withLock { $0 } == 0)
+    }
+
     @Test("handleOpenURL teleports valid geohash links, ignores invalid ones, and holds signed crew invite links for Add")
     func handleOpenURLGeohashAndCrewInvite() async throws {
         let locationManager = makeLocationManager()

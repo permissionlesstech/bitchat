@@ -103,7 +103,7 @@ final class AppRuntime {
                 readReceiptsDefaults: userDefaults,
                 nostrTransport: nostrTransport,
                 nostrActivationAllowed: dependencies.activationAllowed,
-                panicRecoveryOperations: .ephemeral(),
+                panicRecoveryOperations: dependencies.panicRecoveryOperations(),
                 panicNetworkLifecycle: .noop
             )
         } else {
@@ -451,7 +451,17 @@ final class AppRuntime {
         routes.presentationOptions(forNotificationIdentifier: identifier, payload: payload)
     }
 
+    /// An unreadable recovery marker at launch suspends every service. Check it
+    /// again on activation, so the user does not have to quit the app.
+    private func retryIndeterminatePanicRecovery() {
+        guard chatViewModel.panicRecoveryIndeterminate,
+              chatViewModel.retryPanicRecoveryCheck() else { return }
+        dependencies.prefetchGeoRelays()
+        start()
+    }
+
     func handleDidBecomeActiveNotification() {
+        retryIndeterminatePanicRecovery()
         if !dependencies.isApplicationBackgrounded() && (didEnterBackground || !chatViewModel.isAppActive) {
             restoreForegroundFromBackground(includeActiveNotifications: false)
         }
@@ -714,8 +724,11 @@ final class AppRuntime {
         // internet activation gate: returning from background while offline
         // must never trap `TorManager.isAppForeground == false` or leave
         // offline BLE mesh stopped.
+        // Panic recovery is different: it suspends the mesh as well.
         dependencies.setTorAppForeground(true)
-        chatViewModel.meshService.startServices()
+        if chatViewModel.networkActivationAllowed {
+            chatViewModel.meshService.startServices()
+        }
         let wasInBackground = didEnterBackground
         didEnterBackground = false
         guard chatViewModel.networkActivationAllowed else { return }
@@ -822,6 +835,7 @@ final class AppRuntime {
             didEnterBackground = true
 
         case .active:
+            retryIndeterminatePanicRecovery()
             restoreForegroundFromBackground(includeActiveNotifications: true)
 
         case .inactive:
