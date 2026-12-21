@@ -414,7 +414,7 @@ extension ChatViewModel: ChatPrivateConversationContext {
 
     func boundAccountNostrThreads(forNoiseKey noiseKey: Data) -> [PeerID] {
         var candidatePubkeys: [String] = []
-        if let rawFavoritePubkey = FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey)?.peerNostrPublicKey,
+        if let rawFavoritePubkey = favoritesService.getFavoriteStatus(for: noiseKey)?.peerNostrPublicKey,
            let favHex = FavoritesPersistenceService.nostrPubkeyHex(from: rawFavoritePubkey) {
             candidatePubkeys.append(favHex)
         }
@@ -492,7 +492,7 @@ extension ChatViewModel: ChatPrivateConversationContext {
     }
 
     func favoriteRelationship(forNoiseKey noiseKey: Data) -> FavoritesPersistenceService.FavoriteRelationship? {
-        FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey)
+        favoritesService.getFavoriteStatus(for: noiseKey)
     }
 
     // `favoriteRelationship(forPeerID:)` is shared with
@@ -500,7 +500,7 @@ extension ChatViewModel: ChatPrivateConversationContext {
     // `ChatPeerIdentityCoordinator.swift`.
 
     func updatePeerFavoritedUs(noiseKey: Data, favorited: Bool, nickname: String, nostrPublicKey: String?) {
-        FavoritesPersistenceService.shared.updatePeerFavoritedUs(
+        favoritesService.updatePeerFavoritedUs(
             peerNoisePublicKey: noiseKey,
             favorited: favorited,
             peerNickname: nickname,
@@ -546,7 +546,7 @@ extension ChatViewModel: ChatPrivateConversationContext {
         if let existing = geohashNostrTransportStorage {
             return existing
         }
-        let transport = NostrTransport(keychain: keychain, idBridge: idBridge)
+        let transport = NostrTransport(keychain: keychain, idBridge: idBridge, favoritesService: favoritesService)
         geohashNostrTransportStorage = transport
         return transport
     }

@@ -541,7 +541,7 @@ extension ChatViewModel {
             getFingerprint(for: peerID)
             ?? peerID.noiseKey?.sha256Fingerprint()
             ?? (pinKey != peerID.id ? pinKey : nil)
-            ?? (peerID.isShort ? FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: peerID)?.peerNoisePublicKey.sha256Fingerprint() : nil)
+            ?? (peerID.isShort ? favoritesService.getFavoriteStatus(forPeerID: peerID)?.peerNoisePublicKey.sha256Fingerprint() : nil)
             ?? nostrPeerRouteStore.route(forPeerID: peerID)?.peerNoisePublicKey.sha256Fingerprint()
         )
 
@@ -555,7 +555,7 @@ extension ChatViewModel {
         var knownNostrPubkeyHexes: Set<String> = []
 
         if let targetFingerprint {
-            for (noiseKey, rel) in FavoritesPersistenceService.shared.favorites
+            for (noiseKey, rel) in favoritesService.favorites
             where noiseKey.sha256Fingerprint() == targetFingerprint {
                 matchingNoiseKeys.insert(noiseKey)
                 matchingFavorites.append((noiseKey, rel))
@@ -690,7 +690,7 @@ extension ChatViewModel {
         // relationship as mutual.
         for (noiseKey, rel) in matchingFavorites where rel.isFavorite {
             messageRouter.sendFavoriteNotification(to: PeerID(hexData: noiseKey), isFavorite: false)
-            FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
+            favoritesService.removeFavorite(peerNoisePublicKey: noiseKey)
         }
         for noiseKey in matchingNoiseKeys {
             privateConversationCoordinator.clearNostrRouteExchangeSent(for: noiseKey)

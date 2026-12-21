@@ -344,7 +344,7 @@ extension ChatViewModel {
               identity.signingPublicKey == member.signingKey else {
             return nil
         }
-        if let favoriteOwner = FavoritesPersistenceService.shared.noisePublicKey(forNostrPubkey: pubkeyHex),
+        if let favoriteOwner = favoritesService.noisePublicKey(forNostrPubkey: pubkeyHex),
            favoriteOwner != identity.publicKey {
             return nil
         }
@@ -427,7 +427,7 @@ extension ChatViewModel {
             }
             let creatorFP = group.creatorFingerprint
             guard !identityManager.isBlocked(fingerprint: creatorFP) else { return false }
-            if let fav = FavoritesPersistenceService.shared.favorite(forFingerprint: creatorFP),
+            if let fav = favoritesService.favorite(forFingerprint: creatorFP),
                fav.relationship.isFavorite {
                 return true
             }

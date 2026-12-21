@@ -18,11 +18,11 @@ struct ChatViewModelServiceBundle {
         idBridge: NostrIdentityBridge,
         identityManager: SecureIdentityStateManagerProtocol,
         meshService: Transport,
-        favoritesService: FavoritesPersistenceService = .shared,
+        favoritesService: FavoritesPersistenceService,
         outboxStore: MessageOutboxStore? = nil,
         nostrTransport: NostrTransport? = nil
     ) {
-        let commandProcessor = CommandProcessor(identityManager: identityManager)
+        let commandProcessor = CommandProcessor(identityManager: identityManager, favoritesService: favoritesService)
         let privateChatManager = PrivateChatManager(meshService: meshService)
         let unifiedPeerService = UnifiedPeerService(
             meshService: meshService,
@@ -33,7 +33,11 @@ struct ChatViewModelServiceBundle {
             weak var value: Transport?
         }
         let meshBox = WeakTransportBox(value: meshService)
-        let nostrTransport = nostrTransport ?? NostrTransport(keychain: keychain, idBridge: idBridge)
+        let nostrTransport = nostrTransport ?? NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            favoritesService: favoritesService
+        )
         nostrTransport.senderPeerIDProvider = {
             meshBox.value?.myPeerID ?? PeerID(str: "")
         }
@@ -153,7 +157,7 @@ private extension ChatViewModelBootstrapper {
             if let cached = viewModel.cachedStablePeerID(for: shortPeerID), cached.isNoiseKeyHex {
                 return cached
             }
-            if let fav = FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: shortPeerID),
+            if let fav = viewModel.favoritesService.getFavoriteStatus(forPeerID: shortPeerID),
                fav.peerNoisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
                 return PeerID(hexData: fav.peerNoisePublicKey)
             }

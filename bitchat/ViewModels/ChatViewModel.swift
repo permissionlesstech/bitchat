@@ -390,6 +390,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     let peerIdentityStore: PeerIdentityStore
     let locationPresenceStore: LocationPresenceStore
     let locationManager: LocationChannelManager
+    let favoritesService: FavoritesPersistenceService
 
     var nostrRelayManager: NostrRelayManager?
     var geohashNostrTransportStorage: NostrTransport?
@@ -1253,6 +1254,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         peerIdentityStore: PeerIdentityStore? = nil,
         locationPresenceStore: LocationPresenceStore? = nil,
         locationManager: LocationChannelManager = .shared,
+        // Used by this view model and the services it builds. A panic wipe clears only `.shared`.
         favoritesService: FavoritesPersistenceService = .shared,
         userDefaults: UserDefaults = .standard,
         readReceiptsDefaults: UserDefaults? = nil,
@@ -1326,6 +1328,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         self.peerIdentityStore = peerIdentityStore
         self.locationPresenceStore = locationPresenceStore
         self.locationManager = locationManager
+        self.favoritesService = favoritesService
         self.meshService = transport
         self.commandProcessor = services.commandProcessor
         self.messageRouter = services.messageRouter

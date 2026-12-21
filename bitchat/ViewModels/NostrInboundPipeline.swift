@@ -228,7 +228,7 @@ extension ChatViewModel {
     }
 
     func favoriteNoiseKey(forNostrPubkey nostrPubkey: String) -> Data? {
-        FavoritesPersistenceService.shared.noisePublicKey(forNostrPubkey: nostrPubkey)
+        favoritesService.noisePublicKey(forNostrPubkey: nostrPubkey)
             ?? nostrPeerRouteStore.noisePublicKey(forNostrPubkey: nostrPubkey)
     }
 

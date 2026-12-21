@@ -225,7 +225,7 @@ final class VerificationModel {
             return name
         }
         if let data = peerID.noiseKey {
-            if let favorite = FavoritesPersistenceService.shared.getFavoriteStatus(for: data),
+            if let favorite = chatViewModel.favoritesService.getFavoriteStatus(for: data),
                !favorite.peerNickname.isEmpty {
                 return favorite.peerNickname
             }

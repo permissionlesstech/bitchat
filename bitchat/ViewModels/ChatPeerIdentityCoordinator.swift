@@ -212,7 +212,7 @@ extension ChatViewModel: ChatPeerIdentityContext {
     // `ChatPrivateConversationCoordinator.swift`.
 
     func favoriteRelationship(forPeerID peerID: PeerID) -> FavoritesPersistenceService.FavoriteRelationship? {
-        FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: peerID)
+        favoritesService.getFavoriteStatus(forPeerID: peerID)
     }
 
     func nostrRoute(forPeerID peerID: PeerID) -> NostrPeerRouteStore.Route? {

@@ -608,7 +608,7 @@ extension ChatViewModel {
         let incomingHex = FavoritesPersistenceService.nostrPubkeyHex(from: nostrPubkey)
         var storedHexes: [String] = []
         if let favoriteHex = FavoritesPersistenceService.nostrPubkeyHex(
-            from: FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey)?.peerNostrPublicKey
+            from: favoritesService.getFavoriteStatus(for: noiseKey)?.peerNostrPublicKey
         ) {
             storedHexes.append(favoriteHex)
         }
@@ -632,7 +632,7 @@ extension ChatViewModel {
     @MainActor
     func isNoiseKeyLocallyKnown(_ noiseKey: Data) -> Bool {
         guard noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength else { return false }
-        if FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey) != nil {
+        if favoritesService.getFavoriteStatus(for: noiseKey) != nil {
             return true
         }
         if nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: noiseKey) != nil {
@@ -713,7 +713,7 @@ extension ChatViewModel {
         // Check whether this Noise key already has this exact Nostr pubkey bound.
         let alreadyBoundToSameNpub: Bool = {
             if let favHex = FavoritesPersistenceService.nostrPubkeyHex(
-                from: FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey)?.peerNostrPublicKey
+                from: favoritesService.getFavoriteStatus(for: noiseKey)?.peerNostrPublicKey
             ), favHex == incomingHex {
                 return true
             }
@@ -801,7 +801,7 @@ extension ChatViewModel {
         // reachability immediately (single atomic Keychain write + notification)
         // and sends our signed identity bundle so the remote inviter can verify
         // and store our Noise/signing/Nostr keys.
-        FavoritesPersistenceService.shared.establishMutualFavorite(
+        favoritesService.establishMutualFavorite(
             peerNoisePublicKey: invite.noisePublicKey,
             peerNostrPublicKey: invite.nostrNpub,
             peerNickname: invite.nickname

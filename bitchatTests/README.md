@@ -21,4 +21,5 @@ This test suite uses deterministic in-memory harnesses so protocol, BLE mesh, No
 
 - Prefer **Swift Testing** (`import Testing`, `@Test`, `#expect`) for new tests; XCTest remains supported for legacy suites.
 - Always use `TestConstants.settleTimeout` (≥ 10s) for positive async waits and never assert upper bounds on elapsed wall-clock time (`TestTimingHygieneTests` statically enforces both rules).
+- To isolate favorites, pass `FavoritesPersistenceService(keychain: MockKeychain())` as `favoritesService` to `ChatViewModel`. Use `SharedStateTestGate` for singletons a test cannot inject; its shared mode does not stop other suites from changing them in parallel.
 - Keep all security, crypto, and extension-processor changes covered by focused regression tests (`swift test` and `swift test --package-path push-gateway`).

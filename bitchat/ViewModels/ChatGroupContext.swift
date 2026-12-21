@@ -234,7 +234,7 @@ extension ChatViewModel: ChatGroupContext {
     }
 
     func nostrReachablePeerID(forFingerprint fingerprint: String) -> PeerID? {
-        if let entry = FavoritesPersistenceService.shared.favorite(forFingerprint: fingerprint),
+        if let entry = favoritesService.favorite(forFingerprint: fingerprint),
            entry.relationship.isMutual && entry.relationship.hasValidNostrPublicKey {
             return PeerID(hexData: entry.noiseKey)
         }
@@ -258,7 +258,7 @@ extension ChatViewModel: ChatGroupContext {
         // explicitly added favorites (`isFavorite == true`, never unsolicited
         // one-sided `theyFavoritedUs` entries).
         var fallbackHex: String?
-        if let entry = FavoritesPersistenceService.shared.favorite(forFingerprint: fingerprint),
+        if let entry = favoritesService.favorite(forFingerprint: fingerprint),
            let hex = FavoritesPersistenceService.nostrPubkeyHex(from: entry.relationship.peerNostrPublicKey) {
             if entry.relationship.isMutual {
                 return hex

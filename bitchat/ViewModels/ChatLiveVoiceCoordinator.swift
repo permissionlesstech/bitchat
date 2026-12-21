@@ -184,7 +184,7 @@ extension ChatViewModel: ChatLiveVoiceContext {
         where identity.publicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
             uniqueOfflineKeys.insert(identity.publicKey)
         }
-        for noiseKey in FavoritesPersistenceService.shared.favorites.keys
+        for noiseKey in favoritesService.favorites.keys
         where noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength
             && PeerID(publicKey: noiseKey) == peerID {
             uniqueOfflineKeys.insert(noiseKey)
@@ -251,13 +251,13 @@ extension ChatViewModel: ChatLiveVoiceContext {
                 || groupStore.isLocallyParticipated(groupID: group.groupID) {
                 return true
             }
-            return FavoritesPersistenceService.shared.favorite(forFingerprint: group.creatorFingerprint)?.relationship.isFavorite == true
+            return favoritesService.favorite(forFingerprint: group.creatorFingerprint)?.relationship.isFavorite == true
         }
         if let noiseKey = peerID.noiseKey,
-           FavoritesPersistenceService.shared.isFavorite(noiseKey) {
+           favoritesService.isFavorite(noiseKey) {
             return true
         }
-        if FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: peerID.toShort())?.isFavorite == true {
+        if favoritesService.getFavoriteStatus(forPeerID: peerID.toShort())?.isFavorite == true {
             return true
         }
         if let fingerprint = getFingerprint(for: peerID),

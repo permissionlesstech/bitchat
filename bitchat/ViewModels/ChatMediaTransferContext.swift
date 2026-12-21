@@ -340,7 +340,7 @@ extension ChatViewModel: ChatMediaTransferContext {
             ?? resolvedNoiseKey?.sha256Fingerprint()
 
         if resolvedNoiseKey == nil, let fingerprint = targetFingerprint {
-            resolvedNoiseKey = FavoritesPersistenceService.shared.favorite(forFingerprint: fingerprint)?.noiseKey
+            resolvedNoiseKey = favoritesService.favorite(forFingerprint: fingerprint)?.noiseKey
                 ?? nostrPeerRouteStore.route(forFingerprint: fingerprint)?.peerNoisePublicKey
                 ?? identityManager.getCryptoIdentitiesByPeerIDPrefix(
                     PeerID(str: String(fingerprint.prefix(16)))
@@ -432,7 +432,7 @@ extension ChatViewModel: ChatMediaTransferContext {
             return direct
         }
         if peerID.prefix == .empty, peerID.isShort {
-            if let known = FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: peerID)?.peerNoisePublicKey
+            if let known = favoritesService.getFavoriteStatus(forPeerID: peerID)?.peerNoisePublicKey
                 ?? nostrPeerRouteStore.route(forPeerID: peerID)?.peerNoisePublicKey
                 ?? resolveKnownNoiseKey(forShortPeerID: peerID)
                 ?? uniqueNoiseKey(matchingShortPeerID: peerID, in: nostrKeyMapping.keys) {
@@ -508,7 +508,7 @@ extension ChatViewModel: ChatMediaTransferContext {
         ephemeralCandidates: [PeerID]?,
         allowGroupLookup: Bool
     ) -> Data? {
-        if let favKey = FavoritesPersistenceService.shared.noisePublicKey(forNostrPubkey: nostrHex) {
+        if let favKey = favoritesService.noisePublicKey(forNostrPubkey: nostrHex) {
             return favKey
         }
         if allowGroupLookup {
@@ -549,7 +549,7 @@ extension ChatViewModel: ChatMediaTransferContext {
             return nil
         }
         var matches: Set<Data> = []
-        for (noiseKey, rel) in FavoritesPersistenceService.shared.favorites {
+        for (noiseKey, rel) in favoritesService.favorites {
             if let hex = FavoritesPersistenceService.nostrPubkeyHex(from: rel.peerNostrPublicKey),
                PeerID(nostr_: hex) == peerID {
                 matches.insert(noiseKey)
@@ -592,7 +592,7 @@ extension ChatViewModel: ChatMediaTransferContext {
             nostrHexes.insert(hex)
         }
         if let fingerprint {
-            if let favNostr = FavoritesPersistenceService.shared.favorite(forFingerprint: fingerprint)?.relationship.peerNostrPublicKey,
+            if let favNostr = favoritesService.favorite(forFingerprint: fingerprint)?.relationship.peerNostrPublicKey,
                let hex = FavoritesPersistenceService.nostrPubkeyHex(from: favNostr) {
                 nostrHexes.insert(hex)
             }

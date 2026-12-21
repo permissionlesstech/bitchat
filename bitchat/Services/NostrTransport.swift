@@ -102,12 +102,15 @@ final class NostrTransport: Transport, @unchecked Sendable {
         }
 
         @MainActor
-        static func live(idBridge: NostrIdentityBridge) -> Dependencies {
+        static func live(
+            idBridge: NostrIdentityBridge,
+            favoritesService: FavoritesPersistenceService
+        ) -> Dependencies {
             Dependencies(
                 notificationCenter: .default,
-                loadFavorites: { FavoritesPersistenceService.shared.favorites },
-                favoriteStatusForNoiseKey: { FavoritesPersistenceService.shared.getFavoriteStatus(for: $0) },
-                favoriteStatusForPeerID: { FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: $0) },
+                loadFavorites: { favoritesService.favorites },
+                favoriteStatusForNoiseKey: { favoritesService.getFavoriteStatus(for: $0) },
+                favoriteStatusForPeerID: { favoritesService.getFavoriteStatus(forPeerID: $0) },
                 currentIdentity: { try idBridge.getCurrentNostrIdentity() },
                 registerPendingGiftWrap: { NostrRelayManager.registerPendingGiftWrap(id: $0) },
                 sendEvent: { NostrRelayManager.shared.sendEvent($0, isolationContext: .nostrDM) },
@@ -491,9 +494,10 @@ final class NostrTransport: Transport, @unchecked Sendable {
     init(
         keychain _: KeychainManagerProtocol,
         idBridge: NostrIdentityBridge,
+        favoritesService: FavoritesPersistenceService = .shared,
         dependencies: Dependencies? = nil
     ) {
-        self.dependencies = dependencies ?? .live(idBridge: idBridge)
+        self.dependencies = dependencies ?? .live(idBridge: idBridge, favoritesService: favoritesService)
         
         setupObservers()
         
