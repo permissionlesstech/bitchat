@@ -20,10 +20,13 @@ final class ConversationUIModel {
     private(set) var activeLiveVoiceTalker: String?
     /// Peer talking live in a direct message right now, if any.
     private(set) var activeDirectLiveVoiceTalker: LiveVoiceTalker?
-    /// Bumped when verified fingerprints change so message rows reading
-    /// `formatMessage`/`formatMessageHeader` re-render their inline verified
-    /// seal without invalidating composers or headers.
-    private(set) var verifiedRenderRevision: UInt64 = 0
+    /// Tracks `PeerIdentityStore.verifiedFingerprintsRevision` directly under
+    /// `@Observable` so message rows reading `formatMessage`/`formatMessageHeader`
+    /// re-render their inline verified seal without Combine bridging or
+    /// invalidating composers or headers.
+    var verifiedRenderRevision: UInt64 {
+        chatViewModel.peerIdentityStore.verifiedFingerprintsRevision
+    }
 
     @ObservationIgnored private let chatViewModel: ChatViewModel
     @ObservationIgnored private let privateConversationModel: PrivateConversationModel
@@ -417,17 +420,6 @@ final class ConversationUIModel {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.refreshComputedState()
-            }
-            .store(in: &cancellables)
-
-        // Verify/unverify while a public timeline is open must repaint
-        // existing rows so the inline verified checkmark updates immediately.
-        chatViewModel.peerIdentityStore.$verifiedFingerprints
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.verifiedRenderRevision &+= 1
             }
             .store(in: &cancellables)
     }

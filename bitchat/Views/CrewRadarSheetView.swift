@@ -19,8 +19,9 @@ import SwiftUI
 struct CrewRadarSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @ThemedPalette private var palette
-    @ObservedObject private var radarStore = CrewRadarStore.shared
-    @ObservedObject private var locationManager = LocationStateManager.shared
+    @ObservedObject private var radarStore: CrewRadarStore
+    @ObservedObject private var locationManager: LocationStateManager
+    private let triBandRadio: TriBandRadioCoordinator
 
     let group: BitchatGroup
     let crewInviteURL: URL?
@@ -34,6 +35,27 @@ struct CrewRadarSheetView: View {
     @State private var pinRequestCount = 0
     @State private var showSOSConfirmation = false
     @State private var pendingSOSLabel = ""
+
+    @MainActor
+    init(
+        group: BitchatGroup,
+        crewInviteURL: URL?,
+        radarStore: CrewRadarStore,
+        locationManager: LocationStateManager,
+        triBandRadio: TriBandRadioCoordinator,
+        onSendLocationBeacon: @escaping (CrewLocationBeacon) -> Void,
+        onSendCheckIn: @escaping (CrewCheckInStatus, CrewLocationBeacon?) -> Void,
+        onOpenWalkieTalkie: @escaping () -> Void
+    ) {
+        self.group = group
+        self.crewInviteURL = crewInviteURL
+        _radarStore = ObservedObject(wrappedValue: radarStore)
+        _locationManager = ObservedObject(wrappedValue: locationManager)
+        self.triBandRadio = triBandRadio
+        self.onSendLocationBeacon = onSendLocationBeacon
+        self.onSendCheckIn = onSendCheckIn
+        self.onOpenWalkieTalkie = onOpenWalkieTalkie
+    }
 
     enum PinBroadcastOutcome: Equatable {
         case disabledInStealth
@@ -173,7 +195,7 @@ struct CrewRadarSheetView: View {
         .onAppear {
             radarStore.pruneExpired()
             if !isStealthMode {
-                _ = TriBandRadioCoordinator.shared.startCrewUWBRanging(for: group)
+                _ = triBandRadio.startCrewUWBRanging(for: group)
                 if radarStore.isSharingLocation(for: group.groupID) {
                     if Self.showsLocationPermissionDeniedNotice(
                         isStealthMode: isStealthMode,

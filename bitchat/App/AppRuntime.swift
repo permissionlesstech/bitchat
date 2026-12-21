@@ -223,7 +223,8 @@ final class AppRuntime {
             peerListModel: peerListModel,
             appChromeModel: appChromeModel,
             boardAlertsModel: boardAlertsModel,
-            sharedContentImportModel: sharedContentImportModel
+            sharedContentImportModel: sharedContentImportModel,
+            viewServices: AppViewServices(locationStateManager: locationManager)
         )
         if !dependencies.isApplicationBackgrounded() && chatViewModel.networkActivationAllowed {
             dependencies.prefetchGeoRelays()

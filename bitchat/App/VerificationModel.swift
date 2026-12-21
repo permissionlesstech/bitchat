@@ -128,12 +128,15 @@ final class VerificationModel {
 
     func isVerified(peerID: PeerID) -> Bool {
         _ = trustRevision
+        _ = peerIdentityStore.verifiedFingerprintsRevision
         guard let fingerprint = chatViewModel.getFingerprint(for: peerID) else { return false }
         return peerIdentityStore.isVerified(fingerprint)
     }
 
     func fingerprintPresentation(for peerID: PeerID) -> FingerprintPresentationState {
         _ = trustRevision
+        _ = peerIdentityStore.encryptionStatuses
+        _ = peerIdentityStore.verifiedFingerprintsRevision
         let statusPeerID = chatViewModel.getShortIDForNoiseKey(peerID)
         let encryptionStatus = chatViewModel.getEncryptionStatus(for: statusPeerID)
         let theirFingerprint = chatViewModel.getFingerprint(for: statusPeerID)
@@ -188,22 +191,6 @@ final class VerificationModel {
             .sink { [weak self] peerID in
                 guard let self, self.selectedPeerID != peerID else { return }
                 self.selectedPeerID = peerID
-            }
-            .store(in: &cancellables)
-
-        peerIdentityStore.$encryptionStatuses
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.trustRevision &+= 1
-            }
-            .store(in: &cancellables)
-
-        peerIdentityStore.$verifiedFingerprints
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.trustRevision &+= 1
             }
             .store(in: &cancellables)
 

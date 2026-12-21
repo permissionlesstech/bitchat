@@ -284,6 +284,7 @@ struct DuoVerticalRail<Tab: Hashable>: View {
 struct NearbyCockpitPane: View {
     @Environment(AppChromeModel.self) private var appChromeModel
     @Environment(PeerListModel.self) private var peerListModel
+    @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.appTheme) private var theme
     @ScaledMetric(relativeTo: .body) private var topBarHeight: CGFloat = ChromeMetrics.barHeight
     @ThemedPalette private var palette
@@ -343,7 +344,8 @@ struct NearbyCockpitPane: View {
                 WalkieTalkieSheetView(
                     voiceRecordingVM: voiceRecordingVM,
                     allowsChannelSwitching: true,
-                    isEmbedded: true
+                    isEmbedded: true,
+                    services: appEnvironmentModels?.viewServices
                 )
             }
         }
