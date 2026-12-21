@@ -96,4 +96,63 @@ struct BoundedCacheTests {
         #expect(reinsertedC)
         #expect(cache.value(for: "c") == 30)
     }
+
+    @Test func orderedKeysAndKeySetReflectLiveEntriesAfterRemovalAndEviction() {
+        var cache = BoundedCache<String, Int>(capacity: 3)
+        cache.set("a", value: 1, refreshOrder: false)
+        cache.set("b", value: 2, refreshOrder: false)
+        cache.set("c", value: 3, refreshOrder: false)
+        cache.set("a", value: 10, refreshOrder: false)
+        cache.remove("b")
+        cache.set("d", value: 4, refreshOrder: false)
+
+        #expect(cache.orderedKeys == ["a", "c", "d"])
+        #expect(cache.keySet == ["a", "c", "d"])
+
+        // Capacity is still enforced in FIFO order when inserting a fourth live key.
+        cache.set("e", value: 5, refreshOrder: false)
+        #expect(cache.orderedKeys == ["c", "d", "e"])
+        #expect(cache.keySet == ["c", "d", "e"])
+    }
+
+    @Test func drainingSmallCacheCompactsOrderHistory() {
+        var cache = BoundedCache<String, Int>(capacity: 4)
+        for index in 0..<4 {
+            cache.set("k\(index)", value: index, refreshOrder: false)
+        }
+        for index in 0..<4 {
+            cache.remove("k\(index)")
+        }
+        cache.pruneExpired(now: Date())
+        cache.shrinkIfOversized()
+        #expect(cache.count == 0)
+        #expect(cache.orderedKeys.isEmpty)
+        #expect(cache.historyCountForTesting == 0)
+    }
+
+    @MainActor
+    @Test func pendingGiftWrapTrackerEvictsFIFOAndRemovesWithoutOrderDrift() {
+        let tracker = NostrPendingGiftWrapTracker(capacity: 3)
+        tracker.register(id: "id-1")
+        tracker.register(id: "id-2")
+        tracker.register(id: "id-3")
+        // Duplicate registration must keep original FIFO order.
+        tracker.register(id: "id-1")
+        #expect(tracker.order == ["id-1", "id-2", "id-3"])
+        #expect(tracker.ids == ["id-1", "id-2", "id-3"])
+
+        #expect(tracker.remove(id: "id-2"))
+        #expect(!tracker.remove(id: "id-2"))
+        #expect(tracker.order == ["id-1", "id-3"])
+        #expect(tracker.ids == ["id-1", "id-3"])
+
+        tracker.register(id: "id-4")
+        tracker.register(id: "id-5")
+        #expect(tracker.order == ["id-3", "id-4", "id-5"])
+        #expect(tracker.ids == ["id-3", "id-4", "id-5"])
+
+        tracker.clear()
+        #expect(tracker.order.isEmpty)
+        #expect(tracker.ids.isEmpty)
+    }
 }

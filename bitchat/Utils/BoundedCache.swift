@@ -45,6 +45,22 @@ struct BoundedCache<Key: Hashable, Value> {
         storage.count
     }
 
+    var keySet: Set<Key> {
+        Set(storage.keys)
+    }
+
+    /// Live keys in eviction-queue order (oldest first), skipping tombstoned entries.
+    var orderedKeys: [Key] {
+        var result: [Key] = []
+        result.reserveCapacity(storage.count)
+        for item in order[head...] {
+            if let entry = storage[item.key], entry.seq == item.seq {
+                result.append(item.key)
+            }
+        }
+        return result
+    }
+
     var allValues: [Key: Value] {
         storage.mapValues(\.value)
     }
@@ -232,6 +248,11 @@ struct BoundedCache<Key: Hashable, Value> {
                 break
             }
             head &+= 1
+        }
+        if head == order.count {
+            order.removeAll(keepingCapacity: true)
+            head = 0
+            return
         }
         let activeSpan = order.count &- head
         let compactionThreshold = max(capacity &* 2, 64)
