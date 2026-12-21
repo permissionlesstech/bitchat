@@ -171,10 +171,16 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         #expect(recorded[0].2 == "Alice")
     }
 
-    private func crewLinkURL(noiseKey: Data, nickname: String, nostr: NostrIdentity) throws -> URL {
+    private func crewLinkURL(
+        noiseKey: Data,
+        nickname: String,
+        nostr: NostrIdentity,
+        signingKey: Curve25519.Signing.PrivateKey? = nil
+    ) throws -> URL {
+        let resolvedSigningKey = signingKey ?? Curve25519.Signing.PrivateKey()
         let member = GroupMember(
             fingerprint: noiseKey.sha256Fingerprint(),
-            signingKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
+            signingKey: resolvedSigningKey.publicKey.rawRepresentation,
             nickname: nickname
         )
         let group = BitchatGroup(
@@ -190,7 +196,8 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             inviterNickname: nickname,
             inviterNoisePublicKey: noiseKey,
             inviterSigningPublicKey: member.signingKey,
-            inviterNostrIdentity: nostr
+            inviterNostrIdentity: nostr,
+            signWithEd25519: signingKey.map { key in { try? key.signature(for: $0) } }
         ))
         return try #require(invite.universalURL)
     }
@@ -245,15 +252,26 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             let identityManager = runtime.chatViewModel.identityManager
             let bob = try NostrIdentity.generate()
             let bobNoise = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let bobSigning = Curve25519.Signing.PrivateKey()
             let bobPeerID = PeerID(hexData: bobNoise)
-            let link = try crewLinkURL(noiseKey: bobNoise, nickname: "Bob", nostr: bob).absoluteString
+            let link = try crewLinkURL(
+                noiseKey: bobNoise,
+                nickname: "Bob",
+                nostr: bob,
+                signingKey: bobSigning
+            ).absoluteString
 
             // Blocked over mesh before this device knew Bob's npub.
+            let bobFingerprint = bobNoise.sha256Fingerprint()
             identityManager.upsertCryptographicIdentity(
-                fingerprint: bobNoise.sha256Fingerprint(),
+                fingerprint: bobFingerprint,
                 noisePublicKey: bobNoise,
-                signingPublicKey: nil,
+                signingPublicKey: bobSigning.publicKey.rawRepresentation,
                 claimedNickname: "Bob"
+            )
+            identityManager.bindAuthenticatedSigningPublicKey(
+                bobSigning.publicKey.rawRepresentation,
+                fingerprint: bobFingerprint
             )
             runtime.chatViewModel.blockMeshPeer(peerID: bobPeerID, displayName: "Bob")
             #expect(identityManager.isBlocked(fingerprint: bobNoise.sha256Fingerprint()))

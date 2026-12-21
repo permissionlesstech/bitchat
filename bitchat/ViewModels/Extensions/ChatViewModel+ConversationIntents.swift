@@ -580,7 +580,8 @@ extension ChatViewModel {
             nickname: nickname,
             noisePublicKey: noisePubKey,
             signingPublicKey: signingPubKey,
-            nostrIdentity: nostrIdentity
+            nostrIdentity: nostrIdentity,
+            signWithEd25519: { [meshService] in meshService.noiseSignData($0) }
         ) else {
             return nil
         }
@@ -622,6 +623,129 @@ extension ChatViewModel {
             }
         }
         return storedHexes.contains { $0 != incomingHex }
+    }
+
+    /// True when `noiseKey` is already known locally via Favorites, identity
+    /// cache, Noise-authenticated signing key pins, any private group roster,
+    /// or an existing direct conversation — even if it does not yet have a
+    /// bound Nostr `npub`.
+    @MainActor
+    func isNoiseKeyLocallyKnown(_ noiseKey: Data) -> Bool {
+        guard noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength else { return false }
+        if FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey) != nil {
+            return true
+        }
+        if nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: noiseKey) != nil {
+            return true
+        }
+        let fingerprint = noiseKey.sha256Fingerprint()
+        let shortPeerID = PeerID(str: String(fingerprint.prefix(16)))
+        let existingCryptoIdentity = identityManager
+            .getCryptoIdentitiesByPeerIDPrefix(shortPeerID)
+            .first(where: { $0.fingerprint == fingerprint })
+        if existingCryptoIdentity != nil
+            || identityManager.authenticatedSigningPublicKey(forFingerprint: fingerprint) != nil {
+            return true
+        }
+        if groupStore.groups.contains(where: { group in
+            group.members.contains(where: { $0.fingerprint == fingerprint })
+        }) {
+            return true
+        }
+        let stablePeerID = PeerID(hexData: noiseKey)
+        if conversations.hasConversation(for: .directPeer(stablePeerID))
+            || conversations.hasConversation(for: .directPeer(shortPeerID)) {
+            return true
+        }
+        return false
+    }
+
+    /// Validates whether an unauthenticated-for-Noise channel (a Nostr
+    /// `[FAVORITED]` acceptance DM, a `FriendInvite` link, or a `CrewInvite`
+    /// link) may bind `(noiseKey, signingKey)` to `nostrNpub`.
+    ///
+    /// - Always fails closed while binding stores are still loading.
+    /// - Rejects any `npub` already bound to a different `noiseKey`, or any
+    ///   `noiseKey` already bound to a different `npub`.
+    /// - Rejects any `signingKey` that conflicts with an already-pinned
+    ///   cryptographic identity or Noise-authenticated signing key.
+    /// - If `noiseKey` is already locally known WITHOUT a stored `npub` (e.g.,
+    ///   a BLE-only contact, BLE favorite, BLE DM peer, or BLE group member),
+    ///   rejects the binding unless the payload carries a verified Ed25519
+    ///   co-signature matching our locally Noise-authenticated signing key for
+    ///   `noiseKey` — preventing zero-click Nostr identity/route hijacking and
+    ///   group key exfiltration against BLE-known peers.
+    @MainActor
+    func canBindNostrIdentityFromUnauthenticatedChannel(
+        noiseKey: Data,
+        signingKey: Data,
+        nostrNpub: String,
+        hasVerifiedEd25519Binding: Bool
+    ) -> Bool {
+        guard nostrBindingStoresLoaded,
+              noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength,
+              signingKey.count == 32,
+              let incomingHex = FavoritesPersistenceService.nostrPubkeyHex(from: nostrNpub) else {
+            return false
+        }
+        if let existingOwner = favoriteNoiseKey(forNostrPubkey: nostrNpub),
+           existingOwner != noiseKey {
+            return false
+        }
+        if storedNostrPubkeyDiffers(forNoiseKey: noiseKey, from: nostrNpub) {
+            return false
+        }
+        let fingerprint = noiseKey.sha256Fingerprint()
+        let shortPeerID = PeerID(str: String(fingerprint.prefix(16)))
+        let existingPinned = identityManager
+            .getCryptoIdentitiesByPeerIDPrefix(shortPeerID)
+            .first(where: { $0.fingerprint == fingerprint })?
+            .signingPublicKey
+        if let existingPinned,
+           existingPinned != signingKey {
+            return false
+        }
+        if let authSigningKey = identityManager.authenticatedSigningPublicKey(forFingerprint: fingerprint),
+           authSigningKey != signingKey {
+            return false
+        }
+
+        // Check whether this Noise key already has this exact Nostr pubkey bound.
+        let alreadyBoundToSameNpub: Bool = {
+            if let favHex = FavoritesPersistenceService.nostrPubkeyHex(
+                from: FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey)?.peerNostrPublicKey
+            ), favHex == incomingHex {
+                return true
+            }
+            if nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: noiseKey) == incomingHex {
+                return true
+            }
+            return groupStore.groups.contains { group in
+                guard let member = group.members.first(where: { $0.fingerprint == fingerprint }),
+                      let verifiedHex = groupStore.verifiedMemberNostrPubkeyHex(inGroup: group.groupID, member: member) else {
+                    return false
+                }
+                return verifiedHex == incomingHex
+            }
+        }()
+        if alreadyBoundToSameNpub {
+            return true
+        }
+
+        // Known BLE-only / unbound peer: require a verified Ed25519 co-signature
+        // from our locally Noise-authenticated signing key (never TOFU).
+        if isNoiseKeyLocallyKnown(noiseKey) {
+            guard hasVerifiedEd25519Binding,
+                  let authSigningKey = identityManager.authenticatedSigningPublicKey(forFingerprint: fingerprint),
+                  authSigningKey == signingKey else {
+                SecureLogger.warning(
+                    "🚫 Rejecting unauthenticated Nostr binding onto locally known BLE Noise key \(fingerprint.prefix(8))…",
+                    category: .security
+                )
+                return false
+            }
+        }
+        return true
     }
 
     /// Waits for the first load of both stores. `false` when either stays unreadable.
@@ -667,8 +791,13 @@ extension ChatViewModel {
         if isInviteSenderBlocked(noiseKey: invite.noisePublicKey, nostrNpub: invite.nostrNpub) {
             return .failure(.personBlocked)
         }
-        if storedNostrPubkeyDiffers(forNoiseKey: invite.noisePublicKey, from: invite.nostrNpub) {
-            SecureLogger.warning("🚫 Rejecting invite link with a different npub for a known Noise key", category: .security)
+        if !canBindNostrIdentityFromUnauthenticatedChannel(
+            noiseKey: invite.noisePublicKey,
+            signingKey: invite.signingPublicKey,
+            nostrNpub: invite.nostrNpub,
+            hasVerifiedEd25519Binding: invite.hasVerifiedEd25519Binding
+        ) {
+            SecureLogger.warning("🚫 Rejecting invite link with conflicting or unverified binding for a known Noise key", category: .security)
             return .failure(.invalidLink)
         }
 
@@ -700,7 +829,12 @@ extension ChatViewModel {
             registerNostrKeyMapping(data.hexEncodedString(), for: invite.stablePeerID)
         }
 
-        let acceptancePayload = buildMyFriendInvite()?.favoriteAcceptancePayload()
+        // Emit the `:ed25519=` co-signature (encoded via `0x02` extended TLV over
+        // Nostr) when replying to a co-signed invite; preserve the 250-byte `0x01`
+        // legacy shape when accepting a legacy link from an older client.
+        let acceptancePayload = buildMyFriendInvite()?.favoriteAcceptancePayload(
+            includeEd25519Binding: invite.ed25519BindingSignature != nil
+        )
         if isNostrDMRelayConnected(),
            let acceptancePayload,
            let nostrTransport = messageRouter.nostrTransport {
@@ -722,13 +856,15 @@ extension ChatViewModel {
     }
 
     @MainActor
-    func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite) {
-        identityManager.upsertCryptographicIdentity(
-            fingerprint: invite.noiseFingerprint,
-            noisePublicKey: invite.noisePublicKey,
-            signingPublicKey: invite.signingPublicKey,
-            claimedNickname: invite.nickname
-        )
+    func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite, pinSigningKey: Bool = true) {
+        if pinSigningKey {
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: invite.noiseFingerprint,
+                noisePublicKey: invite.noisePublicKey,
+                signingPublicKey: invite.signingPublicKey,
+                claimedNickname: invite.nickname
+            )
+        }
         nostrPeerRouteStore.upsert(
             noisePublicKey: invite.noisePublicKey,
             nostrPubkey: invite.nostrNpub,

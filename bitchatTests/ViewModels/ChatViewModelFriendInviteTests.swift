@@ -109,11 +109,13 @@ struct ChatViewModelFriendInviteTests {
             let (vm, identityManager) = makeViewModel(transport: MockTransport())
             let bob = try NostrIdentity.generate()
             let bobNoise = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let bobSigning = Curve25519.Signing.PrivateKey()
             let invite = try #require(FriendInvite.makeSigned(
                 nickname: "Bob",
                 noisePublicKey: bobNoise,
-                signingPublicKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
-                nostrIdentity: bob
+                signingPublicKey: bobSigning.publicKey.rawRepresentation,
+                nostrIdentity: bob,
+                signWithEd25519: { try? bobSigning.signature(for: $0) }
             ))
             defer {
                 FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: bobNoise)
@@ -131,6 +133,10 @@ struct ChatViewModelFriendInviteTests {
                 noisePublicKey: bobNoise,
                 signingPublicKey: invite.signingPublicKey,
                 claimedNickname: "Bob"
+            )
+            identityManager.bindAuthenticatedSigningPublicKey(
+                invite.signingPublicKey,
+                fingerprint: invite.noiseFingerprint
             )
             vm.blockMeshPeer(peerID: invite.stablePeerID, displayName: "Bob")
             #expect(identityManager.isBlocked(fingerprint: invite.noiseFingerprint))

@@ -317,6 +317,7 @@ struct ContentPeopleListView: View {
                                 action: { showVerifySheet = true }
                             )
                             .help(String(localized: "content.help.verification", comment: "Help text for verification button"))
+                            .accessibilityIdentifier("bitchat.peers.verify_qr")
                         }
                     },
                     onClose: {
@@ -445,6 +446,7 @@ struct ContentPeopleListView: View {
                 // ordering.
                 .id(activeChannelID)
             }
+            .accessibilityIdentifier("bitchat.peers.list")
             #if os(iOS)
             .scrollDismissesKeyboard(.interactively)
             #endif
