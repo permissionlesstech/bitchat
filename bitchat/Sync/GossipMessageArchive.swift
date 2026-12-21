@@ -112,22 +112,36 @@ final class GossipMessageArchive {
         }
     }
 
-    func wipe() {
-        guard let fileURL else { return }
-        try? FileManager.default.removeItem(at: fileURL)
+    /// Panic wipe: removes the archived public-message file and returns `true`
+    /// only when the file is confirmed absent on disk.
+    @discardableResult
+    func wipe() -> Bool {
+        guard let fileURL else { return true }
+        do {
+            try FileManager.default.removeItem(at: fileURL)
+            return true
+        } catch {
+            if AppSupportFileStore.isMissingFileError(error) {
+                return true
+            }
+            SecureLogger.error("Failed to wipe gossip archive: \(error)", category: .security)
+            return !FileManager.default.fileExists(atPath: fileURL.path)
+        }
     }
 
     /// Panic-wipe hook for callers that don't hold the live instance.
-    static func wipeDefault() {
-        GossipMessageArchive().wipe()
+    @discardableResult
+    static func wipeDefault() -> Bool {
+        guard let url = defaultFileURL(create: false) else { return false }
+        return GossipMessageArchive(fileURL: url).wipe()
     }
 
-    private static func defaultFileURL() -> URL? {
+    private static func defaultFileURL(create: Bool = true) -> URL? {
         guard let base = try? FileManager.default.url(
             for: .applicationSupportDirectory,
             in: .userDomainMask,
             appropriateFor: nil,
-            create: true
+            create: create
         ) else { return nil }
         return base
             .appendingPathComponent("sync", isDirectory: true)

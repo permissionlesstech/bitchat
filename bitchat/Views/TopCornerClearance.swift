@@ -98,6 +98,23 @@ extension TopCornerClearance {
         max(0, reach - contentInset)
     }
 
+    /// Extra horizontal padding for content starting `contentTopOffset` points
+    /// below the top edge of the safe area, avoiding full-radius over-insetting
+    /// on zero-top-inset curved displays (e.g. Duo's 55pt bezel only intrudes
+    /// ~18pt at y = 14pt, not the full 55pt).
+    static func contentPadding(
+        forCornerRadius reach: CGFloat,
+        contentTopOffset: CGFloat,
+        baseInset: CGFloat
+    ) -> CGFloat {
+        guard reach > 0 else { return 0 }
+        let effectiveY = max(0, contentTopOffset)
+        guard reach > effectiveY else { return 0 }
+        let dy = reach - effectiveY
+        let arcIntrusion = reach - sqrt(max(0, reach * reach - dy * dy))
+        return max(0, arcIntrusion - max(0, baseInset))
+    }
+
     /// Computes exact horizontal intrusion of a circular display corner of
     /// radius `R` at `y = safeTop`:
     /// `intrusion = R - sqrt(R^2 - (R - safeTop)^2)` minus `safeSideInset`.

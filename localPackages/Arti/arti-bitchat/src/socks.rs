@@ -3,16 +3,17 @@
 //! Implements a minimal SOCKS5 server that forwards connections through Tor.
 
 use std::collections::HashMap;
-use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use arti_client::{IntoTorAddr, IsolationToken, StreamPrefs, TorAddr, TorClient};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
 use tor_rtcompat::PreferredRuntime;
 
 // SOCKS5 constants
@@ -28,33 +29,114 @@ const SOCKS5_REP_SUCCESS: u8 = 0x00;
 const SOCKS5_REP_FAILURE: u8 = 0x01;
 const SOCKS5_REP_CONN_REFUSED: u8 = 0x05;
 const SOCKS5_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const SOCKS5_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_ISOLATION_TOKENS: usize = 256;
 
+/// Per-run SOCKS5 RFC 1929 authentication secret. Zeroized on drop.
+pub struct AuthSecret(Vec<u8>);
+
+impl AuthSecret {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for AuthSecret {
+    fn drop(&mut self) {
+        for byte in &mut self.0 {
+            // SAFETY: `byte` is a valid mutable reference to an element inside `self.0`.
+            unsafe {
+                std::ptr::write_volatile(byte, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
+}
+
+/// Constant-time equality over byte slices of equal length.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Verifies in constant time (with respect to secret bytes) that `passwd`
+/// either equals `expected_secret` or begins with `<expected_secret>:`.
+fn verify_auth_secret(passwd: &[u8], expected_secret: &[u8]) -> bool {
+    if expected_secret.is_empty() || passwd.len() < expected_secret.len() {
+        return false;
+    }
+    let prefix_matches = ct_eq(&passwd[..expected_secret.len()], expected_secret);
+    let delimiter_ok =
+        passwd.len() == expected_secret.len() || passwd[expected_secret.len()] == b':';
+    prefix_matches & delimiter_ok
+}
+
+struct IsolationRegistryState {
+    next_seq: u64,
+    entries: HashMap<(Vec<u8>, Vec<u8>), (IsolationToken, u64)>,
+}
+
 /// Maps SOCKS5 RFC 1929 `(username, password)` credentials to Arti circuit
-/// `IsolationToken`s so callers can isolate Tor circuits per context (e.g. DM
-/// vs geohash vs Blossom vs directory) via standard `CFNetwork` SOCKS auth.
-#[derive(Default)]
+/// `IsolationToken`s with bounded LRU eviction so active contexts keep their
+/// circuit isolation tokens even when ephemeral contexts churn.
 pub struct IsolationRegistry {
-    tokens: Mutex<HashMap<(Vec<u8>, Vec<u8>), IsolationToken>>,
+    state: Mutex<IsolationRegistryState>,
+    capacity: usize,
+}
+
+impl Default for IsolationRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl IsolationRegistry {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_capacity(MAX_ISOLATION_TOKENS)
+    }
+
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(IsolationRegistryState {
+                next_seq: 0,
+                entries: HashMap::new(),
+            }),
+            capacity: capacity.max(1),
+        }
     }
 
     fn token_for(&self, key: (Vec<u8>, Vec<u8>)) -> IsolationToken {
-        let Ok(mut map) = self.tokens.lock() else {
+        let Ok(mut state) = self.state.lock() else {
             return IsolationToken::new();
         };
-        if let Some(existing) = map.get(&key) {
-            return *existing;
+        state.next_seq = state.next_seq.wrapping_add(1);
+        let seq = state.next_seq;
+        if let Some((token, last_used)) = state.entries.get_mut(&key) {
+            *last_used = seq;
+            return *token;
         }
-        if map.len() >= MAX_ISOLATION_TOKENS {
-            map.clear();
+        if state.entries.len() >= self.capacity {
+            if let Some(lru_key) = state
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(k, _)| k.clone())
+            {
+                state.entries.remove(&lru_key);
+            }
         }
         let token = IsolationToken::new();
-        map.insert(key, token);
+        state.entries.insert(key, (token, seq));
         token
     }
 }
@@ -65,112 +147,68 @@ struct ParsedSocksRequest {
     isolation_key: Option<(Vec<u8>, Vec<u8>)>,
 }
 
-/// Handle a single SOCKS5 connection, cancelling promptly when `shutdown` signals.
+/// Handle a single SOCKS5 connection.
 pub async fn handle_socks_connection(
     mut stream: TcpStream,
     peer_addr: SocketAddr,
     client: Arc<TorClient<PreferredRuntime>>,
     isolation: Arc<IsolationRegistry>,
-    shutdown: watch::Receiver<bool>,
+    expected_auth_secret: Option<Arc<AuthSecret>>,
 ) -> io::Result<()> {
     // Disable Nagle on the local loopback socket to avoid delayed-ACK stalls on
     // small SOCKS5 handshake replies and WebSocket control/event frames.
     let _ = stream.set_nodelay(true);
 
-    run_socks_session(
-        &mut stream,
-        peer_addr,
-        &isolation,
-        shutdown,
-        move |tor_addr, token| async move {
-            if let Some(token) = token {
-                let mut prefs = StreamPrefs::new();
-                prefs.set_isolation(token);
-                client
-                    .connect_with_prefs(tor_addr, &prefs)
-                    .await
-                    .map_err(|e| e.to_string())
-            } else {
-                client.connect(tor_addr).await.map_err(|e| e.to_string())
-            }
-        },
-    )
-    .await
-}
-
-async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
-    let _ = shutdown.wait_for(|shutting_down| *shutting_down).await;
-}
-
-async fn run_socks_session<S, C, Fut, T>(
-    stream: &mut S,
-    peer_addr: SocketAddr,
-    isolation: &IsolationRegistry,
-    mut shutdown: watch::Receiver<bool>,
-    connect_fn: C,
-) -> io::Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-    T: AsyncRead + AsyncWrite + Unpin,
-    C: FnOnce(TorAddr, Option<IsolationToken>) -> Fut,
-    Fut: Future<Output = Result<T, String>>,
-{
-    tokio::select! {
-        biased;
-        _ = wait_for_shutdown(&mut shutdown) => {
-            tracing::debug!("SOCKS connection from {} cancelled by shutdown", peer_addr);
-            Ok(())
-        }
-        res = run_socks_session_inner(stream, peer_addr, isolation, connect_fn) => res,
-    }
-}
-
-async fn run_socks_session_inner<S, C, Fut, T>(
-    stream: &mut S,
-    peer_addr: SocketAddr,
-    isolation: &IsolationRegistry,
-    connect_fn: C,
-) -> io::Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-    T: AsyncRead + AsyncWrite + Unpin,
-    C: FnOnce(TorAddr, Option<IsolationToken>) -> Fut,
-    Fut: Future<Output = Result<T, String>>,
-{
     // Bound the local SOCKS5 greeting + request handshake so a stalled client
     // cannot leak tasks or file descriptors indefinitely.
+    let expected_secret_bytes = expected_auth_secret.as_deref().map(AuthSecret::as_bytes);
     let parsed = tokio::time::timeout(
         SOCKS5_HANDSHAKE_TIMEOUT,
-        read_socks5_request(stream, peer_addr),
+        read_socks5_request(&mut stream, peer_addr, expected_secret_bytes),
     )
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 handshake timed out"))??;
 
-    let token = parsed.isolation_key.map(|key| isolation.token_for(key));
-    let mut tor_stream = match connect_fn(parsed.tor_addr, token).await {
+    let connect_result = if let Some(key) = parsed.isolation_key {
+        let mut prefs = StreamPrefs::new();
+        prefs.set_isolation(isolation.token_for(key));
+        client.connect_with_prefs(parsed.tor_addr, &prefs).await
+    } else {
+        client.connect(parsed.tor_addr).await
+    };
+
+    let mut tor_stream = match connect_result {
         Ok(s) => s,
         Err(e) => {
             tracing::debug!("Tor connect failed: {}", e);
-            send_reply(stream, SOCKS5_REP_CONN_REFUSED).await?;
-            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, e));
+            send_reply(&mut stream, SOCKS5_REP_CONN_REFUSED).await?;
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                e.to_string(),
+            ));
         }
     };
 
     // Send success reply
     // Reply: VER | REP | RSV | ATYP | BND.ADDR | BND.PORT
     // We use 0.0.0.0:0 as the bound address since we're proxying
-    send_reply(stream, SOCKS5_REP_SUCCESS).await?;
+    send_reply(&mut stream, SOCKS5_REP_SUCCESS).await?;
 
     // Full-duplex bidirectional copy that preserves TCP half-close semantics
-    // (client EOF propagates shutdown to Tor without truncating the response).
-    if let Err(e) = proxy_bidirectional(stream, &mut tor_stream).await {
+    // (client EOF propagates shutdown to Tor without truncating the response)
+    // while closing completely idle streams after `SOCKS5_STREAM_IDLE_TIMEOUT`.
+    if let Err(e) = proxy_bidirectional(&mut stream, &mut tor_stream).await {
         tracing::debug!("SOCKS bidirectional copy error for {}: {}", peer_addr, e);
     }
 
     Ok(())
 }
 
-async fn read_socks5_request<S>(stream: &mut S, peer_addr: SocketAddr) -> io::Result<ParsedSocksRequest>
+async fn read_socks5_request<S>(
+    stream: &mut S,
+    peer_addr: SocketAddr,
+    expected_auth_secret: Option<&[u8]>,
+) -> io::Result<ParsedSocksRequest>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -190,8 +228,9 @@ where
     let mut methods = vec![0u8; nmethods];
     stream.read_exact(&mut methods).await?;
 
-    // Prefer RFC 1929 username/password when offered so callers can pass
-    // per-context circuit isolation tokens; fall back to no-auth.
+    // When a per-run auth secret is configured, require RFC 1929 username/password
+    // auth and reject AUTH_NONE. Otherwise prefer userpass for circuit isolation
+    // and fall back to no-auth for legacy callers.
     let isolation_key = if methods.contains(&SOCKS5_AUTH_USERPASS) {
         stream.write_all(&[SOCKS5_VERSION, SOCKS5_AUTH_USERPASS]).await?;
 
@@ -214,13 +253,23 @@ where
         let mut passwd = vec![0u8; plen];
         stream.read_exact(&mut passwd).await?;
 
+        if let Some(secret) = expected_auth_secret {
+            if !verify_auth_secret(&passwd, secret) {
+                let _ = stream.write_all(&[SOCKS5_USERPASS_VERSION, 0x01]).await;
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "SOCKS5 authentication failed",
+                ));
+            }
+        }
+
         stream.write_all(&[SOCKS5_USERPASS_VERSION, 0x00]).await?;
         if uname.is_empty() && passwd.is_empty() {
             None
         } else {
             Some((uname, passwd))
         }
-    } else if methods.contains(&SOCKS5_AUTH_NONE) {
+    } else if expected_auth_secret.is_none() && methods.contains(&SOCKS5_AUTH_NONE) {
         stream.write_all(&[SOCKS5_VERSION, SOCKS5_AUTH_NONE]).await?;
         None
     } else {
@@ -336,12 +385,118 @@ fn build_domain_tor_addr(domain: &[u8], port: u16) -> Result<TorAddr, String> {
     (host, port).into_tor_addr().map_err(|e| e.to_string())
 }
 
+struct ActivityTracked<'a, T: ?Sized> {
+    inner: &'a mut T,
+    start: tokio::time::Instant,
+    last_activity_ns: &'a AtomicU64,
+}
+
+impl<'a, T: ?Sized> ActivityTracked<'a, T> {
+    fn record_activity(&self) {
+        let elapsed = tokio::time::Instant::now()
+            .saturating_duration_since(self.start)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        self.last_activity_ns.fetch_max(elapsed, Ordering::Release);
+    }
+}
+
+impl<'a, T: AsyncRead + Unpin + ?Sized> AsyncRead for ActivityTracked<'a, T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut *self.inner).poll_read(cx, buf);
+        if matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.record_activity();
+        }
+        res
+    }
+}
+
+impl<'a, T: AsyncWrite + Unpin + ?Sized> AsyncWrite for ActivityTracked<'a, T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let res = Pin::new(&mut *self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = res {
+            if n > 0 {
+                self.record_activity();
+            }
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn wait_for_idle(
+    start: tokio::time::Instant,
+    last_activity_ns: &AtomicU64,
+    idle_timeout: Duration,
+) {
+    let mut deadline = start + idle_timeout;
+    loop {
+        tokio::time::sleep_until(deadline).await;
+        let last_ns = last_activity_ns.load(Ordering::Acquire);
+        let next_deadline = start + Duration::from_nanos(last_ns) + idle_timeout;
+        if tokio::time::Instant::now() >= next_deadline {
+            return;
+        }
+        deadline = next_deadline;
+    }
+}
+
 async fn proxy_bidirectional<A, B>(a: &mut A, b: &mut B) -> io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
-    tokio::io::copy_bidirectional(a, b).await
+    proxy_bidirectional_with_timeout(a, b, SOCKS5_STREAM_IDLE_TIMEOUT).await
+}
+
+async fn proxy_bidirectional_with_timeout<A, B>(
+    a: &mut A,
+    b: &mut B,
+    idle_timeout: Duration,
+) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    let start = tokio::time::Instant::now();
+    let last_activity_ns = AtomicU64::new(0);
+    let mut tracked_a = ActivityTracked {
+        inner: a,
+        start,
+        last_activity_ns: &last_activity_ns,
+    };
+    let mut tracked_b = ActivityTracked {
+        inner: b,
+        start,
+        last_activity_ns: &last_activity_ns,
+    };
+
+    tokio::select! {
+        biased;
+        res = tokio::io::copy_bidirectional(&mut tracked_a, &mut tracked_b) => res,
+        _ = wait_for_idle(start, &last_activity_ns, idle_timeout) => {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "SOCKS5 stream idle timeout",
+            ))
+        }
+    }
 }
 
 async fn send_reply<S>(stream: &mut S, rep: u8) -> io::Result<()>
@@ -394,6 +549,64 @@ mod tests {
         assert_eq!(r_to_c, 24);
     }
 
+    #[tokio::test]
+    async fn proxy_bidirectional_idle_timeout_closes_wedged_stream() {
+        let (_client_end, mut proxy_client) = tokio::io::duplex(256);
+        let (_remote_end, mut proxy_remote) = tokio::io::duplex(256);
+
+        let start = std::time::Instant::now();
+        let err = proxy_bidirectional_with_timeout(
+            &mut proxy_client,
+            &mut proxy_remote,
+            Duration::from_millis(60),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "idle timeout should fire promptly"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_bidirectional_active_traffic_resets_idle_deadline() {
+        let (mut client_end, mut proxy_client) = tokio::io::duplex(256);
+        let (mut proxy_remote, mut remote_end) = tokio::io::duplex(256);
+
+        let proxy = tokio::spawn(async move {
+            proxy_bidirectional_with_timeout(
+                &mut proxy_client,
+                &mut proxy_remote,
+                Duration::from_millis(120),
+            )
+            .await
+        });
+
+        // Exchange frames every 40ms across 6 rounds (~240ms total, 2x the 120ms
+        // idle timeout) in both directions: stream must stay alive and complete cleanly.
+        for round in 0..6u8 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let ping = [b'p', round];
+            client_end.write_all(&ping).await.unwrap();
+            let mut got_ping = [0u8; 2];
+            remote_end.read_exact(&mut got_ping).await.unwrap();
+            assert_eq!(got_ping, ping);
+
+            let pong = [b'q', round];
+            remote_end.write_all(&pong).await.unwrap();
+            let mut got_pong = [0u8; 2];
+            client_end.read_exact(&mut got_pong).await.unwrap();
+            assert_eq!(got_pong, pong);
+        }
+
+        client_end.shutdown().await.unwrap();
+        remote_end.shutdown().await.unwrap();
+        let (c_to_r, r_to_c) = proxy.await.unwrap().unwrap();
+        assert_eq!(c_to_r, 12);
+        assert_eq!(r_to_c, 12);
+    }
+
     #[test]
     fn build_domain_tor_addr_validates_host_and_port() {
         assert!(build_domain_tor_addr(b"relay.damus.io", 443).is_ok());
@@ -405,13 +618,34 @@ mod tests {
         assert!(build_domain_tor_addr(b"\xff\xfe", 443).is_err());
     }
 
+    #[test]
+    fn verify_auth_secret_matches_exact_or_colon_prefixed_only() {
+        let secret = b"0123456789abcdef0123456789abcdef";
+        assert!(verify_auth_secret(secret, secret));
+        assert!(verify_auth_secret(
+            b"0123456789abcdef0123456789abcdef:epoch-nonce-1",
+            secret
+        ));
+        assert!(!verify_auth_secret(
+            b"0123456789abcdef0123456789abcdefX:epoch",
+            secret
+        ));
+        assert!(!verify_auth_secret(
+            b"0123456789abcdef0123456789abcde0:epoch",
+            secret
+        ));
+        assert!(!verify_auth_secret(b"short", secret));
+        assert!(!verify_auth_secret(b"", secret));
+        assert!(!verify_auth_secret(secret, b""));
+    }
+
     #[tokio::test]
     async fn socks5_handshake_rejects_port_zero_with_failure_reply() {
         let (mut client_end, mut server_end) = tokio::io::duplex(256);
         let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
 
         let server = tokio::spawn(async move {
-            read_socks5_request(&mut server_end, peer).await
+            read_socks5_request(&mut server_end, peer, None).await
         });
 
         client_end.write_all(&[SOCKS5_VERSION, 1, SOCKS5_AUTH_NONE]).await.unwrap();
@@ -438,7 +672,7 @@ mod tests {
         let peer: SocketAddr = "127.0.0.1:50001".parse().unwrap();
 
         let server = tokio::spawn(async move {
-            read_socks5_request(&mut server_end, peer).await
+            read_socks5_request(&mut server_end, peer, None).await
         });
 
         // Offer both no-auth and RFC 1929 userpass -> server prefers userpass.
@@ -479,148 +713,148 @@ mod tests {
         assert_ne!(t1, t3);
     }
 
-    async fn perform_noauth_connect(client_end: &mut tokio::io::DuplexStream) {
-        client_end
-            .write_all(&[SOCKS5_VERSION, 1, SOCKS5_AUTH_NONE])
-            .await
-            .unwrap();
-        let mut method_reply = [0u8; 2];
-        client_end.read_exact(&mut method_reply).await.unwrap();
-        assert_eq!(method_reply, [SOCKS5_VERSION, SOCKS5_AUTH_NONE]);
-
-        let host = b"relay.damus.io";
-        let mut req = vec![
-            SOCKS5_VERSION,
-            SOCKS5_CMD_CONNECT,
-            0,
-            SOCKS5_ATYP_DOMAIN,
-            host.len() as u8,
-        ];
-        req.extend_from_slice(host);
-        req.extend_from_slice(&443u16.to_be_bytes());
-        client_end.write_all(&req).await.unwrap();
-    }
-
     #[tokio::test]
-    async fn socks_session_cancels_during_handshake_on_shutdown() {
-        let (_client_end, mut server_end) = tokio::io::duplex(256);
+    async fn socks5_auth_secret_rejects_no_auth_and_wrong_secret_and_accepts_valid_prefix() {
+        let secret = b"deadbeefcafebabe0011223344556677";
         let peer: SocketAddr = "127.0.0.1:50002".parse().unwrap();
-        let isolation = IsolationRegistry::new();
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        let task = tokio::spawn(async move {
-            run_socks_session(&mut server_end, peer, &isolation, shutdown_rx, |_, _| async {
-                Ok::<tokio::io::DuplexStream, String>(tokio::io::duplex(64).0)
-            })
-            .await
-        });
+        // 1. AUTH_NONE only must be rejected with 0xFF.
+        {
+            let (mut client_end, mut server_end) = tokio::io::duplex(256);
+            let server = tokio::spawn(async move {
+                read_socks5_request(&mut server_end, peer, Some(secret)).await
+            });
+            client_end
+                .write_all(&[SOCKS5_VERSION, 1, SOCKS5_AUTH_NONE])
+                .await
+                .unwrap();
+            let mut reply = [0u8; 2];
+            client_end.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply, [SOCKS5_VERSION, 0xFF]);
+            let err = server.await.unwrap().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
 
-        tokio::task::yield_now().await;
-        shutdown_tx.send(true).unwrap();
-        let res = tokio::time::timeout(Duration::from_secs(1), task)
-            .await
-            .expect("shutdown must cancel parked handshake immediately")
-            .unwrap();
-        assert!(res.is_ok());
+        // 2. Wrong RFC 1929 password must be rejected with [0x01, 0x01].
+        {
+            let (mut client_end, mut server_end) = tokio::io::duplex(256);
+            let server = tokio::spawn(async move {
+                read_socks5_request(&mut server_end, peer, Some(secret)).await
+            });
+            client_end
+                .write_all(&[SOCKS5_VERSION, 2, SOCKS5_AUTH_NONE, SOCKS5_AUTH_USERPASS])
+                .await
+                .unwrap();
+            let mut method_reply = [0u8; 2];
+            client_end.read_exact(&mut method_reply).await.unwrap();
+            assert_eq!(method_reply, [SOCKS5_VERSION, SOCKS5_AUTH_USERPASS]);
+
+            let user = b"nostr-dm";
+            let bad_pass = b"wrongsecret:epoch1";
+            let mut auth = vec![SOCKS5_USERPASS_VERSION, user.len() as u8];
+            auth.extend_from_slice(user);
+            auth.push(bad_pass.len() as u8);
+            auth.extend_from_slice(bad_pass);
+            client_end.write_all(&auth).await.unwrap();
+
+            let mut auth_reply = [0u8; 2];
+            client_end.read_exact(&mut auth_reply).await.unwrap();
+            assert_eq!(auth_reply, [SOCKS5_USERPASS_VERSION, 0x01]);
+            let err = server.await.unwrap().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+
+        // 3. Valid `<secret>:<nonce>` succeeds and preserves distinct isolation keys.
+        {
+            let (mut client_end, mut server_end) = tokio::io::duplex(256);
+            let server = tokio::spawn(async move {
+                read_socks5_request(&mut server_end, peer, Some(secret)).await
+            });
+            client_end
+                .write_all(&[SOCKS5_VERSION, 2, SOCKS5_AUTH_NONE, SOCKS5_AUTH_USERPASS])
+                .await
+                .unwrap();
+            let mut method_reply = [0u8; 2];
+            client_end.read_exact(&mut method_reply).await.unwrap();
+            assert_eq!(method_reply, [SOCKS5_VERSION, SOCKS5_AUTH_USERPASS]);
+
+            let user = b"nostr-dm";
+            let pass = b"deadbeefcafebabe0011223344556677:epoch-1";
+            let mut auth = vec![SOCKS5_USERPASS_VERSION, user.len() as u8];
+            auth.extend_from_slice(user);
+            auth.push(pass.len() as u8);
+            auth.extend_from_slice(pass);
+            client_end.write_all(&auth).await.unwrap();
+
+            let mut auth_reply = [0u8; 2];
+            client_end.read_exact(&mut auth_reply).await.unwrap();
+            assert_eq!(auth_reply, [SOCKS5_USERPASS_VERSION, 0x00]);
+
+            let host = b"relay.damus.io";
+            let mut req = vec![
+                SOCKS5_VERSION,
+                SOCKS5_CMD_CONNECT,
+                0,
+                SOCKS5_ATYP_DOMAIN,
+                host.len() as u8,
+            ];
+            req.extend_from_slice(host);
+            req.extend_from_slice(&443u16.to_be_bytes());
+            client_end.write_all(&req).await.unwrap();
+
+            let parsed = server.await.unwrap().unwrap();
+            assert_eq!(
+                parsed.isolation_key,
+                Some((user.to_vec(), pass.to_vec()))
+            );
+
+            let registry = IsolationRegistry::new();
+            let dm_t1 = registry.token_for((user.to_vec(), pass.to_vec()));
+            let dm_t2 = registry.token_for((user.to_vec(), pass.to_vec()));
+            let dm_rot = registry.token_for((
+                user.to_vec(),
+                b"deadbeefcafebabe0011223344556677:epoch-1-1".to_vec(),
+            ));
+            let geo_t = registry.token_for((b"nostr-geo:9q8yy".to_vec(), pass.to_vec()));
+            assert_eq!(dm_t1, dm_t2);
+            assert_ne!(dm_t1, dm_rot);
+            assert_ne!(dm_t1, geo_t);
+        }
     }
 
-    #[tokio::test]
-    async fn socks_session_cancels_during_connect_and_drops_captured_resource() {
-        let (mut client_end, mut server_end) = tokio::io::duplex(256);
-        let peer: SocketAddr = "127.0.0.1:50003".parse().unwrap();
-        let isolation = IsolationRegistry::new();
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    #[test]
+    fn isolation_registry_lru_evicts_only_oldest_unused_entry_at_capacity() {
+        let registry = IsolationRegistry::new();
+        let mut initial_tokens = Vec::with_capacity(MAX_ISOLATION_TOKENS);
+        for i in 0..MAX_ISOLATION_TOKENS {
+            let key = (format!("ctx-{i}").into_bytes(), b"epoch".to_vec());
+            initial_tokens.push(registry.token_for(key));
+        }
 
-        let resource = Arc::new(());
-        let weak_resource = Arc::downgrade(&resource);
-        let connect_entered = Arc::new(tokio::sync::Notify::new());
-        let connect_entered_task = connect_entered.clone();
+        // Refresh ctx-0 so ctx-1 becomes the least-recently-used key.
+        let refreshed_0 = registry.token_for((b"ctx-0".to_vec(), b"epoch".to_vec()));
+        assert_eq!(refreshed_0, initial_tokens[0]);
 
-        let task = tokio::spawn(async move {
-            run_socks_session(
-                &mut server_end,
-                peer,
-                &isolation,
-                shutdown_rx,
-                move |_, _| async move {
-                    let _held = resource;
-                    connect_entered_task.notify_one();
-                    std::future::pending::<Result<tokio::io::DuplexStream, String>>().await
-                },
-            )
-            .await
-        });
+        // Inserting one more key past MAX_ISOLATION_TOKENS must evict ONLY ctx-1.
+        let extra = registry.token_for((b"ctx-extra".to_vec(), b"epoch".to_vec()));
+        assert_ne!(extra, initial_tokens[0]);
 
-        perform_noauth_connect(&mut client_end).await;
-        connect_entered.notified().await;
-        assert!(weak_resource.upgrade().is_some());
+        // ctx-0 and ctx-2..255 must still return their exact original tokens!
+        assert_eq!(
+            registry.token_for((b"ctx-0".to_vec(), b"epoch".to_vec())),
+            initial_tokens[0]
+        );
+        for i in 2..MAX_ISOLATION_TOKENS {
+            let key = (format!("ctx-{i}").into_bytes(), b"epoch".to_vec());
+            assert_eq!(
+                registry.token_for(key),
+                initial_tokens[i],
+                "recently used key ctx-{i} should not have been evicted"
+            );
+        }
 
-        shutdown_tx.send(true).unwrap();
-        let res = tokio::time::timeout(Duration::from_secs(1), task)
-            .await
-            .expect("shutdown must cancel parked connect immediately")
-            .unwrap();
-        assert!(res.is_ok());
-        assert!(weak_resource.upgrade().is_none());
-    }
-
-    #[tokio::test]
-    async fn socks_session_cancels_during_proxy_bidirectional_and_closes_stream() {
-        let (mut client_end, mut server_end) = tokio::io::duplex(256);
-        let peer: SocketAddr = "127.0.0.1:50004".parse().unwrap();
-        let isolation = IsolationRegistry::new();
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-        let (proxy_remote, _remote_end) = tokio::io::duplex(256);
-        let mut opt_remote = Some(proxy_remote);
-
-        let task = tokio::spawn(async move {
-            run_socks_session(&mut server_end, peer, &isolation, shutdown_rx, move |_, _| {
-                let remote = opt_remote.take().unwrap();
-                async move { Ok::<_, String>(remote) }
-            })
-            .await
-        });
-
-        perform_noauth_connect(&mut client_end).await;
-        let mut reply = [0u8; 10];
-        client_end.read_exact(&mut reply).await.unwrap();
-        assert_eq!(reply[1], SOCKS5_REP_SUCCESS);
-
-        shutdown_tx.send(true).unwrap();
-        let res = tokio::time::timeout(Duration::from_secs(1), task)
-            .await
-            .expect("shutdown must cancel parked copy_bidirectional immediately")
-            .unwrap();
-        assert!(res.is_ok());
-
-        // Dropping server_end closes the loopback side so the client observes EOF.
-        let mut buf = [0u8; 8];
-        let n = tokio::time::timeout(Duration::from_secs(1), client_end.read(&mut buf))
-            .await
-            .expect("client must observe EOF after shutdown")
-            .unwrap();
-        assert_eq!(n, 0);
-    }
-
-    #[tokio::test]
-    async fn socks_session_exits_immediately_when_shutdown_already_signalled() {
-        let (_client_end, mut server_end) = tokio::io::duplex(256);
-        let peer: SocketAddr = "127.0.0.1:50005".parse().unwrap();
-        let isolation = IsolationRegistry::new();
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        shutdown_tx.send(true).unwrap();
-
-        let res = tokio::time::timeout(
-            Duration::from_secs(1),
-            run_socks_session(&mut server_end, peer, &isolation, shutdown_rx, |_, _| async {
-                panic!("connect_fn must not run when already shutting down");
-                #[allow(unreachable_code)]
-                Ok::<tokio::io::DuplexStream, String>(tokio::io::duplex(64).0)
-            }),
-        )
-        .await
-        .expect("already-signalled shutdown must return immediately");
-        assert!(res.is_ok());
+        // ctx-1 was evicted, so requesting it now allocates a brand-new IsolationToken.
+        let recreated_1 = registry.token_for((b"ctx-1".to_vec(), b"epoch".to_vec()));
+        assert_ne!(recreated_1, initial_tokens[1]);
     }
 }

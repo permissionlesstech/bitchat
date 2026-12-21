@@ -102,6 +102,9 @@ jobs:
           swift test --parallel --quiet --package-path localPackages/BitSecp256k1
           swift test --parallel --quiet --package-path localPackages/Arti
 
+      - name: Check three-phone worksheet validation with synthetic data
+        run: swift scripts/DeviceDeliveryCheck.swift --self-test
+
       - name: Run Arti Rust unit tests
         run: |
           set -euo pipefail
@@ -193,8 +196,9 @@ jobs:
   # SPM tests do not link the shipping app targets. Build the three Release
   # targets in parallel to keep wall-clock time around ~3-4 minutes. Pull
   # requests build native arm64 for simulator/macOS for fast feedback; pushes
-  # to main validate full universal (arm64 + x86_64) slices. iOS device always
-  # links against the shipping ios-arm64 vendored Arti slice.
+  # to main and merge queue runs validate full universal (arm64 + x86_64)
+  # slices. iOS device always links against the shipping ios-arm64 vendored
+  # Arti slice.
   ios-build:
     name: Build Release (${{ matrix.name }})
     runs-on: macos-latest
@@ -252,7 +256,7 @@ jobs:
       - name: Build iOS (simulator, no signing)
         if: matrix.target == 'ios-simulator'
         env:
-          BUILD_UNIVERSAL: ${{ github.event_name == 'push' && '1' || '0' }}
+          BUILD_UNIVERSAL: ${{ (github.event_name == 'push' || github.event_name == 'merge_group') && '1' || '0' }}
         run: |
           set -o pipefail
           if [ "$BUILD_UNIVERSAL" = "1" ]; then
@@ -276,7 +280,7 @@ jobs:
       - name: Build macOS (no signing)
         if: matrix.target == 'macos'
         env:
-          BUILD_UNIVERSAL: ${{ github.event_name == 'push' && '1' || '0' }}
+          BUILD_UNIVERSAL: ${{ (github.event_name == 'push' || github.event_name == 'merge_group') && '1' || '0' }}
         run: |
           set -o pipefail
           if [ "$BUILD_UNIVERSAL" = "1" ]; then
@@ -303,12 +307,35 @@ jobs:
           xcodebuild -project bitchat.xcodeproj \
             -scheme "bitchat (macOS)" \
             -configuration Debug \
-            -destination 'generic/platform=macOS' \
+            -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath .DerivedData/macos-tests \
             ARCHS='arm64' \
             ONLY_ACTIVE_ARCH=YES \
             CODE_SIGNING_ALLOWED=NO \
             -onlyUsePackageVersionsFromResolvedFile \
             build-for-testing
+
+      # Execute deterministic host-bundle suites inside bitchat.app so macOS
+      # bundle resources excluded from SwiftPM (Localizations.zlib, Info.plist,
+      # bundled relay CSV, and AppKit/SwiftUI view hosting) are verified in CI.
+      - name: Run macOS host-bundle tests (bitchatTests_macOS)
+        if: matrix.target == 'macos'
+        run: |
+          set -o pipefail
+          xcodebuild -project bitchat.xcodeproj \
+            -scheme "bitchat (macOS)" \
+            -configuration Debug \
+            -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath .DerivedData/macos-tests \
+            -enableCodeCoverage NO \
+            -parallel-testing-enabled NO \
+            CODE_SIGNING_ALLOWED=NO \
+            -onlyUsePackageVersionsFromResolvedFile \
+            -only-testing:bitchatTests_macOS/LocalizationCoverageTests \
+            -only-testing:bitchatTests_macOS/AppInfoPlistContractTests \
+            -only-testing:bitchatTests_macOS/GeoRelayDirectoryTests \
+            -only-testing:bitchatTests_macOS/ViewSmokeTests \
+            test-without-building
 
   # The SwiftPM suite runs on macOS and already executes all cross-platform tests
   # in parallel. Select an available iPhone simulator via simctl (skipping the
@@ -316,8 +343,9 @@ jobs:
   # let xcodebuild compile with all runner cores before booting the simulator
   # (pre-booting during compilation starved the 3-vCPU runner and doubled build
   # time). Pull requests run only the iOS suites listed below for fast
-  # feedback; pushes to main run the full simulator suite (minus
-  # PerformanceBaselineTests, which is already gated in Run Swift Tests).
+  # feedback; pushes to main and merge queue runs execute the full simulator
+  # suite (minus PerformanceBaselineTests, which is already gated in Run Swift
+  # Tests).
   ios-tests:
     name: Run iOS simulator tests
     runs-on: macos-latest
@@ -375,7 +403,7 @@ jobs:
       - name: Run iOS tests
         env:
           DESTINATION_ID: ${{ steps.destination.outputs.id }}
-          RUN_FULL_IOS_SUITE: ${{ github.event_name == 'push' && '1' || '0' }}
+          RUN_FULL_IOS_SUITE: ${{ (github.event_name == 'push' || github.event_name == 'merge_group') && '1' || '0' }}
           TEST_RUNNER_BITCHAT_SKIP_PERF_BASELINES: "1"
         run: |
           set -o pipefail
@@ -389,12 +417,16 @@ jobs:
             # (scripts/tests/test_ios_pr_suite_list.py checks this), plus
             # iOS framework suites (AVFoundation, CoreLocation,
             # UserNotifications, CoreBluetooth, Share Extension).
+            # LocalizationCoverageTests also checks resources in the host app.
             # Cross-platform tests already ran in parallel in Run Swift Tests;
-            # pushes to main run the full suite.
+            # pushes to main and merge queue runs execute the full suite.
             for suite in \
               AppArchitectureTests \
+              AppRuntimeLifecycleAndDeepLinkTests \
               ComposerActionFrameTests \
+              ContentSplitLayoutTests \
               ViewSmokeTests \
+              LocalizationCoverageTests \
               PrivacyScreenTests \
               ImageUtilsTests \
               ChatMediaPreparationTests \
@@ -462,10 +494,14 @@ jobs:
     permissions:
       contents: read
     container:
-      image: swift:6.0-noble
+      # Tag for readability, digest for immutability (tags can be repointed).
+      # Bump both together, deliberately — never a floating tag.
+      image: swift:6.0-noble@sha256:2534616661192dcd95b129fa6f6a2b776ec1b3f38e31ef758f20f5b986d4f222
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+      - name: Install SQLite development headers
+        run: apt-get update && apt-get install -y --no-install-recommends libsqlite3-dev pkg-config
       - name: Build and test push-gateway on Linux
         run: swift test --package-path push-gateway

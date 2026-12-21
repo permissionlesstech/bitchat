@@ -231,7 +231,8 @@ struct ConnectivityStatusBanner: View {
                                 .frame(height: 0.5)
                         }
                 } else {
-                    palette.cardBackground
+                    Rectangle()
+                        .fill(palette.cardBackground)
                         .overlay(alignment: .bottom) {
                             Rectangle()
                                 .fill(palette.divider)
@@ -239,9 +240,11 @@ struct ConnectivityStatusBanner: View {
                         }
                 }
             } else {
-                Color.red.opacity(0.12)
+                Rectangle()
+                    .fill(Color.red.opacity(0.12))
             }
         }
+        .clipped()
         .accessibilityElement(children: .combine)
     }
 }

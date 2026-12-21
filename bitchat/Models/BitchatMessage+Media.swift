@@ -21,15 +21,18 @@ extension BitchatMessage {
 
         static let shared = Cache()
         private init() {
-            do {
-                let base = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-                let filesDir = base.appendingPathComponent("files", isDirectory: true)
-                try FileManager.default.createDirectory(at: filesDir, withIntermediateDirectories: true, attributes: BLEIncomingFileStore.mediaProtectionAttributes)
-                self.filesDir = filesDir
-            } catch {
-                filesDir = nil
-            }
+            filesDir = try? BitchatMessage.makeFilesDirectory()
         }
+    }
+
+    static func makeFilesDirectory(
+        in baseDirectory: URL? = nil,
+        fileManager: FileManager = .default
+    ) throws -> URL {
+        try BLEIncomingFileStore.createMediaDirectoryTree(
+            in: baseDirectory,
+            fileManager: fileManager
+        )
     }
 
     func mediaAttachment(for nickname: String) -> Media? {

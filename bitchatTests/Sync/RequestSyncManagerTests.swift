@@ -80,6 +80,33 @@ final class RequestSyncManagerTests: XCTestCase {
         XCTAssertFalse(manager.isValidResponse(from: responder, isRSR: true))
     }
 
+    func test_isValidResponse_slidesActiveUnicastStreamUpToMaxLifetime() {
+        let clock = MutableSyncClock(now: 1_000)
+        let manager = RequestSyncManager(
+            responseWindow: 30,
+            maxResponseLifetime: 100,
+            now: { clock.now }
+        )
+        let responder = PeerID(str: "abababababababab")
+        let idlePeer = PeerID(str: "cdcdcdcdcdcdcdcd")
+
+        manager.registerRequest(to: responder)
+        manager.registerRequest(to: idlePeer)
+
+        // Streaming RSR chunks every 25s keeps `responder` valid past the initial 30s
+        // window (supporting ~60s 1 MiB synced media transfers), while `idlePeer` expires.
+        for tick in [1_025.0, 1_050.0, 1_075.0, 1_095.0] {
+            clock.now = tick
+            XCTAssertTrue(manager.isValidResponse(from: responder, isRSR: true), "tick \(tick)")
+        }
+        clock.now = 1_035
+        XCTAssertFalse(manager.isValidResponse(from: idlePeer, isRSR: true))
+
+        // Hard `maxResponseLifetime` ceiling bounds total duration even under continuous traffic.
+        clock.now = 1_101
+        XCTAssertFalse(manager.isValidResponse(from: responder, isRSR: true))
+    }
+
     private func waitUntil(
         timeout: TimeInterval = TestConstants.settleTimeout,
         condition: @escaping () -> Bool

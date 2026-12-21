@@ -49,7 +49,7 @@ The settings UI states this while the toggle is off.
 
 ## Relays
 
-Private messages target the built-in relay set plus any relays added by hand (`NostrRelaySettings`, capped at 8). The built-in set is four well-known clearnet hostnames, so adding custom `wss://` or `.onion` relays lets users work around filters blocking those hosts. Cleartext `ws://` is rejected on clearnet hosts and only permitted for `.onion` addresses; `arti-client` is built with `onion-service-client` (`allow_onion_addrs(true)`) so v3 `.onion` relays route natively over Tor.
+Private messages target the built-in relay set plus any relays added by hand (`NostrRelaySettings`, capped at 8). The built-in set is four well-known clearnet hostnames, so adding custom `wss://` or `.onion` relays lets users work around filters blocking those hosts. Cleartext `ws://` is rejected on clearnet hosts and only permitted for `.onion` addresses; `arti-client` is built with `onion-service-client` (`allow_onion_addrs(true)`) so v3 `.onion` relays route natively over Tor. When every one of these DM relays fails over Tor, `NostrRelayManager` gives the `.nostrDM` context a fresh circuit (`TorURLSession.rotateSession(for:)`) and tries again. After two such failed rounds while the app is in the foreground and Tor still reports ready, it restarts Arti, on the theory that its guard connections went dead without Tor noticing. A second restart can follow 120 seconds after the first, and each later gap is twice the one before, up to 30 minutes, until a DM relay connects. This keeps a relay-side block, which a restart cannot fix, from restarting Arti every two minutes.
 
 ## Artifact maintenance
 

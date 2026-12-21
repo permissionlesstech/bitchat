@@ -15,27 +15,35 @@ import BitFoundation
 /// Allows attributing RSR (Request-Sync Response) packets to specific peers
 /// that we have actively requested sync from.
 final class RequestSyncManager {
-    
+
+    private struct PendingRequest {
+        let requestedAt: TimeInterval
+        var lastActivityAt: TimeInterval
+    }
+
     private let lock = NSLock()
-    private var pendingRequests: [PeerID: TimeInterval] = [:]
+    private var pendingRequests: [PeerID: PendingRequest] = [:]
     private var lastBroadcastRequest: TimeInterval?
     private let responseWindow: TimeInterval
+    private let maxResponseLifetime: TimeInterval
     private let now: () -> TimeInterval
-    
+
     init(
         responseWindow: TimeInterval = 30.0,
+        maxResponseLifetime: TimeInterval = 300.0,
         now: @escaping () -> TimeInterval = { Date().timeIntervalSince1970 }
     ) {
         self.responseWindow = responseWindow
+        self.maxResponseLifetime = max(responseWindow, maxResponseLifetime)
         self.now = now
     }
-    
+
     /// Register that we are sending a sync request to a peer.
     /// - Parameter peerID: The peer we are requesting sync from
     func registerRequest(to peerID: PeerID) {
         let now = self.now()
         lock.withLock {
-            pendingRequests[peerID] = now
+            pendingRequests[peerID] = PendingRequest(requestedAt: now, lastActivityAt: now)
         }
         SecureLogger.debug("Registering sync request to \(peerID.id.prefix(8))…", category: .sync)
     }
@@ -48,41 +56,60 @@ final class RequestSyncManager {
         }
         SecureLogger.debug("Registering broadcast sync request", category: .sync)
     }
-    
+
     /// Check if a packet from a peer is a valid response to a sync request.
     ///
-    /// - Parameters:
-    ///   - peerID: The sender of the packet
-    ///   - isRSR: Whether the packet is marked as a Request-Sync Response
-    /// - Returns: true if we have a pending request for this peer and the window is open
+    /// Unicast sync windows slide on active RSR arrivals up to `maxResponseLifetime`
+    /// so multi-fragment synced media (~60s for 1 MiB over BLE) is not cut off mid-stream,
+    /// while discovery broadcast windows stay strictly bounded to `responseWindow`.
     func isValidResponse(from peerID: PeerID, isRSR: Bool) -> Bool {
         guard isRSR else { return false }
-        
-        let (requestTime, broadcastRequestTime) = lock.withLock {
-            (pendingRequests[peerID], lastBroadcastRequest)
-        }
+
         let currentTime = self.now()
-        if let requestTime, currentTime - requestTime <= responseWindow {
-            return true
+        enum Evaluation {
+            case accepted
+            case expired
+            case unsolicited
         }
-        if let broadcastRequestTime, currentTime - broadcastRequestTime <= responseWindow {
-            return true
+        let outcome: Evaluation = lock.withLock {
+            if var entry = pendingRequests[peerID] {
+                if currentTime - entry.lastActivityAt <= responseWindow,
+                   currentTime - entry.requestedAt <= maxResponseLifetime {
+                    if currentTime > entry.lastActivityAt {
+                        entry.lastActivityAt = currentTime
+                        pendingRequests[peerID] = entry
+                    }
+                    return .accepted
+                }
+            }
+            if let broadcastRequestTime = lastBroadcastRequest,
+               currentTime - broadcastRequestTime <= responseWindow {
+                return .accepted
+            }
+            return (pendingRequests[peerID] != nil || lastBroadcastRequest != nil)
+                ? .expired
+                : .unsolicited
         }
-        if requestTime != nil || broadcastRequestTime != nil {
+        switch outcome {
+        case .accepted:
+            return true
+        case .expired:
             SecureLogger.warning("Received RSR packet from \(peerID.id.prefix(8))… outside of response window", category: .security)
-        } else {
+            return false
+        case .unsolicited:
             SecureLogger.warning("Received unsolicited RSR packet from \(peerID.id.prefix(8))…", category: .security)
+            return false
         }
-        return false
     }
-    
+
     /// Periodic cleanup of expired requests
     func cleanup() {
         let now = self.now()
         let removed: Int = lock.withLock {
             let originalCount = pendingRequests.count
-            pendingRequests = pendingRequests.filter { _, timestamp in
-                now - timestamp <= responseWindow
+            pendingRequests = pendingRequests.filter { _, entry in
+                now - entry.lastActivityAt <= responseWindow
+                    && now - entry.requestedAt <= maxResponseLifetime
             }
             if let broadcast = lastBroadcastRequest, now - broadcast > responseWindow {
                 lastBroadcastRequest = nil

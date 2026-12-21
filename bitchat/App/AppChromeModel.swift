@@ -7,14 +7,13 @@ import Observation
 @Observable
 @MainActor
 final class AppChromeModel {
-    private(set) var hasUnreadPrivateMessages = false
+    var hasUnreadPrivateMessages: Bool {
+        privateInboxModel.hasUnreadConversations
+    }
     var nickname: String
     var showingFingerprintFor: PeerID?
     var isAppInfoPresented = false
     var isNoticesSheetPresented = false
-    /// When the sheet is opened for "notes left here" (empty mesh timeline),
-    /// it should land on the geo tab instead of the channel-derived default.
-    var noticesSheetPrefersGeoTab = false
     var showBluetoothAlert = false
     var bluetoothAlertMessage = ""
     var bluetoothState: CBManagerState = .unknown
@@ -34,12 +33,38 @@ final class AppChromeModel {
     private(set) var panicWipeBlocked = false
     /// One-shot tab switch requested by notification tap routing (consumed by ContentView).
     var requestedRootTab: AppRootTab?
+    /// One-shot friend or crew invite link opened from a URL (consumed by
+    /// `PendingFriendInviteSheet`). Opening a link does not accept it: the Add
+    /// Friend sheet shows it, and only that sheet's Add button accepts the invite.
+    struct PendingFriendInvite: Equatable {
+        let link: String
+        let sceneID: UUID?
+    }
+    private(set) var pendingFriendInvite: PendingFriendInvite?
+    struct FriendInviteConfirmation: Identifiable {
+        let id = UUID()
+        let link: String
+    }
+
+    /// Each window or sheet owns its own confirmation, including the time
+    /// between consuming a link and presenting the sheet.
+    private(set) var activeFriendInviteConfirmations: Set<UUID> = []
+    /// The Bluetooth alert does not open while an invite link waits or its sheet
+    /// is open. iOS cannot show both: it closes the sheet, or it refuses to open
+    /// the sheet while the alert closes. Either way the link is lost.
+    var isFriendInviteHoldingAlerts: Bool {
+        pendingFriendInvite != nil || !activeFriendInviteConfirmations.isEmpty
+    }
     /// Monotonic token incremented when notification routing needs to dismiss
     /// a modal overlay (such as the Walkie-Talkie sheet) before presenting a target.
     private(set) var dismissWalkieTalkieToken: UInt = 0
     /// Monotonic token incremented when a geohash notification/deep link needs
     /// to ensure an already-open Place room switches from Feed back to Chat.
     private(set) var requestPlaceChatModeToken: UInt = 0
+    /// Monotonic token incremented on every panic wipe so decentralized modal
+    /// hosts (`ImagePreviewHostModifier`, timeline sender-profile sheets) tear
+    /// down synchronously even when unbound or inside secondary windows.
+    private(set) var panicResetToken: UInt = 0
     /// Lowercased geohash of the Places Chat currently visible on screen
     /// (`selectedTab == .places`, chat mode, and no DM sheet covering it); `nil`
     /// whenever another root tab, Place Feed, Places list, or DM is visible.
@@ -61,7 +86,10 @@ final class AppChromeModel {
     #endif
 
     @ObservationIgnored private let chatViewModel: ChatViewModel
+    @ObservationIgnored private let privateInboxModel: PrivateInboxModel
     @ObservationIgnored private let onPanicWipe: () -> Void
+    /// Adds a crew link's inviter as a favorite. Set by `AppRuntime`.
+    @ObservationIgnored var acceptCrewInvite: (@MainActor (CrewInvite) -> Void)?
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
     /// Per-window panic preparation hooks (voice capture + per-window composer
     /// draft). Keyed by window ID so closing one macOS window does not clear
@@ -77,9 +105,9 @@ final class AppChromeModel {
         onPanicWipe: @escaping () -> Void = {}
     ) {
         self.chatViewModel = chatViewModel
+        self.privateInboxModel = privateInboxModel
         self.onPanicWipe = onPanicWipe
         self.nickname = chatViewModel.nickname
-        self.hasUnreadPrivateMessages = !privateInboxModel.unreadPeerIDs.isEmpty
         self.showBluetoothAlert = chatViewModel.showBluetoothAlert
         self.bluetoothAlertMessage = chatViewModel.bluetoothAlertMessage
         self.bluetoothState = chatViewModel.bluetoothState
@@ -87,19 +115,21 @@ final class AppChromeModel {
         self.torTransientStatus = chatViewModel.torTransientStatus
         self.panicWipeBlocked = chatViewModel.panicRecoveryBlocked
 
-        bind(privateInboxModel: privateInboxModel)
+        bind()
     }
 
     func setNickname(_ nickname: String) {
-        self.nickname = nickname
-        if chatViewModel.nickname != nickname {
+        if !chatViewModel.nickname.utf8.elementsEqual(nickname.utf8) {
             chatViewModel.nickname = nickname
+        }
+        if !self.nickname.utf8.elementsEqual(chatViewModel.nickname.utf8) {
+            self.nickname = chatViewModel.nickname
         }
     }
 
     func validateAndSaveNickname() {
         chatViewModel.validateAndSaveNickname()
-        if nickname != chatViewModel.nickname {
+        if !nickname.utf8.elementsEqual(chatViewModel.nickname.utf8) {
             nickname = chatViewModel.nickname
         }
     }
@@ -129,8 +159,7 @@ final class AppChromeModel {
         isAppInfoPresented = true
     }
 
-    func presentNotices(geoTab: Bool = false) {
-        noticesSheetPrefersGeoTab = geoTab
+    func presentNotices() {
         isNoticesSheetPresented = true
     }
 
@@ -141,6 +170,28 @@ final class AppChromeModel {
     func consumeRequestedRootTab() -> AppRootTab? {
         defer { requestedRootTab = nil }
         return requestedRootTab
+    }
+
+    func requestFriendInviteConfirmation(_ link: String, sceneID: UUID? = nil) {
+        pendingFriendInvite = PendingFriendInvite(link: link, sceneID: sceneID)
+    }
+
+    func beginPendingFriendInviteConfirmation(sceneID: UUID? = nil, isKeyWindow: Bool = true) -> FriendInviteConfirmation? {
+        guard let pendingFriendInvite else { return nil }
+        if let target = pendingFriendInvite.sceneID {
+            guard target == sceneID else { return nil }
+        } else {
+            // Notification links have no receiving scene; use the focused window.
+            guard isKeyWindow else { return nil }
+        }
+        let confirmation = FriendInviteConfirmation(link: pendingFriendInvite.link)
+        activeFriendInviteConfirmations.insert(confirmation.id)
+        self.pendingFriendInvite = nil
+        return confirmation
+    }
+
+    func endFriendInviteConfirmation(_ id: UUID) {
+        activeFriendInviteConfirmations.remove(id)
     }
 
     func dismissWalkieTalkie() {
@@ -187,10 +238,14 @@ final class AppChromeModel {
     }
 
     func acceptFriendInvite(from rawText: String) -> Result<PeerID, FriendInviteError> {
-        guard let invite = FriendInvite.parse(from: rawText) else {
-            return .failure(.invalidLink)
+        if let invite = FriendInvite.parse(from: rawText) {
+            return chatViewModel.acceptFriendInvite(invite)
         }
-        return chatViewModel.acceptFriendInvite(invite)
+        if let crewInvite = CrewInvite.parse(from: rawText), let acceptCrewInvite {
+            acceptCrewInvite(crewInvite)
+            return .success(PeerID(hexData: crewInvite.inviterNoisePublicKey))
+        }
+        return .failure(.invalidLink)
     }
 
     func setPanicPreparation(_ preparation: (@MainActor () -> Void)?, id: UUID) {
@@ -199,6 +254,10 @@ final class AppChromeModel {
         } else {
             panicPreparations.removeValue(forKey: id)
         }
+    }
+
+    func setLocalMediaWipePreparation(_ preparation: (@MainActor () -> Void)?, id: UUID) {
+        chatViewModel.setLocalMediaWipePreparation(preparation, id: id)
     }
 
     /// Entry point for the header triple-tap: confirm before destroying.
@@ -217,6 +276,9 @@ final class AppChromeModel {
         isAppInfoPresented = false
         isNoticesSheetPresented = false
         showingFingerprintFor = nil
+        panicResetToken &+= 1
+        pendingFriendInvite = nil
+        activeFriendInviteConfirmations.removeAll()
 
         for preparation in panicPreparations.values {
             preparation()
@@ -225,24 +287,16 @@ final class AppChromeModel {
         chatViewModel.panicClearAllData()
     }
 
-    private func bind(privateInboxModel: PrivateInboxModel) {
-        privateInboxModel.unreadConversationsPublisher
-            .map { ids in
-                ids.contains { id in
-                    if case .direct = id { return true }
-                    return false
-                }
-            }
-            .removeDuplicates()
+    private func bind() {
+        chatViewModel.nicknamePublisher
+            .removeDuplicates(by: { $0.utf8.elementsEqual($1.utf8) })
             .dropFirst()
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] hasUnread in
-                guard let self, self.hasUnreadPrivateMessages != hasUnread else { return }
-                self.hasUnreadPrivateMessages = hasUnread
+            .sink { [weak self] canonical in
+                guard let self, !self.nickname.utf8.elementsEqual(canonical.utf8) else { return }
+                self.nickname = canonical
             }
             .store(in: &cancellables)
-
-        mirror(chatViewModel.$nickname, to: \.nickname)
         // Omit upstream `.removeDuplicates()` because alert dismissal clears
         // `showBluetoothAlert` locally; consecutive alertable radio states
         // (e.g. `.poweredOff` -> `.unauthorized`) must still re-present.

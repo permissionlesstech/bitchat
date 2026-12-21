@@ -40,6 +40,12 @@ public struct PeerCapabilities: OptionSet, Equatable, Hashable, Sendable {
     /// this bit; keep it decodable so the wire assignment is never reused.
     public static let nonDestructiveNoiseReplacement =
         PeerCapabilities(rawValue: 1 << 10)
+    /// Ultra Wideband (`NearbyInteraction`) centimeter-accurate directional
+    /// ranging for Offline Crew Radar and speed-of-light proximity verification.
+    public static let uwbRanging = PeerCapabilities(rawValue: 1 << 11)
+    /// Connected external LoRa radio bridge (Meshtastic BLE GATT or RNode KISS)
+    /// capable of long-range off-grid packet relay across separated BLE meshes.
+    public static let loraBridge = PeerCapabilities(rawValue: 1 << 12)
 
     /// Minimal little-endian byte encoding; always at least one byte so an
     /// empty set is distinguishable from an absent TLV.

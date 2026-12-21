@@ -1,3 +1,4 @@
+import Combine
 import CoreLocation
 import MapKit
 import XCTest
@@ -102,19 +103,45 @@ final class LocationStateManagerTests: XCTestCase {
         // remain idempotent so a single endLiveRefresh releases that owner.
         manager.beginLiveRefresh(owner: "crewRadar")
         manager.beginLiveRefresh(owner: "crewRadar")
-        XCTAssertEqual(locationManager.startUpdatingLocationCallCount, 1)
         XCTAssertEqual(locationManager.requestLocationCallCount, 2)
 
         manager.beginLiveRefresh(owner: "placesTab")
-        XCTAssertEqual(locationManager.startUpdatingLocationCallCount, 1)
+        XCTAssertTrue(locationManager.isUpdatingLocation)
 
         // Ending one owner must not stop live updates while another owner holds a lease.
+        let stopsWhileHeld = locationManager.stopUpdatingLocationCallCount
         manager.endLiveRefresh(owner: "crewRadar")
-        XCTAssertEqual(locationManager.stopUpdatingLocationCallCount, 0)
+        XCTAssertEqual(locationManager.stopUpdatingLocationCallCount, stopsWhileHeld)
+        XCTAssertTrue(locationManager.isUpdatingLocation)
 
         // Ending the last owner stops high-accuracy updates cleanly.
         manager.endLiveRefresh(owner: "placesTab")
+        XCTAssertEqual(locationManager.stopUpdatingLocationCallCount, stopsWhileHeld + 1)
+        XCTAssertFalse(locationManager.isUpdatingLocation)
+    }
+
+    func test_beginLiveRefresh_whileUpdatesRun_restartsThemForANewFix() async {
+        let locationManager = MockLocationManager(authorizationStatus: .authorizedAlways)
+        let manager = LocationStateManager(
+            storage: makeStorage(),
+            locationManager: locationManager,
+            geocoder: MockLocationGeocoder(),
+            shouldInitializeCoreLocation: true
+        )
+
+        let authorizedLoaded = await waitUntil { manager.permissionState == .authorized }
+        XCTAssertTrue(authorizedLoaded)
+
+        manager.beginLiveRefresh(owner: "crewRadar")
+        XCTAssertEqual(locationManager.stopUpdatingLocationCallCount, 0)
+
+        // Crew Radar "Update Pin" on a still device: requestLocation() does
+        // nothing while updates run, and the 10 m filter holds back fixes.
+        // A stop before the start makes CoreLocation send a new first fix.
+        manager.beginLiveRefresh(owner: "crewRadar")
         XCTAssertEqual(locationManager.stopUpdatingLocationCallCount, 1)
+        XCTAssertEqual(locationManager.startUpdatingLocationCallCount, 2)
+        XCTAssertTrue(locationManager.isUpdatingLocation, "updates run again after the restart")
     }
 
     func test_permissionRevocation_endsLiveRefreshWithoutDiscardingExplicitState() async {
@@ -215,6 +242,50 @@ final class LocationStateManagerTests: XCTestCase {
         XCTAssertTrue(channelsBack)
     }
 
+    func test_selectPlaceChannel_keepsSavedTeleportWhenModelMirrorLagsRevocation() async {
+        let locationManager = MockLocationManager(authorizationStatus: .authorizedAlways)
+        let manager = LocationStateManager(
+            storage: makeStorage(),
+            locationManager: locationManager,
+            geocoder: MockLocationGeocoder(),
+            shouldInitializeCoreLocation: true
+        )
+        let model = LocationChannelsModel(manager: manager)
+        let authorized = await waitUntil { manager.permissionState == .authorized }
+        XCTAssertTrue(authorized)
+
+        // A saved teleport mark for #9q, then a fix that also lists #9q.
+        manager.markTeleported(for: "9q", true)
+        let sanFrancisco = CLLocation(latitude: 37.7749, longitude: -122.4194)
+        manager.locationManager(CLLocationManager(), didUpdateLocations: [sanFrancisco])
+        let fixLoaded = await waitUntil { model.availableChannels.contains { $0.geohash == "9q" } }
+        XCTAssertTrue(fixLoaded)
+
+        // Open the bookmark in the hop after revocation empties the manager's
+        // list, before the model's mirror follows and while it still lists #9q.
+        let regionCell = GeohashChannel(level: .region, geohash: "9q")
+        var mirrorStillListedCell = false
+        let tap = manager.$availableChannels
+            .filter(\.isEmpty)
+            .sink { _ in
+                MainActor.assumeIsolated {
+                    mirrorStillListedCell = model.availableChannels.contains { $0.geohash == "9q" }
+                    model.selectPlaceChannel(regionCell)
+                }
+            }
+        locationManager.authorizationStatus = .denied
+        manager.locationManager(CLLocationManager(), didChangeAuthorization: .denied)
+
+        let selected = await waitUntil {
+            manager.permissionState == .denied && manager.selectedChannel == .location(regionCell)
+        }
+        tap.cancel()
+        XCTAssertTrue(selected)
+        XCTAssertTrue(mirrorStillListedCell)
+        // No regional fix is left, so the saved teleport mark must stay.
+        XCTAssertTrue(manager.teleported)
+    }
+
     func test_selectPlaceChannel_preservesTeleportedBookmarkAfterPermissionRevocation() async {
         let locationManager = MockLocationManager(authorizationStatus: .authorizedAlways)
         let manager = LocationStateManager(
@@ -281,6 +352,48 @@ final class LocationStateManagerTests: XCTestCase {
         model.selectPlaceChannel(remoteChannel)
         let clearedWhenLocal = await waitUntil { !manager.teleported && !model.teleported }
         XCTAssertTrue(clearedWhenLocal)
+    }
+
+    func test_teleport_staysTeleportedWhenModelMirrorLagsRevocation() async {
+        let locationManager = MockLocationManager(authorizationStatus: .authorizedAlways)
+        let manager = LocationStateManager(
+            storage: makeStorage(),
+            locationManager: locationManager,
+            geocoder: MockLocationGeocoder(),
+            shouldInitializeCoreLocation: true
+        )
+        let model = LocationChannelsModel(manager: manager)
+        let authorized = await waitUntil { manager.permissionState == .authorized }
+        XCTAssertTrue(authorized)
+
+        let sanFrancisco = CLLocation(latitude: 37.7749, longitude: -122.4194)
+        manager.locationManager(CLLocationManager(), didUpdateLocations: [sanFrancisco])
+        let fixLoaded = await waitUntil { model.availableChannels.contains { $0.geohash == "9q" } }
+        XCTAssertTrue(fixLoaded)
+
+        // Teleport in the hop after revocation empties the manager's list,
+        // before the model's mirror follows and while it still lists #9q.
+        var mirrorStillListedCell = false
+        let tap = manager.$availableChannels
+            .filter(\.isEmpty)
+            .sink { _ in
+                MainActor.assumeIsolated {
+                    mirrorStillListedCell = model.availableChannels.contains { $0.geohash == "9q" }
+                    _ = model.teleport(to: "9q")
+                }
+            }
+        locationManager.authorizationStatus = .denied
+        manager.locationManager(CLLocationManager(), didChangeAuthorization: .denied)
+
+        let regionCell = GeohashChannel(level: .region, geohash: "9q")
+        let selected = await waitUntil {
+            manager.permissionState == .denied && manager.selectedChannel == .location(regionCell)
+        }
+        tap.cancel()
+        XCTAssertTrue(selected)
+        XCTAssertTrue(mirrorStillListedCell)
+        // No regional fix is left, so the teleport must stay marked remote.
+        XCTAssertTrue(manager.teleported)
     }
 
     func test_permissionRevocation_dropsPreRevocationNamesAfterRegrant() async {
@@ -394,6 +507,76 @@ final class LocationStateManagerTests: XCTestCase {
         }
         XCTAssertFalse(overwrittenByOlder)
         XCTAssertEqual(manager.locationNames[.city], "Tokyo")
+    }
+
+    func test_stealthMode_fixAfterMoveDropsOldPlaceNamesWithoutLookup() async {
+        let storage = makeStorage()
+        let geocoder = MockLocationGeocoder()
+        geocoder.enqueue(placemarks: [makePlacemark(country: "United States", locality: "Honolulu")])
+        let manager = LocationStateManager(
+            storage: storage,
+            locationManager: MockLocationManager(authorizationStatus: .authorizedAlways),
+            geocoder: geocoder,
+            shouldInitializeCoreLocation: true
+        )
+        let authorized = await waitUntil { manager.permissionState == .authorized }
+        XCTAssertTrue(authorized)
+
+        manager.locationManager(
+            CLLocationManager(),
+            didUpdateLocations: [CLLocation(latitude: 21.2850, longitude: -157.8357)]
+        )
+        let named = await waitUntil { manager.locationNames[.city] == "Honolulu" }
+        XCTAssertTrue(named)
+
+        PrivacyModeSettings.setMode(.stealth, in: storage, notificationCenter: NotificationCenter())
+        let tokyo = CLLocation(latitude: 35.6762, longitude: 139.6503)
+        let tokyoCity = Geohash.encode(
+            latitude: tokyo.coordinate.latitude,
+            longitude: tokyo.coordinate.longitude,
+            precision: GeohashChannelLevel.city.precision
+        )
+        manager.locationManager(CLLocationManager(), didUpdateLocations: [tokyo])
+
+        let movedAndUnnamed = await waitUntil {
+            manager.availableChannels.contains { $0.geohash == tokyoCity } &&
+            manager.locationNames.isEmpty
+        }
+        XCTAssertTrue(movedAndUnnamed, "Tokyo cells must not show Honolulu names")
+        XCTAssertEqual(geocoder.reverseRequests.count, 1, "Stealth Mode must not look up the new fix")
+    }
+
+    func test_stealthMode_lookupStartedBeforeStealthDoesNotLandAfterNextFix() async {
+        let storage = makeStorage()
+        let geocoder = MockLocationGeocoder()
+        geocoder.holdsCompletions = true
+        geocoder.enqueue(placemarks: [makePlacemark(country: "United States", locality: "Honolulu")])
+        let manager = LocationStateManager(
+            storage: storage,
+            locationManager: MockLocationManager(authorizationStatus: .authorizedAlways),
+            geocoder: geocoder,
+            shouldInitializeCoreLocation: true
+        )
+        let authorized = await waitUntil { manager.permissionState == .authorized }
+        XCTAssertTrue(authorized)
+
+        manager.locationManager(
+            CLLocationManager(),
+            didUpdateLocations: [CLLocation(latitude: 21.2850, longitude: -157.8357)]
+        )
+        PrivacyModeSettings.setMode(.stealth, in: storage, notificationCenter: NotificationCenter())
+        manager.locationManager(
+            CLLocationManager(),
+            didUpdateLocations: [CLLocation(latitude: 35.6762, longitude: 139.6503)]
+        )
+
+        // The Honolulu lookup was still out when the Tokyo fix arrived.
+        geocoder.completePending()
+        let landed = await waitUntil(timeout: TestConstants.negativeWaitWindow) {
+            manager.locationNames[.city] == "Honolulu"
+        }
+        XCTAssertFalse(landed)
+        XCTAssertTrue(manager.locationNames.isEmpty)
     }
 
     func test_enableLocationChannels_deniedClearsCachedFixAndStopsLiveRefresh() async {
@@ -765,6 +948,215 @@ final class LocationStateManagerTests: XCTestCase {
         XCTAssertNil(stale)
     }
 
+    func test_crewCoordinateCapture_clearsCachedCoordinateAndDropsSubsequentFixesWhenDisabled() async {
+        let storage = makeStorage()
+        let manager = LocationStateManager(
+            storage: storage,
+            locationManager: MockLocationManager(authorizationStatus: .authorizedAlways),
+            geocoder: MockLocationGeocoder(),
+            shouldInitializeCoreLocation: true
+        )
+        let authorized = await waitUntil { manager.permissionState == .authorized }
+        XCTAssertTrue(authorized)
+
+        manager.setCrewCoordinateCaptureEnabled(true)
+        XCTAssertTrue(manager.isCrewCoordinateCaptureEnabled)
+
+        let baseTime = Date(timeIntervalSince1970: 1_800_000_000)
+        let firstFix = CLLocation(
+            coordinate: CLLocationCoordinate2D(latitude: 37.7749, longitude: -122.4194),
+            altitude: 0,
+            horizontalAccuracy: 10,
+            verticalAccuracy: 10,
+            timestamp: baseTime
+        )
+        manager.locationManager(CLLocationManager(), didUpdateLocations: [firstFix])
+        let captured = await waitUntil { manager.latestCrewFixTimestamp == baseTime }
+        XCTAssertTrue(captured)
+        XCTAssertNotNil(manager.freshCrewCoordinate(maxAge: 120, now: baseTime.addingTimeInterval(5)))
+
+        manager.setCrewCoordinateCaptureEnabled(false)
+        XCTAssertFalse(manager.isCrewCoordinateCaptureEnabled)
+        XCTAssertNil(manager.freshCrewCoordinate(maxAge: 120, now: baseTime.addingTimeInterval(5)))
+        let cleared = await waitUntil {
+            manager.latestCrewCoordinate == nil
+                && manager.latestCrewAccuracyMeters == nil
+                && manager.latestCrewFixTimestamp == nil
+        }
+        XCTAssertTrue(cleared)
+
+        let laterTime = baseTime.addingTimeInterval(15)
+        let laterFix = CLLocation(
+            coordinate: CLLocationCoordinate2D(latitude: 37.7800, longitude: -122.4100),
+            altitude: 0,
+            horizontalAccuracy: 8,
+            verticalAccuracy: 8,
+            timestamp: laterTime
+        )
+        manager.locationManager(CLLocationManager(), didUpdateLocations: [laterFix])
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertNil(manager.latestCrewCoordinate)
+        XCTAssertNil(manager.latestCrewFixTimestamp)
+        XCTAssertNil(manager.freshCrewCoordinate(maxAge: 120, now: laterTime.addingTimeInterval(5)))
+    }
+
+    func test_crewRadarToggleSync_preservesCaptureWhileAnotherGroupSharesAndClearsOnLastOff() async {
+        let storage = makeStorage()
+        let manager = LocationStateManager(
+            storage: storage,
+            locationManager: MockLocationManager(authorizationStatus: .authorizedAlways),
+            geocoder: MockLocationGeocoder(),
+            shouldInitializeCoreLocation: true
+        )
+        let authorized = await waitUntil { manager.permissionState == .authorized }
+        XCTAssertTrue(authorized)
+
+        let radarStore = CrewRadarStore(onCoordinateCaptureChanged: { enabled in
+            manager.setCrewCoordinateCaptureEnabled(enabled)
+        })
+        let groupA = Data(repeating: 0x1A, count: 16)
+        let groupB = Data(repeating: 0x2B, count: 16)
+
+        CrewRadarSheetView.applyLocationSharingToggle(true, for: groupA, radarStore: radarStore, locationManager: manager)
+        CrewRadarSheetView.applyLocationSharingToggle(true, for: groupB, radarStore: radarStore, locationManager: manager)
+        XCTAssertTrue(manager.isCrewCoordinateCaptureEnabled)
+
+        let baseTime = Date(timeIntervalSince1970: 1_800_000_100)
+        let fix1 = CLLocation(
+            coordinate: CLLocationCoordinate2D(latitude: 37.7749, longitude: -122.4194),
+            altitude: 0,
+            horizontalAccuracy: 12,
+            verticalAccuracy: 12,
+            timestamp: baseTime
+        )
+        manager.locationManager(CLLocationManager(), didUpdateLocations: [fix1])
+        let firstCaptured = await waitUntil { manager.latestCrewFixTimestamp == baseTime }
+        XCTAssertTrue(firstCaptured)
+
+        // Turning off Group A must NOT disable coordinate capture or wipe the fix while Group B still shares.
+        CrewRadarSheetView.applyLocationSharingToggle(false, for: groupA, radarStore: radarStore, locationManager: manager)
+        XCTAssertFalse(radarStore.isSharingLocation(for: groupA))
+        XCTAssertTrue(radarStore.isSharingLocation(for: groupB))
+        XCTAssertTrue(manager.isCrewCoordinateCaptureEnabled)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertNotNil(manager.latestCrewCoordinate)
+        XCTAssertNotNil(manager.freshCrewCoordinate(maxAge: 120, now: baseTime.addingTimeInterval(10)))
+
+        let secondTime = baseTime.addingTimeInterval(20)
+        let fix2 = CLLocation(
+            coordinate: CLLocationCoordinate2D(latitude: 37.7760, longitude: -122.4180),
+            altitude: 0,
+            horizontalAccuracy: 9,
+            verticalAccuracy: 9,
+            timestamp: secondTime
+        )
+        manager.locationManager(CLLocationManager(), didUpdateLocations: [fix2])
+        let secondCaptured = await waitUntil { manager.latestCrewFixTimestamp == secondTime }
+        XCTAssertTrue(secondCaptured)
+
+        // Turning off Group B (the last sharing group) clears coordinates and stops capture.
+        CrewRadarSheetView.applyLocationSharingToggle(false, for: groupB, radarStore: radarStore, locationManager: manager)
+        XCTAssertTrue(radarStore.sharingGroupIDs.isEmpty)
+        XCTAssertFalse(manager.isCrewCoordinateCaptureEnabled)
+        XCTAssertNil(manager.freshCrewCoordinate(maxAge: 120, now: secondTime.addingTimeInterval(5)))
+        let cleared = await waitUntil {
+            manager.latestCrewCoordinate == nil
+                && manager.latestCrewAccuracyMeters == nil
+                && manager.latestCrewFixTimestamp == nil
+        }
+        XCTAssertTrue(cleared)
+    }
+
+    func test_stealthMode_injectedStorageDropsInFlightReverseGeocode() async {
+        let storage = makeStorage()
+        let geocoder = MockLocationGeocoder()
+        geocoder.holdsCompletions = true
+        geocoder.enqueue(placemarks: [makePlacemark(country: "United States", locality: "Honolulu")])
+        let manager = LocationStateManager(
+            storage: storage,
+            locationManager: MockLocationManager(authorizationStatus: .authorizedAlways),
+            geocoder: geocoder,
+            shouldInitializeCoreLocation: true
+        )
+
+        manager.locationManager(
+            CLLocationManager(),
+            didUpdateLocations: [CLLocation(latitude: 21.2850, longitude: -157.8357)]
+        )
+        XCTAssertEqual(geocoder.reverseRequests.count, 1)
+
+        // Flip Stealth Mode only in the injected storage (not `.standard`) without
+        // sending another fix so the completion Task's own Stealth check is exercised.
+        PrivacyModeSettings.setMode(.stealth, in: storage, notificationCenter: NotificationCenter())
+        geocoder.completePending()
+
+        let populated = await waitUntil(timeout: TestConstants.negativeWaitWindow) {
+            !manager.locationNames.isEmpty
+        }
+        XCTAssertFalse(populated, "In-flight reverse geocode must respect injected storage Stealth Mode")
+        XCTAssertTrue(manager.locationNames.isEmpty)
+    }
+
+    func test_concurrentOffMainDelegateAndMainActorMutations_areSafe() async {
+        let storage = makeStorage()
+        let locationManager = MockLocationManager(authorizationStatus: .authorizedAlways)
+        let geocoder = MockLocationGeocoder()
+        let manager = LocationStateManager(
+            storage: storage,
+            locationManager: locationManager,
+            geocoder: geocoder,
+            shouldInitializeCoreLocation: true
+        )
+
+        final class UncheckedManagerBox: @unchecked Sendable {
+            let manager: LocationStateManager
+            init(_ manager: LocationStateManager) { self.manager = manager }
+        }
+        let box = UncheckedManagerBox(manager)
+
+        let bgDone = expectation(description: "off-main delegate callbacks completed")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let cl = CLLocationManager()
+            for idx in 0..<80 {
+                let lat = 37.7 + Double(idx % 5) * 0.01
+                let lon = -122.4 - Double(idx % 5) * 0.01
+                box.manager.locationManager(cl, didUpdateLocations: [CLLocation(latitude: lat, longitude: lon)])
+                if idx.isMultiple(of: 20) {
+                    box.manager.locationManager(cl, didChangeAuthorization: .authorizedAlways)
+                }
+            }
+            bgDone.fulfill()
+        }
+
+        for idx in 0..<60 {
+            let gh = idx.isMultiple(of: 2) ? "9q8yy" : "u4pru"
+            manager.toggleBookmark(gh)
+            manager.markTeleported(for: gh, idx.isMultiple(of: 3))
+            manager.select(idx.isMultiple(of: 2) ? .location(GeohashChannel(level: .city, geohash: gh)) : .mesh)
+            manager.setCrewCoordinateCaptureEnabled(idx.isMultiple(of: 2))
+            _ = manager.freshCrewCoordinate()
+            manager.beginLiveRefresh(owner: "stress-\(idx % 3)")
+            manager.endLiveRefresh(owner: "stress-\(idx % 3)")
+        }
+
+        await fulfillment(of: [bgDone], timeout: TestConstants.settleTimeout)
+        // Drain any queued MainActor tasks spawned by off-main delegate trampolines.
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                continuation.resume()
+            }
+        }
+
+        locationManager.authorizationStatus = .authorizedAlways
+        manager.locationManager(CLLocationManager(), didChangeAuthorization: .authorizedAlways)
+        manager.locationManager(
+            CLLocationManager(),
+            didUpdateLocations: [CLLocation(latitude: 37.7749, longitude: -122.4194)]
+        )
+        let settled = await waitUntil { manager.permissionState == .authorized && !manager.availableChannels.isEmpty }
+        XCTAssertTrue(settled)
+    }
+
     private func waitUntil(
         timeout: TimeInterval = TestConstants.settleTimeout,
         condition: @escaping @MainActor () -> Bool
@@ -789,6 +1181,7 @@ private final class MockLocationManager: LocationStateManaging {
     private(set) var requestLocationCallCount = 0
     private(set) var startUpdatingLocationCallCount = 0
     private(set) var stopUpdatingLocationCallCount = 0
+    private(set) var isUpdatingLocation = false
 
     init(authorizationStatus: CLAuthorizationStatus) {
         self.authorizationStatus = authorizationStatus
@@ -804,10 +1197,12 @@ private final class MockLocationManager: LocationStateManaging {
 
     func startUpdatingLocation() {
         startUpdatingLocationCallCount += 1
+        isUpdatingLocation = true
     }
 
     func stopUpdatingLocation() {
         stopUpdatingLocationCallCount += 1
+        isUpdatingLocation = false
     }
 }
 
