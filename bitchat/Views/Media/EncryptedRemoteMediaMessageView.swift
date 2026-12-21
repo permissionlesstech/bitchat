@@ -75,11 +75,12 @@ struct EncryptedRemoteMediaMessageView: View {
         }
     }
 
-    private let deliveryStatus: DeliveryStatus
     @State private var loadState = LoadState()
     @State private var inMemoryImage: ImageDownsampler.PlatformImage?
     @State private var loadingDescriptorHash: String?
     @State private var showDeliveryDetail = false
+
+    private var deliveryStatus: DeliveryStatus { message.deliveryStatus }
 
     private var isLoadingCurrentDescriptor: Bool {
         loadingDescriptorHash == descriptor.h
@@ -95,7 +96,6 @@ struct EncryptedRemoteMediaMessageView: View {
         self.descriptor = descriptor
         self.privatePeer = privatePeer
         self.groupPosition = groupPosition
-        self.deliveryStatus = message.deliveryStatus
     }
 
     private var isRAMOnlyConversation: Bool {
@@ -216,9 +216,28 @@ struct EncryptedRemoteMediaMessageView: View {
             if descriptorChanged {
                 inMemoryImage = nil
             }
+            #if os(macOS)
+            if !ramOnly, let cachedURL = loadState.localURL {
+                if descriptor.isAudio {
+                    let decrypted = await Task.detached(priority: .userInitiated) {
+                        BlossomMediaService.readCachedDecryptedData(at: cachedURL)
+                    }.value
+                    guard !Task.isCancelled, loadState.descriptorHash == targetHash else { return }
+                    if let decrypted {
+                        loadState.inMemoryData = decrypted
+                        return
+                    }
+                    // Unreadable or rotated encrypted cache file: clear and fall through.
+                    loadState.localURL = nil
+                } else {
+                    return
+                }
+            }
+            #else
             if !ramOnly, loadState.localURL != nil {
                 return
             }
+            #endif
             if let existingMem = loadState.inMemoryData {
                 if descriptor.isImage, inMemoryImage == nil {
                     loadState.isInMemoryImageBlurred = !isFromMe
@@ -263,6 +282,27 @@ struct EncryptedRemoteMediaMessageView: View {
 
         if let localURL = currentLocalURL, !isRAMOnlyConversation {
             if descriptor.isAudio {
+                #if os(macOS)
+                if let inMemoryData = currentInMemoryData {
+                    EphemeralDataVoiceNoteView(data: inMemoryData)
+                } else {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(String(localized: "media.encrypted.loading_voice", defaultValue: "Decrypting voice note…", comment: "Loading indicator for encrypted remote voice note"))
+                            .bitchatFont(size: 13)
+                            .foregroundColor(palette.secondary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .background(palette.cardBackground)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(palette.cardBorder, lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                #else
                 VoiceNoteView(
                     url: localURL,
                     isSending: false,
@@ -270,6 +310,7 @@ struct EncryptedRemoteMediaMessageView: View {
                     isLive: false,
                     onCancel: nil
                 )
+                #endif
             } else if descriptor.isImage {
                 BlockRevealImageView(
                     url: localURL,
@@ -328,7 +369,7 @@ struct EncryptedRemoteMediaMessageView: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: currentLoadError == nil ? "arrow.down.circle.fill" : "arrow.clockwise.circle.fill")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.bitchatSystem(size: 16, weight: .semibold))
                         .foregroundColor(palette.accent)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(
@@ -455,6 +496,11 @@ struct EncryptedRemoteMediaMessageView: View {
                 }
             } else {
                 loadState.localURL = cachedURL
+                #if os(macOS)
+                if descriptor.isAudio {
+                    loadState.inMemoryData = plaintext
+                }
+                #endif
             }
         } catch {
             guard !Task.isCancelled, loadState.descriptorHash == targetHash else { return }
@@ -512,8 +558,14 @@ final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerD
     }
 
     deinit {
-        timer?.invalidate()
-        player?.stop()
+        let timer = self.timer
+        let player = self.player
+        if timer != nil || player != nil {
+            MainThreadDeinit.perform(with: (timer, player)) { pair in
+                pair.0?.invalidate()
+                pair.1?.stop()
+            }
+        }
     }
 
     var formattedLabel: String {

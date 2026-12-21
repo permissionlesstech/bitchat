@@ -91,8 +91,9 @@ struct BLENoiseSessionQueues {
         transferId: String? = nil,
         for peerID: PeerID
     ) -> BLEPendingTypedPayload? {
+        let peer = peerID.toShort()
         let entry = BLEPendingTypedPayload(payload: payload, transferId: transferId)
-        var queue = typedPayloadsByPeerID[peerID] ?? []
+        var queue = typedPayloadsByPeerID[peer] ?? []
         // Deduplicate identical control payloads (e.g. repeated read/delivery
         // receipts queued before handshake completion).
         if transferId == nil, queue.contains(entry) {
@@ -109,7 +110,7 @@ struct BLENoiseSessionQueues {
                 evicted = queue.removeFirst()
             }
         }
-        typedPayloadsByPeerID[peerID] = queue
+        typedPayloadsByPeerID[peer] = queue
         return evicted
     }
 
@@ -123,9 +124,7 @@ struct BLENoiseSessionQueues {
     }
 
     mutating func takeTypedPayloads(for peerID: PeerID) -> [BLEPendingTypedPayload] {
-        let payloads = typedPayloadsByPeerID[peerID] ?? []
-        typedPayloadsByPeerID.removeValue(forKey: peerID)
-        return payloads
+        typedPayloadsByPeerID.removeValue(forKey: peerID.toShort()) ?? []
     }
 
     func containsTypedPayload(transferId: String) -> Bool {
@@ -136,7 +135,7 @@ struct BLENoiseSessionQueues {
 
     #if DEBUG
     func typedPayloadCount(for peerID: PeerID) -> Int {
-        typedPayloadsByPeerID[peerID]?.count ?? 0
+        typedPayloadsByPeerID[peerID.toShort()]?.count ?? 0
     }
     #endif
 

@@ -258,14 +258,17 @@ extension ChatViewModel: ChatGroupContext {
             return myNostrPubkeyHex()
         }
         // Prefer mutual favorites, then verified mutual-DM contact routes, then
-        // any stored favorite with a validated Nostr pubkey (e.g. friend invite).
+        // explicitly added favorites (`isFavorite == true`, never unsolicited
+        // one-sided `theyFavoritedUs` entries).
         var fallbackHex: String?
         if let entry = FavoritesPersistenceService.shared.favorite(forFingerprint: fingerprint),
            let hex = FavoritesPersistenceService.nostrPubkeyHex(from: entry.relationship.peerNostrPublicKey) {
             if entry.relationship.isMutual {
                 return hex
             }
-            fallbackHex = hex
+            if entry.relationship.isFavorite {
+                fallbackHex = hex
+            }
         }
         if let route = nostrPeerRouteStore.route(forFingerprint: fingerprint),
            !identityManager.isBlocked(fingerprint: fingerprint),
