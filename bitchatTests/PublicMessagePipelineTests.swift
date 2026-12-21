@@ -257,72 +257,34 @@ struct PublicMessagePipelineTests {
 
     @Test @MainActor
     func offMainDeallocation_invalidatesScheduledTimerSafelyOnMainThread() async {
-        final class ReleaseBox<Value>: @unchecked Sendable {
-            var value: Value?
-            init(_ value: Value) { self.value = value }
-        }
-
         let delegate = TestPipelineDelegate()
-        let (box, isDeallocated): (ReleaseBox<PublicMessagePipeline>, () -> Bool) = {
+        await TestHelpers.expectTimersStopOnMain(count: 1) {
             let pipeline = PublicMessagePipeline(baseFlushInterval: 60)
             pipeline.delegate = delegate
             pipeline.enqueue(makeMessage(id: "off-main-1", content: "buffered", timestamp: Date()), to: .mesh)
-            return (ReleaseBox(pipeline), { [weak pipeline] in pipeline == nil })
-        }()
-
-        let releasedOffMain = await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let offMain = !Thread.isMainThread
-                box.value = nil
-                continuation.resume(returning: offMain)
-            }
-        }
-        #expect(releasedOffMain)
-        #expect(isDeallocated())
-
-        await withCheckedContinuation { continuation in
-            DispatchQueue.main.async {
-                continuation.resume()
-            }
+            return pipeline
         }
         #expect(delegate.committed.isEmpty)
     }
 
     @Test @MainActor
     func offMainDeallocation_globeFrameClockAndCameraScannerCoordinatorAreSafe() async {
-        final class ReleaseBox<Value>: @unchecked Sendable {
-            var value: Value?
-            init(_ value: Value) { self.value = value }
-        }
-
-        let (clockBox, clockDeallocated): (ReleaseBox<GlobeFrameClock>, () -> Bool) = {
+        #if os(iOS)
+        // The clock uses a `CADisplayLink` here, which has no `isValid`.
+        let clockTimerCount = 0
+        #else
+        let clockTimerCount = 1
+        #endif
+        await TestHelpers.expectTimersStopOnMain(count: clockTimerCount) {
             let clock = GlobeFrameClock { _ in }
             clock.start()
-            return (ReleaseBox(clock), { [weak clock] in clock == nil })
-        }()
+            return clock
+        }
 
-        let (scannerBox, scannerDeallocated): (ReleaseBox<CameraScannerCoordinator>, () -> Bool) = {
+        await TestHelpers.expectTimersStopOnMain(count: 0) {
             let scanner = CameraScannerCoordinator()
             scanner.setActive(false)
-            return (ReleaseBox(scanner), { [weak scanner] in scanner == nil })
-        }()
-
-        let releasedOffMain = await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let offMain = !Thread.isMainThread
-                clockBox.value = nil
-                scannerBox.value = nil
-                continuation.resume(returning: offMain)
-            }
-        }
-        #expect(releasedOffMain)
-        #expect(clockDeallocated())
-        #expect(scannerDeallocated())
-
-        await withCheckedContinuation { continuation in
-            DispatchQueue.main.async {
-                continuation.resume()
-            }
+            return scanner
         }
     }
 }

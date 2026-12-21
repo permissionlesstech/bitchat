@@ -8,6 +8,7 @@
 
 import Foundation
 import CryptoKit
+import Testing
 import BitFoundation
 @testable import bitchat
 
@@ -101,6 +102,66 @@ final class TestHelpers {
             try? await sleep(pollInterval)
         }
         return true
+    }
+
+    // MARK: - Teardown Helpers
+
+    /// Releases the object that `makeOwner` returns on a background thread,
+    /// and checks that `deinit` stops its timers on the main thread.
+    ///
+    /// The main thread is blocked during the release, so it cannot stop a
+    /// timer yet. A timer that is no longer valid right after the release was
+    /// stopped on the background thread.
+    @MainActor
+    static func expectTimersStopOnMain(
+        count: Int,
+        sourceLocation: SourceLocation = #_sourceLocation,
+        _ makeOwner: @MainActor () async throws -> some AnyObject
+    ) async rethrows {
+        let box = OwnerBox(try await makeOwner())
+        let timers = box.timers
+        #expect(timers.count == count, sourceLocation: sourceLocation)
+        #expect(timers.allSatisfy { $0.isValid }, sourceLocation: sourceLocation)
+
+        box.releaseOffMain()
+        #expect(box.isDeallocated, sourceLocation: sourceLocation)
+        #expect(
+            timers.allSatisfy { $0.isValid },
+            "deinit stopped a timer on the background thread",
+            sourceLocation: sourceLocation
+        )
+
+        await waitForMainQueueTurn()
+        #expect(timers.allSatisfy { !$0.isValid }, sourceLocation: sourceLocation)
+    }
+
+    private final class OwnerBox: @unchecked Sendable {
+        private var owner: AnyObject?
+        private weak var weakOwner: AnyObject?
+
+        init(_ owner: AnyObject) {
+            self.owner = owner
+            weakOwner = owner
+        }
+
+        var isDeallocated: Bool { weakOwner == nil }
+
+        /// The timers are private, so read them by reflection.
+        var timers: [Timer] {
+            guard let owner else { return [] }
+            return Mirror(reflecting: owner).children.compactMap { $0.value as? Timer }
+        }
+
+        /// Uses a new thread, because a busy global queue could delay the
+        /// release while the main thread waits.
+        func releaseOffMain() {
+            let released = DispatchSemaphore(value: 0)
+            Thread.detachNewThread {
+                self.owner = nil
+                released.signal()
+            }
+            released.wait()
+        }
     }
 }
 
