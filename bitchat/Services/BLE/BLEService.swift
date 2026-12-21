@@ -92,17 +92,33 @@ final class BLEService: NSObject, @unchecked Sendable {
     // maps (depositor key, announce-verified?) to a quota tier, or nil to
     // reject. Injectable for tests; main-actor policy because favorites live
     // on the main actor.
-    var courierStore: CourierStore = .shared
+    private var _courierStore: CourierStore = .shared
+    var courierStore: CourierStore {
+        get { serviceRefsLock.withLock { _courierStore } }
+        set { setServiceRef(\._courierStore, to: newValue) }
+    }
     // Bulletin-board posts this device carries; injectable for tests.
-    var boardStore: BoardStore = .shared
-    var courierDepositPolicy: @MainActor @Sendable (Data, Bool) -> CourierDepositTier? = { depositorNoiseKey, isVerifiedPeer in
+    private var _boardStore: BoardStore = .shared
+    var boardStore: BoardStore {
+        get { serviceRefsLock.withLock { _boardStore } }
+        set { setServiceRef(\._boardStore, to: newValue) }
+    }
+    private var _courierDepositPolicy: @MainActor @Sendable (Data, Bool) -> CourierDepositTier? = { depositorNoiseKey, isVerifiedPeer in
         if FavoritesPersistenceService.shared.isMutualFavorite(depositorNoiseKey) { return .favorite }
         return isVerifiedPeer ? .verified : nil
+    }
+    var courierDepositPolicy: @MainActor @Sendable (Data, Bool) -> CourierDepositTier? {
+        get { serviceRefsLock.withLock { _courierDepositPolicy } }
+        set { setServiceRef(\._courierDepositPolicy, to: newValue) }
     }
 
     // Verified one-time prekey bundles gossiped by other peers, used to seal
     // courier mail forward-secretly. Injectable for tests.
-    var prekeyBundleStore: PrekeyBundleStore = .shared
+    private var _prekeyBundleStore: PrekeyBundleStore = .shared
+    var prekeyBundleStore: PrekeyBundleStore {
+        get { serviceRefsLock.withLock { _prekeyBundleStore } }
+        set { setServiceRef(\._prekeyBundleStore, to: newValue) }
+    }
     // Throttle for re-broadcasting our own (unchanged) bundle
     // (engine-confined).
     var lastPrekeyBundleSentAt: Date?
@@ -117,7 +133,11 @@ final class BLEService: NSObject, @unchecked Sendable {
     // runtime-toggled capability bits ORed into `PeerCapabilities.localSupported`
     // for every announce. `directedToUs` distinguishes an uplink deposit
     // addressed to this device from a downlink broadcast.
-    var onNostrCarrierPacket: (@MainActor (_ payload: Data, _ from: PeerID, _ directedToUs: Bool) -> Void)?
+    private var _onNostrCarrierPacket: (@MainActor (_ payload: Data, _ from: PeerID, _ directedToUs: Bool) -> Void)?
+    var onNostrCarrierPacket: (@MainActor (_ payload: Data, _ from: PeerID, _ directedToUs: Bool) -> Void)? {
+        get { serviceRefsLock.withLock { _onNostrCarrierPacket } }
+        set { setServiceRef(\._onNostrCarrierPacket, to: newValue) }
+    }
     /// Tri-Band Radio bridge hook: called on the main actor when an eligible
     /// local or relayed packet leaves the mesh so an attached LoRa radio can
     /// relay it long-range; returns true when queued by the radio bridge.
@@ -130,7 +150,11 @@ final class BLEService: NSObject, @unchecked Sendable {
     )?
     /// Fired (off-main) when a signature-verified announce is processed —
     /// the bridge courier watch refreshes its tag set on new arrivals.
-    var onVerifiedPeerAnnounce: ((_ peerID: PeerID) -> Void)?
+    private var _onVerifiedPeerAnnounce: ((_ peerID: PeerID) -> Void)?
+    var onVerifiedPeerAnnounce: ((_ peerID: PeerID) -> Void)? {
+        get { serviceRefsLock.withLock { _onVerifiedPeerAnnounce } }
+        set { setServiceRef(\._onVerifiedPeerAnnounce, to: newValue) }
+    }
 
     #if DEBUG
     // Test-only tap on the outbound pipeline so multi-node tests can ferry
@@ -209,6 +233,17 @@ final class BLEService: NSObject, @unchecked Sendable {
     // MARK: - Identity
     
     let serviceRefsLock = NSLock()
+    private func setServiceRef<T>(
+        _ keyPath: ReferenceWritableKeyPath<BLEService, T>,
+        to newValue: T
+    ) {
+        let previous = serviceRefsLock.withLock {
+            let old = self[keyPath: keyPath]
+            self[keyPath: keyPath] = newValue
+            return old
+        }
+        withExtendedLifetime(previous) {}
+    }
     var _noiseService: NoiseEncryptionService
     var noiseService: NoiseEncryptionService {
         get { serviceRefsLock.withLock { _noiseService } }

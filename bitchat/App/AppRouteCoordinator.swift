@@ -1,6 +1,7 @@
 import BitFoundation
 import Combine
 import Foundation
+import Observation
 import UserNotifications
 #if os(iOS)
 import UIKit
@@ -19,12 +20,32 @@ final class AppRouteCoordinator {
         let consumePushAuthenticatedHandoff: (String, String, Data) -> PushAuthenticatedHandoff?
         let drainPushAuthenticatedHandoffs: (String, Data) -> [PushAuthenticatedHandoff]
         let addCrewInviteFavorite: (Data, String?, String) -> Void
+        let pushHandoffStoreWaitTimeout: () -> TimeInterval
+
+        init(
+            clearDeliveredNotifications: @escaping (Set<String>) -> Void,
+            clearDeliveredNotificationIDs: @escaping ([String]) -> Void,
+            consumePushAuthenticatedHandoff: @escaping (String, String, Data) -> PushAuthenticatedHandoff?,
+            drainPushAuthenticatedHandoffs: @escaping (String, Data) -> [PushAuthenticatedHandoff],
+            addCrewInviteFavorite: @escaping (Data, String?, String) -> Void,
+            pushHandoffStoreWaitTimeout: @escaping () -> TimeInterval = { 5.0 }
+        ) {
+            self.clearDeliveredNotifications = clearDeliveredNotifications
+            self.clearDeliveredNotificationIDs = clearDeliveredNotificationIDs
+            self.consumePushAuthenticatedHandoff = consumePushAuthenticatedHandoff
+            self.drainPushAuthenticatedHandoffs = drainPushAuthenticatedHandoffs
+            self.addCrewInviteFavorite = addCrewInviteFavorite
+            self.pushHandoffStoreWaitTimeout = pushHandoffStoreWaitTimeout
+        }
     }
 
     private let chatViewModel: ChatViewModel
     private let models: AppEnvironmentModels
     private let dependencies: Dependencies
     private var cancellables = Set<AnyCancellable>()
+    private var lastObservedPrivatePeerID: PeerID?
+    private var pendingHandoffDrainTask: Task<Void, Never>?
+    private var pendingHandoffDrainGeneration: UInt64 = 0
 
     private var conversations: ConversationStore { chatViewModel.conversations }
 
@@ -36,14 +57,8 @@ final class AppRouteCoordinator {
     }
 
     private func observeSelections() {
-        conversations.$selectedPrivatePeerID
-            .dropFirst()
-            .removeDuplicates()
-            .sink { [weak self] peerID in
-                guard let self, let peerID else { return }
-                self.clearDeliveredNotifications(forPrivatePeer: peerID)
-            }
-            .store(in: &cancellables)
+        lastObservedPrivatePeerID = conversations.selectedPrivatePeerID
+        observeSelectedPrivatePeer()
 
         models.locationChannelsModel.selectedChannelPublisher
             .dropFirst()
@@ -55,6 +70,23 @@ final class AppRouteCoordinator {
                 ])
             }
             .store(in: &cancellables)
+    }
+
+    private func observeSelectedPrivatePeer() {
+        withObservationTracking {
+            _ = conversations.selectedPrivatePeerID
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                let peerID = self.conversations.selectedPrivatePeerID
+                self.observeSelectedPrivatePeer()
+                guard peerID != self.lastObservedPrivatePeerID else { return }
+                self.lastObservedPrivatePeerID = peerID
+                if let peerID {
+                    self.clearDeliveredNotifications(forPrivatePeer: peerID)
+                }
+            }
+        }
     }
 
     func checkForSharedContent() {
@@ -73,9 +105,11 @@ final class AppRouteCoordinator {
         // and stored npubs are compared only after their stores finish loading.
         chatViewModel.runAfterNostrBindingStoresLoad { [weak self] in
             guard let self else { return }
-            guard !self.chatViewModel.storedNostrPubkeyDiffers(
-                forNoiseKey: crewInvite.inviterNoisePublicKey,
-                from: crewInvite.inviterNostrNpub
+            guard self.chatViewModel.canBindNostrIdentityFromUnauthenticatedChannel(
+                noiseKey: crewInvite.inviterNoisePublicKey,
+                signingKey: crewInvite.inviterSigningPublicKey,
+                nostrNpub: crewInvite.inviterNostrNpub,
+                hasVerifiedEd25519Binding: crewInvite.hasVerifiedEd25519Binding
             ) else {
                 return
             }
@@ -347,8 +381,45 @@ final class AppRouteCoordinator {
         }
     }
 
+    func cancelPendingHandoffDrain() {
+        pendingHandoffDrainGeneration &+= 1
+        pendingHandoffDrainTask?.cancel()
+        pendingHandoffDrainTask = nil
+    }
+
+    /// Drains sealed push handoffs from the App Group ONLY after persisted
+    /// Noise/Nostr binding and history stores have finished loading so
+    /// `accountDMConversationKey` maps incoming messages onto canonical 64-hex
+    /// Noise threads instead of splitting into `nostr_` aliases and starving a
+    /// cold-launch notification tap awaiting store readiness.
     func drainPendingHandoffs() {
-        drainPendingPushAuthenticatedHandoffs(activeIdentity: nil, explicitOpenPeerID: nil)
+        guard chatViewModel.networkActivationAllowed else { return }
+        if chatViewModel.backgroundWakeStoresAreReady {
+            drainPendingPushAuthenticatedHandoffs(activeIdentity: nil, explicitOpenPeerID: nil)
+            return
+        }
+        guard pendingHandoffDrainTask == nil else { return }
+        pendingHandoffDrainGeneration &+= 1
+        let drainGen = pendingHandoffDrainGeneration
+        let timeoutSeconds = dependencies.pushHandoffStoreWaitTimeout()
+        pendingHandoffDrainTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.pendingHandoffDrainGeneration == drainGen {
+                    self.pendingHandoffDrainTask = nil
+                }
+            }
+            let ready = await self.chatViewModel.waitForBackgroundWakeStoresReady(
+                timeoutSeconds: timeoutSeconds
+            )
+            guard ready,
+                  !Task.isCancelled,
+                  self.pendingHandoffDrainGeneration == drainGen,
+                  self.chatViewModel.networkActivationAllowed else {
+                return
+            }
+            self.drainPendingPushAuthenticatedHandoffs(activeIdentity: nil, explicitOpenPeerID: nil)
+        }
     }
 
     private func drainPendingPushAuthenticatedHandoffs(

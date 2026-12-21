@@ -10,6 +10,7 @@ struct ContentPrivateChatSheetView: View {
     @Environment(PeerListModel.self) private var peerListModel
     @Environment(ConversationUIModel.self) private var conversationUIModel
     @Environment(AppChromeModel.self) private var appChromeModel
+    @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.contentFlexLayout) private var flexLayout
     private let pttPreferences = PTTPreferences.shared
 
@@ -152,9 +153,13 @@ struct ContentPrivateChatSheetView: View {
             if let peerID = privateConversationModel.selectedPeerID,
                peerID.isGroup,
                let group = privateConversationModel.group(for: peerID) {
+                let services = appEnvironmentModels?.viewServices ?? .live
                 CrewRadarSheetView(
                     group: group,
                     crewInviteURL: privateConversationModel.crewInviteURL(for: group),
+                    radarStore: services.crewRadarStore,
+                    locationManager: services.locationStateManager,
+                    triBandRadio: services.triBandRadioCoordinator,
                     onSendLocationBeacon: { beacon in
                         privateConversationModel.sendCrewLocationBeacon(beacon, to: peerID)
                     },
@@ -219,7 +224,7 @@ struct ContentPrivateChatSheetView: View {
                         }
                     }) {
                         Image(systemName: "chevron.left")
-                            .font(.system(size: ChromeMetrics.backChevronSize, weight: .semibold))
+                            .font(.bitchatSystem(size: ChromeMetrics.backChevronSize, weight: .semibold))
                             .flipsForRightToLeftLayoutDirection(true)
                             .foregroundColor(palette.primary)
                             .frame(minWidth: 36, minHeight: ChromeMetrics.iconTapSize)
@@ -302,7 +307,7 @@ struct ContentPrivateChatSheetView: View {
                     }
                 } label: {
                     Image(systemName: activeTimer.iconName)
-                        .font(.system(size: ChromeMetrics.iconSize, weight: .medium))
+                        .font(.bitchatSystem(size: ChromeMetrics.iconSize, weight: .medium))
                         .foregroundColor(activeTimer == .off ? palette.secondary : Color.orange)
                         .frame(width: ChromeMetrics.iconTapSize, height: ChromeMetrics.iconTapSize)
                         .contentShape(Rectangle())
@@ -575,7 +580,8 @@ private struct PrivateChatWalkieTalkieSheetModifier: ViewModifier {
                 if let models = appEnvironmentModels.require("ContentPrivateChatSheetView.walkieTalkieSheet") {
                     WalkieTalkieSheetView(
                         voiceRecordingVM: voiceRecordingVM,
-                        allowsChannelSwitching: false
+                        allowsChannelSwitching: false,
+                        services: models.viewServices
                     )
                     .installAppEnvironment(models)
                     #if os(iOS)
@@ -609,34 +615,34 @@ private struct ContentPrivateHeaderInfoButton: View {
             HStack(spacing: 6) {
                 if headerState.isGroupConversation {
                     Image(systemName: "person.3.fill")
-                        .font(.system(size: 14, weight: .medium))
+                        .font(.bitchatSystem(size: 14, weight: .medium))
                         .foregroundColor(palette.primary)
                         .accessibilityLabel(String(localized: "content.accessibility.group_chat", comment: "Accessibility label for the group chat indicator"))
                 } else {
                     switch headerState.availability {
                     case .bluetoothConnected:
                         Image(systemName: "dot.radiowaves.left.and.right")
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.bitchatSystem(size: 14, weight: .medium))
                             .foregroundColor(palette.primary)
                             .accessibilityLabel(String(localized: "content.accessibility.connected_mesh", comment: "Accessibility label for mesh-connected peer indicator"))
                     case .meshReachable:
                         Image(systemName: "point.3.filled.connected.trianglepath.dotted")
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.bitchatSystem(size: 14, weight: .medium))
                             .foregroundColor(palette.primary)
                             .accessibilityLabel(String(localized: "content.accessibility.reachable_mesh", comment: "Accessibility label for mesh-reachable peer indicator"))
                     case .nostrAvailable:
                         Image(systemName: "globe")
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.bitchatSystem(size: 14, weight: .medium))
                             .foregroundColor(.purple)
                             .accessibilityLabel(String(localized: "content.accessibility.available_nostr", comment: "Accessibility label for Nostr-available peer indicator"))
                     case .nostrQueued:
                         Image(systemName: "clock.arrow.circlepath")
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.bitchatSystem(size: 14, weight: .medium))
                             .foregroundColor(.purple.opacity(0.85))
                             .accessibilityLabel(String(localized: "content.private.transport.group_nostr_queued", defaultValue: "Encrypted · Queued for Nostr relay", comment: "Group transport caption when members have Nostr keys and messages will flush once a Nostr relay connects"))
                     case .offline:
                         Image(systemName: "antenna.radiowaves.left.and.right.slash")
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.bitchatSystem(size: 14, weight: .medium))
                             .foregroundColor(palette.secondary)
                             .accessibilityLabel(String(localized: "mesh_peers.state.offline", comment: "State label for a peer that is not currently reachable"))
                     }
@@ -651,7 +657,7 @@ private struct ContentPrivateHeaderInfoButton: View {
                 if let encryptionStatus = headerState.encryptionStatus,
                    let icon = encryptionStatus.icon {
                     Image(systemName: icon)
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.bitchatSystem(size: 13, weight: .medium))
                         .offset(y: icon.hasPrefix("lock") ? -0.5 : 0)
                         .foregroundColor(
                             encryptionStatus == .noiseVerified || encryptionStatus == .noiseSecured
@@ -667,7 +673,7 @@ private struct ContentPrivateHeaderInfoButton: View {
                         )
                 } else if !headerState.isGroupConversation && headerState.isVerified {
                     Image(systemName: "checkmark.seal.fill")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.bitchatSystem(size: 13, weight: .medium))
                         .foregroundColor(palette.secondary)
                         .accessibilityLabel(
                             String(
@@ -678,7 +684,7 @@ private struct ContentPrivateHeaderInfoButton: View {
                         )
                 } else if headerState.isGroupConversation {
                     Image(systemName: "lock.fill")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.bitchatSystem(size: 13, weight: .medium))
                         .offset(y: -0.5)
                         .foregroundColor(palette.secondary)
                         .accessibilityLabel(
