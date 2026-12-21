@@ -145,7 +145,7 @@ final class BLEService: NSObject, @unchecked Sendable {
     private var _onOutboundMeshPacketForBridge: (@MainActor @Sendable (_ packet: BitchatPacket) -> Void)?
     var onOutboundMeshPacketForBridge: (@MainActor @Sendable (_ packet: BitchatPacket) -> Void)? {
         get { serviceRefsLock.withLock { _onOutboundMeshPacketForBridge } }
-        set { serviceRefsLock.withLock { _onOutboundMeshPacketForBridge = newValue } }
+        set { setServiceRef(\._onOutboundMeshPacketForBridge, to: newValue) }
     }
     /// Fired (off-main) when a signature-verified announce is processed —
     /// the bridge courier watch refreshes its tag set on new arrivals.
