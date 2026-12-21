@@ -26,6 +26,12 @@ private func arti_bootstrap_progress() -> Int32
 @_silgen_name("arti_bootstrap_summary")
 private func arti_bootstrap_summary(_: UnsafeMutablePointer<CChar>, _: Int32) -> Int32
 
+@_silgen_name("arti_go_dormant")
+private func arti_go_dormant() -> Int32
+
+@_silgen_name("arti_wake")
+private func arti_wake() -> Int32
+
 struct ArtiRuntime: Sendable {
     var start: @Sendable (String, UInt16) -> Int32
     var stop: @Sendable () -> Int32
@@ -42,6 +48,8 @@ struct ArtiRuntime: Sendable {
     var restartCooldown: TimeInterval = 0
     var rebuildURLSession: @Sendable () -> Void = {}
     var beforeRegisterReadyWaiter: (@Sendable () async -> Void)? = nil
+    var goDormant: @Sendable () -> Int32 = { -1 }
+    var wake: @Sendable () -> Int32 = { -1 }
 
     static let live = ArtiRuntime(
         start: { path, port in
@@ -78,7 +86,9 @@ struct ArtiRuntime: Sendable {
         pollIntervalNanoseconds: 1_000_000_000,
         stopPollIntervalNanoseconds: 100_000_000,
         restartCooldown: 3.0,
-        rebuildURLSession: { TorURLSession.shared.rebuild() }
+        rebuildURLSession: { TorURLSession.shared.rebuild() },
+        goDormant: { arti_go_dormant() },
+        wake: { arti_wake() }
     )
 }
 
@@ -148,8 +158,9 @@ public final class TorManager: ObservableObject {
     /// foreground shortcuts do not bypass `restartArti()` after a failed start,
     /// early exit, or timed-out runtime reap.
     private var hasAttemptedStart = false
-    /// Set by `goDormantOnBackground()` because Arti has no real dormant/wake
-    /// path and must be restarted once the app returns to foreground.
+    /// Set by `goDormantOnBackground()` after signaling Arti soft dormancy so
+    /// returning to foreground performs a clean restart (OS suspension or sleep
+    /// can blackhole guard TCP sockets while loopback SOCKS remains bound).
     private var isDormant = false
     // shutdownCompletely() resets `didStart` asynchronously (after Arti has
     // actually stopped). A startIfNeeded() arriving in that window must not be
@@ -350,7 +361,11 @@ public final class TorManager: ObservableObject {
         if consumeRecoveryAllowance {
             didAttemptCorruptStateRecovery = true
         }
+        // Clear readiness synchronously so callers cannot open new sockets on
+        // the dying Arti instance before `restartArti()` tears it down.
         restarting = true
+        isReady = false
+        socksReady = false
         let expectedGeneration = bootstrapGeneration
         SecureLogger.info(
             "TorManager: retryBootstrap(remediation=\(String(describing: remediation))) requested",
@@ -517,6 +532,14 @@ public final class TorManager: ObservableObject {
 
             let stillCurrent: Bool = await MainActor.run {
                 guard generation == self.bootstrapGeneration else { return false }
+                if case .alreadyRunning = outcome {
+                    let wakeRC = runtime.wake()
+                    if wakeRC == 0 {
+                        SecureLogger.debug("TorManager: signaled Arti wake on already-running instance", category: .tor)
+                    } else {
+                        SecureLogger.debug("TorManager: arti_wake on already-running instance returned rc=\(wakeRC)", category: .tor)
+                    }
+                }
                 if let remediationBeforeStart, self.shutdownRemediation == remediationBeforeStart {
                     self.shutdownRemediation = nil
                 }
@@ -846,7 +869,11 @@ public final class TorManager: ObservableObject {
             startIfNeeded()
             return
         }
+        // Clear readiness synchronously so callers cannot open new sockets on
+        // the dying Arti instance before `restartArti()` tears it down.
         restarting = true
+        isReady = false
+        socksReady = false
         let expectedGeneration = bootstrapGeneration
         SecureLogger.debug("TorManager: ensureRunningOnForeground(forceRestart=\(forceRestart)) started", category: .tor)
         scheduleRestart(remediation: nil, expectedGeneration: expectedGeneration)
@@ -860,9 +887,11 @@ public final class TorManager: ObservableObject {
     }
 
     public func goDormantOnBackground() {
-        // Arti doesn't support real dormant mode, so just mark as not ready.
-        // iOS will suspend the runtime anyway. On foreground we do a full restart.
-        // Clear isStarting so foreground recovery can proceed if bootstrap was interrupted.
+        // Put Arti into soft dormancy (`DormantMode::Soft`) so background
+        // execution does not burn battery on preemptive circuits or directory
+        // fetches, while still marking Tor not ready so foreground return
+        // performs a clean restart (OS suspension or sleep can blackhole guard
+        // sockets while loopback SOCKS remains bound).
         SecureLogger.debug("TorManager: goDormantOnBackground() called", category: .tor)
         _ = lifecycleFence.bumpGeneration()
         startPendingAfterShutdown = false
@@ -875,6 +904,14 @@ public final class TorManager: ObservableObject {
         isStarting = false
         restarting = false
         drainReadyWaiters(returning: false)
+        if runtime.isRunning() == 1 {
+            let rc = runtime.goDormant()
+            if rc == 0 {
+                SecureLogger.debug("TorManager: signaled Arti soft dormancy", category: .tor)
+            } else {
+                SecureLogger.debug("TorManager: arti_go_dormant returned rc=\(rc)", category: .tor)
+            }
+        }
     }
 
     public func shutdownCompletely() {
@@ -1174,8 +1211,8 @@ public final class TorManager: ObservableObject {
         guard pendingInterfaceChangeRestart, allowAutoStart, isAppForeground else { return }
         pendingInterfaceRestartTask?.cancel()
         let remainingDelay: TimeInterval
-        if let last = lastRestartAt {
-            remainingDelay = max(0, 3.0 - Date().timeIntervalSince(last))
+        if runtime.restartCooldown > 0, let last = lastRestartAt {
+            remainingDelay = max(0, runtime.restartCooldown - Date().timeIntervalSince(last))
         } else {
             remainingDelay = 0
         }
@@ -1207,10 +1244,11 @@ public final class TorManager: ObservableObject {
         }
         // Cancel any in-flight bootstrap against the old interface as well as
         // rebuilding blackholed guard connections on an already-ready client.
-        // Drop `isReady` synchronously so callers do not open new sockets on the
-        // dying Tor instance before `restartArti()` tears it down.
+        // Drop `isReady` and `socksReady` synchronously so callers do not open
+        // new sockets on the dying Tor instance before `restartArti()` tears it down.
         restarting = true
         isReady = false
+        socksReady = false
         let expectedGeneration = bootstrapGeneration
         SecureLogger.info("TorManager: restarting Arti after network interface change", category: .tor)
         scheduleRestart(remediation: nil, expectedGeneration: expectedGeneration)
@@ -1229,8 +1267,10 @@ public final class TorManager: ObservableObject {
             // Interface switches must never be silently dropped during the 15s
             // startup grace window or an in-flight bootstrap: guard sockets
             // opened on the previous interface will blackhole while `isReady`
-            // stays true. Respect only the 3s restart cooldown by deferring.
-            if restarting || (lastRestartAt.map { Date().timeIntervalSince($0) < 3.0 } ?? false) {
+            // stays true. Respect only the configured restart cooldown by deferring.
+            let withinCooldown = runtime.restartCooldown > 0
+                && (lastRestartAt.map { Date().timeIntervalSince($0) < runtime.restartCooldown } ?? false)
+            if restarting || withinCooldown {
                 pendingInterfaceChangeRestart = true
                 schedulePendingInterfaceChangeRestart()
                 return
@@ -1239,7 +1279,9 @@ public final class TorManager: ObservableObject {
             return
         }
         // Skip short-blip recovery if we recently restarted
-        if let last = lastRestartAt, Date().timeIntervalSince(last) < 3.0 {
+        if runtime.restartCooldown > 0,
+           let last = lastRestartAt,
+           Date().timeIntervalSince(last) < runtime.restartCooldown {
             SecureLogger.debug("TorManager: handleNetworkPathChange() skipped - recent restart", category: .tor)
             return
         }

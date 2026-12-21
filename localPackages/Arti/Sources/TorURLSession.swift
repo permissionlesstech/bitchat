@@ -392,7 +392,10 @@ public final class TorURLSession: @unchecked Sendable {
     // Invalidate and cancel existing sessions and rotate the SOCKS5 isolation
     // epoch nonce so new clients bind cleanly to fresh Tor circuits (and drop
     // in-flight SOCKS sockets immediately) after a Tor restart, proxy mode
-    // transition, or panic wipe.
+    // transition, or panic wipe. `activeGeoContextCounts` is intentionally
+    // preserved here because active refcount leases are owned by live callers
+    // (e.g. `NostrRelayManager`) and must continue protecting recreated
+    // `.nostrGeo` sessions beyond `maxCachedGeoSessions` across Tor restarts.
     public func rebuild() {
         lock.lock()
         let oldDefault = defaultSession

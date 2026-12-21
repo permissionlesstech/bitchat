@@ -180,6 +180,50 @@ struct TorURLSessionTests {
         #expect(rebuiltBlossomDMDownload !== initialBlossomDMDownload)
     }
 
+    @Test func rebuildPreservesActiveGeohashContextHoldsAcrossSessionInvalidation() {
+        let manager = TorURLSession(
+            socksHost: "127.0.0.1",
+            socksPort: 39050,
+            maxCachedGeoSessions: 3
+        )
+        manager.setProxyMode(useTor: true)
+
+        let activeGeohashes = ["9q8y0", "9q8y1", "9q8y2", "9q8y3", "9q8y4"]
+        var initialSessions: [String: URLSession] = [:]
+        for geohash in activeGeohashes {
+            let context = TorURLSession.IsolationContext.nostrGeo(geohash)
+            manager.markContextActive(context)
+            initialSessions[geohash] = manager.session(for: context)
+        }
+        #expect(manager.activeGeohashContextCount == 5)
+        #expect(manager.cachedGeohashSessionCount == 5)
+
+        manager.rebuild()
+
+        // Cached URLSessions are cleared and rotated, while caller-owned active holds survive.
+        #expect(manager.cachedGeohashSessionCount == 0)
+        #expect(manager.activeGeohashContextCount == 5)
+
+        var rebuiltSessions: [String: URLSession] = [:]
+        for geohash in activeGeohashes {
+            let context = TorURLSession.IsolationContext.nostrGeo(geohash)
+            let rebuilt = manager.session(for: context)
+            #expect(rebuilt !== initialSessions[geohash])
+            rebuiltSessions[geohash] = rebuilt
+        }
+        #expect(manager.cachedGeohashSessionCount == 5)
+        for geohash in activeGeohashes {
+            #expect(manager.session(for: .nostrGeo(geohash)) === rebuiltSessions[geohash])
+        }
+
+        // Releasing active holds trims excess sessions back to the LRU cap.
+        for geohash in activeGeohashes {
+            manager.markContextIdle(.nostrGeo(geohash))
+        }
+        #expect(manager.activeGeohashContextCount == 0)
+        #expect(manager.cachedGeohashSessionCount == 3)
+    }
+
     @Test func togglingProxyModeRebuildsAndRotatesEpoch() {
         let manager = TorURLSession(socksHost: "127.0.0.1", socksPort: 39050)
         manager.setProxyMode(useTor: true)
