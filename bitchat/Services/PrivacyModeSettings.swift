@@ -176,6 +176,9 @@ enum PrivacyModeSettings {
         notificationCenter: NotificationCenter = .default
     ) {
         defaults.set(enabled, forKey: sendReadReceiptsKey)
+        if !enabled {
+            NostrTransport.sharedAckPacer.purgeReadReceipts()
+        }
         notificationCenter.post(name: didChangeNotification, object: nil)
     }
 
@@ -236,6 +239,7 @@ enum PrivacyModeSettings {
             defaults.set(true, forKey: persistHistoryKey)
         case .stealth:
             defaults.set(false, forKey: persistHistoryKey)
+            NostrTransport.sharedAckPacer.purgeReadReceipts()
         }
         notificationCenter.post(
             name: didChangeNotification,

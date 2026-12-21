@@ -258,6 +258,7 @@ final class InboundFrameRouter: @unchecked Sendable {
     enum PrecheckOutcome {
         case proceed(resetEpoch: UInt64, subscriptionGeneration: UInt64)
         case duplicate(totalDrops: Int, subscriptionDrops: Int)
+        case rejectedScopeMismatch
     }
 
     enum RecordOutcome {
@@ -289,6 +290,10 @@ final class InboundFrameRouter: @unchecked Sendable {
     private var subscriptionGenerations: [String: UInt64] = [:]
     private var subscriptionGenerationOrder: [String] = []
     private var subscriptionGenerationHead = 0
+    /// Off-main mirror of active subscriptions' isolation context and target
+    /// relay URLs so cross-pool or unsubscribed `EVENT` frames are rejected
+    /// BEFORE Schnorr verification and BEFORE entering `recentInboundEventKeys`.
+    private var activeSubscriptionScopes: [String: (contextKey: String, relayURLs: Set<String>)] = [:]
     /// Monotonic epoch bumped on every full reset (e.g. panic wipe) so
     /// in-flight verifications for active subscriptions that were never
     /// unsubscribed (and therefore absent from `subscriptionGenerations`)
@@ -457,18 +462,50 @@ final class InboundFrameRouter: @unchecked Sendable {
 
     // MARK: - Off-Main Inbound Event Accounting & Dedup
 
+    /// Registers or updates the expected isolation context and relay URLs for an
+    /// active subscription so off-main `precheckInboundEvent` and
+    /// `recordVerifiedInboundEvent` reject cross-pool and unsubscribed frames
+    /// before signature verification or dedup cache insertion.
+    func registerSubscriptionScope(
+        subscriptionID: String,
+        contextKey: String,
+        relayURLs: Set<String>
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        activeSubscriptionScopes[subscriptionID] = (contextKey: contextKey, relayURLs: relayURLs)
+    }
+
+    func unregisterSubscriptionScope(subscriptionID: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        activeSubscriptionScopes.removeValue(forKey: subscriptionID)
+    }
+
     /// Off-main first-pass accounting and duplicate lookup (no recording).
     /// Recording only happens after signature verification in
     /// `recordVerifiedInboundEvent`, so a forged-signature copy can never
     /// poison the cache and suppress the genuine event.
+    /// When `isolationContextKey` is supplied, validates that `subscriptionID`
+    /// is actively registered on that exact isolation pool (and relay URL when
+    /// supplied) before running signature verification or touching dedup state.
     func precheckInboundEvent(
         subscriptionID: String,
         eventID: String,
-        relayUrl: String
+        relayUrl: String,
+        isolationContextKey: String? = nil,
+        expectedRelayURL: String? = nil
     ) -> PrecheckOutcome {
         lock.lock()
         defer { lock.unlock() }
         messagesReceivedByRelay[relayUrl, default: 0] += 1
+        if let isolationContextKey {
+            guard let scope = activeSubscriptionScopes[subscriptionID],
+                  scope.contextKey == isolationContextKey,
+                  expectedRelayURL.map({ scope.relayURLs.contains($0) }) ?? true else {
+                return .rejectedScopeMismatch
+            }
+        }
         let epoch = resetEpoch
         let generation = subscriptionGenerations[subscriptionID] ?? 0
         guard !eventID.isEmpty else {
@@ -491,13 +528,22 @@ final class InboundFrameRouter: @unchecked Sendable {
         subscriptionID: String,
         eventID: String,
         expectedResetEpoch: UInt64,
-        expectedGeneration: UInt64
+        expectedGeneration: UInt64,
+        isolationContextKey: String? = nil,
+        expectedRelayURL: String? = nil
     ) -> RecordOutcome {
         lock.lock()
         defer { lock.unlock() }
         guard resetEpoch == expectedResetEpoch,
               (subscriptionGenerations[subscriptionID] ?? 0) == expectedGeneration else {
             return .staleSubscription
+        }
+        if let isolationContextKey {
+            guard let scope = activeSubscriptionScopes[subscriptionID],
+                  scope.contextKey == isolationContextKey,
+                  expectedRelayURL.map({ scope.relayURLs.contains($0) }) ?? true else {
+                return .staleSubscription
+            }
         }
         guard !eventID.isEmpty else {
             return .recorded
@@ -522,6 +568,7 @@ final class InboundFrameRouter: @unchecked Sendable {
     func removeRecentInboundEvents(forSubscriptionID subscriptionID: String) {
         lock.lock()
         defer { lock.unlock() }
+        activeSubscriptionScopes.removeValue(forKey: subscriptionID)
         if subscriptionGenerations[subscriptionID] == nil {
             subscriptionGenerationOrder.append(subscriptionID)
         }
@@ -573,6 +620,7 @@ final class InboundFrameRouter: @unchecked Sendable {
         subscriptionGenerations.removeAll(keepingCapacity: false)
         subscriptionGenerationOrder.removeAll(keepingCapacity: false)
         subscriptionGenerationHead = 0
+        activeSubscriptionScopes.removeAll(keepingCapacity: false)
         duplicateInboundEventDropCount = 0
         duplicateInboundEventDropCountBySubscription.removeAll()
         duplicateInboundEventDropOrder.removeAll(keepingCapacity: false)

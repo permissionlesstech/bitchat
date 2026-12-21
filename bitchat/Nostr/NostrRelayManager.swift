@@ -620,7 +620,9 @@ final class NostrRelayManager: ObservableObject {
                             switch self.inboundRouter.precheckInboundEvent(
                                 subscriptionID: subId,
                                 eventID: event.id,
-                                relayUrl: pipelineKey
+                                relayUrl: pipelineKey,
+                                isolationContextKey: poolKey.context.rawValue,
+                                expectedRelayURL: poolKey.url
                             ) {
                             case .proceed(let epoch, let generation):
                                 resetEpoch = epoch
@@ -630,6 +632,12 @@ final class NostrRelayManager: ObservableObject {
                                     total: total,
                                     subscriptionID: subId,
                                     subscriptionTotal: subTotal
+                                )
+                                continue
+                            case .rejectedScopeMismatch:
+                                SecureLogger.warning(
+                                    "⚠️ Dropped cross-pool or unsubscribed Nostr event id=\(event.id.prefix(16))… sub=\(subId) pool=\(poolKey.context.rawValue) relay=\(poolKey.url)",
+                                    category: .nostr
                                 )
                                 continue
                             }
@@ -655,7 +663,9 @@ final class NostrRelayManager: ObservableObject {
                                 subscriptionID: subId,
                                 eventID: event.id,
                                 expectedResetEpoch: resetEpoch,
-                                expectedGeneration: subscriptionGeneration
+                                expectedGeneration: subscriptionGeneration,
+                                isolationContextKey: poolKey.context.rawValue,
+                                expectedRelayURL: poolKey.url
                             ) {
                             case .recorded:
                                 verifiedEvents.append((subId: subId, event: event, expectedResetEpoch: resetEpoch))
@@ -1690,6 +1700,7 @@ final class NostrRelayManager: ObservableObject {
             }
             if desiredSet.isEmpty {
                 subscriptionRequestState.removeValue(forKey: id)
+                inboundRouter.unregisterSubscriptionScope(subscriptionID: id)
                 messageHandlers.removeValue(forKey: id)
                 subscribeCoalesce.removeValue(forKey: id)
                 displacedEOSECallbacks.forEach { $0() }
@@ -1700,6 +1711,11 @@ final class NostrRelayManager: ObservableObject {
             // so `resetForNetworkRecovery()` and `recoverFailedRelays()` restore
             // the subscription once connectivity returns.
             subscriptionRequestState[id] = requestState
+            inboundRouter.registerSubscriptionScope(
+                subscriptionID: id,
+                contextKey: requestState.isolationContext.rawValue,
+                relayURLs: requestState.relayURLs
+            )
 
             for poolKey in targetPoolSet {
                 appendRelayIfMissing(poolKey)
@@ -1854,6 +1870,11 @@ final class NostrRelayManager: ObservableObject {
             state.relayURLs.subtract(matchingURLs)
             guard state.relayURLs.count != before else { continue }
             subscriptionRequestState[id] = state
+            inboundRouter.registerSubscriptionScope(
+                subscriptionID: id,
+                contextKey: state.isolationContext.rawValue,
+                relayURLs: state.relayURLs
+            )
             if state.relayURLs.isEmpty,
                let parked = pendingEOSECallbacks.removeValue(forKey: id) {
                 unblockedCallbacks.append(parked.callback)
@@ -1869,6 +1890,11 @@ final class NostrRelayManager: ObservableObject {
         for (id, var state) in subscriptionRequestState where state.usesDefaultRelays {
             state.relayURLs.formUnion(added)
             subscriptionRequestState[id] = state
+            inboundRouter.registerSubscriptionScope(
+                subscriptionID: id,
+                contextKey: state.isolationContext.rawValue,
+                relayURLs: state.relayURLs
+            )
             for url in added {
                 let poolKey = RelayPoolKey(url: url, context: state.isolationContext)
                 appendRelayIfMissing(poolKey)

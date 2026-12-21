@@ -646,7 +646,7 @@ struct ProductPolishTests {
                         isNetworkActivationAllowed: { true },
                         performRequest: { _, _ in
                             await MainActor.run {
-                                serviceRef?.resetForPanic()
+                                _ = serviceRef?.resetForPanic()
                             }
                             return (sealed.ciphertext, 200)
                         },
@@ -769,7 +769,7 @@ struct ProductPolishTests {
                         isNetworkActivationAllowed: { true },
                         performRequest: { _, _ in
                             await MainActor.run {
-                                serviceRef?.invalidateAndClearEncryptedRemoteMediaCache()
+                                _ = serviceRef?.invalidateAndClearEncryptedRemoteMediaCache()
                             }
                             return (sealed.ciphertext, 200)
                         },

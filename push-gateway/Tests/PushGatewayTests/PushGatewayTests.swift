@@ -5492,6 +5492,273 @@ struct PushGatewayTests {
         _ = await readAllAndCloseFD(wedgedClientFD)
         try await waitUntil(timeout: 2.0) { boundedServer.activeInFlightCount == 0 }
     }
+
+    @Test("Tier-1 #9: Sybil new-pubkey rate limit, device-token reuse cap, optional NIP-13 PoW, and RelayWatcher CLOSED coalescing")
+    func sybilRegistrationDefensesAndSubscriptionLimitCoalescing() async throws {
+        let baseNow = Date(timeIntervalSince1970: 1_760_000_000)
+        let p256 = P256.Signing.PrivateKey()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            )
+        )
+        let origin = "https://push.example"
+        let registerURL = "\(origin)/v1/register"
+
+        // 1. Per-IP new-pubkey hourly limit blocks Sybil flooding while allowing existing pubkeys to refresh.
+        let sybilStore = RegistrationStore(maxPubkeysPerDeviceToken: 2, now: { baseNow })
+        let sybilRouter = PushGatewayRouter(
+            store: sybilStore,
+            apns: apns,
+            allowedOrigins: [origin],
+            preAuthPerIPRatePerMinute: 100,
+            preAuthGlobalRatePerMinute: 1_000,
+            newPubkeyPerIPRatePerHour: 2,
+            newPubkeyGlobalRatePerHour: 100
+        )
+
+        func register(
+            key: BitSecp256k1.SchnorrPrivateKey,
+            token: String,
+            ip: String,
+            on router: PushGatewayRouter,
+            now: Date = baseNow
+        ) async throws -> HTTPResponse {
+            let pubHex = key.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
+            let body = try JSONSerialization.data(withJSONObject: [
+                "platform": "ios",
+                "token": token,
+                "pubkey": pubHex,
+                "sandbox": false
+            ])
+            let auth = try makeSignedNIP98Header(
+                key: key,
+                url: registerURL,
+                method: "POST",
+                body: body,
+                createdAt: Int(now.timeIntervalSince1970)
+            )
+            return await router.handle(
+                HTTPRequest(
+                    method: "POST",
+                    path: "/v1/register",
+                    headers: ["host": "push.example", "authorization": auth],
+                    body: body,
+                    remoteAddress: ip
+                ),
+                now: now
+            )
+        }
+
+        let k1 = try BitSecp256k1.SchnorrPrivateKey()
+        let k2 = try BitSecp256k1.SchnorrPrivateKey()
+        let k3 = try BitSecp256k1.SchnorrPrivateKey()
+        let sharedToken = String(repeating: "a", count: 64)
+
+        let r1 = try await register(key: k1, token: sharedToken, ip: "198.51.100.10", on: sybilRouter)
+        #expect(r1.statusCode == 200)
+        let r2 = try await register(key: k2, token: sharedToken, ip: "198.51.100.10", on: sybilRouter)
+        #expect(r2.statusCode == 200)
+
+        // 3rd brand-new pubkey from same IP hits hourly new-pubkey limit (429).
+        let r3 = try await register(key: k3, token: String(repeating: "b", count: 64), ip: "198.51.100.10", on: sybilRouter)
+        #expect(r3.statusCode == 429)
+
+        // Existing pubkey k1 refreshing from the same IP still succeeds (200).
+        let refresh1 = try await register(
+            key: k1,
+            token: sharedToken,
+            ip: "198.51.100.10",
+            on: sybilRouter,
+            now: baseNow.addingTimeInterval(2)
+        )
+        #expect(refresh1.statusCode == 200)
+
+        // 3rd distinct pubkey from a DIFFERENT IP reusing `sharedToken` hits `maxPubkeysPerDeviceToken == 2` (429).
+        let r3ReuseToken = try await register(key: k3, token: sharedToken, ip: "198.51.100.11", on: sybilRouter)
+        #expect(r3ReuseToken.statusCode == 429)
+
+        // 2. Optional NIP-13 PoW floor rejects low-PoW new registrations.
+        #expect(PushGatewayRouter.leadingZeroBits(hex: "000f" + String(repeating: "a", count: 60)) == 12)
+        let powStore = RegistrationStore(now: { baseNow })
+        let powRouter = PushGatewayRouter(
+            store: powStore,
+            apns: apns,
+            allowedOrigins: [origin],
+            minRegisterPoWBits: 24
+        )
+        let powReject = try await register(
+            key: try BitSecp256k1.SchnorrPrivateKey(),
+            token: String(repeating: "c", count: 64),
+            ip: "198.51.100.20",
+            on: powRouter
+        )
+        #expect(powReject.statusCode == 400)
+
+        // 3. RelayWatcher `CLOSED` with subscription limit switches to close-before-open and coalesces chunks.
+        let watcherStore = RegistrationStore(now: { baseNow })
+        for idx in 1...4 {
+            watcherStore.register(
+                pubkeyHex: String(format: "%064x", idx),
+                device: Self.hashDevice(String(format: "%064x", idx + 100), updatedAt: baseNow),
+                now: baseNow
+            )
+        }
+        let frames = LockedList<String>()
+        let watcher = RelayWatcher(
+            relayURLs: [],
+            store: watcherStore,
+            apns: apns,
+            maxPubkeysPerSubscription: 1,
+            closedRecoveryDelaySeconds: 0.03,
+            now: { baseNow }
+        )
+        let relayKey = "wss://strict-limit.example"
+        let subs = watcher.attachSimulatedRelayAll(key: relayKey) { frames.append($0) }
+        #expect(subs.count == 4)
+        // Relay EOSEs first 2 chunks and rejects chunks 2 & 3 with `too many subscriptions`.
+        watcher.handleRelayMessage(#"["EOSE","\#(subs[0])"]"#, fromRelay: relayKey)
+        watcher.handleRelayMessage(#"["EOSE","\#(subs[1])"]"#, fromRelay: relayKey)
+        let beforeClosedCount = frames.snapshot.count
+        watcher.handleRelayMessage(#"["CLOSED","\#(subs[2])","error: too many subscriptions"]"#, fromRelay: relayKey)
+        watcher.handleRelayMessage(#"["CLOSED","\#(subs[3])","error: too many subscriptions"]"#, fromRelay: relayKey)
+
+        // Wait for recovery: must emit CLOSE for live subs BEFORE opening fewer coalesced REQs (<= 2 chunks for 4 pubkeys).
+        try await waitUntil(timeout: 2.0) {
+            frames.snapshot.dropFirst(beforeClosedCount).contains(where: { $0.hasPrefix(#"["REQ""#) })
+        }
+        let recoveryFrames = Array(frames.snapshot.dropFirst(beforeClosedCount))
+        let firstCloseIdx = recoveryFrames.firstIndex(where: { $0.hasPrefix(#"["CLOSE""#) })
+        let firstReqIdx = recoveryFrames.firstIndex(where: { $0.hasPrefix(#"["REQ""#) })
+        let recoveryReqs = recoveryFrames.filter { $0.hasPrefix(#"["REQ""#) }
+        #expect(firstCloseIdx != nil)
+        #expect(firstReqIdx != nil)
+        if let c = firstCloseIdx, let r = firstReqIdx {
+            #expect(c < r)
+        }
+        #expect(recoveryReqs.count <= 2)
+        watcher.stop()
+
+        // 4. Incremental refresh on an adaptive relay rebuilds with its coalesced chunk size
+        // without dropping coverage of unchanged logical slots, while a healthy sibling relay
+        // keeps per-slot incremental refresh.
+        let incStore = RegistrationStore(now: { baseNow })
+        let pk1 = String(format: "%064x", 1)
+        let pk2 = String(format: "%064x", 2)
+        let pk3 = String(format: "%064x", 3)
+        let pk4 = String(format: "%064x", 4)
+        for (idx, pk) in [pk1, pk2, pk3, pk4].enumerated() {
+            incStore.register(
+                pubkeyHex: pk,
+                device: Self.hashDevice(String(format: "%064x", idx + 200), updatedAt: baseNow),
+                now: baseNow
+            )
+        }
+        let adaptiveFrames = LockedList<String>()
+        let healthyFrames = LockedList<String>()
+        let incWatcher = RelayWatcher(
+            relayURLs: [],
+            store: incStore,
+            apns: apns,
+            maxPubkeysPerSubscription: 2,
+            incrementalChunkRefresh: true,
+            subscriptionRefreshDebounceSeconds: 0,
+            closedRecoveryDelaySeconds: 0.03,
+            now: { baseNow }
+        )
+        let adaptiveKey = "wss://adaptive-inc.example"
+        let healthyKey = "wss://healthy-inc.example"
+        let adaptiveInitialSubs = incWatcher.attachSimulatedRelayAll(key: adaptiveKey) { adaptiveFrames.append($0) }
+        let healthyInitialSubs = incWatcher.attachSimulatedRelayAll(key: healthyKey) { healthyFrames.append($0) }
+        // Seed `lastSubscribedPubkeys` and `logicalChunkSlots` (2 slots of 2 keys each: [pk1, pk2] and [pk3, pk4]).
+        incWatcher.refreshSubscriptions()
+        for frame in adaptiveFrames.snapshot where frame.hasPrefix(#"["REQ""#) {
+            if let data = frame.data(using: .utf8),
+               let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+               let subID = arr.count > 1 ? arr[1] as? String : nil {
+                if !adaptiveInitialSubs.contains(subID) {
+                    incWatcher.handleRelayMessage(#"["EOSE","\#(subID)"]"#, fromRelay: adaptiveKey)
+                }
+            }
+        }
+        for frame in healthyFrames.snapshot where frame.hasPrefix(#"["REQ""#) {
+            if let data = frame.data(using: .utf8),
+               let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+               let subID = arr.count > 1 ? arr[1] as? String : nil {
+                if !healthyInitialSubs.contains(subID) {
+                    incWatcher.handleRelayMessage(#"["EOSE","\#(subID)"]"#, fromRelay: healthyKey)
+                }
+            }
+        }
+
+        // Trigger subscription-limit CLOSED on adaptiveKey so its adaptive chunk size doubles from 2 -> 4 (single coalesced slot).
+        let latestAdaptiveReqSub = adaptiveFrames.snapshot.reversed().compactMap { frame -> String? in
+            guard frame.hasPrefix(#"["REQ""#),
+                  let data = frame.data(using: .utf8),
+                  let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+                  arr.count > 1 else { return nil }
+            return arr[1] as? String
+        }.first
+        let closedTargetSub = try #require(latestAdaptiveReqSub)
+        let beforeAdaptiveRecovery = adaptiveFrames.snapshot.count
+        incWatcher.handleRelayMessage(#"["CLOSED","\#(closedTargetSub)","error: too many subscriptions"]"#, fromRelay: adaptiveKey)
+        try await waitUntil(timeout: 2.0) {
+            adaptiveFrames.snapshot.dropFirst(beforeAdaptiveRecovery).contains(where: { $0.hasPrefix(#"["REQ""#) })
+        }
+        let coalescedReqs = adaptiveFrames.snapshot.dropFirst(beforeAdaptiveRecovery).filter { $0.hasPrefix(#"["REQ""#) }
+        #expect(coalescedReqs.count == 1)
+        if let coalescedReq = coalescedReqs.first,
+           let data = coalescedReq.data(using: .utf8),
+           let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+           arr.count > 1,
+           let coalescedSub = arr[1] as? String {
+            incWatcher.handleRelayMessage(#"["EOSE","\#(coalescedSub)"]"#, fromRelay: adaptiveKey)
+        }
+
+        // Remove pk1 from logical slot 0 while pk3 and pk4 remain in unchanged logical slot 1.
+        let beforeMutationAdaptive = adaptiveFrames.snapshot.count
+        let beforeMutationHealthy = healthyFrames.snapshot.count
+        _ = incStore.unregister(
+            pubkeyHex: pk1,
+            token: Self.hashDevice(String(format: "%064x", 200), updatedAt: baseNow).token,
+            now: baseNow.addingTimeInterval(1)
+        )
+        incWatcher.refreshSubscriptionsIfNeeded()
+        // closing the prior coalesced sub before sending the new REQ.
+        let adaptiveMutationFrames = Array(adaptiveFrames.snapshot.dropFirst(beforeMutationAdaptive))
+        let adaptiveMutationReqs = adaptiveMutationFrames.filter { $0.hasPrefix(#"["REQ""#) }
+        let adaptiveFirstClose = adaptiveMutationFrames.firstIndex(where: { $0.hasPrefix(#"["CLOSE""#) })
+        let adaptiveFirstReq = adaptiveMutationFrames.firstIndex(where: { $0.hasPrefix(#"["REQ""#) })
+        #expect(adaptiveMutationReqs.count == 1)
+        #expect(adaptiveFirstClose != nil && adaptiveFirstReq != nil && adaptiveFirstClose! < adaptiveFirstReq!)
+        var coveredOnAdaptive = Set<String>()
+        for req in adaptiveMutationReqs {
+            if let data = req.data(using: .utf8),
+               let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+               arr.count > 2,
+               let filter = arr[2] as? [String: Any],
+               let pTags = filter["#p"] as? [String] {
+                coveredOnAdaptive.formUnion(pTags)
+            }
+        }
+        #expect(coveredOnAdaptive == Set([pk2, pk3, pk4]))
+
+        // Healthy sibling relay still receives only the single dirty logical slot ([pk2]).
+        let healthyMutationReqs = healthyFrames.snapshot.dropFirst(beforeMutationHealthy).filter { $0.hasPrefix(#"["REQ""#) }
+        #expect(healthyMutationReqs.count == 1)
+        if let healthyReq = healthyMutationReqs.first,
+           let data = healthyReq.data(using: .utf8),
+           let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+           arr.count > 2,
+           let filter = arr[2] as? [String: Any],
+           let pTags = filter["#p"] as? [String] {
+            #expect(pTags == [pk2])
+        }
+        incWatcher.stop()
+    }
 }
 
 private final class LockedValue<T: Sendable>: @unchecked Sendable {

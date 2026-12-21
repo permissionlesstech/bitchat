@@ -430,15 +430,17 @@ final class NoiseEncryptionService: @unchecked Sendable {
     // MARK: - One-Time Prekey Envelopes (forward-secret Noise X)
 
     /// Domain separation for prekey-sealed envelopes: distinct from both the
-    /// interactive XX transcripts and static-sealed courier envelopes, and
-    /// bound to the specific prekey ID so a ciphertext cannot be replayed
-    /// against a different prekey.
-    private static let prekeyProloguePrefix = Data("bitchat-prekey-v1".utf8)
+    /// interactive XX transcripts and static-sealed courier envelopes, bound
+    /// to both the specific prekey ID and the intended recipient's 32-byte
+    /// Noise static identity public key so a ciphertext cannot be replayed
+    /// against a different prekey or reflected to a different recipient (UKS).
+    private static let prekeyProloguePrefix = Data("bitchat-prekey-v2".utf8)
 
-    private static func prekeyPrologue(for prekeyID: UInt32) -> Data {
+    private static func prekeyPrologue(for prekeyID: UInt32, recipientStaticKey: Data) -> Data {
         var prologue = prekeyProloguePrefix
         var big = prekeyID.bigEndian
         withUnsafeBytes(of: &big) { prologue.append(contentsOf: $0) }
+        prologue.append(recipientStaticKey)
         return prologue
     }
 
@@ -448,17 +450,23 @@ final class NoiseEncryptionService: @unchecked Sendable {
     /// recipient consumes the prekey and its grace window lapses, the private
     /// key is deleted and captured ciphertext becomes undecryptable even if
     /// the recipient's identity key is later compromised. The initiator's
-    /// static still rides inside (encrypted), so the recipient authenticates
-    /// the sender exactly as with static-sealed envelopes.
-    func sealPrekeyPayload(_ payload: Data, recipientPrekey: PrekeyBundle.Prekey) throws -> Data {
+    /// static still rides inside (encrypted), and `recipientStaticKey` is mixed
+    /// into the Noise prologue to bind intended-recipient identity and prevent
+    /// cross-recipient reflection (UKS).
+    func sealPrekeyPayload(
+        _ payload: Data,
+        recipientPrekey: PrekeyBundle.Prekey,
+        recipientStaticKey: Data
+    ) throws -> Data {
         let remoteKey = try NoiseHandshakeState.validatePublicKey(recipientPrekey.publicKey)
+        _ = try NoiseHandshakeState.validatePublicKey(recipientStaticKey)
         let handshake = NoiseHandshakeState(
             role: .initiator,
             pattern: .X,
             keychain: keychain,
             localStaticKey: staticIdentityKey,
             remoteStaticKey: remoteKey,
-            prologue: Self.prekeyPrologue(for: recipientPrekey.id)
+            prologue: Self.prekeyPrologue(for: recipientPrekey.id, recipientStaticKey: recipientStaticKey)
         )
         return try handshake.writeMessage(payload: payload)
     }
@@ -485,7 +493,10 @@ final class NoiseEncryptionService: @unchecked Sendable {
             pattern: .X,
             keychain: keychain,
             localStaticKey: prekeyPrivate,
-            prologue: Self.prekeyPrologue(for: prekeyID)
+            prologue: Self.prekeyPrologue(
+                for: prekeyID,
+                recipientStaticKey: staticIdentityPublicKey.rawRepresentation
+            )
         )
         let payload = try handshake.readMessage(envelopeCiphertext)
         guard let senderKey = handshake.getRemoteStaticPublicKey() else {

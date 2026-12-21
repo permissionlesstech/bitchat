@@ -250,6 +250,15 @@ let onUnregisterReplicated: (@Sendable (String, String, Date) -> Void)? = cluste
     }
 }
 
+let maxPubkeysPerSub = env["RELAY_MAX_PUBKEYS_PER_SUB"]
+    .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    .map { max(1, min(RelayWatcher.maxAdaptivePubkeysPerSubscription, $0)) }
+    ?? RelayWatcher.defaultMaxPubkeysPerSubscription
+let minRegisterPoWBits = env["REGISTER_MIN_POW_BITS"]
+    .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    .map { max(0, min(32, $0)) }
+    ?? 0
+
 let watcher = RelayWatcher(
     relayURLs: relays,
     store: store,
@@ -257,6 +266,7 @@ let watcher = RelayWatcher(
     ownedPubkeysFilter: ownedPubkeysFilter,
     topologyGenerationProvider: topologyGenerationProvider,
     onTokenInvalidated: onTokenInvalidated,
+    maxPubkeysPerSubscription: maxPubkeysPerSub,
     incrementalChunkRefresh: true,
     subscriptionRefreshDebounceSeconds: 0.5
 )
@@ -277,6 +287,7 @@ let publicRouter = PushGatewayRouter(
     region: region,
     routeScope: internalPort == nil ? .all : .publicOnly,
     trustFlyClientIP: trustFlyClientIP,
+    minRegisterPoWBits: minRegisterPoWBits,
     onRegisterReplicated: onRegisterReplicated,
     onUnregisterReplicated: onUnregisterReplicated
 )

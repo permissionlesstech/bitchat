@@ -615,6 +615,11 @@ final class ConversationStore {
 
     // MARK: Intent API
 
+    /// True when a conversation already exists in the store (does not create one).
+    func hasConversation(for id: ConversationID) -> Bool {
+        conversationsByID[id] != nil
+    }
+
     /// Returns the conversation for `id`, creating it (with the cap policy
     /// for its kind) on first access.
     @discardableResult
