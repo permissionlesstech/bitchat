@@ -22,6 +22,8 @@ struct BLEFileTransferHandlerEnvironment: @unchecked Sendable {
     let signedSenderDisplayName: (_ packet: BitchatPacket, _ peerID: PeerID) -> String?
     /// Tracks the broadcast file packet for gossip sync.
     let trackPacketSeen: (BitchatPacket) -> Void
+    /// Records a broadcast file that failed validation, so peers stop sending it again.
+    let trackRejectedFile: (BitchatPacket) -> Void
     /// Enforces the incoming-media storage quota before saving (BCH-01-002).
     let enforceStorageQuota: (_ reservingBytes: Int, _ isPrivate: Bool) -> Void
     /// Persists the validated file to the incoming-media store; returns the destination URL.
@@ -188,6 +190,11 @@ final class BLEFileTransferHandler {
         // that downstream nodes should be denied the valid signed packet, so
         // every exit below still relays.
         guard let acceptance = validatedFile(packet.payload, from: peerID) else {
+            // The sync filter must still cover a rejected file. Otherwise each
+            // peer that kept it sends it again in every sync round.
+            if deliveryPlan.shouldTrackForSync {
+                env.trackRejectedFile(packet)
+            }
             return true
         }
 

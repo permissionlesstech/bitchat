@@ -172,6 +172,9 @@ final class GossipSyncManager: @unchecked Sendable {
     private var messages = PacketStore()
     private var fragments = PacketStore()
     private var fileTransfers = PacketStore()
+    // Files that this node rejected, without their payload. They only go into
+    // the request filter. `_handleRequestSync` must never serve them.
+    private var rejectedFileTransfers = PacketStore()
     private var groupMessages = PacketStore()
     private var latestAnnouncementByPeer: [PeerID: StoredEntry] = [:]
     // Latest verified prekey bundle per owner. Unlike announces, bundles are
@@ -276,6 +279,7 @@ final class GossipSyncManager: @unchecked Sendable {
             messages.remove { _ in true }
             fragments.remove { _ in true }
             fileTransfers.remove { _ in true }
+            rejectedFileTransfers.remove { _ in true }
             groupMessages.remove { _ in true }
             latestAnnouncementByPeer.removeAll()
             latestPrekeyBundleByPeer.removeAll()
@@ -335,6 +339,7 @@ final class GossipSyncManager: @unchecked Sendable {
         }
         if mediaTypes.contains(.fileTransfer) {
             mediaCount += fileTransfers.freshCount(isFresh: isFresh)
+            mediaCount += rejectedFileTransfers.freshCount(isFresh: isFresh)
         }
         guard mediaCount > 0 else { return false }
 
@@ -369,6 +374,30 @@ final class GossipSyncManager: @unchecked Sendable {
         queue.async { [weak self] in
             self?._onPublicPacketSeen(packet)
         }
+    }
+
+    /// Records a broadcast file that failed validation, so peers that kept it
+    /// stop sending it again in every sync round.
+    func onPublicFileRejected(_ packet: BitchatPacket) {
+        queue.async { [weak self] in
+            self?._onPublicFileRejected(packet)
+        }
+    }
+
+    private func _onPublicFileRejected(_ packet: BitchatPacket) {
+        guard !isStopped else { return }
+        // The ID covers the payload, so compute it from the full packet.
+        let (idHex, entry) = Self.makeEntry(packet)
+        let withoutPayload = BitchatPacket(
+            type: packet.type,
+            senderID: packet.senderID,
+            recipientID: nil,
+            timestamp: packet.timestamp,
+            payload: Data(),
+            signature: nil,
+            ttl: 0
+        )
+        rejectedFileTransfers.insert(idHex: idHex, hash64: entry.hash64, packet: withoutPayload, capacity: max(1, config.fileTransferCapacity), byteBudget: config.fileTransferByteBudget)
     }
 
     // Helper to check if a packet is within the age threshold. Whole public
@@ -688,6 +717,9 @@ final class GossipSyncManager: @unchecked Sendable {
             fileTransfers.forEachFreshEntry(isFresh: isFresh) { entry in
                 candidates.append((entry.packet.timestamp, entry.hash64))
             }
+            rejectedFileTransfers.forEachFreshEntry(isFresh: isFresh) { entry in
+                candidates.append((entry.packet.timestamp, entry.hash64))
+            }
         }
         if types.contains(.groupMessage) {
             groupMessages.forEachFreshEntry(isFresh: isFresh) { entry in
@@ -812,6 +844,9 @@ final class GossipSyncManager: @unchecked Sendable {
         }
         if !fileTransfers.packets.isEmpty {
             fileTransfers.removeExpired(isFresh: isFresh)
+        }
+        if !rejectedFileTransfers.packets.isEmpty {
+            rejectedFileTransfers.removeExpired(isFresh: isFresh)
         }
         if !groupMessages.packets.isEmpty {
             groupMessages.removeExpired(isFresh: isFresh)

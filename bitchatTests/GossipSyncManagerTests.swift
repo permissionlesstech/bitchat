@@ -1035,6 +1035,72 @@ struct GossipSyncManagerTests {
         #expect(!FileManager.default.fileExists(atPath: poisonOnlyURL.path))
     }
 
+    // MARK: - Rejected files
+
+    @Test func rejectedFileIsNeitherSentAgainNorServed() throws {
+        let (node, delegate) = makeFileSyncNode()
+        let file = try makeFilePacket()
+
+        #expect(try filesSentAgain(byPeerHolding: file, to: node, delegate: delegate, round: 0) == 1)
+
+        node.onPublicFileRejected(file)
+        #expect(try filesSentAgain(byPeerHolding: file, to: node, delegate: delegate, round: 1) == 0)
+
+        // An empty filter asks for everything that the node can serve.
+        let request = RequestSyncPacket(p: 4, m: 1, data: Data(), types: .fileTransfer)
+        node.handleRequestSync(from: PeerID(str: "FFFFFFFFFFFFFFFF"), request: request)
+        // Barrier: flush the sync queue so a served file would be visible.
+        _ = node._messageCount(for: myPeerID)
+        #expect(!delegate.packets.contains { $0.type == MessageType.fileTransfer.rawValue })
+    }
+
+    private func makeFileSyncNode() -> (GossipSyncManager, RecordingDelegate) {
+        var config = GossipSyncManager.Config()
+        config.messageSyncIntervalSeconds = 0
+        config.fragmentSyncIntervalSeconds = 0
+        config.prekeyBundleSyncIntervalSeconds = 0
+        let node = GossipSyncManager(myPeerID: myPeerID, config: config, requestSyncManager: RequestSyncManager())
+        let delegate = RecordingDelegate()
+        node.delegate = delegate
+        return (node, delegate)
+    }
+
+    private func makeFilePacket() throws -> BitchatPacket {
+        BitchatPacket(
+            type: MessageType.fileTransfer.rawValue,
+            senderID: try #require(Data(hexString: "1122334455667788")),
+            recipientID: nil,
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+            payload: Data([0xBB]),
+            signature: nil,
+            ttl: 1,
+            version: 2
+        )
+    }
+
+    /// Runs one file sync round on `node` and counts the files that a peer
+    /// with `file` in its store sends back.
+    private func filesSentAgain(
+        byPeerHolding file: BitchatPacket,
+        to node: GossipSyncManager,
+        delegate: RecordingDelegate,
+        round: Int
+    ) throws -> Int {
+        let peer = GossipSyncManager(myPeerID: PeerID(str: "FFFFFFFFFFFFFFFF"), requestSyncManager: RequestSyncManager())
+        let peerDelegate = RecordingDelegate()
+        peer.delegate = peerDelegate
+        peer.onPublicPacketSeen(file)
+
+        node._performMaintenanceSynchronously(now: Date().addingTimeInterval(Double(round) * 60))
+        #expect(delegate.packets.count == round + 1)
+        let sent = try #require(delegate.packets.last)
+        let request = try #require(RequestSyncPacket.decode(from: sent.payload))
+        peer.handleRequestSync(from: myPeerID, request: request)
+        // Barrier: flush the peer's sync queue so its answer is recorded.
+        _ = peer._messageCount(for: myPeerID)
+        return peerDelegate.packets.filter { $0.type == MessageType.fileTransfer.rawValue }.count
+    }
+
     // MARK: - Byte budgets
 
     /// Three 100-byte packets from distinct senders, oldest first.
