@@ -195,6 +195,10 @@ public final class PushGatewayRouter: @unchecked Sendable {
     private static let nip98PruneMinIntervalSeconds: TimeInterval = 30.0
     private static let maxSeenNIP98Events = 16_384
     public static let defaultMaxRateBuckets = 8_192
+    /// The app registers through Tor by default, so one address can be an exit
+    /// that many unrelated users share. The global limit bounds bulk sign-ups.
+    public static let defaultNewPubkeyPerIPRatePerHour = 120
+    public static let defaultNewPubkeyGlobalRatePerHour = 600
     private static let maxPreAuthIPBuckets = 16_384
 
     public static func defaultTrustFlyClientIP(
@@ -230,8 +234,8 @@ public final class PushGatewayRouter: @unchecked Sendable {
         maxTestPushesPerMinutePerPubkey: Int = 5,
         preAuthPerIPRatePerMinute: Int = 60,
         preAuthGlobalRatePerMinute: Int = 1_200,
-        newPubkeyPerIPRatePerHour: Int = 20,
-        newPubkeyGlobalRatePerHour: Int = 600,
+        newPubkeyPerIPRatePerHour: Int = PushGatewayRouter.defaultNewPubkeyPerIPRatePerHour,
+        newPubkeyGlobalRatePerHour: Int = PushGatewayRouter.defaultNewPubkeyGlobalRatePerHour,
         minRegisterPoWBits: Int = 0,
         healthPerIPRatePerMinute: Int? = nil,
         healthGlobalRatePerMinute: Int? = nil,

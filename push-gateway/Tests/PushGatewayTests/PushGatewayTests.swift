@@ -5581,6 +5581,22 @@ struct PushGatewayTests {
         let r3ReuseToken = try await register(key: k3, token: sharedToken, ip: "198.51.100.11", on: sybilRouter)
         #expect(r3ReuseToken.statusCode == 429)
 
+        // The defaults leave room for unrelated users behind one Tor exit.
+        let sharedExitRouter = PushGatewayRouter(
+            store: RegistrationStore(now: { baseNow }),
+            apns: apns,
+            allowedOrigins: [origin]
+        )
+        for idx in 0..<40 {
+            let response = try await register(
+                key: try BitSecp256k1.SchnorrPrivateKey(),
+                token: String(format: "%064x", idx + 1),
+                ip: "198.51.100.30",
+                on: sharedExitRouter
+            )
+            #expect(response.statusCode == 200, "new user \(idx + 1) behind the shared exit")
+        }
+
         // 2. Optional NIP-13 PoW floor rejects low-PoW new registrations.
         #expect(PushGatewayRouter.leadingZeroBits(hex: "000f" + String(repeating: "a", count: 60)) == 12)
         let powStore = RegistrationStore(now: { baseNow })
