@@ -202,13 +202,13 @@ struct IdentitySyncSheetView: View {
                 localized: "identity.link.replace_message",
                 defaultValue: "Linking this device will overwrite your current local identity keys, contacts, and groups with the primary device's identity. This cannot be undone.",
                 comment: "Confirmation alert body before adopting a linked identity"
-            )
+            ) + "\n\n" + blocksMessage
         case .restoreBackup:
             return String(
                 localized: "identity.backup.overwrite_message",
                 defaultValue: "Restoring from backup will overwrite your current local identity keys, contacts, and groups on this device. This cannot be undone.",
                 comment: "Confirmation alert body before restoring an identity backup"
-            )
+            ) + "\n\n" + blocksMessage
         case .unlinkDevice(let device):
             return String(
                 format: String(
@@ -221,6 +221,14 @@ struct IdentitySyncSheetView: View {
                 device.platform
             )
         }
+    }
+
+    private var blocksMessage: String {
+        String(
+            localized: "identity.replace.blocks_message",
+            defaultValue: "If this is a different identity, everyone you blocked will be unblocked.",
+            comment: "Last paragraph of the alerts shown before a backup restore or a device link replaces the local identity"
+        )
     }
 
     private var deviceLinkingCard: some View {
