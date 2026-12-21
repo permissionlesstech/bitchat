@@ -506,6 +506,9 @@ struct BoardStoreTests {
 
         let store = makeStore(clock: MutableClock(now: baseDate), fileURL: fileURL)
         #expect(store.syncCandidates().count == BoardStore.Limits.maxMatchedTombstonesPerAuthor)
+        AppSupportFileStore.drainPendingWrites()
+        let persisted = try JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [[String: Any]]
+        #expect(persisted?.count == BoardStore.Limits.maxMatchedTombstonesPerAuthor)
         #expect(store.ingest(posts[2].wire, packet: posts[2].packet) == .rejected)
         #expect(store.ingest(posts[0].wire, packet: posts[0].packet) == .accepted)
     }

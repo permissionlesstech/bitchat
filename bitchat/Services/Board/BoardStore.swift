@@ -534,6 +534,7 @@ final class BoardStore: @unchecked Sendable {
                     isOrphanOverride: entry.isOrphan
                 )
             }
+            let diskEntriesTrimmed = posts.count + tombstones.count < payloads.count
             for item in deferredTombstones {
                 _ = ingestLocked(
                     .tombstone(item.tombstone),
@@ -554,7 +555,11 @@ final class BoardStore: @unchecked Sendable {
             }
             diskLoadDeferred = false
             publishSnapshotLocked()
-            fileStore.migrateProtectionIfNeeded(logContext: "board store")
+            if diskEntriesTrimmed {
+                persistLocked()
+            } else {
+                fileStore.migrateProtectionIfNeeded(logContext: "board store")
+            }
             return true
         } catch let error as DecodingError {
             diskLoadDeferred = false
