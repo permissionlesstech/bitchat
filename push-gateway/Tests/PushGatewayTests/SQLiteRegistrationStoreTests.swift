@@ -530,6 +530,41 @@ struct SQLiteRegistrationStoreTests {
         #expect(!fm.fileExists(atPath: legacyWALURL.path))
     }
 
+    @Test("At the tombstone cap, a newer unregister from the legacy files replaces the oldest one")
+    func newerLegacyTombstoneIsKeptAtTheCap() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-sqlite-tombstone-cap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let persistURL = tempDir.appendingPathComponent("registrations.json")
+        let older = (pubkey: String(repeating: "a1", count: 32), token: String(repeating: "11", count: 32))
+        let newer = (pubkey: String(repeating: "b2", count: 32), token: String(repeating: "22", count: 32))
+        let olderKey = RegistrationStore.tombstoneKey(pubkeyHex: older.pubkey, token: older.token)
+        let newerKey = RegistrationStore.tombstoneKey(pubkeyHex: newer.pubkey, token: newer.token)
+
+        let original = RegistrationStore(persistenceURL: persistURL, maxTombstones: 1, now: { baseDate })
+        #expect(original.register(pubkeyHex: older.pubkey, device: Self.makeDevice(token: older.token, updatedAt: baseDate), now: baseDate))
+        #expect(original.unregister(pubkeyHex: older.pubkey, token: older.token, now: baseDate.addingTimeInterval(1)))
+        original.flush()
+
+        // SQLite never saw this device: it registered and unregistered during the rollback.
+        let deletedAt = baseDate.addingTimeInterval(10)
+        try JSONEncoder().encode(RegistrationSnapshot(tombstones: [newerKey: deletedAt])).write(to: persistURL)
+
+        let restart = baseDate.addingTimeInterval(20)
+        let upgraded = RegistrationStore(persistenceURL: persistURL, maxTombstones: 1, now: { restart })
+        #expect(upgraded.snapshot(now: restart).tombstones == [newerKey: deletedAt])
+        #expect(upgraded.sqliteTombstoneVerifiedForTesting(pairKey: newerKey) == true)
+        #expect(upgraded.sqliteTombstoneVerifiedForTesting(pairKey: olderKey) == nil)
+
+        // A peer with the old registration must not bring the device back.
+        _ = upgraded.merge(snapshot: RegistrationSnapshot(
+            devicesByPubkey: [newer.pubkey: [Self.makeDevice(token: newer.token, updatedAt: baseDate.addingTimeInterval(5))]]
+        ), now: restart)
+        #expect(upgraded.devices(forPubkeyHex: newer.pubkey, now: restart).isEmpty)
+    }
+
     @Test("Failed SQLite write keeps all dirty devices, tombstones, and seen events pending for retry")
     func failedSQLiteWriteKeepsDirtyStatePendingForRetry() throws {
         let baseDate = Date(timeIntervalSince1970: 1_760_000_000)

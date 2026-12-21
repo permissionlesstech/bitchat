@@ -2346,10 +2346,13 @@ public final class RegistrationStore: @unchecked Sendable {
     }
 
     /// `owner` is the registration that `key` stands for, when this node knows it.
+    /// `verified` marks a deletion that this gateway confirmed earlier, so it may evict older
+    /// tombstones at the cap.
     private func mergeTombstoneLocked(
         key pairKey: String,
         owner: (pubkey: String, token: String)?,
         deletedAt: Date,
+        verified: Bool = false,
         at current: Date
     ) -> Bool {
         guard !isExpired(deletedAt, at: current) else { return false }
@@ -2387,7 +2390,7 @@ public final class RegistrationStore: @unchecked Sendable {
         var mutated = removedDevice
         if let existingTombstone = tombstones[pairKey] {
             if deletedAt > existingTombstone {
-                let isVerified = verifiedTombstones.contains(pairKey)
+                let isVerified = verified || verifiedTombstones.contains(pairKey)
                 setTombstoneLocked(key: pairKey, deletedAt: deletedAt, verified: isVerified)
                 if isVerified {
                     mutated = true
@@ -2405,8 +2408,8 @@ public final class RegistrationStore: @unchecked Sendable {
                     $0.token.caseInsensitiveCompare(owner.token) == .orderedSame && $0.updatedAt > deletedAt
                 }) ?? false
             } ?? false
-            if !newerDeviceExists && (removedDevice || verifiedTombstones.count < maxTombstones) {
-                setTombstoneLocked(key: pairKey, deletedAt: deletedAt, verified: removedDevice)
+            if !newerDeviceExists && (removedDevice || verified || verifiedTombstones.count < maxTombstones) {
+                setTombstoneLocked(key: pairKey, deletedAt: deletedAt, verified: removedDevice || verified)
                 _ = trimTombstonesLocked()
                 if verifiedTombstones.contains(pairKey) {
                     mutated = true
@@ -2912,6 +2915,7 @@ public final class RegistrationStore: @unchecked Sendable {
                     key: pairKey,
                     owner: deviceOwnerByTombstoneKey[pairKey],
                     deletedAt: deletedAt,
+                    verified: verified,
                     at: current
                 )
                 if verified, let stored = tombstones[pairKey] {
