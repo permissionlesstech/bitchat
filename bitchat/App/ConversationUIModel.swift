@@ -425,18 +425,14 @@ final class ConversationUIModel {
     }
 
     private func observeConversationContext() {
-        withObservationTracking {
-            _ = conversations.activeChannel
-            _ = conversations.selectedPrivatePeerID
-        } onChange: { [weak self] in
-            Task { @MainActor in
-                guard let self else { return }
-                self.observeConversationContext()
-                if self.conversations.activeChannel == .mesh {
-                    self.ownGeoChatSender = nil
-                }
-                self.refreshComputedState()
+        observeChanges(for: self) { model in
+            _ = model.conversations.activeChannel
+            _ = model.conversations.selectedPrivatePeerID
+        } onChange: { model in
+            if model.conversations.activeChannel == .mesh {
+                model.ownGeoChatSender = nil
             }
+            model.refreshComputedState()
         }
     }
 

@@ -1,7 +1,6 @@
 import BitFoundation
 import Combine
 import Foundation
-import Observation
 import UserNotifications
 #if os(iOS)
 import UIKit
@@ -73,18 +72,14 @@ final class AppRouteCoordinator {
     }
 
     private func observeSelectedPrivatePeer() {
-        withObservationTracking {
-            _ = conversations.selectedPrivatePeerID
-        } onChange: { [weak self] in
-            Task { @MainActor in
-                guard let self else { return }
-                let peerID = self.conversations.selectedPrivatePeerID
-                self.observeSelectedPrivatePeer()
-                guard peerID != self.lastObservedPrivatePeerID else { return }
-                self.lastObservedPrivatePeerID = peerID
-                if let peerID {
-                    self.clearDeliveredNotifications(forPrivatePeer: peerID)
-                }
+        observeChanges(for: self) { coordinator in
+            _ = coordinator.conversations.selectedPrivatePeerID
+        } onChange: { coordinator in
+            let peerID = coordinator.conversations.selectedPrivatePeerID
+            guard peerID != coordinator.lastObservedPrivatePeerID else { return }
+            coordinator.lastObservedPrivatePeerID = peerID
+            if let peerID {
+                coordinator.clearDeliveredNotifications(forPrivatePeer: peerID)
             }
         }
     }

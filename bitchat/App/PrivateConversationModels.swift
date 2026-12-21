@@ -810,30 +810,19 @@ final class PrivateConversationModel {
     }
 
     private func observePeerIdentityStore() {
-        withObservationTracking {
-            _ = peerIdentityStore.encryptionStatuses
-            _ = peerIdentityStore.verifiedFingerprintsRevision
-        } onChange: { [weak self] in
-            guard self != nil else { return }
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.observePeerIdentityStore()
-                    self.refreshSelectedConversation()
-                }
-            }
+        observeChanges(for: self) { model in
+            _ = model.peerIdentityStore.encryptionStatuses
+            _ = model.peerIdentityStore.verifiedFingerprintsRevision
+        } onChange: { model in
+            model.refreshSelectedConversation()
         }
     }
 
     private func observeSelectedPrivatePeer() {
-        withObservationTracking {
-            _ = conversations.selectedPrivatePeerID
-        } onChange: { [weak self] in
-            Task { @MainActor in
-                guard let self else { return }
-                self.observeSelectedPrivatePeer()
-                self.refreshSelectedConversation()
-            }
+        observeChanges(for: self) { model in
+            _ = model.conversations.selectedPrivatePeerID
+        } onChange: { model in
+            model.refreshSelectedConversation()
         }
     }
 

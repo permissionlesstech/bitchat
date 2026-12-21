@@ -558,17 +558,11 @@ final class PeerListModel {
     }
 
     private func observeLocationPresenceStore() {
-        withObservationTracking {
-            _ = locationPresenceStore.teleportedGeoRevision
-            _ = locationPresenceStore.geoNicknamesRevision
-        } onChange: { [weak self] in
-            guard self != nil else { return }
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.handleLocationPresenceChange()
-                }
-            }
+        observeChanges(for: self) { model in
+            _ = model.locationPresenceStore.teleportedGeoRevision
+            _ = model.locationPresenceStore.geoNicknamesRevision
+        } onChange: { model in
+            model.handleLocationPresenceChange()
         }
     }
 
@@ -584,25 +578,17 @@ final class PeerListModel {
             lastObservedGeoNicknamesRevision = nicknamesRevision
             sections.formUnion([.geohash, .recent, .inbox])
         }
-        observeLocationPresenceStore()
         if !sections.isEmpty {
             setNeedsRefresh(sections)
         }
     }
 
     private func observePeerIdentityStore() {
-        withObservationTracking {
-            _ = peerIdentityStore.encryptionStatuses
-            _ = peerIdentityStore.verifiedFingerprintsRevision
-        } onChange: { [weak self] in
-            guard self != nil else { return }
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.observePeerIdentityStore()
-                    self.setNeedsRefresh(.mesh)
-                }
-            }
+        observeChanges(for: self) { model in
+            _ = model.peerIdentityStore.encryptionStatuses
+            _ = model.peerIdentityStore.verifiedFingerprintsRevision
+        } onChange: { model in
+            model.setNeedsRefresh(.mesh)
         }
     }
 
