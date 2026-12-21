@@ -771,7 +771,15 @@ struct ImagePreviewView: View {
                     if FileManager.default.fileExists(atPath: destination.path) {
                         try FileManager.default.removeItem(at: destination)
                     }
-                    try FileManager.default.copyItem(at: url, to: destination)
+                    switch BlossomMediaService.encryptedCachePayload(at: url) {
+                    case .decrypted(let decryptedData):
+                        try decryptedData.write(to: destination, options: .atomic)
+                    case .unreadable:
+                        isExportableFile = false
+                        SecureLogger.warning("Skipping image export because encrypted cache entry could not be decrypted", category: .media)
+                    case .notEncryptedCache:
+                        try FileManager.default.copyItem(at: url, to: destination)
+                    }
                 } catch {
                     SecureLogger.error("Failed to save image preview copy: \(error)", category: .media)
                 }

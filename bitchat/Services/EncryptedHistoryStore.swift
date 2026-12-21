@@ -258,6 +258,7 @@ final class EncryptedHistoryStore: ObservableObject {
     nonisolated static let maxPendingPushHandoffAckIDs = 256
     nonisolated static let deletedTombstoneTTL: TimeInterval = 7 * 24 * 60 * 60
     private nonisolated static let encryptionKeyName = "privateHistoryEncryptionKey"
+    private nonisolated static let sealingAAD = Data("bitchat.private-history.v1".utf8)
     #if os(iOS)
     nonisolated static let protectedDataDidBecomeAvailableNotification = UIApplication.protectedDataDidBecomeAvailableNotification
     #else
@@ -586,6 +587,7 @@ final class EncryptedHistoryStore: ObservableObject {
         }
 
         guard let key = resolveExistingKey() else {
+            loadUnavailable = true
             return nil
         }
 
@@ -651,8 +653,7 @@ final class EncryptedHistoryStore: ObservableObject {
                     }
                     guard let key = resolvedKey else { return .failed }
                     do {
-                        let sealedBox = try ChaChaPoly.SealedBox(combined: sealedBytes)
-                        var plaintext = try ChaChaPoly.open(sealedBox, using: key)
+                        var plaintext = try Self.openSealedHistory(sealedBytes, using: key)
                         defer { Self.wipe(&plaintext) }
                         let decoded = try JSONDecoder().decode(Snapshot.self, from: plaintext)
                             .movingLocationThreadsToGeohashKeys()
@@ -734,6 +735,7 @@ final class EncryptedHistoryStore: ObservableObject {
                     SecureLogger.warning("Private history key unavailable; deferring load/save", category: .security)
                     completion(nil, false)
                 case .failed:
+                    self.loadUnavailable = true
                     self.isLoadInFlight = false
                     completion(nil, false)
                 }
@@ -795,8 +797,7 @@ final class EncryptedHistoryStore: ObservableObject {
 
     private func decodeAndPrune(sealedBytes: Data, key: SymmetricKey, now: Date) -> Snapshot? {
         do {
-            let sealedBox = try ChaChaPoly.SealedBox(combined: sealedBytes)
-            var plaintext = try ChaChaPoly.open(sealedBox, using: key)
+            var plaintext = try Self.openSealedHistory(sealedBytes, using: key)
             defer { Self.wipe(&plaintext) }
             let decoded = try JSONDecoder().decode(Snapshot.self, from: plaintext)
                 .movingLocationThreadsToGeohashKeys()
@@ -813,6 +814,7 @@ final class EncryptedHistoryStore: ObservableObject {
             )
             return pruned
         } catch {
+            loadUnavailable = true
             SecureLogger.error("Failed to decrypt or decode private history: \(error)", category: .security)
             return nil
         }
@@ -1078,8 +1080,10 @@ final class EncryptedHistoryStore: ObservableObject {
         return wasDeferred && !loadUnavailable
     }
 
-    /// Removes persisted history from disk while leaving the encryption key
-    /// untouched (e.g., when switching to Stealth Mode).
+    /// Crypto-shreds persisted history on disk and deletes the Keychain
+    /// encryption key while keeping in-memory timer preferences intact
+    /// (e.g., when switching to Stealth Mode). Returning to Everyday Mode later
+    /// generates a fresh 256-bit key on the next save.
     func clearPersistedHistory() {
         generationGate.bump()
         loadGate.bump()
@@ -1088,12 +1092,14 @@ final class EncryptedHistoryStore: ObservableObject {
         deferredSaveWhileUnavailable = false
         pendingUnavailableSnapshot = nil
         loadUnavailable = false
+        cachedKey = nil
         deletedMessageIDs.removeAll()
         deletedMessageIDSet.removeAll()
         deletedThreadMessages.removeAll()
         deletedThreadMessageSet.removeAll()
         deletedBeforeByKey.removeAll()
         clearDiskFileOnly()
+        _ = keychain.deleteIdentityKey(forKey: Self.encryptionKeyName)
     }
 
     /// Panic wipe: destroys disk file, Keychain encryption key, and timer state.
@@ -1483,7 +1489,7 @@ final class EncryptedHistoryStore: ObservableObject {
                 var plaintext = try JSONEncoder().encode(snapshot)
                 defer { Self.wipe(&plaintext) }
                 guard shouldExecute() else { return }
-                let sealed = try ChaChaPoly.seal(plaintext, using: key)
+                let sealed = try ChaChaPoly.seal(plaintext, using: key, authenticating: Self.sealingAAD)
                 guard shouldExecute() else { return }
                 try store.writeRaw(sealed.combined)
             } catch {
@@ -1546,6 +1552,20 @@ final class EncryptedHistoryStore: ObservableObject {
             loadUnavailable = true
             SecureLogger.warning("Private history key unavailable; skipping write", category: .security)
             return nil
+        }
+    }
+
+    private nonisolated static func openSealedHistory(
+        _ sealedBytes: Data,
+        using key: SymmetricKey
+    ) throws -> Data {
+        let sealedBox = try ChaChaPoly.SealedBox(combined: sealedBytes)
+        do {
+            return try ChaChaPoly.open(sealedBox, using: key, authenticating: sealingAAD)
+        } catch {
+            // Seamless read migration for pre-existing `private-chats.sealed`
+            // files sealed without explicit domain-separated AAD.
+            return try ChaChaPoly.open(sealedBox, using: key)
         }
     }
 
