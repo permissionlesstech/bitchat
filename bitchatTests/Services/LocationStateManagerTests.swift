@@ -1067,6 +1067,96 @@ final class LocationStateManagerTests: XCTestCase {
         XCTAssertTrue(cleared)
     }
 
+    func test_stealthMode_injectedStorageDropsInFlightReverseGeocode() async {
+        let storage = makeStorage()
+        let geocoder = MockLocationGeocoder()
+        geocoder.holdsCompletions = true
+        geocoder.enqueue(placemarks: [makePlacemark(country: "United States", locality: "Honolulu")])
+        let manager = LocationStateManager(
+            storage: storage,
+            locationManager: MockLocationManager(authorizationStatus: .authorizedAlways),
+            geocoder: geocoder,
+            shouldInitializeCoreLocation: true
+        )
+
+        manager.locationManager(
+            CLLocationManager(),
+            didUpdateLocations: [CLLocation(latitude: 21.2850, longitude: -157.8357)]
+        )
+        XCTAssertEqual(geocoder.reverseRequests.count, 1)
+
+        // Flip Stealth Mode only in the injected storage (not `.standard`) without
+        // sending another fix so the completion Task's own Stealth check is exercised.
+        PrivacyModeSettings.setMode(.stealth, in: storage, notificationCenter: NotificationCenter())
+        geocoder.completePending()
+
+        let populated = await waitUntil(timeout: TestConstants.negativeWaitWindow) {
+            !manager.locationNames.isEmpty
+        }
+        XCTAssertFalse(populated, "In-flight reverse geocode must respect injected storage Stealth Mode")
+        XCTAssertTrue(manager.locationNames.isEmpty)
+    }
+
+    func test_concurrentOffMainDelegateAndMainActorMutations_areSafe() async {
+        let storage = makeStorage()
+        let locationManager = MockLocationManager(authorizationStatus: .authorizedAlways)
+        let geocoder = MockLocationGeocoder()
+        let manager = LocationStateManager(
+            storage: storage,
+            locationManager: locationManager,
+            geocoder: geocoder,
+            shouldInitializeCoreLocation: true
+        )
+
+        final class UncheckedManagerBox: @unchecked Sendable {
+            let manager: LocationStateManager
+            init(_ manager: LocationStateManager) { self.manager = manager }
+        }
+        let box = UncheckedManagerBox(manager)
+
+        let bgDone = expectation(description: "off-main delegate callbacks completed")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let cl = CLLocationManager()
+            for idx in 0..<80 {
+                let lat = 37.7 + Double(idx % 5) * 0.01
+                let lon = -122.4 - Double(idx % 5) * 0.01
+                box.manager.locationManager(cl, didUpdateLocations: [CLLocation(latitude: lat, longitude: lon)])
+                if idx.isMultiple(of: 20) {
+                    box.manager.locationManager(cl, didChangeAuthorization: .authorizedAlways)
+                }
+            }
+            bgDone.fulfill()
+        }
+
+        for idx in 0..<60 {
+            let gh = idx.isMultiple(of: 2) ? "9q8yy" : "u4pru"
+            manager.toggleBookmark(gh)
+            manager.markTeleported(for: gh, idx.isMultiple(of: 3))
+            manager.select(idx.isMultiple(of: 2) ? .location(GeohashChannel(level: .city, geohash: gh)) : .mesh)
+            manager.setCrewCoordinateCaptureEnabled(idx.isMultiple(of: 2))
+            _ = manager.freshCrewCoordinate()
+            manager.beginLiveRefresh(owner: "stress-\(idx % 3)")
+            manager.endLiveRefresh(owner: "stress-\(idx % 3)")
+        }
+
+        await fulfillment(of: [bgDone], timeout: TestConstants.settleTimeout)
+        // Drain any queued MainActor tasks spawned by off-main delegate trampolines.
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                continuation.resume()
+            }
+        }
+
+        locationManager.authorizationStatus = .authorizedAlways
+        manager.locationManager(CLLocationManager(), didChangeAuthorization: .authorizedAlways)
+        manager.locationManager(
+            CLLocationManager(),
+            didUpdateLocations: [CLLocation(latitude: 37.7749, longitude: -122.4194)]
+        )
+        let settled = await waitUntil { manager.permissionState == .authorized && !manager.availableChannels.isEmpty }
+        XCTAssertTrue(settled)
+    }
+
     private func waitUntil(
         timeout: TimeInterval = TestConstants.settleTimeout,
         condition: @escaping @MainActor () -> Bool
