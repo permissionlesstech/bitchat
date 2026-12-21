@@ -958,6 +958,7 @@ extension BLEService {
     /// `sendNoisePayload` this never queues behind a handshake: live audio is
     /// only useful now, so without an established session frames are dropped.
     func sendVoiceFrame(_ burstContent: Data, to peerID: PeerID) {
+        let peerID = peerID.toShort()
         messageQueue.async { [weak self] in
             guard let self, !self.isPanicSuspended else { return }
             guard self.noiseService.hasEstablishedSession(with: peerID) else {

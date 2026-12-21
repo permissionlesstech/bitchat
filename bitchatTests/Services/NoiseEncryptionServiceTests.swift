@@ -1514,6 +1514,56 @@ struct NoiseEncryptionServiceTests {
         #expect(decrypted.plaintext == plaintext)
     }
 
+    @Test("64-hex Noise key alias reuses established 16-hex session without duplicate initiation")
+    func full64HexAliasReusesEstablished16HexSession() throws {
+        let alice = makeNoiseService()
+        let bob = makeNoiseService()
+        let aliceShortID = PeerID(publicKey: alice.getStaticPublicKeyData())
+        let bobShortID = PeerID(publicKey: bob.getStaticPublicKeyData())
+        let aliceFull64Hex = PeerID(hexData: alice.getStaticPublicKeyData())
+        let bobFull64Hex = PeerID(hexData: bob.getStaticPublicKeyData())
+
+        try establishSessions(alice: alice, bob: bob)
+
+        #expect(alice.hasEstablishedSession(with: bobShortID))
+        #expect(alice.hasEstablishedSession(with: bobFull64Hex))
+        #expect(alice.hasSession(with: bobFull64Hex))
+        #expect(bob.hasEstablishedSession(with: aliceShortID))
+        #expect(bob.hasEstablishedSession(with: aliceFull64Hex))
+        #expect(alice.getPeerPublicKeyData(bobFull64Hex) == bob.getStaticPublicKeyData())
+        #expect(alice.getPeerFingerprint(bobFull64Hex) == alice.getPeerFingerprint(bobShortID))
+        #expect(alice.sessionGeneration(for: bobFull64Hex) == alice.sessionGeneration(for: bobShortID))
+
+        // Querying/initiating with 64-hex must reuse the existing 16-hex session.
+        #expect(try alice.initiateHandshakeIfNeeded(with: bobFull64Hex) == nil)
+        #expect(throws: NoiseSessionError.alreadyEstablished) {
+            try alice.initiateHandshake(with: bobFull64Hex)
+        }
+
+        // Encryption/decryption across 64-hex and 16-hex aliases uses the same transport session.
+        let plaintext = Data("alias-normalized".utf8)
+        let ciphertext = try alice.encrypt(plaintext, for: bobFull64Hex)
+        #expect(try bob.decrypt(ciphertext, from: aliceFull64Hex) == plaintext)
+
+        // Clearing via 64-hex clears the 16-hex session and fingerprint cleanly.
+        alice.clearSession(for: bobFull64Hex)
+        #expect(!alice.hasSession(with: bobShortID))
+        #expect(alice.getPeerFingerprint(bobShortID) == nil)
+
+        // A forged 64-hex peer ID that does not match the remote static key still fails closed.
+        let mallory = makeNoiseService()
+        let forgedMsg1 = try mallory.initiateHandshake(with: bobShortID)
+        let forgedMsg2 = try #require(
+            try bob.processHandshakeMessage(from: aliceFull64Hex, message: forgedMsg1)
+        )
+        let forgedMsg3 = try #require(
+            try mallory.processHandshakeMessage(from: bobShortID, message: forgedMsg2)
+        )
+        #expect(throws: NoiseSessionError.peerIdentityMismatch) {
+            _ = try bob.processHandshakeMessage(from: aliceFull64Hex, message: forgedMsg3)
+        }
+    }
+
     private func establishSessions(
         alice: NoiseEncryptionService,
         bob: NoiseEncryptionService
