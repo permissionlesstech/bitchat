@@ -34,6 +34,10 @@ final class NostrTransport: Transport, @unchecked Sendable {
         /// Tracks per-pubkey wire modes. Defaults to an isolated store so tests
         /// don't race on `.shared`; `live` passes the process-wide one.
         let peerInteropStore: NostrPeerInteropStore
+        /// Re-checked right before queued READ acks are built and dispatched so
+        /// switching to Stealth Mode or disabling read receipts cancels pending
+        /// READ disclosures already sitting in the pacer or in-flight wrap task.
+        let readReceiptsAllowed: @MainActor () -> Bool
 
         init(
             notificationCenter: NotificationCenter,
@@ -51,7 +55,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
             sendEventIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext) -> Void)? = nil,
             sendEventImmediatelyIsolated: (@MainActor (NostrEvent, TorURLSession.IsolationContext, @escaping @MainActor (Bool) -> Void) -> Void)? = nil,
             cancelDeferredGeohashSends: (@MainActor () -> Void)? = nil,
-            geohashForIdentity: (@MainActor (NostrIdentity) -> String?)? = nil
+            geohashForIdentity: (@MainActor (NostrIdentity) -> String?)? = nil,
+            readReceiptsAllowed: (@MainActor () -> Bool)? = nil
         ) {
             self.notificationCenter = notificationCenter
             self.loadFavorites = loadFavorites
@@ -74,6 +79,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
             // control of the ack cadence.
             self.ackPacer = ackPacer ?? AckPacer(scheduleAfter: scheduleAfter)
             self.peerInteropStore = peerInteropStore
+            self.readReceiptsAllowed = readReceiptsAllowed ?? { true }
         }
 
         @MainActor
@@ -161,7 +167,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
                         }
                     }
                     return nil
-                }
+                },
+                readReceiptsAllowed: { PrivacyModeSettings.sendReadReceipts }
             )
         }
     }
@@ -235,6 +242,13 @@ final class NostrTransport: Transport, @unchecked Sendable {
             }
         }
 
+        var isReadReceipt: Bool {
+            switch self {
+            case .readDirect, .readGeohash: return true
+            case .deliveredDirect, .deliveredGeohash: return false
+            }
+        }
+
         /// The pacing lane: one per sending identity. Direct acks go out from
         /// the account identity on the `.nostrDM` stream; geohash acks from
         /// the identity they carry, on that identity's `.nostrGeo` stream. So
@@ -279,6 +293,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
         private struct PendingAck {
             let send: () -> Void
             let evictable: Bool
+            let isReadReceipt: Bool
             let senderPubkeyHex: String?
         }
 
@@ -297,6 +312,8 @@ final class NostrTransport: Transport, @unchecked Sendable {
         private var generation: UInt64 = 0
         private let generationLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
         private let geohashGeneration = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+        private var readReceiptGeneration: UInt64 = 0
+        private let readReceiptGenerationLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
         private let interval: TimeInterval = TransportConfig.nostrReadAckInterval
         private let scheduleAfter: Scheduler
 
@@ -312,13 +329,19 @@ final class NostrTransport: Transport, @unchecked Sendable {
         func enqueue(
             lane laneKey: String = directLane,
             evictable: Bool = true,
+            isReadReceipt: Bool = false,
             senderPubkeyHex: String? = nil,
             _ send: @escaping @Sendable () -> Void
         ) {
             queue.async {
                 self.enqueueLocked(
                     laneKey: laneKey,
-                    ack: PendingAck(send: send, evictable: evictable, senderPubkeyHex: senderPubkeyHex)
+                    ack: PendingAck(
+                        send: send,
+                        evictable: evictable,
+                        isReadReceipt: isReadReceipt,
+                        senderPubkeyHex: senderPubkeyHex
+                    )
                 )
                 self.processNext(laneKey)
             }
@@ -363,6 +386,12 @@ final class NostrTransport: Transport, @unchecked Sendable {
             generationLock.withLock { $0 }
         }
 
+        /// Lock-free-fast read-receipt policy generation bumped on Stealth Mode
+        /// activation, read-receipt disable, and panic wipe.
+        func fastReadReceiptGeneration() -> UInt64 {
+            readReceiptGenerationLock.withLock { $0 }
+        }
+
         /// Returns the current panic-wipe generation synchronized with the pacer
         /// queue (also acts as a queue barrier for tests).
         func currentGeneration() -> UInt64 {
@@ -375,6 +404,41 @@ final class NostrTransport: Transport, @unchecked Sendable {
             geohashGeneration.withLock { $0 }
         }
 
+        /// Synchronously purges all queued READ acks across every lane while
+        /// preserving queued DELIVERED acks, and bumps `readReceiptGeneration`
+        /// so any READ ack already hopped off the pacer or mid-encryption is
+        /// dropped before relay dispatch.
+        func purgeReadReceipts() {
+            queue.sync {
+                self.readReceiptGeneration &+= 1
+                let updatedReadGen = self.readReceiptGeneration
+                self.readReceiptGenerationLock.withLock { $0 = updatedReadGen }
+                var emptyLanes: [String] = []
+                for key in Array(self.lanes.keys) {
+                    Self.mutateLane(&self.lanes[key, default: Lane()]) { lane in
+                        if lane.pendingHead < lane.pending.count {
+                            let kept = lane.pending[lane.pendingHead...].filter { !$0.isReadReceipt }
+                            lane.pending = kept
+                            lane.pendingHead = 0
+                            lane.evictableCount = kept.reduce(into: 0) { count, item in
+                                if item.evictable { count += 1 }
+                            }
+                        } else {
+                            lane.pending.removeAll(keepingCapacity: false)
+                            lane.pendingHead = 0
+                            lane.evictableCount = 0
+                        }
+                        if lane.pending.isEmpty && !lane.isSending {
+                            emptyLanes.append(key)
+                        }
+                    }
+                }
+                for key in emptyLanes {
+                    self.lanes.removeValue(forKey: key)
+                }
+            }
+        }
+
         /// Synchronously drops all queued ACK closures (which may capture
         /// pre-panic Nostr identities and peer IDs) and fences any in-flight
         /// pacing timer callback.
@@ -384,6 +448,9 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 let updated = self.generation
                 self.generationLock.withLock { $0 = updated }
                 self.geohashGeneration.withLock { $0 &+= 1 }
+                self.readReceiptGeneration &+= 1
+                let updatedReadGen = self.readReceiptGeneration
+                self.readReceiptGenerationLock.withLock { $0 = updatedReadGen }
                 self.lanes.removeAll(keepingCapacity: false)
             }
         }
@@ -711,7 +778,10 @@ final class NostrTransport: Transport, @unchecked Sendable {
     ) {
         let generation = dependencies.ackPacer.fastGeneration()
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self else {
+                completion(false, nil)
+                return
+            }
             guard dependencies.ackPacer.fastGeneration() == generation else {
                 completion(false, nil)
                 return
@@ -784,12 +854,19 @@ final class NostrTransport: Transport, @unchecked Sendable {
     private func enqueueAck(_ ack: QueuedAck) {
         let generation = dependencies.ackPacer.fastGeneration()
         let geohashGeneration = dependencies.ackPacer.currentGeohashGeneration()
+        let readGeneration = dependencies.ackPacer.fastReadReceiptGeneration()
         dependencies.ackPacer.enqueue(
             lane: ack.paceLane,
             evictable: ack.isEvictable,
+            isReadReceipt: ack.isReadReceipt,
             senderPubkeyHex: ack.capturedSenderPubkeyHex
         ) {
-            self.sendAckItem(ack, generation: generation, geohashGeneration: geohashGeneration)
+            self.sendAckItem(
+                ack,
+                generation: generation,
+                geohashGeneration: geohashGeneration,
+                readReceiptGeneration: readGeneration
+            )
         }
     }
 
@@ -1196,6 +1273,7 @@ extension NostrTransport {
         isolationContext: TorURLSession.IsolationContext = .nostrDM,
         expectedGeneration: UInt64? = nil,
         expectedGeohashGeneration: UInt64? = nil,
+        expectedReadReceiptGeneration: UInt64? = nil,
         confirmedCompletion: (@MainActor @Sendable (Bool) -> Void)? = nil
     ) {
         let generation = expectedGeneration ?? dependencies.ackPacer.fastGeneration()
@@ -1228,6 +1306,13 @@ extension NostrTransport {
                    ) {
                     confirmedCompletion?(false)
                     return
+                }
+                if let expectedReadReceiptGeneration {
+                    guard dependencies.ackPacer.fastReadReceiptGeneration() == expectedReadReceiptGeneration,
+                          dependencies.readReceiptsAllowed() else {
+                        confirmedCompletion?(false)
+                        return
+                    }
                 }
                 if registerPending {
                     dependencies.registerPendingGiftWrap(event.id)
@@ -1363,13 +1448,15 @@ extension NostrTransport {
 
 
     /// Sends a single ack item (invoked by the pacer, one per interval)
-    private func sendAckItem(_ item: QueuedAck, generation: UInt64, geohashGeneration: UInt64) {
+    private func sendAckItem(_ item: QueuedAck, generation: UInt64, geohashGeneration: UInt64, readReceiptGeneration: UInt64) {
         Task { @MainActor in
             // Reject ACKs that were already handed off to MainActor before a
             // panic wipe so they cannot sign or publish with pre-panic keys.
             guard dependencies.ackPacer.fastGeneration() == generation else { return }
             switch item {
             case .readDirect(let receipt, let peerID):
+                guard dependencies.ackPacer.fastReadReceiptGeneration() == readReceiptGeneration,
+                      dependencies.readReceiptsAllowed() else { return }
                 guard let recipientNpub = resolveRecipientNpub(for: peerID),
                       let recipientHex = npubToHex(recipientNpub),
                       dependencies.peerInteropStore.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true,
@@ -1379,7 +1466,15 @@ extension NostrTransport {
                     SecureLogger.error("NostrTransport: failed to embed READ ack", category: .nostr)
                     return
                 }
-                sendWrappedMessage(content: ack, recipientHex: recipientHex, senderIdentity: senderIdentity, registerPending: true, isolationContext: .nostrDM, expectedGeneration: generation)
+                sendWrappedMessage(
+                    content: ack,
+                    recipientHex: recipientHex,
+                    senderIdentity: senderIdentity,
+                    registerPending: true,
+                    isolationContext: .nostrDM,
+                    expectedGeneration: generation,
+                    expectedReadReceiptGeneration: readReceiptGeneration
+                )
 
             case .deliveredDirect(let messageID, let peerID):
                 guard let recipientNpub = resolveRecipientNpub(for: peerID),
@@ -1409,7 +1504,9 @@ extension NostrTransport {
                 )
 
             case .readGeohash(let messageID, let recipientHex, let identity):
-                guard dependencies.isGeohashIdentitySendStillValid(identity, expectedGeohashGeneration: geohashGeneration) else { return }
+                guard dependencies.ackPacer.fastReadReceiptGeneration() == readReceiptGeneration,
+                      dependencies.readReceiptsAllowed(),
+                      dependencies.isGeohashIdentitySendStillValid(identity, expectedGeohashGeneration: geohashGeneration) else { return }
                 SecureLogger.debug("GeoDM: send READ mid=\(messageID.prefix(8))…", category: .nostr)
                 guard let embedded = NostrEmbeddedBitChat.encodeAckForNostrNoRecipient(type: .readReceipt, messageID: messageID) else { return }
                 let context = geohashIsolationContext(for: identity)
@@ -1420,7 +1517,8 @@ extension NostrTransport {
                     registerPending: true,
                     isolationContext: context,
                     expectedGeneration: generation,
-                    expectedGeohashGeneration: geohashGeneration
+                    expectedGeohashGeneration: geohashGeneration,
+                    expectedReadReceiptGeneration: readReceiptGeneration
                 )
             }
         }
