@@ -63,19 +63,19 @@ struct LocationNotesManagerTests {
     }
 
     @Test
-    func sendWithoutRelays_surfacesNoRelaysError() {
+    func sendFeedPostWithoutRelays_surfacesNoRelaysError() {
         var sendCalled = false
         let deps = LocationNotesDependencies(
             relayLookup: { _, _ in [] },
             subscribe: { _, _, _, _, _ in },
             unsubscribe: { _ in },
             sendEvent: { _, _ in sendCalled = true },
-            deriveIdentity: { _ in throw TestError.shouldNotDerive },
+            deriveIdentity: { _ in try NostrIdentity.generate() },
             now: { Date() }
         )
 
         let manager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
-        manager.send(content: "hello", nickname: "tester")
+        #expect(!manager.sendFeedPost(content: "hello", nickname: "tester"))
 
         #expect(sendCalled == false)
         #expect(manager.state == .noRelays)
@@ -150,7 +150,7 @@ struct LocationNotesManagerTests {
     }
 
     @Test
-    func send_successCreatesLocalEchoAndClearsError() throws {
+    func sendFeedPost_successCreatesLocalEchoAndClearsError() throws {
         var sentEvents: [NostrEvent] = []
         let identity = try NostrIdentity.generate()
         let deps = LocationNotesDependencies(
@@ -165,7 +165,7 @@ struct LocationNotesManagerTests {
         )
 
         let manager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
-        manager.send(content: "  hello note  ", nickname: "Builder")
+        #expect(manager.sendFeedPost(content: "  hello note  ", nickname: "Builder"))
 
         #expect(sentEvents.count == 1)
         #expect(manager.state == .ready)
@@ -175,7 +175,7 @@ struct LocationNotesManagerTests {
     }
 
     @Test
-    func send_failureFormatsErrorMessageAndClearErrorRemovesIt() {
+    func sendFeedPost_failureFormatsErrorMessageAndClearErrorRemovesIt() {
         let deps = LocationNotesDependencies(
             relayLookup: { _, _ in ["wss://relay.one"] },
             subscribe: { _, _, _, _, _ in },
@@ -186,7 +186,7 @@ struct LocationNotesManagerTests {
         )
 
         let manager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
-        manager.send(content: "hello", nickname: "Builder")
+        #expect(!manager.sendFeedPost(content: "hello", nickname: "Builder"))
 
         #expect(manager.errorMessage?.isEmpty == false)
 
@@ -404,52 +404,6 @@ struct LocationNotesManagerTests {
         )
         storedHandler?(try later.sign(with: identity.schnorrSigningKey()))
         #expect(manager.notes.map(\.content) == ["later", "pinned", "bridged"])
-    }
-
-    @Test
-    func postDrop_sendsExpiringNoteToGeoRelays() throws {
-        var sentEvents: [NostrEvent] = []
-        let now = Date(timeIntervalSince1970: 1_700_000_000)
-        let identity = try NostrIdentity.generate()
-        let deps = LocationNotesDependencies(
-            relayLookup: { _, _ in ["wss://relay.one"] },
-            subscribe: { _, _, _, _, _ in },
-            unsubscribe: { _ in },
-            sendEvent: { event, _ in sentEvents.append(event) },
-            deriveIdentity: { _ in identity },
-            now: { now }
-        )
-
-        let posted = LocationNotesManager.postDrop(
-            content: "  the coffee here is great  ",
-            nickname: "scout",
-            geohash: "u4pruydq",
-            dependencies: deps
-        )
-
-        #expect(posted)
-        #expect(sentEvents.count == 1)
-        let event = try #require(sentEvents.first)
-        #expect(event.kind == NostrProtocol.EventKind.textNote.rawValue)
-        #expect(event.content == "the coffee here is great")
-        #expect(event.tags.contains(["g", "u4pruydq"]))
-        let expiration = event.tags.first { $0.first == "expiration" }?.last
-        let expected = Int(now.addingTimeInterval(TransportConfig.locationDropExpirySeconds).timeIntervalSince1970)
-        #expect(expiration == String(expected))
-    }
-
-    @Test
-    func postDrop_failsWithoutRelays() {
-        let deps = LocationNotesDependencies(
-            relayLookup: { _, _ in [] },
-            subscribe: { _, _, _, _, _ in },
-            unsubscribe: { _ in },
-            sendEvent: { _, _ in },
-            deriveIdentity: { _ in throw TestError.shouldNotDerive },
-            now: { Date() }
-        )
-
-        #expect(!LocationNotesManager.postDrop(content: "hi", nickname: "x", geohash: "u4pruydq", dependencies: deps))
     }
 
     @Test
@@ -769,7 +723,7 @@ struct LocationNotesManagerTests {
     }
 
     @Test
-    func sendAndPostDrop_failWhenActivationDisallowed() throws {
+    func sendFeedPost_failsWhenActivationDisallowed() throws {
         var sendCalled = false
         var deps = LocationNotesDependencies(
             relayLookup: { _, _ in ["wss://relay.one"] },
@@ -781,18 +735,75 @@ struct LocationNotesManagerTests {
         )
         deps.activationAllowed = { false }
 
-        #expect(!LocationNotesManager.postDrop(content: "offline drop", nickname: "alice", geohash: "u4pruydq", dependencies: deps))
-        #expect(!sendCalled)
-
         let manager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
-        manager.send(content: "offline note", nickname: "alice")
-        #expect(!sendCalled)
-        #expect(manager.notes.isEmpty)
-        #expect(manager.errorMessage != nil)
-
         #expect(!manager.sendFeedPost(content: "offline feed post", nickname: "alice"))
         #expect(!sendCalled)
         #expect(manager.notes.isEmpty)
+        #expect(manager.errorMessage != nil)
+    }
+
+    @Test
+    func pool_sharesOneManagerPerGeohash_andCancelsOnLastRelease() {
+        var subscribeCount = 0
+        var unsubscribeCount = 0
+        let deps = LocationNotesDependencies(
+            relayLookup: { _, _ in ["wss://relay.one"] },
+            subscribe: { _, _, _, _, _ in subscribeCount += 1 },
+            unsubscribe: { _ in unsubscribeCount += 1 },
+            sendEvent: { _, _ in },
+            deriveIdentity: { _ in throw TestError.shouldNotDerive },
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        )
+        let pool = LocationNotesPool(makeManager: { LocationNotesManager(geohash: $0, dependencies: deps) })
+
+        let first = pool.acquire("u4pruydq")
+        let second = pool.acquire("U4PRUYDQ")
+
+        #expect(first === second)
+        #expect(subscribeCount == 1)
+
+        pool.release(first)
+        #expect(unsubscribeCount == 0)
+        #expect(first.state != .idle)
+
+        pool.release(second)
+        #expect(unsubscribeCount == 1)
+        #expect(first.state == .idle)
+
+        // An instance the pool never owned degrades to cancel.
+        let stray = LocationNotesManager(geohash: "u4pruydp", dependencies: deps)
+        pool.release(stray)
+        #expect(unsubscribeCount == 2)
+        #expect(stray.state == .idle)
+    }
+
+    @Test
+    func pool_reacquireAfterFullRelease_bringsSubscriptionBackUp() {
+        var subscribeCount = 0
+        var unsubscribeCount = 0
+        let deps = LocationNotesDependencies(
+            relayLookup: { _, _ in ["wss://relay.one"] },
+            subscribe: { _, _, _, _, _ in subscribeCount += 1 },
+            unsubscribe: { _ in unsubscribeCount += 1 },
+            sendEvent: { _, _ in },
+            deriveIdentity: { _ in throw TestError.shouldNotDerive },
+            now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        )
+        let pool = LocationNotesPool(makeManager: { LocationNotesManager(geohash: $0, dependencies: deps) })
+
+        let first = pool.acquire("u4pruydq")
+        #expect(subscribeCount == 1)
+
+        pool.release(first)
+        #expect(unsubscribeCount == 1)
+        #expect(first.state == .idle)
+
+        let second = pool.acquire("u4pruydq")
+        #expect(subscribeCount == 2)
+        #expect(second.state != .idle)
+
+        pool.release(second)
+        #expect(unsubscribeCount == 2)
     }
 
     @Test
@@ -1073,6 +1084,53 @@ struct LocationNotesManagerTests {
         #expect(await TestHelpers.waitUntil({ subscribeCount == 2 }))
         #expect(unsubscribeCount == 1)
         #expect(manager.state == .loading)
+    }
+
+    @Test @MainActor
+    func offMainDeallocation_invalidatesExpiryAndConnectivityTimersSafely() async {
+        final class ReleaseBox<Value>: @unchecked Sendable {
+            var value: Value?
+            init(_ value: Value) { self.value = value }
+        }
+
+        var storedEOSE: (() -> Void)?
+        var unsubscribedIDs: [String] = []
+        var deps = LocationNotesDependencies(
+            relayLookup: { _, _ in ["wss://relay.geo"] },
+            subscribe: { _, _, _, _, onEOSE in storedEOSE = onEOSE },
+            unsubscribe: { unsubscribedIDs.append($0) },
+            sendEvent: { _, _ in },
+            deriveIdentity: { _ in throw TestError.shouldNotDerive },
+            now: { Date() }
+        )
+        deps.anyRelayConnected = { _ in false }
+
+        let (box, isDeallocated): (ReleaseBox<LocationNotesManager>, () -> Bool) = {
+            let manager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
+            // Arm both `expiryPruneTimer` and `connectivityRetryTimer`.
+            manager.armExpiryPruneTimerIfNeeded()
+            storedEOSE?()
+            #expect(manager.state == .connecting)
+            return (ReleaseBox(manager), { [weak manager] in manager == nil })
+        }()
+
+        let releasedOffMain = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let offMain = !Thread.isMainThread
+                box.value = nil
+                continuation.resume(returning: offMain)
+            }
+        }
+        #expect(releasedOffMain)
+        #expect(isDeallocated())
+
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                continuation.resume()
+            }
+        }
+        let unsubscribed = await TestHelpers.waitUntil { unsubscribedIDs.count == 1 }
+        #expect(unsubscribed)
     }
 
     private enum TestError: Error {

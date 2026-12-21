@@ -1,6 +1,97 @@
 import SwiftUI
 import AVFoundation
 
+/// Loads voice-note waveforms and durations with a monotonic `loadGeneration`
+/// fence (mirroring `BlockRevealImageView`) so rapid URL reuse cannot apply
+/// stale async `WaveformCache` results to a newer voice note.
+@MainActor
+final class VoiceNoteWaveformLoader: ObservableObject {
+    @Published private(set) var waveform: [Float] = []
+    private var loadGeneration: Int = 0
+    private let cache: WaveformCache
+
+    init(cache: WaveformCache = .shared) {
+        self.cache = cache
+    }
+
+    /// Synchronously applies a cached waveform if available and returns `true`.
+    /// When uncached, still bumps `loadGeneration` so callers can detect if a
+    /// newer URL took over during an async scroll-settle deferral.
+    @discardableResult
+    func beginInitialLoad(for url: URL, playback: VoiceNotePlaybackController) -> (appliedCached: Bool, generation: Int) {
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        if let cached = cache.cachedWaveform(for: url) {
+            waveform = cached
+            if let cachedDuration = cache.cachedDuration(for: url) {
+                playback.setDurationIfUnloaded(cachedDuration)
+            }
+            return (true, generation)
+        }
+        return (false, generation)
+    }
+
+    /// Completes a deferred initial load only if `expectedGeneration` is still current.
+    func completeDeferredLoad(
+        for url: URL,
+        expectedGeneration: Int,
+        playback: VoiceNotePlaybackController
+    ) async {
+        guard loadGeneration == expectedGeneration else { return }
+        if let cached = cache.cachedWaveform(for: url) {
+            waveform = cached
+            if let cachedDuration = cache.cachedDuration(for: url) {
+                playback.setDurationIfUnloaded(cachedDuration)
+            }
+            return
+        }
+        let cache = self.cache
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            cache.waveformAndDuration(for: url) { [weak self, weak playback] bins, duration in
+                defer { continuation.resume() }
+                guard let self, self.loadGeneration == expectedGeneration else { return }
+                self.waveform = bins
+                if let playback {
+                    if duration > 0 {
+                        playback.setDurationIfUnloaded(duration)
+                    } else {
+                        playback.loadDuration()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Starts loading a replacement URL (e.g. from `.onChange(of: url)`),
+    /// invalidating any earlier in-flight waveform callbacks.
+    func loadReplacement(
+        for url: URL,
+        playback: VoiceNotePlaybackController
+    ) {
+        loadGeneration &+= 1
+        let expectedGeneration = loadGeneration
+        if let cached = cache.cachedWaveform(for: url) {
+            waveform = cached
+            if let cachedDuration = cache.cachedDuration(for: url) {
+                playback.setDurationIfUnloaded(cachedDuration)
+            }
+            return
+        }
+        waveform = []
+        cache.waveformAndDuration(for: url) { [weak self, weak playback] bins, duration in
+            guard let self, self.loadGeneration == expectedGeneration else { return }
+            self.waveform = bins
+            if let playback {
+                if duration > 0 {
+                    playback.setDurationIfUnloaded(duration)
+                } else {
+                    playback.loadDuration()
+                }
+            }
+        }
+    }
+}
+
 struct VoiceNoteView: View {
     private let url: URL
     private let isSending: Bool
@@ -11,22 +102,30 @@ struct VoiceNoteView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ThemedPalette private var palette
     @StateObject private var playback: VoiceNotePlaybackController
-    @State private var waveform: [Float] = []
+    @StateObject private var waveformLoader: VoiceNoteWaveformLoader
 
-    init(url: URL, isSending: Bool, sendProgress: Double?, isLive: Bool = false, onCancel: (() -> Void)?) {
+    init(
+        url: URL,
+        isSending: Bool,
+        sendProgress: Double?,
+        isLive: Bool = false,
+        onCancel: (() -> Void)?,
+        waveformCache: WaveformCache = .shared
+    ) {
         self.url = url
         self.isSending = isSending
         self.sendProgress = sendProgress
         self.isLive = isLive
         self.onCancel = onCancel
         _playback = StateObject(wrappedValue: VoiceNotePlaybackController(url: url))
+        _waveformLoader = StateObject(wrappedValue: VoiceNoteWaveformLoader(cache: waveformCache))
     }
 
     private var samples: [Float] {
-        if waveform.isEmpty {
+        if waveformLoader.waveform.isEmpty {
             return Array(repeating: 0.25, count: 64)
         }
-        return waveform
+        return waveformLoader.waveform
     }
 
     private var backgroundColor: Color {
@@ -60,6 +159,7 @@ struct VoiceNoteView: View {
                 : String(localized: "media.voice.accessibility.play", comment: "Accessibility label for playing a voice note")
             )
             .accessibilityValue(playbackLabel)
+            .accessibilityIdentifier("bitchat.voice_note.play_toggle")
 
             WaveformView(
                 samples: samples,
@@ -91,6 +191,7 @@ struct VoiceNoteView: View {
                 .accessibilityLabel(
                     String(localized: "media.accessibility.cancel_send", comment: "Accessibility label for the cancel button on an in-flight media send")
                 )
+                .accessibilityIdentifier("bitchat.voice_note.cancel_send")
             }
         }
         .padding(12)
@@ -104,38 +205,22 @@ struct VoiceNoteView: View {
                 .stroke(borderColor, lineWidth: 1)
         )
         .task {
-            if let cached = WaveformCache.shared.cachedWaveform(for: url) {
-                waveform = cached
-                if let cachedDur = WaveformCache.shared.cachedDuration(for: url) {
-                    playback.setDurationIfUnloaded(cachedDur)
-                }
+            let initial = waveformLoader.beginInitialLoad(for: url, playback: playback)
+            if initial.appliedCached {
                 return
             }
             // Defer cold decode briefly to let scroll settle after view appears
             try? await Task.sleep(nanoseconds: 100_000_000) // 0.1s
             guard !Task.isCancelled else { return }
-            await withCheckedContinuation { continuation in
-                WaveformCache.shared.waveformAndDuration(for: url) { bins, duration in
-                    waveform = bins
-                    if duration > 0 {
-                        playback.setDurationIfUnloaded(duration)
-                    } else {
-                        playback.loadDuration()
-                    }
-                    continuation.resume()
-                }
-            }
+            await waveformLoader.completeDeferredLoad(
+                for: url,
+                expectedGeneration: initial.generation,
+                playback: playback
+            )
         }
         .onChange(of: url) { _, newValue in
             playback.replaceURL(newValue)
-            WaveformCache.shared.waveformAndDuration(for: newValue) { bins, duration in
-                self.waveform = bins
-                if duration > 0 {
-                    playback.setDurationIfUnloaded(duration)
-                } else {
-                    playback.loadDuration()
-                }
-            }
+            waveformLoader.loadReplacement(for: newValue, playback: playback)
         }
         .onDisappear {
             playback.stop()

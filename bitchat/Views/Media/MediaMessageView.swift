@@ -17,13 +17,9 @@ struct MediaMessageView: View {
     let media: BitchatMessage.Media
     let privatePeer: PeerID?
     let groupPosition: MessageGroupPosition
-    /// Value snapshot of the message's mutable delivery status, captured at
-    /// construction (see `TextMessageView.deliveryStatus`): `BitchatMessage`
-    /// is a reference type mutated in place, and SwiftUI compares reference
-    /// fields by identity, so without the snapshot a status-only change
-    /// (send progress, delivered → read) would not re-render this row.
-    private let deliveryStatus: DeliveryStatus
     @State private var showDeliveryDetail = false
+
+    private var deliveryStatus: DeliveryStatus { message.deliveryStatus }
 
     init(
         message: BitchatMessage,
@@ -35,7 +31,6 @@ struct MediaMessageView: View {
         self.media = media
         self.privatePeer = privatePeer
         self.groupPosition = groupPosition
-        self.deliveryStatus = message.deliveryStatus
     }
 
     var body: some View {

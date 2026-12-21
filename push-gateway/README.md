@@ -1,8 +1,8 @@
 # bitchat-push-gateway
 
-Zero-knowledge, open-source Nostr → APNs push bridge for BitChat.
+Content-blind, open-source Nostr → APNs push bridge for BitChat.
 
-- **Blind to plaintext & senders:** Watches kind-1059 gift wraps (already end-to-end encrypted and ephemeral-key signed) on BitChat's default DM relays and forwards opaque ciphertext with a generic `"New private message"` APNs alert so iOS wakes immediately (even in Low Power Mode or when force-quit).
+- **Content-blind (not strictly zero-knowledge):** Watches kind-1059 gift wraps (already end-to-end encrypted and ephemeral-key signed) on BitChat's default DM relays and forwards opaque ciphertext with a generic `"New private message"` APNs alert so iOS wakes immediately (even in Low Power Mode or when force-quit). The gateway cannot decrypt NIP-17 gift wraps or learn sender identities, while persisting active `Nostr pubkey → APNs device token` mappings (Apple-linkable) and kind-1059 `seenEventIDs` (72h deduplication) in `/data/registrations.json` (plus its companion `.wal`).
 - **30-day inactivity TTL:** Device token registrations automatically expire after 30 days without refresh (`PUSH_TTL_DAYS`, default `30`), in addition to immediate `/v1/unregister` removal and automatic APNs `410`/`Unregistered` cleanup.
 - **Cross-platform Swift:** Zero third-party dependencies on macOS (`CryptoKit` + `URLSession`), and native SwiftNIO HTTP/2 + WebSockets on Linux (`swift-crypto` + `async-http-client` + `websocket-kit`) for Fly.io deployment.
 - **Auto sandbox/production routing:** Routes Xcode Debug builds (`sandbox: true`) to `api.sandbox.push.apple.com` and TestFlight / App Store builds (`sandbox: false`) to `api.push.apple.com` automatically.
@@ -59,11 +59,11 @@ done
 Verify cluster membership and per-region shard ownership:
 ```sh
 curl "https://${APP}.fly.dev/health"
-# Example: {"cluster_peers":6,"ok":true,"owned_pubkeys":18,"region":"sjc","registered_pubkeys":104,"relays":4}
+# Example: {"cluster_peers":6,"connected_relays":4,"ok":true,"owned_pubkeys":18,"region":"sjc","registered_pubkeys":104,"relays":4}
 ```
 
 Optional cluster environment variables (all automatic on Fly.io by default):
-- `CLUSTER_SYNC_INTERVAL_SECONDS` — peer discovery + anti-entropy sync interval (default `15`).
+- `CLUSTER_SYNC_INTERVAL_SECONDS` — peer discovery + anti-entropy sync interval (default `15`; the shipped `fly.toml` sets `60`).
 - `CLUSTER_SECRET` — explicit shared secret for `/internal/*` peer auth (defaults to a SHA-256 key derived from `APNS_KEY_BASE64`, and `/internal/*` always rejects public proxy requests carrying `Fly-Client-IP`).
 - `REQUIRE_EXPLICIT_CLUSTER_SECRET=1` — fail closed at startup if clustering is enabled and `CLUSTER_SECRET` is unset (recommended for production instead of falling back to key derivation from `APNS_KEY_BASE64`).
 - `INTERNAL_PORT` (and optional `INTERNAL_BIND_HOST`) — serve `/internal/*` cluster endpoints on a dedicated internal TCP port and remove `/internal/*` from the public `PORT` listener. The shipped `fly.toml` sets `8788`.

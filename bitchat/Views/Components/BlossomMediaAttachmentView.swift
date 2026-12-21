@@ -56,7 +56,7 @@ struct BlossomMediaAttachmentView: View {
                                 .frame(width: 22, height: 22)
                         } else {
                             Image(systemName: loadError != nil ? "exclamationmark.triangle" : "photo.badge.checkmark")
-                                .font(.system(size: 16, weight: .semibold))
+                                .font(.bitchatSystem(size: 16, weight: .semibold))
                                 .foregroundColor(loadError != nil ? palette.alertRed : palette.locationAccent)
                         }
 

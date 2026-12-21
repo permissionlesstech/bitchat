@@ -1363,20 +1363,22 @@ struct PrivateMediaEndToEndTests {
         await bob._test_drainFragmentPipeline()
         #expect(await TestHelpers.waitUntil({ delegate.snapshot().count == 1 }, timeout: TestConstants.longTimeout))
 
-        let finalizedMessage = try #require(delegate.snapshot().first)
-        // BLEIncomingFileStore persisted the finalized file with a UUID prefix.
-        #expect(finalizedMessage.content.hasPrefix("[voice] "))
-        #expect(finalizedMessage.content.hasSuffix("_\(fileName)"))
+        // 3. Inspect and absorb the received message on the coordinator's
+        // actor so neither the message nor the live bubble crosses actors.
+        try await MainActor.run {
+            let finalizedMessage = try #require(delegate.snapshot().first)
+            // BLEIncomingFileStore persisted the finalized file with a UUID prefix.
+            #expect(finalizedMessage.content.hasPrefix("[voice] "))
+            #expect(finalizedMessage.content.hasSuffix("_\(fileName)"))
 
-        // 3. Bob's live-voice coordinator absorbs the UUID-prefixed finalized note into the single bubble.
-        let (absorbed, finalMessages) = await MainActor.run {
-            let ok = liveCoordinator.absorbFinalizedVoiceNote(finalizedMessage)
-            return (ok, liveContext.messages)
+            let expectedID = finalizedMessage.id
+            let expectedContent = finalizedMessage.content
+            let absorbed = liveCoordinator.absorbFinalizedVoiceNote(finalizedMessage)
+            #expect(absorbed)
+            #expect(liveContext.messages.count == 1)
+            #expect(liveContext.messages.first?.id == expectedID)
+            #expect(liveContext.messages.first?.content == expectedContent)
         }
-        #expect(absorbed)
-        #expect(finalMessages.count == 1)
-        #expect(finalMessages.first?.id == finalizedMessage.id)
-        #expect(finalMessages.first?.content == finalizedMessage.content)
         #expect(!FileManager.default.fileExists(atPath: fallbackPath.path))
         let storedFiles = recursivelyStoredFiles(under: bobRoot)
         #expect(storedFiles.count == 1)
