@@ -1335,19 +1335,13 @@ final class ChatPrivateConversationCoordinator {
         let myNoiseKey = context.myNoisePublicKey()
         guard peerNoiseKey != myNoiseKey else { return }
 
-        let shortPeerID = peerID.toShort()
-        let stablePeerID = PeerID(hexData: peerNoiseKey)
-        guard !context.isPeerBlocked(peerID),
-              !context.isPeerBlocked(shortPeerID),
-              !context.isPeerBlocked(stablePeerID) else {
+        guard !isPeerBlocked(peerID, peerNoiseKey: peerNoiseKey) else {
             return
         }
 
         // Reject unsolicited BLE strangers so zero-interaction passersby cannot
         // plant persistent route state or trigger hybrid Nostr/Tor activation.
-        guard hasSentDMMessage(to: peerID, peerNoiseKey: peerNoiseKey)
-                || context.favoriteRelationship(forNoiseKey: peerNoiseKey)?.isFavorite == true
-                || context.hasStoredNostrPeerRoute(forNoiseKey: peerNoiseKey) else {
+        guard hasLocalNostrRouteConsent(for: peerID, peerNoiseKey: peerNoiseKey) else {
             return
         }
 
@@ -1405,11 +1399,7 @@ final class ChatPrivateConversationCoordinator {
         let now = Date()
         if replyingToRefresh, let last = lastRouteRefreshReply[peerNoiseKey],
            now.timeIntervalSince(last) < Self.routeRefreshReplyInterval { return }
-        let shortPeerID = peerID.toShort()
-        let stablePeerID = PeerID(hexData: peerNoiseKey)
-        guard !context.isPeerBlocked(peerID),
-              !context.isPeerBlocked(shortPeerID),
-              !context.isPeerBlocked(stablePeerID),
+        guard !isPeerBlocked(peerID, peerNoiseKey: peerNoiseKey),
               isEligibleForNostrRouteExchange(with: peerID, peerNoiseKey: peerNoiseKey) else {
             return
         }
@@ -1453,10 +1443,30 @@ final class ChatPrivateConversationCoordinator {
         return false
     }
 
+    private func peerAliases(for peerID: PeerID, peerNoiseKey: Data) -> Set<PeerID> {
+        Set([
+            peerID,
+            peerID.toShort(),
+            PeerID(publicKey: peerNoiseKey),
+            PeerID(hexData: peerNoiseKey)
+        ])
+    }
+
+    private func isPeerBlocked(_ peerID: PeerID, peerNoiseKey: Data) -> Bool {
+        guard let context else { return false }
+        return peerAliases(for: peerID, peerNoiseKey: peerNoiseKey).contains { context.isPeerBlocked($0) }
+    }
+
+    private func hasLocalNostrRouteConsent(for peerID: PeerID, peerNoiseKey: Data) -> Bool {
+        guard let context else { return false }
+        return hasSentDMMessage(to: peerID, peerNoiseKey: peerNoiseKey)
+            || context.favoriteRelationship(forNoiseKey: peerNoiseKey)?.isFavorite == true
+            || context.hasStoredNostrPeerRoute(forNoiseKey: peerNoiseKey)
+    }
+
     private func hasSentDMMessage(to peerID: PeerID, peerNoiseKey: Data) -> Bool {
         guard let context else { return false }
-        let aliases = Set([peerID, peerID.toShort(), PeerID(hexData: peerNoiseKey)])
-        for alias in aliases {
+        for alias in peerAliases(for: peerID, peerNoiseKey: peerNoiseKey) {
             if context.privateMessages(for: alias).contains(where: {
                 $0.sender != "system" && $0.senderPeerID == context.myPeerID
             }) {
@@ -1470,10 +1480,9 @@ final class ChatPrivateConversationCoordinator {
     /// in this 1:1 conversation (mutual conversation consent).
     private func hasMutualDMConversation(with peerID: PeerID, peerNoiseKey: Data) -> Bool {
         guard let context else { return false }
-        let aliases = Set([peerID, peerID.toShort(), PeerID(hexData: peerNoiseKey)])
         var hasOwnMessage = false
         var hasPeerMessage = false
-        for alias in aliases {
+        for alias in peerAliases(for: peerID, peerNoiseKey: peerNoiseKey) {
             for message in context.privateMessages(for: alias) where message.sender != "system" {
                 if message.senderPeerID == context.myPeerID {
                     hasOwnMessage = true
@@ -1536,7 +1545,9 @@ final class ChatPrivateConversationCoordinator {
     /// transport. `peerID` must resolve to a 32-byte noise key — a full 64-hex
     /// ID, one the unified peer list knows, or a cryptographically signed
     /// invite acceptance bundle matching `senderNostrPubkeyHex` on the account
-    /// Nostr mailbox (never on geohash DMs); otherwise dropped.
+    /// Nostr mailbox (never on geohash DMs); otherwise dropped. Over BLE mesh,
+    /// requires Everyday Mode and local consent (or an existing
+    /// `theyFavoritedUs` relationship for `[UNFAVORITED]`).
     func handleFavoriteNotification(
         _ content: String,
         from peerID: PeerID,
@@ -1582,6 +1593,15 @@ final class ChatPrivateConversationCoordinator {
         let expectedSenderHex = senderNostrPubkeyHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let isAuthenticatedNostrSender = (expectedSenderHex?.isEmpty == false)
 
+        if !isAuthenticatedNostrSender && context.isStealthMode {
+            return
+        }
+        if isAuthenticatedNostrSender,
+           let expectedHex = expectedSenderHex,
+           context.isNostrBlocked(pubkeyHexLowercased: expectedHex) {
+            return
+        }
+
         var nostrPubkey: String?
         if isAuthenticatedNostrSender, let expectedHex = expectedSenderHex, parts.count > 1 {
             let rawNostr = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1616,7 +1636,7 @@ final class ChatPrivateConversationCoordinator {
                nickname: senderNickname
            ) {
             guard verifiedInvite.noisePublicKey != myNoiseKey,
-                  !context.isPeerBlocked(verifiedInvite.stablePeerID) else {
+                  !isPeerBlocked(peerID, peerNoiseKey: verifiedInvite.noisePublicKey) else {
                 SecureLogger.debug("🚫 Ignoring invite acceptance from self or blocked peer", category: .security)
                 return
             }
@@ -1652,9 +1672,22 @@ final class ChatPrivateConversationCoordinator {
 
         guard finalNoiseKey != myNoiseKey else { return }
 
-        let stablePeerID = PeerID(hexData: finalNoiseKey)
-        if context.isPeerBlocked(peerID) || context.isPeerBlocked(stablePeerID) {
+        guard !isPeerBlocked(peerID, peerNoiseKey: finalNoiseKey) else {
             return
+        }
+
+        if !isAuthenticatedNostrSender {
+            if isFavorite {
+                // Reject unsolicited BLE strangers so zero-interaction passersby
+                // cannot persist favorites or plant Nostr routes.
+                guard hasLocalNostrRouteConsent(for: peerID, peerNoiseKey: finalNoiseKey) else {
+                    return
+                }
+            } else {
+                guard context.favoriteRelationship(forNoiseKey: finalNoiseKey)?.theyFavoritedUs == true else {
+                    return
+                }
+            }
         }
 
         // Over BLE mesh (no NIP-17 sender authentication), never bind a bare
@@ -1680,6 +1713,13 @@ final class ChatPrivateConversationCoordinator {
                     "⚠️ Ignoring unauthenticated bare npub in mesh [FAVORITED] from \(peerID.id.prefix(8))…",
                     category: .security
                 )
+            }
+        }
+
+        if let candidateNpub = nostrPubkey {
+            guard let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: candidateNpub),
+                  !context.isNostrBlocked(pubkeyHexLowercased: nostrHex) else {
+                return
             }
         }
 

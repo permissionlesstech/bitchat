@@ -2107,6 +2107,64 @@ struct MessageRouterTests {
     }
 
     @Test @MainActor
+    func sendFavoriteNotification_customInviteAcceptanceSkipsBLEAndDeliversOverNostrOnRelayReconnect() async throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let noiseKey = Data(repeating: 0xC8, count: 32)
+        let fullPeerID = PeerID(hexData: noiseKey)
+        let shortPeerID = PeerID(publicKey: noiseKey)
+        let relaySubject = CurrentValueSubject<Bool, Never>(false)
+        var sentEvents: [NostrEvent] = []
+        let nostr = NostrTransport(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychain()),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { sentEvents.append($0) },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { relaySubject.eraseToAnyPublisher() }
+            )
+        )
+        let ble = MockTransport()
+        ble.connectedPeers.insert(fullPeerID)
+        ble.connectedPeers.insert(shortPeerID)
+        let router = MessageRouter(transports: [ble, nostr])
+        nostr.onRelayConnectivityChanged = { [weak router] connected in
+            if connected {
+                router?.retryUnconfirmedNostrMessages(onRelayReconnect: true)
+            }
+        }
+        defer { nostr.onRelayConnectivityChanged = nil }
+
+        let customPayload = "[FAVORITED]:\(sender.npub):k:s:b"
+        router.sendFavoriteNotification(
+            to: fullPeerID,
+            isFavorite: true,
+            recipientNpubHint: recipient.npub,
+            customFavoritePayload: customPayload
+        )
+        router.flushOutbox(for: shortPeerID)
+        #expect(ble.sentFavoriteNotifications.isEmpty)
+        #expect(sentEvents.isEmpty)
+
+        relaySubject.send(true)
+        let delivered = await TestHelpers.waitUntil(
+            { sentEvents.count == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(delivered)
+        let decoded = try Self.decodeFavoriteNotificationContent(from: try #require(sentEvents.first), recipient: recipient)
+        #expect(decoded == customPayload)
+        #expect(ble.sentFavoriteNotifications.isEmpty)
+        withExtendedLifetime((router, nostr)) {}
+    }
+
+    @Test @MainActor
     func sendFavoriteNotification_wipeOutboxClearsSnapshottedPendingNotification() async throws {
         let sender = try NostrIdentity.generate()
         let recipient = try NostrIdentity.generate()
