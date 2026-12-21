@@ -4560,6 +4560,79 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(reconnected)
     }
 
+    func test_receiveEvent_nonCanonicalEventsAreDroppedWithoutStrikes() async throws {
+        let relay = "wss://non-canonical-events.example"
+        let context = makeContext(permission: .denied)
+        var receivedIDs: [String] = []
+        context.manager.subscribe(filter: makeFilter(), id: "non-canonical-sub", relayUrls: [relay]) {
+            receivedIDs.append($0.id)
+        }
+        let connected = await waitUntil {
+            context.manager.relays.first(where: { $0.url == relay })?.isConnected == true
+        }
+        XCTAssertTrue(connected)
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relay))
+
+        for i in 0..<TransportConfig.nostrInvalidSignatureStrikeThreshold {
+            var otherID = try makeSignedEvent(content: "other-id-\(i)")
+            otherID.id = try makeSignedEvent(content: "id-source-\(i)").id
+            try connection.emitEventMessage(subscriptionID: "non-canonical-sub", event: otherID)
+
+            var uppercaseSig = try makeSignedEvent(content: "uppercase-sig-\(i)")
+            uppercaseSig.sig = uppercaseSig.sig?.uppercased()
+            try connection.emitEventMessage(subscriptionID: "non-canonical-sub", event: uppercaseSig)
+        }
+        let valid = try makeSignedEvent(content: "valid")
+        try connection.emitEventMessage(subscriptionID: "non-canonical-sub", event: valid)
+
+        let delivered = await waitUntil { receivedIDs.contains(valid.id) }
+        XCTAssertTrue(delivered)
+        XCTAssertEqual(receivedIDs, [valid.id])
+        XCTAssertEqual(context.manager.debugInvalidSignatureStrikeCount(for: relay), 0)
+        XCTAssertEqual(context.manager.relays.first(where: { $0.url == relay })?.isConnected, true)
+    }
+
+    func test_receiveEvent_banDeliversEventsVerifiedEarlierInTheSameBatch() async throws {
+        let badRelay = "wss://ban-batch-bad.example"
+        let goodRelay = "wss://ban-batch-good.example"
+        let context = makeContext(permission: .denied)
+        var receivedIDs: [String] = []
+        context.manager.subscribe(filter: makeFilter(), id: "ban-batch-sub", relayUrls: [badRelay, goodRelay]) {
+            receivedIDs.append($0.id)
+        }
+        let connected = await waitUntil {
+            context.manager.relays.count == 2 && context.manager.relays.allSatisfy(\.isConnected)
+        }
+        XCTAssertTrue(connected)
+        let bad = try XCTUnwrap(context.sessionFactory.latestConnection(for: badRelay))
+        let good = try XCTUnwrap(context.sessionFactory.latestConnection(for: goodRelay))
+
+        // The first strike waits for the main actor, which this test holds until
+        // the next `await`. So the other frames are buffered as one batch.
+        let strikes = TransportConfig.nostrInvalidSignatureStrikeThreshold
+        let valid = try makeSignedEvent(content: "valid-before-last-strike")
+        for i in 0..<strikes {
+            if i == strikes - 1 {
+                try bad.emitEventMessage(subscriptionID: "ban-batch-sub", event: valid)
+            }
+            let forged = invalidSignatureCopy(of: try makeSignedEvent(content: "forged-\(i)"))
+            try bad.emitEventMessage(subscriptionID: "ban-batch-sub", event: forged)
+        }
+        let banned = await waitUntil {
+            context.manager.relays.first(where: { $0.url == badRelay })?.isConnected == false
+        }
+        XCTAssertTrue(banned)
+        XCTAssertEqual(receivedIDs, [valid.id])
+
+        // The copy from the second relay stays a duplicate.
+        try good.emitEventMessage(subscriptionID: "ban-batch-sub", event: valid)
+        let marker = try makeSignedEvent(content: "marker")
+        try good.emitEventMessage(subscriptionID: "ban-batch-sub", event: marker)
+        let markerDelivered = await waitUntil { receivedIDs.contains(marker.id) }
+        XCTAssertTrue(markerDelivered)
+        XCTAssertEqual(receivedIDs, [valid.id, marker.id])
+    }
+
     func test_sendEvent_requeuesFailedAsyncWriteAndDeliversOnNextFlush() async throws {
         let relayURL = "wss://write-retry-flush.example"
         let context = makeContext(permission: .denied)
