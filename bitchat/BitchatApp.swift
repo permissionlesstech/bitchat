@@ -55,37 +55,29 @@ struct BitchatApp: App {
     #endif
 
     init() {
-        #if DEBUG
-        let initialRuntime: AppRuntime
-        if TestEnvironment.isUITesting {
-            initialRuntime = AppRuntime.makeForUITesting()
-        } else {
-            // Must run before AppRuntime/KeychainManager/ChatViewModel write any
-            // first-launch defaults or initialize networking, so 1.x upgrades keep
-            // their existing Tor and RAM-only posture until the user chooses a mode.
-            PrivacyModeSettings.migrateLegacyInstallIfNeeded()
-            AppLanguageSettings.migrateLegacyOverrideIfNeeded()
-            initialRuntime = AppRuntime()
-        }
-        #else
-        // Must run before AppRuntime/KeychainManager/ChatViewModel write any
-        // first-launch defaults or initialize networking, so 1.x upgrades keep
-        // their existing Tor and RAM-only posture until the user chooses a mode.
-        PrivacyModeSettings.migrateLegacyInstallIfNeeded()
-        AppLanguageSettings.migrateLegacyOverrideIfNeeded()
-        let initialRuntime = AppRuntime()
-        #endif
+        let initialRuntime = Self.makeInitialRuntime()
         #if os(iOS)
         AppDelegate.registeredRuntime = initialRuntime
         #endif
         _runtime = State(initialValue: initialRuntime)
         #if DEBUG
-        if !TestEnvironment.isUITesting {
-            UNUserNotificationCenter.current().delegate = NotificationDelegate.shared
-        }
-        #else
-        UNUserNotificationCenter.current().delegate = NotificationDelegate.shared
+        if TestEnvironment.isUITesting { return }
         #endif
+        UNUserNotificationCenter.current().delegate = NotificationDelegate.shared
+    }
+
+    /// Debug and Release share this path, so the order below cannot differ
+    /// between tested and shipped builds.
+    private static func makeInitialRuntime() -> AppRuntime {
+        #if DEBUG
+        if TestEnvironment.isUITesting { return .makeForUITesting() }
+        #endif
+        // Must run before AppRuntime/KeychainManager/ChatViewModel write any
+        // first-launch defaults or initialize networking, so 1.x upgrades keep
+        // their existing Tor and RAM-only posture until the user chooses a mode.
+        PrivacyModeSettings.migrateLegacyInstallIfNeeded()
+        AppLanguageSettings.migrateLegacyOverrideIfNeeded()
+        return AppRuntime()
     }
 
     var body: some Scene {
