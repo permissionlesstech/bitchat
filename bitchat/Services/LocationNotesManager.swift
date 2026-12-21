@@ -242,8 +242,8 @@ final class LocationNotesManager: ObservableObject {
     }
 
     deinit {
-        expiryPruneTimer?.invalidate()
-        connectivityRetryTimer?.invalidate()
+        MainThreadDeinit.invalidate(expiryPruneTimer)
+        MainThreadDeinit.invalidate(connectivityRetryTimer)
         // A live REQ must not outlive its manager: relays would keep
         // streaming events nobody consumes. deinit is nonisolated, so hop to
         // the main actor with just the captured closure and id.

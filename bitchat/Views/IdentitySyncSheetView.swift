@@ -250,7 +250,7 @@ struct IdentitySyncSheetView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         if let offer = activeOffer {
                             Text(verbatim: offer.pin)
-                                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                .font(.bitchatSystem(size: 13, weight: .bold, design: .monospaced))
                                 .foregroundColor(palette.accent)
                                 .textSelection(.enabled)
                                 .fixedSize(horizontal: false, vertical: true)

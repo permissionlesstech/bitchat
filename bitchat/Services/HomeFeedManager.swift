@@ -183,7 +183,7 @@ final class HomeFeedManager: ObservableObject {
 
     deinit {
         rebuildTask?.cancel()
-        expiryPruneTimer?.invalidate()
+        MainThreadDeinit.invalidate(expiryPruneTimer)
         var subIDs = Array(geoFollowingSubscriptionIDs.values)
         if let sub = followingSubscriptionID {
             subIDs.append(sub)
