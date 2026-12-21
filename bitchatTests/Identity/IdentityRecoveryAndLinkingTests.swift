@@ -16,8 +16,8 @@ import Testing
 struct IdentityRecoveryAndLinkingTests {
 
     /// Dedicated serial `.utility`-QoS queue so Debug (`-Onone`) `scrypt`
-    /// derivations (`N = 16,384` / `32,768`, 2–5s each) never block Swift
-    /// Concurrency's 3-thread cooperative pool on CI runners and starve
+    /// derivations (2–5s for `N = 16,384`, longer for the default) never block
+    /// Swift Concurrency's 3-thread cooperative pool on CI runners and starve
     /// parallel `async` tests.
     private static let scryptOffloadQueue = DispatchQueue(
         label: "chat.bitchat.tests.scrypt-offload",
@@ -543,10 +543,28 @@ struct IdentityRecoveryAndLinkingTests {
         }
     }
 
-    @Test func backupV2ScryptDefaultRoundTripAADBindingAndParameterBounds() async throws {
+    /// The scrypt settings that the OWASP Password Storage Cheat Sheet lists as similar.
+    /// If this version refuses one, it cannot open a later backup that uses it.
+    @Test(arguments: [(131_072, 1), (65_536, 2), (32_768, 3), (16_384, 5), (8_192, 10)] as [(UInt32, UInt32)])
+    func backupAcceptsEveryOWASPScryptSetting(costN: UInt32, parallelizationP: UInt32) {
+        let parameters = IdentityRecoveryKit.ScryptParameters(
+            costN: costN,
+            blockSizeR: 8,
+            parallelizationP: parallelizationP
+        )
+        #expect(parameters.isValidForBackup)
+    }
+
+    @Test func backupRefusesScryptSettingAboveMemoryLimit() {
+        let parameters = IdentityRecoveryKit.ScryptParameters(costN: 131_072, blockSizeR: 9, parallelizationP: 1)
+        #expect(!parameters.isValidForBackup)
+    }
+
+    @Test func backupV2ScryptDefaultHeaderRoundTripAADBindingAndParameterBounds() async throws {
         let payload = try makeTestPayload()
-        // Exercise the real production scrypt default (N = 32,768, r = 8, p = 1 = 32 MiB)
-        // off the Swift Concurrency cooperative pool so parallel async tests never starve.
+        // Seal once with the real production default, off the Swift Concurrency
+        // cooperative pool so parallel async tests never starve. It is slow in Debug,
+        // so the round trip below uses fast parameters.
         let sealedDefault = try await Self.runOffCooperativePool {
             try IdentityRecoveryKit.seal(
                 payload: payload,
@@ -554,26 +572,26 @@ struct IdentityRecoveryAndLinkingTests {
             )
         }
         #expect(sealedDefault.hasPrefix(IdentityRecoveryKit.wirePrefixV2))
+        let defaultBody = try #require(
+            Base64URLCoding.decode(String(sealedDefault.dropFirst(IdentityRecoveryKit.wirePrefixV2.count)))
+        )
+        // N = 32,768, r = 8, p = 3, each big-endian.
+        #expect(defaultBody[18..<30].hexEncodedString() == "000080000000000800000003")
 
-        let restoredDefault = try await Self.runOffCooperativePool {
-            try IdentityRecoveryKit.open(
-                encoded: sealedDefault,
-                passphrase: "correct-horse-battery-staple"
-            )
-        }
-        #expect(restoredDefault.noiseStaticPrivateKey == payload.noiseStaticPrivateKey)
-        #expect(restoredDefault.ed25519SigningPrivateKey == payload.ed25519SigningPrivateKey)
-        #expect(restoredDefault.nostrPrivateKey == payload.nostrPrivateKey)
-        #expect(restoredDefault.nostrDeviceSeed == payload.nostrDeviceSeed)
-        #expect(restoredDefault.groups == payload.groups)
-
-        // Use fast valid v2 scrypt parameters (N = 1024, r = 8, p = 1) for tamper & edge-case tests.
-        let fastParams = IdentityRecoveryKit.ScryptParameters(costN: 1_024, blockSizeR: 8, parallelizationP: 1)
+        // Use fast valid v2 scrypt parameters (N = 1024, r = 8, p = 3) for the round
+        // trip and the tamper & edge-case tests.
+        let fastParams = IdentityRecoveryKit.ScryptParameters(costN: 1_024, blockSizeR: 8, parallelizationP: 3)
         let sealedFast = try IdentityRecoveryKit.seal(
             payload: payload,
             passphrase: "correct-horse-battery-staple",
             scryptParameters: fastParams
         )
+        let restored = try IdentityRecoveryKit.open(encoded: sealedFast, passphrase: "correct-horse-battery-staple")
+        #expect(restored.noiseStaticPrivateKey == payload.noiseStaticPrivateKey)
+        #expect(restored.ed25519SigningPrivateKey == payload.ed25519SigningPrivateKey)
+        #expect(restored.nostrPrivateKey == payload.nostrPrivateKey)
+        #expect(restored.nostrDeviceSeed == payload.nostrDeviceSeed)
+        #expect(restored.groups == payload.groups)
         #expect(throws: IdentityRecoveryError.decryptionFailed) {
             _ = try IdentityRecoveryKit.open(encoded: sealedFast, passphrase: "wrong-passphrase-here")
         }
