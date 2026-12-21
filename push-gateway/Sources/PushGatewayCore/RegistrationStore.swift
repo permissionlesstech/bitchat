@@ -491,6 +491,7 @@ public final class RegistrationStore: @unchecked Sendable {
     private let legacyJSONURL: URL?
     private let legacyWALURL: URL?
     private var sqliteBacking: SQLiteRegistrationBacking?
+    private let externalSeenEventKey: Data?
     private var seenEventHMACKeyData: Data?
     private var seenEventHMACKey: SymmetricKey?
     private let persistDebounceInterval: TimeInterval
@@ -563,8 +564,17 @@ public final class RegistrationStore: @unchecked Sendable {
         SQLiteRegistrationBacking.databaseURL(for: persistenceURL)
     }
 
+    /// Key for the stored seen-event hashes, derived from the APNs signing key. That key is a
+    /// deployment secret, so a copy of the data volume alone cannot match hashes to event IDs,
+    /// which are public on relays.
+    public static func seenEventKey(fromPrivateKeyPEM pem: String) -> Data {
+        Data(SHA256.hash(data: Data("bitchat-push-seen-events-v1:\(pem)".utf8)))
+    }
+
+    /// Without `seenEventKey`, the database stores a random key next to the hashes.
     public init(
         persistenceURL: URL? = nil,
+        seenEventKey: Data? = nil,
         registrationTTL: TimeInterval = defaultRegistrationTTL,
         seenEventTTL: TimeInterval = defaultSeenEventTTL,
         maxPubkeys: Int = defaultMaxPubkeys,
@@ -575,6 +585,7 @@ public final class RegistrationStore: @unchecked Sendable {
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.persistenceURL = persistenceURL
+        self.externalSeenEventKey = seenEventKey
         self.databaseURL = persistenceURL.map { SQLiteRegistrationBacking.databaseURL(for: $0) }
         let legacyJSON = persistenceURL.map { SQLiteRegistrationBacking.legacyJSONURL(for: $0) }
         self.legacyJSONURL = legacyJSON
@@ -2703,7 +2714,7 @@ public final class RegistrationStore: @unchecked Sendable {
         let legacyWALExists = fm.fileExists(atPath: legacyWALURL.path)
 
         guard dbExists || legacyJSONExists || legacyWALExists else {
-            let keyData = SQLiteRegistrationBacking.generateRandomHMACKeyData()
+            let keyData = externalSeenEventKey ?? SQLiteRegistrationBacking.generateRandomHMACKeyData()
             lock.withLock {
                 seenEventHMACKeyData = keyData
                 seenEventHMACKey = SymmetricKey(data: keyData)
@@ -2715,7 +2726,10 @@ public final class RegistrationStore: @unchecked Sendable {
         var migratedLegacyV1 = false
         if dbExists {
             do {
-                let backing = try SQLiteRegistrationBacking(databaseURL: dbURL)
+                let backing = try SQLiteRegistrationBacking(
+                    databaseURL: dbURL,
+                    externalHMACKeyData: externalSeenEventKey
+                )
                 let loaded = try backing.loadAllState()
                 self.sqliteBacking = backing
                 loadedFromSQLite = true
@@ -2746,7 +2760,7 @@ public final class RegistrationStore: @unchecked Sendable {
                 }
             } catch {
                 Self.logError("failed opening/loading SQLite store: \(error)")
-                let keyData = SQLiteRegistrationBacking.generateRandomHMACKeyData()
+                let keyData = externalSeenEventKey ?? SQLiteRegistrationBacking.generateRandomHMACKeyData()
                 lock.withLock {
                     seenEventHMACKeyData = keyData
                     seenEventHMACKey = SymmetricKey(data: keyData)
@@ -2754,7 +2768,7 @@ public final class RegistrationStore: @unchecked Sendable {
                 return
             }
         } else {
-            let keyData = SQLiteRegistrationBacking.generateRandomHMACKeyData()
+            let keyData = externalSeenEventKey ?? SQLiteRegistrationBacking.generateRandomHMACKeyData()
             lock.withLock {
                 seenEventHMACKeyData = keyData
                 seenEventHMACKey = SymmetricKey(data: keyData)
@@ -2911,7 +2925,8 @@ public final class RegistrationStore: @unchecked Sendable {
             } else {
                 let opened = try SQLiteRegistrationBacking(
                     databaseURL: dbURL,
-                    initialHMACKeyData: initialKeyData
+                    initialHMACKeyData: initialKeyData,
+                    externalHMACKeyData: externalSeenEventKey
                 )
                 self.sqliteBacking = opened
                 backing = opened
@@ -3150,7 +3165,8 @@ public final class RegistrationStore: @unchecked Sendable {
         do {
             let opened = try SQLiteRegistrationBacking(
                 databaseURL: dbURL,
-                initialHMACKeyData: initialKeyData
+                initialHMACKeyData: initialKeyData,
+                externalHMACKeyData: externalSeenEventKey
             )
             self.sqliteBacking = opened
             var adoptedDifferent = false
