@@ -1,4 +1,5 @@
 import Foundation
+import Tor
 
 /// Chunked, strictly byte-bounded HTTP body reader.
 /// Avoids byte-by-byte `AsyncBytes` suspensions while enforcing `maximumBytes`
@@ -35,6 +36,7 @@ final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked 
         self.originalMethod = originalMethod
     }
 
+    // periphery:ignore - exercised by unit tests with stub URLProtocol sessions
     static func fetch(
         request: URLRequest,
         using session: URLSession,
@@ -42,10 +44,32 @@ final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked 
     ) async throws -> Data {
         let (data, _) = try await fetchInternal(
             request: request,
-            using: session,
             maximumBytes: maximumBytes,
             requireSuccessStatus: true,
-            allowValidatedHTTPSRedirects: false
+            allowValidatedHTTPSRedirects: false,
+            makeTask: { request, delegate in
+                let task = session.dataTask(with: request)
+                task.delegate = delegate
+                return task
+            }
+        )
+        return data
+    }
+
+    static func fetch(
+        request: URLRequest,
+        using torURLSession: TorURLSession,
+        context: TorURLSession.IsolationContext,
+        maximumBytes: Int
+    ) async throws -> Data {
+        let (data, _) = try await fetchInternal(
+            request: request,
+            maximumBytes: maximumBytes,
+            requireSuccessStatus: true,
+            allowValidatedHTTPSRedirects: false,
+            makeTask: { request, delegate in
+                torURLSession.dataTask(for: context, with: request, delegate: delegate)
+            }
         )
         return data
     }
@@ -61,6 +85,7 @@ final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked 
     /// which follows at most 3 `GET` redirects whose targets pass
     /// `NostrProtocol.validatedRemoteHTTPSURL` while stripping `Authorization`
     /// and `Cookie` headers.
+    // periphery:ignore - exercised by unit tests with stub URLProtocol sessions
     static func fetchResponse(
         request: URLRequest,
         using session: URLSession,
@@ -69,19 +94,56 @@ final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked 
     ) async throws -> (Data, HTTPURLResponse) {
         try await fetchInternal(
             request: request,
-            using: session,
             maximumBytes: maximumBytes,
             requireSuccessStatus: false,
-            allowValidatedHTTPSRedirects: allowValidatedHTTPSRedirects
+            allowValidatedHTTPSRedirects: allowValidatedHTTPSRedirects,
+            makeTask: { request, delegate in
+                let task = session.dataTask(with: request)
+                task.delegate = delegate
+                return task
+            }
+        )
+    }
+
+    /// Executes `request` atomically through `torURLSession` for `context`,
+    /// creating the `URLSessionDataTask` and attaching its delegate under
+    /// `TorURLSession`'s lock so concurrent `rebuild()` / `rotateSession(for:)`
+    /// calls cannot invalidate the session before task creation.
+    static func fetchResponse(
+        request: URLRequest,
+        using torURLSession: TorURLSession,
+        context: TorURLSession.IsolationContext,
+        maximumBytes: Int,
+        allowValidatedHTTPSRedirects: Bool = false,
+        requireTorProxy: Bool = false
+    ) async throws -> (Data, HTTPURLResponse) {
+        try await fetchInternal(
+            request: request,
+            maximumBytes: maximumBytes,
+            requireSuccessStatus: false,
+            allowValidatedHTTPSRedirects: allowValidatedHTTPSRedirects,
+            makeTask: { request, delegate in
+                if requireTorProxy {
+                    guard let task = torURLSession.torOnlyDataTask(
+                        for: context,
+                        with: request,
+                        delegate: delegate
+                    ) else {
+                        throw URLError(.networkConnectionLost)
+                    }
+                    return task
+                }
+                return torURLSession.dataTask(for: context, with: request, delegate: delegate)
+            }
         )
     }
 
     private static func fetchInternal(
         request: URLRequest,
-        using session: URLSession,
         maximumBytes: Int,
         requireSuccessStatus: Bool,
-        allowValidatedHTTPSRedirects: Bool
+        allowValidatedHTTPSRedirects: Bool,
+        makeTask: @escaping @Sendable (URLRequest, BoundedHTTPDataReader) throws -> URLSessionDataTask
     ) async throws -> (Data, HTTPURLResponse) {
         let method = (request.httpMethod ?? "GET").uppercased()
         let hasAuthHeader = request.value(forHTTPHeaderField: "Authorization") != nil
@@ -94,8 +156,9 @@ final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked 
         )
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let dataTask = session.dataTask(with: request)
-                reader.start(task: dataTask, continuation: continuation)
+                reader.start(continuation: continuation) {
+                    try makeTask(request, reader)
+                }
             }
         } onCancel: {
             reader.cancel()
@@ -103,22 +166,36 @@ final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked 
     }
 
     private func start(
-        task: URLSessionDataTask,
-        continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>
+        continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>,
+        makeTask: () throws -> URLSessionDataTask
     ) {
         lock.lock()
         if settled {
             lock.unlock()
-            task.cancel()
             continuation.resume(throwing: CancellationError())
             return
         }
-        self.task = task
         self.continuation = continuation
         lock.unlock()
 
-        task.delegate = self
-        task.resume()
+        let createdTask: URLSessionDataTask
+        do {
+            createdTask = try makeTask()
+        } catch {
+            finish(with: .failure(error))
+            return
+        }
+
+        lock.lock()
+        if settled {
+            lock.unlock()
+            createdTask.cancel()
+            return
+        }
+        self.task = createdTask
+        lock.unlock()
+
+        createdTask.resume()
     }
 
     private func cancel() {

@@ -109,11 +109,11 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
                 await TorManager.shared.awaitReady()
             },
             performRequest: { request in
-                let session = TorURLSession.shared.session(for: .cashu)
                 do {
                     return try await BoundedHTTPDataReader.fetchResponse(
                         request: request,
-                        using: session,
+                        using: TorURLSession.shared,
+                        context: .cashu,
                         maximumBytes: CashuMintClient.maxResponseBytes
                     )
                 } catch let error as URLError where error.code == .dataLengthExceedsMaximum {

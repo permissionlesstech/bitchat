@@ -106,13 +106,13 @@ struct BlossomMediaDependencies: Sendable {
 
     static func makeLive(torURLSession: TorURLSession) -> BlossomMediaDependencies {
         let performWithContext: PerformIsolatedRequest = { request, maxBytes, isolationContext in
-            let session = torURLSession.session(for: isolationContext)
             let isUnauthenticatedGet = (request.httpMethod ?? "GET").uppercased() == "GET"
                 && request.value(forHTTPHeaderField: "Authorization") == nil
             do {
                 let (data, http) = try await BoundedHTTPDataReader.fetchResponse(
                     request: request,
-                    using: session,
+                    using: torURLSession,
+                    context: isolationContext,
                     maximumBytes: maxBytes,
                     allowValidatedHTTPSRedirects: isUnauthenticatedGet
                 )

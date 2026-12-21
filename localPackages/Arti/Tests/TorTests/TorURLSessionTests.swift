@@ -322,6 +322,119 @@ struct TorURLSessionTests {
         }
     }
 
+    @Test func atomicDataAndWebSocketTaskCreationSurvivesConcurrentInvalidation() async throws {
+        final class CompletionTracker: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<Void, Never>?
+            private var completed = false
+
+            func waitForCompletion() async {
+                await withCheckedContinuation { cont in
+                    lock.lock()
+                    if completed {
+                        lock.unlock()
+                        cont.resume()
+                        return
+                    }
+                    continuation = cont
+                    lock.unlock()
+                }
+            }
+
+            func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+                _ = session
+                _ = task
+                _ = error
+                lock.lock()
+                guard !completed else {
+                    lock.unlock()
+                    return
+                }
+                completed = true
+                let cont = continuation
+                continuation = nil
+                lock.unlock()
+                cont?.resume()
+            }
+        }
+
+        let manager = TorURLSession(socksHost: "127.0.0.1", socksPort: 1, maxCachedGeoSessions: 2)
+        defer { manager.rebuild() }
+
+        let httpURL = try #require(URL(string: "https://127.0.0.1:1/health"))
+        let wsURL = try #require(URL(string: "wss://127.0.0.1:1/ws"))
+        var request = URLRequest(url: httpURL)
+        request.timeoutInterval = 2
+
+        let contexts: [TorURLSession.IsolationContext] = [
+            .directory,
+            .nostrDM,
+            .nostrGeo("9q8yy"),
+            .nostrGeo("u4pru"),
+            .nostrGeo("dr5ru"),
+            .push
+        ]
+
+        let invalidator = Task.detached {
+            for step in 0..<80 {
+                switch step % 5 {
+                case 0:
+                    manager.rebuild()
+                case 1:
+                    manager.rotateSession(for: .directory)
+                case 2:
+                    manager.evictSession(for: .nostrGeo("9q8yy"))
+                case 3:
+                    manager.evictGeohashSessions()
+                default:
+                    manager.setProxyMode(useTor: step.isMultiple(of: 2))
+                }
+                await Task.yield()
+            }
+        }
+
+        let completedCount = await withTaskGroup(of: Int.self, returning: Int.self) { group in
+            for i in 0..<60 {
+                let context = contexts[i % contexts.count]
+                let req = request
+                group.addTask {
+                    let tracker = CompletionTracker()
+                    let dataTask = manager.dataTask(for: context, with: req, delegate: tracker)
+                    dataTask.resume()
+                    let wsTask = manager.webSocketTask(for: context, with: wsURL)
+                    wsTask.cancel(with: .goingAway, reason: nil)
+                    dataTask.cancel()
+                    await tracker.waitForCompletion()
+                    return 1
+                }
+            }
+            var total = 0
+            for await value in group {
+                total += value
+            }
+            return total
+        }
+
+        await invalidator.value
+        #expect(completedCount == 60)
+    }
+
+    @Test func torOnlyDataTaskFailsClosedInDirectModeAndCreatesTaskUnderTor() throws {
+        let manager = TorURLSession(socksHost: "127.0.0.1", socksPort: 1)
+        defer { manager.rebuild() }
+
+        let request = URLRequest(url: try #require(URL(string: "https://127.0.0.1:1/revoke")))
+
+        manager.setProxyMode(useTor: true)
+        let torTask = manager.torOnlyDataTask(for: .push, with: request)
+        #expect(torTask != nil)
+        torTask?.cancel()
+
+        manager.setProxyMode(useTor: false)
+        let directTask = manager.torOnlyDataTask(for: .push, with: request)
+        #expect(directTask == nil)
+    }
+
     @Test @MainActor
     func slowColdBootstrapPastInitialDeadlinesRecoversLiveArtiAutomatically() async throws {
         let tempDir = FileManager.default.temporaryDirectory
