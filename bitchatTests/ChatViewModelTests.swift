@@ -765,7 +765,8 @@ struct ChatViewModelFormattingTests {
         #expect(String(fullText.characters).hasPrefix("<@Alice#a1b2> hello"))
         let senderColor = viewModel.colorForPeer(id: PeerID(str: "00000000000000b3"), isDark: true)
         #expect(
-            message.getCachedFormattedText(
+            MessageRenderCache.shared.formattedText(
+                for: message,
                 isDark: true,
                 isSelf: false,
                 variant: ChatMessageFormatter.headerCacheNamespace + "|\(senderColor.hashValue)"

@@ -39,6 +39,7 @@ struct SectionNavItem<Tab: Hashable>: Identifiable {
     /// True only for actionable unread indicators (e.g. unread DMs in Chats),
     /// never for passive presence counts like nearby BLE peers.
     var showsAlertDot: Bool = false
+    var accessibilityID: String?
 
     var id: Tab { tab }
 }
@@ -94,7 +95,7 @@ struct SectionNavMenu<Tab: Hashable>: View {
                     HStack(spacing: 5) {
                         ZStack(alignment: .topTrailing) {
                             Image(systemName: item.systemImage)
-                                .font(.system(size: 14, weight: isSelected ? .semibold : .medium))
+                                .font(.bitchatSystem(size: 14, weight: isSelected ? .semibold : .medium))
                                 .foregroundColor(isSelected ? palette.accentForeground : palette.secondary)
 
                             if item.showsAlertDot && !isSelected {
@@ -124,6 +125,7 @@ struct SectionNavMenu<Tab: Hashable>: View {
                 .accessibilityLabel(item.title)
                 .accessibilityValue(item.showsAlertDot && !isSelected ? String(localized: "content.accessibility.unread", defaultValue: "Unread", comment: "Accessibility value announcing unread activity on a navigation tab") : "")
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
+                .accessibilityIdentifier(item.accessibilityID ?? "bitchat.nav.tab.\(item.title.lowercased())")
             }
         }
         .padding(3)
@@ -156,6 +158,7 @@ struct SectionNavMenu<Tab: Hashable>: View {
                         )
                     }
                 }
+                .accessibilityIdentifier(item.accessibilityID ?? "bitchat.nav.tab.\(item.title.lowercased())")
             }
         } label: {
             HStack(spacing: 6) {
@@ -165,7 +168,7 @@ struct SectionNavMenu<Tab: Hashable>: View {
                     .lineLimit(1)
 
                 Image(systemName: "chevron.down")
-                    .font(.system(size: ChromeMetrics.rowChevronSize, weight: .semibold))
+                    .font(.bitchatSystem(size: ChromeMetrics.rowChevronSize, weight: .semibold))
                     .foregroundColor(palette.secondary)
 
                 if hasUnreadElsewhere {
@@ -182,6 +185,7 @@ struct SectionNavMenu<Tab: Hashable>: View {
         .buttonStyle(.plain)
         .accessibilityLabel(currentTitle)
         .accessibilityValue(hasUnreadElsewhere ? String(localized: "content.accessibility.unread", defaultValue: "Unread", comment: "Accessibility value announcing unread activity on another tab") : "")
+        .accessibilityIdentifier("bitchat.nav.menu")
     }
 }
 
@@ -195,7 +199,7 @@ struct StablePeerCountPill: View {
     var body: some View {
         HStack(spacing: 4) {
             Image(systemName: icon)
-                .font(.system(size: 12, weight: .semibold))
+                .font(.bitchatSystem(size: 12, weight: .semibold))
                 .frame(width: 14, alignment: .center)
             Text(count, format: .number)
                 .bitchatFont(size: 12, weight: .semibold)
@@ -324,7 +328,7 @@ struct TopBarIconButton: View {
         Button(action: action) {
             ZStack(alignment: .topTrailing) {
                 Image(systemName: systemImage)
-                    .font(.system(size: ChromeMetrics.iconSize, weight: .medium))
+                    .font(.bitchatSystem(size: ChromeMetrics.iconSize, weight: .medium))
                     .foregroundColor(color ?? palette.primary)
                     .frame(width: ChromeMetrics.iconTapSize, height: ChromeMetrics.iconTapSize)
                     .contentShape(Rectangle().inset(by: -4))

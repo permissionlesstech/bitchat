@@ -135,7 +135,7 @@ enum PrivacyModeSettings {
 
     /// Active privacy posture. Defaults to `.everyday` for instant, reliable
     /// daily messaging; users can switch to `.stealth` with one tap in Settings.
-    static func currentMode(in defaults: UserDefaults = .standard) -> PrivacyMode {
+    static func currentMode(in defaults: UserDefaults = TestEnvironment.appUserDefaults) -> PrivacyMode {
         guard let raw = defaults.string(forKey: modeKey),
               let mode = PrivacyMode(rawValue: raw) else {
             return .everyday
@@ -152,7 +152,7 @@ enum PrivacyModeSettings {
 
     /// Whether private DM and group histories are sealed to encrypted local storage.
     /// Defaults to `true` in Everyday Mode and `false` in Stealth Mode.
-    static func shouldPersistPrivateHistory(in defaults: UserDefaults = .standard) -> Bool {
+    static func shouldPersistPrivateHistory(in defaults: UserDefaults = TestEnvironment.appUserDefaults) -> Bool {
         if currentMode(in: defaults) == .stealth {
             return false
         }
@@ -171,7 +171,7 @@ enum PrivacyModeSettings {
 
     static func setPersistPrivateHistory(
         _ enabled: Bool,
-        in defaults: UserDefaults = .standard,
+        in defaults: UserDefaults = TestEnvironment.appUserDefaults,
         notificationCenter: NotificationCenter = .default
     ) {
         defaults.set(enabled, forKey: persistHistoryKey)
@@ -185,7 +185,7 @@ enum PrivacyModeSettings {
     /// Whether outbound read receipts are emitted when viewing private messages.
     /// Defaults to `true` in Everyday Mode and is always `false` in Stealth Mode
     /// so high-risk users never broadcast live reading or foreground activity.
-    static func shouldSendReadReceipts(in defaults: UserDefaults = .standard) -> Bool {
+    static func shouldSendReadReceipts(in defaults: UserDefaults = TestEnvironment.appUserDefaults) -> Bool {
         if currentMode(in: defaults) == .stealth {
             return false
         }
@@ -202,10 +202,13 @@ enum PrivacyModeSettings {
 
     static func setSendReadReceipts(
         _ enabled: Bool,
-        in defaults: UserDefaults = .standard,
+        in defaults: UserDefaults = TestEnvironment.appUserDefaults,
         notificationCenter: NotificationCenter = .default
     ) {
         defaults.set(enabled, forKey: sendReadReceiptsKey)
+        if !enabled {
+            NostrTransport.sharedAckPacer.purgeReadReceipts()
+        }
         notificationCenter.post(name: didChangeNotification, object: nil)
     }
 
@@ -214,7 +217,7 @@ enum PrivacyModeSettings {
     /// `true` in Stealth Mode or whenever private history is RAM-only
     /// (`persistPrivateHistory == false`) so iOS never writes an unencrypted
     /// screenshot of an ephemeral chat to disk.
-    static func shouldHideAppSwitcherScreen(in defaults: UserDefaults = .standard) -> Bool {
+    static func shouldHideAppSwitcherScreen(in defaults: UserDefaults = TestEnvironment.appUserDefaults) -> Bool {
         if currentMode(in: defaults) == .stealth || !shouldPersistPrivateHistory(in: defaults) {
             return true
         }
@@ -225,7 +228,7 @@ enum PrivacyModeSettings {
     /// Always `true` in Stealth Mode or whenever private chat history is
     /// RAM-only (`persistPrivateHistory == false`) so iOS does not learn typed
     /// words into the system keyboard dictionary.
-    static func shouldDisableKeyboardAutocorrection(in defaults: UserDefaults = .standard) -> Bool {
+    static func shouldDisableKeyboardAutocorrection(in defaults: UserDefaults = TestEnvironment.appUserDefaults) -> Bool {
         currentMode(in: defaults) == .stealth || !shouldPersistPrivateHistory(in: defaults)
     }
 
@@ -238,7 +241,7 @@ enum PrivacyModeSettings {
 
     static func setHideAppSwitcherScreen(
         _ enabled: Bool,
-        in defaults: UserDefaults = .standard,
+        in defaults: UserDefaults = TestEnvironment.appUserDefaults,
         notificationCenter: NotificationCenter = .default
     ) {
         defaults.set(enabled, forKey: hideAppSwitcherKey)
@@ -251,13 +254,13 @@ enum PrivacyModeSettings {
 
     /// Only Stealth handles the gesture, even when it just shows the Off notice.
     /// In Everyday Mode panic wipe remains available in Settings.
-    static func isTripleTapPanicEnabled(in defaults: UserDefaults = .standard) -> Bool {
+    static func isTripleTapPanicEnabled(in defaults: UserDefaults = TestEnvironment.appUserDefaults) -> Bool {
         currentMode(in: defaults) == .stealth
     }
 
     static func setMode(
         _ newMode: PrivacyMode,
-        in defaults: UserDefaults = .standard,
+        in defaults: UserDefaults = TestEnvironment.appUserDefaults,
         notificationCenter: NotificationCenter = .default
     ) {
         defaults.set(newMode.rawValue, forKey: modeKey)
@@ -266,6 +269,7 @@ enum PrivacyModeSettings {
             defaults.set(true, forKey: persistHistoryKey)
         case .stealth:
             defaults.set(false, forKey: persistHistoryKey)
+            NostrTransport.sharedAckPacer.purgeReadReceipts()
         }
         notificationCenter.post(
             name: didChangeNotification,
@@ -279,14 +283,22 @@ enum PrivacyModeSettings {
     @MainActor
     static func applyMode(
         _ newMode: PrivacyMode,
-        in defaults: UserDefaults = .standard,
+        in defaults: UserDefaults = TestEnvironment.appUserDefaults,
         networkActivation: NetworkActivationService? = nil,
         notificationService: NotificationService = .shared,
         systemPTT: SystemPTTChannelManager? = nil,
+        crewRadarStore: CrewRadarStore? = nil,
+        locationStateManager: LocationStateManager? = nil,
+        pushWakeupService: PushWakeupService? = nil,
+        cashuWallet: CashuWalletStore? = nil,
         onClearPersistedHistory: (() -> Void)? = nil
     ) {
         let activation = networkActivation ?? .shared
         let ptt = systemPTT ?? .shared
+        let radar = crewRadarStore ?? .shared
+        let location = locationStateManager ?? .shared
+        let push = pushWakeupService ?? .shared
+        let wallet = cashuWallet ?? .shared
         setMode(newMode, in: defaults)
         switch newMode {
         case .everyday:
@@ -298,19 +310,20 @@ enum PrivacyModeSettings {
             NotificationPrivacySettings.setHideMessagePreviews(true, in: defaults)
             notificationService.clearNearbyNotificationsForStealth()
             ptt.leaveCurrentChannel()
-            CrewRadarStore.shared.wipe()
-            LocationStateManager.shared.handleStealthModeActivated()
-            let stealthRevocation = PushWakeupService.shared.activateStealthModeSynchronously()
+            radar.wipe()
+            location.handleStealthModeActivated()
+            let stealthRevocation = push.activateStealthModeSynchronously()
             if let stealthRevocation {
-                Task { await PushWakeupService.shared.dispatchPresignedStealthUnregister(stealthRevocation) }
+                Task { await push.dispatchPresignedStealthUnregister(stealthRevocation) }
             }
             PublicChatModel.clearPersistedLastViewedMeshTimestamp(in: defaults)
+            wallet.scrubPersistedTransactionMetadataForStealth()
             onClearPersistedHistory?()
         }
     }
 
     static func reset(
-        in defaults: UserDefaults = .standard,
+        in defaults: UserDefaults = TestEnvironment.appUserDefaults,
         notificationCenter: NotificationCenter = .default
     ) {
         defaults.removeObject(forKey: modeKey)
@@ -326,7 +339,7 @@ enum PrivacyModeSettings {
     /// disarms triple-tap wipe) and keeping the v2 migration marker set so
     /// relaunch does not misclassify the wiped container.
     static func resetForPanic(
-        in defaults: UserDefaults = .standard,
+        in defaults: UserDefaults = TestEnvironment.appUserDefaults,
         notificationCenter: NotificationCenter = .default
     ) {
         let wasStealth = currentMode(in: defaults) == .stealth
