@@ -368,7 +368,7 @@ struct ImagePreviewView: View {
                     } else if loadFailed {
                         VStack(spacing: 10) {
                             Image(systemName: "photo")
-                                .font(.system(size: 32, weight: .semibold))
+                                .font(.bitchatSystem(size: 32, weight: .semibold))
                                 .foregroundColor(.white.opacity(0.7))
                             Text(
                                 String(
@@ -548,7 +548,7 @@ struct ImagePreviewView: View {
 
                 Button(action: { dismiss() }) {
                     Image(systemName: "xmark")
-                        .font(.system(size: 14, weight: .bold))
+                        .font(.bitchatSystem(size: 14, weight: .bold))
                         .foregroundColor(.white)
                         .frame(width: 36, height: 36)
                         .background(.ultraThinMaterial, in: Circle())
@@ -575,7 +575,7 @@ struct ImagePreviewView: View {
                         stepZoom(by: -0.5, containerSize: containerSize)
                     } label: {
                         Image(systemName: "minus.magnifyingglass")
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.bitchatSystem(size: 14, weight: .semibold))
                             .foregroundColor(.white)
                             .frame(width: 32, height: 32)
                     }
@@ -589,7 +589,7 @@ struct ImagePreviewView: View {
                         stepZoom(by: 0.5, containerSize: containerSize)
                     } label: {
                         Image(systemName: "plus.magnifyingglass")
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.bitchatSystem(size: 14, weight: .semibold))
                             .foregroundColor(.white)
                             .frame(width: 32, height: 32)
                     }

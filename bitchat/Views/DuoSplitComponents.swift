@@ -29,7 +29,7 @@ struct SplitEmptyDetailView: View {
             Spacer()
 
             Image(systemName: "bubble.left.and.bubble.right")
-                .font(.system(size: 38, weight: .light))
+                .font(.bitchatSystem(size: 38, weight: .light))
                 .foregroundColor(palette.secondary.opacity(0.6))
 
             Text(
@@ -186,7 +186,7 @@ struct DuoVerticalRail<Tab: Hashable>: View {
                     if let count = item.countLabel {
                         VStack(spacing: 1) {
                             Image(systemName: item.systemImage)
-                                .font(.system(size: 13, weight: .semibold))
+                                .font(.bitchatSystem(size: 13, weight: .semibold))
                             Text(count, format: .number)
                                 .bitchatFont(size: 10, weight: .bold)
                                 .monospacedDigit()
@@ -204,7 +204,7 @@ struct DuoVerticalRail<Tab: Hashable>: View {
                         }
                     } else {
                         Image(systemName: item.systemImage)
-                            .font(.system(size: 17, weight: item.isSelected ? .semibold : .medium))
+                            .font(.bitchatSystem(size: 17, weight: item.isSelected ? .semibold : .medium))
                             .foregroundColor(foreground)
                             .frame(width: buttonSize, height: buttonSize)
                             .background(
@@ -243,7 +243,7 @@ struct DuoVerticalRail<Tab: Hashable>: View {
                 } label: {
                     ZStack(alignment: .topTrailing) {
                         Image(systemName: item.systemImage)
-                            .font(.system(size: 17, weight: isSelected ? .semibold : .medium))
+                            .font(.bitchatSystem(size: 17, weight: isSelected ? .semibold : .medium))
                             .foregroundColor(isSelected ? palette.accentForeground : palette.secondary)
                             .frame(width: buttonSize, height: buttonSize)
                             .background(
@@ -394,7 +394,7 @@ struct PlaceFeedTrailingPane: View {
             AppTopBar {
                 HStack(spacing: 6) {
                     Image(systemName: "rectangle.stack.fill")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.bitchatSystem(size: 13, weight: .semibold))
                         .foregroundColor(palette.locationAccent)
                     Text(String(localized: "place_feed.mode.feed", defaultValue: "Feed", comment: "Title for the Place Feed pane in Town Square split mode"))
                         .bitchatFont(size: 17, weight: .bold)
@@ -427,7 +427,7 @@ struct PlaceFeedTrailingPane: View {
                     Button(action: onOpenPeople) {
                         HStack(spacing: 4) {
                             Image(systemName: "person.2.fill")
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(.bitchatSystem(size: 12, weight: .semibold))
                             Text(peerCount, format: .number)
                                 .bitchatFont(size: 12, weight: .semibold)
                         }

@@ -874,7 +874,7 @@ struct VerificationSheetView: View {
                         .bitchatFont(size: 11)
                         .foregroundColor(palette.secondary)
                     Text(verbatim: sasCode)
-                        .font(.system(size: 26, weight: .bold, design: .monospaced))
+                        .font(.bitchatSystem(size: 26, weight: .bold, design: .monospaced))
                         .foregroundColor(palette.primary)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 4)

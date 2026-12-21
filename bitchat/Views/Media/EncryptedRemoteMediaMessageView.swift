@@ -328,7 +328,7 @@ struct EncryptedRemoteMediaMessageView: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: currentLoadError == nil ? "arrow.down.circle.fill" : "arrow.clockwise.circle.fill")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.bitchatSystem(size: 16, weight: .semibold))
                         .foregroundColor(palette.accent)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(

@@ -291,6 +291,7 @@ struct AppInfoView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .frame(minWidth: 156, maxWidth: 220)
+            .accessibilityIdentifier("bitchat.settings.pane_picker")
         }
         .stealthTripleTapPanicWipe {
             onTripleTapPanic?()
@@ -510,6 +511,7 @@ struct AppInfoView: View {
         .padding(.horizontal, 16)
         .padding(.top, 12)
         .padding(.bottom, 4)
+        .accessibilityIdentifier("bitchat.settings.pane_picker")
     }
 
     @ViewBuilder
@@ -535,7 +537,7 @@ struct AppInfoView: View {
                     settingsCard {
                         HStack(spacing: 8) {
                             Image(systemName: "person.circle.fill")
-                                .font(.system(size: 20))
+                                .font(.bitchatSystem(size: 20))
                                 .foregroundColor(palette.accent)
                             Text(verbatim: "@")
                                 .bitchatFont(size: 15, weight: .semibold)
@@ -552,6 +554,7 @@ struct AppInfoView: View {
                                 .textInputAutocapitalization(.never)
                                 #endif
                                 .onSubmit { onCommitNickname?() }
+                                .accessibilityIdentifier("bitchat.settings.nickname_input")
                         }
                         Text(String(localized: "app_info.settings.profile.subtitle", defaultValue: "Your display name in chats, nearby mesh, and invite links.", comment: "Caption under nickname field in settings"))
                             .bitchatFont(size: 11)
@@ -588,6 +591,7 @@ struct AppInfoView: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
+                    .accessibilityIdentifier("bitchat.settings.privacy_mode")
 
                     Text(
                         privacyMode == .everyday
@@ -618,6 +622,7 @@ struct AppInfoView: View {
                         )
                     )
                     .disabled(privacyMode == .stealth)
+                    .accessibilityIdentifier("bitchat.settings.save_history")
 
                     Divider().opacity(0.35)
 
@@ -633,6 +638,7 @@ struct AppInfoView: View {
                         )
                     )
                     .disabled(privacyMode == .stealth)
+                    .accessibilityIdentifier("bitchat.settings.read_receipts")
 
                     Divider().opacity(0.35)
 
@@ -650,6 +656,7 @@ struct AppInfoView: View {
                         )
                     )
                     .disabled(previewsForcedOn)
+                    .accessibilityIdentifier("bitchat.settings.hide_previews")
                     if privacyMode != .stealth && !persistPrivateHistory {
                         Text(verbatim: Strings.Settings.ramOnlyAlwaysOnNote)
                             .bitchatFont(size: 11)
@@ -672,6 +679,7 @@ struct AppInfoView: View {
                         )
                     )
                     .disabled(forcedOn)
+                    .accessibilityIdentifier("bitchat.settings.hide_app_switcher")
                     if privacyMode != .stealth && !persistPrivateHistory {
                         Text(verbatim: Strings.Settings.ramOnlyAlwaysOnNote)
                             .bitchatFont(size: 11)
@@ -687,6 +695,7 @@ struct AppInfoView: View {
                         isOn: torToggleBinding
                     )
                     .disabled(privacyMode == .stealth)
+                    .accessibilityIdentifier("bitchat.settings.tor")
                     .alert(
                         Strings.Settings.torDisableConfirmTitle,
                         isPresented: $showDisableTorConfirmation
@@ -734,6 +743,7 @@ struct AppInfoView: View {
                         )
                     )
                     .disabled(privacyMode == .stealth)
+                    .accessibilityIdentifier("bitchat.settings.push_notifications")
 
                     if privacyMode == .stealth {
                         Text(verbatim: Strings.Settings.stealthAutomaticallyOffNote)
@@ -751,40 +761,43 @@ struct AppInfoView: View {
                 SectionHeader(verbatim: String(localized: "app_info.settings.essentials.title", defaultValue: "SYNC, WALLET & STYLE", comment: "Section header for device sync, pocket wallet, appearance, and language"))
 
                 settingsCard {
-                    Button {
-                        showIdentitySyncSheet = true
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "laptopcomputer.and.iphone")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundColor(palette.accent)
-                                .frame(width: 24)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(String(localized: "identity.sync.title", defaultValue: "Backup & Linked Devices", comment: "Title of the Identity Backup and Mac/iPhone Linking sheet"))
-                                    .bitchatFont(size: 13, weight: .semibold)
-                                    .foregroundColor(textColor)
-                                Text(String(localized: "identity.sync.subtitle", defaultValue: "Back up your keys or link your Mac and iPhone.", comment: "Subtitle of the Identity Backup and Linking sheet"))
-                                    .bitchatFont(size: 11)
+                    if privateConversationModel != nil {
+                        Button {
+                            showIdentitySyncSheet = true
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "laptopcomputer.and.iphone")
+                                    .font(.bitchatSystem(size: 16, weight: .semibold))
+                                    .foregroundColor(palette.accent)
+                                    .frame(width: 24)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(String(localized: "identity.sync.title", defaultValue: "Backup & Linked Devices", comment: "Title of the Identity Backup and Mac/iPhone Linking sheet"))
+                                        .bitchatFont(size: 13, weight: .semibold)
+                                        .foregroundColor(textColor)
+                                    Text(String(localized: "identity.sync.subtitle", defaultValue: "Back up your keys or link your Mac and iPhone.", comment: "Subtitle of the Identity Backup and Linking sheet"))
+                                        .bitchatFont(size: 11)
+                                        .foregroundColor(secondaryTextColor)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.bitchatSystem(size: 11, weight: .semibold))
+                                    .flipsForRightToLeftLayoutDirection(true)
                                     .foregroundColor(secondaryTextColor)
                             }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 11, weight: .semibold))
-                                .flipsForRightToLeftLayoutDirection(true)
-                                .foregroundColor(secondaryTextColor)
+                            .contentShape(Rectangle())
                         }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("bitchat.settings.identity_sync")
 
-                    Divider().opacity(0.35)
+                        Divider().opacity(0.35)
+                    }
 
                     Button {
                         showCashuWalletSheet = true
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "bolt.circle.fill")
-                                .font(.system(size: 17, weight: .semibold))
+                                .font(.bitchatSystem(size: 17, weight: .semibold))
                                 .foregroundColor(.orange)
                                 .frame(width: 24)
                             VStack(alignment: .leading, spacing: 2) {
@@ -797,13 +810,14 @@ struct AppInfoView: View {
                             }
                             Spacer()
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.bitchatSystem(size: 11, weight: .semibold))
                                 .flipsForRightToLeftLayoutDirection(true)
                                 .foregroundColor(secondaryTextColor)
                         }
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityIdentifier("bitchat.settings.cashu_wallet")
 
                     Divider().opacity(0.35)
 
@@ -812,7 +826,7 @@ struct AppInfoView: View {
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "antenna.radiowaves.left.and.right")
-                                .font(.system(size: 16, weight: .semibold))
+                                .font(.bitchatSystem(size: 16, weight: .semibold))
                                 .foregroundColor(.cyan)
                                 .frame(width: 24)
                             VStack(alignment: .leading, spacing: 2) {
@@ -829,19 +843,20 @@ struct AppInfoView: View {
                             }
                             Spacer()
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.bitchatSystem(size: 11, weight: .semibold))
                                 .flipsForRightToLeftLayoutDirection(true)
                                 .foregroundColor(secondaryTextColor)
                         }
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityIdentifier("bitchat.settings.tri_band_radio")
 
                     Divider().opacity(0.35)
 
                     HStack(spacing: 10) {
                         Image(systemName: "paintbrush.fill")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.bitchatSystem(size: 15, weight: .semibold))
                             .foregroundColor(palette.accentBlue)
                             .frame(width: 24)
                         Text(Strings.appearanceTitle)
@@ -865,6 +880,7 @@ struct AppInfoView: View {
                             }
                             .buttonStyle(.plain)
                             .accessibilityAddTraits(selectedTheme == theme ? .isSelected : [])
+                            .accessibilityIdentifier("bitchat.settings.theme.\(theme.rawValue)")
                         }
                     }
 
@@ -890,7 +906,7 @@ struct AppInfoView: View {
                     } label: {
                         HStack(spacing: 10) {
                             Image(systemName: "globe")
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.bitchatSystem(size: 15, weight: .semibold))
                                 .foregroundColor(.purple)
                                 .frame(width: 24)
                             Text(Strings.Settings.languagePickerLabel)
@@ -901,7 +917,7 @@ struct AppInfoView: View {
                                 .bitchatFont(size: 12)
                                 .foregroundColor(palette.accent)
                             Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 10))
+                                .font(.bitchatSystem(size: 10))
                                 .foregroundColor(secondaryTextColor)
                         }
                         .contentShape(Rectangle())
@@ -909,6 +925,7 @@ struct AppInfoView: View {
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .buttonStyle(.plain)
+                    .accessibilityIdentifier("bitchat.settings.language")
 
                     if showLanguageRestartNote {
                         Text(Strings.Settings.languageRestartNote)
@@ -925,20 +942,22 @@ struct AppInfoView: View {
                 TriBandRadioSheetView()
             }
             .sheet(isPresented: $showIdentitySyncSheet) {
-                IdentitySyncSheetView(
-                    currentNickname: nicknameBinding?.wrappedValue ?? "",
-                    groupStore: privateConversationModel?.groupStore ?? GroupStore(keychain: KeychainManager.makeDefault(), persistsToDisk: false),
-                    onNicknameRestored: { newNick in
-                        nicknameBinding?.wrappedValue = newNick
-                        onCommitNickname?()
-                    },
-                    onIdentityReloaded: { previousNostrIdentity, didReplaceIdentity in
-                        privateConversationModel?.reloadIdentityAfterRestore(
-                            previousNostrIdentity: previousNostrIdentity,
-                            didReplaceIdentity: didReplaceIdentity
-                        )
-                    }
-                )
+                if let privateConversationModel {
+                    IdentitySyncSheetView(
+                        currentNickname: nicknameBinding?.wrappedValue ?? "",
+                        groupStore: privateConversationModel.groupStore,
+                        onNicknameRestored: { newNick in
+                            nicknameBinding?.wrappedValue = newNick
+                            onCommitNickname?()
+                        },
+                        onIdentityReloaded: { previousNostrIdentity, didReplaceIdentity in
+                            privateConversationModel.reloadIdentityAfterRestore(
+                                previousNostrIdentity: previousNostrIdentity,
+                                didReplaceIdentity: didReplaceIdentity
+                            )
+                        }
+                    )
+                }
             }
 
             // 5. Voice & Walkie-Talkie
@@ -954,6 +973,7 @@ struct AppInfoView: View {
                             set: { pttPreferences.setLiveVoiceEnabled($0) }
                         )
                     )
+                    .accessibilityIdentifier("bitchat.settings.voice.live")
 
                     Divider().opacity(0.35)
 
@@ -966,6 +986,7 @@ struct AppInfoView: View {
                         )
                     )
                     .disabled(privacyMode == .stealth)
+                    .accessibilityIdentifier("bitchat.settings.voice.public_autoplay")
 
                     Divider().opacity(0.35)
 
@@ -977,6 +998,7 @@ struct AppInfoView: View {
                             set: { pttPreferences.setToneCuesEnabled($0) }
                         )
                     )
+                    .accessibilityIdentifier("bitchat.settings.voice.cues")
                 }
             }
 
@@ -990,7 +1012,7 @@ struct AppInfoView: View {
                     } label: {
                         HStack(spacing: 10) {
                             Image(systemName: "slider.horizontal.3")
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.bitchatSystem(size: 15, weight: .semibold))
                                 .foregroundColor(palette.secondary)
                                 .frame(width: 24)
                             VStack(alignment: .leading, spacing: 2) {
@@ -1003,7 +1025,7 @@ struct AppInfoView: View {
                             }
                             Spacer()
                             Image(systemName: showAdvancedNetwork ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.bitchatSystem(size: 11, weight: .semibold))
                                 .foregroundColor(secondaryTextColor)
                         }
                         .contentShape(Rectangle())
@@ -1014,6 +1036,7 @@ struct AppInfoView: View {
                             ? String(localized: "common.expanded", defaultValue: "Expanded", comment: "Accessibility state for an expanded disclosure section")
                             : String(localized: "common.collapsed", defaultValue: "Collapsed", comment: "Accessibility state for a collapsed disclosure section")
                     )
+                    .accessibilityIdentifier("bitchat.settings.advanced_toggle")
                 }
 
                 if showAdvancedNetwork {
@@ -1024,6 +1047,7 @@ struct AppInfoView: View {
                             isOn: bridgeToggleBinding
                         )
                         .disabled(privacyMode == .stealth)
+                        .accessibilityIdentifier("bitchat.settings.bridge")
                         if privacyMode == .stealth {
                             Text(verbatim: Strings.Settings.stealthAutomaticallyOffNote)
                                 .bitchatFont(size: 11)
@@ -1121,7 +1145,7 @@ struct AppInfoView: View {
                             } label: {
                                 HStack(spacing: 10) {
                                     Image(systemName: "point.3.connected.trianglepath.dotted")
-                                        .font(.system(size: 15, weight: .semibold))
+                                        .font(.bitchatSystem(size: 15, weight: .semibold))
                                         .foregroundColor(palette.accentBlue)
                                         .frame(width: 24)
                                     VStack(alignment: .leading, spacing: 2) {
@@ -1134,13 +1158,14 @@ struct AppInfoView: View {
                                     }
                                     Spacer()
                                     Image(systemName: "chevron.right")
-                                        .font(.system(size: 11, weight: .semibold))
+                                        .font(.bitchatSystem(size: 11, weight: .semibold))
                                         .flipsForRightToLeftLayoutDirection(true)
                                         .foregroundColor(secondaryTextColor)
                                 }
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityIdentifier("bitchat.settings.topology")
                         }
                     }
                 }
@@ -1162,6 +1187,7 @@ struct AppInfoView: View {
                             }
                         )
                     )
+                    .accessibilityIdentifier("bitchat.settings.spam_filter")
                 }
             }
 
@@ -1264,6 +1290,7 @@ struct AppInfoView: View {
                             .cornerRadius(6)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityIdentifier("bitchat.settings.panic_wipe")
                     .alert(
                         Strings.Settings.panicConfirmTitle,
                         isPresented: $showPanicConfirmation

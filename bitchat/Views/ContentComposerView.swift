@@ -178,6 +178,7 @@ struct ContentComposerView: View {
                 .onChange(of: draftModel.messageText) { _, newValue in
                     draftModel.scheduleAutocompleteUpdate(for: newValue, in: autocompleteModel)
                 }
+                .accessibilityIdentifier("bitchat.composer.input")
 
                 HStack(alignment: .center, spacing: 4) {
                     if showsNearbyOnlyToggle {
@@ -358,6 +359,7 @@ private extension ContentComposerView {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(bridgeService.nearbyOnly ? Strings.nearbyOnlyOnA11y : Strings.nearbyOnlyOffA11y)
+        .accessibilityIdentifier("bitchat.composer.nearby_only")
         .help(bridgeService.nearbyOnly ? Strings.nearbyOnlyOnHelp : Strings.nearbyOnlyOffHelp)
     }
 
@@ -417,13 +419,14 @@ private extension ContentComposerView {
                 draftModel.clearReplyTarget()
             } label: {
                 Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 16))
+                    .font(.bitchatSystem(size: 16))
                     .foregroundColor(palette.secondary)
                     .frame(width: 28, height: 28)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(String(localized: "composer.reply.cancel", defaultValue: "Cancel reply", comment: "Button to cancel replying to a message"))
+            .accessibilityIdentifier("bitchat.composer.reply_cancel")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -478,7 +481,7 @@ private extension ContentComposerView {
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: pttPreferences.isAutoListenMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.bitchatSystem(size: 11, weight: .semibold))
                     Text(
                         pttPreferences.isAutoListenMuted
                         ? String(localized: "walkie.action.muted", defaultValue: "Muted", comment: "Label when live voice speaker autoplay is muted")
@@ -514,7 +517,7 @@ private extension ContentComposerView {
     func briefVoiceHintPill(_ message: String) -> some View {
         HStack(spacing: 6) {
             Image(systemName: isLiveVoiceReadyNow ? "dot.radiowaves.left.and.right" : "mic.fill")
-                .font(.system(size: 11, weight: .semibold))
+                .font(.bitchatSystem(size: 11, weight: .semibold))
                 .foregroundColor(composerAccentColor)
             Text(verbatim: message)
                 .bitchatFont(size: 12, weight: .medium)
@@ -597,6 +600,7 @@ private extension ContentComposerView {
                         .foregroundColor(tint)
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("bitchat.composer.recording_cancel")
             }
         }
         .padding(10)
@@ -630,6 +634,7 @@ private extension ContentComposerView {
             .accessibilityLabel(Strings.attachPhoto)
             .accessibilityHint(Strings.attachPhotoHint)
             .accessibilityAddTraits(.isButton)
+            .accessibilityIdentifier("bitchat.composer.attach")
             // The long-press → camera path is unreachable for VoiceOver users;
             // mirror it as a named action.
             .accessibilityAction(named: Text(String(localized: "content.accessibility.take_photo", comment: "Accessibility action name for taking a photo with the camera"))) {
@@ -648,6 +653,7 @@ private extension ContentComposerView {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(Strings.choosePhoto)
+        .accessibilityIdentifier("bitchat.composer.attach")
         #endif
     }
 
@@ -798,6 +804,7 @@ private extension ContentComposerView {
         )
         .accessibilityHint(Strings.recordVoiceHint)
         .accessibilityAddTraits(.isButton)
+        .accessibilityIdentifier("bitchat.composer.voice_hold")
         // Press-and-hold drag gestures can't be activated by VoiceOver;
         // give it a start/stop toggle as the default action.
         .accessibilityAction {
@@ -828,6 +835,7 @@ private extension ContentComposerView {
         .disabled(!enabled)
         .accessibilityLabel(Strings.sendMessage)
         .accessibilityHint(enabled ? Strings.sendHintReady : Strings.sendHintEmpty)
+        .accessibilityIdentifier("bitchat.composer.send")
     }
 }
 
