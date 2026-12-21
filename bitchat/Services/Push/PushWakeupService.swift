@@ -214,24 +214,25 @@ final class PushWakeupService: ObservableObject {
                 PrivacyModeSettings.mode == .stealth
             },
             performRequest: { request in
-                let session = TorURLSession.shared.session(for: .push)
-                return try await BoundedHTTPDataReader.fetchResponse(
+                try await BoundedHTTPDataReader.fetchResponse(
                     request: request,
-                    using: session,
+                    using: TorURLSession.shared,
+                    context: .push,
                     maximumBytes: PushWakeupService.maxResponseBytes
                 )
             },
             performPanicRevocationRequest: { request, torEnabled in
                 // Strictly fail-closed over Tor; never spawn a clearnet URLSession
                 // after panic wipe to transmit the wiped pubkey or APNs device token.
-                guard torEnabled, TorURLSession.shared.isUsingTorProxy else {
+                guard torEnabled else {
                     throw URLError(.networkConnectionLost)
                 }
-                let session = TorURLSession.shared.session(for: .push)
                 return try await BoundedHTTPDataReader.fetchResponse(
                     request: request,
-                    using: session,
-                    maximumBytes: PushWakeupService.maxResponseBytes
+                    using: TorURLSession.shared,
+                    context: .push,
+                    maximumBytes: PushWakeupService.maxResponseBytes,
+                    requireTorProxy: true
                 )
             },
             currentNostrIdentity: {
@@ -252,6 +253,26 @@ final class PushWakeupService: ObservableObject {
             },
             now: { Date() }
         )
+
+        #if DEBUG
+        /// Deterministic offline dependencies for `--ui-testing` launches so
+        /// Stealth mode activation and push settings never touch live Keychain,
+        /// `.standard`, App Group extension containers, APNs registration, or Tor.
+        static let uiTesting = Dependencies(
+            isNetworkActivationAllowed: { false },
+            isTorEnabled: { NetworkActivationService.persistedTorPreference() },
+            awaitTorReady: { false },
+            isStealthMode: { PrivacyModeSettings.mode == .stealth },
+            performRequest: { _ in throw URLError(.cancelled) },
+            currentNostrIdentity: { nil },
+            requestSystemPushRegistration: {},
+            unregisterSystemPushRegistration: {},
+            favorites: { [:] },
+            blockedNostrPubkeys: { [] },
+            syncExtensionBridge: { _ in },
+            now: { Date() }
+        )
+        #endif
     }
 
     @Published private(set) var state: PushWakeupRegistrationState = .disabled
