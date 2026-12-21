@@ -131,6 +131,19 @@ struct CourierSealVectorTests {
         #expect(sealed.hexEncodedString() == variant.sealed)
     }
 
+    // MARK: The published seals open
+
+    /// Opens the published bytes themselves, without `LocalPrekeyStore`, so
+    /// the prekey seal is opened as well as reproduced.
+    @Test(arguments: ["staticKey", "prekey"])
+    func publishedSealOpensWithThePublishedKeyAndPrologue(variantName: String) throws {
+        let seal = try Self.loadSeal()
+        let variant = seal.variant(variantName)
+        let opened = try Self.openAsPublished(try Self.bytes(variant.sealed), variant)
+        #expect(opened.payload == (try Self.bytes(seal.payload)))
+        #expect(opened.sender == (try Self.bytes(seal.senderStaticPublic)))
+    }
+
     // MARK: The app's own seal and open agree with the file
 
     @Test func appOpensThePublishedStaticKeySeal() throws {
