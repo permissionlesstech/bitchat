@@ -369,36 +369,12 @@ struct TorURLSessionTests {
     @Test func atomicDataAndWebSocketTaskCreationSurvivesConcurrentInvalidation() async throws {
         final class CompletionTracker: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             private let lock = NSLock()
-            private var continuation: CheckedContinuation<Void, Never>?
             private var completed = false
 
-            func waitForCompletion() async {
-                await withCheckedContinuation { cont in
-                    lock.lock()
-                    if completed {
-                        lock.unlock()
-                        cont.resume()
-                        return
-                    }
-                    continuation = cont
-                    lock.unlock()
-                }
-            }
+            var isComplete: Bool { lock.withLock { completed } }
 
             func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-                _ = session
-                _ = task
-                _ = error
-                lock.lock()
-                guard !completed else {
-                    lock.unlock()
-                    return
-                }
-                completed = true
-                let cont = continuation
-                continuation = nil
-                lock.unlock()
-                cont?.resume()
+                lock.withLock { completed = true }
             }
         }
 
@@ -437,30 +413,27 @@ struct TorURLSessionTests {
             }
         }
 
-        let completedCount = await withTaskGroup(of: Int.self, returning: Int.self) { group in
-            for i in 0..<60 {
+        let trackers = (0..<60).map { _ in CompletionTracker() }
+        await withTaskGroup(of: Void.self) { group in
+            for (i, tracker) in trackers.enumerated() {
                 let context = contexts[i % contexts.count]
-                let req = request
-                group.addTask {
-                    let tracker = CompletionTracker()
-                    let dataTask = manager.dataTask(for: context, with: req, delegate: tracker)
+                group.addTask { [request] in
+                    let dataTask = manager.dataTask(for: context, with: request, delegate: tracker)
                     dataTask.resume()
                     let wsTask = manager.webSocketTask(for: context, with: wsURL)
                     wsTask.cancel(with: .goingAway, reason: nil)
                     dataTask.cancel()
-                    await tracker.waitForCompletion()
-                    return 1
                 }
             }
-            var total = 0
-            for await value in group {
-                total += value
-            }
-            return total
         }
-
         await invalidator.value
-        #expect(completedCount == 60)
+
+        // A missing delegate callback must fail the test without holding a group child open.
+        let completed = await waitUntilHeaderProbe(timeout: 30) {
+            trackers.allSatisfy { $0.isComplete }
+        }
+        let missing = trackers.indices.filter { !trackers[$0].isComplete }
+        #expect(completed, "Missing didCompleteWithError for request indices: \(missing)")
     }
 
     @Test func torOnlyDataTaskFailsClosedInDirectModeAndCreatesTaskUnderTor() throws {
