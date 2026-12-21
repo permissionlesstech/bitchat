@@ -1253,6 +1253,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         peerIdentityStore: PeerIdentityStore? = nil,
         locationPresenceStore: LocationPresenceStore? = nil,
         locationManager: LocationChannelManager = .shared,
+        favoritesService: FavoritesPersistenceService = .shared,
         userDefaults: UserDefaults = .standard,
         readReceiptsDefaults: UserDefaults? = nil,
         outboxStore: MessageOutboxStore? = nil,
@@ -1276,6 +1277,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             idBridge: idBridge,
             identityManager: identityManager,
             meshService: transport,
+            favoritesService: favoritesService,
             outboxStore: outboxStore,
             nostrTransport: nostrTransport
         )
