@@ -317,7 +317,7 @@ struct SQLiteRegistrationStoreTests {
         #expect(reloaded.sqliteTombstoneVerifiedForTesting(pairKey: tombKey) == true)
     }
 
-    @Test("Automatic one-time migration imports legacy registrations.json + .wal into SQLite and removes legacy files")
+    @Test("Startup imports legacy registrations.json + .wal into SQLite and removes legacy files")
     func legacyJSONAndWALMigrateOnceIntoSQLiteAndCleanUpPlaintextFiles() throws {
         let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
         let tempDir = FileManager.default.temporaryDirectory
@@ -382,7 +382,7 @@ struct SQLiteRegistrationStoreTests {
         """
         try Data(walContent.utf8).write(to: legacyWALURL)
 
-        // Startup runs one-time ACID migration into SQLite and removes legacy files.
+        // Startup imports the legacy files into SQLite and removes them.
         let migrated = RegistrationStore(persistenceURL: legacyJSONURL, now: { baseDate.addingTimeInterval(10) })
         #expect(FileManager.default.fileExists(atPath: dbURL.path))
         #expect(!FileManager.default.fileExists(atPath: legacyJSONURL.path))
@@ -412,18 +412,122 @@ struct SQLiteRegistrationStoreTests {
         #expect(dbBytes.range(of: Data(tokVerifiedTomb.utf8)) == nil)
         #expect(dbBytes.range(of: Data(nonHexPubkey.utf8)) == nil)
 
-        // Confirm migration is strictly ONE-TIME: dropping a decoy legacy JSON later must NOT re-import.
-        let decoyPubkey = String(repeating: "99", count: 32)
-        let decoySnap = RegistrationSnapshot(
-            devicesByPubkey: [decoyPubkey: [Self.makeDevice(token: String(repeating: "88", count: 32), updatedAt: baseDate.addingTimeInterval(20))]]
-        )
-        try JSONEncoder().encode(decoySnap).write(to: legacyJSONURL)
-
+        // The next start reads the same state back from SQLite.
         let restarted = RegistrationStore(persistenceURL: legacyJSONURL, now: { baseDate.addingTimeInterval(25) })
         #expect(restarted.pubkeyCount == 2)
-        #expect(restarted.devices(forPubkeyHex: decoyPubkey).isEmpty)
         #expect(restarted.hasDelivered(eventID: legacyEventID, deviceToken: tokBase, now: baseDate.addingTimeInterval(25)))
         #expect(restarted.hasSeenEvent(walEventID, now: baseDate.addingTimeInterval(25)))
+    }
+
+    @Test("Legacy files written during a rollback merge into SQLite, and the newest change wins")
+    func legacyFilesFromRollbackMergeByLastWrite() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-sqlite-rollback-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let persistURL = tempDir.appendingPathComponent("registrations.json")
+        let dbURL = RegistrationStore.databaseURL(for: persistURL)
+        let legacyWALURL = tempDir.appendingPathComponent("registrations.json.wal")
+
+        let kept = (pubkey: String(repeating: "a1", count: 32), token: String(repeating: "11", count: 32))
+        let removedInRollback = (pubkey: String(repeating: "b2", count: 32), token: String(repeating: "22", count: 32))
+        let removedInWAL = (pubkey: String(repeating: "c3", count: 32), token: String(repeating: "33", count: 32))
+        let removedInSQLite = (pubkey: String(repeating: "d4", count: 32), token: String(repeating: "44", count: 32))
+        let addedInRollback = (pubkey: String(repeating: "e5", count: 32), token: String(repeating: "55", count: 32))
+        let tombstoneKey = { (pair: (pubkey: String, token: String)) in
+            RegistrationStore.tombstoneKey(pubkeyHex: pair.pubkey, token: pair.token)
+        }
+
+        // This volume started on SQLite, so no import marker exists.
+        let original = RegistrationStore(persistenceURL: persistURL, now: { baseDate })
+        for pair in [kept, removedInRollback, removedInWAL, removedInSQLite] {
+            #expect(original.register(pubkeyHex: pair.pubkey, device: Self.makeDevice(token: pair.token, updatedAt: baseDate), now: baseDate))
+        }
+        let sqliteUnregister = baseDate.addingTimeInterval(5)
+        #expect(original.unregister(pubkeyHex: removedInSQLite.pubkey, token: removedInSQLite.token, now: sqliteUnregister))
+        original.flush()
+
+        // The rollback build knows only its own files: one new device, two unregisters, and an
+        // old copy of a device that SQLite removed later.
+        let rollback = baseDate.addingTimeInterval(10)
+        try JSONEncoder().encode(RegistrationSnapshot(
+            devicesByPubkey: [
+                addedInRollback.pubkey: [Self.makeDevice(token: addedInRollback.token, updatedAt: rollback)],
+                removedInSQLite.pubkey: [Self.makeDevice(token: removedInSQLite.token, updatedAt: baseDate)]
+            ],
+            tombstones: [tombstoneKey(removedInRollback): rollback]
+        )).write(to: persistURL)
+        let walLine = """
+        {"tombstone":{"pairKey":"\(tombstoneKey(removedInWAL))","deletedAt":\(rollback.timeIntervalSinceReferenceDate)}}
+
+        """
+        try Data(walLine.utf8).write(to: legacyWALURL)
+
+        let restart = baseDate.addingTimeInterval(20)
+        for _ in 0..<2 {
+            // The second pass reads SQLite only and proves that the merge was committed.
+            let upgraded = RegistrationStore(persistenceURL: persistURL, now: { restart })
+            #expect(upgraded.devices(forPubkeyHex: kept.pubkey, now: restart).count == 1)
+            #expect(upgraded.devices(forPubkeyHex: addedInRollback.pubkey, now: restart).count == 1)
+            #expect(upgraded.devices(forPubkeyHex: removedInRollback.pubkey, now: restart).isEmpty)
+            #expect(upgraded.devices(forPubkeyHex: removedInWAL.pubkey, now: restart).isEmpty)
+            #expect(upgraded.devices(forPubkeyHex: removedInSQLite.pubkey, now: restart).isEmpty)
+            #expect(upgraded.snapshot(now: restart).tombstones[tombstoneKey(removedInSQLite)] == sqliteUnregister)
+            #expect(!FileManager.default.fileExists(atPath: persistURL.path))
+            #expect(!FileManager.default.fileExists(atPath: legacyWALURL.path))
+        }
+        let bytes = try Self.combinedDiskBytes(for: dbURL)
+        #expect(bytes.range(of: Data(removedInRollback.token.utf8)) == nil)
+    }
+
+    @Test("Legacy files that cannot be read stay on disk and are imported by a later start")
+    func unreadableLegacyFilesAreKeptForTheNextStart() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-sqlite-unreadable-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let persistURL = tempDir.appendingPathComponent("registrations.json")
+        let dbURL = RegistrationStore.databaseURL(for: persistURL)
+        let legacyWALURL = tempDir.appendingPathComponent("registrations.json.wal")
+        let fm = FileManager.default
+        let fromJSON = (pubkey: String(repeating: "a1", count: 32), token: String(repeating: "11", count: 32))
+        let fromWAL = (pubkey: String(repeating: "b2", count: 32), token: String(repeating: "22", count: 32))
+        let json = try JSONEncoder().encode(RegistrationSnapshot(
+            devicesByPubkey: [fromJSON.pubkey: [Self.makeDevice(token: fromJSON.token, updatedAt: baseDate)]]
+        ))
+        let walDevice = try #require(String(
+            bytes: JSONEncoder().encode(Self.makeDevice(token: fromWAL.token, updatedAt: baseDate)),
+            encoding: .utf8
+        ))
+        let wal = Data("{\"upsertDevice\":{\"pubkey\":\"\(fromWAL.pubkey)\",\"device\":\(walDevice)}}\n".utf8)
+
+        // A directory at the WAL path exists but cannot be read as a file.
+        try json.write(to: persistURL)
+        try fm.createDirectory(at: legacyWALURL, withIntermediateDirectories: false)
+        let withoutWAL = RegistrationStore(persistenceURL: persistURL, now: { baseDate })
+        #expect(withoutWAL.pubkeyCount == 1)
+        #expect(fm.fileExists(atPath: persistURL.path))
+        #expect(fm.fileExists(atPath: legacyWALURL.path))
+        withoutWAL.flush()
+
+        // Now the WAL is readable, but the JSON is not.
+        try fm.removeItem(at: legacyWALURL)
+        try wal.write(to: legacyWALURL)
+        try Data("{\"devicesByPubkey\":".utf8).write(to: persistURL)
+        let withoutJSON = RegistrationStore(persistenceURL: persistURL, now: { baseDate })
+        #expect(withoutJSON.pubkeyCount == 2)
+        #expect(fm.fileExists(atPath: persistURL.path))
+        #expect(fm.fileExists(atPath: legacyWALURL.path))
+        withoutJSON.flush()
+
+        // Both are readable: the import completes and deletes them.
+        try json.write(to: persistURL)
+        let complete = RegistrationStore(persistenceURL: persistURL, now: { baseDate })
+        #expect(complete.pubkeyCount == 2)
+        #expect(!fm.fileExists(atPath: persistURL.path))
+        #expect(!fm.fileExists(atPath: legacyWALURL.path))
     }
 
     @Test("Failed SQLite write keeps all dirty devices, tombstones, and seen events pending for retry")
