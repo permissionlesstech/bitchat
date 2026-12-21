@@ -2155,6 +2155,78 @@ struct NostrTransportTests {
         #expect(decodedTypes.contains { $0.0 == .readReceipt && $0.1 == "acct-msg-live-1" })
         withExtendedLifetime(transport) {}
     }
+
+    @Test("sendPrivateMessageConfirmed invokes completion(false, nil) when transport deallocates before execution")
+    @MainActor
+    func sendPrivateMessageConfirmedCompletesFalseWhenTransportDeallocates() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let noiseKey = Data((200..<232).map(UInt8.init))
+        let peerID = PeerID(hexData: noiseKey).toShort()
+        let relationship = makeRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: recipient.npub,
+            peerNickname: "Ephemeral"
+        )
+        let currentIdentityCalled = OSAllocatedUnfairLock(initialState: false)
+        let sendCalled = OSAllocatedUnfairLock(initialState: false)
+        let results = OSAllocatedUnfairLock(initialState: [(accepted: Bool, npub: String?)]())
+        weak var weakTransport: NostrTransport?
+
+        do {
+            var transport: NostrTransport? = NostrTransport(
+                keychain: keychain,
+                idBridge: idBridge,
+                dependencies: NostrTransport.Dependencies(
+                    notificationCenter: NotificationCenter(),
+                    loadFavorites: { [noiseKey: relationship] },
+                    favoriteStatusForNoiseKey: { $0 == noiseKey ? relationship : nil },
+                    favoriteStatusForPeerID: { $0 == peerID ? relationship : nil },
+                    currentIdentity: {
+                        currentIdentityCalled.withLock { $0 = true }
+                        return sender
+                    },
+                    registerPendingGiftWrap: { _ in },
+                    sendEvent: { _ in sendCalled.withLock { $0 = true } },
+                    sendEventImmediately: { _, completion in
+                        sendCalled.withLock { $0 = true }
+                        completion(true)
+                    },
+                    scheduleAfter: { _, _ in },
+                    relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                    peerInteropStore: NostrPeerInteropStore()
+                )
+            )
+            weakTransport = transport
+            transport?.sendPrivateMessageConfirmed(
+                "drop on dealloc",
+                to: peerID,
+                messageID: "pm-dealloc-1",
+                timestamp: nil
+            ) { accepted, npub in
+                results.withLock { $0.append((accepted, npub)) }
+            }
+            // Deallocate synchronously before the spawned MainActor Task begins executing.
+            transport = nil
+        }
+
+        #expect(weakTransport == nil)
+
+        let settled = await TestHelpers.waitUntil(
+            { results.withLock { $0.count == 1 } },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(settled)
+
+        let recorded = results.withLock { $0 }
+        #expect(recorded.count == 1)
+        #expect(recorded[0].accepted == false)
+        #expect(recorded[0].npub == nil)
+        #expect(!currentIdentityCalled.withLock { $0 })
+        #expect(!sendCalled.withLock { $0 })
+    }
 }
 
 private enum NostrTransportTestError: Error {

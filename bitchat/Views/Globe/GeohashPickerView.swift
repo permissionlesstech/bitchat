@@ -148,7 +148,7 @@ struct GeohashPickerView: View {
                     if let activeCount = matchingActivityCount, activeCount > 0 {
                         HStack(spacing: 3) {
                             Image(systemName: "flame.fill")
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.bitchatSystem(size: 10, weight: .semibold))
                             Text(verbatim: "\(activeCount)")
                                 .bitchatFont(size: 11, weight: .semibold)
                         }
@@ -213,7 +213,7 @@ struct GeohashPickerView: View {
     private func precisionButton(systemImage: String, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemImage)
-                .font(.system(size: 14, weight: .semibold))
+                .font(.bitchatSystem(size: 14, weight: .semibold))
                 .foregroundColor(palette.primary)
                 .frame(width: 34, height: 34)
                 .contentShape(Rectangle())

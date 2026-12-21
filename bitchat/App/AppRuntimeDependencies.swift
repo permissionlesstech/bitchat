@@ -161,4 +161,67 @@ struct AppRuntimeDependencies {
             }
         )
     }
+
+    #if DEBUG
+    /// Deterministic, offline dependency set for `--ui-testing` runs.
+    /// Suppresses CoreLocation, Notification Center, Tor/Arti, Nostr relays,
+    /// and push registration so XCUITest never blocks on system prompts or
+    /// network I/O.
+    static func uiTesting(
+        locationManager: LocationChannelManager? = nil
+    ) -> AppRuntimeDependencies {
+        let isolatedLocationManager = locationManager
+            ?? LocationChannelManager(storage: TestEnvironment.appUserDefaults)
+        var dependencies = AppRuntimeDependencies(
+            locationManager: { isolatedLocationManager },
+            boardArrivals: { Empty().eraseToAnyPublisher() },
+            boardWipes: { Empty().eraseToAnyPublisher() },
+            prefetchGeoRelays: {},
+            attachNotificationDelegate: { _ in },
+            configureVerification: { _ in },
+            buildMyQRString: { _, _ in nil },
+            startNetworkActivation: {},
+            startGeohashPresence: {},
+            activationAllowedPublisher: { Just(false).eraseToAnyPublisher() },
+            nostrIsConnectedPublisher: { Just(false).eraseToAnyPublisher() },
+            torEnforced: { false },
+            torIsAutoStartAllowed: { false },
+            performMediaMaintenance: {},
+            registerNotificationCategories: {},
+            requestNotificationAuthorization: {},
+            shouldRequestNotificationsAtStart: { false },
+            clearDeliveredNotifications: { _ in },
+            clearDeliveredNotificationIDs: { _ in },
+            consumePushAuthenticatedHandoff: { _, _, _ in nil },
+            drainPushAuthenticatedHandoffs: { _, _ in [] },
+            activationAllowed: { false },
+            userTorEnabled: { true },
+            disconnectNostrRelays: {},
+            connectNostrRelays: {},
+            recoverFailedNostrRelays: {},
+            isNostrDMRelayConnected: { false },
+            resetAllNostrConnections: {},
+            rebuildTorURLSession: {},
+            configurePushExtensionSyncProviders: { _, _, _, _ in },
+            configurePushEphemeralPeerIDsProvider: nil,
+            refreshPushRegistrationIfNeeded: {},
+            addCrewInviteFavorite: { _, _, _ in },
+            hasLinkedDevices: { false },
+            syncPendingCashuWithMints: {},
+            performPushBackgroundWakeFetch: { _, _ in .noData },
+            torIsReady: { false },
+            torIsReadyOrStarting: { false },
+            setTorAppForeground: { _ in },
+            torGoDormantOnBackground: {},
+            torEnsureRunningOnForeground: {},
+            torAwaitReady: { _ in false },
+            isApplicationBackgrounded: { false },
+            isPushWakeupEnabled: { false }
+        )
+        #if os(iOS)
+        dependencies.endLocationLiveRefresh = {}
+        #endif
+        return dependencies
+    }
+    #endif
 }
