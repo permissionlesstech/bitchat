@@ -69,12 +69,13 @@ final class TestHelpers {
     // MARK: - Media Cache
 
     /// Files in the decrypted media cache that hold exactly `plaintext`. The
-    /// file name depends on a random key, so a test cannot predict it.
+    /// file name depends on a random key, so a test cannot predict it. The
+    /// files are encrypted on macOS, so read them through the service.
     static func decryptedMediaCacheFiles(holding plaintext: Data) throws -> [URL] {
         let directory = try BlossomMediaService.encryptedMediaCacheDirectory(create: true)
         return try FileManager.default
             .contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-            .filter { (try? Data(contentsOf: $0)) == plaintext }
+            .filter { BlossomMediaService.readCachedDecryptedData(at: $0) == plaintext }
     }
 
     // MARK: - Async Helpers
