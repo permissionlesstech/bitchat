@@ -404,8 +404,25 @@ public final class RelayWatcher: @unchecked Sendable {
     private var inboundBudgetsByRelay: [String: RelayIngressBudget] = [:]
     private var deliveryTasks: [UUID: Task<Void, Never>] = [:]
     private var outboundPushBuckets: [String: OutboundPushBucket] = [:]
+    private var signatureVerificationCount: Int = 0
+    private static let eventProcessingStripeCount = 64
+    private let eventProcessingLocks: [NSLock] = (0..<RelayWatcher.eventProcessingStripeCount).map { _ in NSLock() }
     private static let maxOutboundPushBuckets = 16_384
     private static let expirySweepIntervalSeconds: TimeInterval = 3600
+
+    internal var signatureVerificationCountForTesting: Int {
+        lock.withLock { signatureVerificationCount }
+    }
+
+    private func eventProcessingLock(forEventID eventID: String) -> NSLock {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in eventID.utf8 {
+            let lower = (byte >= 0x41 && byte <= 0x5A) ? (byte &+ 32) : byte
+            hash ^= UInt64(lower)
+            hash &*= 1_099_511_628_211
+        }
+        return eventProcessingLocks[Int(hash % UInt64(eventProcessingLocks.count))]
+    }
 
     #if os(Linux)
     private struct LinuxWebSocketBox: @unchecked Sendable {
@@ -2056,16 +2073,32 @@ public final class RelayWatcher: @unchecked Sendable {
 
         // Fast read-only precheck: if every registered device for this recipient has ALREADY
         // been permanently delivered OR currently has an active in-flight delivery for `eventID`,
-        // skip redundant BIP-340 verification across sibling relays while still allowing partial
-        // retries when any device failed transiently.
-        let allAlreadyHandled = deliveries.allSatisfy { _, devices in
-            devices.allSatisfy { store.isDeliveredOrInFlight(eventID: eventID, deviceToken: $0.token, now: currentNow) }
+        // skip redundant BIP-340 verification and per-event lock acquisition across sibling relays
+        // while still allowing partial retries when any device failed transiently.
+        let storeRef = self.store
+        let areAllDevicesHandled: () -> Bool = {
+            deliveries.allSatisfy { _, devices in
+                devices.allSatisfy { storeRef.isDeliveredOrInFlight(eventID: eventID, deviceToken: $0.token, now: currentNow) }
+            }
         }
-        guard !allAlreadyHandled else { return }
+        guard !areAllDevicesHandled() else { return }
+
+        // Serialize verification, delivery claiming, and outbound rate-limit charging per
+        // `eventID` stripe so concurrent sibling relays delivering the same gift wrap verify
+        // BIP-340 at most once, never split multi-device claims, and never double-charge the
+        // recipient's push quota—while forged frames never poison dedup for genuine events.
+        let eventLock = eventProcessingLock(forEventID: eventID)
+        eventLock.lock()
+        defer { eventLock.unlock() }
+
+        guard !areAllDevicesHandled() else { return }
 
         // Verify canonical NIP-01 event ID and BIP-340 Schnorr signature BEFORE accepting
         // or recording in the persisted seenEventIDs cache (stops rogue relays from
         // forging APNs spam or evicting the 8,192-entry dedup table).
+        lock.withLock {
+            signatureVerificationCount &+= 1
+        }
         guard NIP98Verifier.verifyNostrEventSignature(
             id: eventID,
             pubkey: ephemeralPubkey,
@@ -2079,26 +2112,42 @@ public final class RelayWatcher: @unchecked Sendable {
             return
         }
 
-        let storeRef = self.store
         // Avoid retaining up to 128 KiB of ciphertext per in-flight APNs retry when it already
         // exceeds APNSClient's 4 KiB envelope cap (APNSClient strips `gw` and sends `gw_oversized`).
         let deliveryCiphertext = ciphertext.utf8.count > APNSClient.maxAPNSBodyBytes
             ? Self.oversizedCiphertextSentinel
             : ciphertext
         for (pubkey, devices) in deliveries {
-            // Per-pubkey outbound push rate limit (checked post-signature so forged frames
-            // cannot exhaust a legitimate recipient's push quota).
-            guard allowOutboundPush(forPubkey: pubkey, now: currentNow) else {
+            let availableSlots: Int = lock.withLock {
+                guard !isStopped else { return 0 }
+                return max(0, maxQueuedDeliveryTasks - deliveryTasks.count)
+            }
+            guard availableSlots > 0 else { return }
+
+            // Atomically claim unclaimed devices BEFORE charging `allowOutboundPush` so
+            // already-delivered or in-flight duplicates never burn outbound push quota.
+            var claimedDevices: [DeviceRegistration] = []
+            claimedDevices.reserveCapacity(min(devices.count, availableSlots))
+            for device in devices {
+                guard claimedDevices.count < availableSlots else { break }
+                if storeRef.tryBeginDelivery(eventID: eventID, deviceToken: device.token, now: currentNow) {
+                    claimedDevices.append(device)
+                }
+            }
+            guard !claimedDevices.isEmpty else {
                 continue
             }
-            for device in devices {
-                let canSchedule: Bool = lock.withLock {
-                    !isStopped && deliveryTasks.count < maxQueuedDeliveryTasks
+
+            // Per-pubkey outbound push rate limit (checked post-signature AND post-claim so
+            // neither forged frames nor duplicate sibling-relay frames burn push quota).
+            guard allowOutboundPush(forPubkey: pubkey, now: currentNow) else {
+                for device in claimedDevices {
+                    storeRef.clearInFlight(eventID: eventID, deviceToken: device.token)
                 }
-                guard canSchedule else { return }
-                guard storeRef.tryBeginDelivery(eventID: eventID, deviceToken: device.token, now: currentNow) else {
-                    continue
-                }
+                continue
+            }
+
+            for device in claimedDevices {
                 let initialToken = device.token
                 let taskID = UUID()
                 let scheduled = lock.withLock { () -> Bool in

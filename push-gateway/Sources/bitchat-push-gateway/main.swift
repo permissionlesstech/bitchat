@@ -281,8 +281,8 @@ let publicRouter = PushGatewayRouter(
     onUnregisterReplicated: onUnregisterReplicated
 )
 
-let internalServer: POSIXHTTPServer? = internalPort.map { iPort in
-    let internalRouter = PushGatewayRouter(
+let internalRouter: PushGatewayRouter? = internalPort.map { _ in
+    PushGatewayRouter(
         store: store,
         apns: apns,
         allowedOrigins: configuredOrigins,
@@ -298,14 +298,35 @@ let internalServer: POSIXHTTPServer? = internalPort.map { iPort in
         onRegisterReplicated: onRegisterReplicated,
         onUnregisterReplicated: onUnregisterReplicated
     )
-    return POSIXHTTPServer(
-        port: iPort,
-        router: internalRouter,
-        bindHost: internalBindHost,
-        maxConnectionsPerIP: 2,
-        maxConcurrentReads: 8,
-        maxConcurrentWrites: 4
-    )
+}
+
+#if os(Linux)
+let internalServer: NIOHTTPServer? = internalPort.flatMap { iPort in
+    internalRouter.map { iRouter in
+        NIOHTTPServer(
+            port: iPort,
+            router: iRouter,
+            bindHost: internalBindHost
+        )
+    }
+}
+
+let server = NIOHTTPServer(
+    port: port,
+    router: publicRouter
+)
+#else
+let internalServer: POSIXHTTPServer? = internalPort.flatMap { iPort in
+    internalRouter.map { iRouter in
+        POSIXHTTPServer(
+            port: iPort,
+            router: iRouter,
+            bindHost: internalBindHost,
+            maxConnectionsPerIP: 2,
+            maxConcurrentReads: 8,
+            maxConcurrentWrites: 4
+        )
+    }
 }
 
 let server = POSIXHTTPServer(
@@ -315,6 +336,7 @@ let server = POSIXHTTPServer(
     maxConcurrentReads: 16,
     maxConcurrentWrites: 8
 )
+#endif
 
 // Synchronize SIGINT/SIGTERM and normal return paths so `store.flush()` ALWAYS completes
 // before the process exits (preventing `server.stop()` from unblocking `startBlocking()`
