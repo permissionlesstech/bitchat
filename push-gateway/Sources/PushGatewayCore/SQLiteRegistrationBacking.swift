@@ -318,7 +318,6 @@ internal final class SQLiteRegistrationBacking: @unchecked Sendable {
     }
 
     private func initializeSchemaAndMeta(defaultHMACKeyData: Data, storesHMACKey: Bool) throws {
-        var removedStoredKey = false
         let resolvedKey: Data = try withImmediateTransaction {
             let version = try querySingleInt32("PRAGMA user_version;") ?? 0
             if version < Self.schemaVersion {
@@ -356,7 +355,6 @@ internal final class SQLiteRegistrationBacking: @unchecked Sendable {
                 // Rows hashed with a stored key cannot be hashed again, so they go with the key.
                 if try readMetaBlob(key: Self.metaSeenEventHMACKey) != nil {
                     try exec("DELETE FROM seen_events; DELETE FROM meta WHERE key = '\(Self.metaSeenEventHMACKey)';")
-                    removedStoredKey = true
                 }
                 return defaultHMACKeyData
             }
@@ -371,7 +369,9 @@ internal final class SQLiteRegistrationBacking: @unchecked Sendable {
         }
         self.hmacKeyData = resolvedKey
         self.hmacKey = SymmetricKey(data: resolvedKey)
-        if removedStoredKey {
+        if !storesHMACKey {
+            // On every open, not only after the delete above: a crash between the two would
+            // leave the old key and hashes in the main file.
             _ = checkpoint(truncate: true)
         }
     }

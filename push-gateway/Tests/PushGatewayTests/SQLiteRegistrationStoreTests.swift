@@ -470,6 +470,36 @@ struct SQLiteRegistrationStoreTests {
         #expect(try #require(restarted.sqliteDiagnosticsForTesting()).seenEventRowCount == 1)
     }
 
+    @Test("With a deployment key, opening a database after a crash empties the WAL")
+    func deploymentKeyOpenCheckpointsAfterCrash() throws {
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-sqlite-key-crash-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let key = RegistrationStore.seenEventKey(fromPrivateKeyPEM: "test-pem")
+        let liveURL = tempDir.appendingPathComponent("live.sqlite")
+        let crashedURL = tempDir.appendingPathComponent("crashed.sqlite")
+        let pubkey = String(repeating: "a1", count: 32)
+        let walSize = { (url: URL) throws -> Int in
+            try Data(contentsOf: URL(fileURLWithPath: url.path + "-wal")).count
+        }
+
+        // Copying the files of an open database gives the state that a crash leaves behind.
+        let live = try SQLiteRegistrationBacking(databaseURL: liveURL, externalHMACKeyData: key)
+        var batch = SQLitePendingMutations()
+        batch.upsertDevice(pubkey: pubkey, device: Self.makeDevice(token: String(repeating: "11", count: 32), updatedAt: baseDate))
+        try live.applyMutations(batch, checkpointTruncate: false)
+        #expect(try walSize(liveURL) > 0)
+        for suffix in ["", "-wal"] {
+            try FileManager.default.copyItem(atPath: liveURL.path + suffix, toPath: crashedURL.path + suffix)
+        }
+
+        let reopened = try SQLiteRegistrationBacking(databaseURL: crashedURL, externalHMACKeyData: key)
+        #expect(try walSize(crashedURL) == 0)
+        #expect(try reopened.loadAllState().devicesByPubkey[pubkey]?.count == 1)
+    }
+
     @Test("Failed SQLite write keeps all dirty devices, tombstones, and seen events pending for retry")
     func failedSQLiteWriteKeepsDirtyStatePendingForRetry() throws {
         let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
