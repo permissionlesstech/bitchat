@@ -31,6 +31,25 @@ struct MeshPeerRow: Identifiable, Equatable {
     var id: String { peerID.id }
 }
 
+/// What a mesh row may claim about its peer. Identity trust and the live
+/// session are separate facts: a verified fingerprint outlives the session it
+/// was checked in, so the seal must never be worded as encryption.
+extension MeshPeerRow {
+    /// On the mesh right now, directly or relayed. The roster also keeps
+    /// offline friends and contacts reachable only over Nostr.
+    var isOnMesh: Bool { !isMe && (isConnected || isReachable) }
+
+    var showsVerifiedSeal: Bool {
+        !isMe && !isBlocked && (encryptionStatus == .noiseVerified || showsVerifiedBadgeWhenOffline)
+    }
+
+    /// The live session state, or nil when the row has none to report.
+    var visibleSessionStatus: EncryptionStatus? {
+        guard !isMe, !isBlocked, encryptionStatus != .noHandshake else { return nil }
+        return encryptionStatus
+    }
+}
+
 struct GeohashPersonRow: Identifiable, Equatable {
     let id: String
     let displayName: String
