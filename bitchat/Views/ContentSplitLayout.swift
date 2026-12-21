@@ -226,11 +226,168 @@ struct ContentRowGap: View {
     }
 }
 
+#if os(iOS)
+/// Edge where iPhone Duo's system vertical bar resides, expressed in SwiftUI
+/// layout-direction coordinates (`leading` / `trailing`).
+enum VerticalRailEdge: Equatable, Sendable {
+    case leading
+    case trailing
+}
+
+/// Resolved geometry for the vertical chrome rail rendered inside iPhone Duo's
+/// system vertical-bar safe-area column (84pt on iOS 27.1+ Duo displays).
+/// `nil` on devices/orientations without a system vertical bar (standard
+/// iPhones, iPads, macOS, or Duo postures without a vertical bar).
+struct DuoVerticalRailLayout: Equatable, Sendable {
+    /// Minimum safe-area width on the vertical-bar edge before placing chrome
+    /// inside it (iPhone Duo's vertical bar column is 84pt).
+    static let minimumRailWidth: CGFloat = 64
+    /// Native Liquid Glass vertical capsule width matching iOS 27.1+ system
+    /// vertical bars (Files, Contacts, Messages).
+    static let capsuleWidth: CGFloat = 48
+    /// Distance from the outer display bezel to the capsule edge so the 48pt
+    /// capsule (radius 24pt) aligns dead-center beneath the camera/clock/dial
+    /// and concentrically inside the display's 55–59pt rounded corners.
+    static let outerEdgeMargin: CGFloat = 24
+    /// Minimum top clearance below the vertical status bar + signal/battery
+    /// dial (camera + clock + dial ends around y ≈ 151pt on iPhone Duo;
+    /// 174pt matches Apple's native vertical bar origin in Contacts/Files).
+    static let minimumTopClearance: CGFloat = 174
+    /// Distance from the bottom bezel edge so the bottom 48pt capsule curves
+    /// concentrically with the display's rounded bottom corner (matching
+    /// Apple's native vertical bars at 24pt from the bottom and outer edges).
+    static let bottomMargin: CGFloat = 24
+    /// Minimum available rail height below `topClearance` needed to display
+    /// the bottom 4-tab switcher alongside contextual actions (collapses when
+    /// the software keyboard lifts the rail).
+    static let minimumHeightForTabs: CGFloat = 220
+
+    let edge: VerticalRailEdge
+    /// Total safe-area width reserved by the system on `edge` (typically 84pt).
+    let width: CGFloat
+    /// Top padding inside the rail so controls begin cleanly below the camera,
+    /// vertical clock, and status dial.
+    let topClearance: CGFloat
+    /// Padding on the outer (display-bezel) side of the 48pt capsule.
+    let outerPadding: CGFloat
+    /// Padding on the inner (content-facing) side of the 48pt capsule.
+    let innerPadding: CGFloat
+    /// Bottom padding inside the rail.
+    let bottomPadding: CGFloat
+
+    /// Leading padding in layout-direction coordinates inside the rail frame.
+    var leadingPadding: CGFloat {
+        edge == .trailing ? innerPadding : outerPadding
+    }
+
+    /// Trailing padding in layout-direction coordinates inside the rail frame.
+    var trailingPadding: CGFloat {
+        edge == .trailing ? outerPadding : innerPadding
+    }
+
+    /// Container safe-area edges ignored by the rail overlay so it occupies
+    /// the full vertical bar column while still respecting keyboard safe area.
+    var ignoredSafeAreaEdges: Edge.Set {
+        edge == .trailing ? [.top, .bottom, .trailing] : [.top, .bottom, .leading]
+    }
+
+    /// Resolves the vertical rail geometry from the system's preferred
+    /// `toolbarVerticalEdge`, root `safeAreaInsets`, and any `.occlusion`
+    /// reserved regions overlapping the rail column.
+    static func resolve(
+        preferredEdge: VerticalRailEdge?,
+        safeArea: EdgeInsets,
+        containerWidth: CGFloat,
+        isRightToLeft: Bool = false,
+        occlusions: [CGRect] = [],
+        statusCornerHeight: CGFloat = 0
+    ) -> DuoVerticalRailLayout? {
+        guard let edge = preferredEdge else { return nil }
+        let railWidth = (edge == .trailing) ? safeArea.trailing : safeArea.leading
+        guard railWidth >= minimumRailWidth else { return nil }
+
+        let totalWidth = containerWidth + safeArea.leading + safeArea.trailing
+        let railIsPhysicalRight = (edge == .trailing) != isRightToLeft
+        let railMinX: CGFloat = railIsPhysicalRight ? (totalWidth - railWidth) : 0
+        let railMaxX: CGFloat = railIsPhysicalRight ? totalWidth : railWidth
+
+        let physicalLeftInset = isRightToLeft ? safeArea.trailing : safeArea.leading
+        var deepestOcclusionY: CGFloat = 0
+        for rect in occlusions {
+            let shiftedMinX = rect.minX + physicalLeftInset
+            let shiftedMaxX = rect.maxX + physicalLeftInset
+            let overlapsRail = shiftedMaxX > railMinX && shiftedMinX < railMaxX
+            if overlapsRail && (rect.minY + safeArea.top) < 260 {
+                deepestOcclusionY = max(deepestOcclusionY, rect.maxY + safeArea.top)
+            }
+        }
+
+        // `containerCornerInsets` on the status-bar corner and
+        // `ReservedRegion(.occlusion).frame` both include system margins, so
+        // take the max directly without double-padding below the status dial.
+        let topClearance = max(
+            minimumTopClearance,
+            statusCornerHeight,
+            deepestOcclusionY
+        )
+
+        let availableHorizontal = max(0, railWidth - capsuleWidth)
+        let outerPadding = min(outerEdgeMargin, floor(availableHorizontal * 0.67))
+        let innerPadding = max(0, availableHorizontal - outerPadding)
+        let bottomPadding = bottomMargin
+
+        return DuoVerticalRailLayout(
+            edge: edge,
+            width: railWidth,
+            topClearance: topClearance,
+            outerPadding: outerPadding,
+            innerPadding: innerPadding,
+            bottomPadding: bottomPadding
+        )
+    }
+
+    /// Reads active system occlusion regions (camera cutout / vertical status
+    /// bar) on iOS 27.1+.
+    static func occlusions(in proxy: GeometryProxy) -> [CGRect] {
+        #if canImport(SwiftUI, _version: 8.0.85)
+        if #available(iOS 27.1, *) {
+            return proxy.reservedRegions(kind: .occlusion, options: []).map(\.frame)
+        }
+        #endif
+        return []
+    }
+
+    /// Reads the non-square status-column corner height on the rail edge when
+    /// reported via `containerCornerInsets` (e.g. Duo's 84×124 status column).
+    static func statusCornerHeight(
+        in proxy: GeometryProxy,
+        edge: VerticalRailEdge,
+        isRightToLeft: Bool
+    ) -> CGFloat {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            let corners = proxy.containerCornerInsets
+            let isPhysicalRight = (edge == .trailing) != isRightToLeft
+            let corner = isPhysicalRight ? corners.topTrailing : corners.topLeading
+            if abs(corner.width - corner.height) > 1 {
+                return corner.height
+            }
+        }
+        #endif
+        return 0
+    }
+}
+#endif
+
 private struct ContentFlexLayoutEnvironmentKey: EnvironmentKey {
     static let defaultValue: ContentFlexLayout? = nil
 }
 
 private struct IsSplitLayoutEnvironmentKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+private struct UsesVerticalChromeRailEnvironmentKey: EnvironmentKey {
     static let defaultValue: Bool = false
 }
 
@@ -247,5 +404,13 @@ extension EnvironmentValues {
     var isSplitLayout: Bool {
         get { self[IsSplitLayoutEnvironmentKey.self] }
         set { self[IsSplitLayoutEnvironmentKey.self] = newValue }
+    }
+
+    /// True when root navigation and tab actions are hosted in iPhone Duo's
+    /// system vertical bar column so views drop redundant horizontal top-bar
+    /// chrome.
+    var usesVerticalChromeRail: Bool {
+        get { self[UsesVerticalChromeRailEnvironmentKey.self] }
+        set { self[UsesVerticalChromeRailEnvironmentKey.self] = newValue }
     }
 }

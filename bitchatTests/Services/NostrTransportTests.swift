@@ -8,8 +8,10 @@
 
 import Combine
 import Foundation
+import os
 import Testing
 import BitFoundation
+import Tor
 @testable import bitchat
 
 @Suite("NostrTransport Tests")
@@ -396,6 +398,95 @@ struct NostrTransportTests {
         withExtendedLifetime(transport) {}
     }
 
+    @Test("Favorite notification supports snapshotted npub override after removal")
+    @MainActor
+    func sendFavoriteNotificationWithOverrideDeliversWithoutStoredFavorite() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let sender = try NostrIdentity.generate()
+        let storedRecipient = try NostrIdentity.generate()
+        let overrideRecipient = try NostrIdentity.generate()
+        let noiseKey = Data((104..<136).map(UInt8.init))
+        let fullPeerID = PeerID(hexData: noiseKey)
+        let notificationCenter = NotificationCenter()
+        var favorites: [Data: FavoriteRelationship] = [
+            noiseKey: FavoriteRelationship(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: storedRecipient.npub,
+                peerNickname: "Snapshotted",
+                isFavorite: true,
+                theyFavoritedUs: false,
+                favoritedAt: Date(timeIntervalSince1970: 1),
+                lastUpdated: Date(timeIntervalSince1970: 2)
+            )
+        ]
+        let probe = NostrTransportProbe()
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: makeDependencies(
+                notificationCenter: notificationCenter,
+                loadFavorites: { favorites },
+                favoriteStatusForNoiseKey: { favorites[$0] },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                sendEvent: { probe.record(event: $0) }
+            )
+        )
+        transport.senderPeerID = PeerID(str: "0123456789abcdef")
+
+        let snapshottedNpub = try #require(transport.favoriteNotificationNpub(for: fullPeerID))
+        #expect(snapshottedNpub == storedRecipient.npub)
+
+        // Delete the favorite entry before sending.
+        favorites.removeAll()
+        notificationCenter.post(name: .favoriteStatusChanged, object: nil)
+        #expect(!transport.canSendFavoriteNotification(to: fullPeerID))
+        #expect(transport.favoriteNotificationNpub(for: fullPeerID) == nil)
+
+        // Snapshotted override still delivers [UNFAVORITED].
+        transport.sendFavoriteNotification(to: fullPeerID, isFavorite: false, recipientNpubOverride: snapshottedNpub)
+        let didSendFirst = await TestHelpers.waitUntil({ probe.sentEvents.count == 1 }, timeout: TestConstants.settleTimeout)
+        try #require(didSendFirst)
+        let firstResult = try decodeEmbeddedPayload(from: try #require(probe.sentEvents.first), recipient: storedRecipient)
+        let firstPM = try decodePrivateMessage(from: firstResult.payload)
+        #expect(firstPM.content == "[UNFAVORITED]:\(sender.npub)")
+
+        // Explicit override also takes precedence when present.
+        favorites[noiseKey] = makeRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: storedRecipient.npub,
+            peerNickname: "Snapshotted"
+        )
+        notificationCenter.post(name: .favoriteStatusChanged, object: nil)
+        transport.sendFavoriteNotification(to: fullPeerID, isFavorite: false, recipientNpubOverride: overrideRecipient.npub)
+        let didSendSecond = await TestHelpers.waitUntil({ probe.sentEvents.count == 2 }, timeout: TestConstants.settleTimeout)
+        try #require(didSendSecond)
+        let secondResult = try decodeEmbeddedPayload(from: probe.sentEvents[1], recipient: overrideRecipient)
+        let secondPM = try decodePrivateMessage(from: secondResult.payload)
+        #expect(secondPM.content == "[UNFAVORITED]:\(sender.npub)")
+
+        // Invalid non-nil override fails closed rather than falling back to live lookup.
+        transport.sendFavoriteNotification(to: fullPeerID, isFavorite: false, recipientNpubOverride: "not-a-valid-npub")
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(probe.sentEvents.count == 2)
+
+        // Verified supplemental route wins over a stale one-sided favorite npub.
+        favorites[noiseKey] = FavoriteRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: storedRecipient.npub,
+            peerNickname: "Snapshotted",
+            isFavorite: true,
+            theyFavoritedUs: false,
+            favoritedAt: Date(timeIntervalSince1970: 1),
+            lastUpdated: Date(timeIntervalSince1970: 2)
+        )
+        notificationCenter.post(name: .favoriteStatusChanged, object: nil)
+        transport.updateAdditionalNostrRoutes([fullPeerID: overrideRecipient.publicKeyHex])
+        #expect(transport.favoriteNotificationNpub(for: fullPeerID) == overrideRecipient.npub)
+        withExtendedLifetime(transport) {}
+    }
+
     @Test("Delivery ACK encodes delivered payload type")
     @MainActor
     func sendDeliveryAckEmitsDeliveredAck() async throws {
@@ -687,6 +778,31 @@ struct NostrTransportTests {
         #expect(order == Array(0...2048))
     }
 
+    /// A burst of acks to one identity must not delay or drop another
+    /// identity's acks: that timing would show both are on one device.
+    @Test("Ack pacer paces each identity lane on its own")
+    func ackPacerKeepsIdentityLanesApart() {
+        let probe = NostrTransportProbe()
+        let recorder = AckOrderRecorder()
+        let pacer = NostrTransport.AckPacer { delay, action in
+            probe.enqueueScheduledAction(delay: delay, action: action)
+        }
+
+        for index in 0..<300 {
+            pacer.enqueue(lane: "location", evictable: true) { recorder.record(index) }
+        }
+        pacer.enqueue(lane: "account", evictable: true) { recorder.record(1000) }
+        _ = pacer.currentGeneration()
+        // The account ack goes out at once, not behind the location burst.
+        #expect(recorder.order == [0, 1000])
+
+        while probe.runNextScheduledAction() {
+            _ = pacer.currentGeneration()
+        }
+        // The full location lane evicted only its own oldest DELIVERED acks.
+        #expect(recorder.order == [0, 1000] + Array(44..<300))
+    }
+
     /// Enqueues `(index, evictable)` acks while the first one is in flight,
     /// then steps the pacer until it is idle and returns the send order.
     private func ackSendOrder(_ fill: ((Int, Bool) -> Void) -> Void) -> [Int] {
@@ -813,7 +929,7 @@ struct NostrTransportTests {
                 peerInteropStore: interopStore
             )
         )
-        transport.shouldPublishMultiDeviceSelfCopies = { true }
+        transport.shouldPublishMultiDeviceSelfCopies = { _ in true }
         transport.onPrivateMessageSendResult = { mid, pid, ok in
             results.append((mid, pid, ok))
         }
@@ -866,6 +982,108 @@ struct NostrTransportTests {
         while probe.runNextScheduledAction() {}
         try await Task.sleep(nanoseconds: 40_000_000)
         #expect(probe.sentEvents.count == 3)
+        withExtendedLifetime(transport) {}
+    }
+
+    @Test("Standard NIP-17 rumor timestamp cache evicts only the oldest entry past 256 in-flight messages")
+    @MainActor
+    func standardNIP17RumorTimestampCacheEvictsOldestInsteadOfWipingAll() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let noiseKey = Data((192..<224).map(UInt8.init))
+        let peerID = PeerID(hexData: noiseKey)
+        let relationship = makeRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: recipient.npub,
+            peerNickname: "OfflinePeer"
+        )
+        let interopStore = NostrPeerInteropStore()
+        interopStore.recordMode(.standardNIP17Plaintext, forPubkeyHex: recipient.publicKeyHex)
+
+        let probe = NostrTransportProbe()
+        var resultsCount = 0
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [noiseKey: relationship] },
+                favoriteStatusForNoiseKey: { $0 == noiseKey ? relationship : nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: probe.recordPendingGiftWrap(id:),
+                sendEvent: { probe.record(event: $0) },
+                sendEventImmediately: { event, completion in
+                    probe.record(event: event)
+                    completion(false)
+                },
+                scheduleAfter: { delay, action in
+                    probe.enqueueScheduledAction(delay: delay, action: action)
+                },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                peerInteropStore: interopStore
+            )
+        )
+        transport.shouldPublishMultiDeviceSelfCopies = { _ in false }
+        transport.onPrivateMessageSendResult = { _, _, _ in
+            resultsCount += 1
+        }
+
+        // Insert entry #0 first so it is deterministically the oldest FIFO entry.
+        transport.sendPrivateMessage("msg-0", to: peerID, recipientNickname: "OfflinePeer", messageID: "bulk-0")
+        try #require(await TestHelpers.waitUntil({ resultsCount == 1 }, timeout: TestConstants.settleTimeout))
+        let initialOldestEvent = try #require(probe.sentEvents.last)
+
+        // Fill entries #1..#254 concurrently, then #255 so its event is captured deterministically.
+        for idx in 1..<255 {
+            transport.sendPrivateMessage("msg-\(idx)", to: peerID, recipientNickname: "OfflinePeer", messageID: "bulk-\(idx)")
+        }
+        try #require(await TestHelpers.waitUntil({ resultsCount == 255 }, timeout: TestConstants.settleTimeout))
+
+        transport.sendPrivateMessage("msg-255", to: peerID, recipientNickname: "OfflinePeer", messageID: "bulk-255")
+        try #require(await TestHelpers.waitUntil({ resultsCount == 256 }, timeout: TestConstants.settleTimeout))
+        let initialRecentEvent = try #require(probe.sentEvents.last)
+
+        // Entry #256 exceeds capacity (256) and must evict only `bulk-0`, keeping `bulk-255` pinned.
+        transport.sendPrivateMessage("msg-256", to: peerID, recipientNickname: "OfflinePeer", messageID: "bulk-256")
+        try #require(await TestHelpers.waitUntil({ resultsCount == 257 }, timeout: TestConstants.settleTimeout))
+
+        // Advance past NIP-01's 1-second integer `created_at` granularity before retrying.
+        try await Task.sleep(nanoseconds: 1_100_000_000)
+
+        transport.sendPrivateMessage("msg-255", to: peerID, recipientNickname: "OfflinePeer", messageID: "bulk-255")
+        try #require(await TestHelpers.waitUntil({ resultsCount == 258 }, timeout: TestConstants.settleTimeout))
+        let retriedRecentEvent = try #require(probe.sentEvents.last)
+
+        transport.sendPrivateMessage("msg-0", to: peerID, recipientNickname: "OfflinePeer", messageID: "bulk-0")
+        try #require(await TestHelpers.waitUntil({ resultsCount == 259 }, timeout: TestConstants.settleTimeout))
+        let retriedOldestEvent = try #require(probe.sentEvents.last)
+
+        let firstRecent = try NostrProtocol.decryptPrivateMessageDetailed(
+            giftWrap: initialRecentEvent,
+            recipientIdentity: recipient
+        )
+        let retryRecent = try NostrProtocol.decryptPrivateMessageDetailed(
+            giftWrap: retriedRecentEvent,
+            recipientIdentity: recipient
+        )
+        #expect(firstRecent.content == "msg-255")
+        #expect(retryRecent.content == "msg-255")
+        #expect(firstRecent.rumorID == retryRecent.rumorID)
+
+        let firstOldest = try NostrProtocol.decryptPrivateMessageDetailed(
+            giftWrap: initialOldestEvent,
+            recipientIdentity: recipient
+        )
+        let retryOldest = try NostrProtocol.decryptPrivateMessageDetailed(
+            giftWrap: retriedOldestEvent,
+            recipientIdentity: recipient
+        )
+        #expect(firstOldest.content == "msg-0")
+        #expect(retryOldest.content == "msg-0")
+        #expect(firstOldest.rumorID != retryOldest.rumorID)
         withExtendedLifetime(transport) {}
     }
 
@@ -1084,7 +1302,7 @@ struct NostrTransportTests {
             )
         )
         transport.senderPeerID = PeerID(str: "0123456789abcdef")
-        transport.shouldPublishMultiDeviceSelfCopies = { true }
+        transport.shouldPublishMultiDeviceSelfCopies = { _ in true }
         transport.onPrivateMessageSendResult = { _, _, ok in pmResults.append(ok) }
 
         transport.sendPrivateMessage("sync me", to: peerID, recipientNickname: "LinkedPeer", messageID: "sync-pm-1")
@@ -1103,6 +1321,164 @@ struct NostrTransportTests {
         #expect(selfCopy.originalMessageID == "sync-pm-1")
         #expect(selfCopy.firstPeerRecipientPubkey(excluding: sender.publicKeyHex) == recipient.publicKeyHex)
         #expect(probe.pendingGiftWrapIDs.contains(probe.sentEvents[1].id))
+        withExtendedLifetime(transport) {}
+    }
+
+    @Test("Multi-device self-copy passes destination PeerID and suppresses per-peer across both wire modes and mid-flight policy changes")
+    @MainActor
+    func multiDeviceSelfCopyChecksDestinationPeerIDAcrossBothWireModes() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let sender = try NostrIdentity.generate()
+        let allowedRecipient = try NostrIdentity.generate()
+        let suppressedRecipient = try NostrIdentity.generate()
+        let nip17SuppressedRecipient = try NostrIdentity.generate()
+
+        let allowedNoiseKey = Data((50..<82).map(UInt8.init))
+        let suppressedNoiseKey = Data((90..<122).map(UInt8.init))
+        let nip17SuppressedNoiseKey = Data((130..<162).map(UInt8.init))
+
+        let allowedPeerID = PeerID(hexData: allowedNoiseKey)
+        let suppressedPeerID = PeerID(hexData: suppressedNoiseKey)
+        let nip17SuppressedPeerID = PeerID(hexData: nip17SuppressedNoiseKey)
+
+        let relationships: [Data: FavoriteRelationship] = [
+            allowedNoiseKey: makeRelationship(
+                peerNoisePublicKey: allowedNoiseKey,
+                peerNostrPublicKey: allowedRecipient.npub,
+                peerNickname: "Allowed"
+            ),
+            suppressedNoiseKey: makeRelationship(
+                peerNoisePublicKey: suppressedNoiseKey,
+                peerNostrPublicKey: suppressedRecipient.npub,
+                peerNickname: "EphemeralBitChat"
+            ),
+            nip17SuppressedNoiseKey: makeRelationship(
+                peerNoisePublicKey: nip17SuppressedNoiseKey,
+                peerNostrPublicKey: nip17SuppressedRecipient.npub,
+                peerNickname: "EphemeralNIP17"
+            )
+        ]
+
+        let interopStore = NostrPeerInteropStore()
+        interopStore.recordMode(.standardNIP17Plaintext, forPubkeyHex: nip17SuppressedRecipient.publicKeyHex)
+
+        let probe = NostrTransportProbe()
+        var checkedPeers: [PeerID] = []
+        let confirmedResults = OSAllocatedUnfairLock(initialState: [Bool]())
+        var allowSyncForAllowedPeer = false
+
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { relationships },
+                favoriteStatusForNoiseKey: { relationships[$0] },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: probe.recordPendingGiftWrap(id:),
+                sendEvent: { probe.record(event: $0) },
+                sendEventImmediately: { event, completion in
+                    probe.record(event: event)
+                    completion(true)
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                peerInteropStore: interopStore
+            )
+        )
+        transport.senderPeerID = PeerID(str: "0123456789abcdef")
+        transport.shouldPublishMultiDeviceSelfCopies = { peerID in
+            checkedPeers.append(peerID)
+            if peerID == allowedPeerID {
+                return allowSyncForAllowedPeer
+            }
+            return false
+        }
+
+        // 1. Suppressed BitChat peer publishes only recipient wrap (0 self-copies).
+        transport.sendPrivateMessageConfirmed(
+            "secret-bitchat",
+            to: suppressedPeerID,
+            messageID: "sup-bitchat-1",
+            timestamp: nil
+        ) { accepted, _ in
+            confirmedResults.withLock { $0.append(accepted) }
+        }
+        let step1 = await TestHelpers.waitUntil(
+            { confirmedResults.withLock { $0.count == 1 } && !checkedPeers.isEmpty },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(step1)
+        #expect(checkedPeers == [suppressedPeerID])
+        #expect(probe.sentEvents.count == 1)
+
+        // 2. Suppressed NIP-17 plaintext peer also receives peerID and publishes 0 self-copies.
+        transport.sendPrivateMessageConfirmed(
+            "secret-nip17",
+            to: nip17SuppressedPeerID,
+            messageID: "sup-nip17-1",
+            timestamp: nil
+        ) { accepted, _ in
+            confirmedResults.withLock { $0.append(accepted) }
+        }
+        let step2 = await TestHelpers.waitUntil(
+            { confirmedResults.withLock { $0.count == 2 } && checkedPeers.count == 2 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(step2)
+        #expect(checkedPeers == [suppressedPeerID, nip17SuppressedPeerID])
+        #expect(probe.sentEvents.count == 2)
+
+        // 3. Policy flips to disallowed while self-copy gift wrap seals off-main -> dropped before dispatch.
+        allowSyncForAllowedPeer = true
+        transport.shouldPublishMultiDeviceSelfCopies = { peerID in
+            checkedPeers.append(peerID)
+            guard peerID == allowedPeerID, allowSyncForAllowedPeer else { return false }
+            allowSyncForAllowedPeer = false
+            return true
+        }
+        transport.sendPrivateMessageConfirmed(
+            "midflight-cancelled",
+            to: allowedPeerID,
+            messageID: "allowed-midflight",
+            timestamp: nil
+        ) { accepted, _ in
+            confirmedResults.withLock { $0.append(accepted) }
+        }
+        let step3 = await TestHelpers.waitUntil(
+            { confirmedResults.withLock { $0.count == 3 } && checkedPeers.count == 4 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(step3)
+        #expect(checkedPeers == [suppressedPeerID, nip17SuppressedPeerID, allowedPeerID, allowedPeerID])
+        #expect(probe.sentEvents.count == 3)
+
+        // 4. Allowed peer with stable permission publishes both recipient wrap and self-copy.
+        transport.shouldPublishMultiDeviceSelfCopies = { peerID in
+            checkedPeers.append(peerID)
+            return peerID == allowedPeerID
+        }
+        transport.sendPrivateMessageConfirmed(
+            "allowed-sync",
+            to: allowedPeerID,
+            messageID: "allowed-1",
+            timestamp: nil
+        ) { accepted, _ in
+            confirmedResults.withLock { $0.append(accepted) }
+        }
+        let step4 = await TestHelpers.waitUntil(
+            { confirmedResults.withLock { $0 == [true, true, true, true] } && probe.sentEvents.count == 5 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(step4)
+        let selfCopy = try NostrProtocol.decryptPrivateMessageDetailed(
+            giftWrap: probe.sentEvents[4],
+            recipientIdentity: sender
+        )
+        #expect(selfCopy.content == "allowed-sync")
+        #expect(selfCopy.originalMessageID == "allowed-1")
         withExtendedLifetime(transport) {}
     }
 
@@ -1241,6 +1617,446 @@ struct NostrTransportTests {
         #expect(pm.content == "like bad man")
         withExtendedLifetime(transport) {}
     }
+
+    @Test("sendFavoriteNotification drops send when active identity changes before signing")
+    @MainActor
+    func sendFavoriteNotification_dropsWhenIdentityChangesBeforeSigning() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let originalSender = try NostrIdentity.generate()
+        let restoredSender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let noiseKey = Data(repeating: 0xD2, count: 32)
+        let peerID = PeerID(hexData: noiseKey)
+        let probe = NostrTransportProbe()
+        var activeSender = originalSender
+
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { activeSender },
+                registerPendingGiftWrap: probe.recordPendingGiftWrap(id:),
+                sendEvent: { probe.record(event: $0) },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                peerInteropStore: NostrPeerInteropStore()
+            )
+        )
+        transport.senderPeerID = PeerID(str: "0123456789abcdef")
+
+        // Switch the active identity before the queued MainActor task signs the event.
+        transport.sendFavoriteNotification(
+            to: peerID,
+            isFavorite: true,
+            recipientNpubOverride: recipient.npub,
+            expectedSenderPubkeyHex: originalSender.publicKeyHex
+        )
+        activeSender = restoredSender
+
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(probe.sentEvents.isEmpty)
+        withExtendedLifetime(transport) {}
+    }
+
+    @Test("Account-identity DELIVERED and READ ACKs route on .nostrDM while derived geohash identities stay on .nostrGeo")
+    @MainActor
+    func accountIdentityAcksRouteOnStandingDMPoolAndPreserveGeohashIsolation() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let accountIdentity = try NostrIdentity.generate()
+        let geoIdentity = try NostrIdentity.generate()
+        let unmappedGeoIdentity = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+
+        let dispatched = OSAllocatedUnfairLock(initialState: [(event: NostrEvent, context: TorURLSession.IsolationContext)]())
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { accountIdentity },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                scheduleAfter: { _, action in action() },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                peerInteropStore: NostrPeerInteropStore(),
+                sendEventIsolated: { event, ctx in
+                    dispatched.withLock { $0.append((event, ctx)) }
+                },
+                sendEventImmediatelyIsolated: { event, ctx, completion in
+                    dispatched.withLock { $0.append((event, ctx)) }
+                    completion(true)
+                },
+                geohashForIdentity: { id in
+                    id.publicKeyHex.lowercased() == geoIdentity.publicKeyHex.lowercased() ? "9q8yy" : nil
+                }
+            )
+        )
+
+        transport.sendDeliveryAckGeohash(for: "acct-del-1", toRecipientHex: recipient.publicKeyHex, from: accountIdentity)
+        transport.sendReadReceiptGeohash("acct-read-1", toRecipientHex: recipient.publicKeyHex, from: accountIdentity)
+        transport.sendDeliveryAckGeohash(for: "geo-del-1", toRecipientHex: recipient.publicKeyHex, from: geoIdentity)
+        transport.sendReadReceiptGeohash("geo-read-1", toRecipientHex: recipient.publicKeyHex, from: geoIdentity)
+        transport.sendPrivateMessageGeohash(content: "geo pm", toRecipientHex: recipient.publicKeyHex, from: geoIdentity, messageID: "geo-pm-1")
+        let confirmed = OSAllocatedUnfairLock(initialState: false)
+        transport.sendPrivateMessageGeohashConfirmed(
+            content: "geo pm confirmed",
+            toRecipientHex: recipient.publicKeyHex,
+            from: geoIdentity,
+            messageID: "geo-pm-2"
+        ) { ok in
+            confirmed.withLock { $0 = ok }
+        }
+        transport.sendDeliveryAckGeohash(for: "unmapped-del-1", toRecipientHex: recipient.publicKeyHex, from: unmappedGeoIdentity)
+        transport.sendReadReceiptGeohash("unmapped-read-1", toRecipientHex: recipient.publicKeyHex, from: unmappedGeoIdentity)
+
+        let allDispatched = await TestHelpers.waitUntil(
+            { dispatched.withLock { $0.count == 8 } && confirmed.withLock { $0 } },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(allDispatched)
+
+        let records = dispatched.withLock { $0 }
+        let expectedUnmapped = TorURLSession.IsolationContext.nostrGeo("dm-\(unmappedGeoIdentity.publicKeyHex.lowercased().prefix(12))")
+        var contextsByMessageID: [String: TorURLSession.IsolationContext] = [:]
+        for record in records {
+            let decoded = try decodeEmbeddedPayload(from: record.event, recipient: recipient)
+            switch decoded.payload.type {
+            case .delivered, .readReceipt:
+                let mid = try #require(String(data: decoded.payload.data, encoding: .utf8))
+                contextsByMessageID[mid] = record.context
+            case .privateMessage:
+                let pm = try decodePrivateMessage(from: decoded.payload)
+                contextsByMessageID[pm.messageID] = record.context
+            default:
+                Issue.record("Unexpected payload type \(decoded.payload.type)")
+            }
+        }
+
+        #expect(contextsByMessageID["acct-del-1"] == .nostrDM)
+        #expect(contextsByMessageID["acct-read-1"] == .nostrDM)
+        #expect(contextsByMessageID["geo-del-1"] == .nostrGeo("9q8yy"))
+        #expect(contextsByMessageID["geo-read-1"] == .nostrGeo("9q8yy"))
+        #expect(contextsByMessageID["geo-pm-1"] == .nostrGeo("9q8yy"))
+        #expect(contextsByMessageID["geo-pm-2"] == .nostrGeo("9q8yy"))
+        #expect(contextsByMessageID["unmapped-del-1"] == expectedUnmapped)
+        #expect(contextsByMessageID["unmapped-read-1"] == expectedUnmapped)
+        withExtendedLifetime(transport) {}
+    }
+
+    @Test("geohashIsolationContext fails closed when currentIdentity is nil, throws, changes, or geohash-mapped")
+    @MainActor
+    func geohashIsolationContextFailsClosedAcrossMissingRotatedAndMappedIdentities() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let firstAccount = try NostrIdentity.generate()
+        let rotatedAccount = try NostrIdentity.generate()
+        let mappedGeo = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+
+        enum IdentityBehavior {
+            case present(NostrIdentity)
+            case missing
+            case throwError
+        }
+        struct TestKeychainError: Error {}
+
+        var behavior: IdentityBehavior = .missing
+        let dispatched = OSAllocatedUnfairLock(initialState: [(id: String, context: TorURLSession.IsolationContext)]())
+        let probe = NostrTransportProbe()
+        let pacer = NostrTransport.AckPacer { delay, action in
+            probe.enqueueScheduledAction(delay: delay, action: action)
+        }
+
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: {
+                    switch behavior {
+                    case .present(let id):
+                        return id
+                    case .missing:
+                        return nil
+                    case .throwError:
+                        throw TestKeychainError()
+                    }
+                },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                scheduleAfter: { _, action in action() },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                ackPacer: pacer,
+                peerInteropStore: NostrPeerInteropStore(),
+                sendEventIsolated: { event, ctx in
+                    if let decoded = try? decodeEmbeddedPayload(from: event, recipient: recipient),
+                       let mid = String(data: decoded.payload.data, encoding: .utf8) {
+                        dispatched.withLock { $0.append((mid, ctx)) }
+                    }
+                },
+                geohashForIdentity: { id in
+                    id.publicKeyHex.lowercased() == mappedGeo.publicKeyHex.lowercased() ? "u4pru" : nil
+                }
+            )
+        )
+
+        // 1. currentIdentity == nil -> must NOT match or route onto .nostrDM.
+        transport.sendDeliveryAckGeohash(for: "nil-id", toRecipientHex: recipient.publicKeyHex, from: firstAccount)
+        let sentNil = await TestHelpers.waitUntil(
+            { dispatched.withLock { $0.count == 1 } && probe.scheduledActionCount == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(sentNil)
+        #expect(dispatched.withLock { $0.last?.context } == .nostrGeo("dm-\(firstAccount.publicKeyHex.lowercased().prefix(12))"))
+
+        // 2. currentIdentity throws -> must NOT route onto .nostrDM.
+        behavior = .throwError
+        try #require(probe.runNextScheduledAction())
+        transport.sendReadReceiptGeohash("throw-id", toRecipientHex: recipient.publicKeyHex, from: firstAccount)
+        let sentThrow = await TestHelpers.waitUntil(
+            { dispatched.withLock { $0.count == 2 } && probe.scheduledActionCount == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(sentThrow)
+        #expect(dispatched.withLock { $0.last?.context } == .nostrGeo("dm-\(firstAccount.publicKeyHex.lowercased().prefix(12))"))
+
+        // 3. Explicit geohash mapping wins over currentIdentity equality (fail-closed geohash isolation).
+        behavior = .present(mappedGeo)
+        try #require(probe.runNextScheduledAction())
+        transport.sendDeliveryAckGeohash(for: "mapped-wins", toRecipientHex: recipient.publicKeyHex, from: mappedGeo)
+        let sentMapped = await TestHelpers.waitUntil(
+            { dispatched.withLock { $0.count == 3 } && probe.scheduledActionCount == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(sentMapped)
+        #expect(dispatched.withLock { $0.last?.context } == .nostrGeo("u4pru"))
+
+        // 4. Identity rotates before a queued ACK dispatches -> pre-rotation ACK isolates away from the new account's .nostrDM.
+        behavior = .present(firstAccount)
+        try #require(probe.runNextScheduledAction())
+        transport.sendDeliveryAckGeohash(for: "pre-rotate-queued", toRecipientHex: recipient.publicKeyHex, from: firstAccount)
+        transport.sendDeliveryAckGeohash(for: "post-queue-before-rotate", toRecipientHex: recipient.publicKeyHex, from: firstAccount)
+        let sentFourth = await TestHelpers.waitUntil(
+            { dispatched.withLock { $0.count == 4 } && probe.scheduledActionCount == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(sentFourth)
+        behavior = .present(rotatedAccount)
+        try #require(probe.runNextScheduledAction())
+        let sentFifth = await TestHelpers.waitUntil(
+            { dispatched.withLock { $0.count == 5 } },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(sentFifth)
+        let records = dispatched.withLock { $0 }
+        #expect(records[3] == ("pre-rotate-queued", .nostrDM))
+        #expect(records[4].0 == "post-queue-before-rotate")
+        #expect(records[4].1 == .nostrGeo("dm-\(firstAccount.publicKeyHex.lowercased().prefix(12))"))
+        withExtendedLifetime(transport) {}
+    }
+
+    @Test("Inbound account DMs send DELIVERED and live READ ACKs on connected .nostrDM pool without opening duplicate pools")
+    @MainActor
+    func inboundAccountDMsTransmitAcksOverConnectedDMPoolWithoutOpeningDuplicatePool() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let accountIdentity = try NostrIdentity.generate()
+        let peerIdentity = try NostrIdentity.generate()
+        let meshPeerID = PeerID(str: "0123456789abcdef")
+
+        let registry = AccountDMRelaySessionRegistry()
+        let relayManager = NostrRelayManager(
+            dependencies: NostrRelayManagerDependencies(
+                activationAllowed: { true },
+                userTorEnabled: { true },
+                hasMutualFavorites: { true },
+                hasLocationPermission: { false },
+                mutualFavoritesPublisher: Just(Set([Data([0x01])])).eraseToAnyPublisher(),
+                locationPermissionPublisher: Just(.denied).eraseToAnyPublisher(),
+                torEnforced: { true },
+                torIsReady: { true },
+                torIsForeground: { true },
+                awaitTorReady: { $0(true) },
+                makeSession: { registry.session(for: .nostrDM) },
+                scheduleAfter: { delay, action in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
+                },
+                now: { Date() },
+                jitterUnit: { 0.5 },
+                notificationCenter: NotificationCenter(),
+                customRelays: { [] },
+                makeSessionForContext: { context in
+                    registry.session(for: context)
+                }
+            )
+        )
+
+        // Pre-connect the standing .nostrDM pool (the only pool live during a silent push wake).
+        // Non-.nostrDM sessions intentionally stall their handshake ping so any duplicate .nostrGeo("dm-...")
+        // socket cannot finish connecting before disconnect(), reproducing the 6s silent push drop.
+        relayManager.connect()
+        let standingConnected = await TestHelpers.waitUntil(
+            {
+                relayManager.isDMRelayConnected
+                    && NostrRelayManager.builtInRelays.allSatisfy {
+                        registry.connection(context: .nostrDM, url: $0) != nil
+                    }
+            },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(standingConnected)
+
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { accountIdentity },
+                registerPendingGiftWrap: { NostrRelayManager.registerPendingGiftWrap(id: $0) },
+                sendEvent: { relayManager.sendEvent($0, isolationContext: .nostrDM) },
+                scheduleAfter: { _, action in action() },
+                relayConnectivity: { relayManager.$isDMRelayConnected.eraseToAnyPublisher() },
+                peerInteropStore: NostrPeerInteropStore(),
+                sendEventIsolated: { event, ctx in
+                    relayManager.sendEvent(event, isolationContext: ctx)
+                },
+                sendEventImmediatelyIsolated: { event, ctx, completion in
+                    relayManager.sendEventImmediately(event, isolationContext: ctx, completion: completion)
+                },
+                geohashForIdentity: { id in
+                    relayManager.geohash(forDerivedPubkeyHex: id.publicKeyHex)
+                }
+            )
+        )
+        transport.senderPeerID = meshPeerID
+
+        transport.sendDeliveryAckGeohash(
+            for: "acct-msg-live-1",
+            toRecipientHex: peerIdentity.publicKeyHex,
+            from: accountIdentity
+        )
+        transport.sendReadReceiptGeohash(
+            "acct-msg-live-1",
+            toRecipientHex: peerIdentity.publicKeyHex,
+            from: accountIdentity
+        )
+
+        let expectedRelay = try #require(NostrRelayManager.builtInRelays.first)
+        let dmConn = try #require(registry.connection(context: .nostrDM, url: expectedRelay))
+
+        let acksSent = await TestHelpers.waitUntil(
+            { dmConn.sentEventIDs().count == 2 },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(acksSent, "DELIVERED and live READ ACKs must transmit immediately over the connected .nostrDM socket")
+        #expect(relayManager.debugPendingMessageQueueCount == 0)
+        for relay in NostrRelayManager.builtInRelays {
+            #expect(relayManager.debugActivePoolContexts(for: relay) == [.nostrDM])
+        }
+        #expect(registry.requestedContexts == [.nostrDM])
+
+        // Simulate silent push wake teardown after 6s: ACKs already left on .nostrDM.
+        relayManager.disconnect()
+
+        let decodedTypes = try dmConn.sentEvents().map { event -> (NoisePayloadType, String) in
+            let decoded = try decodeEmbeddedPayload(from: event, recipient: peerIdentity)
+            let mid = try #require(String(data: decoded.payload.data, encoding: .utf8))
+            #expect(decoded.packet.recipientID == nil)
+            #expect(decoded.packet.senderID != meshPeerID.routingData)
+            return (decoded.payload.type, mid)
+        }
+        #expect(decodedTypes.count == 2)
+        #expect(decodedTypes.contains { $0.0 == .delivered && $0.1 == "acct-msg-live-1" })
+        #expect(decodedTypes.contains { $0.0 == .readReceipt && $0.1 == "acct-msg-live-1" })
+        withExtendedLifetime(transport) {}
+    }
+
+    @Test("sendPrivateMessageConfirmed invokes completion(false, nil) when transport deallocates before execution")
+    @MainActor
+    func sendPrivateMessageConfirmedCompletesFalseWhenTransportDeallocates() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let noiseKey = Data((200..<232).map(UInt8.init))
+        let peerID = PeerID(hexData: noiseKey).toShort()
+        let relationship = makeRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: recipient.npub,
+            peerNickname: "Ephemeral"
+        )
+        let currentIdentityCalled = OSAllocatedUnfairLock(initialState: false)
+        let sendCalled = OSAllocatedUnfairLock(initialState: false)
+        let results = OSAllocatedUnfairLock(initialState: [(accepted: Bool, npub: String?)]())
+        weak var weakTransport: NostrTransport?
+
+        do {
+            var transport: NostrTransport? = NostrTransport(
+                keychain: keychain,
+                idBridge: idBridge,
+                dependencies: NostrTransport.Dependencies(
+                    notificationCenter: NotificationCenter(),
+                    loadFavorites: { [noiseKey: relationship] },
+                    favoriteStatusForNoiseKey: { $0 == noiseKey ? relationship : nil },
+                    favoriteStatusForPeerID: { $0 == peerID ? relationship : nil },
+                    currentIdentity: {
+                        currentIdentityCalled.withLock { $0 = true }
+                        return sender
+                    },
+                    registerPendingGiftWrap: { _ in },
+                    sendEvent: { _ in sendCalled.withLock { $0 = true } },
+                    sendEventImmediately: { _, completion in
+                        sendCalled.withLock { $0 = true }
+                        completion(true)
+                    },
+                    scheduleAfter: { _, _ in },
+                    relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                    peerInteropStore: NostrPeerInteropStore()
+                )
+            )
+            weakTransport = transport
+            transport?.sendPrivateMessageConfirmed(
+                "drop on dealloc",
+                to: peerID,
+                messageID: "pm-dealloc-1",
+                timestamp: nil
+            ) { accepted, npub in
+                results.withLock { $0.append((accepted, npub)) }
+            }
+            // Deallocate synchronously before the spawned MainActor Task begins executing.
+            transport = nil
+        }
+
+        #expect(weakTransport == nil)
+
+        let settled = await TestHelpers.waitUntil(
+            { results.withLock { $0.count == 1 } },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(settled)
+
+        let recorded = results.withLock { $0 }
+        #expect(recorded.count == 1)
+        #expect(recorded[0].accepted == false)
+        #expect(recorded[0].npub == nil)
+        #expect(!currentIdentityCalled.withLock { $0 })
+        #expect(!sendCalled.withLock { $0 })
+    }
 }
 
 private enum NostrTransportTestError: Error {
@@ -1330,5 +2146,108 @@ private final class AckOrderRecorder: @unchecked Sendable {
         lock.lock()
         orderStorage.append(index)
         lock.unlock()
+    }
+}
+
+private final class AccountDMRelaySessionRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sessions: [TorURLSession.IsolationContext: AccountDMRelayMockSession] = [:]
+    private var order: [TorURLSession.IsolationContext] = []
+
+    var requestedContexts: [TorURLSession.IsolationContext] {
+        lock.withLock { order }
+    }
+
+    func session(for context: TorURLSession.IsolationContext) -> AccountDMRelayMockSession {
+        lock.withLock {
+            if let existing = sessions[context] {
+                return existing
+            }
+            order.append(context)
+            let created = AccountDMRelayMockSession(completePingImmediately: context == .nostrDM)
+            sessions[context] = created
+            return created
+        }
+    }
+
+    func connection(context: TorURLSession.IsolationContext, url: String) -> AccountDMRelayMockConnection? {
+        lock.withLock {
+            sessions[context]?.latestConnection(for: url)
+        }
+    }
+}
+
+private final class AccountDMRelayMockSession: NostrRelaySessionProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private let completePingImmediately: Bool
+    private var connectionsByURL: [String: [AccountDMRelayMockConnection]] = [:]
+
+    init(completePingImmediately: Bool) {
+        self.completePingImmediately = completePingImmediately
+    }
+
+    func webSocketTask(with url: URL) -> NostrRelayConnectionProtocol {
+        lock.withLock {
+            let conn = AccountDMRelayMockConnection(completePingImmediately: completePingImmediately)
+            connectionsByURL[url.absoluteString, default: []].append(conn)
+            return conn
+        }
+    }
+
+    func latestConnection(for url: String) -> AccountDMRelayMockConnection? {
+        lock.withLock { connectionsByURL[url]?.last }
+    }
+}
+
+private final class AccountDMRelayMockConnection: NostrRelayConnectionProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private let completePingImmediately: Bool
+    private var sentStrings: [String] = []
+
+    init(completePingImmediately: Bool) {
+        self.completePingImmediately = completePingImmediately
+    }
+
+    func resume() {}
+
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        _ = closeCode
+        _ = reason
+    }
+
+    func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping @Sendable (Error?) -> Void) {
+        if case .string(let text) = message {
+            lock.withLock { sentStrings.append(text) }
+        }
+        completionHandler(nil)
+    }
+
+    func receive(completionHandler: @escaping @Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void) {
+        _ = completionHandler
+    }
+
+    func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void) {
+        if completePingImmediately {
+            pongReceiveHandler(nil)
+        }
+    }
+
+    func sentEvents() -> [NostrEvent] {
+        let snapshot = lock.withLock { sentStrings }
+        return snapshot.compactMap { raw -> NostrEvent? in
+            guard let data = raw.data(using: .utf8),
+                  let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+                  arr.count >= 2,
+                  (arr[0] as? String) == "EVENT",
+                  let dict = arr[1] as? [String: Any],
+                  let event = try? NostrEvent(from: dict) else {
+                return nil
+            }
+            return event
+        }
+    }
+
+    func sentEventIDs() -> [String] {
+        sentEvents().map(\.id)
     }
 }

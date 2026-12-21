@@ -52,16 +52,25 @@ extension ChatViewModel {
         // Invalidate detached media preparation, in-flight geohash PoW mining,
         // uncommitted public timeline batches, and close live capture file
         // handles before clearing state or removing the media directory.
+        commandProcessor.resetForPanic()
         outgoingCoordinator.resetForPanic()
         publicMessagePipeline.reset()
         mediaTransferCoordinator.resetForPanic()
         liveVoiceCoordinator.resetForPanic()
+        lifecycleCoordinator.resetForPanic()
         privateChatClearGeneration &+= 1
+        cachedMyFriendInvite = nil
         queuedPrivateChatClears.removeAll(keepingCapacity: false)
         privateChatClearInFlight = false
 
+        // Fence the Notification Service Extension before emptying Notification
+        // Center. Clearing the bridge deletes its shared key and advances its
+        // generation, so a push decrypted from here on cannot commit or show a
+        // preview. The full push wipe below clears the bridge again.
+        panicNotificationOperations.fenceExtension()
+
         // Remove delivered and pending local notifications from Notification Center.
-        NotificationService.shared.clearAllNotificationsForPanic()
+        panicNotificationOperations.clear()
 
         // Deny and release any clear-media confirmations before identities,
         // message state, and local files are wiped.
@@ -71,11 +80,7 @@ extension ChatViewModel {
         // single-writer ConversationStore; the derived `messages` view and
         // the legacy mirror empty with it)
         conversations.clearAll()
-        clearPendingGeohashSystemMessages()
-        torStatusAnnounced = false
-        torInitialReadyAnnounced = false
-        torRestartPending = false
-        torStallAnnounced = false
+        clearTorTransientActivity()
         torBlocked = false
         NostrProtocol.clearCachedSharedKeys()
         InboxPinnedChats.clear()
@@ -93,6 +98,7 @@ extension ChatViewModel {
         // Clear UserDefaults identity data
         userDefaults.removeObject(forKey: "bitchat.noiseIdentityKey")
         userDefaults.removeObject(forKey: "bitchat.messageRetentionKey")
+        userDefaults.removeObject(forKey: DMRelayListPublisher.digestKey)
         PostExpiry.clearPersisted(in: userDefaults)
 
         // Wipe persisted location state (selected channel, teleport set,
@@ -116,16 +122,13 @@ extension ChatViewModel {
         peerIndex.removeAll(keepingCapacity: false)
         locationPresenceStore.reset()
         publicRateLimiter.reset()
-        TransferProgressManager.shared.resetForPanic()
         messageFormatter.resetForPanic()
+        MessageRenderCache.shared.resetForPanic()
         lastGeoNotificationAt.removeAll(keepingCapacity: false)
         clearGeoDeliveryAcksForPanic()
         if !TestEnvironment.isRunningTests {
             ClipboardHelper.clearForPanic()
         }
-
-        // Clear persistent favorites from keychain
-        FavoritesPersistenceService.shared.clearAllFavorites()
 
         // Drop courier mail carried for third parties (memory and disk),
         // our own queued outbox, encrypted private history, the carried
@@ -136,18 +139,18 @@ extension ChatViewModel {
         expirationSweepTask = nil
         encryptedHistoryStore.wipe()
         PrivacyModeSettings.resetForPanic(in: userDefaults)
-        CourierStore.shared.wipe()
-        BridgeCourierService.shared.wipe()
-        BridgeService.shared.resetForPanic()
-        GatewayService.shared.resetForPanic()
         messageRouter.wipeOutbox()
-        GossipMessageArchive.wipeDefault()
+        let gossipArchiveWipeCompleted = GossipMessageArchive.wipeDefault()
+        if !gossipArchiveWipeCompleted {
+            SecureLogger.error(
+                "Panic gossip archive cleanup incomplete; recovery remains pending",
+                category: .security
+            )
+        }
 
-        // Ambient-liveliness bookkeeping: sampled nearby-chat previews and
-        // legacy persisted activity keys
-        GeohashChatActivityTracker.shared.clear()
+        // Ambient-liveliness bookkeeping and persisted preference resets
         UserDefaults.standard.removeObject(forKey: "chat.bitchat.storeAndForwardMetrics")
-        ChatViewModelBootstrapper.deleteRetiredMeshSightingsData(from: .standard)
+        ChatViewModelBootstrapper.deleteRetiredUserDefaults(from: .standard)
         MeshEchoSettings.reset()
         NotificationPrivacySettings.reset()
         // The spam filter keeps recent message text and sender keys for its repeat checks
@@ -159,30 +162,18 @@ extension ChatViewModel {
         // Live voice streams before release and plays strangers out loud, so a
         // wiped device comes back with it off, like a fresh install.
         PTTSettings.reset()
-        NearbyNotesCounter.shared.resetForPanic()
-        HomeFeedManager.shared.resetForPanic()
-        LocationNotesPool.shared.resetForPanic()
         LocationNotesDependencies.clearCachedIdentitiesForPanic()
-        NostrFollowsStore.shared.resetForPanic()
-        NostrProfileStore.shared.resetForPanic()
-        BlossomMediaService.shared.resetForPanic()
-        WaveformCache.shared.resetForPanic()
-        VoiceNotePlaybackCoordinator.shared.stopAllForPanic()
-        LocalWebOfTrustService.shared.resetForPanic()
-        ImageDownsampler.resetForPanic()
         CashuTokenDecoder.resetForPanic()
-        CashuMintClient.shared.resetForPanic()
-        CashuWalletStore.shared.wipe()
-        NostrPeerInteropStore.shared.resetForPanic()
-        CrewRadarStore.shared.wipe()
         LocationStateManager.shared.setCrewCoordinateCaptureEnabled(false)
-        DeviceLinkingService.shared.resetForPanic()
-        // Wipe all local push state & OS APNs registration synchronously now;
-        // the pre-signed revocation request is dispatched after `panicNetworkLifecycle.restart()`
-        // below so a freshly restarted Tor instance can transmit it fail-closed.
-        PushWakeupService.shared.wipeLocalStateForPanic()
         PublicChatModel.clearPersistedLastViewedMeshTimestamp()
         Color.clearPeerColorCache()
+
+        // Drain all registered singleton caches, persistent stores, and runtime
+        // services deterministically by phase (.caches -> .persistentStores -> .runtimeState).
+        // Note: PushWakeupService.shared.preparePanicRevocation() already ran above
+        // before Keychain wipe; the pre-signed revocation request is dispatched after
+        // `panicNetworkLifecycle.restart()` below.
+        let registryWipeCompleted = PanicWipeRegistry.shared.wipeAll()
 
         // Drop private group outbox, keys, and rosters (keychain + disk)
         groupCoordinator.resetForPanic()
@@ -190,13 +181,6 @@ extension ChatViewModel {
         nostrPeerRouteStore.wipe()
         privateConversationCoordinator.resetForPanic()
         messageRouter.nostrTransport?.updateAdditionalNostrRoutes([:])
-        // Drop cached peers' prekey bundles (who we could write to is
-        // metadata too). Our own prekey privates are keychain-backed and go
-        // with deleteAllKeychainData above plus the identity reset below.
-        PrekeyBundleStore.shared.wipe()
-        // Drop bulletin-board posts and tombstones (memory and disk); board
-        // posts are signed with our identity key and persist for days.
-        BoardStore.shared.wipe()
 
         // Drop any share-extension handoff staged in the app group. The normal
         // panic path clears this through AppChromeModel.onPanicWipe, but the
@@ -207,8 +191,7 @@ extension ChatViewModel {
             SharedContentStore(defaults: sharedDefaults).discardAll()
         }
 
-        // Clear cached QR verification payload and pending verification state.
-        VerificationService.shared.resetForPanic()
+        // Clear instance-scoped verification coordinator state.
         verificationCoordinator.resetForPanic()
 
         // Clear autocomplete state
@@ -247,6 +230,7 @@ extension ChatViewModel {
         // decrypt spawned just before the wipe still holds a pre-wipe key and
         // ciphertext; bump the pipeline's wipe generation so its result is
         // dropped at the main-actor delivery hop instead of landing here.
+        nostrCoordinator.subscriptions.resetForPanic()
         nostrCoordinator.inbound.invalidateInFlightDecrypts()
         nostrRelayManager = nil
         geohashNostrTransportStorage = nil
@@ -254,11 +238,11 @@ extension ChatViewModel {
         // Clear Nostr identity associations
         idBridge.clearAllAssociations()
 
-        // Wipe cached geo relay list and Arti Tor state on disk (keep unit
-        // tests away from the host user's Application Support tree).
+        // Wipe Arti Tor state on disk (keep unit tests away from the host
+        // user's Application Support tree). `GeoRelayDirectory.shared` is
+        // already drained above via `PanicWipeRegistry.shared.wipeAll()`.
         var torStateWipeCompleted = true
         if !TestEnvironment.isRunningTests {
-            GeoRelayDirectory.shared.resetForPanic()
             torStateWipeCompleted = TorManager.shared.wipeStateDirectoryForPanic()
         }
 
@@ -288,7 +272,10 @@ extension ChatViewModel {
         let panicCompleted: Bool
         do {
             try panicRecoveryOperations.wipeMedia(recoveryIntent)
-            if keychainWipeCompleted && torStateWipeCompleted {
+            if keychainWipeCompleted
+                && torStateWipeCompleted
+                && gossipArchiveWipeCompleted
+                && registryWipeCompleted {
                 try panicRecoveryOperations.complete()
                 panicCompleted = true
                 SecureLogger.info(
@@ -308,6 +295,10 @@ extension ChatViewModel {
             )
         }
         setPanicRecoveryBlocked(!panicCompleted)
+
+        // Sweep Notification Center once more. An extension run that committed
+        // just before the fence can deliver its banner after the first sweep.
+        panicNotificationOperations.clear()
 
         // BCH-01-013: Clear iOS app switcher snapshots. Keep tests away from
         // the host user's real cache tree just as the default media wipe does.
@@ -359,6 +350,39 @@ extension ChatViewModel {
             String(localized: "system.panic.completed", defaultValue: "all data wiped — new identity created", comment: "System message confirming a successful panic wipe")
         )
 
+        return true
+    }
+
+    /// Re-evaluates panic-recovery state after an indeterminate startup check
+    /// (when storage was unreadable at launch). Never initiates a destructive
+    /// wipe without an affirmative `true` from `panicRecoveryOperations.isPending()`.
+    /// Returns `true` when services are unblocked (either no wipe was pending
+    /// or a confirmed pending wipe completed cleanly).
+    @MainActor
+    @discardableResult
+    func retryPanicRecoveryCheck(restartServices: Bool = true) -> Bool {
+        let isPending: Bool
+        do {
+            isPending = try panicRecoveryOperations.isPending()
+        } catch {
+            setPanicRecoveryBlocked(true)
+            SecureLogger.error(
+                "Panic-recovery recheck still indeterminate; keeping services suspended: \(error)",
+                category: .security
+            )
+            return false
+        }
+
+        if isPending {
+            return panicClearAllData(restartServices: restartServices)
+        }
+
+        setPanicRecoveryBlocked(false)
+        if let panicTransport = meshService as? PanicResettingTransport {
+            panicTransport.completePanicReset(restartServices: restartServices)
+        } else if restartServices {
+            meshService.startServices()
+        }
         return true
     }
 

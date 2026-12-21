@@ -74,14 +74,26 @@ struct WalkiePadGestureTracker: Equatable, Sendable {
     }
 }
 
+enum WalkieTalkieOwner: Hashable, Sendable {
+    case pad
+}
+
+enum WalkiePadSecondaryControl: Equatable, Sendable {
+    case lockedCancel
+    case activeGestureHint
+    case foreignActiveHidden
+    case briefHint(String)
+    case idleHint
+}
+
 struct WalkieTalkieSheetView: View {
     @Environment(ConversationUIModel.self) private var conversationUIModel
     @Environment(PrivateConversationModel.self) private var privateConversationModel
     @Environment(PeerListModel.self) private var peerListModel
     var voiceRecordingVM: VoiceRecordingViewModel
-    private let pttPreferences = PTTPreferences.shared
+    private let pttPreferences: PTTPreferences
     #if os(iOS)
-    @ObservedObject private var systemPTT = SystemPTTChannelManager.shared
+    @ObservedObject private var systemPTT: SystemPTTChannelManager
     #endif
     @Environment(\.dismiss) private var dismiss
     @Environment(\.contentFlexLayout) private var flexLayout
@@ -91,9 +103,39 @@ struct WalkieTalkieSheetView: View {
     @State private var isSlideCanceling = false
     @State private var isApproachingLock = false
     @State private var padDragOffset: CGSize = .zero
-    @State private var walkieOwnerID = UUID()
     @State private var padGestureTracker = WalkiePadGestureTracker()
     @GestureState private var isPadPressed = false
+    @State private var activePadHoldGeneration: UInt64?
+
+    @MainActor
+    static func handlePadDisappear(
+        voiceRecordingVM: VoiceRecordingViewModel,
+        activePadHoldGeneration: inout UInt64?
+    ) {
+        if let generation = activePadHoldGeneration, !voiceRecordingVM.isLockedRecording {
+            voiceRecordingVM.controlRemoved(
+                owner: WalkieTalkieOwner.pad,
+                expectedGeneration: generation
+            )
+        }
+        activePadHoldGeneration = nil
+    }
+
+    @MainActor
+    static func secondaryControl(for voiceRecordingVM: VoiceRecordingViewModel) -> WalkiePadSecondaryControl {
+        if voiceRecordingVM.isLockedRecording && voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad) {
+            return .lockedCancel
+        }
+        if voiceRecordingVM.state.isActive {
+            return voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad)
+                ? .activeGestureHint
+                : .foreignActiveHidden
+        }
+        if let hint = voiceRecordingVM.briefHint {
+            return .briefHint(hint)
+        }
+        return .idleHint
+    }
 
     /// Whether the user can switch channels from inside the Walkie-Talkie deck.
     /// Switching from a DM to Nearby dismisses the DM sheet cleanly; switching
@@ -102,6 +144,23 @@ struct WalkieTalkieSheetView: View {
     /// True when embedded inside the Nearby Live Mesh Cockpit on iPhone Duo
     /// (hides modal close chrome and defers alerts to the root container).
     var isEmbedded: Bool = false
+
+    @MainActor
+    init(
+        voiceRecordingVM: VoiceRecordingViewModel,
+        allowsChannelSwitching: Bool = true,
+        isEmbedded: Bool = false,
+        services: AppViewServices? = nil
+    ) {
+        let resolvedServices = services ?? .live
+        self.voiceRecordingVM = voiceRecordingVM
+        self.allowsChannelSwitching = allowsChannelSwitching
+        self.isEmbedded = isEmbedded
+        self.pttPreferences = resolvedServices.pttPreferences
+        #if os(iOS)
+        _systemPTT = ObservedObject(wrappedValue: resolvedServices.systemPTTChannelManager)
+        #endif
+    }
 
     /// Modal sheet minimum frame on macOS; embedded split-layout panes must
     /// yield to the split column width/height instead of overflowing.
@@ -119,6 +178,37 @@ struct WalkieTalkieSheetView: View {
     }
     /// Extra clearance below iOS's visible drag indicator on modal sheets.
     static let iOSModalTopPadding: CGFloat = 24
+
+    static func shouldShowSystemPTTControl(for systemPTT: SystemPTTChannelManager) -> Bool {
+        systemPTT.isRuntimeSupported
+    }
+
+    @MainActor
+    static func toggleSystemPTT(
+        info: SystemPTTChannelInfo,
+        systemPTT: SystemPTTChannelManager,
+        defaults: UserDefaults = .standard
+    ) {
+        guard systemPTT.status != .connecting else { return }
+        if systemPTT.isActive {
+            systemPTT.leaveCurrentChannel()
+            return
+        }
+        guard !PTTSettings.liveVoiceEnabled(in: defaults) else {
+            systemPTT.joinChannel(info)
+            return
+        }
+        let expectedRevision = PTTSettings.liveVoiceRevision(in: defaults)
+        systemPTT.joinChannel(info) {
+            guard PTTSettings.liveVoiceRevision(in: defaults) == expectedRevision,
+                  !PTTSettings.liveVoiceEnabled(in: defaults) else { return }
+            if defaults === UserDefaults.standard {
+                PTTPreferences.shared.setLiveVoiceEnabled(true)
+            } else {
+                PTTSettings.setLiveVoiceEnabled(true, in: defaults)
+            }
+        }
+    }
     #endif
 
     private var modalTopPadding: CGFloat {
@@ -352,9 +442,10 @@ struct WalkieTalkieSheetView: View {
             isSlideCanceling = false
             isApproachingLock = false
             padDragOffset = .zero
-            if voiceRecordingVM.state.isActive && !voiceRecordingVM.isLockedRecording {
-                voiceRecordingVM.controlRemoved(owner: walkieOwnerID)
-            }
+            Self.handlePadDisappear(
+                voiceRecordingVM: voiceRecordingVM,
+                activePadHoldGeneration: &activePadHoldGeneration
+            )
         }
         .alert(
             Text(String(localized: "voice.error.title", defaultValue: "Recording error", comment: "Title of the voice recording error alert")),
@@ -451,14 +542,14 @@ struct WalkieTalkieSheetView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "radio")
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.bitchatSystem(size: 14, weight: .semibold))
                             .foregroundColor(isLiveReady ? palette.accent : palette.secondary)
                         Text(currentChannelName)
                             .bitchatFont(size: 16, weight: .bold)
                             .foregroundColor(palette.primary)
                             .lineLimit(1)
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.bitchatSystem(size: 11, weight: .semibold))
                             .foregroundColor(palette.secondary)
                     }
                     .padding(.horizontal, 12)
@@ -480,7 +571,7 @@ struct WalkieTalkieSheetView: View {
             } else {
                 HStack(spacing: 6) {
                     Image(systemName: "radio")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.bitchatSystem(size: 14, weight: .semibold))
                         .foregroundColor(isLiveReady ? palette.accent : palette.secondary)
                     Text(currentChannelName)
                         .bitchatFont(size: 16, weight: .bold)
@@ -576,7 +667,7 @@ struct WalkieTalkieSheetView: View {
 
             HStack(spacing: 6) {
                 Image(systemName: status.icon)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.bitchatSystem(size: 11, weight: .semibold))
                     .foregroundColor(status.color)
                 Text(verbatim: status.text)
                     .bitchatFont(size: 11, weight: .medium)
@@ -627,7 +718,7 @@ struct WalkieTalkieSheetView: View {
                                 Text(policy.shortLabel)
                                     .bitchatFont(size: 10, weight: .semibold)
                                 Image(systemName: "chevron.down")
-                                    .font(.system(size: 8, weight: .semibold))
+                                    .font(.bitchatSystem(size: 8, weight: .semibold))
                             }
                             .foregroundColor(policy == .never ? palette.secondary : palette.accent)
                             .padding(.horizontal, 8)
@@ -744,7 +835,7 @@ struct WalkieTalkieSheetView: View {
 
                 VStack(spacing: 8) {
                     Image(systemName: padCenterIcon)
-                        .font(.system(size: 40, weight: .semibold))
+                        .font(.bitchatSystem(size: 40, weight: .semibold))
                         .foregroundColor(padForegroundColor)
 
                     if voiceRecordingVM.state.isActive {
@@ -766,7 +857,7 @@ struct WalkieTalkieSheetView: View {
                                     .monospacedDigit()
                             }
                             Text(
-                                voiceRecordingVM.isLockedRecording
+                                voiceRecordingVM.isLockedRecording && voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad)
                                 ? String(localized: "walkie.pad.tap_to_send", defaultValue: "Tap to send", comment: "Prompt on the locked walkie-talkie button")
                                 : (voiceRecordingVM.isLiveStreaming
                                     ? String(localized: "walkie.pad.on_air", defaultValue: "LIVE · ON AIR", comment: "Status shown on the walkie-talkie pad while transmitting live")
@@ -804,7 +895,7 @@ struct WalkieTalkieSheetView: View {
                     }
                     .onChanged { value in
                         guard canTalk else { return }
-                        if voiceRecordingVM.isLockedRecording {
+                        if voiceRecordingVM.isLockedRecording && voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad) {
                             return
                         }
                         if !padGestureTracker.pressStartedHold && voiceRecordingVM.state == .idle {
@@ -812,10 +903,13 @@ struct WalkieTalkieSheetView: View {
                             voiceRecordingVM.start(
                                 shouldShow: true,
                                 target: currentTarget,
-                                owner: walkieOwnerID
+                                owner: WalkieTalkieOwner.pad
                             )
+                            activePadHoldGeneration = voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad)
+                                ? voiceRecordingVM.holdGeneration
+                                : nil
                         }
-                        if voiceRecordingVM.state.isActive {
+                        if voiceRecordingVM.state.isActive && voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad) {
                             padDragOffset = value.translation
                             let cancelHit = VoiceSlideCancelGesture.shouldCancel(
                                 translationWidth: value.translation.width,
@@ -831,7 +925,7 @@ struct WalkieTalkieSheetView: View {
                                 isApproachingLock = lockHit
                                 if lockHit {
                                     padGestureTracker.markLockedDuringHold()
-                                    voiceRecordingVM.lockRecording()
+                                    voiceRecordingVM.lockRecording(owner: WalkieTalkieOwner.pad)
                                     padDragOffset = .zero
                                     isApproachingLock = false
                                     isSlideCanceling = false
@@ -841,13 +935,14 @@ struct WalkieTalkieSheetView: View {
                     }
                     .onEnded { _ in
                         guard canTalk else { return }
+                        activePadHoldGeneration = nil
                         if padGestureTracker.endNormally() {
                             return
                         }
-                        if voiceRecordingVM.isLockedRecording {
+                        if voiceRecordingVM.isLockedRecording && voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad) {
                             // Tapping the locked pad stops and sends.
                             voiceRecordingVM.stopLockedRecording(
-                                owner: walkieOwnerID,
+                                owner: WalkieTalkieOwner.pad,
                                 completion: conversationUIModel.sendVoiceNote(at:target:)
                             )
                             return
@@ -857,10 +952,10 @@ struct WalkieTalkieSheetView: View {
                         isApproachingLock = false
                         padDragOffset = .zero
                         if shouldCancel {
-                            voiceRecordingVM.cancel(owner: walkieOwnerID)
+                            voiceRecordingVM.cancel(owner: WalkieTalkieOwner.pad)
                         } else {
                             voiceRecordingVM.finish(
-                                owner: walkieOwnerID,
+                                owner: WalkieTalkieOwner.pad,
                                 completion: conversationUIModel.sendVoiceNote(at:target:)
                             )
                         }
@@ -872,13 +967,14 @@ struct WalkieTalkieSheetView: View {
                 // firing `DragGesture.onEnded`. Cancel unlocked holds cleanly.
                 let action = padGestureTracker.handleGestureStateChanged(
                     isPressed: pressed,
-                    isLockedRecording: voiceRecordingVM.isLockedRecording
+                    isLockedRecording: voiceRecordingVM.isLockedRecording && voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad)
                 )
                 if action == .cancelActiveHold {
+                    activePadHoldGeneration = nil
                     isSlideCanceling = false
                     isApproachingLock = false
                     padDragOffset = .zero
-                    voiceRecordingVM.cancel(owner: walkieOwnerID)
+                    voiceRecordingVM.cancel(owner: WalkieTalkieOwner.pad)
                 }
             }
             .accessibilityLabel(
@@ -889,24 +985,36 @@ struct WalkieTalkieSheetView: View {
             .accessibilityAddTraits(.isButton)
             .accessibilityAction {
                 guard canTalk else { return }
-                if voiceRecordingVM.state.isActive {
-                    voiceRecordingVM.finish(
-                        owner: walkieOwnerID,
-                        completion: conversationUIModel.sendVoiceNote(at:target:)
-                    )
-                } else {
+                if voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad) {
+                    activePadHoldGeneration = nil
+                    if voiceRecordingVM.isLockedRecording {
+                        voiceRecordingVM.stopLockedRecording(
+                            owner: WalkieTalkieOwner.pad,
+                            completion: conversationUIModel.sendVoiceNote(at:target:)
+                        )
+                    } else {
+                        voiceRecordingVM.finish(
+                            owner: WalkieTalkieOwner.pad,
+                            completion: conversationUIModel.sendVoiceNote(at:target:)
+                        )
+                    }
+                } else if voiceRecordingVM.state == .idle {
                     voiceRecordingVM.start(
                         shouldShow: true,
                         target: currentTarget,
-                        owner: walkieOwnerID
+                        owner: WalkieTalkieOwner.pad
                     )
+                    activePadHoldGeneration = voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad)
+                        ? voiceRecordingVM.holdGeneration
+                        : nil
                 }
             }
 
             // Secondary gesture hint / locked-mode cancel action
-            if voiceRecordingVM.isLockedRecording {
+            switch Self.secondaryControl(for: voiceRecordingVM) {
+            case .lockedCancel:
                 Button(role: .destructive) {
-                    voiceRecordingVM.cancel(owner: walkieOwnerID)
+                    voiceRecordingVM.cancel(owner: WalkieTalkieOwner.pad)
                 } label: {
                     Label(
                         String(localized: "common.cancel", defaultValue: "Cancel", comment: "Cancel locked recording"),
@@ -919,7 +1027,7 @@ struct WalkieTalkieSheetView: View {
                     .background(Capsule().fill(Color.red.opacity(0.14)))
                 }
                 .buttonStyle(.plain)
-            } else if voiceRecordingVM.state.isActive {
+            case .activeGestureHint:
                 Text(
                     String(
                         localized: "walkie.pad.gesture_hint",
@@ -929,27 +1037,37 @@ struct WalkieTalkieSheetView: View {
                 )
                 .bitchatFont(size: 12)
                 .foregroundColor(palette.secondary)
-            } else if let hint = voiceRecordingVM.briefHint {
+            case .foreignActiveHidden:
+                padIdleHintLabel
+                    .hidden()
+                    .accessibilityHidden(true)
+            case .briefHint(let hint):
                 Text(verbatim: hint)
                     .bitchatFont(size: 12, weight: .medium)
                     .foregroundColor(palette.accent)
-            } else {
-                Text(
-                    String(
-                        localized: "walkie.pad.idle_hint",
-                        defaultValue: "Press and hold to talk · Release to send",
-                        comment: "Idle guidance shown below the push-to-talk pad"
-                    )
-                )
-                .bitchatFont(size: 12)
-                .foregroundColor(palette.secondary)
+            case .idleHint:
+                padIdleHintLabel
             }
         }
     }
 
+    private var padIdleHintLabel: some View {
+        Text(
+            String(
+                localized: "walkie.pad.idle_hint",
+                defaultValue: "Press and hold to talk · Release to send",
+                comment: "Idle guidance shown below the push-to-talk pad"
+            )
+        )
+        .bitchatFont(size: 12)
+        .foregroundColor(palette.secondary)
+    }
+
     private var padCenterIcon: String {
         if isSlideCanceling { return "trash.fill" }
-        if voiceRecordingVM.isLockedRecording { return "lock.fill" }
+        if voiceRecordingVM.isLockedRecording && voiceRecordingVM.isOwned(by: WalkieTalkieOwner.pad) {
+            return "lock.fill"
+        }
         if voiceRecordingVM.state.isActive {
             return voiceRecordingVM.isLiveStreaming ? "dot.radiowaves.left.and.right" : "waveform"
         }
@@ -970,7 +1088,7 @@ struct WalkieTalkieSheetView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: pttPreferences.isAutoListenMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.bitchatSystem(size: 13, weight: .semibold))
                         Text(
                             pttPreferences.isAutoListenMuted
                             ? String(localized: "walkie.control.speaker_muted", defaultValue: "Speaker muted", comment: "Walkie-talkie control pill when incoming live audio is muted")
@@ -1001,7 +1119,7 @@ struct WalkieTalkieSheetView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: pttPreferences.toneCuesEnabled ? "bell.badge.fill" : "bell.slash")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.bitchatSystem(size: 13, weight: .semibold))
                         Text(
                             pttPreferences.toneCuesEnabled
                             ? String(localized: "walkie.control.chirp_on", defaultValue: "Cue tones on", comment: "Walkie-talkie control pill when mic-key cue tones are enabled")
@@ -1025,34 +1143,31 @@ struct WalkieTalkieSheetView: View {
             }
 
             #if os(iOS)
-            systemPTTControlRow
+            if Self.shouldShowSystemPTTControl(for: systemPTT) {
+                systemPTTControlRow
+            }
             #endif
         }
     }
 
     #if os(iOS)
     private var systemPTTControlRow: some View {
-        VStack(spacing: 4) {
+        let isConnecting = (systemPTT.status == .connecting)
+        return VStack(spacing: 4) {
             Button {
-                if systemPTT.isActive {
-                    systemPTT.leaveCurrentChannel()
-                } else {
-                    if !pttPreferences.liveVoiceEnabled {
-                        pttPreferences.setLiveVoiceEnabled(true)
-                    }
-                    systemPTT.joinChannel(
-                        SystemPTTChannelInfo(
-                            channelKey: currentChannelKey,
-                            displayName: currentChannelName,
-                            target: currentTarget
-                        )
-                    )
-                }
+                Self.toggleSystemPTT(
+                    info: SystemPTTChannelInfo(
+                        channelKey: currentChannelKey,
+                        displayName: currentChannelName,
+                        target: currentTarget
+                    ),
+                    systemPTT: systemPTT
+                )
                 WalkieFeedback.detent()
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: systemPTT.isActive ? "lock.open.display" : "iphone.radiowaves.left.and.right")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.bitchatSystem(size: 13, weight: .semibold))
                     Text(
                         systemPTT.isActive
                         ? String(localized: "walkie.system_ptt.active", defaultValue: "Pinned to Lock Screen · Tap to Unpin", comment: "Button when iOS PushToTalk channel is active on Lock Screen and Dynamic Island")
@@ -1076,6 +1191,7 @@ struct WalkieTalkieSheetView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             .buttonStyle(.plain)
+            .disabled(isConnecting)
 
             if case .unavailable(let reason) = systemPTT.status {
                 Text(verbatim: reason)

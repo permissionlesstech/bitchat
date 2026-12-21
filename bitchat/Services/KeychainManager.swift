@@ -144,10 +144,11 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
         return body(false)
         #endif
     }
-    /// Every generic-password service owned by this app, including names used
-    /// by older releases. Keep custom services here so one-time security
-    /// migrations and panic deletion cannot silently miss them.
-    private static let additionalApplicationOwnedServices = [
+    /// Generic-password services owned by this app that belong in
+    /// `AfterFirstUnlockThisDeviceOnly`, including names used by older
+    /// releases. Keep custom background-readable services here so one-time
+    /// accessibility migrations and panic deletion cannot silently miss them.
+    private static let additionalAccessibilityMigrationServices = [
         "chat.bitchat.nostr",
         "chat.bitchat.nostr.follows",
         "chat.bitchat.nostr.profile",
@@ -161,6 +162,12 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
         "bitchat.keychain",
         "bitchat",
         "com.bitchat"
+    ]
+    /// Application-owned services that intentionally require stricter
+    /// accessibility (such as `WhenUnlockedThisDeviceOnly`). Included in
+    /// panic/reinstall cleanup only and excluded from accessibility migration.
+    private static let cleanupOnlyAdditionalServices = [
+        "chat.bitchat.sharedContent"
     ]
     // AfterFirstUnlock, not WhenUnlocked: the mesh keeps running with the
     // device locked (identity-cache saves failed with -25308 throughout
@@ -205,34 +212,175 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
         }
     }
 
-    static func applicationOwnedKeychainServices(primaryService: String) -> [String] {
+    /// Services eligible for the one-time `AfterFirstUnlockThisDeviceOnly`
+    /// accessibility migration. Excludes services like `*.sharedContent` that
+    /// intentionally keep `WhenUnlockedThisDeviceOnly`.
+    static func accessibilityMigrationKeychainServices(primaryService: String) -> [String] {
         var seen = Set<String>()
-        return ([primaryService, "\(primaryService).pushExt"] + additionalApplicationOwnedServices).filter {
+        return ([primaryService, "\(primaryService).pushExt"] + additionalAccessibilityMigrationServices).filter {
             seen.insert($0).inserted
         }
     }
 
-    static func pushKeychainAccessGroup(
-        primaryService: String,
-        appIdentifierPrefix: String? = Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String
-    ) -> String? {
-        guard let prefix = appIdentifierPrefix?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !prefix.isEmpty,
-              !prefix.contains("$(") else {
-            return nil
+    /// Every generic-password service owned by this app for panic and reinstall
+    /// deletion, including stricter-accessibility services like `*.sharedContent`.
+    static func applicationOwnedKeychainServices(primaryService: String) -> [String] {
+        var seen = Set<String>()
+        return (
+            accessibilityMigrationKeychainServices(primaryService: primaryService)
+                + ["\(primaryService).sharedContent"]
+                + cleanupOnlyAdditionalServices
+        ).filter {
+            seen.insert($0).inserted
         }
-        return "\(prefix)\(primaryService).push"
     }
 
-    /// Runs every service update even after one failure. Successful updates
-    /// are idempotent, while returning false keeps the one-time flag unset so
-    /// a later unlocked launch retries the incomplete migration.
+    static func resolvedAppIdentifierPrefix(
+        appIdentifierPrefix: String?,
+        developmentTeamID: String?
+    ) -> String? {
+        if let rawPrefix = appIdentifierPrefix?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawPrefix.isEmpty,
+           !rawPrefix.contains("$(") {
+            return rawPrefix.hasSuffix(".") ? rawPrefix : "\(rawPrefix)."
+        }
+        if let rawTeam = developmentTeamID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawTeam.isEmpty,
+           !rawTeam.contains("$("),
+           rawTeam.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
+            return "\(rawTeam)."
+        }
+        return nil
+    }
+
+    static func normalizedPushKeychainGroupSuffix(
+        pushKeychainGroup: String?,
+        primaryService: String
+    ) -> String {
+        if let rawGroup = pushKeychainGroup?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawGroup.isEmpty,
+           !rawGroup.contains("$(") {
+            return rawGroup
+        }
+        return "\(primaryService).push"
+    }
+
+    static func pushKeychainAccessGroup(
+        primaryService: String,
+        appIdentifierPrefix: String?
+    ) -> String? {
+        pushKeychainAccessGroup(
+            primaryService: primaryService,
+            appIdentifierPrefix: appIdentifierPrefix,
+            developmentTeamID: nil,
+            pushKeychainGroup: nil
+        )
+    }
+
+    static func pushKeychainAccessGroup(
+        primaryService: String,
+        appIdentifierPrefix: String?,
+        developmentTeamID: String?,
+        pushKeychainGroup: String? = nil
+    ) -> String? {
+        guard let prefix = resolvedAppIdentifierPrefix(
+            appIdentifierPrefix: appIdentifierPrefix,
+            developmentTeamID: developmentTeamID
+        ) else {
+            return nil
+        }
+        let suffix = normalizedPushKeychainGroupSuffix(
+            pushKeychainGroup: pushKeychainGroup,
+            primaryService: primaryService
+        )
+        return "\(prefix)\(suffix)"
+    }
+
+    static func shareKeychainAccessGroup(
+        primaryService: String,
+        appIdentifierPrefix: String?,
+        developmentTeamID: String? = nil,
+        shareKeychainGroup: String? = nil
+    ) -> String? {
+        guard let prefix = resolvedAppIdentifierPrefix(
+            appIdentifierPrefix: appIdentifierPrefix,
+            developmentTeamID: developmentTeamID
+        ) else {
+            return nil
+        }
+        if let rawGroup = shareKeychainGroup?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawGroup.isEmpty,
+           !rawGroup.contains("$(") {
+            return "\(prefix)\(rawGroup)"
+        }
+        return "\(prefix)\(primaryService).share"
+    }
+
+    static func shareKeychainAccessGroup(
+        primaryService: String,
+        bundle: Bundle = .main
+    ) -> String? {
+        shareKeychainAccessGroup(
+            primaryService: primaryService,
+            appIdentifierPrefix: bundle.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String,
+            developmentTeamID: bundle.object(forInfoDictionaryKey: "DevelopmentTeamID") as? String,
+            shareKeychainGroup: bundle.object(forInfoDictionaryKey: "ShareKeychainGroup") as? String
+        )
+    }
+
+    static func pushKeychainAccessGroup(
+        primaryService: String,
+        bundle: Bundle = .main
+    ) -> String? {
+        pushKeychainAccessGroup(
+            primaryService: primaryService,
+            appIdentifierPrefix: bundle.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String,
+            developmentTeamID: bundle.object(forInfoDictionaryKey: "DevelopmentTeamID") as? String,
+            pushKeychainGroup: bundle.object(forInfoDictionaryKey: "PushKeychainGroup") as? String
+        )
+    }
+
+    #if os(iOS)
+    /// Extracts the signed `<AppIdentifierPrefix>.` from an existing generic-password
+    /// item's `kSecAttrAccessGroup` attribute when an Apple Developer account uses a
+    /// legacy App ID prefix that differs from `DEVELOPMENT_TEAM`.
+    static func discoverRuntimeAppIdentifierPrefix(bundleID: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+            kSecReturnAttributes as String: true
+        ]
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let items = result as? [[String: Any]] else {
+            return nil
+        }
+        let bundleSuffix = ".\(bundleID)"
+        let pushSuffix = ".\(bundleID).push"
+        for item in items {
+            guard let group = item[kSecAttrAccessGroup as String] as? String,
+                  !group.isEmpty else { continue }
+            for suffix in [pushSuffix, bundleSuffix] where group.hasSuffix(suffix) {
+                let prefix = String(group.dropLast(suffix.count - 1)) // includes trailing "."
+                if prefix.count >= 2, !prefix.contains("$(") {
+                    return prefix
+                }
+            }
+        }
+        return nil
+    }
+    #endif
+
+    /// Runs every eligible service update even after one failure. Successful
+    /// updates are idempotent, while returning false keeps the one-time flag
+    /// unset so a later unlocked launch retries the incomplete migration.
+    /// Excludes cleanup-only stricter-accessibility services (`*.sharedContent`).
     static func migrateAccessibilityForApplicationOwnedServices(
         primaryService: String,
         updateService: (String) -> OSStatus
     ) -> Bool {
         var completed = true
-        for serviceName in applicationOwnedKeychainServices(
+        for serviceName in accessibilityMigrationKeychainServices(
             primaryService: primaryService
         ) {
             let status = updateService(serviceName)
@@ -272,12 +420,50 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
             || status == -34018
     }
 
+    /// Bulk-deletes every declared keychain access group (historical app group,
+    /// shared Push Notification Service Extension group, and shared Share
+    /// Extension group) even after one failure so extension-shared secrets
+    /// cannot survive uninstall/reinstall or panic wipe if enumeration misses them.
+    static func deleteApplicationOwnedAccessGroups(
+        appGroup: String,
+        pushAccessGroup: String?,
+        shareAccessGroup: String?,
+        deleteAccessGroup: (String) -> OSStatus
+    ) -> Bool {
+        var seen = Set<String>()
+        let accessGroups = ([appGroup] + [pushAccessGroup, shareAccessGroup].compactMap { $0 })
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        var completed = true
+        for accessGroup in accessGroups {
+            let status = deleteAccessGroup(accessGroup)
+            if !completedApplicationGroupDelete(status: status) {
+                completed = false
+            }
+        }
+        return completed
+    }
+
     #if os(iOS)
 
     private static let installMarkerAccount = "install_lifecycle_marker"
     private static let installMarkerDefaultsKey = "keychain.installLifecycleMarker.present"
     private static let installCleanupPendingDefaultsKey =
         "keychain.installLifecycleCleanup.pending"
+
+    /// Clears any staged Share Extension envelope and its sealing key during
+    /// iOS reinstall cleanup so stale handoff state cannot survive reinstall.
+    static func clearSharedContentForReinstall(
+        in defaults: UserDefaults? = nil,
+        keyStore: SharedContentKeyStore? = nil
+    ) {
+        if defaults == nil {
+            #if DEBUG
+            if TestEnvironment.isRunningTests { return }
+            #endif
+        }
+        guard let storeDefaults = defaults ?? BitchatApp.sharedUserDefaults() else { return }
+        SharedContentStore(defaults: storeDefaults, keyStore: keyStore).discardAll()
+    }
 
     /// Keychain items can survive app removal while the app container and its
     /// UserDefaults do not. The first version carrying this marker bootstraps
@@ -336,6 +522,7 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
                 return false
             }
             PushNotificationExtensionBridge.clearAll()
+            Self.clearSharedContentForReinstall()
 
             defaults.set(true, forKey: Self.installMarkerDefaultsKey)
             defaults.removeObject(
@@ -454,6 +641,42 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
         let result = delete(forKey: "identity_\(key)")
         SecureLogger.logKeyOperation(.delete, keyType: key, success: result)
         return result
+    }
+
+    func deleteIdentityKeys(withPrefix prefix: String) -> Bool {
+        guard installAccessAllowed() else { return false }
+        let base: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll
+        ]
+        var result: AnyObject?
+        let status = performSecItemWithAccessGroupFallback { withAccessGroup in
+            var q = base
+            if withAccessGroup { q[kSecAttrAccessGroup as String] = appGroup }
+            return SecItemCopyMatching(q as CFDictionary, &result)
+        }
+        if status == errSecItemNotFound { return true }
+        guard status == errSecSuccess, let items = result as? [[String: Any]] else {
+            SecureLogger.error(NSError(domain: "Keychain", code: Int(status)),
+                               context: "Unable to list identity keys for prefix deletion", category: .keychain)
+            return false
+        }
+
+        var allDeleted = true
+        for account in Self.identityAccounts(in: items, withPrefix: prefix) {
+            allDeleted = delete(forKey: account) && allDeleted
+        }
+        return allDeleted
+    }
+
+    /// Account names of the identity keys in `items` whose key name starts with `prefix`.
+    static func identityAccounts(in items: [[String: Any]], withPrefix prefix: String) -> [String] {
+        let fullPrefix = "identity_\(prefix)"
+        return items
+            .compactMap { $0[kSecAttrAccount as String] as? String }
+            .filter { $0.hasPrefix(fullPrefix) }
     }
 
     // MARK: - BCH-01-009: Methods with Proper Error Classification
@@ -705,6 +928,7 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
             )
         )
         let pushAccessGroup = Self.pushKeychainAccessGroup(primaryService: service)
+        let shareAccessGroup = Self.shareKeychainAccessGroup(primaryService: service)
         var enumerationCompleted = true
         let searchQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -738,6 +962,7 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
                     item[kSecAttrAccessGroup as String] as? String
                 guard accessGroup == appGroup
                         || (pushAccessGroup != nil && accessGroup == pushAccessGroup)
+                        || (shareAccessGroup != nil && accessGroup == shareAccessGroup)
                         || ownedServices.contains(itemService)
                 else {
                     continue
@@ -803,45 +1028,29 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
                 return status
             }
 
-        // Historical builds attempted this application-group identifier as a
-        // keychain access group. It is not currently entitled, so -34018
-        // means the scope is inapplicable rather than partially deleted.
-        let groupQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccessGroup as String: appGroup
-        ]
-        let groupStatus = SecItemDelete(groupQuery as CFDictionary)
-        var groupCompleted = Self.completedApplicationGroupDelete(
-            status: groupStatus
-        )
-        if !groupCompleted {
-            SecureLogger.error(
-                NSError(domain: "Keychain", code: Int(groupStatus)),
-                context: "Unable to delete historical application-group keychain items",
-                category: .keychain
-            )
-        }
-
-        // Delete the shared Notification Service Extension keychain access group
-        // (`$(AppIdentifierPrefix)chat.bitchat.push`) so a mirrored Nostr private
-        // key can never survive uninstall/reinstall or panic wipe.
-        if let pushAccessGroup {
-            let pushGroupQuery: [String: Any] = [
+        // Bulk-delete the historical app-group scope plus the shared Push
+        // Notification Service Extension (`*.push`) and Share Extension
+        // (`*.share`) keychain access groups so mirrored/staged extension keys
+        // can never survive uninstall/reinstall or panic wipe even if
+        // enumeration misses them.
+        let groupCompleted = Self.deleteApplicationOwnedAccessGroups(
+            appGroup: appGroup,
+            pushAccessGroup: pushAccessGroup,
+            shareAccessGroup: shareAccessGroup
+        ) { accessGroup in
+            let query: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
-                kSecAttrAccessGroup as String: pushAccessGroup
+                kSecAttrAccessGroup as String: accessGroup
             ]
-            let pushGroupStatus = SecItemDelete(pushGroupQuery as CFDictionary)
-            let pushGroupCompleted = Self.completedApplicationGroupDelete(
-                status: pushGroupStatus
-            )
-            if !pushGroupCompleted {
-                groupCompleted = false
+            let status = SecItemDelete(query as CFDictionary)
+            if !Self.completedApplicationGroupDelete(status: status) {
                 SecureLogger.error(
-                    NSError(domain: "Keychain", code: Int(pushGroupStatus)),
-                    context: "Unable to delete shared push keychain access-group items",
+                    NSError(domain: "Keychain", code: Int(status)),
+                    context: "Unable to delete keychain access-group items for \(accessGroup)",
                     category: .keychain
                 )
             }
+            return status
         }
 
         var markerCompleted = true

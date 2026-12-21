@@ -16,18 +16,26 @@ enum OnboardingState {
     static let completedKey = "bitchat.onboarding.completed.v2"
 
     static func shouldPresent(
-        in defaults: UserDefaults = .standard,
+        in defaults: UserDefaults = TestEnvironment.appUserDefaults,
         isRunningTests: Bool = TestEnvironment.isRunningTests
     ) -> Bool {
+        #if DEBUG
+        if TestEnvironment.uiTestingSkipOnboarding {
+            return false
+        }
+        if TestEnvironment.uiTestingShowOnboarding {
+            return !defaults.bool(forKey: completedKey)
+        }
+        #endif
         guard !isRunningTests else { return false }
         return !defaults.bool(forKey: completedKey)
     }
 
-    static func markCompleted(in defaults: UserDefaults = .standard) {
+    static func markCompleted(in defaults: UserDefaults = TestEnvironment.appUserDefaults) {
         defaults.set(true, forKey: completedKey)
     }
 
-    static func reset(in defaults: UserDefaults = .standard) {
+    static func reset(in defaults: UserDefaults = TestEnvironment.appUserDefaults) {
         defaults.removeObject(forKey: completedKey)
     }
 }
@@ -136,6 +144,7 @@ struct OnboardingSetupDraft: Equatable, Sendable {
 struct OnboardingSheetView: View {
     @Environment(AppChromeModel.self) private var appChromeModel
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
+    @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.dismiss) private var dismiss
     @ThemedPalette private var palette
 
@@ -166,6 +175,7 @@ struct OnboardingSheetView: View {
                 .padding(.top, 12)
                 .padding(.bottom, 24)
             }
+            .scrollDismissesKeyboard(.interactively)
         }
         .themedSheetBackground()
         .foregroundColor(palette.primary)
@@ -210,7 +220,7 @@ struct OnboardingSheetView: View {
                     icon: "globe.americas.fill",
                     tint: .purple,
                     title: String(localized: "onboarding.feature.places.title", defaultValue: "Places", comment: "Onboarding overview item title for Places"),
-                    detail: String(localized: "onboarding.feature.places.detail", defaultValue: "Location channels and Location Notes pinned to places around the world.", comment: "Onboarding overview item description for Places")
+                    detail: String(localized: "onboarding.feature.places.detail", defaultValue: "Location channels and local feeds for places around the world.", comment: "Onboarding overview item description for Places")
                 )
             }
         }
@@ -224,7 +234,7 @@ struct OnboardingSheetView: View {
     ) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: icon)
-                .font(.system(size: 15, weight: .semibold))
+                .font(.bitchatSystem(size: 15, weight: .semibold))
                 .foregroundColor(tint)
                 .frame(width: 30, height: 30)
                 .background(tint.opacity(0.12))
@@ -266,6 +276,7 @@ struct OnboardingSheetView: View {
                     #endif
                     .autocorrectionDisabled(true)
                     .submitLabel(.done)
+                    .accessibilityIdentifier("bitchat.onboarding.nickname")
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
@@ -323,6 +334,7 @@ struct OnboardingSheetView: View {
                         }
                     }
                     .tint(palette.accent)
+                    .accessibilityIdentifier("bitchat.onboarding.push_toggle")
                     #endif
 
                     Toggle(isOn: $draft.enableEverydayTor) {
@@ -337,6 +349,7 @@ struct OnboardingSheetView: View {
                         }
                     }
                     .tint(palette.accent)
+                    .accessibilityIdentifier("bitchat.onboarding.tor_toggle")
                 }
             }
         }
@@ -355,7 +368,7 @@ struct OnboardingSheetView: View {
         } label: {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: icon)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.bitchatSystem(size: 15, weight: .semibold))
                     .foregroundColor(isSelected ? tint : palette.secondary)
                     .frame(width: 24, height: 24)
 
@@ -372,7 +385,7 @@ struct OnboardingSheetView: View {
                 Spacer(minLength: 8)
 
                 Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 18, weight: .semibold))
+                    .font(.bitchatSystem(size: 18, weight: .semibold))
                     .foregroundColor(isSelected ? tint : palette.secondary.opacity(0.45))
             }
             .padding(10)
@@ -384,6 +397,7 @@ struct OnboardingSheetView: View {
             .clipShape(RoundedRectangle(cornerRadius: palette.buttonRadius, style: .continuous))
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("bitchat.onboarding.mode.\(mode.rawValue)")
     }
 
     private var actionButtons: some View {
@@ -400,13 +414,14 @@ struct OnboardingSheetView: View {
                     .clipShape(RoundedRectangle(cornerRadius: palette.buttonRadius, style: .continuous))
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("bitchat.onboarding.get_started")
 
             Button {
                 finish(openAddFriend: true)
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "person.badge.plus")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.bitchatSystem(size: 14, weight: .semibold))
                     Text(String(localized: "onboarding.action.add_friend", defaultValue: "Add a Friend First", comment: "Secondary CTA button on first-run onboarding sheet to jump straight to friend invite"))
                         .bitchatFont(size: 14, weight: .semibold)
                 }
@@ -421,6 +436,7 @@ struct OnboardingSheetView: View {
                 .clipShape(RoundedRectangle(cornerRadius: palette.buttonRadius, style: .continuous))
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("bitchat.onboarding.add_friend")
         }
     }
 
@@ -437,6 +453,7 @@ struct OnboardingSheetView: View {
     }
 
     private func finish(openAddFriend: Bool) {
+        let services = appEnvironmentModels?.viewServices ?? .live
         draft.apply(
             confirmed: true,
             setNickname: { trimmed in
@@ -444,8 +461,19 @@ struct OnboardingSheetView: View {
                 appChromeModel.validateAndSaveNickname()
             },
             applyPrivacyMode: { mode in
+                #if os(iOS)
+                let systemPTT: SystemPTTChannelManager? = services.systemPTTChannelManager
+                #else
+                let systemPTT: SystemPTTChannelManager? = nil
+                #endif
                 PrivacyModeSettings.applyMode(
                     mode,
+                    networkActivation: services.networkActivationService,
+                    systemPTT: systemPTT,
+                    crewRadarStore: services.crewRadarStore,
+                    locationStateManager: services.locationStateManager,
+                    pushWakeupService: services.pushWakeupService,
+                    cashuWallet: services.cashuWalletStore,
                     onClearPersistedHistory: { appChromeModel.clearPersistedPrivateHistory() }
                 )
             },
@@ -458,7 +486,7 @@ struct OnboardingSheetView: View {
                 #if os(iOS)
                 if wantsPush || PushWakeupSettings.isEnabled() {
                     Task { @MainActor in
-                        await PushWakeupService.shared.configure(
+                        await services.pushWakeupService.configure(
                             enabled: wantsPush,
                             gatewayURL: PushWakeupSettings.effectiveGatewayURL()
                         )

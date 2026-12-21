@@ -173,7 +173,7 @@ enum BLEPublicMessagePolicy {
         localPeerID: PeerID,
         now: Date
     ) -> BLEPublicMessageDecision {
-        if peerID == localPeerID && packet.ttl != 0 {
+        if peerID == localPeerID && !(packet.isRSR && packet.ttl == 0) {
             return .reject(.selfEcho)
         }
 

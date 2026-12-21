@@ -10,8 +10,10 @@ struct ContentPeopleSheetModalPresentationState {
     var isImagePreviewPresented = false
     var isVerificationSheetPresented = false
     var isContactDetailPresented = false
+    var isSenderProfilePresented = false
     var legacyPrivateMediaConsentRequest: LegacyPrivateMediaConsentRequest? = nil
     var isVoiceAlertPresented = false
+    var isShareImportAlertPresented = false
     var isMediaPickerPresented = false
     var isWalkieTalkiePresented = false
 
@@ -19,8 +21,10 @@ struct ContentPeopleSheetModalPresentationState {
         isImagePreviewPresented
             || isVerificationSheetPresented
             || isContactDetailPresented
+            || isSenderProfilePresented
             || legacyPrivateMediaConsentRequest != nil
             || isVoiceAlertPresented
+            || isShareImportAlertPresented
             || isMediaPickerPresented
             || isWalkieTalkiePresented
     }
@@ -31,6 +35,7 @@ struct ContentPeopleSheetView: View {
     @Environment(PrivateConversationModel.self) private var privateConversationModel
     @Environment(ConversationUIModel.self) private var conversationUIModel
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
+    @Environment(SharedContentImportModel.self) private var sharedContentImportModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.scenePhase) private var scenePhase
 
@@ -43,35 +48,65 @@ struct ContentPeopleSheetView: View {
     @State private var showVerifySheet = false
     @State private var showWalkieTalkieSheet = false
     @State private var isImagePreviewPresented = false
+    @State private var activeChildModalIDs: Set<UUID> = []
     @ThemedPalette private var palette
 
     let headerHeight: CGFloat
     let onSendMessage: () -> Void
     @Binding var mediaPickerMode: MediaPickerMode?
+    var onConfirmShareImport: (String) -> Void = { _ in }
+
+    private var sharedContentDestination: SharedContentDestination {
+        SharedContentDestination.resolve(
+            selectedPrivatePeerID: privateConversationModel.selectedPeerID,
+            privateDisplayName: privateConversationModel.selectedHeaderState?.displayName,
+            activeChannel: locationChannelsModel.selectedChannel
+        )
+    }
 
     private func modalPresentationState(
-        includingVoiceAlert: Bool
+        includingVoiceAlert: Bool,
+        includingShareImportAlert: Bool = true
     ) -> ContentPeopleSheetModalPresentationState {
         ContentPeopleSheetModalPresentationState(
             isImagePreviewPresented: isImagePreviewPresented,
             isVerificationSheetPresented: showVerifySheet,
             isContactDetailPresented: appChromeModel.showingFingerprintFor != nil,
+            isSenderProfilePresented: !activeChildModalIDs.isEmpty,
             legacyPrivateMediaConsentRequest:
                 conversationUIModel.legacyPrivateMediaConsentRequest,
             isVoiceAlertPresented: includingVoiceAlert && voiceRecordingVM.showAlert,
+            isShareImportAlertPresented:
+                includingShareImportAlert && sharedContentImportModel.offer != nil,
             isMediaPickerPresented: mediaPickerMode != nil,
             isWalkieTalkiePresented: showWalkieTalkieSheet
         )
     }
 
     private var hasModalPresentation: Bool {
-        modalPresentationState(includingVoiceAlert: true).hasPresentation
+        modalPresentationState(
+            includingVoiceAlert: true,
+            includingShareImportAlert: true
+        ).hasPresentation
     }
 
-    /// The voice alert cannot defer to itself: its own binding must keep
-    /// reporting `true` while it is the presented modal.
+    /// The voice alert cannot defer to itself or lower-priority alerts: its own
+    /// binding must keep reporting `true` while it is the presented modal.
     private var hasModalPresentationBesidesVoiceAlert: Bool {
-        modalPresentationState(includingVoiceAlert: false).hasPresentation
+        modalPresentationState(
+            includingVoiceAlert: false,
+            includingShareImportAlert: false
+        ).hasPresentation
+    }
+
+    /// Share-import review alerts defer to sheets/covers, legacy consent, and
+    /// voice alerts, while outranking the lower-priority Bluetooth alert.
+    private var isShareImportAlertActive: Bool {
+        scenePhase == .active
+            && !modalPresentationState(
+                includingVoiceAlert: true,
+                includingShareImportAlert: false
+            ).hasPresentation
     }
 
     private var bluetoothAlertBinding: Binding<Bool> {
@@ -79,11 +114,13 @@ struct ContentPeopleSheetView: View {
             get: {
                 scenePhase == .active
                     && appChromeModel.showBluetoothAlert
+                    && !appChromeModel.isFriendInviteHoldingAlerts
                     && !hasModalPresentation
             },
             set: { isPresented in
                 guard !isPresented,
                       scenePhase == .active,
+                      !appChromeModel.isFriendInviteHoldingAlerts,
                       !hasModalPresentation else {
                     return
                 }
@@ -180,8 +217,16 @@ struct ContentPeopleSheetView: View {
             }
         }
         .environment(\.composerDraftModel, draftModel)
+        .environment(\.reportChildModalPresentation, ChildModalPresentationAction { id, presented in
+            if presented {
+                activeChildModalIDs.insert(id)
+            } else {
+                activeChildModalIDs.remove(id)
+            }
+        })
         .foregroundColor(palette.primary)
         .modifier(LegacyPrivateMediaConsentAlertModifier(isActive: true))
+        .modifier(PendingFriendInviteSheet(isActive: !hasModalPresentation))
         #if os(macOS)
         .frame(minWidth: 420, minHeight: 520)
         #endif
@@ -200,6 +245,13 @@ struct ContentPeopleSheetView: View {
             appChromeModel: appChromeModel,
             isVoiceAlertPresented: voiceAlertBinding,
             isBluetoothAlertPresented: bluetoothAlertBinding
+        )
+        .modifier(
+            SharedContentImportAlertModifier(
+                isActive: isShareImportAlertActive,
+                destination: sharedContentDestination,
+                onConfirm: onConfirmShareImport
+            )
         )
     }
 }
@@ -265,6 +317,7 @@ struct ContentPeopleListView: View {
                                 action: { showVerifySheet = true }
                             )
                             .help(String(localized: "content.help.verification", comment: "Help text for verification button"))
+                            .accessibilityIdentifier("bitchat.peers.verify_qr")
                         }
                     },
                     onClose: {
@@ -393,6 +446,7 @@ struct ContentPeopleListView: View {
                 // ordering.
                 .id(activeChannelID)
             }
+            .accessibilityIdentifier("bitchat.peers.list")
             #if os(iOS)
             .scrollDismissesKeyboard(.interactively)
             #endif
@@ -504,6 +558,64 @@ struct LegacyPrivateMediaConsentAlertModifier: ViewModifier {
                     req.peerName
                 )
             )
+        }
+    }
+}
+
+/// Presents the share-extension review alert from whichever modal boundary is
+/// currently active (root view or the presented people/DM sheet), so returning
+/// from an external Share Sheet while a DM is open never collides with the root
+/// `.sheet` presenter or silently drops the active conversation.
+struct SharedContentImportAlertModifier: ViewModifier {
+    @Environment(SharedContentImportModel.self) private var sharedContentImportModel
+    let isActive: Bool
+    let destination: SharedContentDestination
+    let onConfirm: (String) -> Void
+
+    func body(content: Content) -> some View {
+        let offer = sharedContentImportModel.offer
+        content.alert(
+            String(
+                localized: "share_import.review.title",
+                comment: "Title for reviewing content received from the share extension"
+            ),
+            isPresented: Binding(
+                get: { isActive && offer != nil },
+                set: { isPresented in
+                    guard !isPresented,
+                          isActive,
+                          let dismissedOfferID = offer?.id,
+                          sharedContentImportModel.offer?.id == dismissedOfferID else {
+                        return
+                    }
+                    // Defer cancellation one hop so SwiftUI scene/modal
+                    // reconciliation never mutates `@Observable` synchronously
+                    // during a view update.
+                    Task { @MainActor in
+                        if sharedContentImportModel.offer?.id == dismissedOfferID {
+                            sharedContentImportModel.cancel(destination: destination)
+                        }
+                    }
+                }
+            ),
+            presenting: offer
+        ) { _ in
+            Button(String(localized: "common.cancel"), role: .cancel) {
+                sharedContentImportModel.cancel(destination: destination)
+            }
+            Button(String(localized: "share_import.review.use_in_composer")) {
+                guard let importedText = sharedContentImportModel.confirm(
+                    destination: destination
+                ) else { return }
+                onConfirm(importedText)
+            }
+        } message: { offer in
+            let format = String(
+                localized: "share_import.review.message",
+                comment: "Explains that shared content will replace the named destination's composer and will not be sent automatically"
+            )
+            let header = String(format: format, offer.destination.displayName)
+            Text(verbatim: "\(header)\n\n\(offer.payload.preview)")
         }
     }
 }

@@ -19,6 +19,9 @@ extension NetworkActivationTorControlling {
 protocol NetworkActivationRelayControlling: AnyObject {
     func connect()
     func disconnect()
+    /// Closes sockets and drops session-scoped relay intent without firing
+    /// pre-wipe EOSE or confirmed-send callbacks during panic teardown.
+    func resetForPanicWipe()
     /// Reconnects after the network gate reopens (e.g. offline → online),
     /// clearing transient DNS/backoff failures accumulated during the outage.
     func resetForNetworkRecovery()
@@ -162,6 +165,54 @@ final class NetworkActivationService: ObservableObject {
         self.notificationCenter = notificationCenter
     }
 
+    #if DEBUG
+    /// Isolated offline instance for `--ui-testing` launches so Settings and
+    /// privacy-mode transitions persist Tor preference only in the ephemeral
+    /// UI-test `UserDefaults` suite without touching `.standard` or live networking.
+    static func makeForUITesting(storage: UserDefaults) -> NetworkActivationService {
+        NetworkActivationService(
+            storage: storage,
+            locationPermissionPublisher: Empty().eraseToAnyPublisher(),
+            mutualFavoritesPublisher: Empty().eraseToAnyPublisher(),
+            permissionProvider: { .denied },
+            mutualFavoritesProvider: { [] },
+            reachabilityMonitor: UITestReachabilityMonitor(),
+            torController: UITestTorController(),
+            relayController: UITestRelayController(),
+            proxyController: UITestProxyController(),
+            notificationCenter: NotificationCenter()
+        )
+    }
+
+    private final class UITestReachabilityMonitor: NetworkReachabilityMonitoring {
+        var isReachable: Bool { false }
+        var reachabilityPublisher: AnyPublisher<Bool, Never> { Empty().eraseToAnyPublisher() }
+        var pathDidChangePublisher: AnyPublisher<Void, Never> { Empty().eraseToAnyPublisher() }
+        var pathChangeEventPublisher: AnyPublisher<NetworkPathChangeEvent, Never> { Empty().eraseToAnyPublisher() }
+        func start() {}
+        func stop() {}
+    }
+
+    private final class UITestTorController: NetworkActivationTorControlling {
+        func setAutoStartAllowed(_: Bool) {}
+        func startIfNeeded() {}
+        func shutdownCompletely() {}
+    }
+
+    private final class UITestRelayController: NetworkActivationRelayControlling {
+        func connect() {}
+        func disconnect() {}
+        func resetForPanicWipe() {}
+        func resetForNetworkRecovery() {}
+        func recoverFailedRelays() {}
+    }
+
+    private final class UITestProxyController: NetworkActivationProxyControlling {
+        func setProxyMode(useTor _: Bool) {}
+        func rebuild() {}
+    }
+    #endif
+
     /// Whether Tor routing is switched on, read without main-actor isolation.
     ///
     /// This is the *preference*, not live Tor readiness. Background work that
@@ -171,7 +222,7 @@ final class NetworkActivationService: ObservableObject {
     /// would only burn the bootstrap timeout. When the preference is on, callers
     /// must still wait for readiness rather than falling back to clearnet.
     nonisolated static func persistedTorPreference(
-        in defaults: UserDefaults = .standard
+        in defaults: UserDefaults = TestEnvironment.appUserDefaults
     ) -> Bool {
         // Stealth Mode always enforces Tor routing fail-closed.
         if PrivacyModeSettings.currentMode(in: defaults) == .stealth {
@@ -304,7 +355,7 @@ final class NetworkActivationService: ObservableObject {
         torAutoStartDesired = false
         userTorEnabled = true
         storage.removeObject(forKey: Self.torPreferenceKey)
-        relayController.disconnect()
+        relayController.resetForPanicWipe()
         torController.setAutoStartAllowed(false)
         proxyController.setProxyMode(useTor: true)
         proxyController.rebuild()

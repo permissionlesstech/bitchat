@@ -108,15 +108,29 @@ struct GeohashPickerView: View {
 
     // MARK: - Chrome
 
+    @ViewBuilder
     private var topBar: some View {
-        AppTopBar {
+        if isEmbedded {
+            // Compact floating hint pill when embedded in split mode so the
+            // 3D globe fills the pane edge-to-edge without a full-width bar.
             Text(Strings.instruction)
-                .bitchatFont(size: 12.5, weight: .medium)
+                .bitchatFont(size: 11.5, weight: .medium)
                 .foregroundColor(palette.secondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
-        } trailing: {
-            if !isEmbedded {
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .themedVerticalRailCapsule()
+                .padding(.top, 6)
+                .padding(.horizontal, 12)
+        } else {
+            AppTopBar {
+                Text(Strings.instruction)
+                    .bitchatFont(size: 12.5, weight: .medium)
+                    .foregroundColor(palette.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            } trailing: {
                 SheetCloseButton(style: .plain, action: onCancel)
                     .foregroundColor(palette.primary)
             }
@@ -134,7 +148,7 @@ struct GeohashPickerView: View {
                     if let activeCount = matchingActivityCount, activeCount > 0 {
                         HStack(spacing: 3) {
                             Image(systemName: "flame.fill")
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.bitchatSystem(size: 10, weight: .semibold))
                             Text(verbatim: "\(activeCount)")
                                 .bitchatFont(size: 11, weight: .semibold)
                         }
@@ -199,7 +213,7 @@ struct GeohashPickerView: View {
     private func precisionButton(systemImage: String, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: systemImage)
-                .font(.system(size: 14, weight: .semibold))
+                .font(.bitchatSystem(size: 14, weight: .semibold))
                 .foregroundColor(palette.primary)
                 .frame(width: 34, height: 34)
                 .contentShape(Rectangle())

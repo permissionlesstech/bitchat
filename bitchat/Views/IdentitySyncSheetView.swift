@@ -5,7 +5,7 @@
 // Settings sheet for Identity Recovery Backup and Mac ↔ iPhone Device Linking:
 // - Export passphrase-encrypted identity kit (Noise + Ed25519 + Nostr + contacts + groups)
 // - Restore identity from an encrypted backup
-// - Link another device (Mac or iPhone) using a 5-minute 6-digit PIN + link code
+// - Link another device (Mac or iPhone) using a 5-minute link code + 24-character pairing code
 //
 // This is free and unencumbered software released into the public domain.
 // For more information, see <https://unlicense.org>
@@ -21,7 +21,7 @@ struct IdentitySyncSheetView: View {
     let currentNickname: String
     let groupStore: GroupStore
     let onNicknameRestored: (String) -> Void
-    let onIdentityReloaded: (NostrIdentity?) -> Void
+    let onIdentityReloaded: (NostrIdentity?, Bool) -> Void
     let onLinkedDevicesChanged: (() -> Void)?
 
     @State private var backupPassphrase = ""
@@ -42,7 +42,7 @@ struct IdentitySyncSheetView: View {
         groupStore: GroupStore,
         linkingService: DeviceLinkingService = .shared,
         onNicknameRestored: @escaping (String) -> Void,
-        onIdentityReloaded: @escaping (NostrIdentity?) -> Void,
+        onIdentityReloaded: @escaping (NostrIdentity?, Bool) -> Void,
         onLinkedDevicesChanged: (() -> Void)? = nil
     ) {
         self.currentNickname = currentNickname
@@ -107,6 +107,7 @@ struct IdentitySyncSheetView: View {
                 .padding(.top, 12)
                 .padding(.bottom, 24)
             }
+            .scrollDismissesKeyboard(.interactively)
         }
         .themedSheetBackground()
         .foregroundColor(palette.primary)
@@ -156,11 +157,27 @@ struct IdentitySyncSheetView: View {
     private func confirmationTitle(for action: PendingDestructiveAction?) -> String {
         switch action {
         case .adoptLinkedIdentity:
-            return "Replace Local Identity?"
+            return String(
+                localized: "identity.link.replace_title",
+                defaultValue: "Replace Local Identity?",
+                comment: "Confirmation alert title before adopting a linked device identity"
+            )
         case .restoreBackup:
-            return "Overwrite Local Identity?"
+            return String(
+                localized: "identity.backup.overwrite_title",
+                defaultValue: "Overwrite Local Identity?",
+                comment: "Confirmation alert title before restoring an identity backup"
+            )
         case .unlinkDevice(let device):
-            return "Unlink \(device.name)?"
+            return String(
+                format: String(
+                    localized: "identity.unlink.title",
+                    defaultValue: "Unlink %@?",
+                    comment: "Confirmation alert title before removing a linked device"
+                ),
+                locale: .current,
+                device.name
+            )
         case .none:
             return ""
         }
@@ -181,11 +198,28 @@ struct IdentitySyncSheetView: View {
     private func confirmationMessage(for action: PendingDestructiveAction) -> String {
         switch action {
         case .adoptLinkedIdentity:
-            return "Linking this device will overwrite your current local identity keys, contacts, and groups with the primary device's identity. This cannot be undone."
+            return String(
+                localized: "identity.link.replace_message",
+                defaultValue: "Linking this device will overwrite your current local identity keys, contacts, and groups with the primary device's identity. This cannot be undone.",
+                comment: "Confirmation alert body before adopting a linked identity"
+            )
         case .restoreBackup:
-            return "Restoring from backup will overwrite your current local identity keys, contacts, and groups on this device. This cannot be undone."
+            return String(
+                localized: "identity.backup.overwrite_message",
+                defaultValue: "Restoring from backup will overwrite your current local identity keys, contacts, and groups on this device. This cannot be undone.",
+                comment: "Confirmation alert body before restoring an identity backup"
+            )
         case .unlinkDevice(let device):
-            return "Remove \(device.name) (\(device.platform)) from your linked devices list? Multi-device sync copies will stop if no other linked devices remain."
+            return String(
+                format: String(
+                    localized: "identity.unlink.message",
+                    defaultValue: "Remove %1$@ (%2$@) from your linked devices list? Multi-device sync copies will stop if no other linked devices remain.",
+                    comment: "Confirmation alert body before unlinking a device"
+                ),
+                locale: .current,
+                device.name,
+                device.platform
+            )
         }
     }
 
@@ -216,7 +250,7 @@ struct IdentitySyncSheetView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         if let offer = activeOffer {
                             Text(verbatim: offer.pin)
-                                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                .font(.bitchatSystem(size: 13, weight: .bold, design: .monospaced))
                                 .foregroundColor(palette.accent)
                                 .textSelection(.enabled)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -234,14 +268,22 @@ struct IdentitySyncSheetView: View {
                             .buttonStyle(.plain)
                         }
 
-                        Text(verbatim: "After the other device finishes linking, confirm below to turn on multi-device message sync immediately.")
+                        Text(String(
+                            localized: "identity.link.confirm_hint",
+                            defaultValue: "After the other device finishes linking, confirm below to turn on multi-device message sync immediately.",
+                            comment: "Hint explaining how to confirm a linked device offer"
+                        ))
                             .bitchatFont(size: 11)
                             .foregroundColor(palette.secondary)
 
                         Button {
                             confirmActiveLinkOffer()
                         } label: {
-                            Text(verbatim: "Confirm Linked Device")
+                            Text(String(
+                                localized: "identity.link.confirm_button",
+                                defaultValue: "Confirm Linked Device",
+                                comment: "Button to confirm a linked device and activate multi-device sync"
+                            ))
                                 .bitchatFont(size: 12, weight: .semibold)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 8)
@@ -481,13 +523,15 @@ struct IdentitySyncSheetView: View {
         statusBanner = nil
         do {
             let (payload, source) = try linkingService.openLinkCode(incomingLinkCode, pin: incomingLinkPin)
+            var didReplaceIdentity = false
             let previousNostrIdentity = try IdentityRecoveryKit.restore(
                 payload: payload,
                 groupStore: groupStore,
-                onNicknameRestored: onNicknameRestored
+                onNicknameRestored: onNicknameRestored,
+                onDidReplaceIdentity: { didReplaceIdentity = $0 }
             )
             linkingService.addLinkedDevice(source)
-            onIdentityReloaded(previousNostrIdentity)
+            onIdentityReloaded(previousNostrIdentity, didReplaceIdentity)
             incomingLinkCode = ""
             incomingLinkPin = ""
             statusBanner = String(localized: "identity.link.success", defaultValue: "Device linked! Shared keys and groups restored.", comment: "Confirmation after linking a secondary device")
@@ -553,12 +597,14 @@ struct IdentitySyncSheetView: View {
                     try IdentityRecoveryKit.open(encoded: encoded, passphrase: passphrase)
                 }.value
                 guard !Task.isCancelled else { return }
+                var didReplaceIdentity = false
                 let previousNostrIdentity = try IdentityRecoveryKit.restore(
                     payload: payload,
                     groupStore: groupStore,
-                    onNicknameRestored: onNicknameRestored
+                    onNicknameRestored: onNicknameRestored,
+                    onDidReplaceIdentity: { didReplaceIdentity = $0 }
                 )
-                onIdentityReloaded(previousNostrIdentity)
+                onIdentityReloaded(previousNostrIdentity, didReplaceIdentity)
                 restoreBackupInput = ""
                 restorePassphrase = ""
                 statusBanner = String(localized: "identity.backup.restored", defaultValue: "Identity, contacts, and groups restored!", comment: "Confirmation after restoring an encrypted identity backup")

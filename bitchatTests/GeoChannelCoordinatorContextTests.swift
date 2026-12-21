@@ -177,7 +177,36 @@ struct GeoChannelCoordinatorContextTests {
     }
 
     @Test @MainActor
-    func buildingCellJoinsSamplingOnlyAfterNotesReveal() async {
+    func panicWipe_endsSamplingWithoutOpeningOldBookmarksAgain() async throws {
+        TorManager.shared.setAppForeground(true)
+        let locationManager = makeLocationManager()
+        let context = MockGeoChannelContext()
+        let coordinator = GeoChannelCoordinator(
+            locationManager: locationManager,
+            bookmarksStore: locationManager,
+            torManager: TorManager.shared,
+            context: context
+        )
+        defer { withExtendedLifetime(coordinator) {} }
+
+        locationManager.toggleBookmark("dr5ru")
+        locationManager.toggleBookmark("u4pru")
+        #expect(await waitUntil { context.beginSamplingCalls.last == ["dr5ru", "u4pru"] })
+
+        let beginCallsBeforeWipe = context.beginSamplingCalls.count
+        let endCountBeforeWipe = context.endSamplingCount
+        locationManager.panicWipe()
+
+        // The wipe publishes the cleared channel list before the cleared
+        // bookmarks. Sampling must end without opening the old cells again
+        // (with Tor off that would dial their relays right after the wipe).
+        #expect(await waitUntil { context.endSamplingCount > endCountBeforeWipe })
+        try await Task.sleep(nanoseconds: 100_000_000)
+        #expect(context.beginSamplingCalls.count == beginCallsBeforeWipe)
+    }
+
+    @Test @MainActor
+    func regionalSamplingStopsAtCityPrecision() async {
         TorManager.shared.setAppForeground(true)
         let locationManager = makeLocationManager(
             authorizationStatus: .authorizedAlways,
@@ -185,15 +214,10 @@ struct GeoChannelCoordinatorContextTests {
         )
         #expect(await waitUntil { locationManager.permissionState == .authorized })
         let context = MockGeoChannelContext()
-        let revealed = CurrentValueSubject<Bool, Never>(false)
-        let notesEnabled = CurrentValueSubject<Bool, Never>(true)
         let coordinator = GeoChannelCoordinator(
             locationManager: locationManager,
             bookmarksStore: locationManager,
             torManager: TorManager.shared,
-            notesRevealed: revealed.eraseToAnyPublisher(),
-            locationNotesEnabled: true,
-            locationNotesSettings: notesEnabled.eraseToAnyPublisher(),
             context: context
         )
         defer { withExtendedLifetime(coordinator) {} }
@@ -211,27 +235,14 @@ struct GeoChannelCoordinatorContextTests {
         let block = locationManager.availableChannels.first { $0.level == .block }!.geohash
         let coarseCount = GeohashChannelLevel.allCases.filter { $0.precision <= GeohashChannelLevel.city.precision }.count
 
-        // …but pre-reveal passive sampling must stop at precision ≤ 5 (city)
-        // per GeohashPresenceSpec — never passively sampling neighborhood,
+        // …but passive sampling must stop at precision ≤ 5 (city) per
+        // GeohashPresenceSpec — never passively sampling neighborhood,
         // ~153m block, or building cells while on Mesh.
         #expect(await waitUntil {
             (context.beginSamplingCalls.last?.count ?? 0) == coarseCount
         })
         #expect(context.beginSamplingCalls.allSatisfy {
             !$0.contains(building) && !$0.contains(block) && !$0.contains(neighborhood)
-        })
-
-        // The explicit notes act widens sampling to include the building cell.
-        revealed.send(true)
-        #expect(await waitUntil { context.beginSamplingCalls.last?.contains(building) == true })
-        #expect(context.beginSamplingCalls.last?.count == coarseCount + 1)
-
-        // The app-info kill switch must narrow the already-live sampling set
-        // immediately, without waiting for another location update.
-        notesEnabled.send(false)
-        #expect(await waitUntil {
-            context.beginSamplingCalls.last?.contains(building) == false &&
-            context.beginSamplingCalls.last?.count == coarseCount
         })
     }
 
@@ -244,14 +255,10 @@ struct GeoChannelCoordinatorContextTests {
         )
         #expect(await waitUntil { locationManager.permissionState == .authorized })
         let context = MockGeoChannelContext()
-        let revealed = CurrentValueSubject<Bool, Never>(true)
         let coordinator = GeoChannelCoordinator(
             locationManager: locationManager,
             bookmarksStore: locationManager,
             torManager: TorManager.shared,
-            notesRevealed: revealed.eraseToAnyPublisher(),
-            locationNotesEnabled: true,
-            locationNotesSettings: Empty().eraseToAnyPublisher(),
             context: context
         )
         defer { withExtendedLifetime(coordinator) {} }
@@ -261,7 +268,7 @@ struct GeoChannelCoordinatorContextTests {
             didUpdateLocations: [CLLocation(latitude: 21.2850, longitude: -157.8357)]
         )
         let expectedSampledCount = GeohashChannelLevel.allCases.filter {
-            $0.precision <= GeohashChannelLevel.city.precision || $0 == .building
+            $0.precision <= GeohashChannelLevel.city.precision
         }.count
         #expect(await waitUntil {
             context.beginSamplingCalls.last?.count == expectedSampledCount

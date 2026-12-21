@@ -117,10 +117,12 @@ enum GlobeMath {
     /// Inverse projection: disc coordinates (units of radius, screen y down) back to lat/lon.
     /// Returns nil if the point lies outside the disc.
     static func unproject(x: Double, y: Double, centerLat: Double, centerLon: Double) -> (lat: Double, lon: Double)? {
+        guard x.isFinite, y.isFinite, centerLat.isFinite, centerLon.isFinite else { return nil }
         let rho = (x * x + y * y).squareRoot()
-        if rho > 1 { return nil }
+        guard rho <= 1 else { return nil }
         let c = asin(min(1, max(-1, rho)))
         let phi0 = centerLat * .pi / 180
+        guard phi0.isFinite else { return nil }
         let sinC = sin(c)
         let cosC = cos(c)
         let lat: Double
@@ -129,7 +131,8 @@ enum GlobeMath {
             lat = centerLat
             lonOffset = 0
         } else {
-            lat = asin(cosC * sin(phi0) + (-y) * sinC * cos(phi0) / rho) * 180 / .pi
+            let sinLat = min(1, max(-1, cosC * sin(phi0) + (-y) * sinC * cos(phi0) / rho))
+            lat = asin(sinLat) * 180 / .pi
             lonOffset = atan2(x * sinC, rho * cos(phi0) * cosC - (-y) * sin(phi0) * sinC) * 180 / .pi
         }
         return (lat, normalizeLon(centerLon + lonOffset))

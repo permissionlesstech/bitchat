@@ -42,6 +42,7 @@ final class FavoritesPersistenceService: ObservableObject {
         case addFavorite(noiseKey: Data, nostrPublicKey: String?, nickname: String, at: Date)
         case establishMutualFavorite(noiseKey: Data, nostrPublicKey: String?, nickname: String, at: Date)
         case removeFavorite(noiseKey: Data, at: Date)
+        case clearRelationship(noiseKey: Data)
         case updatePeerFavoritedUs(noiseKey: Data, favorited: Bool, nickname: String?, nostrPublicKey: String?, at: Date)
     }
 
@@ -62,6 +63,10 @@ final class FavoritesPersistenceService: ObservableObject {
         didSet { rebuildNostrKeyIndex() }
     }
     @Published private(set) var mutualFavorites: Set<Data> = []
+    /// Emits each durable relationship removed by a deferred `.clearRelationship`
+    /// replay immediately before Keychain persistence so block state preserves its
+    /// recovered Nostr key and nickname.
+    let deferredRelationshipCleared = PassthroughSubject<FavoriteRelationship, Never>()
     private var noiseKeyByNostrKey: [String: Data] = [:] // npub and lowercase hex -> Noise pubkey
     private var favoriteByFingerprint: [String: (noiseKey: Data, relationship: FavoriteRelationship)] = [:]
     private var favoriteByShortPeerID: [PeerID: FavoriteRelationship] = [:]
@@ -210,6 +215,71 @@ final class FavoritesPersistenceService: ObservableObject {
         favoriteByFingerprint = byFingerprint
         favoriteByShortPeerID = byShortPeerID
     }
+
+    /// Batch-imports favorite relationships from an identity recovery backup in
+    /// one dictionary assignment, one index rebuild, and one Keychain write.
+    func importBackupRelationships(_ backups: [FavoriteRelationship]) {
+        guard !backups.isEmpty else { return }
+        let now = Date()
+        var merged = favorites
+        for fav in backups {
+            guard fav.peerNoisePublicKey.count == Self.expectedNoiseKeyLength else { continue }
+            if loadUnavailable {
+                if fav.isFavorite && fav.theyFavoritedUs {
+                    deferredMutations.append(.establishMutualFavorite(
+                        noiseKey: fav.peerNoisePublicKey,
+                        nostrPublicKey: fav.peerNostrPublicKey,
+                        nickname: fav.peerNickname,
+                        at: now
+                    ))
+                } else if fav.isFavorite {
+                    deferredMutations.append(.addFavorite(
+                        noiseKey: fav.peerNoisePublicKey,
+                        nostrPublicKey: fav.peerNostrPublicKey,
+                        nickname: fav.peerNickname,
+                        at: now
+                    ))
+                } else if fav.theyFavoritedUs {
+                    deferredMutations.append(.updatePeerFavoritedUs(
+                        noiseKey: fav.peerNoisePublicKey,
+                        favorited: true,
+                        nickname: fav.peerNickname,
+                        nostrPublicKey: fav.peerNostrPublicKey,
+                        at: now
+                    ))
+                }
+            }
+            if fav.isFavorite && fav.theyFavoritedUs {
+                _ = Self.applyEstablishMutualFavorite(
+                    to: &merged,
+                    peerNoisePublicKey: fav.peerNoisePublicKey,
+                    peerNostrPublicKey: fav.peerNostrPublicKey,
+                    peerNickname: fav.peerNickname,
+                    at: now
+                )
+            } else if fav.isFavorite {
+                _ = Self.applyAddFavorite(
+                    to: &merged,
+                    peerNoisePublicKey: fav.peerNoisePublicKey,
+                    peerNostrPublicKey: fav.peerNostrPublicKey,
+                    peerNickname: fav.peerNickname,
+                    at: now
+                )
+            } else if fav.theyFavoritedUs {
+                Self.applyUpdatePeerFavoritedUs(
+                    to: &merged,
+                    peerNoisePublicKey: fav.peerNoisePublicKey,
+                    favorited: true,
+                    peerNickname: fav.peerNickname,
+                    peerNostrPublicKey: fav.peerNostrPublicKey,
+                    at: now
+                )
+            }
+        }
+        favorites = merged
+        saveFavorites()
+        NotificationCenter.default.post(name: .favoriteStatusChanged, object: nil)
+    }
     
     /// Add or update a favorite
     @discardableResult
@@ -313,6 +383,27 @@ final class FavoritesPersistenceService: ObservableObject {
         saveFavorites()
         
         // Notify observers
+        NotificationCenter.default.post(
+            name: .favoriteStatusChanged,
+            object: nil,
+            userInfo: ["peerPublicKey": peerNoisePublicKey]
+        )
+    }
+
+    /// Clears the entire favorite relationship for a peer (both `isFavorite`
+    /// and `theyFavoritedUs`), removing any persisted entry on block.
+    func clearFavoriteRelationship(peerNoisePublicKey: Data) {
+        guard peerNoisePublicKey.count == Self.expectedNoiseKeyLength else { return }
+
+        if loadUnavailable {
+            deferredMutations.append(.clearRelationship(noiseKey: peerNoisePublicKey))
+        }
+
+        guard let existing = favorites[peerNoisePublicKey] else { return }
+        favorites.removeValue(forKey: peerNoisePublicKey)
+        SecureLogger.info("⭐️ Clearing favorite relationship: \(existing.peerNickname) (\(peerNoisePublicKey.hexEncodedString()))", category: .session)
+        saveFavorites()
+
         NotificationCenter.default.post(
             name: .favoriteStatusChanged,
             object: nil,
@@ -540,6 +631,7 @@ final class FavoritesPersistenceService: ObservableObject {
 
         let pendingMutations = deferredMutations
         var merged = durable
+        var clearedRelationships: [FavoriteRelationship] = []
         for mutation in pendingMutations {
             switch mutation {
             case .addFavorite(let noiseKey, let nostrPublicKey, let nickname, let at):
@@ -560,6 +652,10 @@ final class FavoritesPersistenceService: ObservableObject {
                 )
             case .removeFavorite(let noiseKey, let at):
                 Self.applyRemoveFavorite(to: &merged, peerNoisePublicKey: noiseKey, at: at)
+            case .clearRelationship(let noiseKey):
+                if let removed = merged.removeValue(forKey: noiseKey) {
+                    clearedRelationships.append(removed)
+                }
             case .updatePeerFavoritedUs(let noiseKey, let favorited, let nickname, let nostrPublicKey, let at):
                 Self.applyUpdatePeerFavoritedUs(
                     to: &merged,
@@ -570,6 +666,12 @@ final class FavoritesPersistenceService: ObservableObject {
                     at: at
                 )
             }
+        }
+
+        // Notify subscribers before persisting the deletion so any recovered
+        // Nostr block and identity metadata are recorded first.
+        for relationship in clearedRelationships {
+            deferredRelationshipCleared.send(relationship)
         }
 
         loadUnavailable = false
