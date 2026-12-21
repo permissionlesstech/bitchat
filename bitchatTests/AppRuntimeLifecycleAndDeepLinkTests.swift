@@ -136,6 +136,47 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         #expect(wipes.withLock { $0 } == 0)
     }
 
+    @Test("A pending wipe found on activation clears the open windows first")
+    func activationPreparesWindowsBeforePendingWipe() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            enum StorageError: Error { case unavailable }
+            let isReadable = Box(false)
+            let events = Box<[String]>([])
+            var deps = makeDeps(locationManager: makeLocationManager())
+            deps.isApplicationBackgrounded = { false }
+            deps.panicRecoveryOperations = {
+                PanicRecoveryOperations(
+                    isPending: {
+                        guard isReadable.withLock({ $0 }) else { throw StorageError.unavailable }
+                        return true
+                    },
+                    begin: {
+                        events.withLock { $0.append("begin") }
+                        return PanicRecoveryIntent(fileMarkerEstablished: true, externalMarkerEstablished: true)
+                    },
+                    wipeMedia: { _ in },
+                    complete: { events.withLock { $0.append("complete") } }
+                )
+            }
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: deps,
+                transport: MockTransport()
+            )
+            // `ContentView` registers one of these per window to drop its draft.
+            runtime.appChromeModel.setPanicPreparation({ events.withLock { $0.append("window") } }, id: UUID())
+            runtime.handleDidBecomeActiveNotification()
+            #expect(events.withLock { $0 }.isEmpty)
+
+            isReadable.withLock { $0 = true }
+            runtime.handleDidBecomeActiveNotification()
+            #expect(events.withLock { $0 } == ["window", "begin", "complete"])
+            #expect(runtime.chatViewModel.networkActivationAllowed)
+            #expect(runtime.chatViewModel.hasCompletedRuntimeStartup)
+        }
+    }
+
     @Test("handleOpenURL teleports valid geohash links, ignores invalid ones, and holds signed crew invite links for Add")
     func handleOpenURLGeohashAndCrewInvite() async throws {
         let locationManager = makeLocationManager()

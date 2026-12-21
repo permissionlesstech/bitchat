@@ -348,10 +348,14 @@ extension ChatViewModel {
     /// (when storage was unreadable at launch). Never initiates a destructive
     /// wipe without an affirmative `true` from `panicRecoveryOperations.isPending()`.
     /// Returns `true` when services are unblocked (either no wipe was pending
-    /// or a confirmed pending wipe completed cleanly).
+    /// or a confirmed pending wipe completed cleanly). `beforeWipe` runs only
+    /// when a wipe is pending.
     @MainActor
     @discardableResult
-    func retryPanicRecoveryCheck(restartServices: Bool = true) -> Bool {
+    func retryPanicRecoveryCheck(
+        restartServices: Bool = true,
+        beforeWipe: @MainActor () -> Void = {}
+    ) -> Bool {
         let isPending: Bool
         do {
             isPending = try panicRecoveryOperations.isPending()
@@ -367,6 +371,7 @@ extension ChatViewModel {
         // A blocked launch skipped its own startup. Run that instead of a restart.
         let restartNow = restartServices && hasCompletedRuntimeStartup
         if isPending {
+            beforeWipe()
             guard panicClearAllData(restartServices: restartNow) else { return false }
         } else {
             setPanicRecoveryBlocked(false)

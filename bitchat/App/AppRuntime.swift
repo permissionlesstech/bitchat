@@ -455,7 +455,9 @@ final class AppRuntime {
     /// again on activation, so the user does not have to quit the app.
     private func retryIndeterminatePanicRecovery() {
         guard chatViewModel.panicRecoveryIndeterminate,
-              chatViewModel.retryPanicRecoveryCheck() else { return }
+              chatViewModel.retryPanicRecoveryCheck(
+                beforeWipe: { appChromeModel.prepareForPanicWipe() }
+              ) else { return }
         dependencies.prefetchGeoRelays()
         start()
     }

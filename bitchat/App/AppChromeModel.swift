@@ -268,6 +268,13 @@ final class AppChromeModel {
     }
 
     func panicClearAllData() {
+        prepareForPanicWipe()
+        chatViewModel.panicClearAllData()
+    }
+
+    /// Clears what the open windows hold, such as unsent drafts. Must run
+    /// before every wipe that can happen while the UI is up.
+    func prepareForPanicWipe() {
         // A wipe invalidates everything on screen, and its outcome must be
         // visible: the success message and the failed-wipe banner both live
         // on the root timeline, so a sheet left up (the App Info danger-zone
@@ -284,7 +291,6 @@ final class AppChromeModel {
             preparation()
         }
         onPanicWipe()
-        chatViewModel.panicClearAllData()
     }
 
     private func bind() {
