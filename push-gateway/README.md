@@ -68,6 +68,7 @@ Optional cluster environment variables (all automatic on Fly.io by default):
 - `REQUIRE_EXPLICIT_CLUSTER_SECRET=1` — fail closed at startup if clustering is enabled and `CLUSTER_SECRET` is unset (recommended for production instead of falling back to key derivation from `APNS_KEY_BASE64`).
 - `INTERNAL_PORT` (and optional `INTERNAL_BIND_HOST`) — serve `/internal/*` cluster endpoints on a dedicated internal TCP port and remove `/internal/*` from the public `PORT` listener. The shipped `fly.toml` sets `8788`.
 - **Upgrading from a version without hashed tombstones or `INTERNAL_PORT`:** old and new machines cannot sync with each other. Deploy all machines at once with `fly deploy --strategy immediate`. Expect a short outage.
+- **Rolling back to a version without SQLite (before #2804):** the older version cannot read `registrations.sqlite`, so it starts without the saved registrations. Active devices register again within 7 days. Do not restore an old `registrations.json`: devices that unregistered after that copy would get pushes again. Before you upgrade again, delete `registrations.sqlite` and its `-wal` and `-shm` files. Otherwise the new version loads that old database and ignores the newer `registrations.json`.
 - `CLUSTER_ENABLED=false` — disable peer discovery and run standalone.
 - `CLUSTER_SELF_URL` & `CLUSTER_PEERS` — comma-separated static peer URLs for local or non-Fly multi-node testing.
 
