@@ -31,7 +31,7 @@ struct TextMessageView: View, Equatable {
     private let groupPosition: MessageGroupPosition
     private let onToggleReaction: ((String) -> Void)?
     private let onTapQuote: ((String, String) -> Void)?
-    @State private var expandedMessageIDs: Set<String> = []
+    @State private var isExpanded = false
     @State private var showDeliveryDetail = false
 
     init(
@@ -90,6 +90,11 @@ struct TextMessageView: View, Equatable {
                 showDeliveryDetail = false
             }
         }
+        .onChange(of: message.id) {
+            if isExpanded {
+                isExpanded = false
+            }
+        }
     }
 
     /// Modern Liquid Glass chat bubble layout (no IRC `<@name>` brackets).
@@ -101,7 +106,6 @@ struct TextMessageView: View, Equatable {
         let parsedReply = MessageInteractionCodec.parseReply(from: message.content)
         let showsDeliveryStatus = conversationUIModel.showsDeliveryStatus(for: message, status: deliveryStatus)
         let isSelf = conversationUIModel.isSentByCurrentUser(message)
-        let isExpanded = expandedMessageIDs.contains(message.id)
         let isOneToOneDM = (privatePeer != nil) && (privatePeer?.isGroup == false)
         let metadataVisibility = MessageGroupingPolicy.metadataVisibility(
             isSelf: isSelf,
@@ -175,8 +179,7 @@ struct TextMessageView: View, Equatable {
                             ? String(localized: "content.message.show_less")
                             : String(localized: "content.message.show_more")
                         Button(labelKey) {
-                            if isExpanded { expandedMessageIDs.remove(message.id) }
-                            else { expandedMessageIDs.insert(message.id) }
+                            isExpanded.toggle()
                         }
                         .bitchatFont(size: 12, weight: .semibold)
                         .foregroundColor(isSelf ? palette.accentForeground.opacity(0.9) : palette.accentBlue)
@@ -274,7 +277,6 @@ struct TextMessageView: View, Equatable {
             // Baseline alignment keeps leading badges and delivery glyphs on
             // the first text line rather than hanging below its visual center.
             HStack(alignment: .firstTextBaseline, spacing: 0) {
-                let isExpanded = expandedMessageIDs.contains(message.id)
                 MessageLeadingBadges(
                     isBridged: message.isBridged,
                     showsVerifiedSeal: conversationUIModel.showsVerifiedSeal(for: message, in: privatePeer)
@@ -296,11 +298,9 @@ struct TextMessageView: View, Equatable {
             
             // Expand/Collapse for very long messages
             if scan.isLongForDisplay {
-                let isExpanded = expandedMessageIDs.contains(message.id)
                 let labelKey = isExpanded ? String(localized: "content.message.show_less") : String(localized: "content.message.show_more")
                 Button(labelKey) {
-                    if isExpanded { expandedMessageIDs.remove(message.id) }
-                    else { expandedMessageIDs.insert(message.id) }
+                    isExpanded.toggle()
                 }
                 .bitchatFont(size: 11, weight: .medium)
                 .foregroundColor(palette.accentBlue)
@@ -348,7 +348,7 @@ struct MessageReactionChipsView: View {
                 } label: {
                     HStack(spacing: 3) {
                         Text(verbatim: reaction.emoji)
-                            .font(.system(size: 12))
+                            .font(.bitchatSystem(size: 12))
                         if reaction.count > 1 {
                             Text(verbatim: "\(reaction.count)")
                                 .bitchatFont(size: 11, weight: .semibold)

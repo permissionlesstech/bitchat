@@ -225,7 +225,7 @@ struct OnboardingSheetView: View {
     ) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: icon)
-                .font(.system(size: 15, weight: .semibold))
+                .font(.bitchatSystem(size: 15, weight: .semibold))
                 .foregroundColor(tint)
                 .frame(width: 30, height: 30)
                 .background(tint.opacity(0.12))
@@ -267,6 +267,7 @@ struct OnboardingSheetView: View {
                     #endif
                     .autocorrectionDisabled(true)
                     .submitLabel(.done)
+                    .accessibilityIdentifier("bitchat.onboarding.nickname")
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
@@ -324,6 +325,7 @@ struct OnboardingSheetView: View {
                         }
                     }
                     .tint(palette.accent)
+                    .accessibilityIdentifier("bitchat.onboarding.push_toggle")
                     #endif
 
                     Toggle(isOn: $draft.enableEverydayTor) {
@@ -338,6 +340,7 @@ struct OnboardingSheetView: View {
                         }
                     }
                     .tint(palette.accent)
+                    .accessibilityIdentifier("bitchat.onboarding.tor_toggle")
                 }
             }
         }
@@ -356,7 +359,7 @@ struct OnboardingSheetView: View {
         } label: {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: icon)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.bitchatSystem(size: 15, weight: .semibold))
                     .foregroundColor(isSelected ? tint : palette.secondary)
                     .frame(width: 24, height: 24)
 
@@ -373,7 +376,7 @@ struct OnboardingSheetView: View {
                 Spacer(minLength: 8)
 
                 Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 18, weight: .semibold))
+                    .font(.bitchatSystem(size: 18, weight: .semibold))
                     .foregroundColor(isSelected ? tint : palette.secondary.opacity(0.45))
             }
             .padding(10)
@@ -385,6 +388,7 @@ struct OnboardingSheetView: View {
             .clipShape(RoundedRectangle(cornerRadius: palette.buttonRadius, style: .continuous))
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("bitchat.onboarding.mode.\(mode.rawValue)")
     }
 
     private var actionButtons: some View {
@@ -401,13 +405,14 @@ struct OnboardingSheetView: View {
                     .clipShape(RoundedRectangle(cornerRadius: palette.buttonRadius, style: .continuous))
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("bitchat.onboarding.get_started")
 
             Button {
                 finish(openAddFriend: true)
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "person.badge.plus")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.bitchatSystem(size: 14, weight: .semibold))
                     Text(String(localized: "onboarding.action.add_friend", defaultValue: "Add a Friend First", comment: "Secondary CTA button on first-run onboarding sheet to jump straight to friend invite"))
                         .bitchatFont(size: 14, weight: .semibold)
                 }
@@ -422,6 +427,7 @@ struct OnboardingSheetView: View {
                 .clipShape(RoundedRectangle(cornerRadius: palette.buttonRadius, style: .continuous))
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("bitchat.onboarding.add_friend")
         }
     }
 

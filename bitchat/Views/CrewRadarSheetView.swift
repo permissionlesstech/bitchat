@@ -551,7 +551,7 @@ struct CrewRadarSheetView: View {
                     ForEach(pins) { pin in
                         HStack(spacing: 10) {
                             Text(verbatim: pin.checkIn?.status.emoji ?? "📍")
-                                .font(.system(size: 16))
+                                .font(.bitchatSystem(size: 16))
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(verbatim: pin.nickname)
                                     .bitchatFont(size: 13, weight: .semibold)

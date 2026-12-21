@@ -90,7 +90,7 @@ struct TriBandRadioSheetView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: "antenna.radiowaves.left.and.right")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.bitchatSystem(size: 16, weight: .semibold))
                         .foregroundColor(palette.accent)
                     Text(String(
                         localized: "tri_band.overview.title",
@@ -158,7 +158,7 @@ struct TriBandRadioSheetView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: "dot.radiowaves.right")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.bitchatSystem(size: 15, weight: .semibold))
                         .foregroundColor(.cyan)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(String(
@@ -257,7 +257,7 @@ struct TriBandRadioSheetView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: "wifi")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.bitchatSystem(size: 15, weight: .semibold))
                         .foregroundColor(palette.accentBlue)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(String(
@@ -379,7 +379,7 @@ struct TriBandRadioSheetView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: "wave.3.forward.circle.fill")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.bitchatSystem(size: 16, weight: .semibold))
                         .foregroundColor(.orange)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(String(

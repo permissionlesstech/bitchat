@@ -592,6 +592,7 @@ private struct MessageListContentView: View {
         }
         .modifier(ChatDefaultScrollAnchorModifier())
         .scrollDismissesKeyboard(.interactively)
+        .accessibilityIdentifier("bitchat.messages.list")
         .modifier(ScrollChromeInsetsModifier(top: topContentInset, bottom: bottomContentInset))
         .background {
             if isEmptyPublic {
@@ -843,6 +844,7 @@ private extension MessageListContentView {
         .padding(.trailing, 12)
         .padding(.bottom, 10)
         .accessibilityLabel(jumpToLatestAccessibilityLabel)
+        .accessibilityIdentifier("bitchat.messages.scroll_to_bottom")
     }
 
     var jumpToLatestAccessibilityLabel: String {

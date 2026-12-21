@@ -295,7 +295,7 @@ private struct CashuPaymentChipBody: View {
                         .foregroundColor(palette.accent)
                 } else if alreadyClaimed {
                     Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 12))
+                        .font(.bitchatSystem(size: 12))
                         .foregroundColor(palette.accent)
                 }
             }
