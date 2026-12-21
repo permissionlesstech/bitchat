@@ -322,10 +322,11 @@ final class CashuWalletStore: ObservableObject {
     /// Clears in-memory Cashu transaction history metadata and re-seals `wallet.sealed`
     /// without `transactions` when entering Stealth Mode, while keeping bearer proofs,
     /// cached keysets/fees, trusted mints, and pending swap recovery intents intact so
-    /// funds are never lost.
+    /// funds are never lost. Unclaimed sends keep a row without metadata in memory, so
+    /// the user can still reclaim them.
     func scrubPersistedTransactionMetadataForStealth() {
         _ = reloadIfNeeded()
-        transactions.removeAll(keepingCapacity: false)
+        transactions = Self.addingMissingReclaimRows(to: [], proofs: proofs)
         guard !loadUnavailable else { return }
         guard let fileURL = fileStore.fileURL,
               FileManager.default.fileExists(atPath: fileURL.path) else {

@@ -1284,6 +1284,33 @@ extension CashuWalletStore {
         return keptNewestLast.reversed()
     }
 
+    /// Adds a row for each unclaimed send that has proofs but no row, because the
+    /// Reclaim button is on the row. Stealth Mode saves no rows. A new row holds only
+    /// what the saved proofs hold: no memo, nickname or token string.
+    static func addingMissingReclaimRows(
+        to history: [CashuWalletTransaction],
+        proofs: [StoredCashuProof]
+    ) -> [CashuWalletTransaction] {
+        let knownIDs = Set(history.map(\.id))
+        let unclaimed = Dictionary(grouping: proofs.filter { $0.status == .pendingSend }, by: \.sentTokenID)
+        let missing = unclaimed.compactMap { sentID, entries -> CashuWalletTransaction? in
+            guard let sentID, !knownIDs.contains(sentID), let first = entries.first else { return nil }
+            return CashuWalletTransaction(
+                id: sentID,
+                direction: .sent,
+                amount: saturatingSum(entries.map(\.proof.amount)),
+                unit: first.unit,
+                mintURL: first.mintURL,
+                memo: nil,
+                peerNickname: nil,
+                tokenString: nil,
+                timestamp: first.addedAt,
+                state: .pendingRecipient
+            )
+        }
+        return history + missing.sorted { ($0.timestamp, $0.id) > ($1.timestamp, $1.id) }
+    }
+
     // MARK: - Encrypted Persistence
 
     private static func statusPriority(_ status: StoredProofStatus) -> Int {
@@ -1438,7 +1465,10 @@ extension CashuWalletStore {
             self.proofs = snapshot.proofs
             self.cachedKeysets = snapshot.cachedKeysets
             self.cachedKeysetFees = snapshot.cachedKeysetFees
-            self.transactions = persistMetadata ? snapshot.transactions : []
+            self.transactions = Self.addingMissingReclaimRows(
+                to: persistMetadata ? snapshot.transactions : [],
+                proofs: snapshot.proofs
+            )
             self.pendingSwaps = snapshot.pendingSwaps
             self.claimedInputProofIDs = snapshot.claimedInputProofIDs
             self.trustedMintURLs = Set(snapshot.trustedMintURLs)

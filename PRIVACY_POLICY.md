@@ -65,6 +65,7 @@ bitchat is designed for private, account-free communication. This policy describ
 
 10. **Optional Cashu ecash wallet**
     - If you use the optional Cashu ecash wallet, bearer ecash proofs, cached mint keyset info, and transaction history are stored locally in protected app storage / keychain. Panic wipe erases the wallet store.
+    - Stealth Mode does not save the transaction history (memos, nicknames, and token text), and switching to Stealth Mode deletes the saved history. The proofs stay saved so that no funds are lost. They still show amounts, mints, times, and which proofs were sent.
 
 11. **Optional Tri-Band Radio Fabric state (Ultra Wideband, P2P Wi-Fi, and LoRa bridge)**
     - Only your local radio toggles and LoRa region preset (`TriBandRadioSettings`) are stored in local preferences.
