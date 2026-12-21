@@ -1,5 +1,9 @@
+import CryptoKit
 import Foundation
+import Network
+import os
 import Testing
+import Tor
 @testable import bitchat
 
 struct NostrRelayPolicyTests {
@@ -219,5 +223,122 @@ struct NostrRelayPolicyTests {
 
         let directMessage = NostrRelayManager.diagnosticDescription(for: badURL, viaTor: false)
         #expect(directMessage == badURL.localizedDescription)
+    }
+
+    // MARK: - WebSocket HTTP Redirect Blocking
+
+    @Test("Adapter blocks HTTP redirects across 3xx, http, relative, TorURLSessionAdapter, and rotation while preserving 101 upgrades")
+    func webSocketAdapterBlocksHTTPRedirectsAndPreservesUpgrade() async throws {
+        let redirectSpec = OSAllocatedUnfairLock(initialState: (status: 302, location: "/target"))
+        let targetHits = OSAllocatedUnfairLock(initialState: 0)
+        let queue = DispatchQueue(label: "bitchat.tests.ws-redirect-probe")
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        let listener = try NWListener(using: params)
+        defer { listener.stateUpdateHandler = nil; listener.newConnectionHandler = nil; listener.cancel() }
+        let port: UInt16 = try await withCheckedThrowingContinuation { continuation in
+            let done = OSAllocatedUnfairLock(initialState: false)
+            let resumeOnce: @Sendable (Result<UInt16, Error>) -> Void = { r in if done.withLock({ f in guard !f else { return false }; f = true; return true }) { continuation.resume(with: r) } }
+            listener.stateUpdateHandler = { [weak listener] state in
+                if case .ready = state, let bound = listener?.port?.rawValue { resumeOnce(.success(bound)) }
+                else if case .failed(let error) = state { resumeOnce(.failure(error)) }
+                else if case .cancelled = state { resumeOnce(.failure(CancellationError())) }
+            }
+            listener.newConnectionHandler = { conn in
+                conn.start(queue: queue)
+                Self.readHTTPHeader(on: conn, buffer: Data()) { text in
+                    let response: Data
+                    if text.hasPrefix("GET /target ") {
+                        targetHits.withLock { $0 += 1 }
+                        response = Data("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+                    } else if text.hasPrefix("GET /relay "),
+                              let keyLine = text.components(separatedBy: "\r\n").first(where: { $0.lowercased().hasPrefix("sec-websocket-key:") }) {
+                        let key = keyLine.dropFirst("sec-websocket-key:".count).trimmingCharacters(in: .whitespaces)
+                        let accept = Data(Insecure.SHA1.hash(data: Data((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8))).base64EncodedString()
+                        let hello = Data("hello".utf8)
+                        response = Data("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(accept)\r\n\r\n".utf8) + Data([0x81, UInt8(hello.count)]) + hello
+                    } else {
+                        let spec = redirectSpec.withLock { $0 }
+                        response = Data("HTTP/1.1 \(spec.status) Redirect\r\nLocation: \(spec.location)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+                    }
+                    conn.send(content: response, completion: .contentProcessed { _ in conn.cancel() })
+                }
+            }
+            listener.start(queue: queue)
+        }
+
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let startURL = try #require(URL(string: "ws://127.0.0.1:\(port)/start"))
+        let target = "127.0.0.1:\(port)/target"
+        redirectSpec.withLock { $0 = (302, "ws://\(target)") }
+
+        let unpatched = session.webSocketTask(with: startURL)
+        _ = try await awaitCallback { done in unpatched.sendPing(pongReceiveHandler: done); unpatched.resume() }
+        unpatched.cancel(with: .goingAway, reason: nil)
+        #expect(targetHits.withLock { $0 } == 1)
+
+        func expectBlocked(_ conn: NostrRelayConnectionProtocol, _ label: String) async throws -> NSError {
+            let err = try await awaitCallback { done in conn.sendPing(pongReceiveHandler: done); conn.resume() }
+            conn.cancel(with: .goingAway, reason: nil)
+            let nsErr = try #require(err as NSError?, "\(label)")
+            #expect(nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorBadServerResponse, "\(label)")
+            return nsErr
+        }
+
+        let cases = [(301, "ws://\(target)"), (302, "ws://\(target)"), (302, "http://\(target)"), (302, "/target"), (303, "http://\(target)"), (307, "ws://\(target)"), (308, "http://\(target)")]
+        let policy = NostrRelayBackoffPolicy.default
+        targetHits.withLock { $0 = 0 }
+        for (status, location) in cases {
+            redirectSpec.withLock { $0 = (status, location) }
+            let nsErr = try await expectBlocked(URLSessionWebSocketTaskAdapter(base: session.webSocketTask(with: startURL)), "\(status) -> \(location)")
+            #expect(policy.isPermanentDisconnectError(nsErr, viaTor: false) && !policy.isPermanentDisconnectError(nsErr, viaTor: true))
+        }
+
+        redirectSpec.withLock { $0 = (302, "ws://\(target)") }
+        let torManager = TorURLSession(socksHost: "127.0.0.1", socksPort: 1)
+        defer { torManager.rebuild() }
+        torManager.setProxyMode(useTor: false)
+        _ = try await expectBlocked(TorURLSessionAdapter(torURLSession: torManager, context: .nostrDM).webSocketTask(with: startURL), "TorURLSessionAdapter")
+
+        let rotating = URLSession(configuration: .ephemeral)
+        defer { rotating.invalidateAndCancel() }
+        let preRotatedTask = rotating.webSocketTask(with: startURL)
+        rotating.finishTasksAndInvalidate()
+        _ = try await expectBlocked(URLSessionWebSocketTaskAdapter(base: preRotatedTask), "finishTasksAndInvalidate")
+        #expect(targetHits.withLock { $0 } == 0)
+
+        let normal = URLSessionWebSocketTaskAdapter(base: session.webSocketTask(with: try #require(URL(string: "ws://127.0.0.1:\(port)/relay"))))
+        let received: Result<URLSessionWebSocketTask.Message, Error> = try await awaitCallback { done in normal.receive(completionHandler: done); normal.resume() }
+        normal.cancel(with: .goingAway, reason: nil)
+        if case .success(.string(let text)) = received { #expect(text == "hello") }
+        else { Issue.record("Expected hello text frame, got \(received)") }
+    }
+
+    private func awaitCallback<T: Sendable>(timeout: TimeInterval = TestConstants.settleTimeout, _ start: (@escaping @Sendable (T) -> Void) -> Void) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            let state = OSAllocatedUnfairLock<(done: Bool, timer: Task<Void, Never>?)>(initialState: (false, nil))
+            let finish: @Sendable (Result<T, Error>) -> Void = { result in
+                let (resume, timer) = state.withLock { s -> (Bool, Task<Void, Never>?) in
+                    guard !s.done else { return (false, nil) }; s.done = true; defer { s.timer = nil }; return (true, s.timer)
+                }
+                guard resume else { return }
+                timer?.cancel()
+                continuation.resume(with: result)
+            }
+            let timer = Task { try? await Task.sleep(for: .seconds(timeout)); if !Task.isCancelled { finish(.failure(TestError.timeout)) } }
+            if state.withLock({ s in if s.done { return true }; s.timer = timer; return false }) { timer.cancel() }
+            start { finish(.success($0)) }
+        }
+    }
+
+    private static func readHTTPHeader(on conn: NWConnection, buffer: Data, onReady: @escaping @Sendable (String) -> Void) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { chunk, _, isComplete, error in
+            guard error == nil else { conn.cancel(); return }
+            let data = buffer + (chunk ?? Data())
+            if data.range(of: Data("\r\n\r\n".utf8)) != nil { onReady(String(data: data, encoding: .utf8) ?? "") }
+            else if isComplete { conn.cancel() }
+            else { readHTTPHeader(on: conn, buffer: data, onReady: onReady) }
+        }
     }
 }
