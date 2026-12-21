@@ -3,7 +3,7 @@
 // bitchat
 //
 // Dual-scheme universal invite links & QR payloads (`bitchat://crew?...` and
-// `https://bitchat.free/crew?...` / `#...`, App Clip ready) for instant Offline Crew
+// `https://bitchat.free/crew#...`, App Clip ready) for instant Offline Crew
 // Mode onboarding at trailheads, festivals, trips, and emergencies.
 //
 // Carries the group ID, group name, Crew Mode flag, and the inviter's
@@ -115,10 +115,16 @@ struct CrewInvite: Equatable, Sendable {
         )
     }
 
-    /// Phase 1 emits `?` query parameters for compatibility with released
-    /// query-only v2.1.x clients; flip to `useFragment: true` once `#`-capable
-    /// clients are live on the App Store.
-    var universalURL: URL? { universalURL(useFragment: false) }
+    /// Universal Link (`https://bitchat.free/crew#...`) accepted by `parse` and
+    /// `onContinueUserActivity`. Emits client-only `#` URL fragments so keys,
+    /// group metadata, and auto-approve invite tokens stay off the wire (never
+    /// sent in HTTP requests to `bitchat.free`, CDNs, proxies, or link
+    /// previewers); `parse(url:)` remains backward-compatible with legacy `?`
+    /// query links.
+    var universalURL: URL? { universalURL(useFragment: true) }
+
+    /// Builds a Universal Link carrying parameters either in the client-only
+    /// URL fragment (`#`, `useFragment: true`) or in the legacy query string (`?`).
     func universalURL(useFragment: Bool) -> URL? {
         buildURL(scheme: "https", host: Self.universalHost, path: Self.path, useFragment: useFragment)
     }
