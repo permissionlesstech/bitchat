@@ -232,6 +232,54 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         }
     }
 
+    @Test("A refused crew link says why")
+    func refusedCrewLinkShowsReason() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let crewInvites = Box<[(Data, String?, String)]>([])
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: makeDeps(locationManager: makeLocationManager(), crewInvites: crewInvites),
+                transport: MockTransport()
+            )
+            let bobNoise = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let bobSigning = Curve25519.Signing.PrivateKey()
+            let bobMember = GroupMember(
+                fingerprint: bobNoise.sha256Fingerprint(),
+                signingKey: bobSigning.publicKey.rawRepresentation,
+                nickname: "Bob"
+            )
+            let invite = try #require(CrewInvite.makeSigned(
+                group: BitchatGroup(
+                    groupID: Data((0..<16).map { _ in UInt8.random(in: 0...255) }),
+                    name: "crew",
+                    epoch: 1,
+                    members: [bobMember],
+                    creatorFingerprint: bobMember.fingerprint,
+                    crewModeEnabled: true
+                ),
+                inviterNickname: "Bob",
+                inviterNoisePublicKey: bobNoise,
+                inviterSigningPublicKey: bobMember.signingKey,
+                inviterNostrIdentity: try NostrIdentity.generate(),
+                signWithEd25519: { try? bobSigning.signature(for: $0) }
+            ))
+            // Bob is known from mesh, but his signing key is not authenticated yet.
+            runtime.chatViewModel.identityManager.upsertCryptographicIdentity(
+                fingerprint: bobMember.fingerprint,
+                noisePublicKey: bobNoise,
+                signingPublicKey: bobMember.signingKey,
+                claimedNickname: "Bob"
+            )
+
+            _ = runtime.appChromeModel.acceptFriendInvite(from: try #require(invite.universalURL).absoluteString)
+            #expect(crewInvites.withLock { $0 }.isEmpty)
+            let reason = FriendInviteError.identityNotVerified(nickname: "Bob").localizedDescription
+            #expect(reason.contains("Bob"))
+            #expect(runtime.chatViewModel.messages.contains { $0.sender == "system" && $0.content == reason })
+        }
+    }
+
     @Test("A crew link with another npub adds nothing for a group member with a verified npub")
     func crewLinkFromAnotherNpubKeepsVerifiedGroupBinding() async throws {
         try await SharedStateTestGate.shared.withSharedAccess {

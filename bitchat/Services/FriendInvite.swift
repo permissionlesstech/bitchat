@@ -20,6 +20,9 @@ enum FriendInviteError: LocalizedError, Equatable {
     case invalidLink
     case missingOwnIdentity
     case cannotInviteSelf
+    /// The link is valid, but we know this person only from mesh and have not
+    /// verified the signing key that co-signed it.
+    case identityNotVerified(nickname: String)
 
     var errorDescription: String? {
         switch self {
@@ -29,6 +32,12 @@ enum FriendInviteError: LocalizedError, Equatable {
             return String(localized: "friend_invite.error.identity_unavailable", defaultValue: "Your identity keys are not ready yet. Try again in a moment.", comment: "Error when local keys are unavailable while creating or accepting an invite")
         case .cannotInviteSelf:
             return String(localized: "friend_invite.error.self", defaultValue: "That's your own invite link — share it with a friend instead.", comment: "Error when a user scans or pastes their own invite link")
+        case .identityNotVerified(let nickname):
+            return String(
+                format: String(localized: "system.group.peer_identity_unknown", defaultValue: "cannot verify %@'s identity yet — wait for their announce", comment: "Error when the invitee's verified identity is unavailable; placeholder is the nickname"),
+                locale: .current,
+                nickname
+            )
         }
     }
 }

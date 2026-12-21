@@ -105,12 +105,17 @@ final class AppRouteCoordinator {
         // and stored npubs are compared only after their stores finish loading.
         chatViewModel.runAfterNostrBindingStoresLoad { [weak self] in
             guard let self else { return }
-            guard self.chatViewModel.canBindNostrIdentityFromUnauthenticatedChannel(
+            let decision = self.chatViewModel.nostrBindingDecision(
                 noiseKey: crewInvite.inviterNoisePublicKey,
                 signingKey: crewInvite.inviterSigningPublicKey,
                 nostrNpub: crewInvite.inviterNostrNpub,
                 hasVerifiedEd25519Binding: crewInvite.hasVerifiedEd25519Binding
-            ) else {
+            )
+            guard decision == .allowed else {
+                let reason: FriendInviteError = decision == .needsVerification
+                    ? .identityNotVerified(nickname: crewInvite.inviterNickname)
+                    : .invalidLink
+                self.chatViewModel.addSystemMessage(reason.localizedDescription)
                 return
             }
             self.dependencies.addCrewInviteFavorite(
