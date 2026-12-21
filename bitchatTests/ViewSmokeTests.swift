@@ -976,22 +976,12 @@ struct ViewSmokeTests {
 
     @Test
     func messageRows_snapshotDeliveryStatusForSwiftUIDiffing() {
-        // Regression: `BitchatMessage` is a reference type mutated in place
-        // by `ConversationStore.applyDeliveryStatus`, and SwiftUI compares
-        // reference-typed view fields by identity — so a status-only change
-        // (delivered → read) on the SAME instance is invisible to the row's
-        // structural diff and its body gets skipped even when the list
-        // re-renders. The row views must therefore snapshot the status as a
-        // value-typed stored property at init, so a rebuilt row value
-        // compares different and re-renders.
-        func deliveryStatusSnapshot(of row: Any) -> DeliveryStatus? {
-            Mirror(reflecting: row).children
-                .first { $0.label == "deliveryStatus" }?
-                .value as? DeliveryStatus
-        }
-
+        // `BitchatMessage` is a value type, so each row captures an independent
+        // snapshot of `deliveryStatus` directly inside `message`; mutating a
+        // later copy never aliases earlier rows, and rebuilt rows carry the
+        // updated status for SwiftUI structural diffing.
         let delivered = DeliveryStatus.delivered(to: "builder", at: Date(timeIntervalSince1970: 50))
-        let message = BitchatMessage(
+        var message = BitchatMessage(
             id: "dm-status-1",
             sender: "anon",
             content: "hello",
@@ -1003,20 +993,22 @@ struct ViewSmokeTests {
             deliveryStatus: delivered
         )
 
-        #expect(deliveryStatusSnapshot(of: TextMessageView(message: message)) == delivered)
+        let beforeTextRow = TextMessageView(message: message)
+        #expect(beforeTextRow.message.deliveryStatus == delivered)
 
-        // In-place mutation of the shared instance (what the store does on a
-        // READ ack); a freshly built row must carry the new status value.
         let read = DeliveryStatus.read(by: "builder", at: Date(timeIntervalSince1970: 100))
         message.deliveryStatus = read
 
-        #expect(deliveryStatusSnapshot(of: TextMessageView(message: message)) == read)
+        let afterTextRow = TextMessageView(message: message)
+        #expect(beforeTextRow.message.deliveryStatus == delivered)
+        #expect(afterTextRow.message.deliveryStatus == read)
+        #expect(beforeTextRow != afterTextRow)
 
         let mediaRow = MediaMessageView(
             message: message,
             media: .image(URL(fileURLWithPath: "/tmp/never-loaded.jpg"))
         )
-        #expect(deliveryStatusSnapshot(of: mediaRow) == read)
+        #expect(mediaRow.message.deliveryStatus == read)
     }
 
     @Test

@@ -124,6 +124,7 @@ extension ChatViewModel {
         publicRateLimiter.reset()
         TransferProgressManager.shared.resetForPanic()
         messageFormatter.resetForPanic()
+        MessageRenderCache.shared.resetForPanic()
         lastGeoNotificationAt.removeAll(keepingCapacity: false)
         clearGeoDeliveryAcksForPanic()
         if !TestEnvironment.isRunningTests {

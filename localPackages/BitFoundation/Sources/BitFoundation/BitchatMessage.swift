@@ -8,17 +8,14 @@
 
 import class Foundation.DateFormatter
 
-import struct Foundation.AttributedString
-import struct Foundation.Data
 import struct Foundation.Date
-import struct Foundation.TimeInterval
 import struct Foundation.UUID
 
 /// Represents a user-visible message in the BitChat system.
 /// Handles both broadcast messages and private encrypted messages,
 /// with support for mentions, replies, and delivery tracking.
 /// - Note: This is the primary data model for chat messages
-public final class BitchatMessage: Codable {
+public struct BitchatMessage: Codable, Equatable, Identifiable, Sendable {
     public let id: String
     public let sender: String
     public let content: String
@@ -33,35 +30,6 @@ public final class BitchatMessage: Codable {
     /// True when this message reached us across a mesh bridge (signed by its
     /// author for an internet rendezvous) rather than over local radio.
     public let isBridged: Bool
-
-    // Cached formatted text (not included in Codable), bounded to prevent
-    // unbounded growth across theme/color-scheme/nickname switches.
-    private static let maxCachedFormattedTextEntries = 6
-    private var _cachedFormattedText: [String: AttributedString] = [:]
-    
-    public func getCachedFormattedText(isDark: Bool, isSelf: Bool, variant: String = "") -> AttributedString? {
-        return _cachedFormattedText["\(variant)\(isDark)-\(isSelf)"]
-    }
-
-    public func setCachedFormattedText(_ text: AttributedString, isDark: Bool, isSelf: Bool, variant: String = "") {
-        let key = "\(variant)\(isDark)-\(isSelf)"
-        if _cachedFormattedText[key] == nil && _cachedFormattedText.count >= Self.maxCachedFormattedTextEntries {
-            _cachedFormattedText.removeAll(keepingCapacity: true)
-        }
-        _cachedFormattedText[key] = text
-    }
-
-    // Cached content scan for row rendering (not included in Codable).
-    // `content` is immutable, so a cached scan never goes stale.
-    private var _cachedContentScan: ContentScan?
-
-    public func getCachedContentScan() -> ContentScan? {
-        _cachedContentScan
-    }
-
-    public func setCachedContentScan(_ scan: ContentScan) {
-        _cachedContentScan = scan
-    }
 
     // Codable implementation
     enum CodingKeys: String, CodingKey {
@@ -116,6 +84,13 @@ public final class BitchatMessage: Codable {
         self.deliveryStatus = deliveryStatus ?? (isPrivate ? .sending : .notSentYet)
         self.isBridged = isBridged
     }
+
+    /// Returns a copy of this message with an updated delivery status.
+    public func withDeliveryStatus(_ status: DeliveryStatus) -> BitchatMessage {
+        var copy = self
+        copy.deliveryStatus = status
+        return copy
+    }
 }
 
 // MARK: - Content Scan
@@ -123,9 +98,9 @@ public final class BitchatMessage: Codable {
 extension BitchatMessage {
     /// What a message row derives from `content`: the payment links rendered
     /// as chips and whether the text collapses behind "show more". Deriving
-    /// them takes several regex passes over the content, so the renderer
-    /// computes them once and caches the result on the message.
-    public struct ContentScan: Equatable {
+    /// them takes several regex passes over the content, so the UI caches the
+    /// result in a bounded `@MainActor` render cache.
+    public struct ContentScan: Equatable, Sendable {
         public let cashuLinks: [String]
         public let lightningLinks: [String]
         public let isLongForDisplay: Bool
@@ -135,25 +110,6 @@ extension BitchatMessage {
             self.lightningLinks = lightningLinks
             self.isLongForDisplay = isLongForDisplay
         }
-    }
-}
-
-// MARK: - Equatable Conformance
-
-extension BitchatMessage: Equatable {
-    public static func == (lhs: BitchatMessage, rhs: BitchatMessage) -> Bool {
-        return lhs.id == rhs.id &&
-               lhs.sender == rhs.sender &&
-               lhs.content == rhs.content &&
-               lhs.timestamp == rhs.timestamp &&
-               lhs.isRelay == rhs.isRelay &&
-               lhs.originalSender == rhs.originalSender &&
-               lhs.isPrivate == rhs.isPrivate &&
-               lhs.recipientNickname == rhs.recipientNickname &&
-               lhs.senderPeerID == rhs.senderPeerID &&
-               lhs.mentions == rhs.mentions &&
-               lhs.deliveryStatus == rhs.deliveryStatus &&
-               lhs.isBridged == rhs.isBridged
     }
 }
 
