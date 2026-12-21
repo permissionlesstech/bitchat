@@ -434,7 +434,9 @@ final class NoiseEncryptionService: @unchecked Sendable {
     /// to both the specific prekey ID and the intended recipient's 32-byte
     /// Noise static identity public key so a ciphertext cannot be replayed
     /// against a different prekey or reflected to a different recipient (UKS).
-    private static let prekeyProloguePrefix = Data("bitchat-prekey-v2".utf8)
+    /// Senders use it only for bundles that announce this version, so a change
+    /// here needs a new `PrekeyBundle.currentSealVersion`.
+    private static let prekeyProloguePrefix = Data("bitchat-prekey-v\(PrekeyBundle.currentSealVersion)".utf8)
 
     private static func prekeyPrologue(for prekeyID: UInt32, recipientStaticKey: Data) -> Data {
         var prologue = prekeyProloguePrefix

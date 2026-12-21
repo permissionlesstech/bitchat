@@ -41,6 +41,11 @@ final class PrekeyBundleStore: @unchecked Sendable {
         /// Nil only for legacy on-disk entries written before signing-key
         /// tracking; `loadFromDiskLocked` drops those.
         var signingPublicKey: Data?
+        /// `PrekeyBundle.sealVersion`. Nil for entries written before it existed.
+        var sealVersion: UInt8?
+
+        /// False when the owner cannot open what this build would seal.
+        var acceptsCurrentSeal: Bool { sealVersion == PrekeyBundle.currentSealVersion }
     }
 
     enum Limits {
@@ -164,7 +169,8 @@ final class PrekeyBundleStore: @unchecked Sendable {
     /// Stores a bundle whose signature the caller has already verified
     /// against the owner's Noise-authenticated signing key. Returns false when
     /// `generatedAt` is outside the valid clock window or an equal-or-newer
-    /// bundle under the same signing key is already cached.
+    /// bundle under the same signing key is already cached. An app update keeps
+    /// the owner's `generatedAt`, so a higher `sealVersion` also replaces it.
     @discardableResult
     func ingest(_ bundle: PrekeyBundle, signingPublicKey: Data? = nil) -> Bool {
         guard bundle.noiseStaticPublicKey.count == PrekeyBundle.keyLength,
@@ -181,7 +187,7 @@ final class PrekeyBundleStore: @unchecked Sendable {
             if let existing = previous,
                !signingKeyChanged,
                isFreshLocked(existing),
-               existing.generatedAt >= bundle.generatedAt {
+               (existing.generatedAt, existing.sealVersion ?? 1) >= (bundle.generatedAt, bundle.sealVersion) {
                 if needsPersistAfterDeferredLoad && !diskLoadDeferred {
                     persistLocked()
                 }
@@ -216,7 +222,8 @@ final class PrekeyBundleStore: @unchecked Sendable {
                 usedIDs: carriedUsed,
                 assignments: carriedAssignments,
                 updatedAt: now(),
-                signingPublicKey: signingPublicKey
+                signingPublicKey: signingPublicKey,
+                sealVersion: bundle.sealVersion
             )
             enforceCapLocked()
             persistLocked()
@@ -251,7 +258,7 @@ final class PrekeyBundleStore: @unchecked Sendable {
     func hasUsableBundle(for noiseKey: Data) -> Bool {
         queue.sync {
             resolveDeferredLoadAndFlushIfNeededLocked()
-            guard let bundle = bundles[noiseKey], isFreshLocked(bundle) else { return false }
+            guard let bundle = bundles[noiseKey], isFreshLocked(bundle), bundle.acceptsCurrentSeal else { return false }
             return bundle.usedIDs.count < bundle.prekeyIDs.count
         }
     }
@@ -259,12 +266,15 @@ final class PrekeyBundleStore: @unchecked Sendable {
 
     /// The prekey to seal a message with: the message's existing assignment if
     /// any (re-deposits reuse it), else the lowest unused ID, which is then
-    /// marked used. Nil when no fresh bundle is cached or all its prekeys are
-    /// spent — callers fall back to static sealing.
+    /// marked used. Nil when no fresh bundle is cached, its owner cannot open
+    /// the current envelope format, or all its prekeys are spent — callers fall
+    /// back to static sealing.
     func assignPrekey(messageID: String, recipientNoiseKey: Data) -> PrekeyBundle.Prekey? {
         queue.sync {
             resolveDeferredLoadAndFlushIfNeededLocked()
-            guard var bundle = bundles[recipientNoiseKey], isFreshLocked(bundle) else { return nil }
+            guard var bundle = bundles[recipientNoiseKey],
+                  isFreshLocked(bundle),
+                  bundle.acceptsCurrentSeal else { return nil }
 
             if let assigned = bundle.assignments[messageID],
                let index = bundle.prekeyIDs.firstIndex(of: assigned) {
@@ -499,7 +509,7 @@ final class PrekeyBundleStore: @unchecked Sendable {
         let inMemoryFresh = isFreshLocked(inMemory)
         let preferInMemory = (inMemoryFresh != durableFresh)
             ? inMemoryFresh
-            : (inMemory.generatedAt >= durable.generatedAt)
+            : (inMemory.generatedAt, inMemory.sealVersion ?? 1) >= (durable.generatedAt, durable.sealVersion ?? 1)
         var base = preferInMemory ? inMemory : durable
         let other = preferInMemory ? durable : inMemory
         let baseKeysByID = Dictionary(zip(base.prekeyIDs, base.prekeyPublicKeys), uniquingKeysWith: { _, last in last })
