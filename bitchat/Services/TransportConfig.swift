@@ -289,6 +289,10 @@ enum TransportConfig {
     // bootstrap deadline) to attempt before unblocking pending EOSE callers.
     static let nostrTorReadyMaxWaitAttempts: Int = 3
     static let nostrPendingSendQueueCap: Int = 200
+    // Bounded per-event write retries and queue TTL for fire-and-forget sends
+    // whose async WebSocket write fails before delivery.
+    static let nostrPendingSendMaxRetries: Int = 3
+    static let nostrPendingSendTTLSeconds: TimeInterval = 600.0
     // Sample interval for the send-queue overflow warning (first + every Nth
     // dropped event). Drops are ephemeral presence/geo traffic — log-only.
     static let nostrPendingSendDropLogInterval: Int = 10
@@ -310,6 +314,13 @@ enum TransportConfig {
     static let nostrConfirmedSendAckTimeoutSeconds: TimeInterval = 10.0
     // After this long, a relay marked permanently failed gets another chance.
     static let nostrRelayFailureCooldownSeconds: TimeInterval = 600.0
+    // Per-relay forged-signature strike-banning / DoS throttling.
+    // Tolerates occasional corrupted events while disconnecting flooding relays
+    // with an escalating cooldown ladder (60s -> 120s -> 300s, capped).
+    static let nostrInvalidSignatureStrikeThreshold: Int = 8
+    static let nostrInvalidSignatureStrikeWindowSeconds: TimeInterval = 60.0
+    static let nostrInvalidSignatureCooldownLadderSeconds: [TimeInterval] = [60.0, 120.0, 300.0]
+    static let nostrInvalidSignatureHealthyResetSeconds: TimeInterval = 300.0
 
     // Geo relay directory
     static let geoRelayFetchIntervalSeconds: TimeInterval = 60 * 60 * 24
