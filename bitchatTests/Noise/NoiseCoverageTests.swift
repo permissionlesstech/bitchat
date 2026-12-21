@@ -270,14 +270,15 @@ struct NoiseCoverageTests {
         #expect(initiator.isHandshakeComplete())
         #expect(responder.isHandshakeComplete())
 
-        let (initiatorSend, initiatorReceive, initiatorHash) = try initiator.getTransportCiphers(
+        let (initiatorSend, initiatorReceive, initiatorHash, initiatorRoot) = try initiator.getTransportCiphers(
             useExtractedNonce: true
         )
-        let (responderSend, responderReceive, responderHash) = try responder.getTransportCiphers(
+        let (responderSend, responderReceive, responderHash, responderRoot) = try responder.getTransportCiphers(
             useExtractedNonce: true
         )
 
         #expect(initiatorHash == responderHash)
+        #expect(initiatorRoot.withUnsafeBytes { Data($0) } == responderRoot.withUnsafeBytes { Data($0) })
 
         let clientCiphertext = try initiatorSend.encrypt(plaintext: Data("ik-transport".utf8))
         #expect(try responderReceive.decrypt(ciphertext: clientCiphertext) == Data("ik-transport".utf8))
@@ -324,14 +325,15 @@ struct NoiseCoverageTests {
         #expect(initiator.isHandshakeComplete())
         #expect(responder.isHandshakeComplete())
 
-        let (initiatorSend, initiatorReceive, initiatorHash) = try initiator.getTransportCiphers(
+        let (initiatorSend, initiatorReceive, initiatorHash, initiatorRoot) = try initiator.getTransportCiphers(
             useExtractedNonce: true
         )
-        let (responderSend, responderReceive, responderHash) = try responder.getTransportCiphers(
+        let (responderSend, responderReceive, responderHash, responderRoot) = try responder.getTransportCiphers(
             useExtractedNonce: true
         )
 
         #expect(initiatorHash == responderHash)
+        #expect(initiatorRoot.withUnsafeBytes { Data($0) } == responderRoot.withUnsafeBytes { Data($0) })
 
         let clientCiphertext = try initiatorSend.encrypt(plaintext: Data("nk-transport".utf8))
         #expect(try responderReceive.decrypt(ciphertext: clientCiphertext) == Data("nk-transport".utf8))

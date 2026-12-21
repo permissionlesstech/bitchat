@@ -473,8 +473,16 @@ final class NoiseSymmetricState {
         }
     }
     
-    func split(useExtractedNonce: Bool) -> (NoiseCipherState, NoiseCipherState) {
-        var output = hkdf(chainingKey: chainingKey, inputKeyMaterial: Data(), numOutputs: 2)
+    /// Noise `Split()` plus a third HKDF output used only as the root of the
+    /// optional hybrid post-quantum rekey (`NoiseHybridRekeyKDF`).
+    ///
+    /// HKDF outputs are computed in sequence, so the first two outputs are
+    /// byte-for-byte the standard `Split()` keys. Peers that never upgrade
+    /// see no difference.
+    func split(
+        useExtractedNonce: Bool
+    ) -> (c1: NoiseCipherState, c2: NoiseCipherState, rekeyRoot: SymmetricKey) {
+        var output = hkdf(chainingKey: chainingKey, inputKeyMaterial: Data(), numOutputs: 3)
         defer {
             for i in output.indices {
                 Self.zeroize(&output[i])
@@ -482,6 +490,7 @@ final class NoiseSymmetricState {
         }
         let tempKey1 = SymmetricKey(data: output[0])
         let tempKey2 = SymmetricKey(data: output[1])
+        let rekeyRoot = SymmetricKey(data: output[2])
 
         let c1 = NoiseCipherState(key: tempKey1, useExtractedNonce: useExtractedNonce)
         let c2 = NoiseCipherState(key: tempKey2, useExtractedNonce: useExtractedNonce)
@@ -490,7 +499,7 @@ final class NoiseSymmetricState {
         // The chaining key and hash should not be retained after handshake completes
         clearSensitiveData()
 
-        return (c1, c2)
+        return (c1, c2, rekeyRoot)
     }
 
     /// BCH-01-010: Securely clear sensitive cryptographic state
@@ -746,7 +755,11 @@ final class NoiseHandshakeState {
         return currentPattern >= messagePatterns.count
     }
     
-    func getTransportCiphers(useExtractedNonce: Bool) throws -> (send: NoiseCipherState, receive: NoiseCipherState, handshakeHash: Data) {
+    /// Transport keys for this side, the handshake hash, and the root secret
+    /// for an optional hybrid post-quantum rekey of the session.
+    func getTransportCiphers(
+        useExtractedNonce: Bool
+    ) throws -> (send: NoiseCipherState, receive: NoiseCipherState, handshakeHash: Data, rekeyRoot: SymmetricKey) {
         guard isHandshakeComplete() else {
             throw NoiseError.handshakeNotComplete
         }
@@ -754,12 +767,17 @@ final class NoiseHandshakeState {
         // BCH-01-010: Capture handshake hash BEFORE split() clears symmetric state
         let finalHandshakeHash = symmetricState.getHandshakeHash()
 
-        let (c1, c2) = symmetricState.split(useExtractedNonce: useExtractedNonce)
+        let split = symmetricState.split(useExtractedNonce: useExtractedNonce)
 
         // Initiator uses c1 for sending, c2 for receiving
         // Responder uses c2 for sending, c1 for receiving
-        let ciphers = role == .initiator ? (c1, c2) : (c2, c1)
-        return (send: ciphers.0, receive: ciphers.1, handshakeHash: finalHandshakeHash)
+        let ciphers = role == .initiator ? (split.c1, split.c2) : (split.c2, split.c1)
+        return (
+            send: ciphers.0,
+            receive: ciphers.1,
+            handshakeHash: finalHandshakeHash,
+            rekeyRoot: split.rekeyRoot
+        )
     }
     
     func getRemoteStaticPublicKey() -> Curve25519.KeyAgreement.PublicKey? {
