@@ -152,11 +152,9 @@ private struct MessageListContentView: View {
 
     let privatePeer: PeerID?
     let messages: [BitchatMessage]
-    /// Monotonic revision token from the owning timeline model. `BitchatMessage`
-    /// is a reference type whose `deliveryStatus` is mutated in place by
-    /// `ConversationStore`, so status-only changes (sending → sent → delivered
-    /// → read) leave `messages` element-by-element pointer-equal; carrying the
-    /// revision here prevents SwiftUI from skipping `body` until the next append.
+    /// Monotonic revision token from the owning `@Observable` timeline model so
+    /// SwiftUI invalidates `body` whenever `ConversationStore` updates the
+    /// timeline (appends, edits, or delivery status transitions).
     let timelineRevision: UInt64
     let contextKey: String
     let selectedPublicChannel: ChannelID?
@@ -479,7 +477,6 @@ private struct MessageListContentView: View {
                                     }
                                     MessageRowView(
                                         message: message,
-                                        deliveryStatus: message.deliveryStatus,
                                         privatePeer: privatePeer,
                                         reactions: reactionSummary.reactionsByMessageID[message.id] ?? [],
                                         isHighlighted: activeHighlightID == message.id,

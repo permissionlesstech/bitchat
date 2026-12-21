@@ -10,8 +10,6 @@ struct MessageRowView: View, Equatable {
     @ThemedPalette private var palette
 
     let message: BitchatMessage
-    private let messageIdentity: ObjectIdentifier
-    let deliveryStatus: DeliveryStatus
     let privatePeer: PeerID?
     let reactions: [AggregatedReaction]
     let isHighlighted: Bool
@@ -24,7 +22,6 @@ struct MessageRowView: View, Equatable {
 
     init(
         message: BitchatMessage,
-        deliveryStatus: DeliveryStatus,
         privatePeer: PeerID?,
         reactions: [AggregatedReaction],
         isHighlighted: Bool,
@@ -36,8 +33,6 @@ struct MessageRowView: View, Equatable {
         onTapQuote: @escaping (String, String) -> Void
     ) {
         self.message = message
-        self.messageIdentity = ObjectIdentifier(message)
-        self.deliveryStatus = deliveryStatus
         self.privatePeer = privatePeer
         self.reactions = reactions
         self.isHighlighted = isHighlighted
@@ -67,8 +62,7 @@ struct MessageRowView: View, Equatable {
     }
 
     nonisolated static func == (lhs: MessageRowView, rhs: MessageRowView) -> Bool {
-        lhs.messageIdentity == rhs.messageIdentity
-            && lhs.deliveryStatus == rhs.deliveryStatus
+        lhs.message == rhs.message
             && lhs.privatePeer == rhs.privatePeer
             && lhs.reactions == rhs.reactions
             && lhs.isHighlighted == rhs.isHighlighted
@@ -269,7 +263,7 @@ struct MessageRowView: View, Equatable {
         guard message.isPrivate,
               conversationUIModel.isSentByCurrentUser(message),
               conversationUIModel.mediaAttachment(for: message) == nil,
-              case .failed = deliveryStatus
+              case .failed = message.deliveryStatus
         else { return false }
         return true
     }

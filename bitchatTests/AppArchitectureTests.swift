@@ -1582,6 +1582,7 @@ struct AppArchitectureTests {
     }
 
     @Test("Message contentScan and hasNonWhitespaceContent fast paths match full parsing")
+    @MainActor
     func contentScanAndWhitespaceFastPathsPreserveSemantics() {
         #expect(!"".hasNonWhitespaceContent)
         #expect(!"   \t\n  ".hasNonWhitespaceContent)

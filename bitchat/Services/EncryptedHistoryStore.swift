@@ -24,7 +24,7 @@ import UIKit
 #endif
 
 /// Per-conversation message retention window.
-enum DisappearingTimer: String, Codable, CaseIterable, Identifiable, Equatable {
+enum DisappearingTimer: String, Codable, CaseIterable, Identifiable, Equatable, Sendable {
     case off
     case hours24
     case days7
@@ -96,7 +96,7 @@ final class EncryptedHistoryStore: ObservableObject {
         let messageID: String
     }
 
-    struct Snapshot: Codable, Equatable, @unchecked Sendable {
+    struct Snapshot: Codable, Equatable, Sendable {
         static let currentVersion = 1
 
         let version: Int
@@ -972,47 +972,29 @@ final class EncryptedHistoryStore: ObservableObject {
             let bounded = retained.count > Self.maxMessagesPerConversation
                 ? Array(retained.suffix(Self.maxMessagesPerConversation))
                 : retained
-            // Capture independent message snapshots on @MainActor so off-main
-            // JSONEncoder never races with concurrent `deliveryStatus` writes
-            // on the live reference-typed `BitchatMessage` instances.
-            var detached: [BitchatMessage] = []
-            detached.reserveCapacity(bounded.count)
             let scopedThreadID = ScopedReadReceipt.threadID(for: peerID)
             let recordPlain = trackPlainReadIDs && scopedThreadID == nil
             let recordScoped = trackScopedReadIDs && scopedThreadID != nil
-            var scopedThreadMessageIDs: Set<String>? = recordScoped ? Set<String>(minimumCapacity: bounded.count) : nil
-
-            for message in bounded {
-                if trackPendingHandoffIDs {
-                    persistedMessageIDs.insert(message.id)
+            if trackPendingHandoffIDs || recordPlain || recordScoped {
+                var scopedThreadMessageIDs: Set<String>? = recordScoped ? Set<String>(minimumCapacity: bounded.count) : nil
+                for message in bounded {
+                    if trackPendingHandoffIDs {
+                        persistedMessageIDs.insert(message.id)
+                    }
+                    if recordPlain {
+                        plainThreadIDs.insert(message.id)
+                    }
+                    if recordScoped {
+                        scopedThreadMessageIDs?.insert(message.id)
+                    }
                 }
-                if recordPlain {
-                    plainThreadIDs.insert(message.id)
+                if let scopedThreadID, let scopedThreadMessageIDs {
+                    persistedIDsByThreadID[scopedThreadID] = scopedThreadMessageIDs
                 }
-                if recordScoped {
-                    scopedThreadMessageIDs?.insert(message.id)
-                }
-                detached.append(
-                    BitchatMessage(
-                        id: message.id,
-                        sender: message.sender,
-                        content: message.content,
-                        timestamp: message.timestamp,
-                        isRelay: message.isRelay,
-                        originalSender: message.originalSender,
-                        isPrivate: message.isPrivate,
-                        recipientNickname: message.recipientNickname,
-                        senderPeerID: message.senderPeerID,
-                        mentions: message.mentions,
-                        deliveryStatus: message.deliveryStatus,
-                        isBridged: message.isBridged
-                    )
-                )
             }
-            messagesByPeerID[rawPeerID] = detached
-            if let scopedThreadID, let scopedThreadMessageIDs {
-                persistedIDsByThreadID[scopedThreadID] = scopedThreadMessageIDs
-            }
+            // `BitchatMessage` is a `Sendable` value type, so `bounded` is
+            // already an isolated snapshot safe for off-main encoding.
+            messagesByPeerID[rawPeerID] = bounded
 
             if conversation.isUnread {
                 unreadPeerIDs.append(rawPeerID)
@@ -1356,7 +1338,7 @@ final class EncryptedHistoryStore: ObservableObject {
                 if let pubkeyCutoff, msg.timestamp <= pubkeyCutoff { continue }
                 if let existing = byID[msg.id] {
                     if !Conversation.shouldSkipStatusUpdate(current: existing.deliveryStatus, new: msg.deliveryStatus) {
-                        existing.deliveryStatus = msg.deliveryStatus
+                        byID[msg.id] = existing.withDeliveryStatus(msg.deliveryStatus)
                     }
                 } else {
                     byID[msg.id] = msg

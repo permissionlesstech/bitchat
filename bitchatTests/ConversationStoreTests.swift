@@ -1117,14 +1117,14 @@ struct ConversationStoreTests {
         #expect(store.conversationIDs(forMessageID: "m2").isEmpty)
     }
 
-    @Test("shared message instance across conversations stays consistent")
+    @Test("mirrored copies across conversations stay consistent")
     @MainActor
     func sharedInstanceMirroredCopiesStayConsistent() {
         let store = ConversationStore()
         let stable = makeDirectConversationID("stable")
         let ephemeral = makeDirectConversationID("ephemeral")
-        // The production mirroring path upserts the SAME BitchatMessage
-        // instance (reference type) into both conversations.
+        // The production mirroring path upserts the same BitchatMessage value
+        // into both conversations; each holds an independent copy.
         let message = makeMessage(id: "dm-1", timestamp: 1, isPrivate: true, deliveryStatus: .sent)
         store.upsertByID(message, in: stable)
         store.upsertByID(message, in: ephemeral)
@@ -1166,8 +1166,8 @@ struct ConversationStoreTests {
         let read = DeliveryStatus.read(by: "bob", at: Date())
         #expect(store.setDeliveryStatus(read, forMessageID: "dm-2"))
 
-        // The shared instance is mutated once, but a view observing EITHER
-        // conversation must re-render, and both emit a change event.
+        // Each conversation owns its own value copy, so both apply the status
+        // transition, publish to observers, and emit a change event.
         #expect(Set(publishedIDs) == Set([stable, ephemeral]))
         #expect(Set(statusChangedIDs) == Set([stable, ephemeral]))
 

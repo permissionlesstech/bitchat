@@ -75,11 +75,12 @@ struct EncryptedRemoteMediaMessageView: View {
         }
     }
 
-    private let deliveryStatus: DeliveryStatus
     @State private var loadState = LoadState()
     @State private var inMemoryImage: ImageDownsampler.PlatformImage?
     @State private var loadingDescriptorHash: String?
     @State private var showDeliveryDetail = false
+
+    private var deliveryStatus: DeliveryStatus { message.deliveryStatus }
 
     private var isLoadingCurrentDescriptor: Bool {
         loadingDescriptorHash == descriptor.h
@@ -95,7 +96,6 @@ struct EncryptedRemoteMediaMessageView: View {
         self.descriptor = descriptor
         self.privatePeer = privatePeer
         self.groupPosition = groupPosition
-        self.deliveryStatus = message.deliveryStatus
     }
 
     private var isRAMOnlyConversation: Bool {

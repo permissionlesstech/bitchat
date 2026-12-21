@@ -16,7 +16,6 @@
 //
 
 import BitFoundation
-import BitLogger
 import Combine
 import Foundation
 
@@ -301,24 +300,9 @@ final class Conversation: ObservableObject, Identifiable {
     /// Returns `true` when the status was applied.
     fileprivate func applyDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String) -> Bool {
         guard let index = physicalIndex(forMessageID: messageID) else { return false }
-        let message = messages[index]
-        guard !Self.shouldSkipStatusUpdate(current: message.deliveryStatus, new: status) else { return false }
+        guard !Self.shouldSkipStatusUpdate(current: messages[index].deliveryStatus, new: status) else { return false }
 
-        message.deliveryStatus = status
-        // BitchatMessage is a reference type; write back through the
-        // subscript so the @Published wrapper emits.
-        messages[index] = message
-        return true
-    }
-
-    /// Republishes a message without changing state. Used for mirrored
-    /// copies that share a BitchatMessage instance: the first conversation's
-    /// status apply mutated the shared object, so this conversation's
-    /// observers still need an @Published emission to re-render.
-    @discardableResult
-    fileprivate func republishMessage(withID messageID: String) -> Bool {
-        guard let index = physicalIndex(forMessageID: messageID) else { return false }
-        messages[index] = messages[index]
+        messages[index].deliveryStatus = status
         return true
     }
 
@@ -600,10 +584,6 @@ final class ConversationStore: ObservableObject {
     /// carry throughput context. Never read on a hot path.
     private(set) var appendCount: Int = 0
 
-    /// Sample counter for the mirrored-republish debug log in the ID-only
-    /// `setDeliveryStatus` fan-out (first + every Nth occurrence).
-    private var mirroredRepublishLogCount = 0
-
     let changes = PassthroughSubject<ConversationChange, Never>()
 
     // MARK: Intent API
@@ -706,14 +686,6 @@ final class ConversationStore: ObservableObject {
     /// mirrored private copies live in two direct chats). Returns `false`
     /// when the message is unknown or no copy changed (equal status or
     /// downgrade — read beats delivered beats sent).
-    ///
-    /// `BitchatMessage` is a reference type, so mirrored copies sharing one
-    /// instance are mutated by the first conversation's apply. The skipped
-    /// conversations still hold the changed message, so they get an explicit
-    /// republish and `.statusChanged` event - otherwise a view observing the
-    /// mirrored conversation would render stale status. Distinct copies whose
-    /// update was genuinely rejected (downgrade) are left untouched, guarded
-    /// by status equality.
     @discardableResult
     func setDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String) -> Bool {
         guard let ids = conversationIDsByMessageID[messageID] else { return false }
@@ -723,10 +695,6 @@ final class ConversationStore: ObservableObject {
     /// Applies an authenticated delivery/read receipt only to the supplied
     /// direct-conversation aliases. A colliding message ID in another peer's
     /// conversation (or a public timeline) must not inherit the receipt.
-    ///
-    /// Stable and ephemeral aliases can temporarily hold the same message
-    /// instance during handoff. The shared helper republishes every targeted
-    /// alias even when the first mutation already changed that instance.
     @discardableResult
     func setDeliveryStatus(
         _ status: DeliveryStatus,
@@ -752,32 +720,12 @@ final class ConversationStore: ObservableObject {
     ) -> Bool {
         guard !ids.isEmpty else { return false }
         var applied = false
-        var skipped: [ConversationID] = []
         for id in ids {
             if setDeliveryStatus(status, forMessageID: messageID, in: id) {
                 applied = true
-            } else {
-                skipped.append(id)
             }
         }
-        guard applied else { return false }
-        for id in skipped {
-            guard let conversation = conversationsByID[id],
-                  conversation.message(withID: messageID)?.deliveryStatus == status,
-                  conversation.republishMessage(withID: messageID) else { continue }
-            // Field proof the mirrored-copy republish path actually fires;
-            // sampled (first + every Nth) so mirrored chats can't spam logs.
-            mirroredRepublishLogCount += 1
-            if mirroredRepublishLogCount == 1
-                || mirroredRepublishLogCount.isMultiple(of: TransportConfig.conversationStoreMirroredRepublishLogInterval) {
-                SecureLogger.debug(
-                    "mirrored republish #\(mirroredRepublishLogCount) for \(messageID.prefix(8))… in \(id.auditDescription)",
-                    category: .session
-                )
-            }
-            changes.send(.statusChanged(id, messageID: messageID, status))
-        }
-        return true
+        return applied
     }
 
     /// Current delivery status of `messageID` in whichever conversation
