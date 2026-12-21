@@ -2,7 +2,7 @@
 // main.swift
 // bitchat-push-gateway
 //
-// Entry point for the BitChat zero-knowledge APNs push gateway.
+// Entry point for the BitChat content-blind APNs push gateway.
 //
 // Usage:
 //   APNS_KEY_PATH=~/Downloads/AuthKey_XXXXXXXXXX.p8 \
@@ -302,6 +302,7 @@ let internalServer: POSIXHTTPServer? = internalPort.map { iPort in
         port: iPort,
         router: internalRouter,
         bindHost: internalBindHost,
+        maxConnectionsPerIP: 2,
         maxConcurrentReads: 8,
         maxConcurrentWrites: 4
     )
@@ -310,6 +311,7 @@ let internalServer: POSIXHTTPServer? = internalPort.map { iPort in
 let server = POSIXHTTPServer(
     port: port,
     router: publicRouter,
+    maxConnectionsPerIP: 4,
     maxConcurrentReads: 16,
     maxConcurrentWrites: 8
 )
