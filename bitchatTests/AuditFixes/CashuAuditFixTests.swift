@@ -1185,7 +1185,7 @@ struct CashuAuditFixTests {
                 authenticating: CashuWalletStore.walletSnapshotAAD
             )
             let snapshot = try JSONDecoder().decode(CashuWalletStore.Snapshot.self, from: plaintext)
-            let rawJSON = String(decoding: plaintext, as: UTF8.self)
+            let rawJSON = try #require(String(bytes: plaintext, encoding: .utf8))
             return (snapshot, rawJSON)
         }
 
