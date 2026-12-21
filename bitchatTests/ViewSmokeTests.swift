@@ -1787,17 +1787,17 @@ struct ViewSmokeTests {
 
         _ = mount(Host(peerID: peerID, models: models))
 
-        let revAfterAppend = models.privateInboxModel.selectedTimelineRevision
+        let revAfterAppend = models.privateInboxModel.timelineRevision(for: peerID)
         #expect(viewModel.conversations.setDeliveryStatus(.sent, forMessageID: message.id, in: .directPeer(peerID)))
-        let revAfterSent = models.privateInboxModel.selectedTimelineRevision
+        let revAfterSent = models.privateInboxModel.timelineRevision(for: peerID)
         #expect(revAfterSent == revAfterAppend + 1)
 
         #expect(viewModel.conversations.setDeliveryStatus(.delivered(to: "lulu", at: Date()), forMessageID: message.id, in: .directPeer(peerID)))
-        let revAfterDelivered = models.privateInboxModel.selectedTimelineRevision
+        let revAfterDelivered = models.privateInboxModel.timelineRevision(for: peerID)
         #expect(revAfterDelivered == revAfterSent + 1)
 
         #expect(viewModel.conversations.setDeliveryStatus(.read(by: "lulu", at: Date()), forMessageID: message.id, in: .directPeer(peerID)))
-        let revAfterRead = models.privateInboxModel.selectedTimelineRevision
+        let revAfterRead = models.privateInboxModel.timelineRevision(for: peerID)
         #expect(revAfterRead == revAfterDelivered + 1)
 
         #expect(models.privateInboxModel.messages(for: peerID).count == 1)

@@ -181,7 +181,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         if let cached = visibleMessagesCache { return cached }
         // Read-only lookup (never creates the conversation): this getter
         // runs during SwiftUI renders, where mutating the store's
-        // `@Published` collections would publish mid-view-update.
+        // observed collections would invalidate mid-view-update.
         let current = conversations.conversationsByID[ConversationID(channelID: activeChannel)]?.messages ?? []
         visibleMessagesCache = current
         return current

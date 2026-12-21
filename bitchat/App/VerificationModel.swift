@@ -41,10 +41,13 @@ enum VerificationScanOutcome: Equatable {
 @MainActor
 final class VerificationModel {
     private(set) var currentNickname: String
-    private(set) var selectedPeerID: PeerID?
+    var selectedPeerID: PeerID? {
+        privateConversationModel.selectedPeerID
+    }
     private(set) var trustRevision: UInt64 = 0
 
     @ObservationIgnored private let chatViewModel: ChatViewModel
+    @ObservationIgnored private let privateConversationModel: PrivateConversationModel
     @ObservationIgnored private let peerIdentityStore: PeerIdentityStore
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
 
@@ -54,11 +57,11 @@ final class VerificationModel {
         peerIdentityStore: PeerIdentityStore? = nil
     ) {
         self.chatViewModel = chatViewModel
+        self.privateConversationModel = privateConversationModel
         self.peerIdentityStore = peerIdentityStore ?? chatViewModel.peerIdentityStore
         self.currentNickname = chatViewModel.nickname
-        self.selectedPeerID = privateConversationModel.selectedPeerID
 
-        bind(privateConversationModel: privateConversationModel)
+        bind()
     }
 
     func myQRString() -> String {
@@ -174,7 +177,7 @@ final class VerificationModel {
         )
     }
 
-    private func bind(privateConversationModel: PrivateConversationModel) {
+    private func bind() {
         chatViewModel.nicknamePublisher
             .removeDuplicates(by: { $0.utf8.elementsEqual($1.utf8) })
             .dropFirst()
@@ -182,15 +185,6 @@ final class VerificationModel {
             .sink { [weak self] value in
                 guard let self, !self.currentNickname.utf8.elementsEqual(value.utf8) else { return }
                 self.currentNickname = value
-            }
-            .store(in: &cancellables)
-
-        privateConversationModel.selectedPeerIDPublisher
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] peerID in
-                guard let self, self.selectedPeerID != peerID else { return }
-                self.selectedPeerID = peerID
             }
             .store(in: &cancellables)
 
