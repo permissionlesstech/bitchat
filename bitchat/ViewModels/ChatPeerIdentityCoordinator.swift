@@ -730,8 +730,31 @@ extension ChatPeerIdentityCoordinator {
     static let refusedSigningKeyNoticeIDPrefix = "signing-key-refused-"
     /// No new notice while the chat holds one stamped this recently.
     static let refusedSigningKeyNoticeWindow: TimeInterval = 10 * 60
-    /// Most notices a chat ever holds.
+    /// Most notices a chat holds from the last `refusedSigningKeyNoticeLimitPeriod`.
+    /// Private history persists, so a cap over all time would silence a
+    /// chat for good.
     static let refusedSigningKeyNoticeLimit = 3
+    static let refusedSigningKeyNoticeLimitPeriod: TimeInterval = 24 * 60 * 60
+
+    /// The notice for a refused key. It reassures only when the kept key is
+    /// one the person has reason to trust: bound inside an authenticated
+    /// Noise session to a fingerprint they verified. A pinned key is only the
+    /// first one seen and may be the impostor's, so otherwise the notice says
+    /// so and points to verifying in person.
+    static func refusedSigningKeyNoticeText(name: String, keptKeyIsVerified: Bool) -> String {
+        if keptKeyIsVerified {
+            return String(
+                format: String(localized: "system.identity.signing_key_refused", defaultValue: "someone presented a different key for %@, and bitchat refused it. this chat keeps the key it already had.", comment: "Private-chat notice after bitchat refused an announce that claimed this contact's identity with a different signing key; placeholder is the contact's name. Shown only when the kept key is verified. The contact's key did not change: say refused, not changed"),
+                locale: .current,
+                name
+            )
+        }
+        return String(
+            format: String(localized: "system.identity.signing_key_refused_unverified", defaultValue: "someone presented a different key for %@, and bitchat refused it. this chat keeps the first key it saw, which may not be theirs. verify them in person to be sure.", comment: "Private-chat notice after bitchat refused an announce that claimed this contact's identity with a different signing key, when the key the chat kept is not verified; placeholder is the contact's name. Say refused, not changed, and keep the warning that the kept key may not be theirs"),
+            locale: .current,
+            name
+        )
+    }
 
     /// Warns in the contact's existing private chat that someone presented a
     /// different signing key for them and bitchat refused it. Nothing is
@@ -740,7 +763,7 @@ extension ChatPeerIdentityCoordinator {
     /// Signing keys cost nothing to generate, so a stream of fresh keys must
     /// not flood the chat. No notice is added while the chat holds one
     /// stamped within `refusedSigningKeyNoticeWindow` by this device's clock,
-    /// and never more than `refusedSigningKeyNoticeLimit` in total. Neither
+    /// and never more than `refusedSigningKeyNoticeLimit` a day. Neither
     /// check reads the chat's time-sorted order: a message dated ahead of the
     /// local clock sorts after every notice.
     @MainActor
@@ -755,25 +778,27 @@ extension ChatPeerIdentityCoordinator {
             return
         }
         let now = Date()
-        let notices = context.privateMessages(for: chatID).filter {
-            $0.id.hasPrefix(Self.refusedSigningKeyNoticeIDPrefix)
-        }
-        // A notice stamped ahead of `now` (the clock moved back) counts as
-        // recent, which errs toward silence.
-        guard notices.count < Self.refusedSigningKeyNoticeLimit,
-              !notices.contains(where: { now.timeIntervalSince($0.timestamp) < Self.refusedSigningKeyNoticeWindow }) else {
+        // Ages by this device's clock. A notice stamped ahead of `now` (the
+        // clock moved back) has a negative age, so it counts as recent,
+        // which errs toward silence.
+        let noticeAges = context.privateMessages(for: chatID)
+            .filter { $0.id.hasPrefix(Self.refusedSigningKeyNoticeIDPrefix) }
+            .map { now.timeIntervalSince($0.timestamp) }
+        guard noticeAges.filter({ $0 < Self.refusedSigningKeyNoticeLimitPeriod }).count < Self.refusedSigningKeyNoticeLimit,
+              !noticeAges.contains(where: { $0 < Self.refusedSigningKeyNoticeWindow }) else {
             return
         }
+        let keptKeyIsVerified = reason == .authenticatedKey
+            && context.isVerifiedFingerprint(noisePublicKey.sha256Fingerprint())
         // The name comes from what this device already knows. The refused
         // announce reached neither the registry nor the persisted identity,
         // so the nickname it carried cannot appear here.
         let notice = BitchatMessage(
             id: Self.refusedSigningKeyNoticeIDPrefix + signingPublicKey.hexEncodedString(),
             sender: "system",
-            content: String(
-                format: String(localized: "system.identity.signing_key_refused", defaultValue: "someone presented a different key for %@, and bitchat refused it. this chat keeps the key it already had.", comment: "Private-chat notice after bitchat refused an announce that claimed this contact's identity with a different signing key; placeholder is the contact's name. The contact's key did not change: say refused, not changed"),
-                locale: .current,
-                resolveNickname(for: peerID)
+            content: Self.refusedSigningKeyNoticeText(
+                name: resolveNickname(for: peerID),
+                keptKeyIsVerified: keptKeyIsVerified
             ),
             timestamp: now,
             isRelay: false,

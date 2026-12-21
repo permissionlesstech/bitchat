@@ -889,11 +889,10 @@ struct ChatPeerIdentityCoordinatorRefusedSigningKeyTests {
         #expect(notices(in: context.privateChats[peerID] ?? []).count == 2)
     }
 
-    /// The window alone would still allow one notice per window forever. A
-    /// hard cap makes the bound absolute: an attacker can never push more
-    /// than this many rows of real history out of the chat.
+    /// The window alone would allow a notice every 10 minutes. The cap
+    /// bounds a day's notices, each older than the window here.
     @Test @MainActor
-    func noticesAreCappedPerChat() {
+    func noticesAreCappedPerDay() {
         let context = MockChatPeerIdentityContext()
         let coordinator = ChatPeerIdentityCoordinator(context: context)
         let window = ChatPeerIdentityCoordinator.refusedSigningKeyNoticeWindow
@@ -909,6 +908,66 @@ struct ChatPeerIdentityCoordinatorRefusedSigningKeyTests {
         refuse(coordinator, key: 0x99)
 
         #expect(notices(in: context.privateChats[peerID] ?? []).count == limit)
+    }
+
+    /// Review finding on #2434: private history persists, so a cap counting
+    /// every notice ever held would silence the chat for good after three.
+    /// Notices older than the cap's period no longer count.
+    @Test @MainActor
+    func theCapRollsOverSoAChatIsNeverSilencedForGood() {
+        let context = MockChatPeerIdentityContext()
+        let coordinator = ChatPeerIdentityCoordinator(context: context)
+        let period = ChatPeerIdentityCoordinator.refusedSigningKeyNoticeLimitPeriod
+        let limit = ChatPeerIdentityCoordinator.refusedSigningKeyNoticeLimit
+        context.privateChats[peerID] = (0..<limit).map { index in
+            makePrivateMessage(
+                id: ChatPeerIdentityCoordinator.refusedSigningKeyNoticeIDPrefix + "old\(index)",
+                sender: "system",
+                timestamp: Date().addingTimeInterval(-period - Double(index + 1) * 60)
+            )
+        }
+
+        refuse(coordinator, key: 0x99)
+
+        #expect(notices(in: context.privateChats[peerID] ?? []).count == limit + 1)
+    }
+
+    /// Review finding on #2434: a pinned key is only the first one seen, so
+    /// it can be the impostor's. Only a key bound inside an authenticated
+    /// session to a fingerprint the person verified is reassured about; every
+    /// other refusal points to verification.
+    @Test(arguments: [
+        (SigningKeyRefusalReason.pinnedKey, false, false),
+        (SigningKeyRefusalReason.pinnedKey, true, false),
+        (SigningKeyRefusalReason.authenticatedKey, false, false),
+        (SigningKeyRefusalReason.authenticatedKey, true, true)
+    ])
+    @MainActor
+    func theNoticeReassuresOnlyAboutAVerifiedAuthenticatedKey(
+        reason: SigningKeyRefusalReason,
+        fingerprintVerified: Bool,
+        expectsReassurance: Bool
+    ) throws {
+        let context = MockChatPeerIdentityContext()
+        let coordinator = ChatPeerIdentityCoordinator(context: context)
+        context.nicknamesByPeerID[peerID] = "alice"
+        context.privateChats[peerID] = [makePrivateMessage(id: "m1", timestamp: Date(timeIntervalSince1970: 1))]
+        if fingerprintVerified {
+            context.verifiedFingerprintSet = [noiseKey.sha256Fingerprint()]
+        }
+
+        refuse(coordinator, key: 0x99, reason: reason)
+
+        let notice = try #require(notices(in: context.privateChats[peerID] ?? []).first)
+        let expected = ChatPeerIdentityCoordinator.refusedSigningKeyNoticeText(
+            name: "alice",
+            keptKeyIsVerified: expectsReassurance
+        )
+        #expect(notice.content == expected)
+        #expect(
+            ChatPeerIdentityCoordinator.refusedSigningKeyNoticeText(name: "alice", keptKeyIsVerified: true)
+                != ChatPeerIdentityCoordinator.refusedSigningKeyNoticeText(name: "alice", keptKeyIsVerified: false)
+        )
     }
 
     @Test @MainActor
