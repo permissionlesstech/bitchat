@@ -300,10 +300,9 @@ final class Conversation: ObservableObject, Identifiable {
     /// Returns `true` when the status was applied.
     fileprivate func applyDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String) -> Bool {
         guard let index = physicalIndex(forMessageID: messageID) else { return false }
-        let message = messages[index]
-        guard !Self.shouldSkipStatusUpdate(current: message.deliveryStatus, new: status) else { return false }
+        guard !Self.shouldSkipStatusUpdate(current: messages[index].deliveryStatus, new: status) else { return false }
 
-        messages[index] = message.withDeliveryStatus(status)
+        messages[index].deliveryStatus = status
         return true
     }
 

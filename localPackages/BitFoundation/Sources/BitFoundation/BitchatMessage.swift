@@ -16,20 +16,82 @@ import struct Foundation.UUID
 /// with support for mentions, replies, and delivery tracking.
 /// - Note: This is the primary data model for chat messages
 public struct BitchatMessage: Codable, Equatable, Identifiable, Sendable {
-    public let id: String
-    public let sender: String
-    public let content: String
-    public let timestamp: Date
-    public let isRelay: Bool
-    public let originalSender: String?
-    public let isPrivate: Bool
-    public let recipientNickname: String?
-    public let senderPeerID: PeerID?
-    public let mentions: [String]?  // Array of mentioned nicknames
+    /// Immutable heap-backed payload for the 11 fixed fields so copying,
+    /// appending, and shifting `BitchatMessage` values in arrays retains a
+    /// single reference instead of copying ~160 bytes and ~7 ARC objects per
+    /// element, while keeping `deliveryStatus` inline for zero-allocation
+    /// value-type updates.
+    private final class Storage: Equatable, Sendable {
+        let id: String
+        let sender: String
+        let content: String
+        let timestamp: Date
+        let isRelay: Bool
+        let originalSender: String?
+        let isPrivate: Bool
+        let recipientNickname: String?
+        let senderPeerID: PeerID?
+        let mentions: [String]?
+        let isBridged: Bool
+
+        init(
+            id: String,
+            sender: String,
+            content: String,
+            timestamp: Date,
+            isRelay: Bool,
+            originalSender: String?,
+            isPrivate: Bool,
+            recipientNickname: String?,
+            senderPeerID: PeerID?,
+            mentions: [String]?,
+            isBridged: Bool
+        ) {
+            self.id = id
+            self.sender = sender
+            self.content = content
+            self.timestamp = timestamp
+            self.isRelay = isRelay
+            self.originalSender = originalSender
+            self.isPrivate = isPrivate
+            self.recipientNickname = recipientNickname
+            self.senderPeerID = senderPeerID
+            self.mentions = mentions
+            self.isBridged = isBridged
+        }
+
+        static func == (lhs: Storage, rhs: Storage) -> Bool {
+            if lhs === rhs { return true }
+            return lhs.id == rhs.id
+                && lhs.sender == rhs.sender
+                && lhs.content == rhs.content
+                && lhs.timestamp == rhs.timestamp
+                && lhs.isRelay == rhs.isRelay
+                && lhs.originalSender == rhs.originalSender
+                && lhs.isPrivate == rhs.isPrivate
+                && lhs.recipientNickname == rhs.recipientNickname
+                && lhs.senderPeerID == rhs.senderPeerID
+                && lhs.mentions == rhs.mentions
+                && lhs.isBridged == rhs.isBridged
+        }
+    }
+
+    private let storage: Storage
     public var deliveryStatus: DeliveryStatus // Delivery tracking
+
+    public var id: String { storage.id }
+    public var sender: String { storage.sender }
+    public var content: String { storage.content }
+    public var timestamp: Date { storage.timestamp }
+    public var isRelay: Bool { storage.isRelay }
+    public var originalSender: String? { storage.originalSender }
+    public var isPrivate: Bool { storage.isPrivate }
+    public var recipientNickname: String? { storage.recipientNickname }
+    public var senderPeerID: PeerID? { storage.senderPeerID }
+    public var mentions: [String]? { storage.mentions }
     /// True when this message reached us across a mesh bridge (signed by its
     /// author for an internet rendezvous) rather than over local radio.
-    public let isBridged: Bool
+    public var isBridged: Bool { storage.isBridged }
 
     // Codable implementation
     enum CodingKeys: String, CodingKey {
@@ -40,21 +102,51 @@ public struct BitchatMessage: Codable, Equatable, Identifiable, Sendable {
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decode(String.self, forKey: .id)
-        sender = try container.decode(String.self, forKey: .sender)
-        content = try container.decode(String.self, forKey: .content)
-        timestamp = try container.decode(Date.self, forKey: .timestamp)
-        isRelay = try container.decode(Bool.self, forKey: .isRelay)
-        originalSender = try container.decodeIfPresent(String.self, forKey: .originalSender)
-        isPrivate = try container.decode(Bool.self, forKey: .isPrivate)
-        recipientNickname = try container.decodeIfPresent(String.self, forKey: .recipientNickname)
-        senderPeerID = try container.decodeIfPresent(PeerID.self, forKey: .senderPeerID)
-        mentions = try container.decodeIfPresent([String].self, forKey: .mentions)
+        let id = try container.decode(String.self, forKey: .id)
+        let sender = try container.decode(String.self, forKey: .sender)
+        let content = try container.decode(String.self, forKey: .content)
+        let timestamp = try container.decode(Date.self, forKey: .timestamp)
+        let isRelay = try container.decode(Bool.self, forKey: .isRelay)
+        let originalSender = try container.decodeIfPresent(String.self, forKey: .originalSender)
+        let isPrivate = try container.decode(Bool.self, forKey: .isPrivate)
+        let recipientNickname = try container.decodeIfPresent(String.self, forKey: .recipientNickname)
+        let senderPeerID = try container.decodeIfPresent(PeerID.self, forKey: .senderPeerID)
+        let mentions = try container.decodeIfPresent([String].self, forKey: .mentions)
         // Archives written while the field was optional omit it for public
         // messages; absent means the message never entered a send pipeline.
-        deliveryStatus = try container.decodeIfPresent(DeliveryStatus.self, forKey: .deliveryStatus) ?? .notSentYet
+        let deliveryStatus = try container.decodeIfPresent(DeliveryStatus.self, forKey: .deliveryStatus) ?? .notSentYet
         // Absent in archives written before bridging existed.
-        isBridged = try container.decodeIfPresent(Bool.self, forKey: .isBridged) ?? false
+        let isBridged = try container.decodeIfPresent(Bool.self, forKey: .isBridged) ?? false
+        self.storage = Storage(
+            id: id,
+            sender: sender,
+            content: content,
+            timestamp: timestamp,
+            isRelay: isRelay,
+            originalSender: originalSender,
+            isPrivate: isPrivate,
+            recipientNickname: recipientNickname,
+            senderPeerID: senderPeerID,
+            mentions: mentions,
+            isBridged: isBridged
+        )
+        self.deliveryStatus = deliveryStatus
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(storage.id, forKey: .id)
+        try container.encode(storage.sender, forKey: .sender)
+        try container.encode(storage.content, forKey: .content)
+        try container.encode(storage.timestamp, forKey: .timestamp)
+        try container.encode(storage.isRelay, forKey: .isRelay)
+        try container.encodeIfPresent(storage.originalSender, forKey: .originalSender)
+        try container.encode(storage.isPrivate, forKey: .isPrivate)
+        try container.encodeIfPresent(storage.recipientNickname, forKey: .recipientNickname)
+        try container.encodeIfPresent(storage.senderPeerID, forKey: .senderPeerID)
+        try container.encodeIfPresent(storage.mentions, forKey: .mentions)
+        try container.encode(deliveryStatus, forKey: .deliveryStatus)
+        try container.encode(storage.isBridged, forKey: .isBridged)
     }
 
     public init(
@@ -71,18 +163,20 @@ public struct BitchatMessage: Codable, Equatable, Identifiable, Sendable {
         deliveryStatus: DeliveryStatus? = nil,
         isBridged: Bool = false
     ) {
-        self.id = id ?? UUID().uuidString
-        self.sender = sender
-        self.content = content
-        self.timestamp = timestamp
-        self.isRelay = isRelay
-        self.originalSender = originalSender
-        self.isPrivate = isPrivate
-        self.recipientNickname = recipientNickname
-        self.senderPeerID = senderPeerID
-        self.mentions = mentions
+        self.storage = Storage(
+            id: id ?? UUID().uuidString,
+            sender: sender,
+            content: content,
+            timestamp: timestamp,
+            isRelay: isRelay,
+            originalSender: originalSender,
+            isPrivate: isPrivate,
+            recipientNickname: recipientNickname,
+            senderPeerID: senderPeerID,
+            mentions: mentions,
+            isBridged: isBridged
+        )
         self.deliveryStatus = deliveryStatus ?? (isPrivate ? .sending : .notSentYet)
-        self.isBridged = isBridged
     }
 
     /// Returns a copy of this message with an updated delivery status.
