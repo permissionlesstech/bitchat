@@ -6,13 +6,18 @@ import Foundation
 extension BLEService {
     // MARK: - Packet Broadcasting
 
+    /// `isLiveVoice` marks a private voice frame. Its packet type is
+    /// `noiseEncrypted`, the same as private text, so only the sender can tell.
+    /// Live voice is useful now or never: it goes to BLE links only, not to the
+    /// LoRa bridge or the directed spool.
     func broadcastPacket(
         _ packet: BitchatPacket,
         transferId: String? = nil,
         requiresPrivateMediaAdmission: Bool = false,
         precomputedMessageID: String? = nil,
         extraExcludedPeerID: PeerID? = nil,
-        spoolEnqueuedAt: Date? = nil
+        spoolEnqueuedAt: Date? = nil,
+        isLiveVoice: Bool = false
     ) {
         guard !isPanicSuspended else {
             if requiresPrivateMediaAdmission, let transferId {
@@ -109,7 +114,9 @@ extension BLEService {
         // Band 3: forward compact eligible mesh packets (Group SOS/Crew,
         // Courier envelopes, compact messages/notices) to an attached LoRa
         // bridge without blocking BLE transmission.
-        forwardPacketToLoRaBridgeIfEligible(packetToSend)
+        if !isLiveVoice {
+            forwardPacketToLoRaBridgeIfEligible(packetToSend)
+        }
 
         if packetToSend.type == MessageType.fileTransfer.rawValue {
             sendFragmentedPacket(
@@ -160,7 +167,8 @@ extension BLEService {
                 originatedFirstHop: originatedFirstHop,
                 precomputedMessageID: precomputedMessageID,
                 extraExcludedPeerID: extraExcludedPeerID,
-                spoolEnqueuedAt: spoolEnqueuedAt
+                spoolEnqueuedAt: spoolEnqueuedAt,
+                isLiveVoice: isLiveVoice
             )
             return
         }
@@ -182,7 +190,8 @@ extension BLEService {
         originatedFirstHop: PeerID? = nil,
         precomputedMessageID: String? = nil,
         extraExcludedPeerID: PeerID? = nil,
-        spoolEnqueuedAt: Date? = nil
+        spoolEnqueuedAt: Date? = nil,
+        isLiveVoice: Bool = false
     ) {
         guard let recipientPeerID = PeerID(hexData: packet.recipientID) else { return }
         let linkTargetPeerID = originatedFirstHop ?? recipientPeerID
@@ -249,7 +258,8 @@ extension BLEService {
                 directedOnlyPeer: linkTargetPeerID,
                 precomputedMessageID: precomputedMessageID,
                 extraExcludedPeerID: extraExcludedPeerID,
-                spoolEnqueuedAt: spoolEnqueuedAt
+                spoolEnqueuedAt: spoolEnqueuedAt,
+                isLiveVoice: isLiveVoice
             )
         }
     }
@@ -397,7 +407,8 @@ extension BLEService {
         requireNoiseAuthenticatedPeerLink: Bool = false,
         precomputedMessageID: String? = nil,
         extraExcludedPeerID: PeerID? = nil,
-        spoolEnqueuedAt: Date? = nil
+        spoolEnqueuedAt: Date? = nil,
+        isLiveVoice: Bool = false
     ) -> Bool {
         guard !isPanicSuspended else { return false }
 
@@ -416,7 +427,7 @@ extension BLEService {
         // binding dictionaries, and fanout planning; delegate the spooling
         // decision to the planner so both paths share the exact same rule.
         if connectedStates.isEmpty && subscribedCentrals.isEmpty {
-            if !requireNoiseAuthenticatedPeerLink {
+            if !requireNoiseAuthenticatedPeerLink, !isLiveVoice {
                 let directedPeerHint = BLEOutboundLinkPlanner.directedPeerHint(for: packet, explicitPeer: directedOnlyPeer)
                 let emptySelection = BLEFanoutSelection(peripheralIDs: [], centralIDs: [])
                 if let only = directedPeerHint,
@@ -508,7 +519,8 @@ extension BLEService {
         }
 
         // If directed and we currently have no links to forward on, spool for a short window
-        if let only = plan.directedPeerHint,
+        if !isLiveVoice,
+           let only = plan.directedPeerHint,
            plan.shouldSpoolDirectedPacket {
             spoolDirectedPacket(
                 packet,
