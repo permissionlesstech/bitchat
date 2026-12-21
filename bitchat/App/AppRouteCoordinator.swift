@@ -1,6 +1,7 @@
 import BitFoundation
 import Combine
 import Foundation
+import Observation
 import UserNotifications
 #if os(iOS)
 import UIKit
@@ -25,6 +26,7 @@ final class AppRouteCoordinator {
     private let models: AppEnvironmentModels
     private let dependencies: Dependencies
     private var cancellables = Set<AnyCancellable>()
+    private var lastObservedPrivatePeerID: PeerID?
 
     private var conversations: ConversationStore { chatViewModel.conversations }
 
@@ -36,14 +38,8 @@ final class AppRouteCoordinator {
     }
 
     private func observeSelections() {
-        conversations.$selectedPrivatePeerID
-            .dropFirst()
-            .removeDuplicates()
-            .sink { [weak self] peerID in
-                guard let self, let peerID else { return }
-                self.clearDeliveredNotifications(forPrivatePeer: peerID)
-            }
-            .store(in: &cancellables)
+        lastObservedPrivatePeerID = conversations.selectedPrivatePeerID
+        observeSelectedPrivatePeer()
 
         models.locationChannelsModel.selectedChannelPublisher
             .dropFirst()
@@ -55,6 +51,23 @@ final class AppRouteCoordinator {
                 ])
             }
             .store(in: &cancellables)
+    }
+
+    private func observeSelectedPrivatePeer() {
+        withObservationTracking {
+            _ = conversations.selectedPrivatePeerID
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                let peerID = self.conversations.selectedPrivatePeerID
+                self.observeSelectedPrivatePeer()
+                guard peerID != self.lastObservedPrivatePeerID else { return }
+                self.lastObservedPrivatePeerID = peerID
+                if let peerID {
+                    self.clearDeliveredNotifications(forPrivatePeer: peerID)
+                }
+            }
+        }
     }
 
     func checkForSharedContent() {

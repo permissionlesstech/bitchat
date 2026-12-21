@@ -10,6 +10,7 @@ import BitFoundation
 import Combine
 import CryptoKit
 import Foundation
+import Observation
 import os
 import Testing
 import UserNotifications
@@ -145,13 +146,40 @@ struct ChatViewModelEncryptedHistoryTests {
             sender: "system", content: "local notice", timestamp: Date(), isRelay: false, isPrivate: true
         )
         vm.appendPrivateMessage(systemRow, to: short)
-        var selections: [PeerID?] = []
-        let observation = vm.conversations.$selectedPrivatePeerID.sink { selections.append($0) }
-        defer { observation.cancel() }
+        #expect(vm.conversations.selectedPrivatePeerID == short)
+        let selectionChanges = ObservationCounter()
+        @MainActor
+        final class SelectionTracker {
+            let store: ConversationStore
+            let counter: ObservationCounter
+            var active = true
+
+            init(store: ConversationStore, counter: ObservationCounter) {
+                self.store = store
+                self.counter = counter
+            }
+
+            func arm() {
+                withObservationTracking {
+                    _ = store.selectedPrivatePeerID
+                } onChange: { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.active else { return }
+                        self.counter.increment()
+                        self.arm()
+                    }
+                }
+            }
+        }
+        let tracker = SelectionTracker(store: vm.conversations, counter: selectionChanges)
+        tracker.arm()
+        defer { tracker.active = false }
 
         vm.didReceiveTransportEvent(.peerDisconnected(short))
 
-        #expect(selections == [short, stable])
+        // Selection hands off directly from `short` to `stable` in a single write (no nil flicker).
+        #expect(selectionChanges.value == 1)
+        #expect(vm.conversations.selectedPrivatePeerID == stable)
         #expect(vm.disappearingTimer(for: stable) == .hours24)
         #expect(vm.disappearingTimer(for: short) == .off)
         #expect(vm.privateMessages(for: stable).contains { $0.id == systemRow.id && $0.senderPeerID == nil })

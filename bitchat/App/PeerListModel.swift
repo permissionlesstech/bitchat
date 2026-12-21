@@ -423,25 +423,24 @@ final class PeerListModel {
 
         observeLocationPresenceStore()
 
-        conversations.$unreadConversations
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.setNeedsRefresh([.mesh, .groups, .recent, .inbox])
-            }
-            .store(in: &cancellables)
-
         // Direct-conversation changes reorder or create recent-chat and inbox
-        // rows. Filtered to `.direct` so public-timeline traffic never
-        // triggers a rebuild, `.statusChanged` is ignored (delivery ticks don't
-        // affect inbox/recent rows), and scoped to `.recent`/`.inbox` so mesh
-        // and geohash rosters aren't rebuilt on every DM.
+        // rows; unread/removal/migration changes also update unread badges on
+        // mesh and group rows. Filtered to `.direct` so public-timeline traffic
+        // never triggers a rebuild, `.statusChanged` is ignored (delivery ticks
+        // don't affect inbox/recent rows), and regular message events stay
+        // scoped to `.recent`/`.inbox` so mesh/geohash rosters aren't rebuilt.
         conversations.changes
             .receive(on: DispatchQueue.main)
             .sink { [weak self] change in
                 if case .statusChanged = change { return }
                 guard case .direct = Self.changedConversationID(change) else { return }
                 self?.inboxSearchCacheVersion &+= 1
-                self?.setNeedsRefresh([.recent, .inbox])
+                switch change {
+                case .unreadChanged, .removed, .migrated:
+                    self?.setNeedsRefresh([.mesh, .groups, .recent, .inbox])
+                default:
+                    self?.setNeedsRefresh([.recent, .inbox])
+                }
             }
             .store(in: &cancellables)
 

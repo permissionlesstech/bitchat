@@ -31,7 +31,6 @@ final class ConversationUIModel {
     @ObservationIgnored private let chatViewModel: ChatViewModel
     @ObservationIgnored private let privateConversationModel: PrivateConversationModel
     @ObservationIgnored private let conversations: ConversationStore
-    private var activeChannel: ChannelID
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
     /// My geochat sender ID for the location channel on screen, kept with the
     /// public key it was built from. `publicKeyHex` hex-encodes on every
@@ -51,10 +50,9 @@ final class ConversationUIModel {
         self.chatViewModel = chatViewModel
         self.privateConversationModel = privateConversationModel
         self.conversations = conversations
-        self.activeChannel = conversations.activeChannel
         self.currentNickname = chatViewModel.nickname
         let capabilities = Self.sendCapabilities(
-            selectedPeerID: privateConversationModel.selectedPeerID,
+            selectedPeerID: conversations.selectedPrivatePeerID,
             activeChannel: conversations.activeChannel,
             isActiveGroup: { chatViewModel.isActiveGroup($0) }
         )
@@ -246,8 +244,6 @@ final class ConversationUIModel {
     /// My geochat sender ID in the location channel on screen (nil on #mesh),
     /// memoized in `ownGeoChatSender`.
     private func ownGeoChatPeerID() -> PeerID? {
-        // The store's channel, not the mirrored `activeChannel`, which trails
-        // a switch by a runloop turn.
         guard case .location(let channel) = conversations.activeChannel,
               let identity = chatViewModel.geohashIdentity(for: channel.geohash)
         else { return nil }
@@ -306,7 +302,7 @@ final class ConversationUIModel {
 
     /// Availability of live push-to-talk for the currently active conversation.
     func currentLiveVoiceAvailability() -> ChatViewModel.LiveVoiceAvailability {
-        _ = activeChannel
+        _ = conversations.activeChannel
         _ = privateConversationModel.selectedPeerID
         _ = privateConversationModel.selectedHeaderState
         return chatViewModel.currentLiveVoiceAvailability()
@@ -335,7 +331,7 @@ final class ConversationUIModel {
             }
             return direct.nickname
         }
-        guard activeChannel == .mesh else { return nil }
+        guard conversations.activeChannel == .mesh else { return nil }
         return activeLiveVoiceTalker
     }
 
@@ -395,25 +391,7 @@ final class ConversationUIModel {
             }
             .store(in: &cancellables)
 
-        conversations.$activeChannel
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] channel in
-                self?.activeChannel = channel
-                if channel == .mesh {
-                    self?.ownGeoChatSender = nil
-                }
-                self?.refreshComputedState()
-            }
-            .store(in: &cancellables)
-
-        conversations.$selectedPrivatePeerID
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refreshComputedState()
-            }
-            .store(in: &cancellables)
+        observeConversationContext()
 
         chatViewModel.groupStore.$groups
             .dropFirst()
@@ -446,10 +424,26 @@ final class ConversationUIModel {
         }
     }
 
+    private func observeConversationContext() {
+        withObservationTracking {
+            _ = conversations.activeChannel
+            _ = conversations.selectedPrivatePeerID
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.observeConversationContext()
+                if self.conversations.activeChannel == .mesh {
+                    self.ownGeoChatSender = nil
+                }
+                self.refreshComputedState()
+            }
+        }
+    }
+
     private func refreshComputedState() {
         let capabilities = Self.sendCapabilities(
-            selectedPeerID: privateConversationModel.selectedPeerID,
-            activeChannel: activeChannel,
+            selectedPeerID: conversations.selectedPrivatePeerID,
+            activeChannel: conversations.activeChannel,
             isActiveGroup: { chatViewModel.isActiveGroup($0) }
         )
         // Every write republishes to every message row, and most triggers

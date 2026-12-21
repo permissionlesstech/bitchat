@@ -18,28 +18,42 @@
 import BitFoundation
 import Combine
 import Foundation
+import Observation
 
 // MARK: - Conversation
 
 /// A single conversation timeline (`.mesh`, `.geohash`, or `.direct`).
 ///
-/// Publishing granularity is per conversation: views observe ONE
-/// `Conversation` object, so an append to chat A never invalidates observers
-/// of chat B.
+/// Observation granularity is per conversation and per property: views observe
+/// ONE `Conversation` object, so an append to chat A never invalidates
+/// observers of chat B, and unread flips never invalidate timeline observers.
 ///
 /// Mutations are `fileprivate` by design — only `ConversationStore`'s intent
 /// API may mutate a conversation, keeping the store the sole writer.
 @MainActor
-final class Conversation: ObservableObject, Identifiable {
+@Observable
+final class Conversation: Identifiable {
     let id: ConversationID
     /// Maximum retained messages; oldest are trimmed on overflow.
     let cap: Int
 
-    @Published private(set) var messages: [BitchatMessage] = []
-    @Published private(set) var isUnread: Bool = false
+    private(set) var messages: [BitchatMessage] = []
+    private(set) var isUnread: Bool = false
     /// Earliest unread message in this conversation (nil when read or when
     /// marked unread manually without a specific unread boundary).
-    @Published private(set) var firstUnreadMessageID: String? = nil
+    private(set) var firstUnreadMessageID: String? = nil
+
+    /// Monotonic revision incremented on every timeline mutation (inserts,
+    /// removals, upserts, sender rewrites, in-place delivery-status updates,
+    /// and mirrored republishes). Tracks `messages` so every timeline mutation
+    /// pays only a single observation notification while still giving SwiftUI
+    /// views an Equatable value token across in-place `BitchatMessage` status
+    /// mutations.
+    @ObservationIgnored private var _timelineRevision: UInt64 = 0
+    var timelineRevision: UInt64 {
+        access(keyPath: \.messages)
+        return _timelineRevision
+    }
 
     /// Incrementally-maintained message-ID → logical-index map for O(1)
     /// dedup and delivery-status lookup. Logical indexes are physical array
@@ -50,8 +64,8 @@ final class Conversation: ObservableObject, Identifiable {
     ///
     /// Out-of-order inserts and middle removals still reindex only the
     /// affected suffix. Full filtering resets the offset while rebuilding.
-    private var indexByMessageID: [String: Int] = [:]
-    private var indexOffset = 0
+    @ObservationIgnored private var indexByMessageID: [String: Int] = [:]
+    @ObservationIgnored private var indexOffset = 0
 
     fileprivate init(id: ConversationID, cap: Int) {
         self.id = id
@@ -100,9 +114,9 @@ final class Conversation: ObservableObject, Identifiable {
         }
     }
 
-    /// Inserts a batch of messages in timestamp order with a single `@Published`
-    /// mutation and a single cap trim. Crucial for crowded-room bursts so one
-    /// pipeline flush emits one SwiftUI update instead of N.
+    /// Inserts a batch of messages in timestamp order with a single tracked
+    /// `messages` mutation and a single cap trim. Crucial for crowded-room
+    /// bursts so one pipeline flush emits one SwiftUI update instead of N.
     fileprivate func insertBatch(_ batch: [BitchatMessage]) -> BatchInsertResult {
         guard !batch.isEmpty else { return .empty }
 
@@ -114,7 +128,7 @@ final class Conversation: ObservableObject, Identifiable {
             seenInBatch.reserveCapacity(batch.count)
         }
         var allInOrderAfterTail = true
-        var lastTimestamp = messages.last?.timestamp
+        var lastTimestamp = _messages.last?.timestamp
 
         for message in batch {
             guard indexByMessageID[message.id] == nil else { continue }
@@ -133,7 +147,7 @@ final class Conversation: ObservableObject, Identifiable {
 
         if allInOrderAfterTail {
             // Fast path: pure append in O(B) with no shifting or sorting.
-            updated = messages
+            updated = _messages
             updated.reserveCapacity(updated.count + inserted.count)
             for message in inserted {
                 updated.append(message)
@@ -150,7 +164,7 @@ final class Conversation: ObservableObject, Identifiable {
                 return lhs.offset < rhs.offset
             }.map(\.element)
 
-            let existing = messages
+            let existing = _messages
             updated = []
             updated.reserveCapacity(existing.count + sortedBatch.count)
             var i = 0
@@ -198,9 +212,10 @@ final class Conversation: ObservableObject, Identifiable {
             }
         }
 
+        _timelineRevision &+= 1
         messages = updated
-        if let anchorID = firstUnreadMessageID, !containsMessage(withID: anchorID) {
-            firstUnreadMessageID = isUnread ? updated.first?.id : nil
+        if let anchorID = _firstUnreadMessageID, !containsMessage(withID: anchorID) {
+            firstUnreadMessageID = _isUnread ? updated.first?.id : nil
         }
         return BatchInsertResult(inserted: inserted, trimmedMessageIDs: trimmedIDs)
     }
@@ -214,9 +229,9 @@ final class Conversation: ObservableObject, Identifiable {
         guard indexByMessageID[message.id] == nil else { return .duplicate }
 
         // When at or over cap, stage the append/insert + trim in a local copy
-        // so steady-state inserts emit a single `@Published` write instead of two.
-        if messages.count >= cap {
-            var updated = messages
+        // so steady-state inserts emit a single observation mutation instead of two.
+        if _messages.count >= cap {
+            var updated = _messages
             let insertedIndex: Int?
             if let last = updated.last, message.timestamp < last.timestamp {
                 let index = Self.insertionIndex(for: message.timestamp, in: updated)
@@ -241,20 +256,23 @@ final class Conversation: ObservableObject, Identifiable {
                     indexByMessageID[updated[index].id] = indexOffset + index
                 }
             }
+            _timelineRevision &+= 1
             messages = updated
-            if let anchorID = firstUnreadMessageID, !containsMessage(withID: anchorID) {
-                firstUnreadMessageID = isUnread ? updated.first?.id : nil
+            if let anchorID = _firstUnreadMessageID, !containsMessage(withID: anchorID) {
+                firstUnreadMessageID = _isUnread ? updated.first?.id : nil
             }
             return InsertResult(inserted: true, trimmedMessageIDs: trimmedIDs)
         }
 
-        if let last = messages.last, message.timestamp < last.timestamp {
-            let index = Self.insertionIndex(for: message.timestamp, in: messages)
+        if let last = _messages.last, message.timestamp < last.timestamp {
+            let index = Self.insertionIndex(for: message.timestamp, in: _messages)
+            _timelineRevision &+= 1
             messages.insert(message, at: index)
             reindex(from: index)
         } else {
+            _timelineRevision &+= 1
             messages.append(message)
-            indexByMessageID[message.id] = indexOffset + messages.count - 1
+            indexByMessageID[message.id] = indexOffset + _messages.count - 1
         }
 
         return InsertResult(inserted: true, trimmedMessageIDs: [])
@@ -265,6 +283,7 @@ final class Conversation: ObservableObject, Identifiable {
     /// original timestamp); a new message goes through ordered insertion.
     fileprivate func upsert(_ message: BitchatMessage) -> UpsertOutcome {
         if let index = physicalIndex(forMessageID: message.id) {
+            _timelineRevision &+= 1
             messages[index] = message
             return .updated
         }
@@ -273,22 +292,23 @@ final class Conversation: ObservableObject, Identifiable {
     }
 
     /// Rewrites `senderPeerID` from `sourcePeerID` to `destinationPeerID` in
-    /// one pass (single `@Published` emission) during alias consolidation.
+    /// one pass (single observation mutation) during alias consolidation.
     /// Returns the ID of the last rewritten message, or `nil` if none matched.
     fileprivate func rewriteSenderPeerID(from sourcePeerID: PeerID, to destinationPeerID: PeerID) -> String? {
         guard sourcePeerID != destinationPeerID else { return nil }
         var rewrittenIndices: [Int] = []
-        for idx in messages.indices where messages[idx].senderPeerID == sourcePeerID {
+        for idx in _messages.indices where _messages[idx].senderPeerID == sourcePeerID {
             rewrittenIndices.append(idx)
         }
         guard !rewrittenIndices.isEmpty else { return nil }
-        var updated = messages
+        var updated = _messages
         var lastID: String?
         for idx in rewrittenIndices {
             let rewritten = updated[idx].withSenderPeerID(destinationPeerID)
             updated[idx] = rewritten
             lastID = rewritten.id
         }
+        _timelineRevision &+= 1
         messages = updated
         return lastID
     }
@@ -300,8 +320,9 @@ final class Conversation: ObservableObject, Identifiable {
     /// Returns `true` when the status was applied.
     fileprivate func applyDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String) -> Bool {
         guard let index = physicalIndex(forMessageID: messageID) else { return false }
-        guard !Self.shouldSkipStatusUpdate(current: messages[index].deliveryStatus, new: status) else { return false }
+        guard !Self.shouldSkipStatusUpdate(current: _messages[index].deliveryStatus, new: status) else { return false }
 
+        _timelineRevision &+= 1
         messages[index].deliveryStatus = status
         return true
     }
@@ -326,21 +347,21 @@ final class Conversation: ObservableObject, Identifiable {
     @discardableResult
     fileprivate func setUnread(_ unread: Bool, firstUnreadMessageID candidateID: String? = nil) -> Bool {
         if !unread {
-            guard isUnread || firstUnreadMessageID != nil else { return false }
-            if isUnread {
+            guard _isUnread || _firstUnreadMessageID != nil else { return false }
+            if _isUnread {
                 isUnread = false
             }
-            if firstUnreadMessageID != nil {
+            if _firstUnreadMessageID != nil {
                 firstUnreadMessageID = nil
             }
             return true
         }
-        let wasUnread = isUnread
+        let wasUnread = _isUnread
         if !wasUnread {
             isUnread = true
         }
-        let resolvedAnchor = earlierMessageID(firstUnreadMessageID, candidateID)
-        if firstUnreadMessageID != resolvedAnchor {
+        let resolvedAnchor = earlierMessageID(_firstUnreadMessageID, candidateID)
+        if _firstUnreadMessageID != resolvedAnchor {
             firstUnreadMessageID = resolvedAnchor
         }
         return !wasUnread
@@ -350,6 +371,7 @@ final class Conversation: ObservableObject, Identifiable {
     /// `nil` when no message with that ID exists.
     fileprivate func remove(messageID: String) -> BitchatMessage? {
         guard let index = physicalIndex(forMessageID: messageID) else { return nil }
+        _timelineRevision &+= 1
         let removed = messages.remove(at: index)
         indexByMessageID.removeValue(forKey: messageID)
         if index == 0 {
@@ -357,8 +379,8 @@ final class Conversation: ObservableObject, Identifiable {
         } else {
             reindex(from: index)
         }
-        if firstUnreadMessageID == messageID {
-            firstUnreadMessageID = (isUnread && index < messages.count) ? messages[index].id : nil
+        if _firstUnreadMessageID == messageID {
+            firstUnreadMessageID = (_isUnread && index < _messages.count) ? _messages[index].id : nil
         }
         return removed
     }
@@ -366,12 +388,12 @@ final class Conversation: ObservableObject, Identifiable {
     /// Removes every message matching `predicate`. Returns the removed
     /// message IDs (empty when nothing matched).
     fileprivate func removeAll(where predicate: (BitchatMessage) -> Bool) -> [String] {
-        let previousAnchorIndex = firstUnreadMessageID.flatMap { physicalIndex(forMessageID: $0) }
+        let previousAnchorIndex = _firstUnreadMessageID.flatMap { physicalIndex(forMessageID: $0) }
         var nextSurvivingAnchorID: String?
         var removedIDs: [String] = []
         var kept: [BitchatMessage] = []
-        kept.reserveCapacity(messages.count)
-        for (idx, message) in messages.enumerated() {
+        kept.reserveCapacity(_messages.count)
+        for (idx, message) in _messages.enumerated() {
             if predicate(message) {
                 removedIDs.append(message.id)
             } else {
@@ -382,23 +404,27 @@ final class Conversation: ObservableObject, Identifiable {
             }
         }
         guard !removedIDs.isEmpty else { return [] }
+        _timelineRevision &+= 1
         messages = kept
         for id in removedIDs {
             indexByMessageID.removeValue(forKey: id)
         }
         indexOffset = 0
         reindex(from: 0)
-        if let anchor = firstUnreadMessageID, !containsMessage(withID: anchor) {
-            firstUnreadMessageID = isUnread ? nextSurvivingAnchorID : nil
+        if let anchor = _firstUnreadMessageID, !containsMessage(withID: anchor) {
+            firstUnreadMessageID = _isUnread ? nextSurvivingAnchorID : nil
         }
         return removedIDs
     }
 
     fileprivate func clearMessages() {
+        _timelineRevision &+= 1
         messages.removeAll()
         indexByMessageID.removeAll()
         indexOffset = 0
-        firstUnreadMessageID = nil
+        if _firstUnreadMessageID != nil {
+            firstUnreadMessageID = nil
+        }
     }
 
     // MARK: Diagnostics
@@ -409,15 +435,15 @@ final class Conversation: ObservableObject, Identifiable {
     /// non-decreasing (equal timestamps keep arrival order, so only strict
     /// inversions are violations). O(messages); allocates only on violation.
     fileprivate func collectInvariantViolations(into violations: inout [String], label: String) {
-        if indexByMessageID.count != messages.count {
-            violations.append("\(label): index has \(indexByMessageID.count) entries for \(messages.count) messages")
+        if indexByMessageID.count != _messages.count {
+            violations.append("\(label): index has \(indexByMessageID.count) entries for \(_messages.count) messages")
         }
-        if messages.count > cap {
-            violations.append("\(label): \(messages.count) messages exceeds cap \(cap)")
+        if _messages.count > cap {
+            violations.append("\(label): \(_messages.count) messages exceeds cap \(cap)")
         }
         var previousTimestamp: Date?
-        for position in messages.indices {
-            let message = messages[position]
+        for position in _messages.indices {
+            let message = _messages[position]
             // Count equality + every message resolving to its own position
             // proves the index is exactly the inverse map (no stale extras).
             if let logicalIndex = indexByMessageID[message.id] {
@@ -433,8 +459,8 @@ final class Conversation: ObservableObject, Identifiable {
             }
             previousTimestamp = message.timestamp
         }
-        if let anchorID = firstUnreadMessageID {
-            if !isUnread {
+        if let anchorID = _firstUnreadMessageID {
+            if !_isUnread {
                 violations.append("\(label): firstUnreadMessageID set while conversation is read")
             }
             if !containsMessage(withID: anchorID) {
@@ -495,15 +521,15 @@ final class Conversation: ObservableObject, Identifiable {
     }
 
     private func reindex(from start: Int) {
-        for index in start..<messages.count {
-            indexByMessageID[messages[index].id] = indexOffset + index
+        for index in start..<_messages.count {
+            indexByMessageID[_messages[index].id] = indexOffset + index
         }
     }
 
     private func physicalIndex(forMessageID messageID: String) -> Int? {
         guard let logicalIndex = indexByMessageID[messageID] else { return nil }
         let index = logicalIndex - indexOffset
-        guard messages.indices.contains(index) else { return nil }
+        guard _messages.indices.contains(index) else { return nil }
         return index
     }
 }
@@ -532,7 +558,8 @@ enum ConversationChange {
 /// Reads are synchronous — writers and readers share the main actor, so
 /// after an intent returns every observer sees the result.
 @MainActor
-final class ConversationStore: ObservableObject {
+@Observable
+final class ConversationStore {
     /// Transient unread boundary snapshotted when opening an unread direct
     /// conversation (before `markRead` clears the inbox badge), so the message
     /// list can render an "Unread" divider and scroll straight to the first
@@ -542,17 +569,17 @@ final class ConversationStore: ObservableObject {
         let firstUnreadMessageID: String
     }
 
-    /// Conversation creation order; published so list-style consumers can
+    /// Conversation creation order; observed so list-style consumers can
     /// observe conversations appearing/disappearing without rebuilding from
     /// the dictionary.
-    @Published private(set) var conversationIDs: [ConversationID] = []
-    @Published private(set) var selectedConversationID: ConversationID?
-    @Published private(set) var unreadConversations: Set<ConversationID> = []
-    @Published private(set) var activeSessionUnreadAnchor: SessionUnreadAnchor?
+    private(set) var conversationIDs: [ConversationID] = []
+    private(set) var selectedConversationID: ConversationID?
+    private(set) var unreadConversations: Set<ConversationID> = []
+    private(set) var activeSessionUnreadAnchor: SessionUnreadAnchor?
     /// Monotonic token bumped when an open private timeline needs to re-land
     /// (notification tap targeting an already-open DM, or async encrypted
     /// history finishing restoration behind an already-mounted chat sheet).
-    @Published private(set) var privateLandingRequestToken: UInt64 = 0
+    private(set) var privateLandingRequestToken: UInt64 = 0
 
     // MARK: Selection state
     // The two UI selection axes: which public channel is active, and which
@@ -561,10 +588,10 @@ final class ConversationStore: ObservableObject {
     // channel's conversation. Mutate via `setActiveChannel` /
     // `setSelectedPrivatePeer` only.
 
-    @Published private(set) var activeChannel: ChannelID = .mesh
-    @Published private(set) var selectedPrivatePeerID: PeerID?
+    private(set) var activeChannel: ChannelID = .mesh
+    private(set) var selectedPrivatePeerID: PeerID?
 
-    private(set) var conversationsByID: [ConversationID: Conversation] = [:]
+    @ObservationIgnored private(set) var conversationsByID: [ConversationID: Conversation] = [:]
 
     /// Store-level message-ID → conversation-membership map for ID-only
     /// lookups (delivery receipts arrive with a message ID, not a
@@ -576,15 +603,15 @@ final class ConversationStore: ObservableObject {
     /// in TWO direct conversations: a partial peer-ID migration copies it
     /// and keeps the original chat. A delivery update must reach both
     /// copies.
-    private var conversationIDsByMessageID: [String: Set<ConversationID>] = [:]
+    @ObservationIgnored private var conversationIDsByMessageID: [String: Set<ConversationID>] = [:]
 
     /// Monotonic count of messages inserted into any conversation (appends,
     /// upsert-appends, migration inserts). Field-observability only: the
     /// periodic store audit folds the delta into its heartbeat line so logs
     /// carry throughput context. Never read on a hot path.
-    private(set) var appendCount: Int = 0
+    @ObservationIgnored private(set) var appendCount: Int = 0
 
-    let changes = PassthroughSubject<ConversationChange, Never>()
+    @ObservationIgnored let changes = PassthroughSubject<ConversationChange, Never>()
 
     // MARK: Intent API
 
@@ -618,8 +645,8 @@ final class ConversationStore: ObservableObject {
     }
 
     /// Appends a batch of messages to one conversation with a single
-    /// `@Published` array write and a single cap trim. Returns the messages
-    /// actually inserted (excluding ID duplicates).
+    /// tracked `messages` array write and a single cap trim. Returns the
+    /// messages actually inserted (excluding ID duplicates).
     @discardableResult
     func appendBatch(_ messages: [BitchatMessage], to id: ConversationID) -> [BitchatMessage] {
         guard !messages.isEmpty else { return [] }
@@ -818,9 +845,11 @@ final class ConversationStore: ObservableObject {
     /// Opens a private chat (`nil` closes it, returning the selection to the
     /// active public channel's conversation).
     func setSelectedPrivatePeer(_ peerID: PeerID?) {
-        let previousPeer = selectedPrivatePeerID
+        let previousPeer = _selectedPrivatePeerID
         if previousPeer != peerID {
-            activeSessionUnreadAnchor = nil
+            if _activeSessionUnreadAnchor != nil {
+                activeSessionUnreadAnchor = nil
+            }
             selectedPrivatePeerID = peerID
         }
         if let peerID {
@@ -828,7 +857,7 @@ final class ConversationStore: ObservableObject {
             if let anchorID = conversationsByID[convID]?.firstUnreadMessageID {
                 mergeSessionUnreadAnchor(anchorID, for: convID)
             }
-        } else {
+        } else if _activeSessionUnreadAnchor != nil {
             activeSessionUnreadAnchor = nil
         }
         refreshDerivedSelection()
@@ -900,16 +929,22 @@ final class ConversationStore: ObservableObject {
             ? activeSessionUnreadAnchor?.firstUnreadMessageID
             : nil
 
-        let wasUnread = unreadConversations.contains(source)
-        let destWasUnread = unreadConversations.contains(destination)
-        let wasSelected = selectedConversationID == source
+        let wasUnread = _unreadConversations.contains(source)
+        let destWasUnread = _unreadConversations.contains(destination)
+        let wasSelected = _selectedConversationID == source
 
         conversationsByID.removeValue(forKey: source)
+        sourceConversation.clearMessages()
+        sourceConversation.setUnread(false)
         conversationIDs.removeAll { $0 == source }
-        unreadConversations.remove(source)
+        if wasUnread {
+            unreadConversations.remove(source)
+        }
 
         if wasUnread || destWasUnread {
-            unreadConversations.insert(destination)
+            if !destWasUnread {
+                unreadConversations.insert(destination)
+            }
             let mergedUnreadID = destinationConversation.earlierMessageID(sourceFirstUnreadID, destFirstUnreadID)
             destinationConversation.setUnread(true, firstUnreadMessageID: mergedUnreadID)
         }
@@ -984,28 +1019,43 @@ final class ConversationStore: ObservableObject {
         for messageID in conversation.messageIDs {
             unregisterMessageID(messageID, from: id)
         }
+        conversation.clearMessages()
+        conversation.setUnread(false)
         conversationIDs.removeAll { $0 == id }
-        unreadConversations.remove(id)
+        if _unreadConversations.contains(id) {
+            unreadConversations.remove(id)
+        }
         clearSessionUnreadAnchor(for: id)
-        if selectedConversationID == id {
+        if _selectedConversationID == id {
             selectedConversationID = nil
         }
         changes.send(.removed(id))
     }
 
     func clearAll() {
-        let removedIDs = conversationIDs
-        guard !removedIDs.isEmpty || selectedConversationID != nil || selectedPrivatePeerID != nil else { return }
+        let removedIDs = _conversationIDs
+        guard !removedIDs.isEmpty || _selectedConversationID != nil || _selectedPrivatePeerID != nil else { return }
 
+        let removedConversations = Array(conversationsByID.values)
         conversationsByID.removeAll()
-        conversationIDs.removeAll()
-        unreadConversations.removeAll()
+        for conversation in removedConversations {
+            conversation.clearMessages()
+            conversation.setUnread(false)
+        }
+        if !_conversationIDs.isEmpty {
+            conversationIDs.removeAll()
+        }
+        if !_unreadConversations.isEmpty {
+            unreadConversations.removeAll()
+        }
         conversationIDsByMessageID.removeAll()
-        activeSessionUnreadAnchor = nil
-        if selectedConversationID != nil {
+        if _activeSessionUnreadAnchor != nil {
+            activeSessionUnreadAnchor = nil
+        }
+        if _selectedConversationID != nil {
             selectedConversationID = nil
         }
-        if selectedPrivatePeerID != nil {
+        if _selectedPrivatePeerID != nil {
             selectedPrivatePeerID = nil
         }
 
@@ -1069,10 +1119,10 @@ final class ConversationStore: ObservableObject {
     func auditInvariants() -> [String] {
         var violations: [String] = []
 
-        if conversationIDs.count != conversationsByID.count {
-            violations.append("conversationIDs lists \(conversationIDs.count) conversations but dictionary holds \(conversationsByID.count)")
+        if _conversationIDs.count != conversationsByID.count {
+            violations.append("conversationIDs lists \(_conversationIDs.count) conversations but dictionary holds \(conversationsByID.count)")
         }
-        for id in conversationIDs where conversationsByID[id] == nil {
+        for id in _conversationIDs where conversationsByID[id] == nil {
             violations.append("conversationIDs lists \(id.auditDescription) but no conversation exists")
         }
 
@@ -1102,11 +1152,11 @@ final class ConversationStore: ObservableObject {
             violations.append("message map holds \(totalMappedMemberships) memberships but conversations hold \(totalMessages) messages")
         }
 
-        for id in unreadConversations where conversationsByID[id] == nil {
+        for id in _unreadConversations where conversationsByID[id] == nil {
             violations.append("unreadConversations contains unknown conversation \(id.auditDescription)")
         }
 
-        if let selected = selectedConversationID, conversationsByID[selected] == nil {
+        if let selected = _selectedConversationID, conversationsByID[selected] == nil {
             violations.append("selectedConversationID \(selected.auditDescription) has no conversation")
         }
 
@@ -1189,6 +1239,14 @@ extension ConversationStore {
             peerIDs.insert(handle.routingPeerID)
         }
         return peerIDs
+    }
+
+    /// True when at least one direct conversation is marked unread.
+    var hasUnreadDirectConversations: Bool {
+        unreadConversations.contains { id in
+            if case .direct = id { return true }
+            return false
+        }
     }
 
     /// Message IDs across the direct mesh and Noise-key conversations: the
@@ -1290,8 +1348,9 @@ extension ConversationStore {
 
 extension Conversation {
     fileprivate func _testAppendBypassingTrim(_ message: BitchatMessage) {
+        _timelineRevision &+= 1
         messages.append(message)
-        indexByMessageID[message.id] = indexOffset + messages.count - 1
+        indexByMessageID[message.id] = indexOffset + _messages.count - 1
     }
 }
 #endif

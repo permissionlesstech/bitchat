@@ -104,7 +104,7 @@ struct PrivateMessageListView: View {
         MessageListContentView(
             privatePeer: privatePeer,
             messages: privateInboxModel.messages(for: privatePeer),
-            timelineRevision: privateInboxModel.selectedTimelineRevision,
+            timelineRevision: privateInboxModel.timelineRevision(for: privatePeer),
             contextKey: Self.contextKey(for: privatePeer),
             selectedPublicChannel: nil,
             topContentInset: 0,
