@@ -1026,7 +1026,7 @@ struct AppArchitectureTests {
         #expect(publishCount.value == 0)
     }
 
-    @Test("PeerIdentityStore skips redundant publishes for unchanged encryption and verification state")
+    @Test("PeerIdentityStore skips redundant observation notifications for unchanged encryption and verification state")
     @MainActor
     func peerIdentityStoreSkipsNoOpPublishes() {
         let store = PeerIdentityStore()
@@ -1035,18 +1035,23 @@ struct AppArchitectureTests {
         store.setEncryptionStatus(.noiseSecured, for: peerID)
         store.setVerified("fp-1", verified: true)
 
-        var publishCount = 0
-        let cancellable = store.objectWillChange.sink { publishCount += 1 }
-        defer { cancellable.cancel() }
+        let invalidations = ObservationCounter()
+        withObservationTracking {
+            _ = store.encryptionStatuses
+            _ = store.verifiedFingerprints
+            _ = store.verifiedFingerprintsRevision
+        } onChange: {
+            invalidations.increment()
+        }
 
         store.setEncryptionStatus(.noiseSecured, for: peerID)
         store.setVerified("fp-1", verified: true)
         store.setVerifiedFingerprints(["fp-1"])
 
-        #expect(publishCount == 0)
+        #expect(invalidations.value == 0)
 
         store.setEncryptionStatus(.noiseVerified, for: peerID)
-        #expect(publishCount == 1)
+        #expect(invalidations.value == 1)
     }
 
     @Test("ComposerDraftModel manages mentions, sends, and panic reset")

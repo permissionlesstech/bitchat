@@ -91,9 +91,9 @@ struct WalkieTalkieSheetView: View {
     @Environment(PrivateConversationModel.self) private var privateConversationModel
     @Environment(PeerListModel.self) private var peerListModel
     var voiceRecordingVM: VoiceRecordingViewModel
-    private let pttPreferences = PTTPreferences.shared
+    private let pttPreferences: PTTPreferences
     #if os(iOS)
-    @ObservedObject private var systemPTT = SystemPTTChannelManager.shared
+    @ObservedObject private var systemPTT: SystemPTTChannelManager
     #endif
     @Environment(\.dismiss) private var dismiss
     @Environment(\.contentFlexLayout) private var flexLayout
@@ -144,6 +144,23 @@ struct WalkieTalkieSheetView: View {
     /// True when embedded inside the Nearby Live Mesh Cockpit on iPhone Duo
     /// (hides modal close chrome and defers alerts to the root container).
     var isEmbedded: Bool = false
+
+    @MainActor
+    init(
+        voiceRecordingVM: VoiceRecordingViewModel,
+        allowsChannelSwitching: Bool = true,
+        isEmbedded: Bool = false,
+        services: AppViewServices? = nil
+    ) {
+        let resolvedServices = services ?? .live
+        self.voiceRecordingVM = voiceRecordingVM
+        self.allowsChannelSwitching = allowsChannelSwitching
+        self.isEmbedded = isEmbedded
+        self.pttPreferences = resolvedServices.pttPreferences
+        #if os(iOS)
+        _systemPTT = ObservedObject(wrappedValue: resolvedServices.systemPTTChannelManager)
+        #endif
+    }
 
     /// Modal sheet minimum frame on macOS; embedded split-layout panes must
     /// yield to the split column width/height instead of overflowing.

@@ -19,12 +19,12 @@ struct AppInfoView: View {
     @AppStorage(AppTheme.storageKey) private var appThemeRawValue = AppTheme.liquidGlass.rawValue
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @Environment(PrivateConversationModel.self) private var privateConversationModel: PrivateConversationModel?
-    @ObservedObject private var bridgeService = BridgeService.shared
+    @ObservedObject private var bridgeService: BridgeService
     #if os(iOS)
-    @ObservedObject private var pushWakeupService = PushWakeupService.shared
+    @ObservedObject private var pushWakeupService: PushWakeupService
     #endif
-    @ObservedObject private var cashuWallet = CashuWalletStore.shared
-    @ObservedObject private var triBandRadio = TriBandRadioCoordinator.shared
+    @ObservedObject private var cashuWallet: CashuWalletStore
+    @ObservedObject private var triBandRadio: TriBandRadioCoordinator
 
     /// Supplies the mesh topology map data. Nil (previews, missing wiring)
     /// hides the topology row entirely.
@@ -69,7 +69,7 @@ struct AppInfoView: View {
     #if os(iOS)
     @State private var hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
     #endif
-    private let pttPreferences = PTTPreferences.shared
+    private let pttPreferences: PTTPreferences
     @State private var hideMessagePreviews = NotificationPrivacySettings.hideMessagePreviews
     @State private var spamFilterEnabled = SpamFilterSettings.isEnabled
     @State private var customRelays = NostrRelaySettings.customRelays()
@@ -86,6 +86,40 @@ struct AppInfoView: View {
     /// The override changed this session; localization resolves at process
     /// start, so surface the restart hint.
     @State private var showLanguageRestartNote = false
+
+    @MainActor
+    init(
+        services: AppViewServices? = nil,
+        topologyProvider: (@MainActor () -> MeshTopologyDisplayModel)? = nil,
+        onPanicWipe: (@MainActor () -> Void)? = nil,
+        onClearPersistedHistory: (@MainActor () -> Void)? = nil,
+        nicknameBinding: Binding<String>? = nil,
+        onCommitNickname: (@MainActor () -> Void)? = nil,
+        isEmbeddedInTab: Bool = false,
+        navItems: [SectionNavItem<AppRootTab>] = [],
+        onSelectTab: ((AppRootTab) -> Void)? = nil,
+        onTripleTapPanic: (() -> Void)? = nil,
+        splitLayout: ContentSplitLayout? = nil
+    ) {
+        let resolvedServices = services ?? .live
+        _bridgeService = ObservedObject(wrappedValue: resolvedServices.bridgeService)
+        #if os(iOS)
+        _pushWakeupService = ObservedObject(wrappedValue: resolvedServices.pushWakeupService)
+        #endif
+        _cashuWallet = ObservedObject(wrappedValue: resolvedServices.cashuWalletStore)
+        _triBandRadio = ObservedObject(wrappedValue: resolvedServices.triBandRadioCoordinator)
+        self.pttPreferences = resolvedServices.pttPreferences
+        self.topologyProvider = topologyProvider
+        self.onPanicWipe = onPanicWipe
+        self.onClearPersistedHistory = onClearPersistedHistory
+        self.nicknameBinding = nicknameBinding
+        self.onCommitNickname = onCommitNickname
+        self.isEmbeddedInTab = isEmbeddedInTab
+        self.navItems = navItems
+        self.onSelectTab = onSelectTab
+        self.onTripleTapPanic = onTripleTapPanic
+        self.splitLayout = splitLayout
+    }
 
     enum PendingHistoryClearAction: Equatable, Identifiable {
         case switchToStealth
@@ -936,10 +970,10 @@ struct AppInfoView: View {
                 }
             }
             .sheet(isPresented: $showCashuWalletSheet) {
-                CashuWalletSheetView()
+                CashuWalletSheetView(wallet: cashuWallet)
             }
             .sheet(isPresented: $showTriBandRadioSheet) {
-                TriBandRadioSheetView()
+                TriBandRadioSheetView(coordinator: triBandRadio)
             }
             .sheet(isPresented: $showIdentitySyncSheet) {
                 if let privateConversationModel {

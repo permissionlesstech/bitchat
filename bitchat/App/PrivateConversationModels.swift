@@ -786,19 +786,7 @@ final class PrivateConversationModel {
             }
             .store(in: &cancellables)
 
-        peerIdentityStore.$encryptionStatuses
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refreshSelectedConversation()
-            }
-            .store(in: &cancellables)
-
-        peerIdentityStore.$verifiedFingerprints
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refreshSelectedConversation()
-            }
-            .store(in: &cancellables)
+        observePeerIdentityStore()
 
         NotificationCenter.default.publisher(for: .favoriteStatusChanged)
             .receive(on: DispatchQueue.main)
@@ -879,6 +867,22 @@ final class PrivateConversationModel {
             self?.settingsRevision &+= 1
         }
         .store(in: &cancellables)
+    }
+
+    private func observePeerIdentityStore() {
+        withObservationTracking {
+            _ = peerIdentityStore.encryptionStatuses
+            _ = peerIdentityStore.verifiedFingerprintsRevision
+        } onChange: { [weak self] in
+            guard self != nil else { return }
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.observePeerIdentityStore()
+                    self.refreshSelectedConversation()
+                }
+            }
+        }
     }
 
     private func refreshSelectedConversation() {

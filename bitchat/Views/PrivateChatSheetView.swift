@@ -10,6 +10,7 @@ struct ContentPrivateChatSheetView: View {
     @Environment(PeerListModel.self) private var peerListModel
     @Environment(ConversationUIModel.self) private var conversationUIModel
     @Environment(AppChromeModel.self) private var appChromeModel
+    @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.contentFlexLayout) private var flexLayout
     private let pttPreferences = PTTPreferences.shared
 
@@ -152,9 +153,13 @@ struct ContentPrivateChatSheetView: View {
             if let peerID = privateConversationModel.selectedPeerID,
                peerID.isGroup,
                let group = privateConversationModel.group(for: peerID) {
+                let services = appEnvironmentModels?.viewServices ?? .live
                 CrewRadarSheetView(
                     group: group,
                     crewInviteURL: privateConversationModel.crewInviteURL(for: group),
+                    radarStore: services.crewRadarStore,
+                    locationManager: services.locationStateManager,
+                    triBandRadio: services.triBandRadioCoordinator,
                     onSendLocationBeacon: { beacon in
                         privateConversationModel.sendCrewLocationBeacon(beacon, to: peerID)
                     },
@@ -575,7 +580,8 @@ private struct PrivateChatWalkieTalkieSheetModifier: ViewModifier {
                 if let models = appEnvironmentModels.require("ContentPrivateChatSheetView.walkieTalkieSheet") {
                     WalkieTalkieSheetView(
                         voiceRecordingVM: voiceRecordingVM,
-                        allowsChannelSwitching: false
+                        allowsChannelSwitching: false,
+                        services: models.viewServices
                     )
                     .installAppEnvironment(models)
                     #if os(iOS)
