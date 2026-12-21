@@ -2536,6 +2536,76 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(wrongAADReader.isLoadUnavailable)
     }
 
+    @Test("A failed history key delete is retried, and no new history is saved under the old key")
+    func failedHistoryKeyDeleteIsRetried() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ehs-key-scrub-\(UUID().uuidString)", isDirectory: true)
+        let fileURL = dir.appendingPathComponent("private-chats.sealed")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let keychain = MockKeychain()
+        let store = EncryptedHistoryStore(
+            keychain: keychain,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        let conversations = makeConversations(messageID: "scrub-1")
+        store.save(from: conversations, nostrKeyMapping: [:], synchronous: true)
+        let oldKey = try #require(keychain.getIdentityKey(forKey: "privateHistoryEncryptionKey"))
+
+        keychain.simulatedIdentityDeleteFailure = true
+        store.clearPersistedHistory()
+        store.save(from: conversations, nostrKeyMapping: [:], synchronous: true)
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+
+        keychain.simulatedIdentityDeleteFailure = false
+        store.save(from: conversations, nostrKeyMapping: [:], synchronous: true)
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+        let newKey = try #require(keychain.getIdentityKey(forKey: "privateHistoryEncryptionKey"))
+        #expect(newKey != oldKey)
+    }
+
+    @Test("Launching without local history deletes a history file and key left by an earlier version")
+    func launchWithoutLocalHistoryDeletesLeftoverFileAndKey() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ehs-stealth-launch-\(UUID().uuidString)", isDirectory: true)
+        let fileURL = dir.appendingPathComponent("private-chats.sealed")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let keychain = MockKeychain()
+        EncryptedHistoryStore(keychain: keychain, fileURL: fileURL, persistenceEnabledProvider: { true })
+            .save(from: makeConversations(messageID: "leftover-1"), nostrKeyMapping: [:], synchronous: true)
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+
+        let stealthStore = EncryptedHistoryStore(
+            keychain: keychain,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { false }
+        )
+        let snapshot = await withCheckedContinuation { continuation in
+            stealthStore.loadAsync { continuation.resume(returning: $0) }
+        }
+        #expect(snapshot == nil)
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+        #expect(keychain.getIdentityKey(forKey: "privateHistoryEncryptionKey") == nil)
+    }
+
+    private func makeConversations(messageID: String) -> ConversationStore {
+        let peer = PeerID(str: "0102030405060708")
+        let conversations = ConversationStore()
+        _ = conversations.append(
+            BitchatMessage(
+                id: messageID,
+                sender: "Alice",
+                content: messageID,
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peer
+            ),
+            to: .directPeer(peer)
+        )
+        return conversations
+    }
+
     @Test("EncryptedHistoryStore preserves corrupted ciphertext and corrupted JSON files without overwriting on subsequent save")
     func encryptedHistoryStoreCorruptFileProtectionPreservesDiskBytes() async throws {
         let keychain = MockKeychain()
