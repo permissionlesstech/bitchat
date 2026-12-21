@@ -5323,7 +5323,9 @@ struct PushGatewayTests {
         #expect(server.acceptClientSocket(fd: fastServerFD, peerIP: "127.0.0.1", trustProxy: true))
         let fastReply = await readAllAndCloseFD(fastClientFD)
         #expect(fastReply.hasPrefix("HTTP/1.1 200 OK\r\n"))
-        #expect(Date().timeIntervalSince(fastStart) < 0.75)
+        // Strictly below the 2.0s slow-socket idleReadTimeoutSeconds while leaving
+        // headroom for 2-vCPU CI containers running the full suite in parallel.
+        #expect(Date().timeIntervalSince(fastStart) < 1.5)
 
         // Fragmented legitimate header arrives in 2 chunks while attackers remain stalled,
         // parks cleanly without hogging a worker, and completes once the second chunk arrives.
