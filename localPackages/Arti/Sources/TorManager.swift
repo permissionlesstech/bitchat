@@ -14,9 +14,6 @@ enum TorProxyDefaults {
 }
 
 // FFI declarations for Arti (Rust)
-@_silgen_name("arti_start")
-private func arti_start(_ dataDir: UnsafePointer<CChar>, _ socksPort: UInt16) -> Int32
-
 @_silgen_name("arti_start_authenticated")
 private func arti_start_authenticated(
     _: UnsafePointer<CChar>,
@@ -46,7 +43,8 @@ private func arti_wake() -> Int32
 private func arti_bound_port() -> Int32
 
 struct ArtiRuntime: Sendable {
-    var start: @Sendable (String, UInt16) -> Int32
+    /// Data directory, requested SOCKS port, and per-run SOCKS secret.
+    var start: @Sendable (String, UInt16, String) -> Int32
     var stop: @Sendable () -> Int32
     var isRunning: @Sendable () -> Int32
     var bootstrapProgress: @Sendable () -> Int32
@@ -63,15 +61,16 @@ struct ArtiRuntime: Sendable {
     var beforeRegisterReadyWaiter: (@Sendable () async -> Void)? = nil
     var goDormant: @Sendable () -> Int32 = { -1 }
     var wake: @Sendable () -> Int32 = { -1 }
-    var startAuthenticated: (@Sendable (String, UInt16, String) -> Int32)? = nil
     var boundPort: @Sendable () -> Int32 = { Int32(TorProxyDefaults.port) }
     var requestedSocksPort: UInt16 = 0
     var configureURLSession: @Sendable (UInt16, String?) -> Void = { _, _ in }
 
     static let live = ArtiRuntime(
-        start: { path, port in
+        start: { path, port, authSecret in
             path.withCString { dptr in
-                arti_start(dptr, port)
+                authSecret.withCString { sptr in
+                    arti_start_authenticated(dptr, port, sptr)
+                }
             }
         },
         stop: { arti_stop() },
@@ -106,13 +105,6 @@ struct ArtiRuntime: Sendable {
         rebuildURLSession: { TorURLSession.shared.rebuild() },
         goDormant: { arti_go_dormant() },
         wake: { arti_wake() },
-        startAuthenticated: { path, port, authSecret in
-            path.withCString { dptr in
-                authSecret.withCString { sptr in
-                    arti_start_authenticated(dptr, port, sptr)
-                }
-            }
-        },
         boundPort: { arti_bound_port() },
         requestedSocksPort: 0,
         configureURLSession: { port, authSecret in
@@ -527,9 +519,7 @@ public final class TorManager: ObservableObject {
         }
         let host = socksHost
         let requestedPort = runtime.requestedSocksPort
-        let candidateAuthSecret: String? = runtime.startAuthenticated != nil
-            ? Self.generateSocksAuthSecret()
-            : nil
+        let candidateAuthSecret = Self.generateSocksAuthSecret()
         let executor = artiExecutor
         let socksTimeout = runtime.socksProbeTimeout
         let runtime = self.runtime
@@ -1503,7 +1493,7 @@ private actor ArtiLifecycleExecutor {
     func start(
         dirURL: URL,
         socksPort: UInt16,
-        authSecret: String? = nil,
+        authSecret: String,
         generation: Int,
         panicEpoch: Int,
         waitForPriorStop: Bool = false,
@@ -1544,12 +1534,7 @@ private actor ArtiLifecycleExecutor {
             var backupValues = URLResourceValues()
             backupValues.isExcludedFromBackup = true
             try? excludedDir.setResourceValues(backupValues)
-            let rc: Int32
-            if let startAuthenticated = runtime.startAuthenticated, let authSecret {
-                rc = startAuthenticated(dirURL.path, socksPort, authSecret)
-            } else {
-                rc = runtime.start(dirURL.path, socksPort)
-            }
+            let rc = runtime.start(dirURL.path, socksPort, authSecret)
             return rc == 0 ? .started : .failed(rc)
         }) else {
             return .superseded

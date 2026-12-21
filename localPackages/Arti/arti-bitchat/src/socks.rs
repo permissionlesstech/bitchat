@@ -18,7 +18,6 @@ use tor_rtcompat::PreferredRuntime;
 
 // SOCKS5 constants
 const SOCKS5_VERSION: u8 = 0x05;
-const SOCKS5_AUTH_NONE: u8 = 0x00;
 const SOCKS5_AUTH_USERPASS: u8 = 0x02;
 const SOCKS5_USERPASS_VERSION: u8 = 0x01;
 const SOCKS5_CMD_CONNECT: u8 = 0x01;
@@ -153,7 +152,7 @@ pub async fn handle_socks_connection(
     peer_addr: SocketAddr,
     client: Arc<TorClient<PreferredRuntime>>,
     isolation: Arc<IsolationRegistry>,
-    expected_auth_secret: Option<Arc<AuthSecret>>,
+    expected_auth_secret: Arc<AuthSecret>,
 ) -> io::Result<()> {
     // Disable Nagle on the local loopback socket to avoid delayed-ACK stalls on
     // small SOCKS5 handshake replies and WebSocket control/event frames.
@@ -161,10 +160,9 @@ pub async fn handle_socks_connection(
 
     // Bound the local SOCKS5 greeting + request handshake so a stalled client
     // cannot leak tasks or file descriptors indefinitely.
-    let expected_secret_bytes = expected_auth_secret.as_deref().map(AuthSecret::as_bytes);
     let parsed = tokio::time::timeout(
         SOCKS5_HANDSHAKE_TIMEOUT,
-        read_socks5_request(&mut stream, peer_addr, expected_secret_bytes),
+        read_socks5_request(&mut stream, peer_addr, expected_auth_secret.as_bytes()),
     )
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 handshake timed out"))??;
@@ -207,7 +205,7 @@ pub async fn handle_socks_connection(
 async fn read_socks5_request<S>(
     stream: &mut S,
     peer_addr: SocketAddr,
-    expected_auth_secret: Option<&[u8]>,
+    expected_auth_secret: &[u8],
 ) -> io::Result<ParsedSocksRequest>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -228,9 +226,8 @@ where
     let mut methods = vec![0u8; nmethods];
     stream.read_exact(&mut methods).await?;
 
-    // When a per-run auth secret is configured, require RFC 1929 username/password
-    // auth and reject AUTH_NONE. Otherwise prefer userpass for circuit isolation
-    // and fall back to no-auth for legacy callers.
+    // Require RFC 1929 username/password auth: the password carries the per-run
+    // secret, and both fields select the isolated circuit.
     let isolation_key = if methods.contains(&SOCKS5_AUTH_USERPASS) {
         stream.write_all(&[SOCKS5_VERSION, SOCKS5_AUTH_USERPASS]).await?;
 
@@ -253,14 +250,12 @@ where
         let mut passwd = vec![0u8; plen];
         stream.read_exact(&mut passwd).await?;
 
-        if let Some(secret) = expected_auth_secret {
-            if !verify_auth_secret(&passwd, secret) {
-                let _ = stream.write_all(&[SOCKS5_USERPASS_VERSION, 0x01]).await;
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "SOCKS5 authentication failed",
-                ));
-            }
+        if !verify_auth_secret(&passwd, expected_auth_secret) {
+            let _ = stream.write_all(&[SOCKS5_USERPASS_VERSION, 0x01]).await;
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "SOCKS5 authentication failed",
+            ));
         }
 
         stream.write_all(&[SOCKS5_USERPASS_VERSION, 0x00]).await?;
@@ -269,9 +264,6 @@ where
         } else {
             Some((uname, passwd))
         }
-    } else if expected_auth_secret.is_none() && methods.contains(&SOCKS5_AUTH_NONE) {
-        stream.write_all(&[SOCKS5_VERSION, SOCKS5_AUTH_NONE]).await?;
-        None
     } else {
         // Send failure: no acceptable methods
         stream.write_all(&[SOCKS5_VERSION, 0xFF]).await?;
@@ -518,6 +510,8 @@ where
 mod tests {
     use super::*;
 
+    const SOCKS5_AUTH_NONE: u8 = 0x00;
+
     #[tokio::test]
     async fn proxy_bidirectional_preserves_response_after_client_half_close() {
         let (mut client_end, mut proxy_client) = tokio::io::duplex(256);
@@ -645,13 +639,20 @@ mod tests {
         let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
 
         let server = tokio::spawn(async move {
-            read_socks5_request(&mut server_end, peer, None).await
+            read_socks5_request(&mut server_end, peer, b"s1").await
         });
 
-        client_end.write_all(&[SOCKS5_VERSION, 1, SOCKS5_AUTH_NONE]).await.unwrap();
+        client_end.write_all(&[SOCKS5_VERSION, 1, SOCKS5_AUTH_USERPASS]).await.unwrap();
         let mut method_reply = [0u8; 2];
         client_end.read_exact(&mut method_reply).await.unwrap();
-        assert_eq!(method_reply, [SOCKS5_VERSION, SOCKS5_AUTH_NONE]);
+        assert_eq!(method_reply, [SOCKS5_VERSION, SOCKS5_AUTH_USERPASS]);
+        client_end
+            .write_all(&[SOCKS5_USERPASS_VERSION, 2, b'd', b'm', 2, b's', b'1'])
+            .await
+            .unwrap();
+        let mut auth_reply = [0u8; 2];
+        client_end.read_exact(&mut auth_reply).await.unwrap();
+        assert_eq!(auth_reply, [SOCKS5_USERPASS_VERSION, 0x00]);
 
         // CONNECT 127.0.0.1:0 -> must fail with SOCKS5_REP_FAILURE
         client_end
@@ -672,7 +673,7 @@ mod tests {
         let peer: SocketAddr = "127.0.0.1:50001".parse().unwrap();
 
         let server = tokio::spawn(async move {
-            read_socks5_request(&mut server_end, peer, None).await
+            read_socks5_request(&mut server_end, peer, b"s1").await
         });
 
         // Offer both no-auth and RFC 1929 userpass -> server prefers userpass.
@@ -722,7 +723,7 @@ mod tests {
         {
             let (mut client_end, mut server_end) = tokio::io::duplex(256);
             let server = tokio::spawn(async move {
-                read_socks5_request(&mut server_end, peer, Some(secret)).await
+                read_socks5_request(&mut server_end, peer, secret).await
             });
             client_end
                 .write_all(&[SOCKS5_VERSION, 1, SOCKS5_AUTH_NONE])
@@ -739,7 +740,7 @@ mod tests {
         {
             let (mut client_end, mut server_end) = tokio::io::duplex(256);
             let server = tokio::spawn(async move {
-                read_socks5_request(&mut server_end, peer, Some(secret)).await
+                read_socks5_request(&mut server_end, peer, secret).await
             });
             client_end
                 .write_all(&[SOCKS5_VERSION, 2, SOCKS5_AUTH_NONE, SOCKS5_AUTH_USERPASS])
@@ -768,7 +769,7 @@ mod tests {
         {
             let (mut client_end, mut server_end) = tokio::io::duplex(256);
             let server = tokio::spawn(async move {
-                read_socks5_request(&mut server_end, peer, Some(secret)).await
+                read_socks5_request(&mut server_end, peer, secret).await
             });
             client_end
                 .write_all(&[SOCKS5_VERSION, 2, SOCKS5_AUTH_NONE, SOCKS5_AUTH_USERPASS])

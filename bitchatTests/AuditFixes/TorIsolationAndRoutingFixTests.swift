@@ -567,7 +567,7 @@ struct TorIsolationAndRoutingFixTests {
 
         let state = ControllableArtiState()
         let runtime = ArtiRuntime(
-            start: { _, _ in state.onStart() },
+            start: { _, _, _ in state.onStart() },
             stop: { 0 },
             isRunning: { state.snapshot().running ? 1 : 0 },
             bootstrapProgress: { state.snapshot().progress },

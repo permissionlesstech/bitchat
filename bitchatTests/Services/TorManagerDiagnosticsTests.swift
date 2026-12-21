@@ -142,7 +142,7 @@ private func makeDiagnosticsHarness(
     mock.onStart = onStart
     let center = NotificationCenter()
     let runtime = ArtiRuntime(
-        start: { path, _ in mock.recordStart(path: path) },
+        start: { path, _, _ in mock.recordStart(path: path) },
         stop: { mock.recordStop() },
         isRunning: { mock.snapshot().running ? 1 : 0 },
         bootstrapProgress: { mock.snapshot().progress },
@@ -349,7 +349,7 @@ struct TorManagerDiagnosticsTests {
         }
 
         let runtime = ArtiRuntime(
-            start: { path, _ in mock.recordStart(path: path) },
+            start: { path, _, _ in mock.recordStart(path: path) },
             stop: { mock.recordStop() },
             isRunning: { mock.snapshot().running ? 1 : 0 },
             bootstrapProgress: { mock.snapshot().progress },
@@ -435,7 +435,7 @@ struct TorManagerDiagnosticsTests {
         let initialSession = urlSession.session(for: .directory)
 
         let runtime = ArtiRuntime(
-            start: { _, _ in 0 },
+            start: { _, _, _ in 0 },
             stop: { -1 },
             isRunning: { 0 },
             bootstrapProgress: { 0 },
@@ -474,7 +474,7 @@ struct TorManagerDiagnosticsTests {
         }
 
         let runtime = ArtiRuntime(
-            start: { path, _ in mock.recordStart(path: path) },
+            start: { path, _, _ in mock.recordStart(path: path) },
             stop: { mock.recordStop() },
             isRunning: { mock.snapshot().running ? 1 : 0 },
             bootstrapProgress: { mock.snapshot().progress },
@@ -537,7 +537,7 @@ struct TorManagerDiagnosticsTests {
         let mock = MockArtiRuntimeState()
 
         let runtime = ArtiRuntime(
-            start: { path, _ in mock.recordStart(path: path) },
+            start: { path, _, _ in mock.recordStart(path: path) },
             stop: { mock.recordStop() },
             isRunning: { mock.snapshot().running ? 1 : 0 },
             bootstrapProgress: { mock.snapshot().progress },
@@ -577,7 +577,7 @@ struct TorManagerDiagnosticsTests {
         let pendingStopPolls = OSAllocatedUnfairLock(initialState: 0)
 
         let runtime = ArtiRuntime(
-            start: { path, _ in mock.recordStart(path: path) },
+            start: { path, _, _ in mock.recordStart(path: path) },
             stop: {
                 let rc = mock.recordStop()
                 if mock.snapshot().stopCalls == 1 {
@@ -654,7 +654,7 @@ struct TorManagerDiagnosticsTests {
         }
 
         let runtime = ArtiRuntime(
-            start: { path, _ in mock.recordStart(path: path) },
+            start: { path, _, _ in mock.recordStart(path: path) },
             stop: { mock.recordStop() },
             isRunning: { mock.snapshot().running ? 1 : 0 },
             bootstrapProgress: { mock.snapshot().progress },
@@ -707,7 +707,7 @@ struct TorManagerDiagnosticsTests {
         let stopGate = AsyncGate()
 
         let runtime = ArtiRuntime(
-            start: { path, _ in mock.recordStart(path: path) },
+            start: { path, _, _ in mock.recordStart(path: path) },
             stop: {
                 stopGate.pauseOnBackgroundThread()
                 return mock.recordStop()
@@ -769,7 +769,7 @@ struct TorManagerDiagnosticsTests {
         let didPause = OSAllocatedUnfairLock(initialState: false)
 
         let runtime = ArtiRuntime(
-            start: { path, _ in mock.recordStart(path: path) },
+            start: { path, _, _ in mock.recordStart(path: path) },
             stop: { mock.recordStop() },
             isRunning: {
                 let shouldPause = didPause.withLock { alreadyPaused -> Bool in
@@ -827,7 +827,7 @@ struct TorManagerDiagnosticsTests {
         }
 
         let runtime = ArtiRuntime(
-            start: { path, _ in mock.recordStart(path: path) },
+            start: { path, _, _ in mock.recordStart(path: path) },
             stop: { mock.recordStop() },
             isRunning: { mock.snapshot().running ? 1 : 0 },
             bootstrapProgress: { mock.snapshot().progress },
@@ -891,7 +891,7 @@ struct TorManagerDiagnosticsTests {
         }
 
         let runtime = ArtiRuntime(
-            start: { path, _ in mock.recordStart(path: path) },
+            start: { path, _, _ in mock.recordStart(path: path) },
             stop: {
                 let result = mock.recordStop()
                 // Only the lifecycle executor stops Arti off the main thread:
@@ -979,7 +979,7 @@ struct TorManagerDiagnosticsTests {
         }
 
         let runtime = ArtiRuntime(
-            start: { path, _ in mock.recordStart(path: path) },
+            start: { path, _, _ in mock.recordStart(path: path) },
             stop: { mock.recordStop() },
             isRunning: { mock.snapshot().running ? 1 : 0 },
             bootstrapProgress: { mock.snapshot().progress },
@@ -1026,7 +1026,7 @@ struct TorManagerDiagnosticsTests {
         }
 
         let runtime = ArtiRuntime(
-            start: { path, _ in mock.recordStart(path: path) },
+            start: { path, _, _ in mock.recordStart(path: path) },
             stop: { mock.recordStop() },
             isRunning: { mock.snapshot().running ? 1 : 0 },
             bootstrapProgress: { mock.snapshot().progress },
@@ -1081,7 +1081,7 @@ struct TorManagerDiagnosticsTests {
         let stopGate = AsyncGate()
 
         let runtime = ArtiRuntime(
-            start: { path, _ in mock.recordStart(path: path) },
+            start: { path, _, _ in mock.recordStart(path: path) },
             stop: {
                 let rc = mock.recordStop()
                 if mock.snapshot().stopCalls == 1 {
@@ -1154,7 +1154,7 @@ struct TorManagerDiagnosticsTests {
         }
 
         let runtime = ArtiRuntime(
-            start: { path, _ in mock.recordStart(path: path) },
+            start: { path, _, _ in mock.recordStart(path: path) },
             stop: { mock.recordStop() },
             isRunning: { mock.snapshot().running ? 1 : 0 },
             bootstrapProgress: { mock.snapshot().progress },
@@ -1218,7 +1218,7 @@ struct TorManagerDiagnosticsTests {
         }
 
         let runtime = ArtiRuntime(
-            start: { path, _ in mock.recordStart(path: path) },
+            start: { path, _, _ in mock.recordStart(path: path) },
             stop: { mock.recordStop() },
             isRunning: { mock.snapshot().running ? 1 : 0 },
             bootstrapProgress: { mock.snapshot().progress },
@@ -1266,7 +1266,7 @@ struct TorManagerDiagnosticsTests {
         }
 
         let runtime = ArtiRuntime(
-            start: { path, _ in mock.recordStart(path: path) },
+            start: { path, _, _ in mock.recordStart(path: path) },
             stop: { mock.recordStop() },
             isRunning: { mock.snapshot().running ? 1 : 0 },
             bootstrapProgress: { mock.snapshot().progress },
@@ -1367,7 +1367,7 @@ struct TorManagerDiagnosticsTests {
         let pause = AsyncPause()
 
         let runtime = ArtiRuntime(
-            start: { path, _ in mock.recordStart(path: path) },
+            start: { path, _, _ in mock.recordStart(path: path) },
             stop: { mock.recordStop() },
             isRunning: { mock.snapshot().running ? 1 : 0 },
             bootstrapProgress: { mock.snapshot().progress },
@@ -1423,7 +1423,7 @@ struct TorManagerDiagnosticsTests {
         }
 
         let runtime = ArtiRuntime(
-            start: { path, _ in mock.recordStart(path: path) },
+            start: { path, _, _ in mock.recordStart(path: path) },
             stop: { mock.recordStop() },
             isRunning: { mock.snapshot().running ? 1 : 0 },
             bootstrapProgress: { mock.snapshot().progress },
@@ -1497,7 +1497,7 @@ struct TorManagerDiagnosticsTests {
             return 0
         }
         let runtime = ArtiRuntime(
-            start: { path, _ in mock.recordStart(path: path) },
+            start: { path, _, _ in mock.recordStart(path: path) },
             stop: { mock.recordStop() },
             isRunning: { mock.snapshot().running ? 1 : 0 },
             bootstrapProgress: { mock.snapshot().progress },
@@ -1581,7 +1581,7 @@ struct TorManagerDiagnosticsTests {
 
         let box = ReapingRuntimeBox()
         let runtime = ArtiRuntime(
-            start: { _, _ in box.start() },
+            start: { _, _, _ in box.start() },
             stop: { box.stop() },
             isRunning: { box.isRunning() },
             bootstrapProgress: { box.snapshot().progress },
@@ -1624,7 +1624,7 @@ struct TorManagerDiagnosticsTests {
             return 0
         }
         let runtime = ArtiRuntime(
-            start: { path, _ in mock.recordStart(path: path) },
+            start: { path, _, _ in mock.recordStart(path: path) },
             stop: { mock.recordStop() },
             isRunning: { mock.snapshot().running ? 1 : 0 },
             bootstrapProgress: { mock.snapshot().progress },
@@ -1741,7 +1741,7 @@ struct TorManagerDiagnosticsTests {
 
         let box = SlowReapPanicBox(dir: tempDir)
         let runtime = ArtiRuntime(
-            start: { _, _ in box.start() },
+            start: { _, _, _ in box.start() },
             stop: { box.stop() },
             isRunning: { box.isRunning() },
             bootstrapProgress: { box.snapshot().progress },
@@ -1837,7 +1837,7 @@ struct TorManagerDiagnosticsTests {
 
         let box = LongReapBox()
         let runtime = ArtiRuntime(
-            start: { _, _ in box.start() },
+            start: { _, _, _ in box.start() },
             stop: { box.stop() },
             isRunning: { box.isRunning() },
             bootstrapProgress: { box.snapshot().progress },
@@ -1898,7 +1898,7 @@ struct TorManagerDiagnosticsTests {
             return 0
         }
         let runtime = ArtiRuntime(
-            start: { path, _ in mock.recordStart(path: path) },
+            start: { path, _, _ in mock.recordStart(path: path) },
             stop: { mock.recordStop() },
             isRunning: { mock.snapshot().running ? 1 : 0 },
             bootstrapProgress: { mock.snapshot().progress },
@@ -1945,7 +1945,7 @@ struct TorManagerDiagnosticsTests {
         let summary = OSAllocatedUnfairLock(initialState: "Stopping (awaiting runtime teardown)...")
 
         let runtime = ArtiRuntime(
-            start: { _, _ in
+            start: { _, _, _ in
                 let call = startCalls.withLock {
                     $0 += 1
                     return $0
@@ -2065,7 +2065,7 @@ struct TorManagerDiagnosticsTests {
             return 0
         }
         let runtime = ArtiRuntime(
-            start: { path, _ in mock.recordStart(path: path) },
+            start: { path, _, _ in mock.recordStart(path: path) },
             stop: { mock.recordStop() },
             isRunning: { mock.snapshot().running ? 1 : 0 },
             bootstrapProgress: { mock.snapshot().progress },
@@ -2124,7 +2124,7 @@ struct TorManagerDiagnosticsTests {
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let runtime = ArtiRuntime(
-            start: { _, _ in -1 },
+            start: { _, _, _ in -1 },
             stop: { 0 },
             isRunning: { 1 },
             bootstrapProgress: { 0 },
