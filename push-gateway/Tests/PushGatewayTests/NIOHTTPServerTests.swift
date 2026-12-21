@@ -296,8 +296,42 @@ struct NIOHTTPServerTests {
         }
     }
 
+    @Test("NIOHTTPServer logs one count line for a request that the router rejects")
+    func logsOneLineForARateLimitedRequest() async throws {
+        let router = PushGatewayRouter(
+            store: RegistrationStore(),
+            apns: try makeTestAPNS(),
+            trustFlyClientIP: false,
+            healthPerIPRatePerMinute: 1
+        )
+        let lines = LockedValue<[String]>([])
+        let server = NIOHTTPServer(
+            port: 0,
+            router: router,
+            bindHost: "127.0.0.1",
+            numberOfThreads: 1,
+            logLine: { lines.value += [$0] }
+        )
+        try server.startInBackground()
+        defer { server.stop() }
+        let request = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+
+        let acceptedFD = try connectLoopback(port: server.boundPort)
+        sendAll(acceptedFD, request)
+        let accepted = await readAllAndClose(acceptedFD)
+        #expect(accepted.hasPrefix("HTTP/1.1 200 OK\r\n"))
+        #expect(lines.value.isEmpty)
+
+        let rejectedFD = try connectLoopback(port: server.boundPort)
+        sendAll(rejectedFD, request)
+        let rejected = await readAllAndClose(rejectedFD)
+        #expect(rejected.hasPrefix("HTTP/1.1 429 Too Many Requests\r\n"))
+        #expect(lines.value == ["rejected: 401=0 429=1 503=0"])
+    }
+
     @Test("NIOHTTPServer enforces per-IP connection cap post-header behind trusted Fly proxy")
     func enforcesPerIPConnectionCapBehindTrustedProxy() async throws {
+        let lines = LockedValue<[String]>([])
         let apns = try makeTestAPNS()
         let router = PushGatewayRouter(
             store: RegistrationStore(),
@@ -314,7 +348,8 @@ struct NIOHTTPServerTests {
             maxConnectionsPerIP: 2,
             readDeadlineSeconds: 15.0,
             idleReadTimeoutSeconds: 10.0,
-            numberOfThreads: 2
+            numberOfThreads: 2,
+            logLine: { lines.value += [$0] }
         )
         try server.startInBackground()
         defer { server.stop() }
@@ -351,6 +386,8 @@ struct NIOHTTPServerTests {
         sendAll(thirdSameIP, "GET /health HTTP/1.1\r\nHost: bitchat-push.fly.dev\r\nFly-Client-IP: 198.51.100.99\r\n\r\n")
         let thirdReply = await readAllAndClose(thirdSameIP)
         #expect(thirdReply.hasPrefix("HTTP/1.1 429 Too Many Requests\r\n"))
+        // The server itself gives this 429, not the router. It is in the log line too.
+        #expect(lines.value == ["rejected: 401=0 429=1 503=0"])
 
         // Different Fly-Client-IP still succeeds immediately.
         let otherFD = try connectLoopback(port: port)
