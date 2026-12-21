@@ -197,6 +197,38 @@ struct BLENoiseSessionQueuesTests {
             BLENoisePayloadFactory.readReceipt(originalMessageID: "msg-\($0)")
         })
     }
+
+    @Test
+    func typedPayloadsNormalize64HexAnd16HexAliasesToSameSlot() {
+        let full64Hex = PeerID(hexData: Data(repeating: 0xCD, count: 32))
+        let short16Hex = full64Hex.toShort()
+        var queues = BLENoiseSessionQueues()
+
+        let receipt = BLENoisePayloadFactory.readReceipt(originalMessageID: "msg-alias")
+        let media = Data([NoisePayloadType.privateFile.rawValue, 0x42])
+
+        let evicted1 = queues.appendTypedPayload(receipt, for: full64Hex)
+        // Same control payload queued under 16-hex deduplicates against the 64-hex entry.
+        let evicted2 = queues.appendTypedPayload(receipt, for: short16Hex)
+        let evicted3 = queues.appendTypedPayload(media, transferId: "tx-64", for: full64Hex)
+        #expect(evicted1 == nil)
+        #expect(evicted2 == nil)
+        #expect(evicted3 == nil)
+
+        #expect(queues.typedPayloadCount(for: full64Hex) == 2)
+        #expect(queues.typedPayloadCount(for: short16Hex) == 2)
+
+        // Draining under the 16-hex wire ID (as happens on Noise establishment)
+        // drains everything queued under the 64-hex stable key.
+        let drained = queues.takeTypedPayloads(for: short16Hex)
+        #expect(drained == [
+            BLEPendingTypedPayload(payload: receipt, transferId: nil),
+            BLEPendingTypedPayload(payload: media, transferId: "tx-64")
+        ])
+        #expect(queues.typedPayloadCount(for: full64Hex) == 0)
+        let drainedAgain = queues.takeTypedPayloads(for: full64Hex)
+        #expect(drainedAgain.isEmpty)
+    }
 }
 
 /// A delivery ACK may arrive from another transport before BLE is ready.

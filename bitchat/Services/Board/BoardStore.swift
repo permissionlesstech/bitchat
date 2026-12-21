@@ -231,18 +231,21 @@ final class BoardStore: @unchecked Sendable {
         }
     }
 
-    /// Panic wipe: drop all board data from memory and disk.
-    func wipe() {
+    /// Panic wipe: drop all board data from memory and disk, returning `true`
+    /// only when any persisted file is confirmed absent.
+    @discardableResult
+    func wipe() -> Bool {
         queue.sync {
             diskLoadDeferred = false
             needsPersistAfterDeferredLoad = false
             posts.removeAll()
             tombstones.removeAll()
-            fileStore.removeIgnoringErrors()
+            let removed = fileStore.removeVerifyingAbsence()
             publishSnapshotLocked()
             DispatchQueue.main.async { [weak self] in
                 self?.didWipe.send()
             }
+            return removed
         }
     }
 

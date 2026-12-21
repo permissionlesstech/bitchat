@@ -479,8 +479,9 @@ extension BLEService {
     }
 
     func clearNoiseSession(for peerID: PeerID) {
-        noiseService.clearSession(for: peerID)
-        noteNoiseSessionCleared(for: peerID)
+        let normalizedPeerID = peerID.toShort()
+        noiseService.clearSession(for: normalizedPeerID)
+        noteNoiseSessionCleared(for: normalizedPeerID)
     }
 
     /// Swaps `myPeerID`/`myPeerIDData` to match the current Noise identity.
@@ -594,6 +595,7 @@ extension BLEService {
         requiresAuthenticatedPrivateMediaReceipts: Bool = false,
         expectedSessionGeneration: UUID? = nil
     ) throws -> BitchatPacket {
+        let peerID = peerID.toShort()
         let encrypted: Data
         let isPrivateFile = NoisePayloadType.isPrivateFile(rawValue: typedPayload.first)
         if isPrivateFile {

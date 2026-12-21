@@ -635,6 +635,7 @@ extension BLEService {
     }
     
     func initiateNoiseHandshake(with peerID: PeerID) {
+        let peerID = peerID.toShort()
         let service = noiseService
         do {
             guard let initiation = try service.initiateHandshakeIfNeeded(
@@ -661,6 +662,7 @@ extension BLEService {
     }
 
     func broadcastNoiseHandshake(_ handshakeData: Data, to peerID: PeerID) {
+        let peerID = peerID.toShort()
         let packet = BitchatPacket(
             type: MessageType.noiseHandshake.rawValue,
             senderID: myPeerIDData,
@@ -678,6 +680,7 @@ extension BLEService {
     /// one-shot claim prevents a crossed inbound message from making a stale
     /// message 1 leave after this peer has already become responder.
     func initiateNoiseReconnectHandshake(with peerID: PeerID) {
+        let peerID = peerID.toShort()
         let service = noiseService
         do {
             let initiation = try service.initiateReconnectHandshake(
@@ -1288,13 +1291,7 @@ extension BLEService {
             return
         }
 
-        if !isAnnounce {
-            SecureLogger.debug(
-                "🔁 Relay scheduled pkt=\(Self.packetLogKey(messageID)) type=\(Self.packetTypeLabel(packet.type)) src=\(senderID.id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) ttl=\(packet.ttl)->\(decision.newTTL) delay=\(decision.delayMs)ms deg=\(degree)",
-                category: .ble
-            )
-        }
-
+        let priority = BLEReceivePipeline.relayPriority(for: packet)
         let work = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
             _ = self.onEngine {
@@ -1305,7 +1302,23 @@ extension BLEService {
             self.broadcastPacket(relayPacket, precomputedMessageID: messageID)
         }
 
-        scheduledRelays.schedule(work, messageID: messageID)
+        guard scheduledRelays.schedule(work, messageID: messageID, priority: priority) else {
+            if !isAnnounce {
+                SecureLogger.debug(
+                    "🔁 Relay shed (queue full) pkt=\(Self.packetLogKey(messageID)) type=\(Self.packetTypeLabel(packet.type)) src=\(senderID.id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID))",
+                    category: .ble
+                )
+            }
+            return
+        }
+
+        if !isAnnounce {
+            SecureLogger.debug(
+                "🔁 Relay scheduled pkt=\(Self.packetLogKey(messageID)) type=\(Self.packetTypeLabel(packet.type)) src=\(senderID.id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) ttl=\(packet.ttl)->\(decision.newTTL) delay=\(decision.delayMs)ms deg=\(degree)",
+                category: .ble
+            )
+        }
+
         engineScheduler.schedule(after: Double(decision.delayMs) / 1_000, execute: work)
     }
 
@@ -1343,6 +1356,7 @@ extension BLEService {
     // MARK: Helper Functions
     
     func sendPendingNoisePayloadsAfterHandshake(for peerID: PeerID) {
+        let peerID = peerID.toShort()
         let payloads = onEngine { () -> [BLEPendingTypedPayload] in
             let pending = pendingNoiseSessionQueues.takeTypedPayloads(for: peerID)
             // Handle route payloads before leaving the engine. A Stealth purge

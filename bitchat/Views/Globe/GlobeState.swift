@@ -618,9 +618,9 @@ final class GlobeFrameClock {
 
     deinit {
         #if os(iOS)
-        displayLink?.invalidate()
+        MainThreadDeinit.perform(with: displayLink) { $0.invalidate() }
         #else
-        timer?.invalidate()
+        MainThreadDeinit.invalidate(timer)
         #endif
     }
 }

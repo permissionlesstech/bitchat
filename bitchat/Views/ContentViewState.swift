@@ -240,7 +240,7 @@ enum AppRootTab: String, Hashable {
 
     static let storageKey = "app.lastSelectedTab"
 
-    static func persisted(in defaults: UserDefaults = .standard) -> AppRootTab {
+    static func persisted(in defaults: UserDefaults = TestEnvironment.appUserDefaults) -> AppRootTab {
         guard let raw = defaults.string(forKey: storageKey),
               let tab = AppRootTab(rawValue: raw) else {
             return .chats
@@ -248,7 +248,7 @@ enum AppRootTab: String, Hashable {
         return tab
     }
 
-    static func persist(_ tab: AppRootTab, in defaults: UserDefaults = .standard) {
+    static func persist(_ tab: AppRootTab, in defaults: UserDefaults = TestEnvironment.appUserDefaults) {
         defaults.set(tab.rawValue, forKey: storageKey)
     }
 }
