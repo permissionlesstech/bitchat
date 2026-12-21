@@ -110,45 +110,33 @@ final class FavoritesPersistenceService: ObservableObject {
     // MARK: - Key Validation Helpers
 
     /// Normalizes a Nostr public key (`npub1...` or 64-char hex) to a canonical
-    /// Bech32 `npub1...` string if it decodes to 32 bytes, or `nil` otherwise.
+    /// lowercase Bech32 `npub1...` string if it decodes to 32 bytes, or `nil` otherwise.
     nonisolated static func normalizeNostrNpub(_ raw: String?) -> String? {
-        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !trimmed.isEmpty else {
-            return nil
-        }
-        let lower = trimmed.lowercased()
-        if lower.hasPrefix("npub1") {
-            guard let (hrp, data) = try? Bech32.decode(lower),
-                  hrp == "npub",
-                  data.count == 32 else {
-                return nil
-            }
-            return lower
-        }
-        if lower.count == 64, let data = Data(hexString: lower), data.count == 32 {
-            return try? Bech32.encode(hrp: "npub", data: data)
-        }
-        return nil
+        guard let data = decodeNostrPubkey(raw) else { return nil }
+        return try? Bech32.encode(hrp: "npub", data: data)
     }
 
     /// Decodes a Nostr public key (`npub1...` or 64-char hex) into a 64-char
     /// lowercase hex string if valid (32 bytes), or `nil` otherwise.
     nonisolated static func nostrPubkeyHex(from raw: String?) -> String? {
+        decodeNostrPubkey(raw)?.hexEncodedString().lowercased()
+    }
+
+    private nonisolated static func decodeNostrPubkey(_ raw: String?) -> Data? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty else {
             return nil
         }
-        let lower = trimmed.lowercased()
-        if lower.hasPrefix("npub1") {
-            guard let (hrp, data) = try? Bech32.decode(lower),
+        if trimmed.hasPrefix("npub1") || trimmed.hasPrefix("NPUB1") {
+            guard let (hrp, data) = try? Bech32.decode(trimmed),
                   hrp == "npub",
                   data.count == 32 else {
                 return nil
             }
-            return data.hexEncodedString().lowercased()
+            return data
         }
-        if lower.count == 64, let data = Data(hexString: lower), data.count == 32 {
-            return lower
+        if trimmed.count == 64, let data = Data(hexString: trimmed), data.count == 32 {
+            return data
         }
         return nil
     }
@@ -168,7 +156,13 @@ final class FavoritesPersistenceService: ObservableObject {
     /// O(1) reverse lookup from a Nostr pubkey (either `npub1...` or 64-char hex)
     /// to the peer's Noise static public key.
     func noisePublicKey(forNostrPubkey nostrPubkey: String) -> Data? {
-        noiseKeyByNostrKey[nostrPubkey] ?? noiseKeyByNostrKey[nostrPubkey.lowercased()]
+        if let direct = noiseKeyByNostrKey[nostrPubkey] {
+            return direct
+        }
+        guard let hex = Self.nostrPubkeyHex(from: nostrPubkey) else {
+            return nil
+        }
+        return noiseKeyByNostrKey[hex]
     }
 
     /// O(1) lookup by SHA-256 Noise identity fingerprint, avoiding per-call
@@ -201,14 +195,10 @@ final class FavoritesPersistenceService: ObservableObject {
             if fp.count >= 16 {
                 byShortPeerID[PeerID(str: String(fp.prefix(16)))] = relationship
             }
-            guard let storedKey = relationship.peerNostrPublicKey, !storedKey.isEmpty else { continue }
-            index[storedKey] = noiseKey
-            index[storedKey.lowercased()] = noiseKey
-            if let hex = Self.nostrPubkeyHex(from: storedKey) {
-                index[hex] = noiseKey
-                if let npub = Self.normalizeNostrNpub(storedKey) {
-                    index[npub] = noiseKey
-                }
+            guard let data = Self.decodeNostrPubkey(relationship.peerNostrPublicKey) else { continue }
+            index[data.hexEncodedString().lowercased()] = noiseKey
+            if let npub = try? Bech32.encode(hrp: "npub", data: data) {
+                index[npub] = noiseKey
             }
         }
         noiseKeyByNostrKey = index
@@ -753,6 +743,7 @@ final class FavoritesPersistenceService: ObservableObject {
             loaded.reserveCapacity(relationships.count)
             var droppedInvalid = false
             var hadDuplicates = false
+            var hadNonCanonicalKey = false
 
             for relationship in relationships {
                 guard relationship.peerNoisePublicKey.count == Self.expectedNoiseKeyLength else {
@@ -761,6 +752,9 @@ final class FavoritesPersistenceService: ObservableObject {
                     continue
                 }
                 let normalizedKey = Self.normalizeNostrNpub(relationship.peerNostrPublicKey)
+                if normalizedKey != relationship.peerNostrPublicKey {
+                    hadNonCanonicalKey = true
+                }
                 let cleaned = FavoriteRelationship(
                     peerNoisePublicKey: relationship.peerNoisePublicKey,
                     peerNostrPublicKey: normalizedKey,
@@ -783,7 +777,7 @@ final class FavoritesPersistenceService: ObservableObject {
                 }
             }
 
-            return (loaded, droppedInvalid || hadDuplicates)
+            return (loaded, droppedInvalid || hadDuplicates || hadNonCanonicalKey)
         } catch {
             SecureLogger.error("Failed to load favorites: \(error)", category: .session)
             return nil

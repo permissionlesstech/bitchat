@@ -285,4 +285,96 @@ final class FavoritesPersistenceServiceTests: XCTestCase {
         XCTAssertTrue(service.isMutualFavorite(peerKey))
         XCTAssertEqual(service.getFavoriteStatus(for: peerKey)?.peerNostrPublicKey, npub)
     }
+
+    func test_nostrKeyHelpers_canonicalizeValidKeysAndRejectMixedCaseOrNonZeroPadding() throws {
+        let identity = try NostrIdentity.generate()
+        let canonical = identity.npub
+        let canonicalHex = identity.publicKeyHex.lowercased()
+        let malleated = try XCTUnwrap(Bech32Tests.malleatedNpub(canonical))
+        let mixedHex = String(canonicalHex.prefix(32)).uppercased() + canonicalHex.suffix(32)
+
+        for valid in [canonical, "  \(canonical.uppercased())  ", canonicalHex, mixedHex] {
+            XCTAssertEqual(FavoritesPersistenceService.normalizeNostrNpub(valid), canonical)
+            XCTAssertEqual(FavoritesPersistenceService.nostrPubkeyHex(from: valid), canonicalHex)
+        }
+
+        let invalidKeys = [
+            malleated,
+            "Npub" + canonical.dropFirst(4),
+            "NPUB" + canonical.dropFirst(4),
+            "npub1" + canonical.dropFirst(5).uppercased()
+        ]
+        for invalid in invalidKeys {
+            XCTAssertNil(FavoritesPersistenceService.normalizeNostrNpub(invalid))
+            XCTAssertNil(FavoritesPersistenceService.nostrPubkeyHex(from: invalid))
+        }
+    }
+
+    func test_noisePublicKey_acceptsAllUppercaseAndRejectsMixedCaseOrMalleatedNpubs() throws {
+        let service = FavoritesPersistenceService(keychain: MockKeychain())
+        let peerKey = Data((40..<72).map(UInt8.init))
+        let identity = try NostrIdentity.generate()
+        let malleated = try XCTUnwrap(Bech32Tests.malleatedNpub(identity.npub))
+
+        service.addFavorite(
+            peerNoisePublicKey: peerKey,
+            peerNostrPublicKey: "  \(identity.npub.uppercased())  ",
+            peerNickname: "Heidi"
+        )
+
+        XCTAssertEqual(service.getFavoriteStatus(for: peerKey)?.peerNostrPublicKey, identity.npub)
+        XCTAssertEqual(service.noisePublicKey(forNostrPubkey: identity.npub), peerKey)
+        XCTAssertEqual(service.noisePublicKey(forNostrPubkey: "  \(identity.npub.uppercased())  "), peerKey)
+        XCTAssertEqual(service.noisePublicKey(forNostrPubkey: identity.publicKeyHex.uppercased()), peerKey)
+        XCTAssertNil(service.noisePublicKey(forNostrPubkey: "Npub" + identity.npub.dropFirst(4)))
+        XCTAssertNil(service.noisePublicKey(forNostrPubkey: "NPUB" + identity.npub.dropFirst(4)))
+        XCTAssertNil(service.noisePublicKey(forNostrPubkey: malleated))
+
+        // Invalid incoming key must not overwrite the existing canonical npub.
+        service.addFavorite(peerNoisePublicKey: peerKey, peerNostrPublicKey: malleated, peerNickname: "Heidi")
+        XCTAssertEqual(service.getFavoriteStatus(for: peerKey)?.peerNostrPublicKey, identity.npub)
+    }
+
+    func test_loadFavorites_upgradesNonCanonicalKeysAndClearsInvalidPersistedKeys() throws {
+        let keychain = MockKeychain()
+        let now = Date(timeIntervalSince1970: 500)
+        let idUpper = try NostrIdentity.generate()
+        let idHex = try NostrIdentity.generate()
+        let idMalleated = try NostrIdentity.generate()
+        let idMixed = try NostrIdentity.generate()
+        let malleated = try XCTUnwrap(Bech32Tests.malleatedNpub(idMalleated.npub))
+        let mixed = "Npub" + idMixed.npub.dropFirst(4)
+        let entries: [(Data, String, String, String?)] = [
+            (Data((1..<33).map(UInt8.init)), "  \(idUpper.npub.uppercased())  ", "Upper", idUpper.npub),
+            (Data((33..<65).map(UInt8.init)), idHex.publicKeyHex.uppercased(), "Hex", idHex.npub),
+            (Data((65..<97).map(UInt8.init)), malleated, "Malleated", nil),
+            (Data((97..<129).map(UInt8.init)), mixed, "Mixed", nil)
+        ]
+        let records = entries.map { key, stored, name, _ in
+            FavoritesPersistenceService.FavoriteRelationship(
+                peerNoisePublicKey: key,
+                peerNostrPublicKey: stored,
+                peerNickname: name,
+                isFavorite: true,
+                theyFavoritedUs: false,
+                favoritedAt: now,
+                lastUpdated: now
+            )
+        }
+        keychain.save(key: storageKey, data: try JSONEncoder().encode(records), service: serviceKey, accessible: nil)
+
+        let service = FavoritesPersistenceService(keychain: keychain)
+        let persistedData = try XCTUnwrap(keychain.load(key: storageKey, service: serviceKey))
+        let persisted = try JSONDecoder().decode([FavoritesPersistenceService.FavoriteRelationship].self, from: persistedData)
+        let byKey = Dictionary(uniqueKeysWithValues: persisted.map { ($0.peerNoisePublicKey, $0.peerNostrPublicKey) })
+
+        for (key, _, _, expected) in entries {
+            XCTAssertEqual(service.getFavoriteStatus(for: key)?.peerNostrPublicKey, expected)
+            XCTAssertEqual(byKey[key] ?? nil, expected)
+        }
+        XCTAssertNil(service.noisePublicKey(forNostrPubkey: malleated))
+        XCTAssertNil(service.noisePublicKey(forNostrPubkey: idMalleated.npub))
+        XCTAssertNil(service.noisePublicKey(forNostrPubkey: mixed))
+        XCTAssertNil(service.noisePublicKey(forNostrPubkey: idMixed.npub))
+    }
 }
