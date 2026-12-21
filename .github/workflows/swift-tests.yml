@@ -202,7 +202,7 @@ jobs:
   ios-build:
     name: Build Release (${{ matrix.name }})
     runs-on: macos-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
 
     strategy:
       fail-fast: false
@@ -349,7 +349,7 @@ jobs:
   ios-tests:
     name: Run iOS simulator tests
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     steps:
       - name: Checkout code
