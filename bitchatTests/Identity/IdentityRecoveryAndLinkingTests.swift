@@ -15,6 +15,25 @@ import Testing
 
 struct IdentityRecoveryAndLinkingTests {
 
+    /// Dedicated serial `.utility`-QoS queue so Debug (`-Onone`) `scrypt`
+    /// derivations (`N = 16,384` / `32,768`, 2–5s each) never block Swift
+    /// Concurrency's 3-thread cooperative pool on CI runners and starve
+    /// parallel `async` tests.
+    private static let scryptOffloadQueue = DispatchQueue(
+        label: "chat.bitchat.tests.scrypt-offload",
+        qos: .utility
+    )
+
+    private static func runOffCooperativePool<T: Sendable>(
+        _ work: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            scryptOffloadQueue.async {
+                continuation.resume(with: Result(catching: work))
+            }
+        }
+    }
+
     private func makeTestPayload() throws -> IdentityBackupPayload {
         let noise = Curve25519.KeyAgreement.PrivateKey()
         let ed = Curve25519.Signing.PrivateKey()
@@ -443,16 +462,18 @@ struct IdentityRecoveryAndLinkingTests {
         }
     }
 
-    @Test func scryptMatchesOfficialRFC7914TestVectorsAndValidatesParameters() throws {
+    @Test func scryptMatchesOfficialRFC7914TestVectorsAndValidatesParameters() async throws {
         // RFC 7914 Section 12 Vector 1: P="", S="", N=16, r=1, p=1, dkLen=64
-        let v1 = try ScryptKDF.deriveKey(
-            password: [],
-            salt: [],
-            costN: 16,
-            blockSizeR: 1,
-            parallelizationP: 1,
-            derivedKeyLength: 64
-        )
+        let v1 = try await Self.runOffCooperativePool {
+            try ScryptKDF.deriveKey(
+                password: [],
+                salt: [],
+                costN: 16,
+                blockSizeR: 1,
+                parallelizationP: 1,
+                derivedKeyLength: 64
+            )
+        }
         #expect(
             Data(v1).hexEncodedString()
                 == "77d6576238657b203b19ca42c18a0497f16b4844e3074ae8dfdffa3fede21442"
@@ -460,14 +481,16 @@ struct IdentityRecoveryAndLinkingTests {
         )
 
         // RFC 7914 Section 12 Vector 2: P="password", S="NaCl", N=1024, r=8, p=16, dkLen=64
-        let v2 = try ScryptKDF.deriveKey(
-            password: Array("password".utf8),
-            salt: Array("NaCl".utf8),
-            costN: 1024,
-            blockSizeR: 8,
-            parallelizationP: 16,
-            derivedKeyLength: 64
-        )
+        let v2 = try await Self.runOffCooperativePool {
+            try ScryptKDF.deriveKey(
+                password: Array("password".utf8),
+                salt: Array("NaCl".utf8),
+                costN: 1024,
+                blockSizeR: 8,
+                parallelizationP: 16,
+                derivedKeyLength: 64
+            )
+        }
         #expect(
             Data(v2).hexEncodedString()
                 == "fdbabe1c9d3472007856e7190d01e9fe7c6ad7cbc8237830e77376634b373162"
@@ -475,14 +498,16 @@ struct IdentityRecoveryAndLinkingTests {
         )
 
         // RFC 7914 Section 12 Vector 3: P="pleaseletmein", S="SodiumChloride", N=16384, r=8, p=1, dkLen=64
-        let v3 = try ScryptKDF.deriveKey(
-            password: Array("pleaseletmein".utf8),
-            salt: Array("SodiumChloride".utf8),
-            costN: 16_384,
-            blockSizeR: 8,
-            parallelizationP: 1,
-            derivedKeyLength: 64
-        )
+        let v3 = try await Self.runOffCooperativePool {
+            try ScryptKDF.deriveKey(
+                password: Array("pleaseletmein".utf8),
+                salt: Array("SodiumChloride".utf8),
+                costN: 16_384,
+                blockSizeR: 8,
+                parallelizationP: 1,
+                derivedKeyLength: 64
+            )
+        }
         #expect(
             Data(v3).hexEncodedString()
                 == "7023bdcb3afd7348461c06cd81fd38ebfda8fbba904f8e3ea9b543f6545da1f2"
@@ -518,19 +543,24 @@ struct IdentityRecoveryAndLinkingTests {
         }
     }
 
-    @Test func backupV2ScryptDefaultRoundTripAADBindingAndParameterBounds() throws {
+    @Test func backupV2ScryptDefaultRoundTripAADBindingAndParameterBounds() async throws {
         let payload = try makeTestPayload()
-        // Exercise the real production scrypt default (N = 32,768, r = 8, p = 1 = 32 MiB).
-        let sealedDefault = try IdentityRecoveryKit.seal(
-            payload: payload,
-            passphrase: "correct-horse-battery-staple"
-        )
+        // Exercise the real production scrypt default (N = 32,768, r = 8, p = 1 = 32 MiB)
+        // off the Swift Concurrency cooperative pool so parallel async tests never starve.
+        let sealedDefault = try await Self.runOffCooperativePool {
+            try IdentityRecoveryKit.seal(
+                payload: payload,
+                passphrase: "correct-horse-battery-staple"
+            )
+        }
         #expect(sealedDefault.hasPrefix(IdentityRecoveryKit.wirePrefixV2))
 
-        let restoredDefault = try IdentityRecoveryKit.open(
-            encoded: sealedDefault,
-            passphrase: "correct-horse-battery-staple"
-        )
+        let restoredDefault = try await Self.runOffCooperativePool {
+            try IdentityRecoveryKit.open(
+                encoded: sealedDefault,
+                passphrase: "correct-horse-battery-staple"
+            )
+        }
         #expect(restoredDefault.noiseStaticPrivateKey == payload.noiseStaticPrivateKey)
         #expect(restoredDefault.ed25519SigningPrivateKey == payload.ed25519SigningPrivateKey)
         #expect(restoredDefault.nostrPrivateKey == payload.nostrPrivateKey)
