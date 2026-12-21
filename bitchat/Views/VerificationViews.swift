@@ -367,36 +367,169 @@ struct CameraScannerView: NSViewRepresentable {
 }
 #endif
 
-final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDelegate, @unchecked Sendable {
+@MainActor
+final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDelegate {
+    #if os(iOS)
+    private struct UncheckedCaptureDevice: @unchecked Sendable {
+        let device: AVCaptureDevice
+    }
+    #endif
+
+    private enum SessionConfigurationResult {
+        case failed
+        case alreadyConfigured
+        #if os(iOS)
+        case configured(AVCaptureDevice)
+        #else
+        case configured
+        #endif
+    }
+
+    /// Owns `AVCaptureSession` and all capture-session lifecycle flags
+    /// exclusively on `sessionQueue`, keeping capture state cleanly separated
+    /// from `@MainActor` UI state.
+    private final class SessionController: @unchecked Sendable {
+        let session = AVCaptureSession()
+        private let sessionQueue = DispatchQueue(label: "chat.bitchat.camera.session", qos: .userInitiated)
+        private var isRunning = false
+        private var permissionGranted = false
+        private var desiredActive = false
+        private var isDismissed = false
+        private var didConfigureSession = false
+
+        func handleAuthorization(granted: Bool, coordinator: CameraScannerCoordinator) {
+            sessionQueue.async { [weak coordinator] in
+                guard !self.isDismissed, let coordinator else { return }
+                self.permissionGranted = granted
+                guard granted else {
+                    Task { @MainActor [weak coordinator] in
+                        coordinator?.reportUnavailable()
+                    }
+                    return
+                }
+                switch self.configureSessionOnQueue(delegate: coordinator) {
+                case .failed:
+                    Task { @MainActor [weak coordinator] in
+                        coordinator?.reportUnavailable()
+                    }
+                    return
+                case .alreadyConfigured:
+                    self.syncRunningStateOnQueue()
+                #if os(iOS)
+                case .configured(let device):
+                    self.syncRunningStateOnQueue()
+                    let boxedDevice = UncheckedCaptureDevice(device: device)
+                    DispatchQueue.main.async { [weak coordinator] in
+                        MainActor.assumeIsolated {
+                            coordinator?.setupRotationCoordinator(for: boxedDevice.device)
+                        }
+                    }
+                #else
+                case .configured:
+                    self.syncRunningStateOnQueue()
+                #endif
+                }
+            }
+        }
+
+        func recordAuthorizationDenied() {
+            sessionQueue.async {
+                self.permissionGranted = false
+            }
+        }
+
+        func setActive(_ active: Bool) {
+            sessionQueue.async {
+                guard !self.isDismissed else { return }
+                self.desiredActive = active
+                self.syncRunningStateOnQueue()
+            }
+        }
+
+        func teardown() {
+            sessionQueue.async {
+                self.isDismissed = true
+                self.desiredActive = false
+                self.syncRunningStateOnQueue()
+                if self.session.isRunning {
+                    self.session.stopRunning()
+                }
+            }
+        }
+
+        private func configureSessionOnQueue(
+            delegate: AVCaptureMetadataOutputObjectsDelegate
+        ) -> SessionConfigurationResult {
+            dispatchPrecondition(condition: .onQueue(sessionQueue))
+            guard !didConfigureSession else { return .alreadyConfigured }
+            session.beginConfiguration()
+            session.sessionPreset = .high
+            guard let device = AVCaptureDevice.default(for: .video),
+                  let input = try? AVCaptureDeviceInput(device: device),
+                  session.canAddInput(input) else {
+                session.commitConfiguration()
+                return .failed
+            }
+            session.addInput(input)
+            let output = AVCaptureMetadataOutput()
+            guard session.canAddOutput(output) else {
+                session.commitConfiguration()
+                return .failed
+            }
+            session.addOutput(output)
+            output.setMetadataObjectsDelegate(delegate, queue: DispatchQueue.main)
+            if output.availableMetadataObjectTypes.contains(.qr) {
+                output.metadataObjectTypes = [.qr]
+            }
+            session.commitConfiguration()
+            didConfigureSession = true
+            #if os(iOS)
+            return .configured(device)
+            #else
+            return .configured
+            #endif
+        }
+
+        private func syncRunningStateOnQueue() {
+            dispatchPrecondition(condition: .onQueue(sessionQueue))
+            let shouldRun = !isDismissed && desiredActive && permissionGranted && didConfigureSession
+            if shouldRun && !isRunning {
+                isRunning = true
+                if !session.isRunning {
+                    session.startRunning()
+                }
+            } else if !shouldRun && isRunning {
+                isRunning = false
+                if session.isRunning {
+                    session.stopRunning()
+                }
+            }
+        }
+    }
+
     private var onCode: ((String) -> Void)?
     private var onUnavailable: (() -> Void)?
-    private let session = AVCaptureSession()
-    private let sessionQueue = DispatchQueue(label: "chat.bitchat.camera.session", qos: .userInitiated)
-    private var isRunning = false
-    private var permissionGranted = false
-    private var desiredActive = false
-    private var isDismissed = false
-    private var didConfigureSession = false
+    private let sessionController = SessionController()
     #if os(iOS)
     private weak var previewLayer: AVCaptureVideoPreviewLayer?
-    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
-    private var rotationObservation: NSKeyValueObservation?
+    private nonisolated(unsafe) var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    private nonisolated(unsafe) var rotationObservation: NSKeyValueObservation?
     #endif
 
     deinit {
         #if os(iOS)
-        rotationObservation?.invalidate()
+        let observation = rotationObservation
+        let coordinator = rotationCoordinator
         rotationObservation = nil
         rotationCoordinator = nil
-        #endif
-        let captureSession = session
-        if captureSession.isRunning {
-            sessionQueue.async {
-                if captureSession.isRunning {
-                    captureSession.stopRunning()
-                }
+        if observation != nil || coordinator != nil {
+            MainThreadDeinit.perform(with: (observation, coordinator)) { pair in
+                pair.0?.invalidate()
+                _ = pair.1
             }
         }
+        #endif
+        sessionController.teardown()
     }
 
     func setup(
@@ -409,77 +542,24 @@ final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDe
         #if os(iOS)
         self.previewLayer = previewLayer
         #endif
-        previewLayer.session = session
+        previewLayer.session = sessionController.session
 
         // Check authorization before creating AVCaptureDeviceInput so tests and
         // cold launches do not trigger a TCC prompt just by constructing input.
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
-            sessionQueue.async { [weak self] in
-                guard let self, !self.isDismissed else { return }
-                self.permissionGranted = true
-                if !self.configureSessionOnQueue() {
-                    self.reportUnavailable()
-                    return
-                }
-                self.syncRunningStateOnQueue()
-            }
+            sessionController.handleAuthorization(granted: true, coordinator: self)
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-                guard let self else { return }
-                self.sessionQueue.async { [weak self] in
-                    guard let self, !self.isDismissed else { return }
-                    self.permissionGranted = granted
-                    if granted {
-                        if !self.configureSessionOnQueue() {
-                            self.reportUnavailable()
-                            return
-                        }
-                        self.syncRunningStateOnQueue()
-                    } else {
-                        self.reportUnavailable()
-                    }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.sessionController.handleAuthorization(granted: granted, coordinator: self)
                 }
             }
         default:
-            sessionQueue.async { [weak self] in
-                self?.permissionGranted = false
-            }
+            sessionController.recordAuthorizationDenied()
             reportUnavailable()
         }
-    }
-
-    @discardableResult
-    private func configureSessionOnQueue() -> Bool {
-        guard !didConfigureSession else { return true }
-        session.beginConfiguration()
-        session.sessionPreset = .high
-        guard let device = AVCaptureDevice.default(for: .video),
-              let input = try? AVCaptureDeviceInput(device: device),
-              session.canAddInput(input) else {
-            session.commitConfiguration()
-            return false
-        }
-        session.addInput(input)
-        let output = AVCaptureMetadataOutput()
-        guard session.canAddOutput(output) else {
-            session.commitConfiguration()
-            return false
-        }
-        session.addOutput(output)
-        output.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
-        if output.availableMetadataObjectTypes.contains(.qr) {
-            output.metadataObjectTypes = [.qr]
-        }
-        session.commitConfiguration()
-        didConfigureSession = true
-        #if os(iOS)
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.setupRotationCoordinator(for: device)
-        }
-        #endif
-        return true
     }
 
     #if os(iOS)
@@ -495,7 +575,9 @@ final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDe
         ) { [weak self] _, change in
             guard let angle = change.newValue else { return }
             DispatchQueue.main.async { [weak self] in
-                self?.applyPreviewRotation(angle)
+                MainActor.assumeIsolated {
+                    self?.applyPreviewRotation(angle)
+                }
             }
         }
     }
@@ -520,56 +602,50 @@ final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDe
 
     private func reportUnavailable() {
         DispatchQueue.main.async { [weak self] in
-            self?.onUnavailable?()
+            MainActor.assumeIsolated {
+                self?.onUnavailable?()
+            }
         }
     }
 
     func setActive(_ active: Bool) {
-        sessionQueue.async { [weak self] in
-            guard let self, !self.isDismissed else { return }
-            self.desiredActive = active
-            self.syncRunningStateOnQueue()
-        }
+        sessionController.setActive(active)
     }
 
     func teardown() {
+        onCode = nil
+        onUnavailable = nil
         #if os(iOS)
         stopRotationUpdates()
         previewLayer = nil
         #endif
-        sessionQueue.async { [weak self] in
-            guard let self else { return }
-            self.isDismissed = true
-            self.desiredActive = false
-            self.syncRunningStateOnQueue()
-        }
+        sessionController.teardown()
     }
 
-    private func syncRunningStateOnQueue() {
-        let shouldRun = !isDismissed && desiredActive && permissionGranted && didConfigureSession
-        if shouldRun && !isRunning {
-            isRunning = true
-            if !session.isRunning {
-                session.startRunning()
-            }
-        } else if !shouldRun && isRunning {
-            isRunning = false
-            if session.isRunning {
-                session.stopRunning()
-            }
-        }
-    }
-
-    func metadataOutput(
+    nonisolated func metadataOutput(
         _ output: AVCaptureMetadataOutput,
         didOutput metadataObjects: [AVMetadataObject],
         from connection: AVCaptureConnection
     ) {
-        for obj in metadataObjects {
+        let codes = metadataObjects.compactMap { obj -> String? in
             guard let m = obj as? AVMetadataMachineReadableCodeObject,
-                  m.type == .qr,
-                  let str = m.stringValue else { continue }
-            onCode?(str)
+                  m.type == .qr else { return nil }
+            return m.stringValue
+        }
+        guard !codes.isEmpty else { return }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                for code in codes {
+                    self.onCode?(code)
+                }
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                for code in codes {
+                    self.onCode?(code)
+                }
+            }
         }
     }
 }
@@ -708,11 +784,16 @@ struct VerificationSheetView: View {
             }
 
             // Band 1: Speed-of-light UWB "Point to Verify" when a peer is
-            // selected, unverified, and UWB hardware is active.
-            if let peerID = verificationModel.selectedPeerID,
-               !verificationModel.isVerified(peerID: peerID),
-               uwbService.shouldAdvertiseCapability {
-                uwbProximityVerificationCard(for: peerID)
+            // selected, unverified, and UWB hardware is active — or when an
+            // inbound UWB proximity session is already active while the sheet
+            // was opened from #mesh or Chats (`selectedPeerID == nil`).
+            if let uwbPeerID = Self.resolvedUWBVerificationPeerID(
+                selectedPeerID: verificationModel.selectedPeerID,
+                verificationState: uwbService.verificationState,
+                isHardwareActive: uwbService.shouldAdvertiseCapability,
+                isPeerVerified: { verificationModel.isVerified(peerID: $0) }
+            ) {
+                uwbProximityVerificationCard(for: uwbPeerID)
             }
 
             // Optional: Remove verification for selected peer (if verified)
@@ -869,7 +950,7 @@ struct VerificationSheetView: View {
                         .bitchatFont(size: 11)
                         .foregroundColor(palette.secondary)
                     Text(verbatim: sasCode)
-                        .font(.system(size: 26, weight: .bold, design: .monospaced))
+                        .font(.bitchatSystem(size: 26, weight: .bold, design: .monospaced))
                         .foregroundColor(palette.primary)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 4)
@@ -921,5 +1002,31 @@ struct VerificationSheetView: View {
         .frame(maxWidth: .infinity)
         .background(boxColor)
         .cornerRadius(8)
+        .onAppear {
+            uwbService.setProximityVerifySheetPeer(peerID)
+        }
+        .onDisappear {
+            uwbService.clearProximityVerifySheetPeer(peerID)
+        }
+    }
+
+    static func resolvedUWBVerificationPeerID(
+        selectedPeerID: PeerID?,
+        verificationState: UWBProximityVerificationState,
+        isHardwareActive: Bool,
+        isPeerVerified: (PeerID) -> Bool
+    ) -> PeerID? {
+        guard isHardwareActive else { return nil }
+        if let selectedPeerID {
+            return isPeerVerified(selectedPeerID) ? nil : selectedPeerID
+        }
+        switch verificationState {
+        case .awaitingToken(let activePeer),
+             .ranging(let activePeer, _, _, _),
+             .readyToConfirm(let activePeer, _, _, _):
+            return isPeerVerified(activePeer) ? nil : activePeer
+        case .idle, .failed:
+            return nil
+        }
     }
 }
