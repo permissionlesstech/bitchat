@@ -114,6 +114,12 @@ final class MessageRouter {
         get { favorites.isRecipientBlocked }
         set { favorites.isRecipientBlocked = newValue }
     }
+    /// Reports whether a favorite notification still waits for a Nostr relay,
+    /// so the network can stay up after the last contact is removed.
+    var onPendingNostrFavoriteChange: ((Bool) -> Void)? {
+        get { favorites.onPendingNostrChange }
+        set { favorites.onPendingNostrChange = newValue }
+    }
     /// Returns `true` when Nostr DM delivery and retries are currently allowed
     /// by app/privacy activation and panic-recovery state.
     var isNostrDeliveryAllowed: (@MainActor () -> Bool)? {
@@ -154,6 +160,10 @@ final class MessageRouter {
         self.outboxStore = outboxStore
         self.connectedTransportFailoverDelaySeconds = max(0, connectedTransportFailoverDelaySeconds)
         self.outbox = PrivateMessageOutbox(outboxStore?.load() ?? [:])
+        favorites.onPublishFailed = { [weak self] in
+            guard let self, self.nostrTransport?.hasConnectedDMRelay == true else { return }
+            self.scheduleNostrRetryIfNeeded()
+        }
         outboxStore?.setRecoveryHandler { [weak self] recovered in
             self?.mergeRecoveredOutbox(recovered)
         }
@@ -676,7 +686,7 @@ final class MessageRouter {
         guard isNostrDeliveryAllowed?() ?? true,
               let nostr = nostrTransport,
               nostr.hasConnectedDMRelay else { return }
-        if onRelayReconnect { favorites.flush() }
+        favorites.flush()
         let currentDate = now()
         var outboxChanged = false
         for (peerID, queue) in outbox.snapshot {

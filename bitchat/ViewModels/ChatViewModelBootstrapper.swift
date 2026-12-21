@@ -233,6 +233,10 @@ private extension ChatViewModelBootstrapper {
             guard let viewModel else { return }
             _ = viewModel.conversations.setDeliveryStatus(.sent, forMessageID: messageID)
         }
+        viewModel.messageRouter.onPendingNostrFavoriteChange = { [weak viewModel] pending in
+            guard viewModel?.networkActivationAllowed == true, !TestEnvironment.isRunningTests else { return }
+            NetworkActivationService.shared.setHasPendingFavoriteNotification(pending)
+        }
         // Offline → online DM handoff: flush retained outbox messages, retry
         // bridge courier drops, flush queued hybrid group Nostr deliveries,
         // flush queued GeoDMs, ensure the gift-wrap inbox subscription is
