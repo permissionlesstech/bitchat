@@ -1355,10 +1355,17 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
                 if self.changeAffectsActivePublicConversation(change) {
                     self.visibleMessagesCache = nil
                 }
+                // Removed text must not stay readable in the shared render
+                // cache. Dropping every entry is enough: visible rows format
+                // again on their next draw.
                 switch change {
                 case .cleared(.direct(let handle)), .removed(.direct(let handle)):
+                    MessageRenderCache.shared.reset()
                     self.privateConversationCoordinator.discardPendingGeohashDMs(for: handle.routingPeerID)
+                case .cleared, .removed:
+                    MessageRenderCache.shared.reset()
                 case .messageRemoved(.direct, let messageID):
+                    MessageRenderCache.shared.reset()
                     self.privateConversationCoordinator.discardPendingGeohashDM(messageID: messageID)
                 default:
                     break

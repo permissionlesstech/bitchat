@@ -123,7 +123,7 @@ extension ChatViewModel {
         locationPresenceStore.reset()
         publicRateLimiter.reset()
         messageFormatter.resetForPanic()
-        MessageRenderCache.shared.resetForPanic()
+        MessageRenderCache.shared.reset()
         lastGeoNotificationAt.removeAll(keepingCapacity: false)
         clearGeoDeliveryAcksForPanic()
         if !TestEnvironment.isRunningTests {
