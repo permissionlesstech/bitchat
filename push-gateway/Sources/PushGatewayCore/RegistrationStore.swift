@@ -2711,7 +2711,14 @@ public final class RegistrationStore: @unchecked Sendable {
         Self.sweepStaleTempFiles(near: legacyJSONURL)
         let current = clock()
         let fm = FileManager.default
-        var dbExists = fm.fileExists(atPath: dbURL.path)
+        var dbExists: Bool
+        do {
+            dbExists = try SQLiteRegistrationBacking.databaseExists(at: dbURL)
+        } catch {
+            Self.logError("failed looking for the SQLite store: \(error)")
+            loadFailure = "\(error)"
+            return
+        }
         let legacyJSONExists = fm.fileExists(atPath: legacyJSONURL.path)
         let legacyWALExists = fm.fileExists(atPath: legacyWALURL.path)
 
@@ -2950,6 +2957,8 @@ public final class RegistrationStore: @unchecked Sendable {
                 needsFullSync = true
                 pendingLegacyCleanup = true
                 pendingMutations.removeAll(keepingCapacity: true)
+                lastPersistError = "\(error)"
+                persistLocked(unmatchedOnly: true)
             }
         }
     }
@@ -3165,6 +3174,11 @@ public final class RegistrationStore: @unchecked Sendable {
             databaseURL: dbURL,
             initialHMACKeyData: lock.withLock { seenEventHMACKeyData }
         )
+        // Memory does not hold the rows of a database that was not there at startup, so a
+        // full write would delete them.
+        guard opened.createdSchema else {
+            throw SQLiteBackingError.appearedAfterStartup
+        }
         sqliteBacking = opened
         return opened
     }

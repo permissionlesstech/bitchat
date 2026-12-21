@@ -133,6 +133,7 @@ internal enum SQLiteBackingError: Error, CustomStringConvertible {
     case bindFailed(code: Int32, column: Int32)
     case stepFailed(code: Int32, sql: String, message: String)
     case newerSchema(version: Int32)
+    case appearedAfterStartup
 
     /// `true` when SQLite found that the file is not a usable database. A retry cannot
     /// succeed then. `openFailed` is left out because its code can be an `errno`.
@@ -141,7 +142,7 @@ internal enum SQLiteBackingError: Error, CustomStringConvertible {
         case .execFailed(let code, _, _), .prepareFailed(let code, _, _), .stepFailed(let code, _, _):
             let primaryCode = code & 0xFF
             return primaryCode == SQLITE_CORRUPT || primaryCode == SQLITE_NOTADB
-        case .directoryFailed, .openFailed, .bindFailed, .newerSchema:
+        case .directoryFailed, .openFailed, .bindFailed, .newerSchema, .appearedAfterStartup:
             return false
         }
     }
@@ -162,6 +163,8 @@ internal enum SQLiteBackingError: Error, CustomStringConvertible {
             return "stepFailed(code=\(code), sql=\(sql), \(msg))"
         case .newerSchema(let version):
             return "newerSchema(version=\(version))"
+        case .appearedAfterStartup:
+            return "a database appeared after startup; restart to load it"
         }
     }
 }
@@ -178,6 +181,8 @@ internal final class SQLiteRegistrationBacking: @unchecked Sendable {
     internal let databaseURL: URL
     private var db: OpaquePointer?
     internal private(set) var hmacKeyData: Data
+    /// `false` when the database already existed with its tables.
+    internal private(set) var createdSchema = false
     internal private(set) var hmacKey: SymmetricKey
 
     internal static func databaseURL(for persistenceURL: URL) -> URL {
@@ -259,6 +264,20 @@ internal final class SQLiteRegistrationBacking: @unchecked Sendable {
         if let db {
             sqlite3_close_v2(db)
         }
+    }
+
+    /// Throws when the answer is unknown, for example without permission to search the folder.
+    /// `FileManager.fileExists` returns `false` then, and the gateway would start empty.
+    internal static func databaseExists(at databaseURL: URL) throws -> Bool {
+        var info = stat()
+        if stat(databaseURL.path, &info) == 0 {
+            return true
+        }
+        let code = errno
+        guard code == ENOENT || code == ENOTDIR else {
+            throw SQLiteBackingError.openFailed(code: code, message: String(cString: strerror(code)))
+        }
+        return false
     }
 
     /// Deletes the database and its `-wal` and `-shm` files. Close the connection first.
@@ -365,6 +384,7 @@ internal final class SQLiteRegistrationBacking: @unchecked Sendable {
                     );
                     PRAGMA user_version = \(Self.schemaVersion);
                 """)
+                createdSchema = true
             }
 
             if let existing = try readMetaBlob(key: Self.metaSeenEventHMACKey), existing.count == 32 {
