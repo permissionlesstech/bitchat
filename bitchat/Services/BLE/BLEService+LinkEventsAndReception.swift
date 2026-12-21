@@ -203,7 +203,11 @@ extension BLEService {
     }
 
     func refreshLocalTopology() {
-        meshTopology.updateNeighbors(for: myPeerIDData, neighbors: peerRegistry.connectedRoutingData)
+        meshTopology.updateNeighbors(
+            for: myPeerIDData,
+            neighbors: peerRegistry.connectedRoutingData,
+            isLocal: true
+        )
     }
 
     func computeRoute(to peerID: PeerID) -> [Data]? {
@@ -457,6 +461,7 @@ extension BLEService {
         }
         logBluetoothStatus("became-active")
         scheduleBluetoothStatusSample(after: 5.0, context: "active-5s")
+        retryPendingIdentityReloadIfNeeded()
         // No Local Name; nothing to refresh for advertising policy
     }
 
@@ -495,6 +500,10 @@ extension BLEService {
         logBluetoothStatus("entered-background")
         scheduleBluetoothStatusSample(after: 15.0, context: "background-15s")
         // No Local Name; nothing to refresh for advertising policy
+    }
+    #elseif os(macOS)
+    @objc func appDidBecomeActive() {
+        retryPendingIdentityReloadIfNeeded()
     }
     #endif
     
@@ -590,6 +599,7 @@ extension BLEService {
     }
     
     func initiateNoiseHandshake(with peerID: PeerID) {
+        let peerID = peerID.toShort()
         let service = noiseService
         do {
             guard let initiation = try service.initiateHandshakeIfNeeded(
@@ -616,6 +626,7 @@ extension BLEService {
     }
 
     func broadcastNoiseHandshake(_ handshakeData: Data, to peerID: PeerID) {
+        let peerID = peerID.toShort()
         let packet = BitchatPacket(
             type: MessageType.noiseHandshake.rawValue,
             senderID: myPeerIDData,
@@ -633,6 +644,7 @@ extension BLEService {
     /// one-shot claim prevents a crossed inbound message from making a stale
     /// message 1 leave after this peer has already become responder.
     func initiateNoiseReconnectHandshake(with peerID: PeerID) {
+        let peerID = peerID.toShort()
         let service = noiseService
         do {
             let initiation = try service.initiateReconnectHandshake(
@@ -935,7 +947,8 @@ extension BLEService {
         from peerID: PeerID,
         precomputedMessageID: String? = nil,
         boundPeerID: PeerID? = nil,
-        ingressLink: BLEIngressLinkID? = nil
+        ingressLink: BLEIngressLinkID? = nil,
+        isReassembledFromFragments: Bool = false
     ) {
         let isNoisePacket = packet.type == MessageType.noiseHandshake.rawValue
             || packet.type == MessageType.noiseEncrypted.rawValue
@@ -966,7 +979,8 @@ extension BLEService {
                     from: peerID,
                     precomputedMessageID: precomputedMessageID,
                     boundPeerID: boundPeerID,
-                    ingressLink: inheritedIngressLink
+                    ingressLink: inheritedIngressLink,
+                    isReassembledFromFragments: isReassembledFromFragments
                 )
             }
             return
@@ -989,7 +1003,8 @@ extension BLEService {
                     from: peerID,
                     precomputedMessageID: precomputedMessageID,
                     boundPeerID: boundPeerID,
-                    ingressLink: inheritedIngressLink
+                    ingressLink: inheritedIngressLink,
+                    isReassembledFromFragments: isReassembledFromFragments
                 )
             }
         } else {
@@ -998,7 +1013,8 @@ extension BLEService {
                 from: peerID,
                 precomputedMessageID: precomputedMessageID,
                 boundPeerID: boundPeerID,
-                ingressLink: inheritedIngressLink
+                ingressLink: inheritedIngressLink,
+                isReassembledFromFragments: isReassembledFromFragments
             )
         }
     }
@@ -1008,7 +1024,8 @@ extension BLEService {
         from peerID: PeerID,
         precomputedMessageID: String? = nil,
         boundPeerID: PeerID? = nil,
-        ingressLink: BLEIngressLinkID? = nil
+        ingressLink: BLEIngressLinkID? = nil,
+        isReassembledFromFragments: Bool = false
     ) {
         let context = BLEReceivePipeline.context(
             for: packet,
@@ -1046,15 +1063,6 @@ extension BLEService {
         recentTrafficTracker.recordPacket(at: Date())
         sourceRouteFailures.noteInboundActivity(from: senderID)
 
-        // Per-peer protocol version: originated source routes only use hops
-        // observed speaking v2 (a v1-only node cannot decode v2 frames).
-        if packet.version >= 2 {
-            meshTopology.recordObservedVersion(packet.version, for: packet.senderID)
-            if peerID != senderID {
-                meshTopology.recordObservedVersion(packet.version, for: routingData(for: peerID))
-            }
-        }
-
         #if os(iOS)
         // The maintenance timer is suspended with the app, so a packet arriving
         // while backgrounded means the radio woke us — use the wake window to
@@ -1064,11 +1072,13 @@ extension BLEService {
         }
         #endif
 
+        var senderVersionAuthenticated = false
 
         // Process by type
         switch context.messageType {
         case .announce:
             guard handleAnnounce(packet, from: senderID) else { return }
+            senderVersionAuthenticated = true
 
         case .announceV2:
             // Parsed and ignored on purpose. The wire format and derivations are
@@ -1076,20 +1086,32 @@ extension BLEService {
             // consuming presence from it needs the replacement identity binding
             // and the peer-list policy for unverified presence, both of which are
             // still open questions in docs/PEER-ID-ROTATION.md. Accepting it now
-            // would add unauthenticated entries to the peer list.
-            break
+            // would add unauthenticated entries to the peer list, and falling
+            // through would blindly relay unvalidated payloads across the mesh.
+            return
 
         case .message:
             guard handleMessage(packet, from: senderID) else { return }
+            senderVersionAuthenticated = true
             
         case .requestSync:
-            handleRequestSync(packet, from: senderID)
+            senderVersionAuthenticated = handleRequestSync(packet, from: senderID)
             
         case .noiseHandshake:
-            handleNoiseHandshake(packet, from: senderID)
+            // Noise does not authenticate the outer packet.version header, so
+            // only trust v2 on a direct, unfragmented Noise-authenticated link.
+            if handleNoiseHandshake(packet, from: senderID),
+               !isReassembledFromFragments,
+               peerID == senderID {
+                senderVersionAuthenticated = isNoiseAuthenticatedIngressLink(resolvedIngressLink, for: senderID)
+            }
             
         case .noiseEncrypted:
-            handleNoiseEncrypted(packet, from: senderID)
+            if handleNoiseEncrypted(packet, from: senderID),
+               !isReassembledFromFragments,
+               peerID == senderID {
+                senderVersionAuthenticated = isNoiseAuthenticatedIngressLink(resolvedIngressLink, for: senderID)
+            }
             
         case .fragment:
             guard handleFragment(packet, from: senderID, boundPeerID: boundPeerID) else { return }
@@ -1099,6 +1121,7 @@ extension BLEService {
             // to downstream (possibly older, ungated) nodes; skip the relay
             // step below, like invalid board posts and voice frames.
             guard handleFileTransfer(packet, from: senderID) else { return }
+            senderVersionAuthenticated = true
 
         case .courierEnvelope:
             handleCourierEnvelope(packet, from: peerID)
@@ -1108,6 +1131,7 @@ extension BLEService {
 
         case .prekeyBundle:
             guard handlePrekeyBundle(packet, from: senderID) else { return }
+            senderVersionAuthenticated = true
 
         case .boardPost:
             // Invalid or deleted posts must not spread; skip the relay step.
@@ -1120,6 +1144,7 @@ extension BLEService {
             // Rejected frames (unsigned/stale/spoofed) must not spread; skip
             // the relay step below, like invalid board posts.
             guard handleVoiceFrame(packet, from: senderID) else { return }
+            senderVersionAuthenticated = true
 
         case .ping:
             // Rate limiting must key on the physical ingress link (`BLEIngressLinkID`),
@@ -1142,12 +1167,36 @@ extension BLEService {
             SecureLogger.warning("⚠️ Dropping unknown message type: \(packet.type)", category: .ble)
             return
         }
+
+        // Per-peer protocol version: originated source routes only use hops
+        // observed speaking v2 (a v1-only node cannot decode v2 frames).
+        // Record only after sender/link authentication so unauthenticated or
+        // spoofed packets cannot promote a v1-only peer to v2.
+        if packet.version >= 2 {
+            if senderVersionAuthenticated {
+                meshTopology.recordObservedVersion(packet.version, for: packet.senderID)
+            }
+            if !isReassembledFromFragments,
+               peerID != senderID,
+               isNoiseAuthenticatedIngressLink(resolvedIngressLink, for: peerID) {
+                meshTopology.recordObservedVersion(packet.version, for: routingData(for: peerID))
+            }
+        }
         
         if forwardAlongRouteIfNeeded(packet) {
             return
         }
         
         scheduleRelayIfNeeded(packet, senderID: senderID, messageID: messageID)
+    }
+
+    private func isNoiseAuthenticatedIngressLink(
+        _ link: BLEIngressLinkID?,
+        for peerID: PeerID
+    ) -> Bool {
+        guard let link else { return false }
+        return linkAuth.isAuthenticated(link, for: peerID)
+            && linkBindings.boundPeer(for: link) == peerID
     }
 
     func dropDuplicatePacketIfNeeded(
@@ -1200,13 +1249,7 @@ extension BLEService {
             return
         }
 
-        if !isAnnounce {
-            SecureLogger.debug(
-                "🔁 Relay scheduled pkt=\(Self.packetLogKey(messageID)) type=\(Self.packetTypeLabel(packet.type)) src=\(senderID.id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) ttl=\(packet.ttl)->\(decision.newTTL) delay=\(decision.delayMs)ms deg=\(degree)",
-                category: .ble
-            )
-        }
-
+        let priority = BLEReceivePipeline.relayPriority(for: packet)
         let work = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
             _ = self.onEngine {
@@ -1217,7 +1260,23 @@ extension BLEService {
             self.broadcastPacket(relayPacket, precomputedMessageID: messageID)
         }
 
-        scheduledRelays.schedule(work, messageID: messageID)
+        guard scheduledRelays.schedule(work, messageID: messageID, priority: priority) else {
+            if !isAnnounce {
+                SecureLogger.debug(
+                    "🔁 Relay shed (queue full) pkt=\(Self.packetLogKey(messageID)) type=\(Self.packetTypeLabel(packet.type)) src=\(senderID.id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID))",
+                    category: .ble
+                )
+            }
+            return
+        }
+
+        if !isAnnounce {
+            SecureLogger.debug(
+                "🔁 Relay scheduled pkt=\(Self.packetLogKey(messageID)) type=\(Self.packetTypeLabel(packet.type)) src=\(senderID.id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) ttl=\(packet.ttl)->\(decision.newTTL) delay=\(decision.delayMs)ms deg=\(degree)",
+                category: .ble
+            )
+        }
+
         engineScheduler.schedule(after: Double(decision.delayMs) / 1_000, execute: work)
     }
 
@@ -1255,14 +1314,34 @@ extension BLEService {
     // MARK: Helper Functions
     
     func sendPendingNoisePayloadsAfterHandshake(for peerID: PeerID) {
+        let peerID = peerID.toShort()
         let payloads = onEngine { () -> [BLEPendingTypedPayload] in
-            pendingNoiseSessionQueues.takeTypedPayloads(for: peerID)
+            let pending = pendingNoiseSessionQueues.takeTypedPayloads(for: peerID)
+            // Handle route payloads before leaving the engine. A Stealth purge
+            // cannot then miss a binding held in an in-flight drain's local list.
+            return pending.filter { item in
+                guard item.payload.first == NoisePayloadType.nostrRouteExchange.rawValue else { return true }
+                guard canSendTypedNoisePayload(item.payload) else { return false }
+                do {
+                    let packet = try makeEncryptedNoisePacket(item.payload, to: peerID)
+                    guard canSendTypedNoisePayload(item.payload) else { return false }
+                    broadcastPacket(packet)
+                } catch {
+                    SecureLogger.error("Failed to send queued Nostr route exchange: \(error)")
+                }
+                return false
+            }
         }
         guard !payloads.isEmpty else { return }
         SecureLogger.debug("📤 Sending \(payloads.count) pending noise payloads to \(peerID.id.prefix(8))… after handshake", category: .ble)
         for pending in payloads {
             let isPrivateMedia = NoisePayloadType.isPrivateFile(rawValue: pending.payload.first)
+            let isTriBandControl = NoisePayloadType.isTriBandControl(rawValue: pending.payload.first)
             let privateMediaTransferId = isPrivateMedia ? pending.transferId : nil
+
+            if isTriBandControl, isMeshPeerBlocked(peerID) {
+                continue
+            }
 
             if isPrivateMedia {
                 switch privateMediaSendPolicy(to: peerID) {

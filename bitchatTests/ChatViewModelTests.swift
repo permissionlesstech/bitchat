@@ -61,15 +61,16 @@ private func makeTestableViewModel(
 struct ChatViewModelInitializationTests {
 
     @Test @MainActor
-    func initialization_deletesRetiredMeshSightingsData() throws {
-        let suiteName = "chat.bitchat.tests.retiredSightings.\(UUID().uuidString)"
+    func initialization_deletesRetiredUserDefaults() throws {
+        let suiteName = "chat.bitchat.tests.retiredDefaults.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let retiredKeys = [
             "meshSightings.dayKey",
             "meshSightings.salt",
             "meshSightings.hashes",
-            "meshSightings.lastSeenAt"
+            "meshSightings.lastSeenAt",
+            "locationNotes.enabled"
         ]
         retiredKeys.forEach { defaults.set(Data([1, 2, 3]), forKey: $0) }
         let keychain = MockKeychain()
@@ -764,7 +765,8 @@ struct ChatViewModelFormattingTests {
         #expect(String(fullText.characters).hasPrefix("<@Alice#a1b2> hello"))
         let senderColor = viewModel.colorForPeer(id: PeerID(str: "00000000000000b3"), isDark: true)
         #expect(
-            message.getCachedFormattedText(
+            MessageRenderCache.shared.formattedText(
+                for: message,
                 isDark: true,
                 isSelf: false,
                 variant: ChatMessageFormatter.headerCacheNamespace + "|\(senderColor.hashValue)"
@@ -3048,13 +3050,14 @@ struct ChatViewModelPanicTests {
     }
 
     @Test @MainActor
-    func panicClearAllData_clearsLegacyMeshSightingsKeys() async {
+    func panicClearAllData_clearsRetiredUserDefaults() async {
         await SharedStateTestGate.shared.withExclusiveAccess {
             let legacyKeys = [
                 "meshSightings.dayKey",
                 "meshSightings.salt",
                 "meshSightings.hashes",
-                "meshSightings.lastSeenAt"
+                "meshSightings.lastSeenAt",
+                "locationNotes.enabled"
             ]
             defer {
                 legacyKeys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
@@ -3065,6 +3068,7 @@ struct ChatViewModelPanicTests {
             UserDefaults.standard.set(Data([1, 2, 3]), forKey: "meshSightings.salt")
             UserDefaults.standard.set(["abc"], forKey: "meshSightings.hashes")
             UserDefaults.standard.set(1_700_000_000.0, forKey: "meshSightings.lastSeenAt")
+            UserDefaults.standard.set(false, forKey: "locationNotes.enabled")
 
             viewModel.panicClearAllData()
 
