@@ -5639,6 +5639,123 @@ struct PushGatewayTests {
         }
         #expect(recoveryReqs.count <= 2)
         watcher.stop()
+
+        // 4. Incremental refresh on an adaptive relay rebuilds with its coalesced chunk size
+        // without dropping coverage of unchanged logical slots, while a healthy sibling relay
+        // keeps per-slot incremental refresh.
+        let incStore = RegistrationStore(now: { baseNow })
+        let pk1 = String(format: "%064x", 1)
+        let pk2 = String(format: "%064x", 2)
+        let pk3 = String(format: "%064x", 3)
+        let pk4 = String(format: "%064x", 4)
+        for (idx, pk) in [pk1, pk2, pk3, pk4].enumerated() {
+            incStore.register(
+                pubkeyHex: pk,
+                device: Self.hashDevice(String(format: "%064x", idx + 200), updatedAt: baseNow),
+                now: baseNow
+            )
+        }
+        let adaptiveFrames = LockedList<String>()
+        let healthyFrames = LockedList<String>()
+        let incWatcher = RelayWatcher(
+            relayURLs: [],
+            store: incStore,
+            apns: apns,
+            maxPubkeysPerSubscription: 2,
+            incrementalChunkRefresh: true,
+            subscriptionRefreshDebounceSeconds: 0,
+            closedRecoveryDelaySeconds: 0.03,
+            now: { baseNow }
+        )
+        let adaptiveKey = "wss://adaptive-inc.example"
+        let healthyKey = "wss://healthy-inc.example"
+        let adaptiveInitialSubs = incWatcher.attachSimulatedRelayAll(key: adaptiveKey) { adaptiveFrames.append($0) }
+        let healthyInitialSubs = incWatcher.attachSimulatedRelayAll(key: healthyKey) { healthyFrames.append($0) }
+        // Seed `lastSubscribedPubkeys` and `logicalChunkSlots` (2 slots of 2 keys each: [pk1, pk2] and [pk3, pk4]).
+        incWatcher.refreshSubscriptions()
+        for frame in adaptiveFrames.snapshot where frame.hasPrefix(#"["REQ""#) {
+            if let data = frame.data(using: .utf8),
+               let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+               let subID = arr.count > 1 ? arr[1] as? String : nil {
+                if !adaptiveInitialSubs.contains(subID) {
+                    incWatcher.handleRelayMessage(#"["EOSE","\#(subID)"]"#, fromRelay: adaptiveKey)
+                }
+            }
+        }
+        for frame in healthyFrames.snapshot where frame.hasPrefix(#"["REQ""#) {
+            if let data = frame.data(using: .utf8),
+               let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+               let subID = arr.count > 1 ? arr[1] as? String : nil {
+                if !healthyInitialSubs.contains(subID) {
+                    incWatcher.handleRelayMessage(#"["EOSE","\#(subID)"]"#, fromRelay: healthyKey)
+                }
+            }
+        }
+
+        // Trigger subscription-limit CLOSED on adaptiveKey so its adaptive chunk size doubles from 2 -> 4 (single coalesced slot).
+        let latestAdaptiveReqSub = adaptiveFrames.snapshot.reversed().compactMap { frame -> String? in
+            guard frame.hasPrefix(#"["REQ""#),
+                  let data = frame.data(using: .utf8),
+                  let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+                  arr.count > 1 else { return nil }
+            return arr[1] as? String
+        }.first
+        let closedTargetSub = try #require(latestAdaptiveReqSub)
+        let beforeAdaptiveRecovery = adaptiveFrames.snapshot.count
+        incWatcher.handleRelayMessage(#"["CLOSED","\#(closedTargetSub)","error: too many subscriptions"]"#, fromRelay: adaptiveKey)
+        try await waitUntil(timeout: 2.0) {
+            adaptiveFrames.snapshot.dropFirst(beforeAdaptiveRecovery).contains(where: { $0.hasPrefix(#"["REQ""#) })
+        }
+        let coalescedReqs = adaptiveFrames.snapshot.dropFirst(beforeAdaptiveRecovery).filter { $0.hasPrefix(#"["REQ""#) }
+        #expect(coalescedReqs.count == 1)
+        if let coalescedReq = coalescedReqs.first,
+           let data = coalescedReq.data(using: .utf8),
+           let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+           arr.count > 1,
+           let coalescedSub = arr[1] as? String {
+            incWatcher.handleRelayMessage(#"["EOSE","\#(coalescedSub)"]"#, fromRelay: adaptiveKey)
+        }
+
+        // Remove pk1 from logical slot 0 while pk3 and pk4 remain in unchanged logical slot 1.
+        let beforeMutationAdaptive = adaptiveFrames.snapshot.count
+        let beforeMutationHealthy = healthyFrames.snapshot.count
+        _ = incStore.unregister(
+            pubkeyHex: pk1,
+            token: Self.hashDevice(String(format: "%064x", 200), updatedAt: baseNow).token,
+            now: baseNow.addingTimeInterval(1)
+        )
+        incWatcher.refreshSubscriptionsIfNeeded()
+        // closing the prior coalesced sub before sending the new REQ.
+        let adaptiveMutationFrames = Array(adaptiveFrames.snapshot.dropFirst(beforeMutationAdaptive))
+        let adaptiveMutationReqs = adaptiveMutationFrames.filter { $0.hasPrefix(#"["REQ""#) }
+        let adaptiveFirstClose = adaptiveMutationFrames.firstIndex(where: { $0.hasPrefix(#"["CLOSE""#) })
+        let adaptiveFirstReq = adaptiveMutationFrames.firstIndex(where: { $0.hasPrefix(#"["REQ""#) })
+        #expect(adaptiveMutationReqs.count == 1)
+        #expect(adaptiveFirstClose != nil && adaptiveFirstReq != nil && adaptiveFirstClose! < adaptiveFirstReq!)
+        var coveredOnAdaptive = Set<String>()
+        for req in adaptiveMutationReqs {
+            if let data = req.data(using: .utf8),
+               let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+               arr.count > 2,
+               let filter = arr[2] as? [String: Any],
+               let pTags = filter["#p"] as? [String] {
+                coveredOnAdaptive.formUnion(pTags)
+            }
+        }
+        #expect(coveredOnAdaptive == Set([pk2, pk3, pk4]))
+
+        // Healthy sibling relay still receives only the single dirty logical slot ([pk2]).
+        let healthyMutationReqs = healthyFrames.snapshot.dropFirst(beforeMutationHealthy).filter { $0.hasPrefix(#"["REQ""#) }
+        #expect(healthyMutationReqs.count == 1)
+        if let healthyReq = healthyMutationReqs.first,
+           let data = healthyReq.data(using: .utf8),
+           let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+           arr.count > 2,
+           let filter = arr[2] as? [String: Any],
+           let pTags = filter["#p"] as? [String] {
+            #expect(pTags == [pk2])
+        }
+        incWatcher.stop()
     }
 }
 
