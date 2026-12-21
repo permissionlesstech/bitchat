@@ -57,6 +57,8 @@ final class PeerListModel {
     @ObservationIgnored private var refreshScheduled = false
     @ObservationIgnored private var dirtySections: RefreshSections = []
     @ObservationIgnored private var lastVisibleDisplayNameRevision: UInt64 = 0
+    @ObservationIgnored private var lastObservedTeleportedGeoRevision: UInt64 = 0
+    @ObservationIgnored private var lastObservedGeoNicknamesRevision: UInt64 = 0
     @ObservationIgnored private var cachedGroupInviteCandidates: (revision: UInt64, candidates: [GroupInviteCandidate])?
     @ObservationIgnored private var inboxSearchCacheVersion: UInt64 = 0
     @ObservationIgnored private var cachedInboxSearch: (version: UInt64, query: String, rows: [InboxChatRow])?
@@ -79,6 +81,8 @@ final class PeerListModel {
         self.favoritesProvider = favoritesProvider
         self.allPeers = chatViewModel.allPeers
         self.lastVisibleDisplayNameRevision = chatViewModel.participantTracker.visibleDisplayNameRevision
+        self.lastObservedTeleportedGeoRevision = self.locationPresenceStore.teleportedGeoRevision
+        self.lastObservedGeoNicknamesRevision = self.locationPresenceStore.geoNicknamesRevision
 
         bind()
         refresh(sections: .all)
@@ -417,40 +421,26 @@ final class PeerListModel {
             }
             .store(in: &cancellables)
 
-        locationPresenceStore.$teleportedGeoRevision
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.setNeedsRefresh(.geohash)
-            }
-            .store(in: &cancellables)
-
-        locationPresenceStore.$geoNicknamesRevision
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.setNeedsRefresh([.geohash, .recent, .inbox])
-            }
-            .store(in: &cancellables)
-
-        conversations.$unreadConversations
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.setNeedsRefresh([.mesh, .groups, .recent, .inbox])
-            }
-            .store(in: &cancellables)
+        observeLocationPresenceStore()
 
         // Direct-conversation changes reorder or create recent-chat and inbox
-        // rows. Filtered to `.direct` so public-timeline traffic never
-        // triggers a rebuild, `.statusChanged` is ignored (delivery ticks don't
-        // affect inbox/recent rows), and scoped to `.recent`/`.inbox` so mesh
-        // and geohash rosters aren't rebuilt on every DM.
+        // rows; unread/removal/migration changes also update unread badges on
+        // mesh and group rows. Filtered to `.direct` so public-timeline traffic
+        // never triggers a rebuild, `.statusChanged` is ignored (delivery ticks
+        // don't affect inbox/recent rows), and regular message events stay
+        // scoped to `.recent`/`.inbox` so mesh/geohash rosters aren't rebuilt.
         conversations.changes
             .receive(on: DispatchQueue.main)
             .sink { [weak self] change in
                 if case .statusChanged = change { return }
                 guard case .direct = Self.changedConversationID(change) else { return }
                 self?.inboxSearchCacheVersion &+= 1
-                self?.setNeedsRefresh([.recent, .inbox])
+                switch change {
+                case .unreadChanged, .removed, .migrated:
+                    self?.setNeedsRefresh([.mesh, .groups, .recent, .inbox])
+                default:
+                    self?.setNeedsRefresh([.recent, .inbox])
+                }
             }
             .store(in: &cancellables)
 
@@ -486,19 +476,7 @@ final class PeerListModel {
             }
             .store(in: &cancellables)
 
-        peerIdentityStore.$encryptionStatuses
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.setNeedsRefresh(.mesh)
-            }
-            .store(in: &cancellables)
-
-        peerIdentityStore.$verifiedFingerprints
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.setNeedsRefresh(.mesh)
-            }
-            .store(in: &cancellables)
+        observePeerIdentityStore()
 
         NotificationCenter.default.publisher(for: Notification.Name("peerStatusUpdated"))
             .receive(on: DispatchQueue.main)
@@ -577,6 +555,55 @@ final class PeerListModel {
                 self?.setNeedsRefresh([.mesh, .recent, .inbox])
             }
             .store(in: &cancellables)
+    }
+
+    private func observeLocationPresenceStore() {
+        withObservationTracking {
+            _ = locationPresenceStore.teleportedGeoRevision
+            _ = locationPresenceStore.geoNicknamesRevision
+        } onChange: { [weak self] in
+            guard self != nil else { return }
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.handleLocationPresenceChange()
+                }
+            }
+        }
+    }
+
+    private func handleLocationPresenceChange() {
+        let teleportedRevision = locationPresenceStore.teleportedGeoRevision
+        let nicknamesRevision = locationPresenceStore.geoNicknamesRevision
+        var sections: RefreshSections = []
+        if teleportedRevision != lastObservedTeleportedGeoRevision {
+            lastObservedTeleportedGeoRevision = teleportedRevision
+            sections.insert(.geohash)
+        }
+        if nicknamesRevision != lastObservedGeoNicknamesRevision {
+            lastObservedGeoNicknamesRevision = nicknamesRevision
+            sections.formUnion([.geohash, .recent, .inbox])
+        }
+        observeLocationPresenceStore()
+        if !sections.isEmpty {
+            setNeedsRefresh(sections)
+        }
+    }
+
+    private func observePeerIdentityStore() {
+        withObservationTracking {
+            _ = peerIdentityStore.encryptionStatuses
+            _ = peerIdentityStore.verifiedFingerprintsRevision
+        } onChange: { [weak self] in
+            guard self != nil else { return }
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.observePeerIdentityStore()
+                    self.setNeedsRefresh(.mesh)
+                }
+            }
+        }
     }
 
     /// Rebuilds the rows now. The geohash roster republishes only when
