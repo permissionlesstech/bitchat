@@ -181,6 +181,46 @@ struct ObservableStoresAndViewDITests {
         #expect(store.verifiedFingerprintsRevision == 1)
     }
 
+    // MARK: - Encryption status of a contact with two peer IDs
+
+    @Test(
+        "Both ID forms of a peer share one cached encryption status",
+        arguments: [false, true], [false, true]
+    )
+    func cachedEncryptionStatusIsSharedByBothIDForms(writesFullID: Bool, clearsFullID: Bool) {
+        let store = PeerIdentityStore()
+        let fullID = PeerID(hexData: Data(repeating: 0x42, count: 32))
+        let shortID = fullID.toShort()
+        let otherPeerID = PeerID(hexData: Data(repeating: 0x43, count: 32))
+        store.setCachedEncryptionStatus(.noiseVerified, for: otherPeerID)
+
+        store.setCachedEncryptionStatus(.noiseSecured, for: writesFullID ? fullID : shortID)
+        #expect(store.cachedEncryptionStatus(for: fullID) == .noiseSecured)
+        #expect(store.cachedEncryptionStatus(for: shortID) == .noiseSecured)
+
+        store.invalidateEncryptionCache(for: clearsFullID ? fullID : shortID)
+        #expect(store.cachedEncryptionStatus(for: fullID) == nil)
+        #expect(store.cachedEncryptionStatus(for: shortID) == nil)
+        #expect(store.cachedEncryptionStatus(for: otherPeerID) == .noiseVerified)
+    }
+
+    /// The row of an offline contact uses the 64-hex ID, but the transport
+    /// reports a cleared session under the 16-hex ID.
+    @Test("An offline contact loses the encrypted label when its session is cleared")
+    func clearedSessionResetsOfflineContactStatus() {
+        let transport = MockTransport()
+        let viewModel = makeViewModel(transport: transport)
+        let offlineRowID = PeerID(hexData: Data(repeating: 0x42, count: 32))
+        let wireID = offlineRowID.toShort()
+        transport.peerNoiseStates = [offlineRowID: .established, wireID: .established]
+        #expect(viewModel.getEncryptionStatus(for: offlineRowID) == .noiseSecured)
+
+        transport.peerNoiseStates = [:]
+        viewModel.didReceiveTransportEvent(.noiseSessionCleared(wireID))
+
+        #expect(viewModel.getEncryptionStatus(for: offlineRowID) == .noHandshake)
+    }
+
     // MARK: - LocationPresenceStore @Observable Tracking
 
     @Test("LocationPresenceStore isolates nickname, teleport, and geohash observation tracking")
