@@ -103,9 +103,9 @@ struct WalkieTalkieSheetView: View {
     @Environment(PrivateConversationModel.self) private var privateConversationModel
     @Environment(PeerListModel.self) private var peerListModel
     var voiceRecordingVM: VoiceRecordingViewModel
-    private let pttPreferences = PTTPreferences.shared
+    private let pttPreferences: PTTPreferences
     #if os(iOS)
-    @ObservedObject private var systemPTT = SystemPTTChannelManager.shared
+    private let systemPTT: SystemPTTChannelManager
     #endif
     @Environment(\.dismiss) private var dismiss
     @Environment(\.contentFlexLayout) private var flexLayout
@@ -422,6 +422,23 @@ struct WalkieTalkieSheetView: View {
     /// (hides modal close chrome and defers alerts to the root container).
     var isEmbedded: Bool = false
 
+    @MainActor
+    init(
+        voiceRecordingVM: VoiceRecordingViewModel,
+        allowsChannelSwitching: Bool = true,
+        isEmbedded: Bool = false,
+        services: AppViewServices? = nil
+    ) {
+        let resolvedServices = services ?? .live
+        self.voiceRecordingVM = voiceRecordingVM
+        self.allowsChannelSwitching = allowsChannelSwitching
+        self.isEmbedded = isEmbedded
+        self.pttPreferences = resolvedServices.pttPreferences
+        #if os(iOS)
+        self.systemPTT = resolvedServices.systemPTTChannelManager
+        #endif
+    }
+
     /// Modal sheet minimum frame on macOS; embedded split-layout panes must
     /// yield to the split column width/height instead of overflowing.
     static func macOSModalMinimumSize(isEmbedded: Bool) -> CGSize? {
@@ -447,6 +464,7 @@ struct WalkieTalkieSheetView: View {
     static func toggleSystemPTT(
         info: SystemPTTChannelInfo,
         systemPTT: SystemPTTChannelManager,
+        pttPreferences: PTTPreferences? = nil,
         defaults: UserDefaults = .standard
     ) {
         guard systemPTT.status != .connecting else { return }
@@ -462,7 +480,9 @@ struct WalkieTalkieSheetView: View {
         systemPTT.joinChannel(info) {
             guard PTTSettings.liveVoiceRevision(in: defaults) == expectedRevision,
                   !PTTSettings.liveVoiceEnabled(in: defaults) else { return }
-            if defaults === UserDefaults.standard {
+            if let pttPreferences {
+                pttPreferences.setLiveVoiceEnabled(true)
+            } else if defaults === UserDefaults.standard {
                 PTTPreferences.shared.setLiveVoiceEnabled(true)
             } else {
                 PTTSettings.setLiveVoiceEnabled(true, in: defaults)
@@ -802,14 +822,14 @@ struct WalkieTalkieSheetView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "radio")
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.bitchatSystem(size: 14, weight: .semibold))
                             .foregroundColor(isLiveReady ? palette.accent : palette.secondary)
                         Text(currentChannelName)
                             .bitchatFont(size: 16, weight: .bold)
                             .foregroundColor(palette.primary)
                             .lineLimit(1)
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.bitchatSystem(size: 11, weight: .semibold))
                             .foregroundColor(palette.secondary)
                     }
                     .padding(.horizontal, 12)
@@ -832,7 +852,7 @@ struct WalkieTalkieSheetView: View {
             } else {
                 HStack(spacing: 6) {
                     Image(systemName: "radio")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.bitchatSystem(size: 14, weight: .semibold))
                         .foregroundColor(isLiveReady ? palette.accent : palette.secondary)
                     Text(currentChannelName)
                         .bitchatFont(size: 16, weight: .bold)
@@ -928,7 +948,7 @@ struct WalkieTalkieSheetView: View {
 
             HStack(spacing: 6) {
                 Image(systemName: status.icon)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.bitchatSystem(size: 11, weight: .semibold))
                     .foregroundColor(status.color)
                 Text(verbatim: status.text)
                     .bitchatFont(size: 11, weight: .medium)
@@ -979,7 +999,7 @@ struct WalkieTalkieSheetView: View {
                                 Text(policy.shortLabel)
                                     .bitchatFont(size: 10, weight: .semibold)
                                 Image(systemName: "chevron.down")
-                                    .font(.system(size: 8, weight: .semibold))
+                                    .font(.bitchatSystem(size: 8, weight: .semibold))
                             }
                             .foregroundColor(policy == .never ? palette.secondary : palette.accent)
                             .padding(.horizontal, 8)
@@ -1121,7 +1141,7 @@ struct WalkieTalkieSheetView: View {
 
                 VStack(spacing: 8) {
                     Image(systemName: padCenterIcon)
-                        .font(.system(size: 40, weight: .semibold))
+                        .font(.bitchatSystem(size: 40, weight: .semibold))
                         .foregroundColor(padForegroundColor)
 
                     if isPadActive {
@@ -1322,7 +1342,7 @@ struct WalkieTalkieSheetView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: pttPreferences.isAutoListenMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.bitchatSystem(size: 13, weight: .semibold))
                         Text(
                             pttPreferences.isAutoListenMuted
                             ? String(localized: "walkie.control.speaker_muted", defaultValue: "Speaker muted", comment: "Walkie-talkie control pill when incoming live audio is muted")
@@ -1353,7 +1373,7 @@ struct WalkieTalkieSheetView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: pttPreferences.toneCuesEnabled ? "bell.badge.fill" : "bell.slash")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.bitchatSystem(size: 13, weight: .semibold))
                         Text(
                             pttPreferences.toneCuesEnabled
                             ? String(localized: "walkie.control.chirp_on", defaultValue: "Cue tones on", comment: "Walkie-talkie control pill when mic-key cue tones are enabled")
@@ -1395,13 +1415,14 @@ struct WalkieTalkieSheetView: View {
                         displayName: currentChannelName,
                         target: currentTarget
                     ),
-                    systemPTT: systemPTT
+                    systemPTT: systemPTT,
+                    pttPreferences: pttPreferences
                 )
                 WalkieFeedback.detent()
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: systemPTT.isActive ? "lock.open.display" : "iphone.radiowaves.left.and.right")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.bitchatSystem(size: 13, weight: .semibold))
                     Text(
                         systemPTT.isActive
                         ? String(localized: "walkie.system_ptt.active", defaultValue: "Pinned to Lock Screen · Tap to Unpin", comment: "Button when iOS PushToTalk channel is active on Lock Screen and Dynamic Island")

@@ -1,6 +1,14 @@
 import Foundation
 
 enum NostrRelayURL {
+    static func isOnionURL(_ rawValue: String) -> Bool {
+        guard let host = URLComponents(string: rawValue)?.encodedHost?.lowercased() else {
+            return false
+        }
+        let normalizedHost = host.hasSuffix(".") ? String(host.dropLast()) : host
+        return normalizedHost.hasSuffix(".onion") && normalizedHost.count > 6
+    }
+
     static func normalized(_ rawValue: String, defaultScheme: String? = nil) -> String? {
         var value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty, value.count <= 1024 else { return nil }
@@ -18,11 +26,12 @@ enum NostrRelayURL {
               components.user == nil,
               components.password == nil,
               components.query == nil,
-              !NostrProtocol.isDisallowedRemoteHost(rawHost) else {
+              !NostrProtocol.isDisallowedRemoteHost(rawHost, allowOnion: true) else {
             return nil
         }
 
-        let isOnion = rawHost.hasSuffix(".onion")
+        let normalizedHost = rawHost.hasSuffix(".") ? String(rawHost.dropLast()) : rawHost
+        let isOnion = normalizedHost.hasSuffix(".onion") && normalizedHost.count > 6
         switch rawScheme {
         case "wss", "https":
             components.scheme = "wss"
