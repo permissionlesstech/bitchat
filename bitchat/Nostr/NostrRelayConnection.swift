@@ -82,11 +82,12 @@ final class URLSessionWebSocketTaskAdapter: NostrRelayConnectionProtocol, @unche
     }
 }
 
-private struct URLSessionAdapter: NostrRelaySessionProtocol {
-    let base: URLSession
+private struct TorURLSessionAdapter: NostrRelaySessionProtocol {
+    let torURLSession: TorURLSession
+    let context: TorURLSession.IsolationContext
 
     func webSocketTask(with url: URL) -> NostrRelayConnectionProtocol {
-        let task = base.webSocketTask(with: url)
+        let task = torURLSession.webSocketTask(for: context, with: url)
         // Byte bound per inbound frame; without it the per-relay buffer cap
         // (nostrInboundPerRelayBufferCap) bounds FRAMES but not BYTES, and a
         // hostile relay could pile up cap × 1 MiB (URLSession default) per
@@ -168,8 +169,8 @@ extension NostrRelayManagerDependencies {
             userTorEnabled: { NetworkActivationService.shared.userTorEnabled },
             hasMutualFavorites: { !FavoritesPersistenceService.shared.mutualFavorites.isEmpty },
             hasLocationPermission: { LocationChannelManager.shared.permissionState == .authorized },
-            mutualFavoritesPublisher: FavoritesPersistenceService.shared.$mutualFavorites.eraseToAnyPublisher(),
-            locationPermissionPublisher: LocationChannelManager.shared.$permissionState.eraseToAnyPublisher(),
+            mutualFavoritesPublisher: ObservationToken.publisher { FavoritesPersistenceService.shared.mutualFavorites },
+            locationPermissionPublisher: ObservationToken.publisher { LocationChannelManager.shared.permissionState },
             torEnforced: { TorManager.shared.torEnforced },
             torIsReady: { TorManager.shared.isReady },
             torIsForeground: { TorManager.shared.isForeground() },
@@ -179,7 +180,7 @@ extension NostrRelayManagerDependencies {
                     completion(ready)
                 }
             },
-            makeSession: { URLSessionAdapter(base: TorURLSession.shared.session(for: .nostrDM)) },
+            makeSession: { TorURLSessionAdapter(torURLSession: .shared, context: .nostrDM) },
             scheduleAfter: { delay, action in
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
             },
@@ -189,9 +190,9 @@ extension NostrRelayManagerDependencies {
                 if case .location = LocationChannelManager.shared.selectedChannel { return true }
                 return false
             },
-            selectedChannelPublisher: LocationChannelManager.shared.$selectedChannel.eraseToAnyPublisher(),
+            selectedChannelPublisher: ObservationToken.publisher { LocationChannelManager.shared.selectedChannel },
             hasNostrGroups: { NetworkActivationService.shared.hasNostrGroups },
-            hasNostrGroupsPublisher: NetworkActivationService.shared.$hasNostrGroups.eraseToAnyPublisher(),
+            hasNostrGroupsPublisher: ObservationToken.publisher { NetworkActivationService.shared.hasNostrGroups },
             hasFollowedAuthors: {
                 !NostrFollowsStore.shared.allFollowedPubkeys.isEmpty
                     || NostrProfileStore.shared.isPublicHandleEnabled
@@ -217,7 +218,7 @@ extension NostrRelayManagerDependencies {
                     }
             ).eraseToAnyPublisher(),
             makeSessionForContext: { context in
-                URLSessionAdapter(base: TorURLSession.shared.session(for: context))
+                TorURLSessionAdapter(torURLSession: .shared, context: context)
             },
             evictSessionForContext: { context in
                 TorURLSession.shared.evictSession(for: context)

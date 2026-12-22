@@ -19,7 +19,7 @@ struct MeshEmptyStateView: View {
 
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @Environment(PeerListModel.self) private var peerListModel
-    @ObservedObject private var activityTracker = GeohashChatActivityTracker.shared
+    private let activityTracker = GeohashChatActivityTracker.shared
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.appTheme) private var theme
@@ -111,11 +111,7 @@ private extension MeshEmptyStateView {
     }
 
     func previewText(for message: GeohashChatPreview) -> String {
-        let maxLen = TransportConfig.uiGeoNotifySnippetMaxLen
-        var content = message.content
-        if content.count > maxLen {
-            content = String(content.prefix(maxLen)) + "…"
-        }
+        let content = Self.formattedPreviewSnippet(for: message.content)
         let ago = Self.relativeTimeFormatter.localizedString(for: message.timestamp, relativeTo: Date())
         return "<\(message.senderName)> \(content) · \(ago)"
     }
@@ -136,5 +132,16 @@ private extension MeshEmptyStateView {
             .bitchatFont(size: 13)
             .foregroundColor(color)
             .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+extension MeshEmptyStateView {
+    static func formattedPreviewSnippet(for content: String) -> String {
+        let maxLen = TransportConfig.uiGeoNotifySnippetMaxLen
+        let formatted = MessageInteractionCodec.formattedPreview(for: content)
+        if formatted.count <= maxLen {
+            return formatted
+        }
+        return String(formatted.prefix(maxLen)) + "…"
     }
 }

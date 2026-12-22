@@ -41,12 +41,16 @@ enum VerificationScanOutcome: Equatable {
 @MainActor
 final class VerificationModel {
     private(set) var currentNickname: String
-    private(set) var selectedPeerID: PeerID?
+    var selectedPeerID: PeerID? {
+        privateConversationModel.selectedPeerID
+    }
     private(set) var trustRevision: UInt64 = 0
 
     @ObservationIgnored private let chatViewModel: ChatViewModel
+    @ObservationIgnored private let privateConversationModel: PrivateConversationModel
     @ObservationIgnored private let peerIdentityStore: PeerIdentityStore
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private var observations = Set<ObservationToken>()
 
     init(
         chatViewModel: ChatViewModel,
@@ -54,11 +58,11 @@ final class VerificationModel {
         peerIdentityStore: PeerIdentityStore? = nil
     ) {
         self.chatViewModel = chatViewModel
+        self.privateConversationModel = privateConversationModel
         self.peerIdentityStore = peerIdentityStore ?? chatViewModel.peerIdentityStore
         self.currentNickname = chatViewModel.nickname
-        self.selectedPeerID = privateConversationModel.selectedPeerID
 
-        bind(privateConversationModel: privateConversationModel)
+        bind()
     }
 
     func myQRString() -> String {
@@ -128,12 +132,15 @@ final class VerificationModel {
 
     func isVerified(peerID: PeerID) -> Bool {
         _ = trustRevision
+        _ = peerIdentityStore.verifiedFingerprintsRevision
         guard let fingerprint = chatViewModel.getFingerprint(for: peerID) else { return false }
         return peerIdentityStore.isVerified(fingerprint)
     }
 
     func fingerprintPresentation(for peerID: PeerID) -> FingerprintPresentationState {
         _ = trustRevision
+        _ = peerIdentityStore.encryptionStatuses
+        _ = peerIdentityStore.verifiedFingerprintsRevision
         let statusPeerID = chatViewModel.getShortIDForNoiseKey(peerID)
         let encryptionStatus = chatViewModel.getEncryptionStatus(for: statusPeerID)
         let theirFingerprint = chatViewModel.getFingerprint(for: statusPeerID)
@@ -171,49 +178,27 @@ final class VerificationModel {
         )
     }
 
-    private func bind(privateConversationModel: PrivateConversationModel) {
-        chatViewModel.nicknamePublisher
-            .removeDuplicates(by: { $0.utf8.elementsEqual($1.utf8) })
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] value in
-                guard let self, !self.currentNickname.utf8.elementsEqual(value.utf8) else { return }
-                self.currentNickname = value
-            }
-            .store(in: &cancellables)
+    private func bind() {
+        ObservationToken.observe { [weak self] in
+            guard let self else { return }
+            _ = self.chatViewModel.nickname
+            _ = self.chatViewModel.nicknameRevision
+        } onChange: { [weak self] in
+            guard let self else { return }
+            let value = self.chatViewModel.nickname
+            guard !self.currentNickname.utf8.elementsEqual(value.utf8) else { return }
+            self.currentNickname = value
+        }
+        .store(in: &observations)
 
-        privateConversationModel.selectedPeerIDPublisher
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] peerID in
-                guard let self, self.selectedPeerID != peerID else { return }
-                self.selectedPeerID = peerID
-            }
-            .store(in: &cancellables)
-
-        peerIdentityStore.$encryptionStatuses
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.trustRevision &+= 1
-            }
-            .store(in: &cancellables)
-
-        peerIdentityStore.$verifiedFingerprints
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.trustRevision &+= 1
-            }
-            .store(in: &cancellables)
-
-        chatViewModel.$allPeers
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.trustRevision &+= 1
-            }
-            .store(in: &cancellables)
+        ObservationToken.observe { [weak self] in
+            guard let self else { return }
+            _ = self.chatViewModel.allPeers
+            _ = self.chatViewModel.allPeersRevision
+        } onChange: { [weak self] in
+            self?.trustRevision &+= 1
+        }
+        .store(in: &observations)
 
         // Vouch state changes (ChatVouchCoordinator.notifyPeerTrustChanged)
         // are signalled via this notification rather than a published

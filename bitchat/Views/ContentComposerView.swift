@@ -62,7 +62,7 @@ struct ContentComposerView: View {
     @Environment(ComposerAutocompleteModel.self) private var autocompleteModel
     @Environment(PrivateConversationModel.self) private var privateConversationModel
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
-    @ObservedObject private var bridgeService = BridgeService.shared
+    private let bridgeService = BridgeService.shared
     private let pttPreferences = PTTPreferences.shared
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
@@ -178,6 +178,7 @@ struct ContentComposerView: View {
                 .onChange(of: draftModel.messageText) { _, newValue in
                     draftModel.scheduleAutocompleteUpdate(for: newValue, in: autocompleteModel)
                 }
+                .accessibilityIdentifier("bitchat.composer.input")
 
                 HStack(alignment: .center, spacing: 4) {
                     if showsNearbyOnlyToggle {
@@ -203,7 +204,14 @@ struct ContentComposerView: View {
 }
 
 extension ContentComposerView {
-    static func shouldDisableAutocorrection(for text: String, at insertionPoint: String.Index? = nil) -> Bool {
+    static func shouldDisableAutocorrection(
+        for text: String,
+        at insertionPoint: String.Index? = nil,
+        isPrivacyAutocorrectionDisabled: Bool = false
+    ) -> Bool {
+        if isPrivacyAutocorrectionDisabled {
+            return true
+        }
         if text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") {
             return true
         }
@@ -243,17 +251,24 @@ extension ContentComposerView {
     }
 }
 
-@available(iOS 18.0, macOS 15.0, *)
 private struct ComposerTextField: View {
     @Bindable var draftModel: ComposerDraftModel
     let prompt: Text
     var focus: FocusState<Bool>.Binding
+    let isPrivacyAutocorrectionDisabled: Bool
 
     var body: some View {
         let text = draftModel.messageText
         TextField("", text: $draftModel.messageText, selection: $draftModel.textSelection, prompt: prompt)
             .focused(focus)
-            .autocorrectionDisabled(ContentComposerView.shouldDisableAutocorrection(for: text, at: insertionPoint(in: text)))
+            .accessibilityIdentifier("bitchat.composer.input")
+            .privacyAutocorrectionDisabled(
+                ContentComposerView.shouldDisableAutocorrection(
+                    for: text,
+                    at: insertionPoint(in: text),
+                    isPrivacyAutocorrectionDisabled: isPrivacyAutocorrectionDisabled
+                )
+            )
     }
 
     private func insertionPoint(in text: String) -> String.Index? {
@@ -265,17 +280,20 @@ private struct ComposerTextField: View {
 }
 
 private extension ContentComposerView {
+    var isRAMOnlyConversation: Bool {
+        guard let peerID = privateConversationModel.selectedPeerID else { return false }
+        return !privateConversationModel.allowsEncryptedMediaDiskCache(for: peerID)
+    }
+
     @ViewBuilder
     var messageTextField: some View {
         let prompt = Text(placeholderText).foregroundColor(palette.secondary.opacity(0.6))
-        if #available(iOS 18.0, macOS 15.0, *) {
-            ComposerTextField(draftModel: draftModel, prompt: prompt, focus: isTextFieldFocused)
-        } else {
-            // Older SwiftUI text fields expose the draft text without the selection.
-            TextField("", text: $draftModel.messageText, prompt: prompt)
-                .focused(isTextFieldFocused)
-                .autocorrectionDisabled(Self.shouldDisableAutocorrection(for: draftModel.messageText))
-        }
+        ComposerTextField(
+            draftModel: draftModel,
+            prompt: prompt,
+            focus: isTextFieldFocused,
+            isPrivacyAutocorrectionDisabled: isRAMOnlyConversation
+        )
     }
 
     /// Static localized strings hoisted out of `body` so each keystroke in the
@@ -328,6 +346,7 @@ private extension ContentComposerView {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(bridgeService.nearbyOnly ? Strings.nearbyOnlyOnA11y : Strings.nearbyOnlyOffA11y)
+        .accessibilityIdentifier("bitchat.composer.nearby_only")
         .help(bridgeService.nearbyOnly ? Strings.nearbyOnlyOnHelp : Strings.nearbyOnlyOffHelp)
     }
 
@@ -387,13 +406,14 @@ private extension ContentComposerView {
                 draftModel.clearReplyTarget()
             } label: {
                 Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 16))
+                    .font(.bitchatSystem(size: 16))
                     .foregroundColor(palette.secondary)
                     .frame(width: 28, height: 28)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(String(localized: "composer.reply.cancel", defaultValue: "Cancel reply", comment: "Button to cancel replying to a message"))
+            .accessibilityIdentifier("bitchat.composer.reply_cancel")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -448,7 +468,7 @@ private extension ContentComposerView {
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: pttPreferences.isAutoListenMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.bitchatSystem(size: 11, weight: .semibold))
                     Text(
                         pttPreferences.isAutoListenMuted
                         ? String(localized: "walkie.action.muted", defaultValue: "Muted", comment: "Label when live voice speaker autoplay is muted")
@@ -484,7 +504,7 @@ private extension ContentComposerView {
     func briefVoiceHintPill(_ message: String) -> some View {
         HStack(spacing: 6) {
             Image(systemName: isLiveVoiceReadyNow ? "dot.radiowaves.left.and.right" : "mic.fill")
-                .font(.system(size: 11, weight: .semibold))
+                .font(.bitchatSystem(size: 11, weight: .semibold))
                 .foregroundColor(composerAccentColor)
             Text(verbatim: message)
                 .bitchatFont(size: 12, weight: .medium)
@@ -567,6 +587,7 @@ private extension ContentComposerView {
                         .foregroundColor(tint)
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("bitchat.composer.recording_cancel")
             }
         }
         .padding(10)
@@ -600,6 +621,7 @@ private extension ContentComposerView {
             .accessibilityLabel(Strings.attachPhoto)
             .accessibilityHint(Strings.attachPhotoHint)
             .accessibilityAddTraits(.isButton)
+            .accessibilityIdentifier("bitchat.composer.attach")
             // The long-press → camera path is unreachable for VoiceOver users;
             // mirror it as a named action.
             .accessibilityAction(named: Text(String(localized: "content.accessibility.take_photo", comment: "Accessibility action name for taking a photo with the camera"))) {
@@ -618,6 +640,7 @@ private extension ContentComposerView {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(Strings.choosePhoto)
+        .accessibilityIdentifier("bitchat.composer.attach")
         #endif
     }
 
@@ -629,9 +652,11 @@ private extension ContentComposerView {
                 micButtonView
                     .opacity(hasText ? 0 : 1)
                     .allowsHitTesting(!hasText)
+                    .accessibilityHidden(hasText)
                 sendButtonView(enabled: hasText)
                     .opacity(hasText ? 1 : 0)
                     .allowsHitTesting(hasText)
+                    .accessibilityHidden(!hasText)
             }
             .modifier(ComposerActionFrame())
         } else {
@@ -768,6 +793,7 @@ private extension ContentComposerView {
         )
         .accessibilityHint(Strings.recordVoiceHint)
         .accessibilityAddTraits(.isButton)
+        .accessibilityIdentifier("bitchat.composer.voice_hold")
         // Press-and-hold drag gestures can't be activated by VoiceOver;
         // give it a start/stop toggle as the default action.
         .accessibilityAction {
@@ -798,17 +824,16 @@ private extension ContentComposerView {
         .disabled(!enabled)
         .accessibilityLabel(Strings.sendMessage)
         .accessibilityHint(enabled ? Strings.sendHintReady : Strings.sendHintEmpty)
+        .accessibilityIdentifier("bitchat.composer.send")
     }
 }
 
 /// Arrow/Tab/Return/Escape navigation for the mention suggestion list.
 ///
-/// Deployment targets are iOS 16 / macOS 13, so `.onKeyPress` (iOS 17 /
-/// macOS 14+) is gated and unavailable on the minimum OS. Separately, on
-/// macOS the single-line field editor consumes `moveUp:`/`moveDown:` itself,
-/// so arrow keys never reach SwiftUI while the composer has focus — the
-/// same reason command suggestions (#1504) use an `NSEvent` local monitor.
-/// Mentions follow that mechanism on macOS and keep `.onKeyPress` for iOS 17+.
+/// On macOS the single-line field editor consumes `moveUp:`/`moveDown:` itself,
+/// so arrow keys never reach SwiftUI while the composer has focus — the same
+/// reason command suggestions (#1504) use an `NSEvent` local monitor. Mentions
+/// follow that mechanism on macOS and use `.onKeyPress` on iOS.
 private struct AutocompleteKeyboardNavigationModifier: ViewModifier {
     /// Live activity check, not a captured Bool. The macOS monitor closure is
     /// registered once for the view's lifetime; a plain `Bool` would freeze

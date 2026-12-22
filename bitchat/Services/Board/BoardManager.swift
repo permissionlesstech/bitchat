@@ -9,32 +9,34 @@
 import BitLogger
 import Combine
 import Foundation
+import Observation
 
 /// UI-facing coordinator for the bulletin board: builds and signs posts and
 /// tombstones with the device's Noise signing key, hands them to the mesh
 /// transport, and mirrors the store's live posts for SwiftUI.
+@Observable
 @MainActor
-final class BoardManager: ObservableObject {
+final class BoardManager {
     /// Live posts across all boards, newest state from the store.
-    @Published private(set) var posts: [BoardPostPacket] = []
+    private(set) var posts: [BoardPostPacket] = []
 
-    private let transport: Transport
-    private let store: BoardStore
-    private let now: () -> Date
+    @ObservationIgnored private let transport: Transport
+    @ObservationIgnored private let store: BoardStore
+    @ObservationIgnored private let now: () -> Date
     /// Board broadcast rides the mesh only; absent on other transports.
     private var boardTransport: MeshBoardBroadcasting? { transport as? MeshBoardBroadcasting }
     /// Publishes a bridged kind-1 note (expiring with the board post via
     /// NIP-40) and returns its Nostr event id, or nil when bridging failed or
     /// was skipped.
-    private let publishToNostr: (_ content: String, _ geohash: String, _ nickname: String, _ expiresAtMs: UInt64, _ urgent: Bool) -> String?
+    @ObservationIgnored private let publishToNostr: (_ content: String, _ geohash: String, _ nickname: String, _ expiresAtMs: UInt64, _ urgent: Bool) -> String?
     /// Requests NIP-09 deletion of a previously bridged note.
-    private let deleteFromNostr: (_ eventID: String, _ geohash: String) -> Void
+    @ObservationIgnored private let deleteFromNostr: (_ eventID: String, _ geohash: String) -> Void
     /// Bridged Nostr event ids by postID, for merged deletes. In-memory only:
     /// after a relaunch `deletePost` looks for the Nostr copy among the
     /// loaded notes instead.
-    private var bridgedEventIDs: [Data: String] = [:]
-    private var cancellable: AnyCancellable?
-    private var wipeCancellable: AnyCancellable?
+    @ObservationIgnored private var bridgedEventIDs: [Data: String] = [:]
+    @ObservationIgnored private var cancellable: AnyCancellable?
+    @ObservationIgnored private var wipeCancellable: AnyCancellable?
 
     init(
         transport: Transport,
@@ -202,7 +204,7 @@ final class BoardManager: ObservableObject {
     }
 
     private static func livePublishToNostr(content: String, geohash: String, nickname: String, expiresAtMs: UInt64, urgent: Bool) -> String? {
-        guard LocationNotesSettings.enabled, NetworkActivationService.shared.activationAllowed else {
+        guard NetworkActivationService.shared.activationAllowed else {
             return nil
         }
         let relays = GeoRelayDirectory.shared.closestRelays(toGeohash: geohash, count: TransportConfig.nostrGeoRelayCount)
