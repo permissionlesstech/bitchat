@@ -44,8 +44,10 @@ struct PublicProfileSheet: View {
 /// Isolated profile editor section so keystrokes in display name / bio / NIP-05
 /// never invalidate or re-render the private follow list below.
 private struct PublicProfileEditorSection: View {
-    private let profileStore = NostrProfileStore.shared
+    @Environment(\.appViewServices) private var viewServices
     @ThemedPalette private var palette
+
+    private var profileStore: NostrProfileStore { viewServices.nostrProfileStore }
 
     let defaultNickname: String
 
@@ -208,10 +210,12 @@ private struct PublicProfileEditorSection: View {
 }
 
 private struct PrivateFollowingSection: View {
-    private let profileStore = NostrProfileStore.shared
-    private let followsStore = NostrFollowsStore.shared
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.colorScheme) private var colorScheme
     @ThemedPalette private var palette
+
+    private var profileStore: NostrProfileStore { viewServices.nostrProfileStore }
+    private var followsStore: NostrFollowsStore { viewServices.nostrFollowsStore }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -313,9 +317,11 @@ private struct PrivateFollowingSection: View {
 /// Isolated input field for pasting an `npub` / hex key so typing never
 /// invalidates `PrivateFollowingSection` or re-renders follow rows.
 private struct PrivateFollowInputBar: View {
-    private let profileStore = NostrProfileStore.shared
-    private let followsStore = NostrFollowsStore.shared
+    @Environment(\.appViewServices) private var viewServices
     @ThemedPalette private var palette
+
+    private var profileStore: NostrProfileStore { viewServices.nostrProfileStore }
+    private var followsStore: NostrFollowsStore { viewServices.nostrFollowsStore }
 
     @State private var followInput = ""
     @State private var followError: String?
