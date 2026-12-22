@@ -158,6 +158,16 @@ struct MessageFormattingEngineTests {
         }
     }
 
+    // MARK: - Pubkey Normalization
+
+    @Test func normalizePubkeyHex_rejectsMixedCaseNpub() throws {
+        let identity = try NostrIdentity.generate()
+        let npub = identity.npub
+        #expect(NostrProtocol.normalizePubkeyHex(npub) == identity.publicKeyHex)
+        #expect(NostrProtocol.normalizePubkeyHex(npub.uppercased()) == identity.publicKeyHex)
+        #expect(NostrProtocol.normalizePubkeyHex("NPUB1" + npub.dropFirst(5)) == nil)
+    }
+
     // MARK: - String Extension Tests
 
     @Test func splitSuffix_withSuffix() {
