@@ -19,18 +19,7 @@ final class LocationChannelsModel {
     @ObservationIgnored private let network: NetworkActivationService
     @ObservationIgnored private let gateway: GatewayService
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
-
-    var selectedChannelPublisher: AnyPublisher<ChannelID, Never> {
-        manager.$selectedChannel.eraseToAnyPublisher()
-    }
-
-    var teleportedPublisher: AnyPublisher<Bool, Never> {
-        manager.$teleported.eraseToAnyPublisher()
-    }
-
-    var availableChannelsPublisher: AnyPublisher<[GeohashChannel], Never> {
-        manager.$availableChannels.eraseToAnyPublisher()
-    }
+    @ObservationIgnored private var observations = Set<ObservationToken>()
 
     init(
         manager: LocationChannelManager? = nil,
@@ -187,15 +176,26 @@ final class LocationChannelsModel {
     }
 
     private func bind() {
-        mirror(manager.$permissionState, to: \.permissionState)
-        mirror(manager.$availableChannels, to: \.availableChannels)
-        mirror(manager.$selectedChannel, to: \.selectedChannel)
-        mirror(manager.$teleported, to: \.teleported)
-        mirror(manager.$bookmarks, to: \.bookmarks)
-        mirror(manager.$bookmarkNames, to: \.bookmarkNames)
-        mirror(manager.$locationNames, to: \.locationNames)
+        mirror({ [weak manager] in manager?.permissionState }, to: \.permissionState)
+        mirror({ [weak manager] in manager?.availableChannels }, to: \.availableChannels)
+        mirror({ [weak manager] in manager?.selectedChannel }, to: \.selectedChannel)
+        mirror({ [weak manager] in manager?.teleported }, to: \.teleported)
+        mirror({ [weak manager] in manager?.bookmarks }, to: \.bookmarks)
+        mirror({ [weak manager] in manager?.bookmarkNames }, to: \.bookmarkNames)
+        mirror({ [weak manager] in manager?.locationNames }, to: \.locationNames)
         mirror(network.$userTorEnabled, to: \.userTorEnabled)
-        mirror(gateway.$isEnabled, to: \.gatewayEnabled)
+        mirror({ [weak gateway] in gateway?.isEnabled }, to: \.gatewayEnabled)
+    }
+
+    private func mirror<Value: Equatable>(
+        _ read: @escaping @MainActor () -> Value?,
+        to keyPath: ReferenceWritableKeyPath<LocationChannelsModel, Value>
+    ) {
+        ObservationToken.observe(read) { [weak self] value in
+            guard let self, let value, self[keyPath: keyPath] != value else { return }
+            self[keyPath: keyPath] = value
+        }
+        .store(in: &observations)
     }
 
     private func mirror<Value: Equatable>(

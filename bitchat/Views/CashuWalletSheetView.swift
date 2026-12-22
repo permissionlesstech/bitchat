@@ -17,7 +17,7 @@ import SwiftUI
 struct CashuWalletSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @ThemedPalette private var palette
-    @ObservedObject private var wallet: CashuWalletStore
+    private let wallet: CashuWalletStore
     @State private var controller = ActionCoordinator()
 
     let onSendTokenToActiveChat: ((String) -> Void)?
@@ -27,7 +27,7 @@ struct CashuWalletSheetView: View {
         wallet: CashuWalletStore,
         onSendTokenToActiveChat: ((String) -> Void)? = nil
     ) {
-        _wallet = ObservedObject(wrappedValue: wallet)
+        self.wallet = wallet
         self.onSendTokenToActiveChat = onSendTokenToActiveChat
     }
 

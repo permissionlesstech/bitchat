@@ -507,6 +507,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     // MARK: - Message Delivery Tracking
 
     var cancellables = Set<AnyCancellable>()
+    var observations = Set<ObservationToken>()
 
     var transferIdToMessageIDs: [String: [String]] {
         mediaTransferCoordinator.transferIdToMessageIDs

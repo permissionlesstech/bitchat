@@ -20,7 +20,7 @@ struct CrewRadarSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @ThemedPalette private var palette
     private let radarStore: CrewRadarStore
-    @ObservedObject private var locationManager: LocationStateManager
+    private let locationManager: LocationStateManager
     private let triBandRadio: TriBandRadioCoordinator
 
     let group: BitchatGroup
@@ -50,7 +50,7 @@ struct CrewRadarSheetView: View {
         self.group = group
         self.crewInviteURL = crewInviteURL
         self.radarStore = radarStore
-        _locationManager = ObservedObject(wrappedValue: locationManager)
+        self.locationManager = locationManager
         self.triBandRadio = triBandRadio
         self.onSendLocationBeacon = onSendLocationBeacon
         self.onSendCheckIn = onSendCheckIn

@@ -62,7 +62,7 @@ struct ContentComposerView: View {
     @Environment(ComposerAutocompleteModel.self) private var autocompleteModel
     @Environment(PrivateConversationModel.self) private var privateConversationModel
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
-    @ObservedObject private var bridgeService = BridgeService.shared
+    private let bridgeService = BridgeService.shared
     private let pttPreferences = PTTPreferences.shared
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme

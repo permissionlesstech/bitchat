@@ -122,7 +122,7 @@ final class NostrFollowsStore {
     @ObservationIgnored private let favoritesProvider: () -> [FavoritesPersistenceService.FavoriteRelationship]
     @ObservationIgnored private var contactRoutesProvider: () -> [NostrPeerRouteStore.Route] = { [] }
     @ObservationIgnored private var favoritesCancellable: AnyCancellable?
-    @ObservationIgnored private var contactRoutesCancellable: AnyCancellable?
+    @ObservationIgnored private var contactRoutesObservation: ObservationToken?
     #if os(iOS)
     @ObservationIgnored private nonisolated(unsafe) var unlockObserver: NSObjectProtocol?
     #endif
@@ -339,15 +339,15 @@ final class NostrFollowsStore {
     }
 
     func configureContactRoutesStore(_ store: NostrPeerRouteStore) {
-        contactRoutesCancellable?.cancel()
+        contactRoutesObservation?.cancel()
         contactRoutesProvider = { [weak store] in
             Array(store?.routes.values ?? [:].values)
         }
-        contactRoutesCancellable = store.$routes
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refreshMergedFollows()
-            }
+        contactRoutesObservation = ObservationToken.observe { [weak store] in
+            _ = store?.routes
+        } onChange: { [weak self] in
+            self?.refreshMergedFollows()
+        }
         refreshMergedFollows()
     }
 
