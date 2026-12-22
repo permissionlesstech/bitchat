@@ -66,8 +66,10 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
     @State private var activeSharePayload: ChannelSharePayload?
     @State private var internalTabMode: PlacesTabMode = .explore
     @State private var internalShowPublicProfileSheet = false
+    @Environment(\.appViewServices) private var viewServices
     @State private var holdsLiveRefresh = false
-    private let profileStore = NostrProfileStore.shared
+
+    private var profileStore: NostrProfileStore { viewServices.nostrProfileStore }
 
     private var tabMode: PlacesTabMode {
         externalTabMode?.wrappedValue ?? internalTabMode
@@ -722,8 +724,8 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
             return customGeohash.trimmed.lowercased()
         }()
         let beacons = GlobeActivityBeacon.buildBeacons(
-            chatCounts: GeohashChatActivityTracker.shared.activeGeohashCounts(),
-            noteCounts: LocationNotesPool.shared.activeNoteCounts(),
+            chatCounts: viewServices.geohashChatActivityTracker.activeGeohashCounts(),
+            noteCounts: viewServices.locationNotesPool.activeNoteCounts(),
             bookmarks: locationChannelsModel.bookmarks
         )
         return GeohashPickerView(
@@ -740,8 +742,8 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
 
     private var embeddedGlobePicker: some View {
         let beacons = GlobeActivityBeacon.buildBeacons(
-            chatCounts: GeohashChatActivityTracker.shared.activeGeohashCounts(),
-            noteCounts: LocationNotesPool.shared.activeNoteCounts(),
+            chatCounts: viewServices.geohashChatActivityTracker.activeGeohashCounts(),
+            noteCounts: viewServices.locationNotesPool.activeNoteCounts(),
             bookmarks: locationChannelsModel.bookmarks
         )
         return GeohashPickerView(

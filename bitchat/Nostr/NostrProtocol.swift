@@ -1,3 +1,4 @@
+import BitNostrCore
 import BitLogger
 import BitSecp256k1
 import Foundation
@@ -786,13 +787,7 @@ struct NostrProtocol {
     // MARK: - Standard NIP-44 v2 Encryption
 
     private static func zeroize(_ data: inout Data) {
-        let count = data.count
-        guard count > 0 else { return }
-        data.withUnsafeMutableBytes { raw in
-            if let base = raw.baseAddress {
-                _ = memset_s(base, count, 0, count)
-            }
-        }
+        NostrEventCrypto.zeroize(&data)
         data = Data()
     }
 

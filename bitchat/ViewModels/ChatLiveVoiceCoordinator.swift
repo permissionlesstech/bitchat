@@ -1060,23 +1060,29 @@ final class ChatLiveVoiceCoordinator {
     #if os(iOS)
     /// Publishes whenever `manager` pins, switches, activates, or leaves its Lock-Screen PTT channel.
     static func systemPTTTargetChanges(for manager: SystemPTTChannelManager) -> AnyPublisher<Void, Never> {
-        Publishers.Merge(
-            manager.$activeChannel
-                .dropFirst()
-                .removeDuplicates()
-                .map { _ in () },
-            manager.$status
-                .dropFirst()
-                .compactMap { status -> Void? in
-                    guard case .active = status else { return nil }
-                    return ()
+        let subject = PassthroughSubject<Void, Never>()
+        // `ObservationToken` hops once onto the next main-actor turn after `didSet`
+        // so `SystemPTTChannelManager` reads the updated `activeChannel.channelUUID`.
+        let activeChannelToken = ObservationToken.observe({ [weak manager] in
+            manager?.activeChannel
+        }) { _ in
+            subject.send(())
+        }
+        let statusToken = ObservationToken.observe({ [weak manager] in
+            manager?.status
+        }) { status in
+            if case .active = status {
+                subject.send(())
+            }
+        }
+        return subject
+            .handleEvents(receiveCancel: {
+                Task { @MainActor in
+                    activeChannelToken.cancel()
+                    statusToken.cancel()
                 }
-        )
-        // `@Published` emits in `willSet` before `activeChannel` and `requestJoinChannel`
-        // finish updating on the current turn; hop once on main so `SystemPTTChannelManager`
-        // reads the new `activeChannel.channelUUID`.
-        .receive(on: DispatchQueue.main)
-        .eraseToAnyPublisher()
+            })
+            .eraseToAnyPublisher()
     }
     #endif
 

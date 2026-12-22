@@ -1,5 +1,4 @@
 import BitFoundation
-import Combine
 import Foundation
 import Observation
 import UserNotifications
@@ -42,8 +41,7 @@ final class AppRouteCoordinator {
     private let chatViewModel: ChatViewModel
     private let models: AppEnvironmentModels
     private let dependencies: Dependencies
-    private var cancellables = Set<AnyCancellable>()
-    private var lastObservedPrivatePeerID: PeerID?
+    private var observations = Set<ObservationToken>()
     private var pendingHandoffDrainTask: Task<Void, Never>?
     private var pendingHandoffDrainGeneration: UInt64 = 0
 
@@ -57,36 +55,23 @@ final class AppRouteCoordinator {
     }
 
     private func observeSelections() {
-        lastObservedPrivatePeerID = conversations.selectedPrivatePeerID
-        observeSelectedPrivatePeer()
-
-        models.locationChannelsModel.selectedChannelPublisher
-            .dropFirst()
-            .removeDuplicates()
-            .sink { [weak self] channel in
-                guard let self, case .location(let geoChannel) = channel else { return }
-                self.dependencies.clearDeliveredNotifications([
-                    NotificationService.geohashThreadID(for: geoChannel.geohash)
-                ])
-            }
-            .store(in: &cancellables)
-    }
-
-    private func observeSelectedPrivatePeer() {
-        withObservationTracking {
-            _ = conversations.selectedPrivatePeerID
-        } onChange: { [weak self] in
-            Task { @MainActor in
-                guard let self else { return }
-                let peerID = self.conversations.selectedPrivatePeerID
-                self.observeSelectedPrivatePeer()
-                guard peerID != self.lastObservedPrivatePeerID else { return }
-                self.lastObservedPrivatePeerID = peerID
-                if let peerID {
-                    self.clearDeliveredNotifications(forPrivatePeer: peerID)
-                }
-            }
+        ObservationToken.observe({ [weak self] in
+            self?.conversations.selectedPrivatePeerID
+        }) { [weak self] peerID in
+            guard let self, let peerID else { return }
+            self.clearDeliveredNotifications(forPrivatePeer: peerID)
         }
+        .store(in: &observations)
+
+        ObservationToken.observe({ [weak self] in
+            self?.models.locationChannelsModel.selectedChannel
+        }) { [weak self] channel in
+            guard let self, case .location(let geoChannel) = channel else { return }
+            self.dependencies.clearDeliveredNotifications([
+                NotificationService.geohashThreadID(for: geoChannel.geohash)
+            ])
+        }
+        .store(in: &observations)
     }
 
     func checkForSharedContent() {
