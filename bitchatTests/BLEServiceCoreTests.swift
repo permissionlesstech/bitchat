@@ -1912,6 +1912,174 @@ struct BLEServiceCoreTests {
         #expect(handshakePackets.count == 1)
         #expect(handshakePackets.first?.recipientID == Data(hexString: carol.myPeerID.id))
     }
+
+    @Test
+    func noiseAuthenticationRepairsPreferredPeripheralStolenByPreHandshakeDuplicate() async throws {
+        let ble = makeService()
+        let now = Date()
+        ble._test_connectedPeripheralSnapshot = { uuid in
+            switch uuid {
+            case "periph-1":
+                return (isWritable: true, lastConnectedAt: now.addingTimeInterval(-20))
+            case "periph-2":
+                return (isWritable: true, lastConnectedAt: now)
+            default:
+                return nil
+            }
+        }
+
+        let remoteNoise = makeNoiseService()
+        let announcement = AnnouncementPacket(
+            nickname: "peer",
+            noisePublicKey: remoteNoise.getStaticPublicKeyData(),
+            signingPublicKey: remoteNoise.getSigningPublicKeyData(),
+            directNeighbors: nil
+        )
+        let remotePeerID = PeerID(publicKey: announcement.noisePublicKey)
+        let senderData = try #require(Data(hexString: remotePeerID.id))
+        let recipientData = try #require(Data(hexString: ble.myPeerID.id))
+        let tsMs = UInt64(now.timeIntervalSince1970 * 1000)
+        let announcePayload = try #require(announcement.encode())
+        let directAnnounce = try #require(remoteNoise.signPacket(BitchatPacket(
+            type: MessageType.announce.rawValue,
+            senderID: senderData,
+            recipientID: nil,
+            timestamp: tsMs,
+            payload: announcePayload,
+            signature: nil,
+            ttl: 7
+        )))
+
+        // Both peripheral links deliver the same pre-handshake direct announce:
+        // copy 2 binds via the duplicate-announce shortcut and steals `preferredPeripheral`.
+        ble._test_ingestFrame(directAnnounce, link: .peripheral("periph-1"))
+        ble._test_ingestFrame(directAnnounce, link: .peripheral("periph-2"))
+        ble._test_fenceEngine()
+        #expect(ble.onEngine { ble.linkBindings.preferredPeripheralUUID(for: remotePeerID) } == "periph-2")
+
+        // Noise XX completes on `periph-1` alone; `preferredPeripheral` must
+        // move back onto `periph-1` immediately without waiting for a later announce.
+        let message1 = try ble._test_noiseInitiateHandshake(with: remotePeerID)
+        let message2 = try #require(
+            try remoteNoise.processHandshakeMessage(from: ble.myPeerID, message: message1)
+        )
+        let handshakeMsg2 = BitchatPacket(
+            type: MessageType.noiseHandshake.rawValue,
+            senderID: senderData,
+            recipientID: recipientData,
+            timestamp: tsMs + 10,
+            payload: message2,
+            signature: nil,
+            ttl: 7
+        )
+        ble._test_ingestFrame(handshakeMsg2, link: .peripheral("periph-1"))
+        await ble._test_drainAllPipelines()
+
+        #expect(ble.onEngine { ble.linkAuth.isAuthenticated(.peripheral("periph-1"), for: remotePeerID) })
+        #expect(!ble.onEngine { ble.linkAuth.isAuthenticated(.peripheral("periph-2"), for: remotePeerID) })
+        #expect(ble.onEngine { ble.linkBindings.preferredPeripheralUUID(for: remotePeerID) } == "periph-1")
+    }
+
+    @Test
+    func rejectedUnboundPeripheralDuplicateCancelsWithCooldownWithoutAffectingRelays() async throws {
+        let ble = makeService()
+        let now = Date()
+        ble._test_connectedPeripheralSnapshot = { _ in
+            (isWritable: true, lastConnectedAt: now)
+        }
+
+        let remoteNoise = makeNoiseService()
+        let announcement = AnnouncementPacket(
+            nickname: "peer",
+            noisePublicKey: remoteNoise.getStaticPublicKeyData(),
+            signingPublicKey: remoteNoise.getSigningPublicKeyData(),
+            directNeighbors: nil
+        )
+        let remotePeerID = PeerID(publicKey: announcement.noisePublicKey)
+        let senderData = try #require(Data(hexString: remotePeerID.id))
+        let recipientData = try #require(Data(hexString: ble.myPeerID.id))
+        let tsMs = UInt64(now.timeIntervalSince1970 * 1000)
+        let announcePayload = try #require(announcement.encode())
+
+        let initialAnnounce = try #require(remoteNoise.signPacket(BitchatPacket(
+            type: MessageType.announce.rawValue,
+            senderID: senderData,
+            recipientID: nil,
+            timestamp: tsMs,
+            payload: announcePayload,
+            signature: nil,
+            ttl: 7
+        )))
+        ble._test_ingestFrame(initialAnnounce, link: .peripheral("periph-auth"))
+        ble._test_fenceEngine()
+
+        let message1 = try ble._test_noiseInitiateHandshake(with: remotePeerID)
+        let message2 = try #require(
+            try remoteNoise.processHandshakeMessage(from: ble.myPeerID, message: message1)
+        )
+        ble._test_ingestFrame(BitchatPacket(
+            type: MessageType.noiseHandshake.rawValue,
+            senderID: senderData,
+            recipientID: recipientData,
+            timestamp: tsMs + 10,
+            payload: message2,
+            signature: nil,
+            ttl: 7
+        ), link: .peripheral("periph-auth"))
+        await ble._test_drainAllPipelines()
+        try #require(ble.onEngine { ble.linkAuth.isAuthenticated(.peripheral("periph-auth"), for: remotePeerID) })
+
+        // 1. Duplicate copy of the cached direct announce on an unbound duplicate peripheral:
+        // refused bind AND retired into redundant-link cooldown.
+        ble._test_ingestFrame(initialAnnounce, link: .peripheral("periph-dup-cached"))
+        await ble._test_drainAllPipelines()
+        #expect(ble.onEngine { ble.linkBindings.peer(forPeripheralID: "periph-dup-cached") } == nil)
+        #expect(ble.bleQueue.sync { ble.radio.isInRedundantLinkCooldown(peripheralID: "periph-dup-cached") })
+
+        // 2. Fresh verified direct announce (e.g. reconnected rotated BLE address or replay):
+        // refused bind AND retired into redundant-link cooldown.
+        let freshDirectAnnounce = try #require(remoteNoise.signPacket(BitchatPacket(
+            type: MessageType.announce.rawValue,
+            senderID: senderData,
+            recipientID: nil,
+            timestamp: tsMs + 200,
+            payload: announcePayload,
+            signature: nil,
+            ttl: 7
+        )))
+        ble._test_ingestFrame(freshDirectAnnounce, link: .peripheral("periph-dup-fresh"))
+        await ble._test_drainAllPipelines()
+        #expect(ble.onEngine { ble.linkBindings.peer(forPeripheralID: "periph-dup-fresh") } == nil)
+        #expect(ble.onEngine { ble.linkBindings.preferredPeripheralUUID(for: remotePeerID) } == "periph-auth")
+        #expect(ble.bleQueue.sync { ble.radio.isInRedundantLinkCooldown(peripheralID: "periph-dup-fresh") })
+
+        // 3. Relayed announce (TTL < messageTTL) and unverified direct announce on
+        // honest unbound neighbors must never retire those connections.
+        var relayedAnnounce = try #require(remoteNoise.signPacket(BitchatPacket(
+            type: MessageType.announce.rawValue,
+            senderID: senderData,
+            recipientID: nil,
+            timestamp: tsMs + 400,
+            payload: announcePayload,
+            signature: nil,
+            ttl: 7
+        )))
+        relayedAnnounce.ttl = 6
+        let unverifiedDirectAnnounce = BitchatPacket(
+            type: MessageType.announce.rawValue,
+            senderID: senderData,
+            recipientID: nil,
+            timestamp: tsMs + 500,
+            payload: announcePayload,
+            signature: Data(repeating: 0xAA, count: 64),
+            ttl: 7
+        )
+        ble._test_ingestFrame(relayedAnnounce, link: .peripheral("periph-honest-relay"))
+        ble._test_ingestFrame(unverifiedDirectAnnounce, link: .peripheral("periph-bad-sig"))
+        await ble._test_drainAllPipelines()
+        #expect(!ble.bleQueue.sync { ble.radio.isInRedundantLinkCooldown(peripheralID: "periph-honest-relay") })
+        #expect(!ble.bleQueue.sync { ble.radio.isInRedundantLinkCooldown(peripheralID: "periph-bad-sig") })
+    }
 }
 
 /// Thread-safe capture of packets leaving the service under test.

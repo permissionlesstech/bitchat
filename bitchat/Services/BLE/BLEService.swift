@@ -166,6 +166,9 @@ final class BLEService: NSObject, @unchecked Sendable {
     /// before it enqueues onto `messageQueue`. Tests use this boundary to
     /// force the quarantine-restore handler to win the dispatch race.
     var _test_beforeHandshakeRecoveryEnqueued: ((PeerID) -> Void)?
+    /// Simulates connected peripheral metadata (`isWritable`, `lastConnectedAt`)
+    /// for engine binding and link-auth tests that run without `CBPeripheral`.
+    var _test_connectedPeripheralSnapshot: ((String) -> (isWritable: Bool, lastConnectedAt: Date?)?)?
     #endif
     var selfBroadcastTracker = BLESelfBroadcastTracker()
     let meshTopology = MeshTopologyTracker()

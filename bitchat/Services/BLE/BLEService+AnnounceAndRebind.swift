@@ -101,9 +101,11 @@ extension BLEService {
     /// half-applied rotation. Only the physical connection cancels hop to
     /// bleQueue.
     /// Binds a previously unbound link only after the direct announce it
-    /// carried passed full signature and trust-policy verification. Refuses to
-    /// overwrite `preferredPeripheral` when `peerID` already owns a different
-    /// Noise-authenticated peripheral link. Engine-confined.
+    /// carried passed full signature and trust-policy verification. When
+    /// `peerID` already owns a different Noise-authenticated peripheral link,
+    /// refuses to overwrite `preferredPeripheral` and cancels the redundant
+    /// peripheral connection with the redundant-link discovery cooldown so it
+    /// cannot linger open and unbound. Engine-confined.
     func bindUnboundLinkAfterVerifiedDirectAnnounce(_ link: BLEIngressLinkID, to peerID: PeerID) {
         switch link {
         case .peripheral(let peripheralUUID):
@@ -114,10 +116,12 @@ extension BLEService {
                 return linkBindings.peer(forPeripheralID: existingUUID) == peerID
             }
             guard !hasOtherAuthenticatedPeripheral else {
+                linkAuth.retireLink(.peripheral(peripheralUUID))
                 SecureLogger.warning(
-                    "🚫 Refusing unbound peripheral bind to \(peerID.id.prefix(8))…: peer already owns a Noise-authenticated peripheral link",
+                    "🚫 Refusing unbound peripheral bind to \(peerID.id.prefix(8))… and retiring duplicate link=p:\(peripheralUUID.prefix(8))…: peer already owns a Noise-authenticated peripheral link",
                     category: .security
                 )
+                cancelRedundantPeripheralConnectionPhysical(peripheralUUID)
                 return
             }
             bindPeripheralLink(peripheralUUID, to: peerID)
@@ -331,13 +335,21 @@ extension BLEService {
                 "🔗 Retiring redundant link \(uuid.prefix(8))… bound to \(peerID.id.prefix(8))…\(keptUUID.map { " (keeping \($0.prefix(8))…)" } ?? "")",
                 category: .ble
             )
-            bleQueue.async { [weak self] in
-                guard let self,
-                      let state = self.linkStateStore.state(forPeripheralID: uuid) else { return }
-                self.radio.recordRedundantLinkRetirement(peripheralID: uuid)
-                self.discardPeripheralLinkPhysical(uuid)
-                self.cancelPeripheralConnectionIfPoweredOn(state.peripheral, expected: true)
-            }
+            cancelRedundantPeripheralConnectionPhysical(uuid)
+        }
+    }
+
+    /// Cancels a redundant peripheral connection on `bleQueue` and records its
+    /// redundant-link discovery cooldown so scanning does not immediately
+    /// reconnect it. Engine-confined caller; physical teardown runs on
+    /// `bleQueue`.
+    func cancelRedundantPeripheralConnectionPhysical(_ peripheralUUID: String) {
+        bleQueue.async { [weak self] in
+            guard let self else { return }
+            self.radio.recordRedundantLinkRetirement(peripheralID: peripheralUUID)
+            guard let state = self.linkStateStore.state(forPeripheralID: peripheralUUID) else { return }
+            self.discardPeripheralLinkPhysical(peripheralUUID)
+            self.cancelPeripheralConnectionIfPoweredOn(state.peripheral, expected: true)
         }
     }
 

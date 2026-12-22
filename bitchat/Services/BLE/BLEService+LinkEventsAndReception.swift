@@ -916,7 +916,7 @@ extension BLEService {
            linkBindings.boundPeer(for: link) == claimedSenderID,
            noiseService.hasEstablishedSession(with: claimedSenderID),
            authenticatedHandshakePacketOwners.value(for: claimedSenderID.toShort(), now: Date()) == messageID {
-            linkAuth.markAuthenticated(link, owner: claimedSenderID)
+            markLinkNoiseAuthenticated(link, owner: claimedSenderID)
         }
         let priorIngressPeers = ingressLinks.allPeerIDs(forMessageID: messageID)
         guard recordIngressIfNew(messageID: messageID, link: link, peerID: context.receivedFromPeerID) else {
