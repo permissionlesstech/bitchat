@@ -23,6 +23,7 @@ protocol ChatPeerListContext: AnyObject {
 
     // MARK: Peers & sessions
     var unifiedPeers: [BitchatPeer] { get }
+    var unifiedFavorites: [BitchatPeer] { get }
     func isPeerConnected(_ peerID: PeerID) -> Bool
     func isPeerReachable(_ peerID: PeerID) -> Bool
     /// Number of mesh peers currently connected or reachable, from the
@@ -248,7 +249,20 @@ private extension ChatPeerListCoordinator {
     @MainActor
     func cleanupStaleUnreadPeerIDs() {
         guard let context else { return }
-        let currentPeerIDs = Set(context.unifiedPeers.map(\.peerID))
+        var currentPeerIDs: Set<PeerID> = []
+        currentPeerIDs.reserveCapacity(context.unifiedPeers.count * 2 + context.unifiedFavorites.count)
+        func insertStableAlias(for peer: BitchatPeer) {
+            if peer.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+                currentPeerIDs.insert(PeerID(hexData: peer.noisePublicKey))
+            }
+        }
+        for peer in context.unifiedPeers {
+            currentPeerIDs.insert(peer.peerID)
+            insertStableAlias(for: peer)
+        }
+        for peer in context.unifiedFavorites {
+            insertStableAlias(for: peer)
+        }
         let staleIDs = context.unreadPrivateMessages.subtracting(currentPeerIDs)
 
         guard !staleIDs.isEmpty else {
