@@ -19,7 +19,22 @@ struct PanicRecoveryOperations {
     let isPending: () throws -> Bool
     let begin: () -> PanicRecoveryIntent
     let wipeMedia: (PanicRecoveryIntent) throws -> Void
+    let wipeTransientContainers: () -> Bool
     let complete: () throws -> Void
+
+    init(
+        isPending: @escaping () throws -> Bool,
+        begin: @escaping () -> PanicRecoveryIntent,
+        wipeMedia: @escaping (PanicRecoveryIntent) throws -> Void,
+        wipeTransientContainers: @escaping () -> Bool = { true },
+        complete: @escaping () throws -> Void
+    ) {
+        self.isPending = isPending
+        self.begin = begin
+        self.wipeMedia = wipeMedia
+        self.wipeTransientContainers = wipeTransientContainers
+        self.complete = complete
+    }
 
     static func ephemeral(
         wipeMedia: @escaping () throws -> Void = {}
@@ -76,6 +91,10 @@ struct PanicRecoveryOperations {
                 try fileStore.panicWipe(
                     hasDurablePendingMarker: intent.hasDurableMarker
                 )
+            },
+            wipeTransientContainers: {
+                guard !TestEnvironment.isRunningTests else { return true }
+                return ChatViewModel.clearTransientContainersForPanic()
             },
             complete: {
                 // Keep the independent defaults latch until the file marker

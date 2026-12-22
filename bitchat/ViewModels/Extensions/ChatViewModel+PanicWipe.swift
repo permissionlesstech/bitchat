@@ -257,6 +257,18 @@ extension ChatViewModel {
             meshService.setNickname(nickname)
         }
 
+        // Wipe OS-managed transient caches (tmp media/PushToTalk copies,
+        // notification attachments, HTTP storages, WebKit website data) BEFORE
+        // committing the durable panic transaction so an error or crash retains
+        // recovery markers and retries deletion on next launch.
+        let transientContainersWipeCompleted = panicRecoveryOperations.wipeTransientContainers()
+        if !transientContainersWipeCompleted {
+            SecureLogger.error(
+                "Panic transient container cleanup incomplete; recovery remains pending",
+                category: .security
+            )
+        }
+
         // The wipe must finish before this security action returns. A detached
         // task could otherwise lose a race with a new capture or app exit and
         // leave pre-panic media behind.
@@ -266,7 +278,8 @@ extension ChatViewModel {
             if keychainWipeCompleted
                 && torStateWipeCompleted
                 && gossipArchiveWipeCompleted
-                && registryWipeCompleted {
+                && registryWipeCompleted
+                && transientContainersWipeCompleted {
                 try panicRecoveryOperations.complete()
                 panicCompleted = true
                 SecureLogger.info(
@@ -291,16 +304,13 @@ extension ChatViewModel {
         // just before the fence can deliver its banner after the first sweep.
         panicNotificationOperations.clear()
 
-        // BCH-01-013: Clear iOS app switcher snapshots and OS-managed transient
-        // caches (tmp media/PushToTalk copies, notification attachments, HTTP
-        // storages, WebKit website data). Keep tests away from the host user's
-        // real container just as the default media wipe does.
+        // BCH-01-013: Clear iOS app switcher snapshots. Keep tests away from
+        // the host user's real cache tree just as the default media wipe does.
+        #if os(iOS)
         if !TestEnvironment.isRunningTests {
-            #if os(iOS)
             Self.clearAppSwitcherSnapshots()
-            #endif
-            _ = Self.clearTransientContainersForPanic()
         }
+        #endif
 
         // Clear in-memory debug log ring buffer so pre-panic entries do not survive wipe.
         SecureLogger.clearBuffer()
@@ -432,6 +442,8 @@ extension ChatViewModel {
                 for item in items {
                     do {
                         try fileManager.removeItem(at: item)
+                    } catch where Self.isMissingFileError(error) {
+                        continue
                     } catch {
                         allSucceeded = false
                         SecureLogger.warning(
@@ -475,6 +487,8 @@ extension ChatViewModel {
             for dir in transientDirs where fileManager.fileExists(atPath: dir.path) {
                 do {
                     try fileManager.removeItem(at: dir)
+                } catch where Self.isMissingFileError(error) {
+                    continue
                 } catch {
                     allSucceeded = false
                     SecureLogger.warning(
@@ -486,6 +500,20 @@ extension ChatViewModel {
         }
 
         return allSucceeded
+    }
+
+    private nonisolated static func isMissingFileError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileNoSuchFileError {
+            return true
+        }
+        if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(POSIXErrorCode.ENOENT.rawValue) {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isMissingFileError(underlying)
+        }
+        return false
     }
 
     /// Removes orphaned regular files in `tmp/` older than `maxAge` (default 24h),

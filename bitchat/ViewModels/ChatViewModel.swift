@@ -1215,6 +1215,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             },
             begin: livePanicRecoveryOperations.begin,
             wipeMedia: livePanicRecoveryOperations.wipeMedia,
+            wipeTransientContainers: livePanicRecoveryOperations.wipeTransientContainers,
             complete: livePanicRecoveryOperations.complete
         )
         let meshService = BLEService(
