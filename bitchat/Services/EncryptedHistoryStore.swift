@@ -306,6 +306,7 @@ final class EncryptedHistoryStore {
 
     @ObservationIgnored private let keychain: KeychainManagerProtocol
     @ObservationIgnored private let fileStore: AppSupportFileStore
+    @ObservationIgnored private let sealedStore: SealedFileStore
     @ObservationIgnored private let onTimerBecameEphemeral: () -> Void
     @ObservationIgnored private let persistenceEnabledProvider: () -> Bool
     @ObservationIgnored private nonisolated let notificationCenter: NotificationCenter
@@ -366,13 +367,20 @@ final class EncryptedHistoryStore {
         readData: (@Sendable (URL) throws -> Data)? = nil
     ) {
         self.keychain = keychain
-        self.fileStore = AppSupportFileStore(
+        let fileStore = AppSupportFileStore(
             persistsToDisk: persistsToDisk,
             fileURL: fileURL,
             subdirectory: "history",
             fileName: "private-chats.sealed",
             protection: .untilFirstUserAuthentication,
             useDedicatedHistoryQueue: true
+        )
+        self.fileStore = fileStore
+        self.sealedStore = SealedFileStore(
+            fileStore: fileStore,
+            keychainKey: Self.encryptionKeyName,
+            aad: Self.sealingAAD,
+            fallbackToEmptyAAD: true
         )
         self.onTimerBecameEphemeral = onTimerBecameEphemeral
         self.persistenceEnabledProvider = persistenceEnabledProvider
@@ -619,6 +627,7 @@ final class EncryptedHistoryStore {
         let gate = generationGate
         let existingCachedKey = cachedKey
         let keychainRef = keychain
+        let sealed = sealedStore
         let customReadData = readData
         let testCacheDirectory = TestEnvironment.isRunningTests
             ? BlossomMediaCacheTestScope.directoryOverride
@@ -643,20 +652,18 @@ final class EncryptedHistoryStore {
                     if let existingCachedKey {
                         resolvedKey = existingCachedKey
                     } else {
-                        switch keychainRef.getIdentityKeyWithResult(forKey: Self.encryptionKeyName) {
-                        case .success(let keyData) where keyData.count == 32:
-                            resolvedKey = SymmetricKey(data: keyData)
-                        case .success, .itemNotFound:
+                        switch SealedFileStore.lookupExistingKey(in: keychainRef, key: Self.encryptionKeyName) {
+                        case .available(let key):
+                            resolvedKey = key
+                        case .missing:
                             resolvedKey = nil
-                        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+                        case .unavailable:
                             return .keyUnavailable
                         }
                     }
                     guard let key = resolvedKey else { return .failed }
                     do {
-                        var plaintext = try Self.openSealedHistory(sealedBytes, using: key)
-                        defer { Self.wipe(&plaintext) }
-                        let decoded = try JSONDecoder().decode(Snapshot.self, from: plaintext)
+                        let decoded = try sealed.openJSON(Snapshot.self, from: sealedBytes, using: key)
                             .movingLocationThreadsToGeohashKeys()
                         let (pruned, orphanedMedia) = Self.pruneSnapshotCollectingOrphanedMedia(decoded, now: now)
                         return .loaded(pruned, orphanedMedia, key)
@@ -798,9 +805,7 @@ final class EncryptedHistoryStore {
 
     private func decodeAndPrune(sealedBytes: Data, key: SymmetricKey, now: Date) -> Snapshot? {
         do {
-            var plaintext = try Self.openSealedHistory(sealedBytes, using: key)
-            defer { Self.wipe(&plaintext) }
-            let decoded = try JSONDecoder().decode(Snapshot.self, from: plaintext)
+            let decoded = try sealedStore.openJSON(Snapshot.self, from: sealedBytes, using: key)
                 .movingLocationThreadsToGeohashKeys()
             let (pruned, orphanedMedia) = Self.pruneSnapshotCollectingOrphanedMedia(decoded, now: now)
             for descriptor in orphanedMedia {
@@ -1483,16 +1488,14 @@ final class EncryptedHistoryStore {
             return
         }
         let store = fileStore
+        let sealed = sealedStore
         // Move multi-MB JSONEncoder().encode + ChaChaPoly.seal completely off @MainActor.
         fileStore.performOffMain { [weak self] in
             guard shouldExecute() else { return }
             do {
-                var plaintext = try JSONEncoder().encode(snapshot)
-                defer { Self.wipe(&plaintext) }
+                let payload = try sealed.sealJSON(snapshot, using: key)
                 guard shouldExecute() else { return }
-                let sealed = try ChaChaPoly.seal(plaintext, using: key, authenticating: Self.sealingAAD)
-                guard shouldExecute() else { return }
-                try store.writeRaw(sealed.combined)
+                try store.writeRaw(payload)
             } catch {
                 SecureLogger.error("Failed to seal and persist private history: \(error)", category: .security)
                 if !AppSupportFileStore.isMissingFileError(error) {
@@ -1516,14 +1519,13 @@ final class EncryptedHistoryStore {
         if let cachedKey {
             return cachedKey
         }
-        switch keychain.getIdentityKeyWithResult(forKey: Self.encryptionKeyName) {
-        case .success(let data) where data.count == 32:
-            let key = SymmetricKey(data: data)
+        switch SealedFileStore.lookupExistingKey(in: keychain, key: Self.encryptionKeyName) {
+        case .available(let key):
             cachedKey = key
             return key
-        case .success, .itemNotFound:
+        case .missing:
             return nil
-        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+        case .unavailable:
             loadUnavailable = true
             SecureLogger.warning("Private history key unavailable; deferring load/save", category: .security)
             return nil
@@ -1531,52 +1533,15 @@ final class EncryptedHistoryStore {
     }
 
     private func resolveOrCreateKey() -> SymmetricKey? {
-        if let cachedKey {
-            return cachedKey
-        }
-        switch keychain.getIdentityKeyWithResult(forKey: Self.encryptionKeyName) {
-        case .success(let data) where data.count == 32:
-            let key = SymmetricKey(data: data)
-            cachedKey = key
-            return key
-        case .success, .itemNotFound:
-            let newKey = SymmetricKey(size: .bits256)
-            var raw = newKey.withUnsafeBytes { Data($0) }
-            defer { Self.wipe(&raw) }
-            guard keychain.saveIdentityKey(raw, forKey: Self.encryptionKeyName) else {
-                SecureLogger.error("Failed to save private history key in keychain", category: .security)
-                return nil
+        SealedFileStore.loadOrCreateKey(
+            in: keychain,
+            key: Self.encryptionKeyName,
+            cached: &cachedKey,
+            onUnavailable: {
+                loadUnavailable = true
+                SecureLogger.warning("Private history key unavailable; skipping write", category: .security)
             }
-            cachedKey = newKey
-            return newKey
-        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
-            loadUnavailable = true
-            SecureLogger.warning("Private history key unavailable; skipping write", category: .security)
-            return nil
-        }
-    }
-
-    private nonisolated static func openSealedHistory(
-        _ sealedBytes: Data,
-        using key: SymmetricKey
-    ) throws -> Data {
-        let sealedBox = try ChaChaPoly.SealedBox(combined: sealedBytes)
-        do {
-            return try ChaChaPoly.open(sealedBox, using: key, authenticating: sealingAAD)
-        } catch {
-            // Seamless read migration for pre-existing `private-chats.sealed`
-            // files sealed without explicit domain-separated AAD.
-            return try ChaChaPoly.open(sealedBox, using: key)
-        }
-    }
-
-    nonisolated private static func wipe(_ data: inout Data) {
-        data.withUnsafeMutableBytes { raw in
-            if let base = raw.baseAddress, raw.count > 0 {
-                _ = memset_s(base, raw.count, 0, raw.count)
-            }
-        }
-        data = Data()
+        )
     }
 }
 

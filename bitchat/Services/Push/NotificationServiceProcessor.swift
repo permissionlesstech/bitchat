@@ -1705,13 +1705,10 @@ enum NotificationServiceProcessor {
         guard nostrPrivateKey.count == 32 else { return nil }
         var encoded = encodeBinaryMetadata(metadata)
         defer { zeroize(&encoded) }
-        guard let sealed = try? ChaChaPoly.seal(
+        return try? SealedEnvelopeCodec.seal(
             encoded,
             using: metadataSealingKey(nostrPrivateKey: nostrPrivateKey)
-        ) else {
-            return nil
-        }
-        return sealed.combined
+        )
     }
 
     static func openMetadata(
@@ -1726,11 +1723,7 @@ enum NotificationServiceProcessor {
         _ combined: Data,
         metadataKey: SymmetricKey
     ) -> SealedExtensionMetadata? {
-        guard let box = try? ChaChaPoly.SealedBox(combined: combined),
-              var plaintext = try? ChaChaPoly.open(
-                  box,
-                  using: metadataKey
-              ) else {
+        guard var plaintext = try? SealedEnvelopeCodec.open(combined, using: metadataKey) else {
             return nil
         }
         defer { zeroize(&plaintext) }
@@ -1780,12 +1773,12 @@ enum NotificationServiceProcessor {
         let sealingKey = handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
         var handoffs: [PendingAuthenticatedHandoff] = []
         if let raw = sharedDefaults.data(forKey: pendingHandoffsKey),
-           let box = try? ChaChaPoly.SealedBox(combined: raw),
-           var plaintext = try? ChaChaPoly.open(box, using: sealingKey) {
-            defer { zeroize(&plaintext) }
-            if let decoded = try? JSONDecoder().decode([PendingAuthenticatedHandoff].self, from: plaintext) {
-                handoffs = decoded
-            }
+           let decoded = try? SealedEnvelopeCodec.openJSON(
+               [PendingAuthenticatedHandoff].self,
+               from: raw,
+               using: sealingKey
+           ) {
+            handoffs = decoded
         }
         let nowSeconds = handoff.storedAt
         handoffs.removeAll { entry in
@@ -1796,14 +1789,10 @@ enum NotificationServiceProcessor {
         if handoffs.count > maxPendingHandoffs {
             handoffs.removeFirst(handoffs.count - maxPendingHandoffs)
         }
-        guard var encoded = try? JSONEncoder().encode(handoffs) else {
+        guard let sealed = try? SealedEnvelopeCodec.sealJSON(handoffs, using: sealingKey) else {
             return false
         }
-        defer { zeroize(&encoded) }
-        guard let sealed = try? ChaChaPoly.seal(encoded, using: sealingKey) else {
-            return false
-        }
-        sharedDefaults.set(sealed.combined, forKey: pendingHandoffsKey)
+        sharedDefaults.set(sealed, forKey: pendingHandoffsKey)
         return true
     }
 

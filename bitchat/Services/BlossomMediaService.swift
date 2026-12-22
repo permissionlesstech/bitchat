@@ -14,6 +14,7 @@
 import BitFoundation
 import BitLogger
 #if os(macOS)
+import BitNostrCore
 import CryptoKit
 #endif
 import Foundation
@@ -1168,17 +1169,12 @@ final class BlossomMediaService {
         guard raw.starts(with: macOSCacheMagic) else { return nil }
         let scope = cacheScopeForURL(url)
         guard let key = macOSCacheKeyStore.resolveExistingKey(scope: scope) else { return nil }
-        let payload = raw.dropFirst(macOSCacheMagic.count)
-        do {
-            let box = try ChaChaPoly.SealedBox(combined: payload)
-            return try ChaChaPoly.open(
-                box,
-                using: key,
-                authenticating: macOSCacheAAD(for: url.lastPathComponent)
-            )
-        } catch {
-            return nil
-        }
+        return try? SealedEnvelopeCodec.open(
+            raw,
+            using: key,
+            magic: macOSCacheMagic,
+            aad: macOSCacheAAD(for: url.lastPathComponent)
+        )
         #else
         return raw
         #endif
@@ -1261,14 +1257,12 @@ final class BlossomMediaService {
             guard let key = macOSCacheKeyStore.resolveOrCreateKey(scope: scope) else {
                 return nil
             }
-            let sealed = try ChaChaPoly.seal(
+            let envelope = try SealedEnvelopeCodec.seal(
                 plaintext,
                 using: key,
-                authenticating: macOSCacheAAD(for: target.lastPathComponent)
+                magic: macOSCacheMagic,
+                aad: macOSCacheAAD(for: target.lastPathComponent)
             )
-            var envelope = Data(capacity: macOSCacheMagic.count + sealed.combined.count)
-            envelope.append(macOSCacheMagic)
-            envelope.append(sealed.combined)
             try envelope.write(to: target, options: [.atomic])
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
             #endif
