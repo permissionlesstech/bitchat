@@ -7,19 +7,35 @@ final class VerificationService: @unchecked Sendable {
     // Injected running transport (do NOT create new BLEService). Noise
     // identity operations go through the transport's narrow noise* wrappers
     // so the raw NoiseEncryptionService is never exposed.
-    private var transport: Transport?
-    private let qrCacheLock = NSLock()
+    private let stateLock = NSLock()
+    private var _transport: Transport?
     private var cachedQR: (nick: String, npub: String?, builtAt: Date, value: String)?
+    private var cacheGeneration: UInt64 = 0
 
-    func configure(with transport: Transport) { self.transport = transport }
+    func configure(with transport: Transport) {
+        let previous: Transport? = stateLock.withLock {
+            guard _transport !== transport else { return nil }
+            let old = _transport
+            _transport = transport
+            cachedQR = nil
+            cacheGeneration &+= 1
+            return old
+        }
+        withExtendedLifetime(previous) {}
+    }
+
+    private func currentTransport() -> Transport? {
+        stateLock.withLock { _transport }
+    }
 
     /// Panic-wipe hook: drop the cached signed verification QR immediately so
     /// pre-panic Noise/Ed25519/npub keys cannot be re-served during the 60s
     /// cache window.
     func resetForPanic() {
-        qrCacheLock.lock()
-        cachedQR = nil
-        qrCacheLock.unlock()
+        stateLock.withLock {
+            cachedQR = nil
+            cacheGeneration &+= 1
+        }
     }
 
     /// Encapsulates the data encoded into a verification QR
@@ -87,13 +103,17 @@ final class VerificationService: @unchecked Sendable {
     /// Build a signed QR string for the current identity
     func buildMyQRString(nickname: String, npub: String?) -> String? {
         // Simple short-lived cache to speed up sheet opening
-        qrCacheLock.lock()
-        let cached = cachedQR
-        qrCacheLock.unlock()
+        let (cached, transport, generation): (
+            (nick: String, npub: String?, builtAt: Date, value: String)?,
+            Transport?,
+            UInt64
+        ) = stateLock.withLock {
+            (cachedQR, _transport, cacheGeneration)
+        }
         if let c = cached, c.nick == nickname, c.npub == npub, Date().timeIntervalSince(c.builtAt) < 60 {
             return c.value
         }
-        guard let transport = transport else { return nil }
+        guard let transport else { return nil }
         let noiseKey = transport.noiseStaticPublicKeyData().hexEncodedString()
         let signKey = transport.noiseSigningPublicKeyData().hexEncodedString()
         let ts = Int64(Date().timeIntervalSince1970)
@@ -113,9 +133,10 @@ final class VerificationService: @unchecked Sendable {
                                     nonceB64: payload.nonceB64,
                                     sigHex: sig.hexEncodedString())
         let out = signed.toURLString()
-        qrCacheLock.lock()
-        cachedQR = (nickname, npub, Date(), out)
-        qrCacheLock.unlock()
+        stateLock.withLock {
+            guard cacheGeneration == generation else { return }
+            cachedQR = (nickname, npub, Date(), out)
+        }
         return out
     }
 
@@ -128,7 +149,7 @@ final class VerificationService: @unchecked Sendable {
         if abs(now - Double(qr.ts)) > maxAge { return nil }
         // Verify signature using embedded ed25519 signKey
         guard let sig = Data(hexString: qr.sigHex), let signKey = Data(hexString: qr.signKeyHex) else { return nil }
-        guard let transport = transport else { return nil }
+        guard let transport = currentTransport() else { return nil }
         let ok = transport.noiseVerifySignature(sig, for: qr.canonicalBytes(), publicKey: signKey)
         return ok ? qr : nil
     }
@@ -153,7 +174,7 @@ final class VerificationService: @unchecked Sendable {
         let nk = noiseKeyHex.data(using: .utf8) ?? Data()
         msg.append(UInt8(min(nk.count, 255))); msg.append(nk.prefix(255))
         msg.append(nonceA)
-        guard let transport = transport, let sig = transport.noiseSignData(msg) else { return nil }
+        guard let transport = currentTransport(), let sig = transport.noiseSignData(msg) else { return nil }
         var tlv = Data()
         tlv.append(0x01); tlv.append(UInt8(min(nk.count, 255))); tlv.append(nk.prefix(255))
         tlv.append(0x02); tlv.append(UInt8(min(nonceA.count, 255))); tlv.append(nonceA.prefix(255))
@@ -198,7 +219,7 @@ final class VerificationService: @unchecked Sendable {
         let nk = noiseKeyHex.data(using: .utf8) ?? Data()
         msg.append(UInt8(min(nk.count, 255))); msg.append(nk.prefix(255))
         msg.append(nonceA)
-        guard let transport = transport, let pub = Data(hexString: signerPublicKeyHex) else { return false }
+        guard let transport = currentTransport(), let pub = Data(hexString: signerPublicKeyHex) else { return false }
         return transport.noiseVerifySignature(signature, for: msg, publicKey: pub)
     }
 }
