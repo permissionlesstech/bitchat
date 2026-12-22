@@ -1,10 +1,13 @@
 import Foundation
 import SwiftUI
+import Tor
 
 /// Service singletons composed once at the app root so primary views and
 /// sheets receive explicit dependencies instead of binding `.shared` directly.
 @MainActor
 struct AppViewServices: Equatable {
+    let boardStore: BoardStore
+    let blossomMediaService: BlossomMediaService
     let bridgeService: BridgeService
     /// The wallet that the caller passed in, or nil for the shared one. Building
     /// this struct must not create the shared wallet: that reads the Keychain
@@ -12,55 +15,113 @@ struct AppViewServices: Equatable {
     let injectedCashuWalletStore: CashuWalletStore?
     let triBandRadioCoordinator: TriBandRadioCoordinator
     let crewRadarStore: CrewRadarStore
+    let favoritesPersistenceService: FavoritesPersistenceService
+    let geohashChatActivityTracker: GeohashChatActivityTracker
+    let homeFeedManager: HomeFeedManager
+    let localWebOfTrustService: LocalWebOfTrustService
+    let locationNotesPool: LocationNotesPool
     let locationStateManager: LocationStateManager
     let networkActivationService: NetworkActivationService
+    let nostrFollowsStore: NostrFollowsStore
+    let nostrIdentityBridge: NostrIdentityBridge
+    let nostrProfileStore: NostrProfileStore
+    let notificationService: NotificationService
     let pttPreferences: PTTPreferences
     let pushWakeupService: PushWakeupService
+    let torManager: TorManager
     #if os(iOS)
     let systemPTTChannelManager: SystemPTTChannelManager
     #endif
 
     #if os(iOS)
     init(
+        boardStore: BoardStore = .shared,
+        blossomMediaService: BlossomMediaService = .shared,
         bridgeService: BridgeService = .shared,
         cashuWalletStore: CashuWalletStore? = nil,
         triBandRadioCoordinator: TriBandRadioCoordinator = .shared,
         crewRadarStore: CrewRadarStore = .shared,
+        favoritesPersistenceService: FavoritesPersistenceService = .shared,
+        geohashChatActivityTracker: GeohashChatActivityTracker = .shared,
+        homeFeedManager: HomeFeedManager = .shared,
+        localWebOfTrustService: LocalWebOfTrustService = .shared,
+        locationNotesPool: LocationNotesPool = .shared,
         locationStateManager: LocationStateManager = .shared,
         networkActivationService: NetworkActivationService = .shared,
+        nostrFollowsStore: NostrFollowsStore = .shared,
+        nostrIdentityBridge: NostrIdentityBridge = .shared,
+        nostrProfileStore: NostrProfileStore = .shared,
+        notificationService: NotificationService = .shared,
         pttPreferences: PTTPreferences = .shared,
         pushWakeupService: PushWakeupService = .shared,
+        torManager: TorManager = .shared,
         systemPTTChannelManager: SystemPTTChannelManager = .shared
     ) {
+        self.boardStore = boardStore
+        self.blossomMediaService = blossomMediaService
         self.bridgeService = bridgeService
         self.injectedCashuWalletStore = cashuWalletStore
         self.triBandRadioCoordinator = triBandRadioCoordinator
         self.crewRadarStore = crewRadarStore
+        self.favoritesPersistenceService = favoritesPersistenceService
+        self.geohashChatActivityTracker = geohashChatActivityTracker
+        self.homeFeedManager = homeFeedManager
+        self.localWebOfTrustService = localWebOfTrustService
+        self.locationNotesPool = locationNotesPool
         self.locationStateManager = locationStateManager
         self.networkActivationService = networkActivationService
+        self.nostrFollowsStore = nostrFollowsStore
+        self.nostrIdentityBridge = nostrIdentityBridge
+        self.nostrProfileStore = nostrProfileStore
+        self.notificationService = notificationService
         self.pttPreferences = pttPreferences
         self.pushWakeupService = pushWakeupService
+        self.torManager = torManager
         self.systemPTTChannelManager = systemPTTChannelManager
     }
     #else
     init(
+        boardStore: BoardStore = .shared,
+        blossomMediaService: BlossomMediaService = .shared,
         bridgeService: BridgeService = .shared,
         cashuWalletStore: CashuWalletStore? = nil,
         triBandRadioCoordinator: TriBandRadioCoordinator = .shared,
         crewRadarStore: CrewRadarStore = .shared,
+        favoritesPersistenceService: FavoritesPersistenceService = .shared,
+        geohashChatActivityTracker: GeohashChatActivityTracker = .shared,
+        homeFeedManager: HomeFeedManager = .shared,
+        localWebOfTrustService: LocalWebOfTrustService = .shared,
+        locationNotesPool: LocationNotesPool = .shared,
         locationStateManager: LocationStateManager = .shared,
         networkActivationService: NetworkActivationService = .shared,
+        nostrFollowsStore: NostrFollowsStore = .shared,
+        nostrIdentityBridge: NostrIdentityBridge = .shared,
+        nostrProfileStore: NostrProfileStore = .shared,
+        notificationService: NotificationService = .shared,
         pttPreferences: PTTPreferences = .shared,
-        pushWakeupService: PushWakeupService = .shared
+        pushWakeupService: PushWakeupService = .shared,
+        torManager: TorManager = .shared
     ) {
+        self.boardStore = boardStore
+        self.blossomMediaService = blossomMediaService
         self.bridgeService = bridgeService
         self.injectedCashuWalletStore = cashuWalletStore
         self.triBandRadioCoordinator = triBandRadioCoordinator
         self.crewRadarStore = crewRadarStore
+        self.favoritesPersistenceService = favoritesPersistenceService
+        self.geohashChatActivityTracker = geohashChatActivityTracker
+        self.homeFeedManager = homeFeedManager
+        self.localWebOfTrustService = localWebOfTrustService
+        self.locationNotesPool = locationNotesPool
         self.locationStateManager = locationStateManager
         self.networkActivationService = networkActivationService
+        self.nostrFollowsStore = nostrFollowsStore
+        self.nostrIdentityBridge = nostrIdentityBridge
+        self.nostrProfileStore = nostrProfileStore
+        self.notificationService = notificationService
         self.pttPreferences = pttPreferences
         self.pushWakeupService = pushWakeupService
+        self.torManager = torManager
     }
     #endif
 
@@ -69,14 +130,26 @@ struct AppViewServices: Equatable {
     var cashuWalletStore: CashuWalletStore { injectedCashuWalletStore ?? .shared }
 
     nonisolated static func == (lhs: AppViewServices, rhs: AppViewServices) -> Bool {
-        let sharedMatch = lhs.bridgeService === rhs.bridgeService
+        let sharedMatch = lhs.boardStore === rhs.boardStore
+            && lhs.blossomMediaService === rhs.blossomMediaService
+            && lhs.bridgeService === rhs.bridgeService
             && lhs.injectedCashuWalletStore === rhs.injectedCashuWalletStore
             && lhs.triBandRadioCoordinator === rhs.triBandRadioCoordinator
             && lhs.crewRadarStore === rhs.crewRadarStore
+            && lhs.favoritesPersistenceService === rhs.favoritesPersistenceService
+            && lhs.geohashChatActivityTracker === rhs.geohashChatActivityTracker
+            && lhs.homeFeedManager === rhs.homeFeedManager
+            && lhs.localWebOfTrustService === rhs.localWebOfTrustService
+            && lhs.locationNotesPool === rhs.locationNotesPool
             && lhs.locationStateManager === rhs.locationStateManager
             && lhs.networkActivationService === rhs.networkActivationService
+            && lhs.nostrFollowsStore === rhs.nostrFollowsStore
+            && lhs.nostrIdentityBridge === rhs.nostrIdentityBridge
+            && lhs.nostrProfileStore === rhs.nostrProfileStore
+            && lhs.notificationService === rhs.notificationService
             && lhs.pttPreferences === rhs.pttPreferences
             && lhs.pushWakeupService === rhs.pushWakeupService
+            && lhs.torManager === rhs.torManager
         #if os(iOS)
         return sharedMatch
             && lhs.systemPTTChannelManager === rhs.systemPTTChannelManager
@@ -151,23 +224,15 @@ struct AppEnvironmentModels: Equatable {
     }
 }
 
-private struct AppEnvironmentModelsKey: EnvironmentKey {
-    static let defaultValue: AppEnvironmentModels? = nil
-}
-
-private struct ComposerDraftModelKey: EnvironmentKey {
-    static let defaultValue: ComposerDraftModel? = nil
-}
-
 extension EnvironmentValues {
-    var appEnvironmentModels: AppEnvironmentModels? {
-        get { self[AppEnvironmentModelsKey.self] }
-        set { self[AppEnvironmentModelsKey.self] = newValue }
-    }
+    @Entry var appEnvironmentModels: AppEnvironmentModels?
+    @Entry private var appViewServicesStorage: AppViewServices?
+    @Entry var composerDraftModel: ComposerDraftModel?
 
-    var composerDraftModel: ComposerDraftModel? {
-        get { self[ComposerDraftModelKey.self] }
-        set { self[ComposerDraftModelKey.self] = newValue }
+    @MainActor
+    var appViewServices: AppViewServices {
+        get { appViewServicesStorage ?? .live }
+        set { appViewServicesStorage = newValue }
     }
 }
 
@@ -199,6 +264,7 @@ extension View {
     func installAppEnvironment(_ models: AppEnvironmentModels) -> some View {
         self
             .environment(\.appEnvironmentModels, models)
+            .environment(\.appViewServices, models.viewServices)
             .environment(models.publicChatModel)
             .environment(models.privateInboxModel)
             .environment(models.privateConversationModel)
