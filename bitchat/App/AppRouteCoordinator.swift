@@ -60,7 +60,7 @@ final class AppRouteCoordinator {
         ObservationToken.observe({ [weak self] in
             self?.conversations.selectedPrivatePeerID
         }) { [weak self] peerID in
-            guard let self, let peerID else { return }
+            guard let self, self.chatViewModel.isAppActive, let peerID else { return }
             self.clearDeliveredNotifications(forPrivatePeer: peerID)
         }
         .store(in: &observations)
@@ -305,20 +305,40 @@ final class AppRouteCoordinator {
     }
 
     private func clearDeliveredNotifications(forPrivatePeer peerID: PeerID) {
-        var threads: Set<String> = [
-            NotificationService.directThreadID(for: peerID.id),
-            NotificationService.verificationThreadID(for: peerID),
-            NotificationServiceProcessor.suppressedThreadID
-        ]
+        var threads: Set<String> = [NotificationServiceProcessor.suppressedThreadID]
         if peerID.isGroup {
+            threads.insert(NotificationService.directThreadID(for: peerID.id))
+            threads.insert(NotificationService.verificationThreadID(for: peerID))
             threads.insert(NotificationService.groupThreadID(for: peerID))
         } else {
-            threads.insert(NotificationService.directThreadID(for: chatViewModel.canonicalMuteKey(for: peerID)))
-        }
-        if models.privateInboxModel.unreadPeerIDs.isEmpty {
-            threads.insert(NotificationServiceProcessor.genericPrivateThreadID)
+            for alias in notificationAliases(for: peerID) {
+                threads.insert(NotificationService.directThreadID(for: alias.id))
+                threads.insert(NotificationService.verificationThreadID(for: alias))
+                threads.insert(NotificationService.directThreadID(for: chatViewModel.canonicalMuteKey(for: alias)))
+            }
         }
         clearDeliveredNotifications(threads: threads)
+    }
+
+    private func notificationAliases(for peerID: PeerID) -> Set<PeerID> {
+        var aliases: Set<PeerID> = [peerID]
+        let resolved = chatViewModel.peerUnreadAliases(for: peerID)
+        if let noiseKeyPeerID = resolved.noiseKeyPeerID {
+            aliases.insert(noiseKeyPeerID)
+            aliases.insert(noiseKeyPeerID.toShort())
+        }
+        if let nostrPeerID = resolved.nostrPeerID {
+            aliases.insert(nostrPeerID)
+        }
+        return aliases
+    }
+
+    private func clearActivePrivateSelectionNotificationsIfNeeded() {
+        guard chatViewModel.isAppActive,
+              let selectedPeerID = conversations.selectedPrivatePeerID else {
+            return
+        }
+        clearDeliveredNotifications(forPrivatePeer: selectedPeerID)
     }
 
     private func clearDeliveredNotifications(threads: Set<String>) {
@@ -384,6 +404,7 @@ final class AppRouteCoordinator {
         guard chatViewModel.networkActivationAllowed else { return }
         if chatViewModel.backgroundWakeStoresAreReady {
             drainPendingPushAuthenticatedHandoffs(activeIdentity: nil, explicitOpenPeerID: nil)
+            clearActivePrivateSelectionNotificationsIfNeeded()
             return
         }
         guard pendingHandoffDrainTask == nil else { return }
@@ -407,6 +428,7 @@ final class AppRouteCoordinator {
                 return
             }
             self.drainPendingPushAuthenticatedHandoffs(activeIdentity: nil, explicitOpenPeerID: nil)
+            self.clearActivePrivateSelectionNotificationsIfNeeded()
         }
     }
 

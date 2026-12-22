@@ -2419,6 +2419,162 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             }
         }
     }
+
+    @Test("Opening a DM clears authenticated peer aliases without clearing genericPrivateThreadID or unrelated threads")
+    func clearDeliveredNotificationsExpandsAuthenticatedAliasesWithoutClearingGenericPrivateThread() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let clearedThreads = Box<[Set<String>]>([])
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: makeDeps(
+                    locationManager: makeLocationManager(),
+                    clearedThreads: clearedThreads
+                ),
+                transport: MockTransport()
+            )
+
+            let aliceNoise = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let aliceStable = PeerID(hexData: aliceNoise)
+            let aliceShort = aliceStable.toShort()
+            let aliceFingerprint = aliceNoise.sha256Fingerprint()
+            let aliceNostr = try NostrIdentity.generate()
+            let aliceNostrHex = aliceNostr.publicKeyHex.lowercased()
+            let aliceNostrPeer = PeerID(nostr_: aliceNostrHex)
+            let aliceGeoDM = PeerID(nostr_: aliceNostrHex, geohash: "u4pru")
+            let groupPeer = PeerID(str: "group_deadbeef01234567")
+
+            FavoritesPersistenceService.shared.addFavorite(
+                peerNoisePublicKey: aliceNoise,
+                peerNostrPublicKey: aliceNostr.npub,
+                peerNickname: "Alice"
+            )
+            NostrPeerInteropStore.shared.recordMode(.bitchatNIP44v2, forPubkeyHex: aliceNostrHex)
+            defer {
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: aliceNoise)
+                NostrPeerInteropStore.shared.resetForPanic()
+            }
+            runtime.chatViewModel.registerNostrKeyMapping(aliceNostrHex, for: aliceNostrPeer)
+            runtime.chatViewModel.registerNostrKeyMapping(aliceNostrHex, for: aliceGeoDM)
+            runtime.chatViewModel.registerGeoDMGeohash("u4pru", for: aliceGeoDM)
+
+            // Opening via short peer ID clears all authenticated aliases without clearing genericPrivateThreadID.
+            runtime.handleNotificationResponse(
+                identifier: "private-alice-short",
+                userInfo: ["peerID": aliceShort.id]
+            )
+            let shortBatch = try #require(clearedThreads.withLock { $0.last })
+            #expect(shortBatch.contains(NotificationService.directThreadID(for: aliceShort.id)))
+            #expect(shortBatch.contains(NotificationService.directThreadID(for: aliceStable.id)))
+            #expect(shortBatch.contains(NotificationService.directThreadID(for: aliceFingerprint)))
+            #expect(shortBatch.contains(NotificationService.directThreadID(for: aliceNostrPeer.id)))
+            #expect(shortBatch.contains(NotificationService.verificationThreadID(for: aliceShort)))
+            #expect(shortBatch.contains(NotificationService.verificationThreadID(for: aliceStable)))
+            #expect(shortBatch.contains(NotificationService.verificationThreadID(for: aliceNostrPeer)))
+            #expect(!shortBatch.contains(NotificationServiceProcessor.genericPrivateThreadID))
+            #expect(!shortBatch.contains(NotificationService.directThreadID(for: aliceGeoDM.id)))
+            #expect(!shortBatch.contains(NotificationService.groupThreadID(for: groupPeer)))
+
+            // Opening via the bound account-DM nostr alias clears the same authenticated alias set.
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.handleNotificationResponse(
+                identifier: "private-alice-nostr",
+                userInfo: ["peerID": aliceNostrPeer.id]
+            )
+            let nostrBatch = try #require(clearedThreads.withLock { $0.last })
+            #expect(nostrBatch.contains(NotificationService.directThreadID(for: aliceNostrPeer.id)))
+            #expect(nostrBatch.contains(NotificationService.directThreadID(for: aliceStable.id)))
+            #expect(nostrBatch.contains(NotificationService.directThreadID(for: aliceShort.id)))
+            #expect(nostrBatch.contains(NotificationService.directThreadID(for: aliceFingerprint)))
+            #expect(!nostrBatch.contains(NotificationServiceProcessor.genericPrivateThreadID))
+            #expect(!nostrBatch.contains(NotificationService.directThreadID(for: aliceGeoDM.id)))
+
+            // Location GeoDM stays isolated from Alice's account/mesh aliases and never clears genericPrivateThreadID.
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.handleNotificationResponse(
+                identifier: "private-alice-geodm",
+                userInfo: ["peerID": aliceGeoDM.id]
+            )
+            let geoBatch = try #require(clearedThreads.withLock { $0.last })
+            #expect(geoBatch.contains(NotificationService.directThreadID(for: aliceGeoDM.id)))
+            #expect(geoBatch.contains(NotificationService.verificationThreadID(for: aliceGeoDM)))
+            #expect(!geoBatch.contains(NotificationService.directThreadID(for: aliceStable.id)))
+            #expect(!geoBatch.contains(NotificationService.directThreadID(for: aliceShort.id)))
+            #expect(!geoBatch.contains(NotificationService.directThreadID(for: aliceNostrPeer.id)))
+            #expect(!geoBatch.contains(NotificationServiceProcessor.genericPrivateThreadID))
+
+            // Group chats clear only their own group/direct threads and never clear genericPrivateThreadID.
+            clearedThreads.withLock { $0.removeAll() }
+            runtime.handleNotificationResponse(
+                identifier: "private-group",
+                userInfo: ["peerID": groupPeer.id]
+            )
+            let groupBatch = try #require(clearedThreads.withLock { $0.last })
+            #expect(groupBatch.contains(NotificationService.groupThreadID(for: groupPeer)))
+            #expect(groupBatch.contains(NotificationService.directThreadID(for: groupPeer.id)))
+            #expect(!groupBatch.contains(NotificationServiceProcessor.genericPrivateThreadID))
+        }
+    }
+
+    @Test("Background selection changes skip notification clearing until foreground activation")
+    func backgroundSelectionMigrationDefersNotificationClearUntilForegroundActivation() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let clearedThreads = Box<[Set<String>]>([])
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: makeDeps(
+                    locationManager: makeLocationManager(),
+                    clearedThreads: clearedThreads
+                ),
+                transport: MockTransport()
+            )
+
+            let aliceNoise = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let aliceStable = PeerID(hexData: aliceNoise)
+            let aliceShort = aliceStable.toShort()
+            let aliceFingerprint = aliceNoise.sha256Fingerprint()
+            let aliceNostr = try NostrIdentity.generate()
+            let aliceNostrPeer = PeerID(nostr_: aliceNostr.publicKeyHex.lowercased())
+
+            FavoritesPersistenceService.shared.addFavorite(
+                peerNoisePublicKey: aliceNoise,
+                peerNostrPublicKey: aliceNostr.npub,
+                peerNickname: "Alice"
+            )
+            defer {
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: aliceNoise)
+            }
+
+            runtime.chatViewModel.setAppActive(false)
+            clearedThreads.withLock { $0.removeAll() }
+
+            runtime.chatViewModel.selectedPrivateChatPeer = aliceShort
+            try await Task.sleep(nanoseconds: 50_000_000)
+            #expect(clearedThreads.withLock { $0.isEmpty })
+
+            runtime.handleDidBecomeActiveNotification()
+            let didClear = await TestHelpers.waitUntil(
+                {
+                    clearedThreads.withLock { batches in
+                        batches.contains {
+                            $0.contains(NotificationService.directThreadID(for: aliceStable.id))
+                        }
+                    }
+                },
+                timeout: TestConstants.longTimeout
+            )
+            #expect(didClear)
+            let cleared = clearedThreads.withLock { $0 }
+            let matching = try #require(cleared.first {
+                $0.contains(NotificationService.directThreadID(for: aliceStable.id))
+            })
+            #expect(matching.contains(NotificationService.directThreadID(for: aliceShort.id)))
+            #expect(matching.contains(NotificationService.directThreadID(for: aliceFingerprint)))
+            #expect(matching.contains(NotificationService.directThreadID(for: aliceNostrPeer.id)))
+            #expect(!matching.contains(NotificationServiceProcessor.genericPrivateThreadID))
+        }
+    }
 }
 
 private actor WakeAsyncGate {
