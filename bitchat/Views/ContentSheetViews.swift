@@ -262,9 +262,11 @@ struct ContentPeopleListView: View {
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @Environment(PeerListModel.self) private var peerListModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.dismiss) private var dismiss
-    private let bridgeService = BridgeService.shared
     @ThemedPalette private var palette
+
+    private var bridgeService: BridgeService { viewServices.bridgeService }
 
     @Binding var showSidebar: Bool
     @Binding var showVerifySheet: Bool

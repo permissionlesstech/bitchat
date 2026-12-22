@@ -395,7 +395,7 @@ private extension ChatViewModelBootstrapper {
                 // the filter here is defense-in-depth for entries that slip
                 // past the purge (e.g. re-synced from a nearby peer), and it
                 // only resolves connected peers or favorites.
-                let clearedThrough = MeshEchoSettings.clearedThrough ?? .distantPast
+                let clearedThrough = MeshEchoSettings.clearedThrough(in: viewModel.userDefaults) ?? .distantPast
                 let archived = allArchived.filter {
                     $0.timestamp > clearedThrough && !viewModel.isPeerBlocked($0.senderPeerID)
                 }
@@ -1062,7 +1062,7 @@ private extension ChatViewModelBootstrapper {
         NotificationCenter.default.addObserver(
             viewModel,
             selector: #selector(ChatViewModel.handlePeerStatusUpdate(_:)),
-            name: Notification.Name("peerStatusUpdated"),
+            name: .peerStatusUpdated,
             object: nil
         )
     }
