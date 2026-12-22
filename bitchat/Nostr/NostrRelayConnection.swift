@@ -1,3 +1,4 @@
+import BitLogger
 import Combine
 import Foundation
 import os
@@ -41,21 +42,38 @@ final class URLSessionWebSocketTaskAdapter: NostrRelayConnectionProtocol, @unche
         base.receive(completionHandler: completionHandler)
     }
 
+    private enum PingCallbackState {
+        case pending
+        case completed(hadError: Bool)
+    }
+
     /// Wraps `pongReceiveHandler` in a one-shot lock so duplicate CFNetwork
     /// callbacks (e.g. concurrent pong and socket teardown/cancellation) invoke
-    /// the downstream handler at most once.
+    /// the downstream handler at most once, logging if a non-nil teardown error
+    /// arrives after an initial pong.
     static func makeOneShotPingHandler(
         _ pongReceiveHandler: @escaping @Sendable (Error?) -> Void
     ) -> @Sendable (Error?) -> Void {
-        let completed = OSAllocatedUnfairLock(initialState: false)
+        let state = OSAllocatedUnfairLock(initialState: PingCallbackState.pending)
         return { error in
-            let shouldInvoke = completed.withLock { alreadyCompleted -> Bool in
-                if alreadyCompleted { return false }
-                alreadyCompleted = true
-                return true
+            let previous = state.withLock { current -> PingCallbackState in
+                let prior = current
+                if case .pending = current {
+                    current = .completed(hadError: error != nil)
+                }
+                return prior
             }
-            guard shouldInvoke else { return }
-            pongReceiveHandler(error)
+            switch previous {
+            case .pending:
+                pongReceiveHandler(error)
+            case .completed(let hadError):
+                if !hadError, let error {
+                    SecureLogger.debug(
+                        "Ignored trailing WebSocket ping error after pong (code=\((error as NSError).code))",
+                        category: .nostr
+                    )
+                }
+            }
         }
     }
 
@@ -64,11 +82,12 @@ final class URLSessionWebSocketTaskAdapter: NostrRelayConnectionProtocol, @unche
     }
 }
 
-private struct URLSessionAdapter: NostrRelaySessionProtocol {
-    let base: URLSession
+private struct TorURLSessionAdapter: NostrRelaySessionProtocol {
+    let torURLSession: TorURLSession
+    let context: TorURLSession.IsolationContext
 
     func webSocketTask(with url: URL) -> NostrRelayConnectionProtocol {
-        let task = base.webSocketTask(with: url)
+        let task = torURLSession.webSocketTask(for: context, with: url)
         // Byte bound per inbound frame; without it the per-relay buffer cap
         // (nostrInboundPerRelayBufferCap) bounds FRAMES but not BYTES, and a
         // hostile relay could pile up cap × 1 MiB (URLSession default) per
@@ -150,8 +169,8 @@ extension NostrRelayManagerDependencies {
             userTorEnabled: { NetworkActivationService.shared.userTorEnabled },
             hasMutualFavorites: { !FavoritesPersistenceService.shared.mutualFavorites.isEmpty },
             hasLocationPermission: { LocationChannelManager.shared.permissionState == .authorized },
-            mutualFavoritesPublisher: FavoritesPersistenceService.shared.$mutualFavorites.eraseToAnyPublisher(),
-            locationPermissionPublisher: LocationChannelManager.shared.$permissionState.eraseToAnyPublisher(),
+            mutualFavoritesPublisher: ObservationToken.publisher { FavoritesPersistenceService.shared.mutualFavorites },
+            locationPermissionPublisher: ObservationToken.publisher { LocationChannelManager.shared.permissionState },
             torEnforced: { TorManager.shared.torEnforced },
             torIsReady: { TorManager.shared.isReady },
             torIsForeground: { TorManager.shared.isForeground() },
@@ -161,7 +180,7 @@ extension NostrRelayManagerDependencies {
                     completion(ready)
                 }
             },
-            makeSession: { URLSessionAdapter(base: TorURLSession.shared.session(for: .nostrDM)) },
+            makeSession: { TorURLSessionAdapter(torURLSession: .shared, context: .nostrDM) },
             scheduleAfter: { delay, action in
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
             },
@@ -171,35 +190,22 @@ extension NostrRelayManagerDependencies {
                 if case .location = LocationChannelManager.shared.selectedChannel { return true }
                 return false
             },
-            selectedChannelPublisher: LocationChannelManager.shared.$selectedChannel.eraseToAnyPublisher(),
+            selectedChannelPublisher: ObservationToken.publisher { LocationChannelManager.shared.selectedChannel },
             hasNostrGroups: { NetworkActivationService.shared.hasNostrGroups },
-            hasNostrGroupsPublisher: NetworkActivationService.shared.$hasNostrGroups.eraseToAnyPublisher(),
+            hasNostrGroupsPublisher: ObservationToken.publisher { NetworkActivationService.shared.hasNostrGroups },
             hasFollowedAuthors: {
                 !NostrFollowsStore.shared.allFollowedPubkeys.isEmpty
                     || NostrProfileStore.shared.isPublicHandleEnabled
             },
-            hasFollowedAuthorsPublisher: Publishers.Merge(
-                NotificationCenter.default.publisher(for: NostrFollowsStore.didChangeNotification)
-                    .receive(on: DispatchQueue.main)
-                    .compactMap { note -> Bool? in
-                        MainActor.assumeIsolated {
-                            guard note.object as AnyObject? === NostrFollowsStore.shared else { return nil }
-                            return !NostrFollowsStore.shared.allFollowedPubkeys.isEmpty
-                                || NostrProfileStore.shared.isPublicHandleEnabled
-                        }
-                    },
-                NotificationCenter.default.publisher(for: NostrProfileStore.didChangeNotification)
-                    .receive(on: DispatchQueue.main)
-                    .compactMap { note -> Bool? in
-                        MainActor.assumeIsolated {
-                            guard note.object as AnyObject? === NostrProfileStore.shared else { return nil }
-                            return !NostrFollowsStore.shared.allFollowedPubkeys.isEmpty
-                                || NostrProfileStore.shared.isPublicHandleEnabled
-                        }
-                    }
-            ).eraseToAnyPublisher(),
+            hasFollowedAuthorsPublisher: ObservationToken.publisher {
+                !NostrFollowsStore.shared.allFollowedPubkeys.isEmpty
+                    || NostrProfileStore.shared.isPublicHandleEnabled
+            }
+            .dropFirst()
+            .removeDuplicates()
+            .eraseToAnyPublisher(),
             makeSessionForContext: { context in
-                URLSessionAdapter(base: TorURLSession.shared.session(for: context))
+                TorURLSessionAdapter(torURLSession: .shared, context: context)
             },
             evictSessionForContext: { context in
                 TorURLSession.shared.evictSession(for: context)

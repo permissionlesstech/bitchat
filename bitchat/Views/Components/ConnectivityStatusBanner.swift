@@ -96,7 +96,8 @@ enum ConnectivityBannerAction: Equatable {
 /// panic wipes, or transient Tor reconnect progress.
 struct ConnectivityStatusBanner: View {
     let issue: ConnectivityIssue
-    var onRetryTor: () -> Void = { TorManager.shared.retryBootstrap() }
+    var onRetryTor: (() -> Void)? = nil
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette
 
@@ -174,7 +175,13 @@ struct ConnectivityStatusBanner: View {
                 }
                 .buttonStyle(.plain)
             case .retryTor:
-                Button(action: onRetryTor) {
+                Button(action: {
+                    if let onRetryTor {
+                        onRetryTor()
+                    } else {
+                        viewServices.torManager.retryBootstrap()
+                    }
+                }) {
                     label
                 }
                 .buttonStyle(.plain)
@@ -231,7 +238,8 @@ struct ConnectivityStatusBanner: View {
                                 .frame(height: 0.5)
                         }
                 } else {
-                    palette.cardBackground
+                    Rectangle()
+                        .fill(palette.cardBackground)
                         .overlay(alignment: .bottom) {
                             Rectangle()
                                 .fill(palette.divider)
@@ -239,9 +247,11 @@ struct ConnectivityStatusBanner: View {
                         }
                 }
             } else {
-                Color.red.opacity(0.12)
+                Rectangle()
+                    .fill(Color.red.opacity(0.12))
             }
         }
+        .clipped()
         .accessibilityElement(children: .combine)
     }
 }
