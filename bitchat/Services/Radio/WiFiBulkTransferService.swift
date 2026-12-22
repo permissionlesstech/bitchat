@@ -29,10 +29,10 @@
 
 import BitFoundation
 import BitLogger
-import Combine
 import CryptoKit
 import Foundation
 import Network
+import Observation
 import Security
 
 // MARK: - Telemetry & Errors
@@ -522,8 +522,9 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
 
 // MARK: - WiFiBulkTransferService
 
+@Observable
 @MainActor
-final class WiFiBulkTransferService: ObservableObject {
+final class WiFiBulkTransferService {
     static let shared = WiFiBulkTransferService()
 
     enum Limits {
@@ -563,34 +564,34 @@ final class WiFiBulkTransferService: ObservableObject {
         var didSendAccept: Bool
     }
 
-    @Published private(set) var isEnabled: Bool
-    @Published private(set) var activeTransferCount: Int = 0
-    @Published private(set) var lastTransferStats: WiFiBulkTransferStats?
-    @Published private(set) var completedBurstCount: Int = 0
+    private(set) var isEnabled: Bool
+    private(set) var activeTransferCount: Int = 0
+    private(set) var lastTransferStats: WiFiBulkTransferStats?
+    private(set) var completedBurstCount: Int = 0
 
-    private let backend: any WiFiBulkLinkBackend
-    private let now: () -> Date
-    private let userDefaults: UserDefaults
-    private let offerTimeoutSeconds: TimeInterval
-    private let transferTimeoutSeconds: TimeInterval
-    private let transferProgressManager: TransferProgressManager
+    @ObservationIgnored private let backend: any WiFiBulkLinkBackend
+    @ObservationIgnored private let now: () -> Date
+    @ObservationIgnored private let userDefaults: UserDefaults
+    @ObservationIgnored private let offerTimeoutSeconds: TimeInterval
+    @ObservationIgnored private let transferTimeoutSeconds: TimeInterval
+    @ObservationIgnored private let transferProgressManager: TransferProgressManager
 
-    private var outboundTransfers: [String: OutboundPendingTransfer] = [:]
-    private var inboundTransfers: [String: InboundPendingTransfer] = [:]
+    @ObservationIgnored private var outboundTransfers: [String: OutboundPendingTransfer] = [:]
+    @ObservationIgnored private var inboundTransfers: [String: InboundPendingTransfer] = [:]
 
     // MARK: - Wiring (closure-injected)
 
-    var sendOfferPayload: (@MainActor (_ payload: Data, _ peerID: PeerID) -> Void)?
-    var sendAcceptPayload: (@MainActor (_ payload: Data, _ peerID: PeerID) -> Void)?
-    var isPeerBlocked: (@MainActor (_ peerID: PeerID) -> Bool)?
+    @ObservationIgnored var sendOfferPayload: (@MainActor (_ payload: Data, _ peerID: PeerID) -> Void)?
+    @ObservationIgnored var sendAcceptPayload: (@MainActor (_ payload: Data, _ peerID: PeerID) -> Void)?
+    @ObservationIgnored var isPeerBlocked: (@MainActor (_ peerID: PeerID) -> Bool)?
     /// Fail-closed authorization gate: only verified or mutual-favorite peers may
     /// auto-trigger outbound P2P Wi-Fi/mDNS connections on an inbound offer.
-    var isPeerAuthorizedForAutoAccept: (@MainActor (_ peerID: PeerID) -> Bool)?
-    var peerSupportsWiFiBulk: (@MainActor (_ peerID: PeerID) -> Bool)?
-    var hasEstablishedNoiseSession: (@MainActor (_ peerID: PeerID) -> Bool)?
-    var onAvailabilityChanged: (@MainActor (_ advertised: Bool) -> Void)?
-    var onReceivedPrivateFile: (@MainActor (_ packet: BitchatFilePacket, _ from: PeerID, _ transferID: String) -> Void)?
-    var onBlockedOutboundTransferCancelled: (@MainActor (_ transferID: String) -> Void)?
+    @ObservationIgnored var isPeerAuthorizedForAutoAccept: (@MainActor (_ peerID: PeerID) -> Bool)?
+    @ObservationIgnored var peerSupportsWiFiBulk: (@MainActor (_ peerID: PeerID) -> Bool)?
+    @ObservationIgnored var hasEstablishedNoiseSession: (@MainActor (_ peerID: PeerID) -> Bool)?
+    @ObservationIgnored var onAvailabilityChanged: (@MainActor (_ advertised: Bool) -> Void)?
+    @ObservationIgnored var onReceivedPrivateFile: (@MainActor (_ packet: BitchatFilePacket, _ from: PeerID, _ transferID: String) -> Void)?
+    @ObservationIgnored var onBlockedOutboundTransferCancelled: (@MainActor (_ transferID: String) -> Void)?
 
     var isWiFiAwareSupported: Bool { backend.isWiFiAwareSupported }
 
