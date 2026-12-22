@@ -6,7 +6,7 @@
 // For more information, see <https://unlicense.org>
 //
 
-import Combine
+import Observation
 import Testing
 @testable import bitchat
 
@@ -23,23 +23,28 @@ struct LocationPresenceStoreTests {
         #expect(store.geoNicknames["aa"] == "alicia")
     }
 
-    /// Every write republishes, and the people list rebuilds on these
-    /// publishers, so pruning that removes nothing must not write.
+    /// Every tracked write invalidates observers, and the people list rebuilds
+    /// on these revisions, so pruning that removes nothing must not invalidate.
     @Test func pruningThatRemovesNothingDoesNotRepublish() {
         let store = LocationPresenceStore()
         store.markTeleported("aa")
         store.setNickname("alice", for: "aa")
 
-        var changes = 0
-        let cancellable = store.objectWillChange.sink { _ in changes += 1 }
+        let changes = ObservationCounter()
+        withObservationTracking {
+            _ = store.teleportedGeoRevision
+            _ = store.geoNicknamesRevision
+            _ = store.currentGeohash
+        } onChange: {
+            changes.increment()
+        }
         store.retainTeleportedGeo(keeping: ["aa", "bb"])
         store.clearTeleported("cc")
-        #expect(changes == 0)
+        #expect(changes.value == 0)
 
         store.retainTeleportedGeo(keeping: ["bb"])
-        #expect(changes == 1)
+        #expect(changes.value == 1)
         #expect(store.teleportedGeo.isEmpty)
-        _ = cancellable
     }
 
     /// A cleared key must leave no entry in the eviction order. A stale entry
