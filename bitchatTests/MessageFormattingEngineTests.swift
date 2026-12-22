@@ -133,7 +133,8 @@ struct MessageFormattingEngineTests {
             "WWW.EXAMPLE.COM",
             "Visit WwW.example.com/docs",
             "Https://example.com",
-            "HTTP://example.com"
+            "HTTP://example.com",
+            "http://example.com"
         ]
         for content in urlInputs {
             let hints = MessageFormattingEngine.scanContentHints(in: content)
@@ -149,6 +150,8 @@ struct MessageFormattingEngineTests {
             "Www ",
             "ww.",
             "HTTP 404 on example.com",
+            "http 404 on example.com",
+            "the https certificate expired",
             "hTtP example.com"
         ]
         for content in plainInputs {
