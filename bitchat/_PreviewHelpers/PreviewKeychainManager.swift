@@ -6,6 +6,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+#if DEBUG
 import BitFoundation
 import Foundation
 
@@ -138,3 +139,4 @@ final class PreviewKeychainManager: KeychainManagerProtocol, @unchecked Sendable
         serviceStorage.removeValue(forKey: service)
     }
 }
+#endif
