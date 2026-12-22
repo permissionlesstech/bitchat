@@ -317,17 +317,24 @@ final class PTTPreferences {
     private(set) var isAutoListenMuted: Bool
     private(set) var policyRevision: UInt64 = 0
 
+    @ObservationIgnored private let userDefaults: UserDefaults
+    @ObservationIgnored private nonisolated let notificationCenter: NotificationCenter
     @ObservationIgnored private nonisolated(unsafe) var observer: NSObjectProtocol?
     @ObservationIgnored private nonisolated(unsafe) var privacyModeObserver: NSObjectProtocol?
     @ObservationIgnored private var lastPoliciesMap: [String: String]
 
-    private init() {
-        self.liveVoiceEnabled = PTTSettings.liveVoiceEnabled
-        self.toneCuesEnabled = PTTSettings.toneCuesEnabled
-        self.publicAutoPlayEnabled = PTTSettings.publicAutoPlayEnabled
+    init(
+        userDefaults: UserDefaults = .standard,
+        notificationCenter: NotificationCenter = .default
+    ) {
+        self.userDefaults = userDefaults
+        self.notificationCenter = notificationCenter
+        self.liveVoiceEnabled = PTTSettings.liveVoiceEnabled(in: userDefaults)
+        self.toneCuesEnabled = PTTSettings.toneCuesEnabled(in: userDefaults)
+        self.publicAutoPlayEnabled = PTTSettings.publicAutoPlayEnabled(in: userDefaults)
         self.isAutoListenMuted = PTTSettings.isAutoListenMuted
-        self.lastPoliciesMap = (UserDefaults.standard.dictionary(forKey: PTTSettings.chatAutoListenPoliciesKey) as? [String: String]) ?? [:]
-        observer = NotificationCenter.default.addObserver(
+        self.lastPoliciesMap = (userDefaults.dictionary(forKey: PTTSettings.chatAutoListenPoliciesKey) as? [String: String]) ?? [:]
+        observer = notificationCenter.addObserver(
             forName: PTTSettings.liveVoiceDidChangeNotification,
             object: nil,
             queue: .main
@@ -336,7 +343,7 @@ final class PTTPreferences {
                 self?.syncFromSettings()
             }
         }
-        privacyModeObserver = NotificationCenter.default.addObserver(
+        privacyModeObserver = notificationCenter.addObserver(
             forName: PrivacyModeSettings.didChangeNotification,
             object: nil,
             queue: .main
@@ -349,25 +356,25 @@ final class PTTPreferences {
 
     deinit {
         if let observer {
-            NotificationCenter.default.removeObserver(observer)
+            notificationCenter.removeObserver(observer)
         }
         if let privacyModeObserver {
-            NotificationCenter.default.removeObserver(privacyModeObserver)
+            notificationCenter.removeObserver(privacyModeObserver)
         }
     }
 
     func setLiveVoiceEnabled(_ enabled: Bool) {
-        PTTSettings.liveVoiceEnabled = enabled
+        PTTSettings.setLiveVoiceEnabled(enabled, in: userDefaults)
         syncFromSettings()
     }
 
     func setToneCuesEnabled(_ enabled: Bool) {
-        PTTSettings.toneCuesEnabled = enabled
+        PTTSettings.setToneCuesEnabled(enabled, in: userDefaults)
         syncFromSettings()
     }
 
     func setPublicAutoPlayEnabled(_ enabled: Bool) {
-        PTTSettings.publicAutoPlayEnabled = enabled
+        PTTSettings.setPublicAutoPlayEnabled(enabled, in: userDefaults)
         syncFromSettings()
     }
 
@@ -382,7 +389,7 @@ final class PTTPreferences {
 
     func chatAutoListenPolicy(for key: String, fallbackKeys: [String] = []) -> PTTAutoListenPolicy {
         _ = policyRevision
-        return PTTSettings.chatAutoListenPolicy(for: key, fallbackKeys: fallbackKeys)
+        return PTTSettings.chatAutoListenPolicy(for: key, fallbackKeys: fallbackKeys, in: userDefaults)
     }
 
     func setChatAutoListenPolicy(
@@ -390,16 +397,16 @@ final class PTTPreferences {
         for key: String,
         clearingLegacyKeys legacyKeys: [String] = []
     ) {
-        PTTSettings.setChatAutoListenPolicy(policy, for: key, clearingLegacyKeys: legacyKeys)
+        PTTSettings.setChatAutoListenPolicy(policy, for: key, clearingLegacyKeys: legacyKeys, in: userDefaults)
         syncFromSettings()
     }
 
     private func syncFromSettings() {
-        let live = PTTSettings.liveVoiceEnabled
-        let tones = PTTSettings.toneCuesEnabled
-        let publicAuto = PTTSettings.publicAutoPlayEnabled
+        let live = PTTSettings.liveVoiceEnabled(in: userDefaults)
+        let tones = PTTSettings.toneCuesEnabled(in: userDefaults)
+        let publicAuto = PTTSettings.publicAutoPlayEnabled(in: userDefaults)
         let muted = PTTSettings.isAutoListenMuted
-        let policies = (UserDefaults.standard.dictionary(forKey: PTTSettings.chatAutoListenPoliciesKey) as? [String: String]) ?? [:]
+        let policies = (userDefaults.dictionary(forKey: PTTSettings.chatAutoListenPoliciesKey) as? [String: String]) ?? [:]
         if liveVoiceEnabled != live { liveVoiceEnabled = live }
         if toneCuesEnabled != tones { toneCuesEnabled = tones }
         if publicAutoPlayEnabled != publicAuto { publicAutoPlayEnabled = publicAuto }

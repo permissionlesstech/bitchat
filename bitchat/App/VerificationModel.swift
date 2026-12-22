@@ -126,7 +126,7 @@ final class VerificationModel {
         // Rebuild peer rows so PeerList / DM header pick up the new display name
         // without waiting for an unrelated mesh event.
         chatViewModel.unifiedPeerService.refreshPeers()
-        NotificationCenter.default.post(name: Notification.Name("peerStatusUpdated"), object: nil)
+        NotificationCenter.default.post(name: .peerStatusUpdated, object: nil)
         trustRevision &+= 1
     }
 
@@ -204,7 +204,7 @@ final class VerificationModel {
         // are signalled via this notification rather than a published
         // property, so an open fingerprint sheet refreshes its vouched badge
         // live when a vouch batch is accepted.
-        NotificationCenter.default.publisher(for: Notification.Name("peerStatusUpdated"))
+        NotificationCenter.default.publisher(for: .peerStatusUpdated)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.trustRevision &+= 1

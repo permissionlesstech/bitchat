@@ -105,7 +105,6 @@ final class NostrFollowsStore {
 
     static let shared = NostrFollowsStore()
     static let maxExplicitFollows = 250
-    static let didChangeNotification = Notification.Name("bitchat.nostrFollowsDidChange")
 
     private static let keychainService = "chat.bitchat.nostr.follows"
     private static let storageKey = "followed-authors"
@@ -434,7 +433,6 @@ final class NostrFollowsStore {
         }
         if aliasesChanged || explicitChanged || favsChanged || mergedChanged || geoChanged {
             lookupRevision &+= 1
-            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
         }
     }
 
@@ -454,7 +452,6 @@ final class NostrFollowsStore {
         allFollowedPubkeys.removeAll(keepingCapacity: false)
         followedPubkeysByGeohash.removeAll(keepingCapacity: false)
         lookupRevision &+= 1
-        NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
     }
 
     private func resetExplicitStorage() {

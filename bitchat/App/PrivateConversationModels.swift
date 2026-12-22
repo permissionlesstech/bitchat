@@ -757,7 +757,7 @@ final class PrivateConversationModel {
         }
         .store(in: &observations)
 
-        NotificationCenter.default.publisher(for: Notification.Name("peerStatusUpdated"))
+        NotificationCenter.default.publisher(for: .peerStatusUpdated)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.refreshSelectedConversation()
