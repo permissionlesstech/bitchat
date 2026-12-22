@@ -262,9 +262,11 @@ struct ContentPeopleListView: View {
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @Environment(PeerListModel.self) private var peerListModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.dismiss) private var dismiss
-    @ObservedObject private var bridgeService = BridgeService.shared
     @ThemedPalette private var palette
+
+    private var bridgeService: BridgeService { viewServices.bridgeService }
 
     @Binding var showSidebar: Bool
     @Binding var showVerifySheet: Bool
@@ -317,6 +319,7 @@ struct ContentPeopleListView: View {
                                 action: { showVerifySheet = true }
                             )
                             .help(String(localized: "content.help.verification", comment: "Help text for verification button"))
+                            .accessibilityIdentifier("bitchat.peers.verify_qr")
                         }
                     },
                     onClose: {
@@ -445,6 +448,7 @@ struct ContentPeopleListView: View {
                 // ordering.
                 .id(activeChannelID)
             }
+            .accessibilityIdentifier("bitchat.peers.list")
             #if os(iOS)
             .scrollDismissesKeyboard(.interactively)
             #endif

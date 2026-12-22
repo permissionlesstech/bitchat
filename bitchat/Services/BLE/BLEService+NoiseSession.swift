@@ -9,14 +9,23 @@ extension BLEService {
         linkBindings.links(to: peerID)
     }
 
-    /// Marks the exact physical ingress link that completed a fresh Noise
-    /// handshake. An old session keyed only by peer ID is insufficient: a
-    /// replayed announce can rebind an attacker's link to that ID.
+    /// Marks every bound physical ingress link that delivered the exact packet
+    /// completing a fresh Noise handshake. Checking all recorded ingress links
+    /// (plus the active link for fragmented handshakes) avoids a multi-link
+    /// race where a relayed copy arrives 1 ms ahead of the direct copy on the
+    /// peer's own bound link. An old session keyed only by peer ID is still
+    /// insufficient: links not bound to `peerID` are never marked.
     /// Engine-confined.
     func markNoiseAuthenticatedIngressLink(for packet: BitchatPacket, peerID: PeerID) {
-        guard let link = ingressLinks.link(for: packet) else { return }
-        guard linkBindings.boundPeer(for: link) == peerID else { return }
-        linkAuth.markAuthenticated(link, owner: peerID)
+        var candidateLinks = ingressLinks.allLinks(for: packet)
+        if let activeLink = activePacketIngressLink {
+            candidateLinks.insert(activeLink)
+        }
+        for link in candidateLinks where linkBindings.boundPeer(for: link) == peerID {
+            linkAuth.markAuthenticated(link, owner: peerID)
+        }
+        let messageID = BLEIngressLinkRegistry.messageID(for: packet)
+        authenticatedHandshakePacketOwners.set(peerID.toShort(), value: messageID, now: Date())
     }
 
     func isNoiseAuthenticatedIngressLink(for packet: BitchatPacket, peerID: PeerID) -> Bool {
@@ -465,6 +474,7 @@ extension BLEService {
 
     func noteNoiseSessionCleared(for peerID: PeerID) {
         let normalizedPeerID = peerID.toShort()
+        authenticatedHandshakePacketOwners.remove(normalizedPeerID)
         let reset = privateMediaSessions.clearSession(for: normalizedPeerID)
         if let reset {
             schedulePrivateMediaProofTimeout(
@@ -480,8 +490,9 @@ extension BLEService {
     }
 
     func clearNoiseSession(for peerID: PeerID) {
-        noiseService.clearSession(for: peerID)
-        noteNoiseSessionCleared(for: peerID)
+        let normalizedPeerID = peerID.toShort()
+        noiseService.clearSession(for: normalizedPeerID)
+        noteNoiseSessionCleared(for: normalizedPeerID)
     }
 
     /// Swaps `myPeerID`/`myPeerIDData` to match the current Noise identity.
@@ -594,6 +605,7 @@ extension BLEService {
         to peerID: PeerID,
         requiresAuthenticatedPrivateMediaReceipts: Bool = false
     ) throws -> BitchatPacket {
+        let peerID = peerID.toShort()
         let encrypted: Data
         let isPrivateFile = NoisePayloadType.isPrivateFile(rawValue: typedPayload.first)
         if isPrivateFile {
