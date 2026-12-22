@@ -10,12 +10,16 @@ struct MessageRowView: View, Equatable {
     @ThemedPalette private var palette
 
     let message: BitchatMessage
-    private let messageIdentity: ObjectIdentifier
-    let deliveryStatus: DeliveryStatus
     let privatePeer: PeerID?
     let reactions: [AggregatedReaction]
     let isHighlighted: Bool
     let groupPosition: MessageGroupPosition
+    /// True when the active composer targets this list. In split layout with a
+    /// DM open beside `#mesh` or a Place chat, this is `false` on the public
+    /// pane so Reply, React, Mention, Hug, and Slap cannot misroute into the DM.
+    let actionsTargetThisList: Bool
+    let isSplitLayout: Bool
+    let conversationTarget: ConversationTarget?
     @Binding var showSidebar: Bool
     let onInsertMention: (String) -> Void
     let onReply: (MessageReplyTarget) -> Void
@@ -24,11 +28,13 @@ struct MessageRowView: View, Equatable {
 
     init(
         message: BitchatMessage,
-        deliveryStatus: DeliveryStatus,
         privatePeer: PeerID?,
         reactions: [AggregatedReaction],
         isHighlighted: Bool,
         groupPosition: MessageGroupPosition = .standalone,
+        actionsTargetThisList: Bool = true,
+        isSplitLayout: Bool = false,
+        conversationTarget: ConversationTarget? = nil,
         showSidebar: Binding<Bool>,
         onInsertMention: @escaping (String) -> Void,
         onReply: @escaping (MessageReplyTarget) -> Void,
@@ -36,12 +42,13 @@ struct MessageRowView: View, Equatable {
         onTapQuote: @escaping (String, String) -> Void
     ) {
         self.message = message
-        self.messageIdentity = ObjectIdentifier(message)
-        self.deliveryStatus = deliveryStatus
         self.privatePeer = privatePeer
         self.reactions = reactions
         self.isHighlighted = isHighlighted
         self.groupPosition = groupPosition
+        self.actionsTargetThisList = actionsTargetThisList
+        self.isSplitLayout = isSplitLayout
+        self.conversationTarget = conversationTarget
         self._showSidebar = showSidebar
         self.onInsertMention = onInsertMention
         self.onReply = onReply
@@ -51,6 +58,20 @@ struct MessageRowView: View, Equatable {
 
     nonisolated static func showsMentionAndDMActions(privatePeer: PeerID?) -> Bool {
         privatePeer == nil || privatePeer?.isGroup == true
+    }
+
+    nonisolated static func showsComposerTargetedActions(
+        isRegularMessage: Bool,
+        actionsTargetThisList: Bool
+    ) -> Bool {
+        isRegularMessage && actionsTargetThisList
+    }
+
+    nonisolated static func showsPeerComposerActions(
+        showsUserActions: Bool,
+        actionsTargetThisList: Bool
+    ) -> Bool {
+        showsUserActions && actionsTargetThisList
     }
 
     /// Returns the text eligible for clipboard copy, suppressing raw
@@ -67,16 +88,23 @@ struct MessageRowView: View, Equatable {
     }
 
     nonisolated static func == (lhs: MessageRowView, rhs: MessageRowView) -> Bool {
-        lhs.messageIdentity == rhs.messageIdentity
-            && lhs.deliveryStatus == rhs.deliveryStatus
+        lhs.message == rhs.message
             && lhs.privatePeer == rhs.privatePeer
             && lhs.reactions == rhs.reactions
             && lhs.isHighlighted == rhs.isHighlighted
             && lhs.groupPosition == rhs.groupPosition
+            && lhs.actionsTargetThisList == rhs.actionsTargetThisList
+            && lhs.isSplitLayout == rhs.isSplitLayout
+            && lhs.conversationTarget == rhs.conversationTarget
     }
 
     var body: some View {
         rowContent
+            // A grouped Liquid Glass row can hide its sender header and its
+            // time. An invisible element reads them, as the header did, so
+            // VoiceOver still says who wrote the row and when. It sits in the
+            // background: the text, links and buttons stay as they are.
+            .background { hiddenMetadataAccessibilityElement }
             // Archived echoes ("heard here earlier") render dimmed: real
             // history, visually distinct from the live conversation.
             .opacity(message.isArchivedEcho ? 0.55 : 1)
@@ -84,7 +112,15 @@ struct MessageRowView: View, Equatable {
             .contextMenu {
                 let isRegularMessage = message.sender != "system"
                 let showsUserActions = isRegularMessage && !conversationUIModel.isSentByCurrentUser(message)
-                if isRegularMessage {
+                let allowComposerActions = Self.showsComposerTargetedActions(
+                    isRegularMessage: isRegularMessage,
+                    actionsTargetThisList: actionsTargetThisList
+                )
+                let allowPeerComposerActions = Self.showsPeerComposerActions(
+                    showsUserActions: showsUserActions,
+                    actionsTargetThisList: actionsTargetThisList
+                )
+                if allowComposerActions {
                     Button {
                         onReply(
                             MessageReplyTarget(
@@ -119,23 +155,29 @@ struct MessageRowView: View, Equatable {
                     // "DM" would reopen the current chat; keep both in public
                     // channels and multi-party private groups.
                     if Self.showsMentionAndDMActions(privatePeer: privatePeer) {
-                        Button(String(localized: "content.actions.mention")) {
-                            onInsertMention(message.sender)
+                        if allowPeerComposerActions {
+                            Button(String(localized: "content.actions.mention")) {
+                                onInsertMention(message.sender)
+                            }
                         }
                         if let peerID = message.senderPeerID {
                             Button(String(localized: "content.actions.direct_message")) {
                                 appEnvironmentModels.require("MessageRowView.directMessage")?.privateConversationModel.openConversation(for: peerID)
-                                withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
-                                    showSidebar = true
+                                if !isSplitLayout {
+                                    withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
+                                        showSidebar = true
+                                    }
                                 }
                             }
                         }
                     }
-                    Button(String(localized: "content.actions.hug")) {
-                        conversationUIModel.sendHug(to: message.sender)
-                    }
-                    Button(String(localized: "content.actions.slap")) {
-                        conversationUIModel.sendSlap(to: message.sender)
+                    if allowPeerComposerActions {
+                        Button(String(localized: "content.actions.hug")) {
+                            conversationUIModel.sendHug(to: message.sender)
+                        }
+                        Button(String(localized: "content.actions.slap")) {
+                            conversationUIModel.sendSlap(to: message.sender)
+                        }
                     }
                 }
                 if let copyText = Self.copyableText(for: message) {
@@ -150,7 +192,11 @@ struct MessageRowView: View, Equatable {
                 }
                 if showsUserActions {
                     Button(String(localized: "content.actions.block"), role: .destructive) {
-                        conversationUIModel.block(peerID: message.senderPeerID, displayName: message.sender)
+                        conversationUIModel.block(
+                            peerID: message.senderPeerID,
+                            displayName: message.sender,
+                            from: conversationTarget
+                        )
                     }
                 }
             }
@@ -233,6 +279,30 @@ struct MessageRowView: View, Equatable {
         }
     }
 
+    /// What this row hides on screen, for VoiceOver (see
+    /// `MessageGroupingPolicy.hiddenMetadataAccessibilityLabel`). Nil for
+    /// Matrix rows, which always show the sender and the time inline.
+    private var hiddenMetadataAccessibilityLabel: String? {
+        guard theme.usesGlassChrome, message.sender != "system" else { return nil }
+        return MessageGroupingPolicy.hiddenMetadataAccessibilityLabel(
+            sender: message.sender,
+            timestamp: message.formattedTimestamp,
+            isSelf: conversationUIModel.isSentByCurrentUser(message),
+            isOneToOneDM: privatePeer.map { !$0.isGroup } ?? false,
+            groupPosition: groupPosition
+        )
+    }
+
+    @ViewBuilder
+    private var hiddenMetadataAccessibilityElement: some View {
+        if let label = hiddenMetadataAccessibilityLabel {
+            Color.clear
+                .accessibilityElement()
+                .accessibilityLabel(Text(verbatim: label))
+                .accessibilityAddTraits(.isStaticText)
+        }
+    }
+
     /// A failed private text message of our own can be resent through the
     /// normal send path (the context menu removes the failed original and
     /// re-submits its content).
@@ -240,7 +310,7 @@ struct MessageRowView: View, Equatable {
         guard message.isPrivate,
               conversationUIModel.isSentByCurrentUser(message),
               conversationUIModel.mediaAttachment(for: message) == nil,
-              case .failed = deliveryStatus
+              case .failed = message.deliveryStatus
         else { return false }
         return true
     }
