@@ -2741,6 +2741,23 @@ struct ChatViewModelPrivateMediaDeletionTests {
 struct ChatViewModelPanicTests {
 
     @Test @MainActor
+    func panicClearAllData_forgetsLastTabAndSettingsPane() async throws {
+        let suiteName = "panic-ui-selection-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            AppRootTab.persist(.places, in: defaults)
+            defaults.set(AppInfoView.Pane.settings.rawValue, forKey: AppInfoView.selectedPaneStorageKey)
+            let (viewModel, _) = makeTestableViewModel(userDefaults: defaults)
+
+            viewModel.panicClearAllData()
+
+            #expect(defaults.object(forKey: AppRootTab.storageKey) == nil)
+            #expect(defaults.object(forKey: AppInfoView.selectedPaneStorageKey) == nil)
+        }
+    }
+
+    @Test @MainActor
     func panicClearAllData_turnsLiveVoiceBackOff() async {
         await SharedStateTestGate.shared.withExclusiveAccess {
             let defaults = UserDefaults.standard
