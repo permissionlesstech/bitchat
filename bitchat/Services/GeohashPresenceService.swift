@@ -43,7 +43,7 @@ private final class GeohashPresenceTimerAdapter: GeohashPresenceTimerProtocol {
 ///   mid-session stops presence; the loop keeps running and resumes once
 ///   access returns
 @MainActor
-final class GeohashPresenceService: ObservableObject {
+final class GeohashPresenceService {
     static let shared = GeohashPresenceService()
 
     private var subscriptions = Set<AnyCancellable>()
@@ -86,7 +86,7 @@ final class GeohashPresenceService: ObservableObject {
         let idBridge = NostrIdentityBridge.shared
         self.availableChannelsProvider = { LocationStateManager.shared.availableChannels }
         self.isLocationAuthorized = { LocationStateManager.shared.permissionState == .authorized }
-        self.locationChanges = LocationStateManager.shared.$availableChannels.eraseToAnyPublisher()
+        self.locationChanges = ObservationToken.publisher { LocationStateManager.shared.availableChannels }
         self.torReadyPublisher = Publishers.Merge(
             NotificationCenter.default.publisher(for: .TorDidBecomeReady).map { _ in () },
             NetworkActivationService.shared.$activationAllowed

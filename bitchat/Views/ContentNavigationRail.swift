@@ -19,7 +19,7 @@ struct ContentNavigationRail: View {
     @Environment(PeerListModel.self) private var peerListModel
     @Environment(BoardAlertsModel.self) private var boardAlertsModel
     @Environment(ConversationUIModel.self) private var conversationUIModel
-    @ObservedObject private var bridgeService = BridgeService.shared
+    private let bridgeService = BridgeService.shared
     private let pttPreferences = PTTPreferences.shared
     private let profileStore = NostrProfileStore.shared
     @ThemedPalette private var palette

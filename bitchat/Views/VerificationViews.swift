@@ -656,7 +656,7 @@ struct VerificationSheetView: View {
     @Environment(\.contentFlexLayout) private var flexLayout
     @Binding var isPresented: Bool
     @State private var showingScanner = false
-    @ObservedObject private var uwbService = UWBRangingService.shared
+    private let uwbService = UWBRangingService.shared
     @ThemedPalette private var palette
 
     private var accentColor: Color { palette.accent }

@@ -10,6 +10,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import Combine
 import Foundation
 import Observation
 
@@ -66,6 +67,30 @@ final class ObservationToken: Hashable {
         let box = ValueBox<Value>()
         token.armValue(box: box, read: read, onChange: onChange)
         return token
+    }
+
+    /// Bridges an `@Observable` main-actor property read to a Combine publisher
+    /// that replays the current value on subscription (matching `@Published`)
+    /// and emits subsequent changes until the subscriber cancels.
+    static func publisher<Value>(
+        _ read: @escaping @MainActor () -> Value
+    ) -> AnyPublisher<Value, Never> {
+        Deferred {
+            MainActor.assumeIsolated {
+                let subject = CurrentValueSubject<Value, Never>(read())
+                let token = ObservationToken.observe({
+                    _ = read()
+                }) {
+                    subject.send(read())
+                }
+                return subject.handleEvents(receiveCancel: {
+                    Task { @MainActor in
+                        token.cancel()
+                    }
+                })
+            }
+        }
+        .eraseToAnyPublisher()
     }
 
     private func arm(

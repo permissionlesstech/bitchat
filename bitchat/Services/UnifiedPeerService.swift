@@ -32,7 +32,7 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
     weak var messageRouter: MessageRouter?
     private let favoritesService: FavoritesPersistenceService
     private weak var nostrPeerRouteStore: NostrPeerRouteStore?
-    private var routeCancellable: AnyCancellable?
+    private var routeObservation: ObservationToken?
     private var cancellables = Set<AnyCancellable>()
     
     // MARK: - Initialization
@@ -84,13 +84,13 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
     }
 
     func configureNostrPeerRouteStore(_ store: NostrPeerRouteStore) {
-        routeCancellable?.cancel()
+        routeObservation?.cancel()
         nostrPeerRouteStore = store
-        routeCancellable = store.$routes
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.updatePeers()
-            }
+        routeObservation = ObservationToken.observe { [weak store] in
+            _ = store?.routes
+        } onChange: { [weak self] in
+            self?.updatePeers()
+        }
         updatePeers()
     }
 

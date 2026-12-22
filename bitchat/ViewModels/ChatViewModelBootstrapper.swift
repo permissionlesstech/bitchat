@@ -260,39 +260,44 @@ private extension ChatViewModelBootstrapper {
         // publication immediately: a delayed empty roster from a channel
         // switch could otherwise erase a new badge before the next batch
         // publishes. Keep nicknames for authors of replayed messages.
-        viewModel.participantTracker.$visiblePeople
-            .sink { [weak viewModel] people in
-                viewModel?.locationPresenceStore.retainTeleportedGeo(keeping: Set(people.map(\.id)))
-            }
-            .store(in: &viewModel.cancellables)
+        viewModel.participantTracker.onVisiblePeopleChanged = { [weak viewModel] people in
+            viewModel?.locationPresenceStore.retainTeleportedGeo(keeping: Set(people.map(\.id)))
+        }
+        viewModel.locationPresenceStore.retainTeleportedGeo(
+            keeping: Set(viewModel.participantTracker.visiblePeople.map(\.id))
+        )
 
         // Keep Nostr network activation, supplemental 1:1 Nostr routes, and
         // default DM relays alive whenever the user belongs to a multi-member
         // encrypted group or has mutual-DM Nostr routes.
-        viewModel.groupStore.$groups
-            .receive(on: DispatchQueue.main)
-            .sink { [weak viewModel] groups in
-                MainActor.assumeIsolated {
-                    guard let viewModel else { return }
-                    if groups.contains(where: { $0.members.count > 1 }) {
-                        viewModel.groupCoordinator.refreshMemberNostrRoutingFromFavorites()
-                    }
-                    if viewModel.groupStore.hasCompleteRosterState {
-                        viewModel.groupCoordinator.flushPendingNostrDeliveries()
-                    }
-                    viewModel.syncDirectNostrRoutes()
-                }
+        let syncGroupState: @MainActor () -> Void = { [weak viewModel] in
+            guard let viewModel else { return }
+            if viewModel.groupStore.groups.contains(where: { $0.members.count > 1 }) {
+                viewModel.groupCoordinator.refreshMemberNostrRoutingFromFavorites()
             }
-            .store(in: &viewModel.cancellables)
+            if viewModel.groupStore.hasCompleteRosterState {
+                viewModel.groupCoordinator.flushPendingNostrDeliveries()
+            }
+            viewModel.syncDirectNostrRoutes()
+        }
+        ObservationToken.observe { [weak viewModel] in
+            _ = viewModel?.groupStore.groups
+        } onChange: {
+            syncGroupState()
+        }
+        .store(in: &viewModel.observations)
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                syncGroupState()
+            }
+        }
 
-        viewModel.nostrPeerRouteStore.$routes
-            .receive(on: DispatchQueue.main)
-            .sink { [weak viewModel] _ in
-                MainActor.assumeIsolated {
-                    viewModel?.syncDirectNostrRoutes()
-                }
-            }
-            .store(in: &viewModel.cancellables)
+        ObservationToken.observe { [weak viewModel] in
+            _ = viewModel?.nostrPeerRouteStore.routes
+        } onChange: { [weak viewModel] in
+            viewModel?.syncDirectNostrRoutes()
+        }
+        .store(in: &viewModel.observations)
 
         NotificationCenter.default.publisher(for: SecureIdentityStateManager.identityStateDidRecoverNotification)
             .sink { [weak viewModel] notification in
@@ -747,19 +752,22 @@ extension ChatViewModelBootstrapper {
         }
 
         // Location fixes (or losing them) move the rendezvous cell.
-        viewModel.locationManager.$availableChannels
-            .receive(on: DispatchQueue.main)
-            .sink { [weak bridge] _ in bridge?.refreshRendezvous() }
-            .store(in: &viewModel.cancellables)
+        ObservationToken.observe { [weak viewModel] in
+            _ = viewModel?.locationManager.availableChannels
+        } onChange: { [weak bridge] in
+            bridge?.refreshRendezvous()
+        }
+        .store(in: &viewModel.observations)
         // The authorization callback lands asynchronously after launch; the
         // bootstrap-time location request races it and silently no-ops, so
         // re-enter when the permission state resolves (field bug: bridge
         // stayed cell-less for a whole session).
-        viewModel.locationManager.$permissionState
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak bridge] _ in bridge?.refreshRendezvous() }
-            .store(in: &viewModel.cancellables)
+        ObservationToken.observe({ [weak viewModel] in
+            viewModel?.locationManager.permissionState
+        }) { [weak bridge] _ in
+            bridge?.refreshRendezvous()
+        }
+        .store(in: &viewModel.observations)
 
         // Retry bridge rendezvous once the geo relay directory loads or refreshes
         // or when the network activation gate opens.
@@ -910,11 +918,12 @@ private extension ChatViewModelBootstrapper {
             }
             .store(in: &viewModel.cancellables)
         // Toggle changes re-evaluate the watch set.
-        BridgeService.shared.$isEnabled
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { _ in BridgeCourierService.shared.refresh() }
-            .store(in: &viewModel.cancellables)
+        ObservationToken.observe({
+            BridgeService.shared.isEnabled
+        }) { _ in
+            BridgeCourierService.shared.refresh()
+        }
+        .store(in: &viewModel.observations)
 
         courier.refresh()
     }
@@ -999,31 +1008,41 @@ private extension ChatViewModelBootstrapper {
 
     func bindTeleportState() {
         guard let viewModel else { return }
-        viewModel.locationManager.$teleported
-            .receive(on: DispatchQueue.main)
-            .sink { [weak viewModel] isTeleported in
-                guard let viewModel else { return }
-                Task { @MainActor [weak viewModel] in
-                    guard let viewModel,
-                          case .location(let channel) = viewModel.activeChannel,
-                          let identity = try? viewModel.idBridge.deriveIdentity(forGeohash: channel.geohash)
-                    else {
-                        return
-                    }
+        let syncTeleportState: @MainActor (Bool) -> Void = { [weak viewModel] isTeleported in
+            guard let viewModel else { return }
+            Task { @MainActor [weak viewModel] in
+                guard let viewModel,
+                      case .location(let channel) = viewModel.activeChannel,
+                      let identity = try? viewModel.idBridge.deriveIdentity(forGeohash: channel.geohash)
+                else {
+                    return
+                }
 
-                    let key = identity.publicKeyHex.lowercased()
-                    let inRegional = viewModel.locationManager.availableChannels.contains {
-                        $0.geohash == channel.geohash
-                    }
+                let key = identity.publicKeyHex.lowercased()
+                let inRegional = viewModel.locationManager.availableChannels.contains {
+                    $0.geohash == channel.geohash
+                }
 
-                    if isTeleported && !inRegional {
-                        viewModel.locationPresenceStore.markTeleported(key)
-                    } else {
-                        viewModel.locationPresenceStore.clearTeleported(key)
-                    }
+                if isTeleported && !inRegional {
+                    viewModel.locationPresenceStore.markTeleported(key)
+                } else {
+                    viewModel.locationPresenceStore.clearTeleported(key)
                 }
             }
-            .store(in: &viewModel.cancellables)
+        }
+        ObservationToken.observe { [weak viewModel] in
+            _ = viewModel?.locationManager.teleported
+        } onChange: { [weak viewModel] in
+            guard let viewModel else { return }
+            syncTeleportState(viewModel.locationManager.teleported)
+        }
+        .store(in: &viewModel.observations)
+        DispatchQueue.main.async { [weak viewModel] in
+            MainActor.assumeIsolated {
+                guard let viewModel else { return }
+                syncTeleportState(viewModel.locationManager.teleported)
+            }
+        }
     }
 
     func registerObservers() {

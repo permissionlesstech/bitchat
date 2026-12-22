@@ -90,9 +90,9 @@ final class NetworkActivationService: ObservableObject {
 
     private init() {
         storage = .standard
-        locationPermissionPublisher = LocationChannelManager.shared.$permissionState.eraseToAnyPublisher()
+        locationPermissionPublisher = ObservationToken.publisher { LocationChannelManager.shared.permissionState }
         mutualFavoritesPublisher = FavoritesPersistenceService.shared.$mutualFavorites.eraseToAnyPublisher()
-        selectedChannelPublisher = LocationChannelManager.shared.$selectedChannel.eraseToAnyPublisher()
+        selectedChannelPublisher = ObservationToken.publisher { LocationChannelManager.shared.selectedChannel }
         hasNostrGroupsPublisher = Empty().eraseToAnyPublisher()
         hasFeedActivityPublisher = Publishers.Merge(
             NotificationCenter.default.publisher(for: NostrFollowsStore.didChangeNotification)

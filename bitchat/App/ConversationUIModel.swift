@@ -394,13 +394,12 @@ final class ConversationUIModel {
 
         observeConversationContext()
 
-        chatViewModel.groupStore.$groups
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refreshComputedState()
-            }
-            .store(in: &cancellables)
+        ObservationToken.observe { [weak self] in
+            _ = self?.chatViewModel.groupStore.groups
+        } onChange: { [weak self] in
+            self?.refreshComputedState()
+        }
+        .store(in: &observations)
     }
 
     private static func sendCapabilities(

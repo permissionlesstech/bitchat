@@ -233,7 +233,7 @@ private struct CashuPaymentChipBody: View {
         case untrustedMint([String])
     }
 
-    @ObservedObject private var wallet = CashuWalletStore.shared
+    private let wallet = CashuWalletStore.shared
     @State private var activeAlert: ActiveAlert?
     @State private var isClaiming = false
     @State private var claimStatusText: String?

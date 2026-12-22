@@ -6,6 +6,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import Combine
 import Foundation
 import Observation
 import Testing
@@ -96,5 +97,29 @@ struct ObservationTokenTests {
         model.label = "final"
         #expect(await TestHelpers.waitUntil { received == ["updated", "final"] })
         tokens.removeAll()
+    }
+
+    @Test("publisher replays current value, forwards mutations, and stops on cancel")
+    func publisherReplaysForwardsAndCancels() async {
+        let model = SampleObservableBox()
+        var received: [Int] = []
+
+        let cancellable = ObservationToken.publisher { model.count }
+            .sink { received.append($0) }
+
+        // Initial current value is replayed synchronously on subscription.
+        #expect(received == [0])
+
+        model.count = 1
+        #expect(await TestHelpers.waitUntil { received == [0, 1] })
+
+        model.count = 2
+        #expect(await TestHelpers.waitUntil { received == [0, 1, 2] })
+
+        cancellable.cancel()
+        await TestHelpers.waitForMainQueueTurn()
+        model.count = 3
+        await TestHelpers.waitForMainQueueTurn()
+        #expect(received == [0, 1, 2])
     }
 }
