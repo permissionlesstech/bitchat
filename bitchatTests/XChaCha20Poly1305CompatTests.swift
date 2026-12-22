@@ -6,6 +6,7 @@
 // This is free and unencumbered software released into the public domain.
 //
 
+import BitNostrCore
 import Testing
 import struct Foundation.Data
 @testable import bitchat

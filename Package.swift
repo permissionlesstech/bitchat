@@ -19,6 +19,7 @@ let package = Package(
         .package(path: "localPackages/Arti"),
         .package(path: "localPackages/BitFoundation"),
         .package(path: "localPackages/BitLogger"),
+        .package(path: "localPackages/BitNostrCore"),
         .package(path: "localPackages/BitSecp256k1")
     ],
     targets: [
@@ -26,6 +27,7 @@ let package = Package(
             name: "bitchat",
             dependencies: [
                 .product(name: "BitSecp256k1", package: "BitSecp256k1"),
+                .product(name: "BitNostrCore", package: "BitNostrCore"),
                 .product(name: "BitFoundation", package: "BitFoundation"),
                 .product(name: "BitLogger", package: "BitLogger"),
                 .product(name: "Tor", package: "Arti")
@@ -59,7 +61,8 @@ let package = Package(
             name: "bitchatTests",
             dependencies: [
                 "bitchat",
-                .product(name: "BitFoundation", package: "BitFoundation")
+                .product(name: "BitFoundation", package: "BitFoundation"),
+                .product(name: "BitNostrCore", package: "BitNostrCore")
             ],
             path: "bitchatTests",
             exclude: [
