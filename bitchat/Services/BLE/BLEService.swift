@@ -359,8 +359,8 @@ final class BLEService: NSObject, @unchecked Sendable {
     var verifiedDirectAnnounceOwners = BoundedCache<String, PeerID>(capacity: 256, ttl: 60)
     // Track the latest Noise handshake packet messageID that established a
     // fresh authenticated session per peer so a direct copy arriving right
-    // after a faster relayed copy in a multi-link mesh still marks the peer's
-    // bound direct link authenticated. Engine-confined.
+    // after a faster relayed copy in a multi-link mesh does not lead to a
+    // refresh of that session. Engine-confined.
     var authenticatedHandshakePacketOwners = BoundedCache<PeerID, String>(capacity: 128, ttl: 60)
     // Store-and-forward for directed messages when we have no links
     var pendingDirectedRelays = BLEDirectedRelaySpool()

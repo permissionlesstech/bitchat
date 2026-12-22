@@ -229,7 +229,13 @@ extension BLEService {
 
     @discardableResult
     func handleNoiseEncrypted(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
-        noisePacketHandler.handleEncrypted(packet, from: peerID)
+        let didDecrypt = noisePacketHandler.handleEncrypted(packet, from: peerID)
+        if didDecrypt,
+           let link = activePacketIngressLink,
+           linkBindings.boundPeer(for: link) == peerID {
+            linkAuth.noteFreshMessage(on: link, from: peerID)
+        }
+        return didDecrypt
     }
 
     /// Builds the Noise packet handler environment. All queue hops and
