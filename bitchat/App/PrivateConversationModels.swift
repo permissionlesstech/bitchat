@@ -737,7 +737,10 @@ final class PrivateConversationModel {
             .store(in: &cancellables)
 
         ObservationToken.observe { [weak self] in
-            _ = self?.chatViewModel.groupStore.groups
+            guard let self else { return }
+            _ = self.chatViewModel.groupStore.groups
+            _ = self.chatViewModel.groupStore.locallyParticipatedGroupIDs
+            _ = self.chatViewModel.groupStore.verifiedMemberBindingsByGroupID
         } onChange: { [weak self] in
             guard let self else { return }
             self.groupRevision &+= 1
@@ -804,6 +807,8 @@ final class PrivateConversationModel {
             _ = self.chatViewModel.encryptedHistoryStore.isLoadInFlight
             _ = self.chatViewModel.encryptedHistoryStore.hasPendingTimerLoad
             _ = self.chatViewModel.groupStore.groups
+            _ = self.chatViewModel.groupStore.locallyParticipatedGroupIDs
+            _ = self.chatViewModel.groupStore.verifiedMemberBindingsByGroupID
             _ = self.chatViewModel.groupStore.hasCompleteRosterState
             _ = self.chatViewModel.nostrPeerRouteStore.routes
             _ = self.chatViewModel.nostrPeerRouteStore.hasCompleteRouteState

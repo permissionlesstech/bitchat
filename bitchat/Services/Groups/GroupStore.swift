@@ -138,7 +138,7 @@ final class GroupStore {
     @ObservationIgnored private var lastPersistenceEnabled: Bool
     @ObservationIgnored private var cachedEncryptionKey: SymmetricKey?
     @ObservationIgnored private var keyCache: [Data: Data] = [:]
-    @ObservationIgnored private var verifiedMemberBindingsByGroupID: [Data: [String: VerifiedMemberNostrBinding]] = [:] {
+    private(set) var verifiedMemberBindingsByGroupID: [Data: [String: VerifiedMemberNostrBinding]] = [:] {
         didSet { verifiedMemberIndexDirty = true }
     }
     /// Reverse index (`lowercasedNostrPubkeyHex -> [(group, member)]`) rebuilt
@@ -148,7 +148,7 @@ final class GroupStore {
     /// Latest-wins write coalescing gate so bursty group mutations skip stale
     /// queued JSON + ChaChaPoly off-main writes without stalling callers.
     @ObservationIgnored private let writeGate = OSAllocatedUnfairLock<UInt64>(initialState: 0)
-    @ObservationIgnored private var locallyParticipatedGroupIDs: Set<Data> = []
+    private(set) var locallyParticipatedGroupIDs: Set<Data> = []
     @ObservationIgnored private var pendingKeyDeliveriesByGroupID: [Data: [String: PendingKeyDelivery]] = [:]
     @ObservationIgnored private var removedMemberships: [RemovedMembership] = []
     @ObservationIgnored private var lifecycleGeneration: UInt64 = 0
@@ -354,7 +354,6 @@ final class GroupStore {
     func markLocallyParticipated(groupID: Data) {
         guard groups.contains(where: { $0.groupID == groupID }) else { return }
         guard locallyParticipatedGroupIDs.insert(groupID).inserted else { return }
-        groups = groups
         persist()
     }
 

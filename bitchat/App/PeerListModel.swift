@@ -447,7 +447,10 @@ final class PeerListModel {
 
         // Mesh rows too: verified group bindings give a peer a Nostr route.
         ObservationToken.observe { [weak self] in
-            _ = self?.chatViewModel.groupStore.groups
+            guard let self else { return }
+            _ = self.chatViewModel.groupStore.groups
+            _ = self.chatViewModel.groupStore.locallyParticipatedGroupIDs
+            _ = self.chatViewModel.groupStore.verifiedMemberBindingsByGroupID
         } onChange: { [weak self] in
             self?.setNeedsRefresh([.mesh, .groups, .inbox])
         }

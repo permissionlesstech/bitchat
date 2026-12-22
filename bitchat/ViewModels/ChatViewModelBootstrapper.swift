@@ -281,7 +281,10 @@ private extension ChatViewModelBootstrapper {
             viewModel.syncDirectNostrRoutes()
         }
         ObservationToken.observe { [weak viewModel] in
-            _ = viewModel?.groupStore.groups
+            guard let viewModel else { return }
+            _ = viewModel.groupStore.groups
+            _ = viewModel.groupStore.locallyParticipatedGroupIDs
+            _ = viewModel.groupStore.verifiedMemberBindingsByGroupID
         } onChange: {
             syncGroupState()
         }
@@ -1031,7 +1034,10 @@ private extension ChatViewModelBootstrapper {
             }
         }
         ObservationToken.observe { [weak viewModel] in
-            _ = viewModel?.locationManager.teleported
+            guard let viewModel else { return }
+            _ = viewModel.locationManager.teleported
+            _ = viewModel.locationManager.selectedChannel
+            _ = viewModel.locationManager.availableChannels
         } onChange: { [weak viewModel] in
             guard let viewModel else { return }
             syncTeleportState(viewModel.locationManager.teleported)
