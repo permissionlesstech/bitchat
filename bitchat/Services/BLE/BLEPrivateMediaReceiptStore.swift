@@ -83,6 +83,7 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
         var snapshot: LedgerSnapshot?
         var pendingUnlinkMessageIDs: Set<String> = []
         var cachedFilesRoot: URL?
+        var cachedCanonicalFilesRootPath: String?
         var cachedIncomingDirectoryPaths: Set<String> = []
     }
 
@@ -133,6 +134,7 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
         runtime.snapshot = nil
         runtime.pendingUnlinkMessageIDs.removeAll(keepingCapacity: false)
         runtime.cachedFilesRoot = nil
+        runtime.cachedCanonicalFilesRootPath = nil
         runtime.cachedIncomingDirectoryPaths.removeAll(keepingCapacity: false)
         runtime.lock.unlock()
     }
@@ -817,7 +819,7 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
     }
 
     private func validExistingPayload(_ url: URL) -> URL? {
-        let standardized = url.standardizedFileURL
+        let standardized = url.standardized
         guard isInsideIncomingMediaDirectory(standardized) else {
             return nil
         }
@@ -830,13 +832,17 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
     }
 
     private func relativePath(for url: URL) -> String? {
-        guard let filesRoot = try? filesDirectory().standardizedFileURL else {
+        guard (try? filesDirectory()) != nil,
+              let canonicalRoot = runtime.cachedCanonicalFilesRootPath else {
             return nil
         }
-        let prefix = filesRoot.path + "/"
-        let standardized = url.standardizedFileURL
-        guard standardized.path.hasPrefix(prefix) else { return nil }
-        let relativePath = String(standardized.path.dropFirst(prefix.count))
+        let prefix = canonicalRoot + "/"
+        let canonicalPath = BLEIncomingFileStore.canonicalFileURL(
+            for: url,
+            fileManager: fileManager
+        ).path
+        guard canonicalPath.hasPrefix(prefix) else { return nil }
+        let relativePath = String(canonicalPath.dropFirst(prefix.count))
         return relativePath.isEmpty ? nil : relativePath
     }
 
@@ -849,12 +855,12 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
 
     private func candidatePayload(relativePath: String) -> URL? {
         guard !relativePath.isEmpty,
-              let filesRoot = try? filesDirectory().standardizedFileURL else {
+              let filesRoot = try? filesDirectory() else {
             return nil
         }
         let candidate = filesRoot
             .appendingPathComponent(relativePath, isDirectory: false)
-            .standardizedFileURL
+            .standardized
         guard isInsideIncomingMediaDirectory(candidate) else { return nil }
         return candidate
     }
@@ -863,7 +869,10 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
         guard (try? filesDirectory()) != nil else {
             return false
         }
-        let parentPath = url.standardizedFileURL.deletingLastPathComponent().path
+        let parentPath = BLEIncomingFileStore.canonicalFileURL(
+            for: url.standardized.deletingLastPathComponent(),
+            fileManager: fileManager
+        ).path
         return runtime.cachedIncomingDirectoryPaths.contains(parentPath)
     }
 
@@ -883,14 +892,22 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
             in: baseDirectory,
             fileManager: fileManager
         )
-        let standardizedFiles = files.standardizedFileURL
+        let standardizedFiles = files.standardized
+        let canonicalRoot = BLEIncomingFileStore.canonicalFileURL(
+            for: standardizedFiles,
+            fileManager: fileManager
+        )
         runtime.cachedFilesRoot = standardizedFiles
+        runtime.cachedCanonicalFilesRootPath = canonicalRoot.path
         runtime.cachedIncomingDirectoryPaths = Set([
             "voicenotes/incoming",
             "images/incoming",
             "files/incoming"
         ].map {
-            standardizedFiles.appendingPathComponent($0, isDirectory: true).standardizedFileURL.path
+            BLEIncomingFileStore.canonicalFileURL(
+                for: standardizedFiles.appendingPathComponent($0, isDirectory: true),
+                fileManager: fileManager
+            ).path
         })
         return standardizedFiles
     }
