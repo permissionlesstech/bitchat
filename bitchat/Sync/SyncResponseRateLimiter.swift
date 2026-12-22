@@ -11,10 +11,10 @@ import Foundation
 /// Times come from `ContinuousClock`, not the wall clock. A wall-clock step
 /// (NTP, a manual change) can then neither pin recorded timestamps in the
 /// future, locking a peer out for the size of the step, nor clear them early.
-struct SyncResponseRateLimiter {
+struct SlidingWindowResponseLimiter<Key: Hashable> {
     private let maxResponses: Int
     private let window: Duration
-    private var history: [PeerID: [ContinuousClock.Instant]] = [:]
+    private var history: [Key: [ContinuousClock.Instant]] = [:]
 
     init(maxResponses: Int, window: TimeInterval) {
         self.maxResponses = max(1, maxResponses)
@@ -22,25 +22,29 @@ struct SyncResponseRateLimiter {
     }
 
     #if DEBUG
+    var trackedKeyCount: Int {
+        history.count
+    }
+
     var trackedPeerCount: Int {
         history.count
     }
     #endif
 
-    /// Returns true (and records the response) if the peer is under its
+    /// Returns true (and records the response) if `key` is under its
     /// response budget for the current window.
-    mutating func shouldRespond(to peerID: PeerID, now: ContinuousClock.Instant) -> Bool {
+    mutating func shouldRespond(to key: Key, now: ContinuousClock.Instant) -> Bool {
         prune(now: now)
-        var recent = history[peerID] ?? []
+        var recent = history[key] ?? []
         guard recent.count < maxResponses else {
             return false
         }
         recent.append(now)
-        history[peerID] = recent
+        history[key] = recent
         return true
     }
 
-    /// Drops history outside the window so departed peers don't accumulate.
+    /// Drops history outside the window so departed keys don't accumulate.
     mutating func prune(now: ContinuousClock.Instant) {
         guard !history.isEmpty else { return }
         var needsPrune = false
@@ -57,3 +61,5 @@ struct SyncResponseRateLimiter {
         }
     }
 }
+
+typealias SyncResponseRateLimiter = SlidingWindowResponseLimiter<PeerID>

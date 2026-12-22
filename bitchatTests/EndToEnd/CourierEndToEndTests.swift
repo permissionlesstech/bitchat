@@ -560,6 +560,147 @@ struct CourierEndToEndTests {
         #expect(carol.courierStore.isEmpty)
     }
 
+    @Test func depositFromBlockedPeerIsRejectedAndUnblockRestoresDeposits() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let carolIdentity = MockIdentityManager(MockKeychain())
+            let carol = makeService(identityManager: carolIdentity)
+            let alice = NoiseEncryptionService(keychain: MockKeychain())
+            let bobKey = NoiseEncryptionService(keychain: MockKeychain()).getStaticPublicKeyData()
+            let alicePeerID = PeerID(publicKey: alice.getStaticPublicKeyData())
+            let aliceFingerprint = alice.getStaticPublicKeyData().sha256Fingerprint()
+
+            seedVerifiedDepositor(alice, in: carol)
+            carolIdentity.setBlocked(aliceFingerprint, isBlocked: true)
+
+            let blockedPacket = try makeSignedCourierDepositPacket(
+                from: alice,
+                to: carol,
+                recipientTagKey: bobKey,
+                sealedToKey: bobKey,
+                messageID: "m-blocked"
+            )
+            carol._test_handlePacket(blockedPacket, fromPeerID: alicePeerID, preseedPeer: false)
+            await carol._test_drainAllPipelines()
+            await carol._test_drainAllPipelines()
+            #expect(carol.courierStore.isEmpty)
+
+            carolIdentity.setBlocked(aliceFingerprint, isBlocked: false)
+            let unblockedPacket = try makeSignedCourierDepositPacket(
+                from: alice,
+                to: carol,
+                recipientTagKey: bobKey,
+                sealedToKey: bobKey,
+                messageID: "m-unblocked"
+            )
+            carol._test_handlePacket(unblockedPacket, fromPeerID: alicePeerID, preseedPeer: false)
+            let accepted = await TestHelpers.waitUntil(
+                { carol.courierStore.carriedCount == 1 },
+                timeout: TestConstants.settleTimeout
+            )
+            #expect(accepted)
+        }
+    }
+
+    @Test func blockedPeerCannotDepositViaTagCollisionFallback() async throws {
+        let carolIdentity = MockIdentityManager(MockKeychain())
+        let carol = makeService(identityManager: carolIdentity)
+        carol.courierDepositPolicy = { _, _ in .favorite }
+
+        let alice = NoiseEncryptionService(keychain: MockKeychain())
+        let bobKey = NoiseEncryptionService(keychain: MockKeychain()).getStaticPublicKeyData()
+        let alicePeerID = PeerID(publicKey: alice.getStaticPublicKeyData())
+        seedVerifiedDepositor(alice, in: carol)
+        carolIdentity.setBlocked(alice.getStaticPublicKeyData().sha256Fingerprint(), isBlocked: true)
+
+        // Recipient tag matches Carol, but ciphertext is sealed for Bob so
+        // openCourierEnvelope returns false and falls back to acceptCourierDeposit.
+        let collisionPacket = try makeSignedCourierDepositPacket(
+            from: alice,
+            to: carol,
+            recipientTagKey: carol.noiseStaticPublicKeyData(),
+            sealedToKey: bobKey,
+            messageID: "m-blocked-collision"
+        )
+        carol._test_handlePacket(collisionPacket, fromPeerID: alicePeerID, preseedPeer: false)
+        await carol._test_drainAllPipelines()
+        await carol._test_drainAllPipelines()
+        #expect(carol.courierStore.isEmpty)
+    }
+
+    @Test func depositRejectedWhenDepositorBlockedDuringPolicyEvaluation() async throws {
+        let carolIdentity = MockIdentityManager(MockKeychain())
+        let carol = makeService(identityManager: carolIdentity)
+        let alice = NoiseEncryptionService(keychain: MockKeychain())
+        let bobKey = NoiseEncryptionService(keychain: MockKeychain()).getStaticPublicKeyData()
+        let alicePeerID = PeerID(publicKey: alice.getStaticPublicKeyData())
+        let aliceFingerprint = alice.getStaticPublicKeyData().sha256Fingerprint()
+
+        seedVerifiedDepositor(alice, in: carol)
+        carol.courierDepositPolicy = { _, _ in
+            carolIdentity.setBlocked(aliceFingerprint, isBlocked: true)
+            return .favorite
+        }
+
+        let packet = try makeSignedCourierDepositPacket(
+            from: alice,
+            to: carol,
+            recipientTagKey: bobKey,
+            sealedToKey: bobKey,
+            messageID: "m-blocked-race"
+        )
+        carol._test_handlePacket(packet, fromPeerID: alicePeerID, preseedPeer: false)
+        await carol._test_drainAllPipelines()
+        await carol._test_drainAllPipelines()
+        #expect(carol.courierStore.isEmpty)
+    }
+
+    private func seedVerifiedDepositor(_ alice: NoiseEncryptionService, in carol: BLEService) {
+        let aliceKey = alice.getStaticPublicKeyData()
+        let alicePeerID = PeerID(publicKey: aliceKey)
+        carol.peerRegistry.mutate { registry in
+            registry.upsert(BLEPeerInfo(
+                peerID: alicePeerID,
+                nickname: "alice",
+                isConnected: true,
+                noisePublicKey: aliceKey,
+                signingPublicKey: alice.getSigningPublicKeyData(),
+                isVerifiedNickname: true,
+                lastSeen: Date()
+            ))
+        }
+    }
+
+    private func makeSignedCourierDepositPacket(
+        from alice: NoiseEncryptionService,
+        to carol: BLEService,
+        recipientTagKey: Data,
+        sealedToKey: Data,
+        messageID: String
+    ) throws -> BitchatPacket {
+        let typedPayload = try #require(BLENoisePayloadFactory.privateMessage(content: "x", messageID: messageID))
+        let sealed = try alice.sealCourierPayload(typedPayload, recipientStaticKey: sealedToKey)
+        let now = Date()
+        let envelope = CourierEnvelope(
+            recipientTag: CourierEnvelope.recipientTag(
+                noiseStaticKey: recipientTagKey,
+                epochDay: CourierEnvelope.epochDay(for: now)
+            ),
+            expiry: UInt64((now.timeIntervalSince1970 + 3600) * 1000),
+            ciphertext: sealed
+        )
+        let alicePeerID = PeerID(publicKey: alice.getStaticPublicKeyData())
+        let unsigned = BitchatPacket(
+            type: MessageType.courierEnvelope.rawValue,
+            senderID: Data(hexString: alicePeerID.id) ?? Data(),
+            recipientID: Data(hexString: carol.myPeerID.id),
+            timestamp: UInt64(now.timeIntervalSince1970 * 1000),
+            payload: try #require(envelope.encode()),
+            signature: nil,
+            ttl: 1
+        )
+        return try #require(alice.signPacket(unsigned))
+    }
+
     /// Regression for the relaunch amplification storm: redundant copies of
     /// one message arrive as *distinct* envelopes (every seal uses a fresh
     /// ephemeral key), so only the inner message ID can dedup them. The first
@@ -756,7 +897,9 @@ struct MessageRouterCourierTests {
             completion(true)
         }
         var carried: [String] = []
+        var sent: [String] = []
         router.onMessageCarried = { messageID, _ in carried.append(messageID) }
+        router.onMessageSent = { messageID, _ in sent.append(messageID) }
 
         router.sendPrivate("hi bob", to: bobID, recipientNickname: "bob", messageID: "m9")
         #expect(drops.isEmpty) // send trusted the (stale) mesh reachability
@@ -765,15 +908,16 @@ struct MessageRouterCourierTests {
         router.retryBridgeCourierDeposits()
         #expect(drops.isEmpty)
 
-        // Window lapses; the sweep publishes the retained copy as a drop and
-        // the sender's message shows "carried" (its ack has no radio route).
+        // Window lapses; the sweep publishes the retained copy as a relay drop
+        // and reports `.sent` (never physical-friend `.carried`).
         transport.reachablePeers = []
         router.retryBridgeCourierDeposits()
         #expect(drops.count == 1)
         #expect(drops.first?.messageID == "m9")
         #expect(drops.first?.content == "hi bob")
         #expect(drops.first?.key == bobKey)
-        #expect(carried == ["m9"])
+        #expect(sent == ["m9"])
+        #expect(carried.isEmpty)
     }
 
     @Test @MainActor

@@ -466,6 +466,33 @@ struct VoiceRecorderTests {
         #expect(stableID != nil)
     }
 
+    @Test func startAndStopRecordingExcludeVoiceNoteAndDirectoryFromBackup() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let session = VoiceRecorderTestSession()
+        let coordinator = AudioSessionCoordinator(session: session)
+        let factory = TestVoiceAudioRecorderFactory(plans: [.success])
+        let voiceRecorder = Self.makeVoiceRecorder(
+            sessionCoordinator: coordinator,
+            recorderFactory: factory,
+            paddingInterval: 0,
+            outputDirectory: directory
+        )
+        let owner = VoiceRecorder.RecordingOwner()
+
+        let startedURL = try await voiceRecorder.startRecording(owner: owner)
+        let startedExcluded = try startedURL.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+        let dirExcluded = try directory.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+        #expect(startedExcluded == true)
+        #expect(dirExcluded == true)
+
+        let finishedURL = try #require(await voiceRecorder.stopRecording(owner: owner))
+        await coordinator.drain()
+        let finishedExcluded = try finishedURL.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+        #expect(finishedExcluded == true)
+    }
+
     private func verifyFailedStart(
         firstPlan: TestVoiceAudioRecorderFactory.Plan,
         expectedPrepareCalls: Int,

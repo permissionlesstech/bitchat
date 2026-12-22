@@ -3,13 +3,13 @@ import os
 
 /// Loads non-plural UI localizations on demand from `Localizations.zlib`
 /// (generated from `Localizable.xcstrings` at Xcode build time), keeping only
-/// the active locale and English fallback in memory instead of shipping 30
+/// the active locale and English fallback in memory instead of shipping 61
 /// uncompressed `.lproj/Localizable.strings` files.
 ///
 /// Supports both:
 /// - **BL10 per-locale container** (fast path): independently raw-deflated
 ///   `keys` + per-locale string tables, so cold launch decompresses & parses
-///   only 1–2 locales (~55 KB) instead of all 30 (~1.20 MB / 26,160 strings).
+///   only 1–2 locales (~55–85 KB) instead of all 61 (~3.13 MB).
 /// - **Legacy single-blob JSON** (transparent fallback for older fixtures/builds).
 final class CompressedLocalizations: @unchecked Sendable {
     static let shared = CompressedLocalizations(bundle: .main)
@@ -35,10 +35,18 @@ final class CompressedLocalizations: @unchecked Sendable {
     private let fallbackTable: [String: String]?
     private let resolvedFallbackCache = OSAllocatedUnfairLock(initialState: [String: String]())
 
-    convenience init(bundle: Bundle) {
+    convenience init(
+        bundle: Bundle,
+        defaults: UserDefaults = .standard,
+        domainName: String? = nil
+    ) {
         if let url = bundle.url(forResource: "Localizations", withExtension: "zlib"),
-           let compressed = try? Data(contentsOf: url) {
-            self.init(compressedData: compressed, preferredLanguages: nil)
+           let compressed = try? Data(contentsOf: url, options: .mappedIfSafe) {
+            let preferred = AppLanguageSettings.preferredLookupLanguages(
+                defaults: defaults,
+                domainName: domainName
+            )
+            self.init(compressedData: compressed, preferredLanguages: preferred)
         } else {
             self.init(activeTable: nil, fallbackTable: nil)
         }

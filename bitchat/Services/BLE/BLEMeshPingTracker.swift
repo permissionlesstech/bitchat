@@ -12,17 +12,18 @@ struct BLEMeshPingProbe: @unchecked Sendable {
 /// Engine-confined /ping diagnostics state: outstanding probes keyed by
 /// their unguessable nonce, plus the inbound response budget.
 ///
-/// The budget is keyed by the ingress link (the directly connected peer
-/// that delivered the packet), never the packet-claimed sender: pings are
-/// unsigned, so the claimed sender is attacker-controlled and rotating it
-/// would reset the budget, turning a directed unencrypted probe into an
-/// amplification primitive.
+/// The budget is keyed by the physical ingress link (`BLEIngressLinkID`),
+/// never a packet-claimed or link-derived `PeerID`: on an unbound BLE link
+/// before any verified announce, `receivedFromPeerID` falls back to the outer
+/// packet's claimed sender, which an unannounced neighbor could otherwise
+/// rotate (or set to an honest peer's ID) across single-frame or fragmented
+/// pings to bypass rate limiting or drain another peer's budget.
 ///
 /// Pure state — the transport owns packet I/O, timers, and main-actor
 /// completion delivery around it.
 struct BLEMeshPingTracker {
     private var pendingProbes: [Data: BLEMeshPingProbe] = [:]
-    private var responseLimiter = SyncResponseRateLimiter(
+    private var responseLimiter = SlidingWindowResponseLimiter<BLEIngressLinkID>(
         maxResponses: TransportConfig.meshPingInboundMaxPerLink,
         window: TransportConfig.meshPingInboundWindowSeconds
     )
@@ -44,14 +45,14 @@ struct BLEMeshPingTracker {
     }
 
     #if DEBUG
-    var trackedResponsePeerCount: Int {
-        responseLimiter.trackedPeerCount
+    var trackedResponseLinkCount: Int {
+        responseLimiter.trackedKeyCount
     }
     #endif
 
-    /// Whether an inbound ping delivered by this link is within budget.
-    mutating func shouldRespond(toLink linkPeerID: PeerID, now: ContinuousClock.Instant) -> Bool {
-        responseLimiter.shouldRespond(to: linkPeerID, now: now)
+    /// Whether an inbound ping delivered by this physical ingress link is within budget.
+    mutating func shouldRespond(toLink link: BLEIngressLinkID, now: ContinuousClock.Instant) -> Bool {
+        responseLimiter.shouldRespond(to: link, now: now)
     }
 
     /// Drops all probes and restores a fresh response budget (panic wipe).
@@ -59,7 +60,7 @@ struct BLEMeshPingTracker {
     mutating func reset() -> [DispatchWorkItem] {
         let timeouts = pendingProbes.values.map(\.timeout)
         pendingProbes.removeAll()
-        responseLimiter = SyncResponseRateLimiter(
+        responseLimiter = SlidingWindowResponseLimiter<BLEIngressLinkID>(
             maxResponses: TransportConfig.meshPingInboundMaxPerLink,
             window: TransportConfig.meshPingInboundWindowSeconds
         )

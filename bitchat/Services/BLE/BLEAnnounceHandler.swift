@@ -173,6 +173,7 @@ final class BLEAnnounceHandler {
 
         var isNewPeer = false
         var isReconnectedPeer = false
+        var didChangeObservableState = false
         let directLinkState = env.linkState(peerID)
         let isDirectAnnounce = packet.ttl == env.messageTTL
         // A "direct" announce arriving on a link that another peer already
@@ -224,6 +225,7 @@ final class BLEAnnounceHandler {
             }
             isNewPeer = update.isNewPeer
             isReconnectedPeer = update.wasDisconnected
+            didChangeObservableState = update.didChangeObservableState
 
             // Log connection status only for direct connectivity changes; debounce to reduce spam
             if isDirectAnnounce || hasPeripheralConnection || hasCentralSubscription {
@@ -276,12 +278,15 @@ final class BLEAnnounceHandler {
         )
 
         // Only notify of connection for new or reconnected peers when it is a
-        // direct announce; the list update always follows in the same hop.
-        env.deliverAnnounceUIEvents(
-            peerID,
-            responsePlan.shouldNotifyPeerConnected,
-            responsePlan.shouldNotifyPeerConnected && responsePlan.shouldScheduleInitialSync
-        )
+        // direct announce; skip UI churn for pure keepalive heartbeats where
+        // only `lastSeen` changed.
+        if responsePlan.shouldNotifyPeerConnected || didChangeObservableState {
+            env.deliverAnnounceUIEvents(
+                peerID,
+                responsePlan.shouldNotifyPeerConnected,
+                responsePlan.shouldNotifyPeerConnected && responsePlan.shouldScheduleInitialSync
+            )
+        }
 
         // Track for sync — verified announces only (our own are tracked at
         // send time).
