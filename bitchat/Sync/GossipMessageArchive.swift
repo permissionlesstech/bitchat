@@ -18,53 +18,80 @@ import Foundation
 /// range — so file protection (no additional sealing) is the right at-rest
 /// posture. Wiped on panic.
 final class GossipMessageArchive {
-    private static let binaryMagic: UInt32 = 0x4247_4D41 // "BGMA" v1 length-prefixed binary format
-    private let fileURL: URL?
-
-    init(fileURL: URL? = nil) {
-        self.fileURL = fileURL ?? Self.defaultFileURL()
+    enum LoadResult {
+        case loaded([Data], needsRewrite: Bool)
+        case missing
+        case unavailable
     }
 
+    private static let binaryMagic: UInt32 = 0x4247_4D41 // "BGMA" v1 length-prefixed binary format
+    private let fileStore: AppSupportFileStore
+
+    init(fileURL: URL? = nil) {
+        self.fileStore = AppSupportFileStore(
+            fileURL: fileURL,
+            subdirectory: "sync",
+            fileName: "public-messages.json",
+            protection: .untilFirstUserAuthentication
+        )
+    }
+
+    #if DEBUG
     /// Raw binary packets, decoded and freshness-filtered by the caller.
     /// Reads the fast length-prefixed binary format first and transparently
     /// falls back to legacy JSON+Base64 archives.
     func load() -> [Data] {
-        guard let fileURL,
-              let data = try? Data(contentsOf: fileURL),
-              !data.isEmpty else {
+        switch loadWithStatus() {
+        case .loaded(let packets, _):
+            return packets
+        case .missing, .unavailable:
             return []
         }
+    }
+    #endif
+
+    /// Distinguishes an absent archive from a protected file that is
+    /// temporarily unreadable (such as an iOS wake before first unlock), so
+    /// callers never clobber an unread archive with a fresh snapshot.
+    func loadWithStatus() -> LoadResult {
+        guard let fileURL = fileStore.fileURL else {
+            return .missing
+        }
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL)
+        } catch {
+            if AppSupportFileStore.isMissingFileError(error) {
+                return .missing
+            }
+            SecureLogger.warning(
+                "Gossip archive unavailable; deferring load until protected data is available: \(error)",
+                category: .sync
+            )
+            return .unavailable
+        }
+        fileStore.migrateProtectionIfNeeded(logContext: "gossip archive")
         if let decoded = Self.decodeBinary(data) {
-            return decoded
+            return .loaded(decoded, needsRewrite: decoded.isEmpty)
         }
         if let packets = try? JSONDecoder().decode([Data].self, from: data) {
-            return packets
+            return .loaded(packets, needsRewrite: true)
         }
-        return []
+        return .loaded([], needsRewrite: true)
     }
 
-    func save(_ packets: [Data]) {
-        guard let fileURL else { return }
+    @discardableResult
+    func save(_ packets: [Data]) -> Bool {
+        guard fileStore.fileURL != nil else { return true }
         guard !packets.isEmpty else {
-            try? FileManager.default.removeItem(at: fileURL)
-            return
+            return wipe()
         }
         do {
-            let parentDir = fileURL.deletingLastPathComponent()
-            try FileManager.default.createDirectory(
-                at: parentDir,
-                withIntermediateDirectories: true
-            )
-            AppSupportFileStore.excludeFromBackup(parentDir)
-            let data = Self.encodeBinary(packets)
-            var options: Data.WritingOptions = [.atomic]
-            #if os(iOS)
-            options.insert(.completeFileProtectionUntilFirstUserAuthentication)
-            #endif
-            try data.write(to: fileURL, options: options)
-            AppSupportFileStore.excludeFromBackup(fileURL)
+            try fileStore.writeRaw(Self.encodeBinary(packets))
+            return true
         } catch {
             SecureLogger.error("Failed to persist gossip archive: \(error)", category: .sync)
+            return false
         }
     }
 
@@ -116,35 +143,13 @@ final class GossipMessageArchive {
     /// only when the file is confirmed absent on disk.
     @discardableResult
     func wipe() -> Bool {
-        guard let fileURL else { return true }
-        do {
-            try FileManager.default.removeItem(at: fileURL)
-            return true
-        } catch {
-            if AppSupportFileStore.isMissingFileError(error) {
-                return true
-            }
-            SecureLogger.error("Failed to wipe gossip archive: \(error)", category: .security)
-            return !FileManager.default.fileExists(atPath: fileURL.path)
-        }
+        fileStore.removeVerifyingAbsence()
     }
 
     /// Panic-wipe hook for callers that don't hold the live instance.
     @discardableResult
     static func wipeDefault() -> Bool {
-        guard let url = defaultFileURL(create: false) else { return false }
-        return GossipMessageArchive(fileURL: url).wipe()
-    }
-
-    private static func defaultFileURL(create: Bool = true) -> URL? {
-        guard let base = try? FileManager.default.url(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: create
-        ) else { return nil }
-        return base
-            .appendingPathComponent("sync", isDirectory: true)
-            .appendingPathComponent("public-messages.json")
+        let archive = GossipMessageArchive()
+        return archive.fileStore.fileURL != nil && archive.wipe()
     }
 }
