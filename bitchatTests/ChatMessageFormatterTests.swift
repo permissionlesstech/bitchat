@@ -71,9 +71,10 @@ struct ChatMessageFormatterTests {
     /// One people-sheet render asks for a color per row. Each lookup used to
     /// rebuild the palette from a fresh roster scan, making the sheet O(N²):
     /// 60 rows cost 3,600 block checks before a single row was laid out.
-    @Test func geohashColorLookupsDoNotRescanTheRoster() {
+    @Test func geohashColorLookupsDoNotRescanTheRoster() async {
         let viewModel = makeViewModel()
-        let pubkeys = seedParticipants(60, in: viewModel)
+        await TestHelpers.waitForMainQueueTurn()
+        let pubkeys = await seedParticipants(60, in: viewModel)
         let counter = RosterScanCountingContext(base: viewModel)
         viewModel.participantTracker.configure(context: counter)
         defer { viewModel.participantTracker.configure(context: viewModel) }
@@ -87,13 +88,15 @@ struct ChatMessageFormatterTests {
 
     /// The palette follows roster membership: a newcomer gets a palette slot
     /// (not the hash fallback) and people already on screen keep theirs.
-    @Test func paletteTracksMembershipChangesWithoutRecoloringExistingRows() {
+    @Test func paletteTracksMembershipChangesWithoutRecoloringExistingRows() async {
         let viewModel = makeViewModel()
-        let pubkeys = seedParticipants(10, in: viewModel)
+        await TestHelpers.waitForMainQueueTurn()
+        let pubkeys = await seedParticipants(10, in: viewModel)
         let before = pubkeys.map { viewModel.colorForNostrPubkey($0, isDark: true) }
 
         let newcomer = String(format: "%064x", 0xfeed)
         viewModel.participantTracker.recordParticipant(pubkeyHex: newcomer, geohash: geohash)
+        await viewModel.participantTracker.pendingRefreshTask?.value
 
         // Palette colors use the configured saturation, which the hash
         // fallback can never produce exactly, so inequality proves a slot.
@@ -101,8 +104,9 @@ struct ChatMessageFormatterTests {
         #expect(pubkeys.map { viewModel.colorForNostrPubkey($0, isDark: true) } == before)
     }
 
-    @Test func formatMessageBodyAndHeaderHandleMentionsHashtagsURLsAndSystemMessages() {
+    @Test func formatMessageBodyAndHeaderHandleMentionsHashtagsURLsAndSystemMessages() async {
         let viewModel = makeViewModel()
+        await TestHelpers.waitForMainQueueTurn()
         viewModel.nickname = "jack"
         let formatter = ChatMessageFormatter(viewModel: viewModel)
 
@@ -168,12 +172,111 @@ struct ChatMessageFormatterTests {
 
         // colorForSenderName matches self, geohash participants, and unknown fallback.
         #expect(formatter.colorForSenderName("jack", isDark: true) == PeerColorContrast.selfColor(isDark: true))
-        let pubkeys = seedParticipants(3, in: viewModel)
+        let pubkeys = await seedParticipants(3, in: viewModel)
         viewModel.locationPresenceStore.setNickname("GeoAlice", for: pubkeys[0])
         viewModel.participantTracker.noteDisplayNameChanged(pubkeyHex: pubkeys[0])
         _ = formatter.colorForSenderName("GeoAlice", isDark: true)
         let unknownColor = formatter.colorForSenderName("TotallyUnknownPeer", isDark: false)
         #expect(unknownColor == Color(peerSeed: "totallyunknownpeer", isDark: false))
+    }
+
+    /// The payment chip stands in for a Cashu token, so no part of the token
+    /// may stay in the text. A token ending in `-` used to leave the `-`.
+    @Test func cashuTokenEndingInDashLeavesNothingInTheText() {
+        let viewModel = makeViewModel()
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        let token = "cashuB" + String(repeating: "x", count: 46) + "-"
+        let message = BitchatMessage(sender: "alice", content: "pay \(token) now", timestamp: Date(), isRelay: false)
+
+        let body = formatter.formatMessageBody(message, colorScheme: .dark)
+        #expect(String(body.characters) == "pay   now")
+        let text = formatter.formatMessageAsText(message, colorScheme: .dark)
+        #expect(String(text.characters).contains("pay   now"))
+    }
+
+    /// The message list drops a tap on a link with no scheme, so a link typed
+    /// as `www.example.com` must carry `https://` to open.
+    @Test func linksWithoutSchemeOpenOverHTTPSInBothFormats() async {
+        let viewModel = makeViewModel()
+        await TestHelpers.waitForMainQueueTurn()
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        let message = BitchatMessage(
+            id: "fmt-link-scheme-1",
+            sender: "alice",
+            content: "see www.example.com and http://example.org",
+            timestamp: Date(),
+            isRelay: false,
+            senderPeerID: PeerID(str: "0123456789abcdef")
+        )
+
+        let body = formatter.formatMessageBody(message, colorScheme: .dark)
+        let text = formatter.formatMessageAsText(message, colorScheme: .dark)
+        for formatted in [body, text] {
+            // The text format also links the sender name (`bitchat://user/…`).
+            let links = formatted.runs
+                .compactMap { $0[AttributeScopes.FoundationAttributes.LinkAttribute.self] }
+                .filter { $0.scheme != "bitchat" }
+            #expect(links.map(\.absoluteString) == ["https://www.example.com", "http://example.org"])
+            #expect(links.allSatisfy(MessageListExternalURLPolicy.isAllowed))
+        }
+    }
+
+    @Test func formatMessageBodyLinkifiesCapitalizedWwwURLs() throws {
+        let viewModel = makeViewModel()
+        viewModel.nickname = "alice"
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        let senderPeerID = PeerID(str: "0123456789abcdef")
+        let palette = AppTheme.liquidGlass.palette(for: .dark)
+
+        let linkCases: [(id: String, content: String, urlText: String)] = [
+            ("fmt-www-1", "Www.example.com", "Www.example.com"),
+            ("fmt-www-2", "WWW.EXAMPLE.COM", "WWW.EXAMPLE.COM"),
+            ("fmt-www-3", "Visit WwW.example.com/docs today", "WwW.example.com/docs")
+        ]
+
+        for testCase in linkCases {
+            let message = BitchatMessage(
+                id: testCase.id,
+                sender: "bob",
+                content: testCase.content,
+                timestamp: Date(),
+                isRelay: false,
+                senderPeerID: senderPeerID
+            )
+            let body = formatter.formatMessageBody(message, colorScheme: .dark, theme: .liquidGlass)
+            #expect(String(body.characters) == testCase.content)
+
+            let linkRuns = body.runs.filter { run in
+                run.attributes[AttributeScopes.FoundationAttributes.LinkAttribute.self] != nil
+            }
+            #expect(linkRuns.count == 1)
+            let linkRun = try #require(linkRuns.first)
+            #expect(String(body[linkRun.range].characters) == testCase.urlText)
+            let linkURL = try #require(linkRun.attributes[AttributeScopes.FoundationAttributes.LinkAttribute.self])
+            #expect(linkURL.absoluteString.lowercased().contains(testCase.urlText.lowercased()))
+            #expect(linkRun.attributes[AttributeScopes.SwiftUIAttributes.UnderlineStyleAttribute.self] == .single)
+            #expect(linkRun.attributes[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] == palette.accentBlue)
+
+            for run in body.runs where run.range != linkRun.range {
+                #expect(run.attributes[AttributeScopes.FoundationAttributes.LinkAttribute.self] == nil)
+                #expect(run.attributes[AttributeScopes.SwiftUIAttributes.UnderlineStyleAttribute.self] == nil)
+            }
+        }
+
+        let plainHTTP = BitchatMessage(
+            id: "fmt-www-plain",
+            sender: "bob",
+            content: "HTTP 404 on example.com",
+            timestamp: Date(),
+            isRelay: false,
+            senderPeerID: senderPeerID
+        )
+        let plainBody = formatter.formatMessageBody(plainHTTP, colorScheme: .dark, theme: .liquidGlass)
+        #expect(String(plainBody.characters) == plainHTTP.content)
+        #expect(plainBody.runs.allSatisfy {
+            $0.attributes[AttributeScopes.FoundationAttributes.LinkAttribute.self] == nil
+                && $0.attributes[AttributeScopes.SwiftUIAttributes.UnderlineStyleAttribute.self] == nil
+        })
     }
 
     // MARK: - Helpers
@@ -196,13 +299,15 @@ struct ChatMessageFormatterTests {
         )
     }
 
-    private func seedParticipants(_ count: Int, in viewModel: ChatViewModel) -> [String] {
+    private func seedParticipants(_ count: Int, in viewModel: ChatViewModel) async -> [String] {
         let tracker = viewModel.participantTracker
         tracker.setActiveGeohash(geohash)
         let pubkeys = (1...count).map { String(format: "%064x", $0) }
         for pubkey in pubkeys {
             tracker.recordParticipant(pubkeyHex: pubkey, geohash: geohash)
         }
+        await tracker.pendingRefreshTask?.value
+        #expect(tracker.visiblePeople.count == count)
         return pubkeys
     }
 }

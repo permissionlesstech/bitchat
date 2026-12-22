@@ -17,11 +17,13 @@ struct ContentHeaderView: View {
     @Environment(PeerListModel.self) private var peerListModel
     @Environment(BoardAlertsModel.self) private var boardAlertsModel
     @Environment(ConversationUIModel.self) private var conversationUIModel
-    @ObservedObject private var bridgeService = BridgeService.shared
-    private let pttPreferences = PTTPreferences.shared
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.appTheme) private var theme
     @Environment(\.usesVerticalChromeRail) private var usesVerticalChromeRail
     @ThemedPalette private var palette
+
+    private var bridgeService: BridgeService { viewServices.bridgeService }
+    private var pttPreferences: PTTPreferences { viewServices.pttPreferences }
 
     @Binding var showSidebar: Bool
 
@@ -37,9 +39,6 @@ struct ContentHeaderView: View {
     #if os(iOS)
     var shareRequestToken: Int = 0
     #endif
-
-    @State private var boardPosts: [BoardPostPacket] = []
-    @Environment(NearbyNotesCounter.self) private var nearbyNotes
 
     @State private var pendingShareGeohash: String?
     @State private var showSharePrecisionWarning = false
@@ -85,7 +84,7 @@ struct ContentHeaderView: View {
                         Button(action: onBack) {
                             HStack(spacing: 6) {
                                 Image(systemName: "chevron.left")
-                                    .font(.system(size: ChromeMetrics.backChevronSize, weight: .semibold))
+                                    .font(.bitchatSystem(size: ChromeMetrics.backChevronSize, weight: .semibold))
                                     .flipsForRightToLeftLayoutDirection(true)
                                     .frame(width: 28, height: ChromeMetrics.iconTapSize)
                                 VStack(alignment: .leading, spacing: 0) {
@@ -105,6 +104,7 @@ struct ContentHeaderView: View {
                         }
                         .buttonStyle(.plain)
                         .layoutPriority(2)
+                        .accessibilityIdentifier("bitchat.header.back")
                     } else {
                         if !navItems.isEmpty, let onSelectTab {
                             SectionNavMenu(
@@ -119,6 +119,7 @@ struct ContentHeaderView: View {
                                 .lineLimit(1)
                                 .foregroundColor(palette.primary)
                                 .layoutPriority(2)
+                                .accessibilityIdentifier("bitchat.header.channel_title")
                         }
                     }
                 } trailing: {
@@ -158,6 +159,7 @@ struct ContentHeaderView: View {
                                 ? String(localized: "content.accessibility.peers_connected", comment: "Accessibility value when peers are reachable")
                                 : String(localized: "content.accessibility.peers_none", comment: "Accessibility value when no peers are reachable"))
                         )
+                        .accessibilityIdentifier("bitchat.header.people")
                     }
 
                     if !usesVerticalChromeRail,
@@ -171,6 +173,7 @@ struct ContentHeaderView: View {
                             action: onOpenWalkieTalkie
                         )
                         .modifier(PulsingOpacityModifier(active: someoneSpeaking))
+                        .accessibilityIdentifier("bitchat.header.walkie_talkie")
                     }
 
                     if let placeMode {
@@ -183,10 +186,13 @@ struct ContentHeaderView: View {
                     if let onToggleSearch, (!usesVerticalChromeRail || placeMode == nil) {
                         TopBarIconButton(
                             systemImage: "magnifyingglass",
-                            accessibilityLabel: String(localized: "chat.search.accessibility", defaultValue: "Search in chat", comment: "Accessibility label for the in-chat search toggle button"),
+                            accessibilityLabel: placeMode?.wrappedValue == .feed
+                                ? ChatSearchBar.feedSearchLabel
+                                : String(localized: "chat.search.accessibility", defaultValue: "Search in chat", comment: "Accessibility label for the in-chat search toggle button"),
                             color: isSearchActive ? palette.accent : palette.secondary,
                             action: onToggleSearch
                         )
+                        .accessibilityIdentifier("bitchat.header.search")
                     }
 
                     if !usesVerticalChromeRail,
@@ -215,7 +221,7 @@ struct ContentHeaderView: View {
                                 }
                             } label: {
                                 Image(systemName: "ellipsis")
-                                    .font(.system(size: ChromeMetrics.iconSize, weight: .medium))
+                                    .font(.bitchatSystem(size: ChromeMetrics.iconSize, weight: .medium))
                                     .foregroundColor(locationChannelsModel.isBookmarked(channel.geohash) ? palette.locationAccent : palette.secondary)
                                     .frame(width: ChromeMetrics.iconTapSize, height: ChromeMetrics.iconTapSize)
                                     .contentShape(Rectangle())
@@ -224,6 +230,7 @@ struct ContentHeaderView: View {
                             .menuIndicator(.hidden)
                             .buttonStyle(.plain)
                             .accessibilityLabel(String(localized: "content.accessibility.channel_actions", defaultValue: "Channel actions", comment: "Accessibility label for the channel actions menu"))
+                            .accessibilityIdentifier("bitchat.header.channel_actions")
                         } else {
                             TopBarIconButton(
                                 systemImage: locationChannelsModel.isBookmarked(channel.geohash) ? "bookmark.fill" : "bookmark",
@@ -235,6 +242,7 @@ struct ContentHeaderView: View {
                                 color: locationChannelsModel.isBookmarked(channel.geohash) ? palette.locationAccent : palette.secondary,
                                 action: { locationChannelsModel.toggleBookmark(channel.geohash) }
                             )
+                            .accessibilityIdentifier("bitchat.header.bookmark")
 
                             TopBarIconButton(
                                 systemImage: "square.and.arrow.up",
@@ -242,25 +250,24 @@ struct ContentHeaderView: View {
                                 color: palette.secondary,
                                 action: { requestHeaderShare(forGeohash: channel.geohash) }
                             )
+                            .accessibilityIdentifier("bitchat.header.share")
                         }
                     }
 
-                    if !usesVerticalChromeRail && placeMode == nil {
-                        let hasNotices = scopeHasNotices || unseenNoticesCount > 0
+                    if !usesVerticalChromeRail,
+                       case .mesh = locationChannelsModel.selectedChannel {
+                        let hasNotices = meshHasNotices || unseenMeshNoticesCount > 0
                         TopBarIconButton(
                             systemImage: hasNotices ? "pin.fill" : "pin",
                             accessibilityLabel: String(localized: "content.accessibility.notices", defaultValue: "Notices", comment: "Accessibility label for the notices button"),
                             color: hasNotices ? Color.orange : palette.secondary,
-                            badgeCount: unseenNoticesCount,
+                            badgeCount: unseenMeshNoticesCount,
                             action: {
-                                if case .location(let channel) = locationChannelsModel.selectedChannel {
-                                    boardAlertsModel.markSeen(forScopes: [channel.geohash])
-                                } else {
-                                    boardAlertsModel.markSeen(forScopes: [""])
-                                }
+                                boardAlertsModel.markSeen(forScopes: [""])
                                 appChromeModel.presentNotices()
                             }
                         )
+                        .accessibilityIdentifier("bitchat.header.notices")
                     }
 
                     if !usesVerticalChromeRail,
@@ -289,10 +296,13 @@ struct ContentHeaderView: View {
                                 headerOtherPeersCount
                             )
                         )
+                        .accessibilityIdentifier("bitchat.header.people")
                     }
                 }
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("bitchat.header.bar")
         #if os(iOS)
         .onChange(of: shareRequestToken) { _, _ in
             if case .location(let channel) = locationChannelsModel.selectedChannel {
@@ -300,20 +310,11 @@ struct ContentHeaderView: View {
             }
         }
         #endif
-        .onReceive(BoardStore.shared.$postsSnapshot) { posts in
-            boardPosts = posts
-        }
-        .sheet(
-            isPresented: $chrome.isNoticesSheetPresented,
-            onDismiss: { appChromeModel.noticesSheetPrefersGeoTab = false }
-        ) {
+        .sheet(isPresented: $chrome.isNoticesSheetPresented) {
             NoticesView(
                 senderNickname: appChromeModel.nickname,
-                board: appChromeModel.boardManager,
-                initialTab: initialNoticesTab,
-                lockedScope: initialNoticesTab
+                board: appChromeModel.boardManager
             )
-            .environment(locationChannelsModel)
         }
         .onAppear {
             locationChannelsModel.refreshMeshChannelsIfNeeded()
@@ -377,6 +378,7 @@ struct ContentHeaderView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
+                .accessibilityIdentifier("bitchat.header.place_mode.\(mode == .chat ? "chat" : "feed")")
             }
         }
         .padding(2)
@@ -400,31 +402,13 @@ struct ContentHeaderView: View {
 }
 
 private extension ContentHeaderView {
-    var initialNoticesTab: NoticesView.Tab {
-        if appChromeModel.noticesSheetPrefersGeoTab {
-            return .geo
-        }
-        if case .location = locationChannelsModel.selectedChannel {
-            return .geo
-        }
-        return .mesh
-    }
-
-    var scopeHasNotices: Bool {
+    var meshHasNotices: Bool {
         let nowMs = UInt64(max(0, Date().timeIntervalSince1970) * 1000)
-        if case .location(let channel) = locationChannelsModel.selectedChannel {
-            let isCurrentBuilding = channel.geohash == locationChannelsModel.currentBuildingGeohash
-            return boardPosts.contains { $0.geohash == channel.geohash && $0.expiresAt > nowMs }
-                || (isCurrentBuilding && nearbyNotes.noteCount > 0)
-        }
-        return boardPosts.contains { $0.geohash.isEmpty && $0.expiresAt > nowMs }
+        return viewServices.boardStore.postsSnapshot.contains { $0.geohash.isEmpty && $0.expiresAt > nowMs }
     }
 
-    var unseenNoticesCount: Int {
-        if case .location(let channel) = locationChannelsModel.selectedChannel {
-            return boardAlertsModel.unseenCount(forGeohash: channel.geohash)
-        }
-        return boardAlertsModel.unseenCount(forGeohash: "")
+    var unseenMeshNoticesCount: Int {
+        boardAlertsModel.unseenCount(forGeohash: "")
     }
 
     var headerPeersReachable: Bool {

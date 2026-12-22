@@ -178,7 +178,7 @@ struct GeohashPeopleList: View, Equatable {
 
                     HStack(spacing: 4) {
                         Image(systemName: statusIcon)
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.bitchatSystem(size: 11, weight: .medium))
                             .foregroundColor(statusColor)
                         Text(verbatim: statusText)
                             .bitchatFont(size: 12)
@@ -191,7 +191,7 @@ struct GeohashPeopleList: View, Equatable {
 
                 if !person.isMe {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: ChromeMetrics.rowChevronSize, weight: .semibold))
+                        .font(.bitchatSystem(size: ChromeMetrics.rowChevronSize, weight: .semibold))
                         .flipsForRightToLeftLayoutDirection(true)
                         .foregroundColor(palette.secondary.opacity(0.6))
                 }
