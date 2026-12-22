@@ -149,10 +149,13 @@ struct AppRuntimeDependencies {
             torEnforced: { TorManager.shared.torEnforced },
             torIsAutoStartAllowed: { TorManager.shared.isAutoStartAllowed() },
             performMediaMaintenance: {
+                guard !TestEnvironment.isRunningTests else { return }
                 Task.detached(priority: .utility) {
                     let store = BLEIncomingFileStore.shared
                     store.expireAgedMedia()
                     store.migrateFileProtectionIfNeeded()
+                    _ = TorManager.removeLegacyCTorDirectories()
+                    ChatViewModel.sweepStaleTemporaryFiles()
                 }
             }
         )

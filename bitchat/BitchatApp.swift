@@ -46,7 +46,7 @@ struct BitchatApp: App {
         return defaultsProvider(groupID)
     }
 
-    @State private var runtime: AppRuntime
+    @State private var runtime: AppRuntime?
     @AppStorage(AppTheme.storageKey, store: TestEnvironment.appUserDefaults) private var appThemeRawValue = AppTheme.liquidGlass.rawValue
     #if os(iOS)
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
@@ -59,6 +59,12 @@ struct BitchatApp: App {
         let initialRuntime: AppRuntime
         if TestEnvironment.isUITesting {
             initialRuntime = AppRuntime.makeForUITesting()
+        } else if TestEnvironment.isRunningTests {
+            // Keep physical-device and simulator unit-test hosts hermetic: do not
+            // migrate host UserDefaults or start live BLE/Audio/Notification
+            // services alongside XCTest / Swift Testing suites.
+            _runtime = State(initialValue: nil)
+            return
         } else {
             // Must run before AppRuntime/KeychainManager/ChatViewModel write any
             // first-launch defaults or initialize networking, so 1.x upgrades keep
@@ -90,9 +96,15 @@ struct BitchatApp: App {
 
     var body: some Scene {
         WindowGroup {
-            AppWindowContent(runtime: runtime, appThemeRawValue: appThemeRawValue) {
-                appDelegate.runtime = runtime
-                runtime.start()
+            Group {
+                if let runtime {
+                    AppWindowContent(runtime: runtime, appThemeRawValue: appThemeRawValue) {
+                        appDelegate.runtime = runtime
+                        runtime.start()
+                    }
+                } else {
+                    Color.clear
+                }
             }
             .defaultAppStorage(TestEnvironment.appUserDefaults)
         }
@@ -185,16 +197,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         #if DEBUG
-        if TestEnvironment.isUITesting {
+        if TestEnvironment.isUITesting || TestEnvironment.isRunningTests {
             return true
         }
         #endif
         // Clear any unencrypted snapshots cached under builds where Everyday
         // Mode defaulted the cover off, wire up per-conversation RAM-only
         // detection, and install before the first background transition.
-        if !TestEnvironment.isRunningTests {
-            PrivacyScreen.shared.clearPreMigrationSnapshotsIfNeeded()
-        }
+        PrivacyScreen.shared.clearPreMigrationSnapshotsIfNeeded()
         PrivacyScreen.shared.setSensitiveSurfaceProvider { [weak self] in
             Self.hasActiveRAMOnlySurface(in: self?.resolvedRuntime)
         }
