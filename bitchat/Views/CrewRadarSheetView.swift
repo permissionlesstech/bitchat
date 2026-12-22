@@ -293,7 +293,11 @@ struct CrewRadarSheetView: View {
             }
             Button(String(localized: "common.cancel"), role: .cancel) {}
         } message: {
-            Text(verbatim: "This immediately broadcasts an emergency SOS alert to everyone in #\(group.name), including your GPS pin if location sharing is enabled.")
+            Text(verbatim: String(
+                format: String(localized: "crew.sos.confirm_message", defaultValue: "This immediately broadcasts an emergency SOS alert to everyone in #%@, including your GPS pin if location sharing is enabled.", comment: "Warning in the SOS confirmation alert; placeholder is the group name"),
+                locale: .current,
+                group.name
+            ))
         }
         #if os(macOS)
         .frame(minWidth: 440, minHeight: 560)
@@ -301,7 +305,7 @@ struct CrewRadarSheetView: View {
     }
 
     private var sosAlertTitle: String {
-        "Send Emergency SOS Alert?"
+        String(localized: "crew.sos.confirm_title", defaultValue: "Send Emergency SOS Alert?", comment: "Title of the confirmation alert before sending an emergency SOS to the crew")
     }
 
     private func radarCanvasCard(pins: [CrewMemberPin]) -> some View {
