@@ -93,7 +93,7 @@ struct WalkieTalkieSheetView: View {
     var voiceRecordingVM: VoiceRecordingViewModel
     private let pttPreferences: PTTPreferences
     #if os(iOS)
-    @ObservedObject private var systemPTT: SystemPTTChannelManager
+    private let systemPTT: SystemPTTChannelManager
     #endif
     @Environment(\.dismiss) private var dismiss
     @Environment(\.contentFlexLayout) private var flexLayout
@@ -158,7 +158,7 @@ struct WalkieTalkieSheetView: View {
         self.isEmbedded = isEmbedded
         self.pttPreferences = resolvedServices.pttPreferences
         #if os(iOS)
-        _systemPTT = ObservedObject(wrappedValue: resolvedServices.systemPTTChannelManager)
+        self.systemPTT = resolvedServices.systemPTTChannelManager
         #endif
     }
 
@@ -187,6 +187,7 @@ struct WalkieTalkieSheetView: View {
     static func toggleSystemPTT(
         info: SystemPTTChannelInfo,
         systemPTT: SystemPTTChannelManager,
+        pttPreferences: PTTPreferences? = nil,
         defaults: UserDefaults = TestEnvironment.appUserDefaults
     ) {
         guard systemPTT.status != .connecting else { return }
@@ -202,7 +203,9 @@ struct WalkieTalkieSheetView: View {
         systemPTT.joinChannel(info) {
             guard PTTSettings.liveVoiceRevision(in: defaults) == expectedRevision,
                   !PTTSettings.liveVoiceEnabled(in: defaults) else { return }
-            if defaults === TestEnvironment.appUserDefaults {
+            if let pttPreferences {
+                pttPreferences.setLiveVoiceEnabled(true)
+            } else if defaults === TestEnvironment.appUserDefaults {
                 PTTPreferences.shared.setLiveVoiceEnabled(true)
             } else {
                 PTTSettings.setLiveVoiceEnabled(true, in: defaults)
@@ -1161,7 +1164,8 @@ struct WalkieTalkieSheetView: View {
                         displayName: currentChannelName,
                         target: currentTarget
                     ),
-                    systemPTT: systemPTT
+                    systemPTT: systemPTT,
+                    pttPreferences: pttPreferences
                 )
                 WalkieFeedback.detent()
             } label: {
