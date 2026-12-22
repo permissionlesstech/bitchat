@@ -4,11 +4,10 @@ import Foundation
 
 /// The narrow surface `ChatPeerListCoordinator` needs from its owner.
 ///
-/// Follows the `ChatDeliveryContext` exemplar: the coordinator depends on the
-/// minimal context it actually uses instead of holding an `unowned` back-ref
-/// to the whole `ChatViewModel`. This keeps the coordinator independently
-/// testable (see `ChatPeerListCoordinatorContextTests`) and makes its true
-/// dependencies explicit.
+/// Follows the `ChatDeliveryContext` / `ChatMediaTransferContext` exemplar:
+/// the coordinator depends on the minimal context it actually uses instead of
+/// holding an `unowned` back-ref to the whole `ChatViewModel`. Held `weak` so
+/// owner teardown can never trap (see `ChatPeerListCoordinatorContextTests`).
 @MainActor
 protocol ChatPeerListContext: AnyObject {
     // MARK: Connection & chat state
@@ -35,6 +34,18 @@ protocol ChatPeerListContext: AnyObject {
     /// Posts the "bitchatters nearby" local notification.
     func notifyNetworkAvailable(peerCount: Int)
 
+    /// Ground-truth transport timestamp when connected peers dropped to 0
+    /// (nil while connected or before any peer connected).
+    var meshLastDisconnectedAt: Date? { get }
+
+    /// Most recent completed empty-mesh interval (`>0 -> 0 -> >0`) recorded by
+    /// the transport, surviving MainActor suspension between disconnect and reconnect.
+    var meshLastCompletedEmptyInterval: MeshEmptyInterval? { get }
+}
+
+extension ChatPeerListContext {
+    var meshLastDisconnectedAt: Date? { nil }
+    var meshLastCompletedEmptyInterval: MeshEmptyInterval? { nil }
 }
 
 extension ChatViewModel: ChatPeerListContext {
@@ -59,11 +70,19 @@ extension ChatViewModel: ChatPeerListContext {
     func notifyNetworkAvailable(peerCount: Int) {
         NotificationService.shared.sendNetworkAvailableNotification(peerCount: peerCount)
     }
+
+    var meshLastDisconnectedAt: Date? {
+        (meshService as? MeshBackgroundLifecycleControlling)?.lastAllPeersDisconnectedAt
+    }
+
+    var meshLastCompletedEmptyInterval: MeshEmptyInterval? {
+        (meshService as? MeshBackgroundLifecycleControlling)?.lastCompletedEmptyInterval
+    }
 }
 
 @MainActor
 final class ChatPeerListCoordinator {
-    private unowned let context: any ChatPeerListContext
+    private weak var context: (any ChatPeerListContext)?
     private var recentlySeenPeers: Set<PeerID> = []
     // The "bitchatters nearby" notification only fires on the transition from
     // an empty mesh to a populated one — joining peers while already meshed
@@ -71,22 +90,35 @@ final class ChatPeerListCoordinator {
     // a confirmed-empty reset, so brief link flaps stay silent.
     private var meshWasEmpty = true
     private var lastNetworkNotificationTime = Date.distantPast
+    // Wall-clock timestamps for suspended-app recovery: iOS suspends RunLoop
+    // timers and BLE maintenance while backgrounded, so an empty mesh or a
+    // disconnect into reachability-only state can be overtaken by suspension
+    // before the 30s empty-confirmation timer fires.
+    private var meshEmptySince: Date?
+    private var noConnectedPeersSince: Date?
+    private var lastConsumedEmptyIntervalReconnectedAt: Date?
     nonisolated(unsafe) private var networkResetTimer: Timer?
     nonisolated(unsafe) private var networkEmptyTimer: Timer?
     private let networkResetGraceSeconds = TransportConfig.networkResetGraceSeconds
+    private let emptyConfirmationSeconds = TransportConfig.uiMeshEmptyConfirmationSeconds
+    private let disconnectedReachabilityGraceSeconds =
+        TransportConfig.bleReachabilityRetentionVerifiedSeconds + TransportConfig.uiMeshEmptyConfirmationSeconds
     private let notificationCooldownSeconds: TimeInterval
+    private let now: () -> Date
 
     init(
         context: any ChatPeerListContext,
-        notificationCooldownSeconds: TimeInterval = TransportConfig.networkNotificationCooldownSeconds
+        notificationCooldownSeconds: TimeInterval = TransportConfig.networkNotificationCooldownSeconds,
+        now: @escaping () -> Date = Date.init
     ) {
         self.context = context
         self.notificationCooldownSeconds = notificationCooldownSeconds
+        self.now = now
     }
 
     deinit {
-        networkResetTimer?.invalidate()
-        networkEmptyTimer?.invalidate()
+        MainThreadDeinit.invalidate(networkResetTimer)
+        MainThreadDeinit.invalidate(networkEmptyTimer)
     }
 
     nonisolated func didUpdatePeerList(_ peers: [PeerID]) {
@@ -103,6 +135,7 @@ final class ChatPeerListCoordinator {
 private extension ChatPeerListCoordinator {
     @MainActor
     func handlePeerListUpdate(_ peers: [PeerID]) {
+        guard let context else { return }
         cleanupStaleUnreadPeerIDs()
 
         let meshPeers = peers.filter { peerID in
@@ -120,14 +153,38 @@ private extension ChatPeerListCoordinator {
 
     @MainActor
     func handleNetworkAvailability(_ meshPeers: [PeerID]) {
+        guard let context else { return }
+        let currentTime = now()
         let meshPeerSet = Set(meshPeers)
 
         if meshPeerSet.isEmpty {
+            recordEmptyOrDisconnectedTimestamp(&meshEmptySince, at: currentTime)
+            recordEmptyOrDisconnectedTimestamp(&noConnectedPeersSince, at: currentTime)
             scheduleNetworkEmptyTimer()
             return
         }
 
+        if hasConfirmedEmptyWhileSuspended(at: currentTime) {
+            recentlySeenPeers.removeAll()
+            meshWasEmpty = true
+            meshEmptySince = nil
+            noConnectedPeersSince = nil
+            lastConsumedEmptyIntervalReconnectedAt = context.meshLastCompletedEmptyInterval?.reconnectedAt
+            SecureLogger.debug(
+                "⏳ Mesh empty confirmed by elapsed wall-clock time — notification state reset",
+                category: .session
+            )
+        }
+
+        meshEmptySince = nil
         invalidateNetworkEmptyTimer()
+
+        let hasConnectedPeer = meshPeers.contains { context.isPeerConnected($0) }
+        if hasConnectedPeer {
+            noConnectedPeersSince = nil
+        } else {
+            recordEmptyOrDisconnectedTimestamp(&noConnectedPeersSince, at: currentTime)
+        }
 
         let newPeers = meshPeerSet.subtracting(recentlySeenPeers)
         // Record every sighted peer even when no notification fires. A peer
@@ -138,11 +195,14 @@ private extension ChatPeerListCoordinator {
 
         let cameFromEmpty = meshWasEmpty
         meshWasEmpty = false
+        if cameFromEmpty, let interval = context.meshLastCompletedEmptyInterval {
+            lastConsumedEmptyIntervalReconnectedAt = interval.reconnectedAt
+        }
 
         guard cameFromEmpty, !newPeers.isEmpty else { return }
 
-        if Date().timeIntervalSince(lastNetworkNotificationTime) >= notificationCooldownSeconds {
-            lastNetworkNotificationTime = Date()
+        if currentTime.timeIntervalSince(lastNetworkNotificationTime) >= notificationCooldownSeconds {
+            lastNetworkNotificationTime = currentTime
             context.notifyNetworkAvailable(peerCount: meshPeers.count)
             SecureLogger.info(
                 "👥 Sent bitchatters nearby notification for \(meshPeers.count) mesh peers (new: \(newPeers.count))",
@@ -153,8 +213,41 @@ private extension ChatPeerListCoordinator {
         scheduleNetworkResetTimer()
     }
 
+    private func recordEmptyOrDisconnectedTimestamp(_ slot: inout Date?, at currentTime: Date) {
+        if let existing = slot {
+            if currentTime < existing {
+                slot = currentTime
+            }
+        } else {
+            slot = currentTime
+        }
+    }
+
+    private func hasConfirmedEmptyWhileSuspended(at currentTime: Date) -> Bool {
+        guard !meshWasEmpty else { return false }
+        if let emptySince = meshEmptySince,
+           currentTime.timeIntervalSince(emptySince) >= emptyConfirmationSeconds {
+            return true
+        }
+        if let disconnectedSince = noConnectedPeersSince,
+           currentTime.timeIntervalSince(disconnectedSince) >= disconnectedReachabilityGraceSeconds {
+            return true
+        }
+        if let transportDisconnectedAt = context?.meshLastDisconnectedAt,
+           currentTime.timeIntervalSince(transportDisconnectedAt) >= disconnectedReachabilityGraceSeconds {
+            return true
+        }
+        if let completedEmpty = context?.meshLastCompletedEmptyInterval,
+           completedEmpty.reconnectedAt != lastConsumedEmptyIntervalReconnectedAt,
+           completedEmpty.duration >= disconnectedReachabilityGraceSeconds {
+            return true
+        }
+        return false
+    }
+
     @MainActor
     func cleanupStaleUnreadPeerIDs() {
+        guard let context else { return }
         let currentPeerIDs = Set(context.unifiedPeers.map(\.peerID))
         let staleIDs = context.unreadPrivateMessages.subtracting(currentPeerIDs)
 
@@ -202,10 +295,13 @@ private extension ChatPeerListCoordinator {
 
     @MainActor
     func resetNotificationStateIfMeshEmpty(resetLog: String, skipLog: (Int) -> String) {
+        guard let context else { return }
         let activeMeshPeerCount = context.activeMeshPeerCount()
         if activeMeshPeerCount == 0 {
             recentlySeenPeers.removeAll()
             meshWasEmpty = true
+            meshEmptySince = nil
+            noConnectedPeersSince = nil
             SecureLogger.debug(resetLog, category: .session)
         } else {
             SecureLogger.debug(skipLog(activeMeshPeerCount), category: .session)
@@ -227,7 +323,7 @@ private extension ChatPeerListCoordinator {
     @MainActor
     func scheduleNetworkEmptyTimer() {
         guard networkEmptyTimer == nil else { return }
-        networkEmptyTimer = scheduleOneShotTimer(interval: TransportConfig.uiMeshEmptyConfirmationSeconds) { coordinator in
+        networkEmptyTimer = scheduleOneShotTimer(interval: emptyConfirmationSeconds) { coordinator in
             coordinator.resetNotificationStateIfMeshEmpty(
                 resetLog: "⏳ Mesh empty — notification state reset after confirmation",
                 skipLog: { "⏳ Mesh empty timer cancelled; \($0) mesh peers detected again" }
