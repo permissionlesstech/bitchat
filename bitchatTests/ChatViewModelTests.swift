@@ -765,7 +765,8 @@ struct ChatViewModelFormattingTests {
         #expect(String(fullText.characters).hasPrefix("<@Alice#a1b2> hello"))
         let senderColor = viewModel.colorForPeer(id: PeerID(str: "00000000000000b3"), isDark: true)
         #expect(
-            message.getCachedFormattedText(
+            MessageRenderCache.shared.formattedText(
+                for: message,
                 isDark: true,
                 isSelf: false,
                 variant: ChatMessageFormatter.headerCacheNamespace + "|\(senderColor.hashValue)"
@@ -2944,6 +2945,82 @@ struct ChatViewModelPanicTests {
         #expect(transport.emergencyDisconnectCallCount == 1)
         #expect(transport.startServicesCallCount == 0)
         #expect(!viewModel.networkActivationAllowed)
+    }
+
+    @Test @MainActor
+    func failedTransientContainerWipeRetainsRecoveryMarkersAndBlocksRestart() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            var events: [String] = []
+            let operations = PanicRecoveryOperations(
+                isPending: { false },
+                begin: {
+                    events.append("begin")
+                    return PanicRecoveryIntent(
+                        fileMarkerEstablished: true,
+                        externalMarkerEstablished: true
+                    )
+                },
+                wipeMedia: { _ in events.append("wipeMedia") },
+                wipeTransientContainers: {
+                    events.append("wipeTransient")
+                    return false
+                },
+                complete: { events.append("complete") }
+            )
+            let lifecycle = PanicNetworkLifecycle(
+                stop: { events.append("stop") },
+                restart: { events.append("restart") }
+            )
+            let (viewModel, transport) = makeTestableViewModel(
+                panicRecoveryOperations: operations,
+                panicNetworkLifecycle: lifecycle
+            )
+            let startsBeforePanic = transport.startServicesCallCount
+
+            let completed = viewModel.panicClearAllData()
+
+            #expect(!completed)
+            #expect(events == ["stop", "begin", "wipeTransient", "wipeMedia"])
+            #expect(transport.startServicesCallCount == startsBeforePanic)
+            #expect(!viewModel.networkActivationAllowed)
+        }
+    }
+
+    @Test @MainActor
+    func transientContainerWipeRunsBeforeDurablePanicCommit() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            var events: [String] = []
+            let operations = PanicRecoveryOperations(
+                isPending: { false },
+                begin: {
+                    events.append("begin")
+                    return PanicRecoveryIntent(
+                        fileMarkerEstablished: true,
+                        externalMarkerEstablished: true
+                    )
+                },
+                wipeMedia: { _ in events.append("wipeMedia") },
+                wipeTransientContainers: {
+                    events.append("wipeTransient")
+                    return true
+                },
+                complete: { events.append("complete") }
+            )
+            let lifecycle = PanicNetworkLifecycle(
+                stop: { events.append("stop") },
+                restart: { events.append("restart") }
+            )
+            let (viewModel, _) = makeTestableViewModel(
+                panicRecoveryOperations: operations,
+                panicNetworkLifecycle: lifecycle
+            )
+
+            let completed = viewModel.panicClearAllData()
+
+            #expect(completed)
+            #expect(events == ["stop", "begin", "wipeTransient", "wipeMedia", "complete", "restart"])
+            #expect(viewModel.networkActivationAllowed)
+        }
     }
 
     @Test @MainActor
