@@ -956,7 +956,9 @@ struct BLEIncomingFileStore: @unchecked Sendable {
                     }
                 }
             }
-            privateMediaReceipts.reset()
+            removed += privateMediaReceipts.purgePersistedLedger(
+                preservingAcceptedCanonicalPaths: protectedPaths
+            )
             return removed
         }
     }

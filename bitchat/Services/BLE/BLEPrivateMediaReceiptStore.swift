@@ -131,12 +131,48 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
     /// wiped or reset so subsequent lookups rebuild from disk.
     func reset() {
         runtime.lock.lock()
+        clearCachedStateUnlocked()
+        runtime.lock.unlock()
+    }
+
+    /// Deletes persisted ledger files on disk and drops cached decisions,
+    /// retaining in-memory accepted receipts only for payloads currently
+    /// protected for pending UI delivery.
+    @discardableResult
+    func purgePersistedLedger(
+        preservingAcceptedCanonicalPaths protectedPaths: Set<String>
+    ) -> Int {
+        runtime.lock.lock()
+        defer { runtime.lock.unlock() }
+        let removed = resolvedLedgerURL().map(removePersistedStorageIfPresent(ledgerURL:)) ?? 0
+        var retainedRecords: [String: ReceiptRecord] = [:]
+        if !protectedPaths.isEmpty, let snapshot = runtime.snapshot {
+            for (messageID, record) in snapshot.records where record.kind == .accepted {
+                if let relativePath = record.relativePath,
+                   let payloadURL = existingPayload(relativePath: relativePath),
+                   protectedPaths.contains(
+                       BLEIncomingFileStore.canonicalFileURL(
+                           for: payloadURL,
+                           fileManager: fileManager
+                       ).path
+                   ) {
+                    retainedRecords[messageID] = record
+                }
+            }
+        }
+        clearCachedStateUnlocked()
+        if !retainedRecords.isEmpty {
+            runtime.snapshot = LedgerSnapshot(records: retainedRecords)
+        }
+        return removed
+    }
+
+    private func clearCachedStateUnlocked() {
         runtime.snapshot = nil
         runtime.pendingUnlinkMessageIDs.removeAll(keepingCapacity: false)
         runtime.cachedFilesRoot = nil
         runtime.cachedCanonicalFilesRootPath = nil
         runtime.cachedIncomingDirectoryPaths.removeAll(keepingCapacity: false)
-        runtime.lock.unlock()
     }
 
     /// Writes any in-memory ledger state accumulated during an ephemeral
@@ -416,11 +452,7 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
     private func loadSnapshotIfNeeded(ledgerURL: URL, at date: Date) -> Bool {
         if runtime.snapshot != nil { return true }
         guard persistenceEnabledProvider() else {
-            removePersistedLedgerIfPresent(at: ledgerURL)
-            if let legacyDirectory = resolvedLegacyReceiptDirectory(),
-               fileManager.fileExists(atPath: legacyDirectory.path) {
-                try? fileManager.removeItem(at: legacyDirectory)
-            }
+            removePersistedStorageIfPresent(ledgerURL: ledgerURL)
             runtime.snapshot = LedgerSnapshot()
             return true
         }
@@ -755,7 +787,7 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
 
     private func persist(_ snapshot: LedgerSnapshot, to ledgerURL: URL) -> Bool {
         guard persistenceEnabledProvider() else {
-            removePersistedLedgerIfPresent(at: ledgerURL)
+            removePersistedStorageIfPresent(ledgerURL: ledgerURL)
             return true
         }
         return writeLedger(snapshot, to: ledgerURL)
@@ -778,13 +810,30 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
         }
     }
 
-    private func removePersistedLedgerIfPresent(at ledgerURL: URL) {
-        guard fileManager.fileExists(atPath: ledgerURL.path) else { return }
-        do {
-            try fileManager.removeItem(at: ledgerURL)
-        } catch {
-            SecureLogger.warning("⚠️ Failed to remove unpersisted private-media receipt ledger: \(error)", category: .media)
+    @discardableResult
+    private func removePersistedStorageIfPresent(ledgerURL: URL) -> Int {
+        var removed = 0
+        if fileManager.fileExists(atPath: ledgerURL.path) {
+            do {
+                try fileManager.removeItem(at: ledgerURL)
+                removed += 1
+            } catch {
+                SecureLogger.warning("⚠️ Failed to remove unpersisted private-media receipt ledger: \(error)", category: .media)
+            }
         }
+        if let legacyDirectory = resolvedLegacyReceiptDirectory(),
+           fileManager.fileExists(atPath: legacyDirectory.path) {
+            do {
+                try fileManager.removeItem(at: legacyDirectory)
+                removed += 1
+            } catch {
+                SecureLogger.warning(
+                    "⚠️ Failed to remove legacy private-media receipt directory: \(error)",
+                    category: .media
+                )
+            }
+        }
+        return removed
     }
 
     // MARK: - Path Validation & Payload Unlink
