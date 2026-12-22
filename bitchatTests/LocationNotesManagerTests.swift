@@ -1137,6 +1137,53 @@ struct LocationNotesManagerTests {
         #expect(manager.state == .loading)
     }
 
+    @Test @MainActor
+    func offMainDeallocation_invalidatesExpiryAndConnectivityTimersSafely() async {
+        final class ReleaseBox<Value>: @unchecked Sendable {
+            var value: Value?
+            init(_ value: Value) { self.value = value }
+        }
+
+        var storedEOSE: (() -> Void)?
+        var unsubscribedIDs: [String] = []
+        var deps = LocationNotesDependencies(
+            relayLookup: { _, _ in ["wss://relay.geo"] },
+            subscribe: { _, _, _, _, onEOSE in storedEOSE = onEOSE },
+            unsubscribe: { unsubscribedIDs.append($0) },
+            sendEvent: { _, _ in },
+            deriveIdentity: { _ in throw TestError.shouldNotDerive },
+            now: { Date() }
+        )
+        deps.anyRelayConnected = { _ in false }
+
+        let (box, isDeallocated): (ReleaseBox<LocationNotesManager>, () -> Bool) = {
+            let manager = LocationNotesManager(geohash: "u4pruydq", dependencies: deps)
+            // Arm both `expiryPruneTimer` and `connectivityRetryTimer`.
+            manager.armExpiryPruneTimerIfNeeded()
+            storedEOSE?()
+            #expect(manager.state == .connecting)
+            return (ReleaseBox(manager), { [weak manager] in manager == nil })
+        }()
+
+        let releasedOffMain = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let offMain = !Thread.isMainThread
+                box.value = nil
+                continuation.resume(returning: offMain)
+            }
+        }
+        #expect(releasedOffMain)
+        #expect(isDeallocated())
+
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                continuation.resume()
+            }
+        }
+        let unsubscribed = await TestHelpers.waitUntil { unsubscribedIDs.count == 1 }
+        #expect(unsubscribed)
+    }
+
     private enum TestError: Error {
         case shouldNotDerive
     }

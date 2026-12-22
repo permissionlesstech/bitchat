@@ -34,6 +34,7 @@ struct AppRuntimeDependencies {
     var clearDeliveredNotificationIDs: ([String]) -> Void = {
         NotificationService.shared.removeDeliveredNotifications(withIdentifiers: $0)
     }
+    var pushHandoffStoreWaitTimeout: () -> TimeInterval = { 1.5 }
     var consumePushAuthenticatedHandoff: (_ id: String, _ expectedRecipientPubkeyHex: String, _ nostrPrivateKey: Data) -> PushAuthenticatedHandoff? = { id, expectedRecipient, nostrPrivateKey in
         PushNotificationExtensionBridge.consumeAuthenticatedHandoff(
             id: id,
@@ -58,13 +59,18 @@ struct AppRuntimeDependencies {
     var configurePushExtensionSyncProviders: (
         _ blockedNostrPubkeys: @escaping () -> Set<String>,
         _ isFingerprintBlocked: @escaping (String) -> Bool,
-        _ nostrKeyMapping: @escaping () -> [PeerID: String]
-    ) -> Void = { blocked, fpBlocked, keyMap in
+        _ nostrKeyMapping: @escaping () -> [PeerID: String],
+        _ isPeerEphemeral: @escaping @MainActor (PeerID) -> Bool
+    ) -> Void = { blocked, fpBlocked, keyMap, isEphemeral in
         PushWakeupService.shared.configureExtensionSyncProviders(
             blockedNostrPubkeys: blocked,
             isFingerprintBlocked: fpBlocked,
-            nostrKeyMapping: keyMap
+            nostrKeyMapping: keyMap,
+            isPeerEphemeral: isEphemeral
         )
+    }
+    var configurePushEphemeralPeerIDsProvider: ((@escaping @MainActor () -> Set<PeerID>) -> Void)? = { provider in
+        PushWakeupService.shared.configureEphemeralPeerIDsProvider(provider)
     }
     var refreshPushRegistrationIfNeeded: () async -> Void = {
         await PushWakeupService.shared.refreshRegistrationIfNeeded()
@@ -111,6 +117,11 @@ struct AppRuntimeDependencies {
         guard duration > 0 else { return }
         try? await Task.sleep(for: .seconds(duration))
     }
+    var backgroundMeshRefreshSettleSeconds: TimeInterval = TransportConfig.bleBackgroundRefreshSettleSeconds
+    var sleepForBackgroundMeshRefresh: (_ duration: TimeInterval) async -> Void = { duration in
+        guard duration > 0 else { return }
+        try? await Task.sleep(for: .seconds(duration))
+    }
 
     static func live() -> AppRuntimeDependencies {
         AppRuntimeDependencies(
@@ -130,20 +141,86 @@ struct AppRuntimeDependencies {
             startNetworkActivation: { NetworkActivationService.shared.start() },
             startGeohashPresence: { GeohashPresenceService.shared.start() },
             activationAllowedPublisher: {
-                NetworkActivationService.shared.$activationAllowed.eraseToAnyPublisher()
+                ObservationToken.publisher { NetworkActivationService.shared.activationAllowed }
             },
             nostrIsConnectedPublisher: {
-                NostrRelayManager.shared.$isConnected.eraseToAnyPublisher()
+                ObservationToken.publisher { NostrRelayManager.shared.isConnected }
             },
             torEnforced: { TorManager.shared.torEnforced },
             torIsAutoStartAllowed: { TorManager.shared.isAutoStartAllowed() },
             performMediaMaintenance: {
+                guard !TestEnvironment.isRunningTests else { return }
                 Task.detached(priority: .utility) {
                     let store = BLEIncomingFileStore.shared
                     store.expireAgedMedia()
                     store.migrateFileProtectionIfNeeded()
+                    _ = TorManager.removeLegacyCTorDirectories()
+                    ChatViewModel.sweepStaleTemporaryFiles()
                 }
             }
         )
     }
+
+    #if DEBUG
+    /// Deterministic, offline dependency set for `--ui-testing` runs.
+    /// Suppresses CoreLocation, Notification Center, Tor/Arti, Nostr relays,
+    /// and push registration so XCUITest never blocks on system prompts or
+    /// network I/O.
+    static func uiTesting(
+        locationManager: LocationChannelManager? = nil
+    ) -> AppRuntimeDependencies {
+        let isolatedLocationManager = locationManager
+            ?? LocationChannelManager(storage: TestEnvironment.appUserDefaults)
+        var dependencies = AppRuntimeDependencies(
+            locationManager: { isolatedLocationManager },
+            boardArrivals: { Empty().eraseToAnyPublisher() },
+            boardWipes: { Empty().eraseToAnyPublisher() },
+            prefetchGeoRelays: {},
+            attachNotificationDelegate: { _ in },
+            configureVerification: { _ in },
+            buildMyQRString: { _, _ in nil },
+            startNetworkActivation: {},
+            startGeohashPresence: {},
+            activationAllowedPublisher: { Just(false).eraseToAnyPublisher() },
+            nostrIsConnectedPublisher: { Just(false).eraseToAnyPublisher() },
+            torEnforced: { false },
+            torIsAutoStartAllowed: { false },
+            performMediaMaintenance: {},
+            registerNotificationCategories: {},
+            requestNotificationAuthorization: {},
+            shouldRequestNotificationsAtStart: { false },
+            clearDeliveredNotifications: { _ in },
+            clearDeliveredNotificationIDs: { _ in },
+            consumePushAuthenticatedHandoff: { _, _, _ in nil },
+            drainPushAuthenticatedHandoffs: { _, _ in [] },
+            activationAllowed: { false },
+            userTorEnabled: { true },
+            disconnectNostrRelays: {},
+            connectNostrRelays: {},
+            recoverFailedNostrRelays: {},
+            isNostrDMRelayConnected: { false },
+            resetAllNostrConnections: {},
+            rebuildTorURLSession: {},
+            configurePushExtensionSyncProviders: { _, _, _, _ in },
+            configurePushEphemeralPeerIDsProvider: nil,
+            refreshPushRegistrationIfNeeded: {},
+            addCrewInviteFavorite: { _, _, _ in },
+            hasLinkedDevices: { false },
+            syncPendingCashuWithMints: {},
+            performPushBackgroundWakeFetch: { _, _ in .noData },
+            torIsReady: { false },
+            torIsReadyOrStarting: { false },
+            setTorAppForeground: { _ in },
+            torGoDormantOnBackground: {},
+            torEnsureRunningOnForeground: {},
+            torAwaitReady: { _ in false },
+            isApplicationBackgrounded: { false },
+            isPushWakeupEnabled: { false }
+        )
+        #if os(iOS)
+        dependencies.endLocationLiveRefresh = {}
+        #endif
+        return dependencies
+    }
+    #endif
 }
