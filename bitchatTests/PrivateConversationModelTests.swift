@@ -491,7 +491,7 @@ struct PrivateConversationModelTests {
 
             let acksPublished = await TestHelpers.waitUntil(
                 { sentAckEvents.count == 2 },
-                timeout: TestConstants.longTimeout
+                timeout: TestConstants.settleTimeout
             )
             #expect(acksPublished)
             #expect(conversations.conversationsByID[.directPeer(geoPeer)] == nil)
@@ -623,13 +623,13 @@ struct PrivateConversationModelTests {
 
             let firstAckRan = await TestHelpers.waitUntil(
                 { ackFlags.hasFirst },
-                timeout: TestConstants.longTimeout
+                timeout: TestConstants.settleTimeout
             )
             #expect(firstAckRan)
 
             let secondAckRan = await TestHelpers.waitUntil(
                 { ackFlags.hasSecond },
-                timeout: TestConstants.longTimeout
+                timeout: TestConstants.settleTimeout
             )
             #expect(secondAckRan)
             #expect(conversations.conversationsByID[.directPeer(PeerID(nostr_: peer.publicKeyHex))] == nil)
