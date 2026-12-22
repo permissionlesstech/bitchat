@@ -599,6 +599,7 @@ extension BLEService {
     }
     
     func initiateNoiseHandshake(with peerID: PeerID) {
+        let peerID = peerID.toShort()
         let service = noiseService
         do {
             guard let initiation = try service.initiateHandshakeIfNeeded(
@@ -625,6 +626,7 @@ extension BLEService {
     }
 
     func broadcastNoiseHandshake(_ handshakeData: Data, to peerID: PeerID) {
+        let peerID = peerID.toShort()
         let packet = BitchatPacket(
             type: MessageType.noiseHandshake.rawValue,
             senderID: myPeerIDData,
@@ -642,6 +644,7 @@ extension BLEService {
     /// one-shot claim prevents a crossed inbound message from making a stale
     /// message 1 leave after this peer has already become responder.
     func initiateNoiseReconnectHandshake(with peerID: PeerID) {
+        let peerID = peerID.toShort()
         let service = noiseService
         do {
             let initiation = try service.initiateReconnectHandshake(
@@ -901,6 +904,20 @@ extension BLEService {
         }
 
         let messageID = BLEIngressLinkRegistry.messageID(for: packet)
+        // A direct copy of the exact Noise handshake packet that just
+        // established `claimedSenderID`'s current session may arrive on
+        // their bound link right after a faster relayed copy already
+        // completed the handshake (either within `bleIngressRecordLifetimeSeconds`
+        // or after the short ingress record expires while `messageDeduplicator`
+        // still deduplicates the packet). Promote that direct link so a
+        // follow-up announce does not tear down the fresh session.
+        if packet.type == MessageType.noiseHandshake.rawValue,
+           packet.ttl == messageTTL,
+           linkBindings.boundPeer(for: link) == claimedSenderID,
+           noiseService.hasEstablishedSession(with: claimedSenderID),
+           authenticatedHandshakePacketOwners.value(for: claimedSenderID.toShort(), now: Date()) == messageID {
+            linkAuth.markAuthenticated(link, owner: claimedSenderID)
+        }
         let priorIngressPeers = ingressLinks.allPeerIDs(forMessageID: messageID)
         guard recordIngressIfNew(messageID: messageID, link: link, peerID: context.receivedFromPeerID) else {
             // A duplicate copy of an already signature-verified direct announce
@@ -1256,13 +1273,7 @@ extension BLEService {
             return
         }
 
-        if !isAnnounce {
-            SecureLogger.debug(
-                "🔁 Relay scheduled pkt=\(Self.packetLogKey(messageID)) type=\(Self.packetTypeLabel(packet.type)) src=\(senderID.id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) ttl=\(packet.ttl)->\(decision.newTTL) delay=\(decision.delayMs)ms deg=\(degree)",
-                category: .ble
-            )
-        }
-
+        let priority = BLEReceivePipeline.relayPriority(for: packet)
         let work = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
             _ = self.onEngine {
@@ -1273,7 +1284,23 @@ extension BLEService {
             self.broadcastPacket(relayPacket, precomputedMessageID: messageID)
         }
 
-        scheduledRelays.schedule(work, messageID: messageID)
+        guard scheduledRelays.schedule(work, messageID: messageID, priority: priority) else {
+            if !isAnnounce {
+                SecureLogger.debug(
+                    "🔁 Relay shed (queue full) pkt=\(Self.packetLogKey(messageID)) type=\(Self.packetTypeLabel(packet.type)) src=\(senderID.id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID))",
+                    category: .ble
+                )
+            }
+            return
+        }
+
+        if !isAnnounce {
+            SecureLogger.debug(
+                "🔁 Relay scheduled pkt=\(Self.packetLogKey(messageID)) type=\(Self.packetTypeLabel(packet.type)) src=\(senderID.id.prefix(8))… dst=\(Self.recipientLabel(packet.recipientID)) ttl=\(packet.ttl)->\(decision.newTTL) delay=\(decision.delayMs)ms deg=\(degree)",
+                category: .ble
+            )
+        }
+
         engineScheduler.schedule(after: Double(decision.delayMs) / 1_000, execute: work)
     }
 
@@ -1311,6 +1338,7 @@ extension BLEService {
     // MARK: Helper Functions
     
     func sendPendingNoisePayloadsAfterHandshake(for peerID: PeerID) {
+        let peerID = peerID.toShort()
         let payloads = onEngine { () -> [BLEPendingTypedPayload] in
             let pending = pendingNoiseSessionQueues.takeTypedPayloads(for: peerID)
             // Handle route payloads before leaving the engine. A Stealth purge
