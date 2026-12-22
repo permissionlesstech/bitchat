@@ -9,6 +9,7 @@
 //
 
 import Foundation
+import Observation
 
 /// A recent chat message observed in a sampled geohash channel.
 struct GeohashChatPreview: Equatable, Sendable {
@@ -29,17 +30,18 @@ struct NearbyConversation: Equatable, Sendable {
 /// Records kind-20000 chat events seen by the background geohash sampling
 /// subscriptions (blocked and self senders are filtered by the caller) and
 /// answers "where nearby is a conversation actually happening?".
+@Observable
 @MainActor
-final class GeohashChatActivityTracker: ObservableObject {
+final class GeohashChatActivityTracker {
     static let shared = GeohashChatActivityTracker()
 
     /// How far back a message still counts as "a conversation is happening".
-    private let window: TimeInterval
+    @ObservationIgnored private let window: TimeInterval
     /// Per-geohash recent message timestamps (pruned to the window).
     private var messageTimes: [String: [Date]] = [:]
     /// Per-geohash newest message preview.
     private var lastMessages: [String: GeohashChatPreview] = [:]
-    private let now: () -> Date
+    @ObservationIgnored private let now: () -> Date
 
     #if DEBUG
     /// Number of distinct geohashes currently held in memory; exposed only
@@ -85,8 +87,6 @@ final class GeohashChatActivityTracker: ObservableObject {
         // here so activity that has fully aged out gets evicted instead of
         // sitting in memory for the rest of the process's lifetime.
         pruneStaleGeohashes(except: gh, cutoff: cutoff)
-
-        objectWillChange.send()
     }
 
     /// Messages seen in the window for one geohash.
@@ -143,7 +143,6 @@ final class GeohashChatActivityTracker: ObservableObject {
     func clear() {
         messageTimes.removeAll()
         lastMessages.removeAll()
-        objectWillChange.send()
     }
 
     /// Drops any tracked geohash (other than `keep`) whose messages have all
