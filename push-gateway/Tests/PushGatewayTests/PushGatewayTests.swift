@@ -5269,7 +5269,8 @@ struct PushGatewayTests {
         let explicitServer = POSIXHTTPServer(port: 0, router: router, maxConnectionsPerIP: 2)
         #expect(explicitServer.maxConnectionsPerIP == 2)
 
-        // Verify shipped main.swift explicitly bounds per-IP concurrency below both pools.
+        // Verify main.swift explicitly bounds per-IP concurrency below both pools on macOS.
+        // Linux ships NIOHTTPServer instead; NIOHTTPServerTests checks its limit.
         let mainSource = try String(
             contentsOf: URL(fileURLWithPath: #filePath)
                 .deletingLastPathComponent()

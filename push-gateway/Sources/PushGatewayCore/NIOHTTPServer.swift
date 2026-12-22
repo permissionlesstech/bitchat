@@ -28,6 +28,9 @@ public final class NIOHTTPServer: @unchecked Sendable {
     public static let defaultMaxInternalSyncBodyBytes = 4 * 1024 * 1024
     public static let defaultMaxHeaderBytes = 16 * 1024
     public static let defaultMaxConcurrentConnections = 256
+    /// Keep this above 8: a cluster peer opens up to 8 connections at once (the
+    /// AsyncHTTPClient default) and counts a refused one as a failure of this node.
+    /// On the public port, many app users can share the address of one Tor exit.
     public static let defaultMaxConnectionsPerIP = 16
     public static let defaultReadDeadlineSeconds: TimeInterval = 5.0
     public static let defaultIdleReadTimeoutSeconds: TimeInterval = 2.0
@@ -190,6 +193,9 @@ public final class NIOHTTPServer: @unchecked Sendable {
         private var headerBytesSeen = 0
         private var crlfMatchCount = 0
         private var prevWasLF = false
+        /// `HTTPRequestDecoder` skips blank lines before the request line, so they
+        /// count toward the limit but do not end the headers.
+        private var requestLineStarted = false
         private var headerComplete = false
         private var rejected = false
 
@@ -208,6 +214,9 @@ public final class NIOHTTPServer: @unchecked Sendable {
             let buffer = unwrapInboundIn(data)
             for byte in buffer.readableBytesView {
                 headerBytesSeen += 1
+                if byte != 0x0D && byte != 0x0A {
+                    requestLineStarted = true
+                }
                 switch (crlfMatchCount, byte) {
                 case (0, 0x0D): crlfMatchCount = 1
                 case (1, 0x0A): crlfMatchCount = 2
@@ -218,7 +227,7 @@ public final class NIOHTTPServer: @unchecked Sendable {
                 }
                 let matchedLFLF = (byte == 0x0A && prevWasLF)
                 prevWasLF = (byte == 0x0A)
-                if crlfMatchCount == 4 || matchedLFLF {
+                if requestLineStarted && (crlfMatchCount == 4 || matchedLFLF) {
                     if headerBytesSeen > maxHeaderBytes {
                         rejected = true
                         context.fireErrorCaught(HeaderSizeLimitExceededError())

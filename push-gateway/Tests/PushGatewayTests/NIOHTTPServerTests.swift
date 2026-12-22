@@ -256,6 +256,84 @@ struct NIOHTTPServerTests {
         #expect(headerReply.hasPrefix("HTTP/1.1 413 Payload Too Large\r\n"))
     }
 
+    @Test(
+        "NIOHTTPServer applies the header limit after blank lines before the request line",
+        arguments: ["\r\n", "\r\n\r\n", "\n\n", "\r\n\n"]
+    )
+    func appliesHeaderLimitAfterLeadingBlankLines(blankLines: String) async throws {
+        let router = PushGatewayRouter(
+            store: RegistrationStore(),
+            apns: try makeTestAPNS(),
+            trustFlyClientIP: false
+        )
+        let server = NIOHTTPServer(
+            port: 0,
+            router: router,
+            bindHost: "127.0.0.1",
+            maxHeaderBytes: 512,
+            numberOfThreads: 1
+        )
+        try server.startInBackground()
+        defer { server.stop() }
+
+        let largeFD = try connectLoopback(port: server.boundPort)
+        let padding = String(repeating: "x", count: 700)
+        sendAll(largeFD, "\(blankLines)GET /health HTTP/1.1\r\nHost: localhost\r\nX-Pad: \(padding)\r\n\r\n")
+        let largeReply = await readAllAndClose(largeFD)
+        #expect(largeReply.hasPrefix("HTTP/1.1 413 Payload Too Large\r\n"))
+
+        // The parser skips the blank lines, so a request below the limit still works.
+        let smallFD = try connectLoopback(port: server.boundPort)
+        sendAll(smallFD, "\(blankLines)GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        let smallReply = await readAllAndClose(smallFD)
+        #expect(smallReply.hasPrefix("HTTP/1.1 200 OK\r\n"))
+
+        // The blank lines count too, so a client cannot send them without end.
+        // All of them fit in one recv buffer, so loopback never RSTs.
+        let blankFD = try connectLoopback(port: server.boundPort)
+        sendAll(blankFD, String(repeating: blankLines, count: 300))
+        let blankReply = await readAllAndClose(blankFD)
+        #expect(blankReply.hasPrefix("HTTP/1.1 413 Payload Too Large\r\n"))
+    }
+
+    /// `main.swift` passes no connection limits on Linux, so these defaults are what ships.
+    @Test("NIOHTTPServer accepts 16 connections from one address by default and refuses the next one")
+    func defaultLimitAcceptsSixteenConnectionsPerAddress() async throws {
+        let router = PushGatewayRouter(
+            store: RegistrationStore(),
+            apns: try makeTestAPNS(),
+            trustFlyClientIP: false
+        )
+        let server = NIOHTTPServer(
+            port: 0,
+            router: router,
+            bindHost: "127.0.0.1",
+            // Out of reach, so only the connection limit can close a socket.
+            readDeadlineSeconds: 3600,
+            idleReadTimeoutSeconds: 3600,
+            // One thread, so the server takes the connections in the order they were opened.
+            numberOfThreads: 1
+        )
+        try server.startInBackground()
+        defer { server.stop() }
+        let request = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+
+        var accepted: [Int32] = []
+        for _ in 0..<16 {
+            accepted.append(try connectLoopback(port: server.boundPort))
+        }
+        let refused = try connectLoopback(port: server.boundPort)
+        sendAll(refused, request)
+        // The server closes the refused socket without an answer.
+        #expect(await readAllAndClose(refused) == "")
+
+        for fd in accepted {
+            sendAll(fd, request)
+            let reply = await readAllAndClose(fd)
+            #expect(reply.hasPrefix("HTTP/1.1 200 OK\r\n"))
+        }
+    }
+
     @Test("NIOHTTPServer rejects duplicate Fly-Client-IP, duplicate auth/Host headers, and Transfer-Encoding with 400")
     func rejectsDuplicateFlyClientIPAndSmugglingHeadersWith400() async throws {
         let apns = try makeTestAPNS()
