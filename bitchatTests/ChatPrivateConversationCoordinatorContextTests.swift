@@ -78,6 +78,12 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
         )
     }
 
+    func unmarkGeoDeliveryAckSent(_ messageID: String, fromIdentity identityPubkeyHex: String) {
+        sentGeoDeliveryAcks.remove(
+            NostrInboundDMKey(messageID: messageID, recipientPubkeyHex: identityPubkeyHex)
+        )
+    }
+
     func recordPendingPushHandoffAck(_ ack: PendingPushHandoffAck) {
         pendingPushHandoffAcks.insert(ack)
     }
@@ -3013,5 +3019,64 @@ struct ChatPrivateConversationCoordinatorContextTests {
         context.blockedNostrPubkeys.remove(carolHex)
         coordinator.flushPendingGeohashDMs()
         #expect(context.geoPrivateMessages.count == 2)
+    }
+
+    @Test("sendDeliveryAckIfNeeded and sendReadReceiptIfNeeded defer while DM relays are disconnected and retry failed DELIVERED ACKs")
+    @MainActor
+    func deliveryAckAndReadReceiptRespectRelayConnectivityAndRetryFailure() throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let myIdentity = try NostrIdentity.generate()
+        let senderHex = String(repeating: "a", count: 64)
+        let peerID = PeerID(nostr_: senderHex, geohash: "u4pru")
+        context.myNostrIdentityOverride = myIdentity
+        context.nostrRelayConnected = false
+
+        // 1. Disconnected DM relays: DELIVERED defers, READ stays unmarked.
+        coordinator.sendDeliveryAckIfNeeded(
+            to: "ack-offline-1",
+            senderPubKey: senderHex,
+            from: myIdentity,
+            in: peerID,
+            isGeohashDM: true
+        )
+        coordinator.sendReadReceiptIfNeeded(
+            to: "ack-offline-1",
+            senderPubKey: senderHex,
+            from: myIdentity,
+            in: peerID
+        )
+        #expect(context.geoDeliveryAcks.isEmpty)
+        #expect(context.geoReadReceipts.isEmpty)
+        #expect(!context.hasSentGeoDeliveryAck("ack-offline-1", fromIdentity: myIdentity.publicKeyHex))
+        #expect(!context.hasHandledRead("ack-offline-1", in: peerID))
+
+        // 2. Relays reconnect: deferred DELIVERED flushes, READ now marks & sends.
+        context.nostrRelayConnected = true
+        coordinator.flushPendingGeohashDMs()
+        coordinator.sendReadReceiptIfNeeded(
+            to: "ack-offline-1",
+            senderPubKey: senderHex,
+            from: myIdentity,
+            in: peerID
+        )
+        #expect(context.geoDeliveryAcks.map(\.messageID) == ["ack-offline-1"])
+        #expect(context.geoReadReceipts.map(\.messageID) == ["ack-offline-1"])
+        #expect(context.hasSentGeoDeliveryAck("ack-offline-1", fromIdentity: myIdentity.publicKeyHex))
+        #expect(context.hasHandledRead("ack-offline-1", in: peerID))
+
+        // 3. Confirmed DELIVERED ACK failure unmarks and re-queues for reconnect retry.
+        context.nostrRelayConnected = false
+        coordinator.handleDeliveryAckSendFailed(
+            messageID: "ack-offline-1",
+            senderPubKey: senderHex,
+            from: myIdentity
+        )
+        #expect(!context.hasSentGeoDeliveryAck("ack-offline-1", fromIdentity: myIdentity.publicKeyHex))
+
+        context.nostrRelayConnected = true
+        coordinator.flushPendingGeohashDMs()
+        #expect(context.geoDeliveryAcks.map(\.messageID) == ["ack-offline-1", "ack-offline-1"])
+        #expect(context.hasSentGeoDeliveryAck("ack-offline-1", fromIdentity: myIdentity.publicKeyHex))
     }
 }

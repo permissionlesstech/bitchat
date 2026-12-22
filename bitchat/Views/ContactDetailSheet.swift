@@ -35,6 +35,7 @@ struct ContactDetailSheet: View {
     @Environment(PrivateInboxModel.self) private var privateInboxModel
     @Environment(ConversationUIModel.self) private var conversationUIModel
     @Environment(PeerListModel.self) private var peerListModel
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
     @ThemedPalette private var palette
@@ -81,7 +82,7 @@ struct ContactDetailSheet: View {
         let avatarTint = summary.isBridgedPeer
             ? Color.cyan
             : peerListModel.colorForPeer(id: peerID, isDark: colorScheme == .dark)
-        let nostrProfile = summary.nostrPubkeyHex.flatMap { NostrProfileStore.shared.profile(for: $0) }
+        let nostrProfile = summary.nostrPubkeyHex.flatMap { viewServices.nostrProfileStore.profile(for: $0) }
         let showsQuickActions = hasQuickActions(summary: summary)
         let showsControlsCard = !summary.isBridgedPeer
             && resolvedConvPeerID != nil
@@ -641,8 +642,8 @@ struct ContactDetailSheet: View {
         displayName: String,
         sourceGeohash: String?
     ) -> some View {
-        let followsStore = NostrFollowsStore.shared
-        let profileStore = NostrProfileStore.shared
+        let followsStore = viewServices.nostrFollowsStore
+        let profileStore = viewServices.nostrProfileStore
         let normalizedHex = pubkeyHex.flatMap { NostrProtocol.normalizePubkeyHex($0) }
         let isFollowing = normalizedHex.map { followsStore.isFollowing($0) } ?? false
         let isExplicitlyFollowing = normalizedHex.map { followsStore.isExplicitlyFollowing($0) } ?? false

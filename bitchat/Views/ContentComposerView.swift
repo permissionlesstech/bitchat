@@ -62,12 +62,14 @@ struct ContentComposerView: View {
     @Environment(ComposerAutocompleteModel.self) private var autocompleteModel
     @Environment(PrivateConversationModel.self) private var privateConversationModel
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
-    @ObservedObject private var bridgeService = BridgeService.shared
-    private let pttPreferences = PTTPreferences.shared
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
     @Environment(\.layoutDirection) private var layoutDirection
     @ThemedPalette private var palette
+
+    private var bridgeService: BridgeService { viewServices.bridgeService }
+    private var pttPreferences: PTTPreferences { viewServices.pttPreferences }
 
     @Bindable var draftModel: ComposerDraftModel
     var isTextFieldFocused: FocusState<Bool>.Binding
@@ -251,7 +253,6 @@ extension ContentComposerView {
     }
 }
 
-@available(iOS 18.0, macOS 15.0, *)
 private struct ComposerTextField: View {
     @Bindable var draftModel: ComposerDraftModel
     let prompt: Text
@@ -289,26 +290,12 @@ private extension ContentComposerView {
     @ViewBuilder
     var messageTextField: some View {
         let prompt = Text(placeholderText).foregroundColor(palette.secondary.opacity(0.6))
-        let isRAMOnlyChat = isRAMOnlyConversation
-        if #available(iOS 18.0, macOS 15.0, *) {
-            ComposerTextField(
-                draftModel: draftModel,
-                prompt: prompt,
-                focus: isTextFieldFocused,
-                isPrivacyAutocorrectionDisabled: isRAMOnlyChat
-            )
-        } else {
-            // Older SwiftUI text fields expose the draft text without the selection.
-            TextField("", text: $draftModel.textFieldText, prompt: prompt)
-                .focused(isTextFieldFocused)
-                .accessibilityIdentifier("bitchat.composer.input")
-                .privacyAutocorrectionDisabled(
-                    Self.shouldDisableAutocorrection(
-                        for: draftModel.messageText,
-                        isPrivacyAutocorrectionDisabled: isRAMOnlyChat
-                    )
-                )
-        }
+        ComposerTextField(
+            draftModel: draftModel,
+            prompt: prompt,
+            focus: isTextFieldFocused,
+            isPrivacyAutocorrectionDisabled: isRAMOnlyConversation
+        )
     }
 
     /// Static localized strings hoisted out of `body` so each keystroke in the
@@ -845,12 +832,10 @@ private extension ContentComposerView {
 
 /// Arrow/Tab/Return/Escape navigation for the mention suggestion list.
 ///
-/// Deployment targets are iOS 16 / macOS 13, so `.onKeyPress` (iOS 17 /
-/// macOS 14+) is gated and unavailable on the minimum OS. Separately, on
-/// macOS the single-line field editor consumes `moveUp:`/`moveDown:` itself,
-/// so arrow keys never reach SwiftUI while the composer has focus — the
-/// same reason command suggestions (#1504) use an `NSEvent` local monitor.
-/// Mentions follow that mechanism on macOS and keep `.onKeyPress` for iOS 17+.
+/// On macOS the single-line field editor consumes `moveUp:`/`moveDown:` itself,
+/// so arrow keys never reach SwiftUI while the composer has focus — the same
+/// reason command suggestions (#1504) use an `NSEvent` local monitor. Mentions
+/// follow that mechanism on macOS and use `.onKeyPress` on iOS.
 private struct AutocompleteKeyboardNavigationModifier: ViewModifier {
     /// Live activity check, not a captured Bool. The macOS monitor closure is
     /// registered once for the view's lifetime; a plain `Bool` would freeze

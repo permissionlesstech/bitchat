@@ -20,11 +20,12 @@
 // For more information, see <https://unlicense.org>
 //
 
+import BitNostrCore
 import BitFoundation
 import BitLogger
-import Combine
 import CryptoKit
 @preconcurrency import Foundation
+import Observation
 import Security
 import Tor
 #if os(iOS)
@@ -32,8 +33,9 @@ import UIKit
 #endif
 
 
+@Observable
 @MainActor
-final class PushWakeupService: ObservableObject {
+final class PushWakeupService {
     static let shared = PushWakeupService()
 
     private static let apnsTokenKeychainAccount = "apnsDeviceToken"
@@ -268,22 +270,22 @@ final class PushWakeupService: ObservableObject {
         #endif
     }
 
-    @Published private(set) var state: PushWakeupRegistrationState = .disabled
-    @Published private(set) var hasDeviceToken: Bool = false
-    @Published private(set) var lastWakeupAt: Date?
+    private(set) var state: PushWakeupRegistrationState = .disabled
+    private(set) var hasDeviceToken: Bool = false
+    private(set) var lastWakeupAt: Date?
 
-    private let keychain: KeychainManagerProtocol
-    private let defaults: UserDefaults
-    private let dependencies: Dependencies
-    private var wipeGeneration: UInt64 = 0
-    private var inFlightRegistrationGeneration: UInt64?
-    nonisolated(unsafe) private var blockedUsersObserver: NSObjectProtocol?
-    nonisolated(unsafe) private var mutedChatsObserver: NSObjectProtocol?
-    private var blockedNostrPubkeysProvider: (() -> Set<String>)?
-    private var isFingerprintBlockedProvider: ((String) -> Bool)?
-    private var nostrKeyMappingProvider: (@MainActor () -> [PeerID: String])?
-    private var isPeerEphemeralProvider: (@MainActor (PeerID) -> Bool)?
-    private var ephemeralPeerIDsProvider: (@MainActor () -> Set<PeerID>)?
+    @ObservationIgnored private let keychain: KeychainManagerProtocol
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let dependencies: Dependencies
+    @ObservationIgnored private var wipeGeneration: UInt64 = 0
+    @ObservationIgnored private var inFlightRegistrationGeneration: UInt64?
+    @ObservationIgnored nonisolated(unsafe) private var blockedUsersObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var mutedChatsObserver: NSObjectProtocol?
+    @ObservationIgnored private var blockedNostrPubkeysProvider: (() -> Set<String>)?
+    @ObservationIgnored private var isFingerprintBlockedProvider: ((String) -> Bool)?
+    @ObservationIgnored private var nostrKeyMappingProvider: (@MainActor () -> [PeerID: String])?
+    @ObservationIgnored private var isPeerEphemeralProvider: (@MainActor (PeerID) -> Bool)?
+    @ObservationIgnored private var ephemeralPeerIDsProvider: (@MainActor () -> Set<PeerID>)?
 
     init(
         keychain: KeychainManagerProtocol = KeychainManager.makeDefault(),

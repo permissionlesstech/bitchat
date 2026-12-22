@@ -124,7 +124,14 @@ extension ChatViewModel: ChatTransportEventContext {
     }
 
     func sendMeshDeliveryAck(for messageID: String, to peerID: PeerID) {
-        meshService.sendDeliveryAck(for: messageID, to: peerID)
+        if messageRouter.sendDeliveryAck(for: messageID, to: peerID) {
+            return
+        }
+        // Courier/bridge-opened private messages arriving while the sender is
+        // off-mesh and Nostr relays are disconnected cannot emit a DELIVERED
+        // ACK yet. Track the message ID so a subsequent live NIP-17 replay
+        // emits the owed DELIVERED ACK instead of treating it as already-ACKed.
+        recordOwedDeliveryAck(messageID)
     }
 
     @discardableResult

@@ -7,6 +7,7 @@
 // and BLE fragment reassembly global byte caps.
 //
 
+import BitNostrCore
 import BitFoundation
 import Combine
 import Compression
