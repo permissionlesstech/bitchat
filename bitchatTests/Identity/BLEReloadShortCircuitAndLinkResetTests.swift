@@ -446,7 +446,11 @@ struct BLEReloadShortCircuitAndLinkResetTests {
         // 3. Mail sealed to the newly imported prekey opens cleanly and consuming it persists the imported set (not the stale pre-restore cache).
         let carolNoise = NoiseEncryptionService(keychain: MockKeychain())
         let secret = Data("restored-prekey-mail".utf8)
-        let sealed = try carolNoise.sealPrekeyPayload(secret, recipientPrekey: importedFirst)
+        let sealed = try carolNoise.sealPrekeyPayload(
+            secret,
+            recipientPrekey: importedFirst,
+            recipientStaticKey: alice.noiseService.getStaticPublicKeyData()
+        )
         let openedResult: Result<(payload: Data, senderStaticKey: Data, consumedPrekey: Bool), Error> = alice.onEngine {
             Result { try alice.noiseService.openPrekeyPayload(sealed, prekeyID: importedFirst.id) }
         }

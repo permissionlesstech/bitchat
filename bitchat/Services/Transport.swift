@@ -65,7 +65,7 @@ struct MeshTopologySnapshot: Equatable {
     let edges: [MeshTopologyEdge]
 }
 
-enum TransportEvent: @unchecked Sendable {
+enum TransportEvent: Sendable {
     case messageReceived(BitchatMessage)
     case publicMessageReceived(peerID: PeerID, nickname: String, content: String, timestamp: Date, messageID: String?)
     case noisePayloadReceived(peerID: PeerID, type: NoisePayloadType, payload: Data, timestamp: Date)
@@ -215,6 +215,9 @@ protocol Transport: AnyObject {
     /// Reloads cryptographic identity keys from Keychain when changed,
     /// preserving live sessions when keys match and failing safe when locked.
     func reloadIdentityFromKeychain()
+    /// Wipes this transport's cached prekey bundles, unless they live in
+    /// `store`, which the caller already wiped.
+    func wipePrekeyBundles(unlessStoredIn store: PrekeyBundleStore)
 
     // Messaging
     func sendMessage(_ content: String, mentions: [String])
@@ -300,6 +303,7 @@ extension Transport {
     ) {}
     func hasPendingKeychainIdentityChange() -> Bool { false }
     func reloadIdentityFromKeychain() {}
+    func wipePrekeyBundles(unlessStoredIn store: PrekeyBundleStore) {}
 
     func peerCapabilities(_ peerID: PeerID) -> PeerCapabilities { [] }
     func addPeerAuthenticatedObserver(_ handler: @escaping (PeerID, String) -> Void) {}

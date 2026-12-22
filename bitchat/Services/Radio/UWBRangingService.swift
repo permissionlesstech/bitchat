@@ -21,9 +21,9 @@
 
 import BitFoundation
 import BitLogger
-import Combine
 import CryptoKit
 import Foundation
+import Observation
 import Security
 #if canImport(NearbyInteraction) && os(iOS)
 import NearbyInteraction
@@ -294,8 +294,9 @@ final class UnsupportedUWBBackend: UWBSessionBackend {
 
 // MARK: - Service
 
+@Observable
 @MainActor
-final class UWBRangingService: ObservableObject {
+final class UWBRangingService {
     static let shared = UWBRangingService()
 
     static let maxActiveSessions = 6
@@ -321,46 +322,46 @@ final class UWBRangingService: ObservableObject {
         var closeSampleTimestamps: [Date]
     }
 
-    @Published private(set) var isEnabled: Bool
-    @Published private(set) var activeSamples: [PeerID: UWBRangingSample] = [:]
-    @Published private(set) var activeSessionPeers: Set<PeerID> = []
-    @Published private(set) var verificationState: UWBProximityVerificationState = .idle
+    private(set) var isEnabled: Bool
+    private(set) var activeSamples: [PeerID: UWBRangingSample] = [:]
+    private(set) var activeSessionPeers: Set<PeerID> = []
+    private(set) var verificationState: UWBProximityVerificationState = .idle
 
-    private let backend: any UWBSessionBackend
-    private let now: () -> Date
-    private let userDefaults: UserDefaults
-    private let tokenExchangeTimeoutSeconds: TimeInterval
-    private let postConfirmSessionGraceSeconds: TimeInterval
-    private var sessions: [PeerID: PeerSessionMeta] = [:]
-    private var lastCrewRadarPublishByPeer: [PeerID: Date] = [:]
+    @ObservationIgnored private let backend: any UWBSessionBackend
+    @ObservationIgnored private let now: () -> Date
+    @ObservationIgnored private let userDefaults: UserDefaults
+    @ObservationIgnored private let tokenExchangeTimeoutSeconds: TimeInterval
+    @ObservationIgnored private let postConfirmSessionGraceSeconds: TimeInterval
+    @ObservationIgnored private var sessions: [PeerID: PeerSessionMeta] = [:]
+    @ObservationIgnored private var lastCrewRadarPublishByPeer: [PeerID: Date] = [:]
     private static let crewRadarPublishMinInterval: TimeInterval = 0.10
-    private var verificationProgress: VerificationProgress?
-    private var authorizedProximityVerifyPeer: PeerID?
-    private var tokenExchangeTimeoutTask: Task<Void, Never>?
-    private var postConfirmCleanupTasks: [PeerID: Task<Void, Never>] = [:]
-    private var retiredAttemptNonces: [PeerID: Set<Data>] = [:]
+    @ObservationIgnored private var verificationProgress: VerificationProgress?
+    @ObservationIgnored private var authorizedProximityVerifyPeer: PeerID?
+    @ObservationIgnored private var tokenExchangeTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var postConfirmCleanupTasks: [PeerID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var retiredAttemptNonces: [PeerID: Set<Data>] = [:]
 
     // MARK: - Wiring (closure-injected for zero-hardware testing)
 
     /// Sends a serialized `UWBHandshakePayload` inside an established Noise session.
-    var sendHandshakePayload: (@MainActor (_ payload: Data, _ peerID: PeerID) -> Void)?
+    @ObservationIgnored var sendHandshakePayload: (@MainActor (_ payload: Data, _ peerID: PeerID) -> Void)?
     /// Resolves our own Noise static key fingerprint (required for SAS binding).
-    var localFingerprintProvider: (@MainActor () -> String?)?
+    @ObservationIgnored var localFingerprintProvider: (@MainActor () -> String?)?
     /// Resolves a peer's authenticated Noise static key fingerprint.
-    var peerFingerprintProvider: (@MainActor (_ peerID: PeerID) -> String?)?
+    @ObservationIgnored var peerFingerprintProvider: (@MainActor (_ peerID: PeerID) -> String?)?
     /// Checks whether a peer has an active Noise XX session right now.
-    var hasEstablishedNoiseSession: (@MainActor (_ peerID: PeerID) -> Bool)?
+    @ObservationIgnored var hasEstablishedNoiseSession: (@MainActor (_ peerID: PeerID) -> Bool)?
     /// Checks whether the peer is blocked.
-    var isPeerBlocked: (@MainActor (_ peerID: PeerID) -> Bool)?
+    @ObservationIgnored var isPeerBlocked: (@MainActor (_ peerID: PeerID) -> Bool)?
     /// Fail-closed authorization gate for inbound `.crewRadar` handshakes: verifies
     /// the peer is a member of `groupID` and Crew Mode is enabled on that group.
-    var isPeerAuthorizedForCrewRanging: (@MainActor (_ peerID: PeerID, _ groupID: Data) -> Bool)?
+    @ObservationIgnored var isPeerAuthorizedForCrewRanging: (@MainActor (_ peerID: PeerID, _ groupID: Data) -> Bool)?
     /// Optional explicit authorization hook for inbound `.proximityVerify` handshakes.
-    var isPeerAuthorizedForProximityVerify: (@MainActor (_ peerID: PeerID) -> Bool)?
+    @ObservationIgnored var isPeerAuthorizedForProximityVerify: (@MainActor (_ peerID: PeerID) -> Bool)?
     /// Fired when `isEnabled` or capability advertisement state changes.
-    var onAvailabilityChanged: (@MainActor (_ advertised: Bool) -> Void)?
+    @ObservationIgnored var onAvailabilityChanged: (@MainActor (_ advertised: Bool) -> Void)?
     /// Fired when a peer's UWB ranging sample updates (feeds Crew Radar).
-    var onRangingSampleUpdated: (@MainActor (_ sample: UWBRangingSample) -> Void)?
+    @ObservationIgnored var onRangingSampleUpdated: (@MainActor (_ sample: UWBRangingSample) -> Void)?
 
     var isHardwareSupported: Bool { backend.isHardwareSupported }
     var supportsDirectionMeasurement: Bool { backend.supportsDirectionMeasurement }

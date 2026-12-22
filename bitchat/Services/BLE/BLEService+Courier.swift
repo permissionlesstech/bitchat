@@ -28,7 +28,11 @@ extension BLEService {
             let sealed: Data
             let prekeyID: UInt32?
             if let prekey = assignRecipientPrekey(messageID: messageID, recipientNoiseKey: recipientNoiseKey) {
-                sealed = try noiseService.sealPrekeyPayload(typedPayload, recipientPrekey: prekey)
+                sealed = try noiseService.sealPrekeyPayload(
+                    typedPayload,
+                    recipientPrekey: prekey,
+                    recipientStaticKey: recipientNoiseKey
+                )
                 prekeyID = prekey.id
             } else {
                 sealed = try noiseService.sealCourierPayload(typedPayload, recipientStaticKey: recipientNoiseKey)
