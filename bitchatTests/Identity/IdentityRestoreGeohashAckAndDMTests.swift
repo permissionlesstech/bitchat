@@ -147,7 +147,7 @@ struct IdentityRestoreGeohashAckAndDMTests {
                 scheduleAfter: { delay, action in
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
                 },
-                relayConnectivity: { relayManager.$isDMRelayConnected.eraseToAnyPublisher() },
+                relayConnectivity: { ObservationToken.publisher { relayManager.isDMRelayConnected } },
                 ackPacer: NostrTransport.sharedAckPacer,
                 sendEventIsolated: { event, ctx in
                     relayManager.sendEvent(event, isolationContext: ctx)
@@ -507,6 +507,8 @@ struct IdentityRestoreGeohashAckAndDMTests {
             #expect(queuedMsg.deliveryStatus == .sending)
 
             // Also record inbound messages on both `geoIdentityA` and `accountIdentity`.
+            // A receipt is marked as sent only while a relay is connected.
+            relayConnected.send(true)
             let inboundGeoPM = try #require(
                 PrivateMessagePacket(messageID: "inbound-geo-1", content: "hi geo").encode()
             )
@@ -532,6 +534,15 @@ struct IdentityRestoreGeohashAckAndDMTests {
             )
             #expect(vm.hasSentGeoDeliveryAck("inbound-geo-1", fromIdentity: geoIdentityA.publicKeyHex))
             #expect(vm.hasSentGeoDeliveryAck("inbound-acct-1", fromIdentity: accountIdentity.publicKeyHex))
+
+            // Offline again: this geohash receipt waits, and must not go out after the seed rotation.
+            relayConnected.send(false)
+            vm.privateConversationCoordinator.sendDeliveryAckIfNeeded(
+                to: "inbound-geo-offline",
+                senderPubKey: recipient.publicKeyHex,
+                from: geoIdentityA
+            )
+            #expect(!vm.hasSentGeoDeliveryAck("inbound-geo-offline", fromIdentity: geoIdentityA.publicKeyHex))
 
             // 1. Same-seed re-import (`seedA -> seedA`) preserves queued GeoDM and markers.
             _ = try idBridge.importNostrIdentity(accountIdentity, deviceSeed: seedA)

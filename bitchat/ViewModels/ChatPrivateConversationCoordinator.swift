@@ -50,11 +50,20 @@ final class ChatPrivateConversationCoordinator {
         var consumesPushHandoffAck: Bool
         let queuedAt: Date
     }
+    private struct DeliveryAckMetadata {
+        let conversationPeerID: PeerID?
+        let messageTimestamp: Date?
+        let isGeohashDM: Bool
+    }
     private static let pendingDeliveryAckCap = 256
+    private static let maxDeliveryAckRetryAttempts = 4
     private var pendingGeohashDMs: [PendingGeoDM] = []
     private var pendingDeliveryAcks: [PendingDeliveryAck] = []
+    private var deliveryAckMetadataByKey = BoundedCache<NostrInboundDMKey, DeliveryAckMetadata>(capacity: pendingDeliveryAckCap)
+    private var deliveryAckRetryCountByKey = BoundedCache<NostrInboundDMKey, Int>(capacity: pendingDeliveryAckCap)
     private var inFlightGeoDMIDs: Set<String> = []
     private var geoDMRetryTask: Task<Void, Never>?
+    private var deliveryAckRetryTask: Task<Void, Never>?
     private var wipeGeneration: UInt64 = 0
     private var geoDMWipeGeneration: UInt64 = 0
     /// Noise keys to which we already sent our signed `nostrRouteExchange`
@@ -71,6 +80,7 @@ final class ChatPrivateConversationCoordinator {
 
     deinit {
         geoDMRetryTask?.cancel()
+        deliveryAckRetryTask?.cancel()
     }
 
     func resetForPanic() {
@@ -78,8 +88,12 @@ final class ChatPrivateConversationCoordinator {
         geoDMWipeGeneration &+= 1
         geoDMRetryTask?.cancel()
         geoDMRetryTask = nil
+        deliveryAckRetryTask?.cancel()
+        deliveryAckRetryTask = nil
         pendingGeohashDMs.removeAll()
         pendingDeliveryAcks.removeAll()
+        deliveryAckMetadataByKey.removeAll()
+        deliveryAckRetryCountByKey.removeAll()
         inFlightGeoDMIDs.removeAll()
         sentNostrRouteExchanges.removeAll()
         routeRefreshPeers.removeAll()
@@ -896,7 +910,7 @@ final class ChatPrivateConversationCoordinator {
             // skip redundant ACKs for already-persisted history or BLE-delivered
             // duplicates so reconnects never cause ACK push storms.
             if context.hasPendingPushHandoffAck(messageId) {
-                if context.isNostrOutboundAllowed {
+                if context.isNostrOutboundAllowed && context.isNostrRelayConnected {
                     if context.consumePendingPushHandoffAck(messageId) {
                         sendDeliveryAckIfNeeded(
                             to: messageId,
@@ -1141,17 +1155,37 @@ final class ChatPrivateConversationCoordinator {
                 "GeoDM: recv \(label) for mid=\(messageID.prefix(8))… from=\(senderPubkey.prefix(8))…",
                 category: .session
             )
-        } else if clearedRetainedMessage {
-            context.confirmPrivateMediaDelivery(messageID)
-            SecureLogger.debug(
-                "GeoDM: recv \(label) for cleared mid=\(messageID.prefix(8))… from=\(senderPubkey.prefix(8))…",
-                category: .session
-            )
         } else {
-            // A stale ack for a message this device no longer tracks (dropped
-            // outbox entry, cleared chat, or a peer re-acking after losing our
-            // receipt) — expected occasionally, not actionable.
-            SecureLogger.debug("GeoDM: \(isRead ? "read" : "delivered") ack for unknown mid=\(messageID.prefix(8))… conv=\(convKey)", category: .session)
+            if clearedRetainedMessage {
+                context.confirmPrivateMediaDelivery(messageID)
+            }
+            if context.shouldBufferUnmatchedDeliveryReceipt {
+                let displayName = resolvedNostrSenderName(senderPubkey: senderPubkey, convKey: convKey)
+                let status: DeliveryStatus = isRead
+                    ? .read(by: displayName, at: Date())
+                    : .delivered(to: displayName, at: Date())
+                context.bufferPendingDeliveryReceipt(
+                    messageID: messageID,
+                    status: status,
+                    from: Set(aliases),
+                    senderPubkey: isAccountDM ? senderPubkey : nil,
+                    isAccountScoped: isAccountDM
+                )
+                SecureLogger.debug(
+                    "GeoDM: buffered early \(label) mid=\(messageID.prefix(8))… awaiting history restore",
+                    category: .session
+                )
+            } else if clearedRetainedMessage {
+                SecureLogger.debug(
+                    "GeoDM: recv \(label) for cleared mid=\(messageID.prefix(8))… from=\(senderPubkey.prefix(8))…",
+                    category: .session
+                )
+            } else {
+                // A stale ack for a message this device no longer tracks (dropped
+                // outbox entry, cleared chat, or a peer re-acking after losing our
+                // receipt) — expected occasionally, not actionable.
+                SecureLogger.debug("GeoDM: \(isRead ? "read" : "delivered") ack for unknown mid=\(messageID.prefix(8))… conv=\(convKey)", category: .session)
+            }
         }
     }
 
@@ -1169,7 +1203,7 @@ final class ChatPrivateConversationCoordinator {
             pendingDeliveryAcks.removeAll { $0.key == key }
             return
         }
-        guard context.isNostrOutboundAllowed else {
+        guard context.isNostrOutboundAllowed && context.isNostrRelayConnected else {
             queueDeferredDeliveryAck(
                 messageID: messageId,
                 senderPubKey: senderPubKey,
@@ -1183,7 +1217,57 @@ final class ChatPrivateConversationCoordinator {
         }
         pendingDeliveryAcks.removeAll { $0.key == key }
         guard context.markGeoDeliveryAckSent(messageId, fromIdentity: id.publicKeyHex) else { return }
+        deliveryAckMetadataByKey.set(
+            key,
+            value: DeliveryAckMetadata(
+                conversationPeerID: conversationPeerID,
+                messageTimestamp: messageTimestamp,
+                isGeohashDM: isGeohashDM
+            )
+        )
         context.sendGeohashDeliveryAck(for: messageId, toRecipientHex: senderPubKey, from: id)
+    }
+
+    /// Re-queues a Nostr DELIVERED ACK that failed to get NIP-01 `OK`
+    /// (e.g. relay disconnected mid-flight, app backgrounded, or transient
+    /// rate-limit rejection), bounded by `maxDeliveryAckRetryAttempts`.
+    func handleDeliveryAckSendFailed(
+        messageID: String,
+        senderPubKey: String,
+        from identity: NostrIdentity,
+        in fallbackPeerID: PeerID? = nil,
+        consumesPushHandoffAck: Bool = false
+    ) {
+        guard let context else { return }
+        let key = NostrInboundDMKey(messageID: messageID, recipientPubkeyHex: identity.publicKeyHex)
+        context.unmarkGeoDeliveryAckSent(messageID, fromIdentity: identity.publicKeyHex)
+        let priorRetries = deliveryAckRetryCountByKey.value(for: key) ?? 0
+        guard priorRetries < Self.maxDeliveryAckRetryAttempts else { return }
+        deliveryAckRetryCountByKey.set(key, value: priorRetries + 1)
+        let metadata = deliveryAckMetadataByKey.value(for: key)
+        queueDeferredDeliveryAck(
+            messageID: messageID,
+            senderPubKey: senderPubKey,
+            from: identity,
+            in: metadata?.conversationPeerID ?? fallbackPeerID,
+            messageTimestamp: metadata?.messageTimestamp,
+            isGeohashDM: metadata?.isGeohashDM ?? (fallbackPeerID?.isGeoDM ?? false),
+            consumesPushHandoffAck: consumesPushHandoffAck
+        )
+        if context.isNostrOutboundAllowed && context.isNostrRelayConnected {
+            scheduleDeliveryAckRetryIfNeeded()
+        }
+    }
+
+    private func scheduleDeliveryAckRetryIfNeeded(delaySeconds: TimeInterval = 5.0) {
+        guard deliveryAckRetryTask == nil, !pendingDeliveryAcks.isEmpty else { return }
+        let generation = wipeGeneration
+        deliveryAckRetryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+            guard let self, !Task.isCancelled, self.wipeGeneration == generation else { return }
+            self.deliveryAckRetryTask = nil
+            self.flushPendingDeliveryAcks()
+        }
     }
 
     private func hasDeferredDeliveryAck(for key: NostrInboundDMKey) -> Bool {
@@ -1268,12 +1352,14 @@ final class ChatPrivateConversationCoordinator {
     }
 
     /// Sends a READ for `messageId` from `id` unless `peerID`'s thread
-    /// already handled that read.
+    /// already handled that read. Requires at least one connected DM relay so
+    /// momentarily disconnected sends stay unmarked for reconnect retry.
     func sendReadReceiptIfNeeded(to messageId: String, senderPubKey: String, from id: NostrIdentity, in peerID: PeerID) {
         guard let context,
               context.isNostrOutboundAllowed,
+              context.isNostrRelayConnected,
               context.markReadReceiptSent(messageId, in: peerID) else { return }
-        context.sendGeohashReadReceipt(messageId, toRecipientHex: senderPubKey, from: id)
+        context.sendGeohashReadReceipt(messageId, toRecipientHex: senderPubKey, from: id, in: peerID)
     }
 
     func handlePrivateMessage(_ message: BitchatMessage) {
