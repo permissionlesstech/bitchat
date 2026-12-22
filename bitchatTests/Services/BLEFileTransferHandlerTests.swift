@@ -935,6 +935,44 @@ struct BLEFileTransferHandlerTests {
         #expect(recorder.deliveredMessages.isEmpty)
     }
 
+    @Test(arguments: [
+        ("text/html", Data("<html><script>alert(1)</script></html>".utf8)),
+        ("image/svg+xml", Data("<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".utf8))
+    ])
+    func disallowedMimeStringsAreRejectedAsUnsupportedMime(
+        mimeType: String,
+        content: Data
+    ) throws {
+        let filePacket = BitchatFilePacket(
+            fileName: "payload",
+            fileSize: UInt64(content.count),
+            mimeType: mimeType,
+            content: content
+        )
+        let payload = try #require(filePacket.encode())
+
+        let result = BLEIncomingFileValidator.validate(payload: payload)
+        guard case .failure(.unsupportedMime(let rejectedMime, let rejectedBytes)) = result else {
+            Issue.record("Expected unsupportedMime for \(mimeType), got \(result)")
+            return
+        }
+        #expect(rejectedMime == mimeType)
+        #expect(rejectedBytes == content.count)
+
+        let recorder = Recorder()
+        recorder.peers = [remotePeerID: makePeerInfo(remotePeerID, nickname: "Alice", isVerified: true, signingPublicKey: sampleSigningKey)]
+        recorder.signatureVerifies = true
+        let handler = makeHandler(recorder: recorder)
+        let packet = try makeFileTransferPacket(sender: remotePeerID, mimeType: mimeType, content: content)
+
+        #expect(handler.handle(packet, from: remotePeerID))
+
+        #expect(recorder.trackedPackets.isEmpty)
+        #expect(recorder.quotaReservations.isEmpty)
+        #expect(recorder.saveCalls.isEmpty)
+        #expect(recorder.deliveredMessages.isEmpty)
+    }
+
     @Test
     func oversizedBroadcastFileIsRelayedButNeverTrackedForSync() {
         let recorder = Recorder()

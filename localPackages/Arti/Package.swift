@@ -1,11 +1,11 @@
-// swift-tools-version:5.9
+// swift-tools-version: 6.0
 import PackageDescription
 
 let package = Package(
     name: "Tor",  // Keep name "Tor" for drop-in compatibility
     platforms: [
-        .iOS(.v17),
-        .macOS(.v14)
+        .iOS(.v18),
+        .macOS(.v15)
     ],
     products: [
         .library(
@@ -52,5 +52,6 @@ let package = Package(
             dependencies: ["Tor"],
             path: "Tests/TorTests"
         )
-    ]
+    ],
+    swiftLanguageModes: [.v5]
 )
