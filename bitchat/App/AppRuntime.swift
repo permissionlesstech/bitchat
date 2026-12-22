@@ -154,7 +154,10 @@ final class AppRuntime {
                 chatVMForPublicModel?.meshService.myPeerID
             }
         )
-        let resolvedViewServices = viewServices ?? AppViewServices(locationStateManager: locationManager)
+        let resolvedViewServices = viewServices ?? AppViewServices(
+            locationStateManager: locationManager,
+            nostrIdentityBridge: idBridge
+        )
         self.privateInboxModel = PrivateInboxModel(conversations: conversations)
         self.locationChannelsModel = LocationChannelsModel(
             manager: locationManager,
@@ -833,6 +836,9 @@ final class AppRuntime {
             dependencies.endLocationLiveRefresh()
             chatViewModel.endGeohashSampling()
             dependencies.disconnectNostrRelays()
+            if chatViewModel.hasUnsavedPrivateHistoryChanges {
+                chatViewModel.flushPersistedPrivateHistorySynchronously()
+            }
             scheduleBackgroundRefreshIfNeeded()
             didEnterBackground = true
 
