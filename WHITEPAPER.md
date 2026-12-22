@@ -130,6 +130,7 @@ BitChat private envelopes rest on Nostr relays; clients re-subscribe to `kind 10
 * **Replay** of public broadcasts is bounded by the 6-hour acceptance window plus deduplication; private payloads are protected by Noise nonces.
 * **Metadata is the weakest part of this design, and the peer ID does not help.** The 8-byte sender ID in every packet header is derived from a never-rotating key (§3), and announcements publish the static keys and nickname in cleartext, so a passive listener can enumerate participants and follow a device between places. Announcements also carry up to ten direct-neighbor IDs (§4.3), which hands a single sniffer the local adjacency graph. Origin packets leave at the default TTL, so hop distance identifies the originator. Daily-rotating courier tags do limit correlation of carried mail, and Nostr traffic can ride Tor. Addressing the radio-layer exposure is future work (§9).
 * **No forward secrecy for static-key fallback courier mail or Nostr private envelopes** (§5.2–5.3) means compromise of a recipient's static key can expose retained ciphertext not sealed under a consumed one-time prekey.
+* **Private messages have no post-quantum protection.** Their key agreement is classical: X25519 on the mesh and for couriers, secp256k1 over Nostr (§5). Someone who records ciphertext today could decrypt it later with a large enough quantum computer. Ephemeral keys and one-time prekeys do not prevent this, because they use the same curves. A hybrid handshake is future work (`BRING_THE_NOISE.md`).
 
 ## 9. Future Work
 
