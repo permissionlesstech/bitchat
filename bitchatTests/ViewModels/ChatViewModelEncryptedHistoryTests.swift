@@ -10,6 +10,7 @@ import BitFoundation
 import Combine
 import CryptoKit
 import Foundation
+import Observation
 import os
 import Testing
 import UserNotifications
@@ -145,13 +146,40 @@ struct ChatViewModelEncryptedHistoryTests {
             sender: "system", content: "local notice", timestamp: Date(), isRelay: false, isPrivate: true
         )
         vm.appendPrivateMessage(systemRow, to: short)
-        var selections: [PeerID?] = []
-        let observation = vm.conversations.$selectedPrivatePeerID.sink { selections.append($0) }
-        defer { observation.cancel() }
+        #expect(vm.conversations.selectedPrivatePeerID == short)
+        let selectionChanges = ObservationCounter()
+        @MainActor
+        final class SelectionTracker {
+            let store: ConversationStore
+            let counter: ObservationCounter
+            var active = true
+
+            init(store: ConversationStore, counter: ObservationCounter) {
+                self.store = store
+                self.counter = counter
+            }
+
+            func arm() {
+                withObservationTracking {
+                    _ = store.selectedPrivatePeerID
+                } onChange: { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.active else { return }
+                        self.counter.increment()
+                        self.arm()
+                    }
+                }
+            }
+        }
+        let tracker = SelectionTracker(store: vm.conversations, counter: selectionChanges)
+        tracker.arm()
+        defer { tracker.active = false }
 
         vm.didReceiveTransportEvent(.peerDisconnected(short))
 
-        #expect(selections == [short, stable])
+        // Selection hands off directly from `short` to `stable` in a single write (no nil flicker).
+        #expect(selectionChanges.value == 1)
+        #expect(vm.conversations.selectedPrivatePeerID == stable)
         #expect(vm.disappearingTimer(for: stable) == .hours24)
         #expect(vm.disappearingTimer(for: short) == .off)
         #expect(vm.privateMessages(for: stable).contains { $0.id == systemRow.id && $0.senderPeerID == nil })
@@ -1110,9 +1138,10 @@ struct ChatViewModelEncryptedHistoryTests {
                 #expect(vmUnavailable.encryptedHistoryStore.isLoadUnavailable)
                 #expect(BlossomMediaService.cachedDecryptedFileURL(for: orphanDesc) != nil)
 
-                // 2. History corrupt (.failed: invalid ciphertext bytes): isLoadUnavailable is false, must still NOT wipe cache.
+                // 2. History corrupt (.failed: invalid ciphertext bytes): marks store unavailable so subsequent saves cannot silently overwrite corrupt history, while still preserving cached Blossom media.
                 try FileManager.default.createDirectory(at: corruptHistoryURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try Data("not-valid-chacha-ciphertext".utf8).write(to: corruptHistoryURL, options: .atomic)
+                let rawCorruptBytes = Data("not-valid-chacha-ciphertext".utf8)
+                try rawCorruptBytes.write(to: corruptHistoryURL, options: .atomic)
                 let (vmCorrupt, _, _, dCorrupt, sCorrupt) = makeViewModel(historyURL: corruptHistoryURL)
                 defer { dCorrupt.removePersistentDomain(forName: sCorrupt) }
                 let settledCorrupt = await TestHelpers.waitUntil(
@@ -1120,8 +1149,9 @@ struct ChatViewModelEncryptedHistoryTests {
                     timeout: TestConstants.settleTimeout
                 )
                 #expect(settledCorrupt)
-                #expect(!vmCorrupt.encryptedHistoryStore.isLoadUnavailable)
+                #expect(vmCorrupt.encryptedHistoryStore.isLoadUnavailable)
                 #expect(BlossomMediaService.cachedDecryptedFileURL(for: orphanDesc) != nil)
+                #expect(try Data(contentsOf: corruptHistoryURL) == rawCorruptBytes)
 
                 // 3. Stale-generation protected-data recovery after clearPersistedHistory() must NOT fire onProtectedDataRecovery.
                 let staleHistoryURL = FileManager.default.temporaryDirectory
@@ -1832,6 +1862,24 @@ struct ChatViewModelEncryptedHistoryTests {
 
         // Relay replay arrives on vm2 with read receipts disabled: must emit DELIVERED once
         // without duplicating the bubble, and clear the persisted pending ACK marker.
+        let connectedGeoAckTransport = NostrTransport(
+            keychain: keychain,
+            idBridge: vm2.idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { recipientIdentity },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { _, completion in completion(true) },
+                scheduleAfter: { _, action in action() },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() }
+            )
+        )
+        vm2.configureNostrAckCallbacks(on: connectedGeoAckTransport)
+        vm2.geohashNostrTransportStorage = connectedGeoAckTransport
         let packet = PrivateMessagePacket(messageID: "push-restart-1", content: "arrived via push")
         let payload = NoisePayload(type: .privateMessage, data: try #require(packet.encode()))
         vm2.privateConversationCoordinator.handlePrivateMessage(
@@ -2327,6 +2375,254 @@ struct ChatViewModelEncryptedHistoryTests {
                 #expect(!FileManager.default.fileExists(atPath: preparedOutputURL.path))
             }
         }
+    }
+
+    @Test("EncryptedHistoryStore.clearPersistedHistory crypto-shreds the Keychain key and rotates cleanly when Everyday Mode resumes")
+    func encryptedHistoryStoreClearPersistedHistoryCryptoShredsAndRotatesKey() throws {
+        let keychain = MockKeychain()
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ehs-crypto-shred-\(UUID().uuidString)", isDirectory: true)
+        let fileURL = dir.appendingPathComponent("private-chats.sealed")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        let peer = PeerID(str: "0102030405060708")
+        let conversations = ConversationStore()
+        _ = conversations.append(
+            BitchatMessage(
+                id: "shred-1",
+                sender: "Alice",
+                content: "stealth-shredded secret",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peer
+            ),
+            to: .directPeer(peer)
+        )
+        store.setTimer(.hours24, for: peer)
+        store.save(from: conversations, nostrKeyMapping: [:], synchronous: true)
+
+        let originalKeyData = try #require(keychain.getIdentityKey(forKey: "privateHistoryEncryptionKey"))
+        let backupSealedBytes = try Data(contentsOf: fileURL)
+
+        // Transition to Stealth Mode: deletes sealed file AND crypto-shreds Keychain key
+        // while preserving in-memory timer configuration.
+        store.clearPersistedHistory()
+
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+        #expect(keychain.getIdentityKey(forKey: "privateHistoryEncryptionKey") == nil)
+        #expect(store.timer(for: peer) == .hours24)
+
+        // Even if the old sealed file is restored from disk snapshots, it cannot be decrypted.
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try backupSealedBytes.write(to: fileURL, options: .atomic)
+        #expect(store.load() == nil)
+        #expect(store.isLoadUnavailable)
+
+        // Clearing resets availability; resuming Everyday Mode mints a brand-new 256-bit key.
+        store.clearPersistedHistory()
+        #expect(!store.isLoadUnavailable)
+        let resumedConversations = ConversationStore()
+        _ = resumedConversations.append(
+            BitchatMessage(
+                id: "resumed-1",
+                sender: "Alice",
+                content: "fresh key after stealth",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peer
+            ),
+            to: .directPeer(peer)
+        )
+        store.save(from: resumedConversations, nostrKeyMapping: [:], synchronous: true)
+
+        let rotatedKeyData = try #require(keychain.getIdentityKey(forKey: "privateHistoryEncryptionKey"))
+        #expect(rotatedKeyData.count == 32)
+        #expect(rotatedKeyData != originalKeyData)
+
+        let reloaded = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        let snapshot = try #require(reloaded.load())
+        #expect(snapshot.messagesByPeerID[peer.id]?.map(\.content) == ["fresh key after stealth"])
+    }
+
+    @Test("EncryptedHistoryStore binds explicit domain AAD on seal, migrates legacy empty-AAD files, and rejects wrong AAD")
+    func encryptedHistoryStoreExplicitAADAndLegacyFallback() async throws {
+        let keychain = MockKeychain()
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ehs-aad-\(UUID().uuidString)", isDirectory: true)
+        let fileURL = dir.appendingPathComponent("private-chats.sealed")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let peer = PeerID(str: "aabbccddeeff0011")
+        let message = BitchatMessage(
+            id: "aad-1",
+            sender: "Alice",
+            content: "domain-separated history",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            senderPeerID: peer
+        )
+        let conversations = ConversationStore()
+        _ = conversations.append(message, to: .directPeer(peer))
+
+        // 1. Current store seals with explicit domain-separated AAD (`bitchat.private-history.v1`).
+        let writer = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        writer.save(from: conversations, nostrKeyMapping: [:], synchronous: true)
+
+        let keyData = try #require(keychain.getIdentityKey(forKey: "privateHistoryEncryptionKey"))
+        let key = SymmetricKey(data: keyData)
+        let sealedBytes = try Data(contentsOf: fileURL)
+        let sealedBox = try ChaChaPoly.SealedBox(combined: sealedBytes)
+
+        // Opening without AAD must fail, proving explicit AAD is authenticated.
+        #expect(throws: Error.self) {
+            _ = try ChaChaPoly.open(sealedBox, using: key)
+        }
+        // Opening with the explicit domain AAD succeeds.
+        let openedWithAAD = try ChaChaPoly.open(
+            sealedBox,
+            using: key,
+            authenticating: Data("bitchat.private-history.v1".utf8)
+        )
+        let decodedDirect = try JSONDecoder().decode(EncryptedHistoryStore.Snapshot.self, from: openedWithAAD)
+        #expect(decodedDirect.messagesByPeerID[peer.id]?.map(\.id) == ["aad-1"])
+
+        // 2. Legacy file sealed WITHOUT AAD loads seamlessly via both sync `load()` and `loadAsync`.
+        let legacySnapshot = EncryptedHistoryStore.Snapshot(
+            messagesByPeerID: [peer.id: [message]]
+        )
+        let legacyPlaintext = try JSONEncoder().encode(legacySnapshot)
+        let legacySealed = try ChaChaPoly.seal(legacyPlaintext, using: key)
+        try legacySealed.combined.write(to: fileURL, options: .atomic)
+
+        let syncLegacyReader = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        let syncLoaded = try #require(syncLegacyReader.load())
+        #expect(syncLoaded.messagesByPeerID[peer.id]?.map(\.content) == ["domain-separated history"])
+
+        let asyncLegacyReader = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        let asyncLoaded: EncryptedHistoryStore.Snapshot? = await withCheckedContinuation { continuation in
+            asyncLegacyReader.loadAsync { snapshot in
+                continuation.resume(returning: snapshot)
+            }
+        }
+        #expect(asyncLoaded?.messagesByPeerID[peer.id]?.map(\.content) == ["domain-separated history"])
+
+        // 3. Ciphertext sealed with a mismatched foreign AAD fails closed and sets `isLoadUnavailable`.
+        let wrongAADSealed = try ChaChaPoly.seal(
+            legacyPlaintext,
+            using: key,
+            authenticating: Data("bitchat.other-store.v1".utf8)
+        )
+        try wrongAADSealed.combined.write(to: fileURL, options: .atomic)
+
+        let wrongAADReader = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        #expect(wrongAADReader.load() == nil)
+        #expect(wrongAADReader.isLoadUnavailable)
+    }
+
+    @Test("EncryptedHistoryStore preserves corrupted ciphertext and corrupted JSON files without overwriting on subsequent save")
+    func encryptedHistoryStoreCorruptFileProtectionPreservesDiskBytes() async throws {
+        let keychain = MockKeychain()
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ehs-corrupt-protect-\(UUID().uuidString)", isDirectory: true)
+        let fileURL = dir.appendingPathComponent("private-chats.sealed")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Seed a valid encryption key in Keychain.
+        let key = SymmetricKey(size: .bits256)
+        let rawKey = key.withUnsafeBytes { Data($0) }
+        #expect(keychain.saveIdentityKey(rawKey, forKey: "privateHistoryEncryptionKey"))
+
+        let peer = PeerID(str: "1122334455667788")
+        let liveConversations = ConversationStore()
+        _ = liveConversations.append(
+            BitchatMessage(
+                id: "live-after-corrupt",
+                sender: "Bob",
+                content: "must not clobber corrupt disk file",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                senderPeerID: peer
+            ),
+            to: .directPeer(peer)
+        )
+
+        // 1. Corrupt ciphertext bytes (fails ChaChaPoly open) -> both sync and async mark unavailable and refuse overwrite.
+        let corruptCiphertext = Data("corrupted-ciphertext-bytes-\(UUID().uuidString)".utf8)
+        try corruptCiphertext.write(to: fileURL, options: .atomic)
+
+        let syncStore = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        #expect(syncStore.load() == nil)
+        #expect(syncStore.isLoadUnavailable)
+        syncStore.save(from: liveConversations, nostrKeyMapping: [:], synchronous: true)
+        #expect(try Data(contentsOf: fileURL) == corruptCiphertext)
+
+        // 2. Valid ChaChaPoly envelope wrapping corrupt JSON (fails JSONDecoder) -> async load marks unavailable and refuses overwrite.
+        let corruptJSONSealed = try ChaChaPoly.seal(
+            Data("{not-valid-json".utf8),
+            using: key,
+            authenticating: Data("bitchat.private-history.v1".utf8)
+        ).combined
+        try corruptJSONSealed.write(to: fileURL, options: .atomic)
+
+        let asyncStore = EncryptedHistoryStore(
+            keychain: keychain,
+            persistsToDisk: true,
+            fileURL: fileURL,
+            persistenceEnabledProvider: { true }
+        )
+        let (snapshot, shouldPrune): (EncryptedHistoryStore.Snapshot?, Bool) = await withCheckedContinuation { continuation in
+            asyncStore.loadAsyncWithOutcome { snap, prune in
+                continuation.resume(returning: (snap, prune))
+            }
+        }
+        #expect(snapshot == nil)
+        #expect(!shouldPrune)
+        #expect(asyncStore.isLoadUnavailable)
+
+        asyncStore.save(from: liveConversations, nostrKeyMapping: [:], synchronous: true)
+        #expect(try Data(contentsOf: fileURL) == corruptJSONSealed)
     }
 }
 
