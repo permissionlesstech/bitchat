@@ -1,14 +1,16 @@
 import Foundation
 import AVFoundation
 import BitLogger
+import Observation
 
 /// Controls playback for a single voice note and coordinates exclusive playback across the app.
+@Observable
 @MainActor
-final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlayerDelegate {
-    @Published private(set) var isPlaying: Bool = false
-    @Published private(set) var currentTime: TimeInterval = 0
-    @Published private(set) var duration: TimeInterval = 0
-    @Published private(set) var progress: Double = 0
+final class VoiceNotePlaybackController: NSObject, AVAudioPlayerDelegate {
+    private(set) var isPlaying: Bool = false
+    private(set) var currentTime: TimeInterval = 0
+    private(set) var duration: TimeInterval = 0
+    private(set) var progress: Double = 0
 
     /// Internal lifecycle visibility for deterministic acquisition tests.
     var isPlaybackStartPending: Bool { playbackSession.isPending }
@@ -26,13 +28,13 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
         return min(roundedDuration, Int(ceil(min(remaining, Double(Int.max / 2)))))
     }
 
-    private nonisolated(unsafe) var player: AVAudioPlayer?
-    private nonisolated(unsafe) var timer: Timer?
-    private var url: URL
-    private let playbackSession: VoiceNotePlaybackSession
+    @ObservationIgnored private nonisolated(unsafe) var player: AVAudioPlayer?
+    @ObservationIgnored private nonisolated(unsafe) var timer: Timer?
+    @ObservationIgnored private var url: URL
+    @ObservationIgnored private let playbackSession: VoiceNotePlaybackSession
     /// Injectable so tests don't fight over the app-wide exclusive-playback
     /// slot (a parallel test's `play()` would pause this controller mid-test).
-    private let exclusivity: VoiceNotePlaybackCoordinator
+    @ObservationIgnored private let exclusivity: VoiceNotePlaybackCoordinator
 
     init(
         url: URL,
@@ -79,8 +81,14 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
     }
 
     deinit {
-        timer?.invalidate()
-        player?.stop()
+        let timer = self.timer
+        let player = self.player
+        if timer != nil || player != nil {
+            MainThreadDeinit.perform(with: (timer, player)) { pair in
+                pair.0?.invalidate()
+                pair.1?.stop()
+            }
+        }
     }
 
     func replaceURL(_ url: URL) {
