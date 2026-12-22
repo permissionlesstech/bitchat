@@ -365,6 +365,10 @@ extension BLEService {
         peerRegistry.isReachable(peerID, now: Date())
     }
 
+    func hasLiveRoute(to peerID: PeerID) -> Bool {
+        peerRegistry.hasLiveRoute(to: peerID, now: Date())
+    }
+
     func canDeliverSecurely(to peerID: PeerID) -> Bool {
         // A live link binding alone is forgeable: the rotation heal rebinds a
         // link on a signature-verified "direct" announce, but directness rides

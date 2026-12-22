@@ -12,6 +12,8 @@ struct BLEPeerInfo: Equatable {
     var capabilities: PeerCapabilities = []
     /// Rendezvous cell from the peer's announce when it advertises `.bridge`.
     var bridgeGeohash: String?
+    /// When the last direct link ended. A verified announce clears it.
+    var directLinkEndedAt: Date?
 }
 
 struct BLEPeerAnnounceUpdate: Equatable {
@@ -160,6 +162,14 @@ struct BLEPeerRegistry {
         return now.timeIntervalSince(info.lastSeen) <= retention
     }
 
+    /// Reachable, and not only because of retention: the peer is connected,
+    /// or the mesh heard from them after their last direct link ended.
+    func hasLiveRoute(to peerID: PeerID, now: Date) -> Bool {
+        guard isReachable(peerID, now: now), let info = peers[peerID.toShort()] else { return false }
+        guard !info.isConnected, let directLinkEndedAt = info.directLinkEndedAt else { return true }
+        return info.lastSeen > directLinkEndedAt
+    }
+
     func nickname(for peerID: PeerID, connectedOnly: Bool) -> String? {
         guard let peer = peers[peerID.toShort()] else { return nil }
         if connectedOnly && !peer.isConnected { return nil }
@@ -225,6 +235,7 @@ struct BLEPeerRegistry {
 
     mutating func markDisconnected(_ peerID: PeerID, now: Date = Date()) {
         guard var info = peers[peerID] else { return }
+        if info.isConnected { info.directLinkEndedAt = now }
         info.isConnected = false
         setPeer(info, for: peerID, now: now)
     }
@@ -339,6 +350,7 @@ struct BLEPeerRegistry {
                 if !state.isConnected {
                     var updated = peer
                     updated.isConnected = false
+                    updated.directLinkEndedAt = now
                     setPeer(updated, for: peerID, now: now)
                     changes.disconnectedPeerIDs.append(peerID)
                 }
@@ -391,6 +403,10 @@ final class BLEPeerRegistryStore: @unchecked Sendable {
 
     func isReachable(_ peerID: PeerID, now: Date) -> Bool {
         read { $0.isReachable(peerID, now: now) }
+    }
+
+    func hasLiveRoute(to peerID: PeerID, now: Date) -> Bool {
+        read { $0.hasLiveRoute(to: peerID, now: now) }
     }
 
     func nickname(for peerID: PeerID, connectedOnly: Bool) -> String? {

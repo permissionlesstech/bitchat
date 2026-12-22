@@ -185,6 +185,55 @@ struct BLEPeerRegistryTests {
         #expect(attachedRegistry.isReachable(offlinePeer, now: now))
     }
 
+    @Test("a retained peer has a live route only when the mesh heard from them after the direct link ended")
+    func liveRouteNeedsEvidenceNewerThanTheLastDirectLink() {
+        let peer = PeerID(str: "1122334455667788")
+        let neighbor = PeerID(str: "8877665544332211")
+        let start = Date(timeIntervalSince1970: 1_000)
+        var registry = BLEPeerRegistry()
+
+        func announce(_ peerID: PeerID, direct: Bool, at date: Date) {
+            _ = registry.upsertVerifiedAnnounce(
+                peerID: peerID,
+                nickname: "peer",
+                noisePublicKey: Data([1, 2, 3]),
+                signingPublicKey: Data([4, 5, 6]),
+                isConnected: direct,
+                now: date
+            )
+        }
+
+        announce(neighbor, direct: true, at: start)
+        #expect(!registry.hasLiveRoute(to: peer, now: start))
+
+        // Only ever heard through the neighbor: a normal multi-hop peer.
+        announce(peer, direct: false, at: start)
+        #expect(registry.hasLiveRoute(to: peer, now: start))
+
+        announce(peer, direct: true, at: start.addingTimeInterval(1))
+        #expect(registry.hasLiveRoute(to: peer, now: start.addingTimeInterval(1)))
+
+        // The direct link ends: retention keeps the peer reachable, not live.
+        registry.markDisconnected(peer, now: start.addingTimeInterval(2))
+        #expect(registry.isReachable(peer, now: start.addingTimeInterval(3)))
+        #expect(!registry.hasLiveRoute(to: peer, now: start.addingTimeInterval(3)))
+
+        // A second end event for the same link must not move the time.
+        registry.updateLastSeen(peer, at: start.addingTimeInterval(4))
+        registry.markDisconnected(peer, now: start.addingTimeInterval(5))
+        #expect(registry.hasLiveRoute(to: peer, now: start.addingTimeInterval(5)))
+
+        // A relayed announce is evidence too.
+        announce(peer, direct: true, at: start.addingTimeInterval(6))
+        registry.markDisconnected(peer, now: start.addingTimeInterval(7))
+        #expect(!registry.hasLiveRoute(to: peer, now: start.addingTimeInterval(7)))
+        announce(peer, direct: false, at: start.addingTimeInterval(8))
+        #expect(registry.hasLiveRoute(to: peer, now: start.addingTimeInterval(8)))
+
+        let expired = start.addingTimeInterval(9 + TransportConfig.bleReachabilityRetentionVerifiedSeconds)
+        #expect(!registry.hasLiveRoute(to: peer, now: expired))
+    }
+
     @Test("connectivity reconciliation disconnects inactive peers and prunes expired offline peers")
     func reconcileConnectivityUpdatesAndPrunesPeerState() {
         var registry = BLEPeerRegistry()
@@ -216,6 +265,7 @@ struct BLEPeerRegistryTests {
         #expect(changes.disconnectedPeerIDs == [inactiveConnectedPeer])
         #expect(changes.removedPeers.map(\.peerID) == [expiredOfflinePeer])
         #expect(registry.info(for: inactiveConnectedPeer)?.isConnected == false)
+        #expect(registry.info(for: inactiveConnectedPeer)?.directLinkEndedAt == now)
         #expect(registry.info(for: expiredOfflinePeer) == nil)
     }
 

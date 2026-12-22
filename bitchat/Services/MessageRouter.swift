@@ -623,21 +623,9 @@ final class MessageRouter {
         outboxStore?.wipe()
     }
 
-    /// Returns true only when the receipt was handed to a transport that can
-    /// deliver it (connected, or reachable with prompt delivery — never an
-    /// offline Nostr transport whose send would be dropped).
-    /// Prefers a transport that can deliver securely right now (established
-    /// Noise session on BLE, or connected DM relay on Nostr), then a connected
-    /// transport, then any promptly-deliverable reachable transport — avoiding
-    /// throwing receipts into a stale BLE reachability retention window when
-    /// Nostr is live, and avoiding burning receipts while offline.
-    /// A false result means it was dropped (no route) and must NOT be recorded
-    /// as sent, or the sender's message would stay unread forever — the receipt
-    /// is retried on the next read scan (chat open / foreground / reconnect).
-    /// Routes a `DELIVERED` ACK over the best available receipt transport
-    /// (directly connected secure BLE first, then live Nostr, then multi-hop
-    /// mesh). Returns `true` when handed to a live transport; `false` when no
-    /// route can deliver the ACK right now.
+    /// Routes a `DELIVERED` ACK over the best available receipt transport (see
+    /// `MessageRoutes.receiptTransport`). Returns `true` when handed to a live
+    /// transport; `false` when no route can deliver the ACK right now.
     @discardableResult
     func sendDeliveryAck(for messageID: String, to peerID: PeerID) -> Bool {
         let transport = routes.receiptTransport(for: peerID)
@@ -651,6 +639,17 @@ final class MessageRouter {
         return false
     }
 
+    /// Returns true only when the receipt was handed to a transport that can
+    /// deliver it (connected, or reachable with prompt delivery — never an
+    /// offline Nostr transport whose send would be dropped).
+    /// Prefers a transport that can deliver securely right now (established
+    /// Noise session on BLE, or connected DM relay on Nostr), then a connected
+    /// transport, then any promptly-deliverable reachable transport — avoiding
+    /// throwing receipts into a stale BLE reachability retention window when
+    /// Nostr is live, and avoiding burning receipts while offline.
+    /// A false result means it was dropped (no route) and must NOT be recorded
+    /// as sent, or the sender's message would stay unread forever — the receipt
+    /// is retried on the next read scan (chat open / foreground / reconnect).
     @discardableResult
     func sendReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool {
         let transport = routes.receiptTransport(for: peerID)
