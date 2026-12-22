@@ -806,6 +806,63 @@ struct LocationNotesManagerTests {
         #expect(unsubscribeCount == 2)
     }
 
+    /// The Home Feed keeps every saved place open. Relay posts for a place go to
+    /// the mesh only while its own feed is on screen, or nearby peers could read
+    /// the list of saved places from what a gateway passes on.
+    @Test
+    func pool_passesRelayPostsToMeshOnlyWhileThePlaceIsViewed() throws {
+        var storedHandler: ((NostrEvent) -> Void)?
+        var passedToMesh: [String] = []
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        var deps = LocationNotesDependencies(
+            relayLookup: { _, _ in ["wss://relay.one"] },
+            subscribe: { _, _, _, handler, _ in storedHandler = handler },
+            unsubscribe: { _ in },
+            sendEvent: { _, _ in },
+            deriveIdentity: { _ in throw TestError.shouldNotDerive },
+            now: { now }
+        )
+        deps.rebroadcastToMesh = { event, geohash in
+            #expect(geohash == "u4pruydq")
+            passedToMesh.append(event.content)
+        }
+        let author = try NostrIdentity.generate()
+        func receive(_ content: String) throws -> NostrEvent {
+            let event = try NostrProtocol.createGeohashTextNote(
+                content: content,
+                geohash: "u4pruydq",
+                senderIdentity: author,
+                createdAt: now
+            )
+            storedHandler?(event)
+            return event
+        }
+        let pool = LocationNotesPool(makeManager: { LocationNotesManager(geohash: $0, dependencies: deps) })
+
+        let homeFeed = pool.acquire("u4pruydq")
+        _ = try receive("before")
+        let deleted = try receive("deleted")
+        pool.retractEvent(id: deleted.id, geohash: "u4pruydq")
+        #expect(homeFeed.notes.map(\.content) == ["before"])
+        #expect(passedToMesh.isEmpty)
+
+        // Opening the place passes on what arrived before, once.
+        let placeFeed = pool.acquire("u4pruydq", forViewing: true)
+        let secondWindow = pool.acquire("u4pruydq", forViewing: true)
+        #expect(passedToMesh == ["before"])
+        _ = try receive("viewed")
+        #expect(passedToMesh == ["before", "viewed"])
+
+        pool.release(secondWindow, forViewing: true)
+        _ = try receive("still viewed")
+        #expect(passedToMesh == ["before", "viewed", "still viewed"])
+
+        pool.release(placeFeed, forViewing: true)
+        _ = try receive("after")
+        #expect(passedToMesh == ["before", "viewed", "still viewed"])
+        pool.release(homeFeed)
+    }
+
     @Test
     func poolRetractEvent_removesBridgedNoteFromCoveringManagers() throws {
         var storedHandler: ((NostrEvent) -> Void)?

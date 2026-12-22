@@ -137,6 +137,25 @@ final class LocationNotesManager {
     /// event (normal for descending `created_at` relay backfill): targetID -> deleter pubkeys.
     @ObservationIgnored private var pendingDeletionsByTargetID = BoundedCache<String, Set<String>>(capacity: maxTrackedDeletions)
 
+    /// Whether a Place Feed for this place is on screen. A gateway passes relay
+    /// events on to the mesh only for a place the user is viewing. The Home Feed
+    /// keeps every saved place open, and passing on all of them would show nearby
+    /// peers the list of saved places next to our mesh ID.
+    @ObservationIgnored var isBeingViewed = false {
+        didSet {
+            guard isBeingViewed, !oldValue else { return }
+            let deferred = deferredRelayEvents
+            deferredRelayEvents.removeAll()
+            for item in deferred where !deletedEventIDs.contains(item.event.id.lowercased()) {
+                dependencies.rebroadcastToMesh(item.event, item.geohash)
+            }
+        }
+    }
+    /// Latest relay events that arrived while nobody viewed this place. They go
+    /// to the mesh when its Place Feed opens, as they are not fetched again.
+    @ObservationIgnored private var deferredRelayEvents: [(event: NostrEvent, geohash: String)] = []
+    private static let maxDeferredRelayEvents = 32
+
     @ObservationIgnored private var directoryUpdateCancellable: AnyCancellable?
     @ObservationIgnored private var networkAvailableCancellable: AnyCancellable?
     @ObservationIgnored nonisolated(unsafe) private var expiryPruneTimer: Timer?
@@ -346,6 +365,7 @@ final class LocationNotesManager {
         reactionEmojiOrderByTarget.removeAll()
         ownReactionEventIDs.removeAll()
         reactionMetaByEventID.removeAll()
+        deferredRelayEvents.removeAll()
         subscribe()
     }
 
@@ -411,16 +431,27 @@ final class LocationNotesManager {
         switch event.kind {
         case NostrProtocol.EventKind.textNote.rawValue:
             if let matchedGeohash = ingestTextNote(event, validGeohashes: validGeohashes), !fromGateway {
-                dependencies.rebroadcastToMesh(event, matchedGeohash)
+                passToMesh(event, geohash: matchedGeohash)
             }
         case NostrProtocol.EventKind.reaction.rawValue:
             if let matchedGeohash = ingestReaction(event, validGeohashes: validGeohashes), !fromGateway {
-                dependencies.rebroadcastToMesh(event, matchedGeohash)
+                passToMesh(event, geohash: matchedGeohash)
             }
         case NostrProtocol.EventKind.deletion.rawValue:
             ingestDeletion(event)
         default:
             return
+        }
+    }
+
+    private func passToMesh(_ event: NostrEvent, geohash: String) {
+        guard !isBeingViewed else {
+            dependencies.rebroadcastToMesh(event, geohash)
+            return
+        }
+        deferredRelayEvents.append((event, geohash))
+        if deferredRelayEvents.count > Self.maxDeferredRelayEvents {
+            deferredRelayEvents.removeFirst()
         }
     }
 
@@ -900,6 +931,7 @@ final class LocationNotesManager {
         reactionMetaByEventID.removeAll(keepingCapacity: false)
         deletedEventIDs.removeAll(keepingCapacity: false)
         pendingDeletionsByTargetID.removeAll(keepingCapacity: false)
+        deferredRelayEvents.removeAll(keepingCapacity: false)
         ownPubkey = nil
         ownPublicPubkey = nil
         initialLoadComplete = false

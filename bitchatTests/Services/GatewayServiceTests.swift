@@ -31,7 +31,6 @@ struct GatewayServiceTests {
         var sendToGatewaySucceeds = true
 
         private(set) var published: [(event: NostrEvent, geohash: String)] = []
-        private(set) var publishedToDefaults: [NostrEvent] = []
         private(set) var broadcasts: [Data] = []
         private(set) var injected: [NostrEvent] = []
         private(set) var uplinkSends: [(payload: Data, peer: PeerID)] = []
@@ -49,9 +48,6 @@ struct GatewayServiceTests {
             service = GatewayService(defaults: defaults) { clock.now }
             service.publishToRelays = { [weak self] event, geohash in
                 self?.published.append((event, geohash))
-            }
-            service.publishToDefaultRelays = { [weak self] event in
-                self?.publishedToDefaults.append(event)
             }
             service.broadcastToMesh = { [weak self] payload in
                 self?.broadcasts.append(payload)
@@ -595,25 +591,6 @@ struct GatewayServiceTests {
         #expect(fixture.published.count == 2)
     }
 
-    @Test("publishes a held event to the default relays only when it asked to be mirrored")
-    func ownUplinkMirrorsToDefaultRelays() throws {
-        let fixture = offlineSender()
-        let publicPost = try makeFeedPost()
-        let personaPost = try makeFeedPost()
-
-        #expect(fixture.service.uplinkViaMesh(event: publicPost, geohash: Self.geohash, mirrorToDefaultRelays: true))
-        #expect(fixture.service.uplinkViaMesh(event: personaPost, geohash: Self.geohash))
-
-        // Nothing reaches the default relays before the gate opens.
-        fixture.service.publishHeldOwnUplinks()
-        #expect(fixture.publishedToDefaults.isEmpty)
-
-        fixture.networkActivationAllowed = true
-        fixture.service.publishHeldOwnUplinks()
-        #expect(fixture.published.map(\.event.id) == [publicPost.id, personaPost.id])
-        #expect(fixture.publishedToDefaults.map(\.id) == [publicPost.id])
-    }
-
     @Test("does not rebroadcast the relay echo of a held event it published")
     func heldOwnUplinkNotSelfEchoed() throws {
         let fixture = offlineSender()
@@ -734,8 +711,7 @@ struct GatewayServiceTests {
         )
         let sent = fixture.service.uplinkViaMesh(
             event: badNote,
-            geohash: "!!!",
-            mirrorToDefaultRelays: true
+            geohash: "!!!"
         )
 
         #expect(!sent)
@@ -744,8 +720,7 @@ struct GatewayServiceTests {
 
         let kelvinSent = fixture.service.uplinkViaMesh(
             event: badNote,
-            geohash: "9q8yy\u{212A}",
-            mirrorToDefaultRelays: true
+            geohash: "9q8yy\u{212A}"
         )
         #expect(!kelvinSent)
         #expect(fixture.uplinkSends.isEmpty)
@@ -757,8 +732,7 @@ struct GatewayServiceTests {
         )
         let upperSent = fixture.service.uplinkViaMesh(
             event: upperNote,
-            geohash: "9Q8YYK",
-            mirrorToDefaultRelays: false
+            geohash: "9Q8YYK"
         )
         #expect(upperSent)
         #expect(fixture.service.heldOwnUplinks.map(\.geohash) == ["9q8yyk"])
