@@ -876,6 +876,7 @@ final class BLEService: NSObject, @unchecked Sendable {
             // Bundles deferred before the wipe name pre-panic peers. A later
             // Noise authentication must not ingest them into the fresh store.
             pendingPrekeyBundles.removeAll()
+            openedCourierMessageIDs = BoundedIDSet(capacity: TransportConfig.courierOpenedMessageIDCap)
             recentTrafficTracker.removeAll()
             scheduledRelays.cancelAll()
             // Proofs and revalidation epochs die with the identity; the
