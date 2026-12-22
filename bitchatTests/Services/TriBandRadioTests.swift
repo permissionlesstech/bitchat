@@ -1604,9 +1604,11 @@ struct WiFiBulkTransferServiceTests {
         #expect(senderA.startBulkSend(packet, to: bob, transferID: "pre-exec-panic", onFallbackToBLE: {}))
         senderA.resetForPanic()
 
-        for _ in 0..<4 { await Task.yield() }
-        await TestHelpers.waitForMainQueueTurn()
-        #expect(!backendA.startedListenerTransferIDs.contains("pre-exec-panic"))
+        // The file is encoded off the main actor, so a late listener needs time to show.
+        let listenerStarted = await TestHelpers.waitUntil({
+            backendA.startedListenerTransferIDs.contains("pre-exec-panic")
+        }, timeout: TestConstants.negativeWaitWindow)
+        #expect(!listenerStarted)
         #expect(sentOffersA.isEmpty)
         #expect(senderA.activeTransferCount == 0)
 

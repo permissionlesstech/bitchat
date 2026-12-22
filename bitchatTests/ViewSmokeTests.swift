@@ -1301,6 +1301,18 @@ struct ViewSmokeTests {
             )
         }
 
+        // After a resize, the list can scroll again at 50, 180 and 340 ms.
+        func assertStaysPinnedUnderHeader(_ label: String) async {
+            let overscrolled = await TestHelpers.waitUntil({
+                host.view.setNeedsLayout()
+                host.view.layoutIfNeeded()
+                guard let sv = findScrollView(in: host.view) else { return false }
+                return sv.contentOffset.y < -sv.adjustedContentInset.top - 0.5
+            }, timeout: TestConstants.negativeWaitWindow)
+            #expect(!overscrolled, "\(label): ScrollView overscrolled past top")
+            assertPinnedUnderHeader(label)
+        }
+
         assertPinnedUnderHeader("initial-7-archived")
 
         // 1. Trigger a top banner (BT off -> on) like startup/foreground transitions
@@ -1341,23 +1353,15 @@ struct ViewSmokeTests {
             host.view.layoutIfNeeded()
             return featureModels.publicChatModel.messages.count == 5
         })
-        await TestHelpers.waitForMainQueueTurn()
-        assertPinnedUnderHeader("after-live-append")
+        // This wait also ends the initial landing. During the landing, a resize does not scroll.
+        await assertStaysPinnedUnderHeader("after-live-append")
 
         // 3. Simulate keyboard up then down (regression: previously overscrolled contentOffset.y to -215.67)
         host.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 0, bottom: 330, right: 0)
-        host.view.setNeedsLayout()
-        host.view.layoutIfNeeded()
-        await TestHelpers.waitForMainQueueTurn()
-        await Task.yield()
-        assertPinnedUnderHeader("keyboard-up")
+        await assertStaysPinnedUnderHeader("keyboard-up")
 
         host.additionalSafeAreaInsets = .zero
-        host.view.setNeedsLayout()
-        host.view.layoutIfNeeded()
-        await TestHelpers.waitForMainQueueTurn()
-        await Task.yield()
-        assertPinnedUnderHeader("keyboard-down")
+        await assertStaysPinnedUnderHeader("keyboard-down")
         window.isHidden = true
     }
     #endif
@@ -1698,9 +1702,10 @@ struct ViewSmokeTests {
         #else
         host.layoutSubtreeIfNeeded()
         #endif
-        await TestHelpers.waitForMainQueueTurn()
-        await Task.yield()
-        #expect(probe.childPresented)
+        let dismissed = await TestHelpers.waitUntil({
+            !probe.childPresented
+        }, timeout: TestConstants.negativeWaitWindow)
+        #expect(!dismissed)
 
         // Panic wipe must dismiss non-root `.imagePreviewHost` scopes as well.
         models.appChromeModel.panicClearAllData()
