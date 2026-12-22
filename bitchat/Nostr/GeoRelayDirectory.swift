@@ -442,6 +442,8 @@ final class GeoRelayDirectory {
         let isNetworkActivationAllowed = dependencies.isNetworkActivationAllowed
         let makeFetchData = dependencies.makeFetchData
         let validationPolicy = dependencies.validationPolicy
+        let readData = dependencies.readData
+        let bundledCSVURLs = dependencies.bundledCSVURLs
 
         cleanupState.fetchTask?.cancel()
         cleanupState.fetchTask = Task { [weak self] in
@@ -466,7 +468,10 @@ final class GeoRelayDirectory {
                 isNetworkActivationAllowed: isNetworkActivationAllowed,
                 makeFetchData: makeFetchData,
                 validationPolicy: validationPolicy,
-                baselineEntries: baselineEntries
+                baselineEntries: baselineEntries,
+                loadBundledEntries: {
+                    Self.loadBundledEntries(readData: readData, bundledCSVURLs: bundledCSVURLs, policy: validationPolicy)
+                }
             )
 
             guard !Task.isCancelled, self.panicGeneration == generation else {
@@ -499,7 +504,8 @@ final class GeoRelayDirectory {
         isNetworkActivationAllowed: @escaping @MainActor @Sendable () -> Bool,
         makeFetchData: @escaping @MainActor @Sendable () -> (@Sendable (URLRequest) async throws -> Data),
         validationPolicy: GeoRelayDirectoryValidationPolicy,
-        baselineEntries: Set<Entry>
+        baselineEntries: Set<Entry>,
+        loadBundledEntries: @escaping @Sendable () -> [Entry]?
     ) async -> DetachedFetchOutcome {
         let ready = await awaitTorReady()
         guard !Task.isCancelled else { return .cancelled }
@@ -522,11 +528,11 @@ final class GeoRelayDirectory {
             do {
                 let data = try await fetchData(request)
                 guard !Task.isCancelled else { return .cancelled }
-                guard let parsed = Self.validatedEntries(
+                guard let parsed = Self.validatedRemoteEntries(
                     from: data,
                     policy: validationPolicy,
-                    minimumEntries: validationPolicy.minimumRemoteEntries,
-                    baselineEntries: baselineEntries
+                    baselineEntries: baselineEntries,
+                    loadBundledEntries: loadBundledEntries
                 ) else {
                     return .invalidData
                 }
@@ -641,11 +647,8 @@ final class GeoRelayDirectory {
             return entries
         }
 
-        for url in bundledCSVURLs() {
-            if let data = readData(url),
-               let entries = validatedEntries(from: data, policy: policy, minimumEntries: 1) {
-                return entries
-            }
+        if let entries = loadBundledEntries(readData: readData, bundledCSVURLs: bundledCSVURLs, policy: policy) {
+            return entries
         }
 
         if let cwd = currentDirectoryPath(),
@@ -656,6 +659,44 @@ final class GeoRelayDirectory {
 
         SecureLogger.warning("GeoRelayDirectory: no local CSV found; entries empty", category: .nostr)
         return []
+    }
+
+    nonisolated private static func loadBundledEntries(
+        readData: @Sendable (URL) -> Data?,
+        bundledCSVURLs: @Sendable () -> [URL],
+        policy: GeoRelayDirectoryValidationPolicy
+    ) -> [Entry]? {
+        for url in bundledCSVURLs() {
+            if let data = readData(url),
+               let entries = validatedEntries(from: data, policy: policy, minimumEntries: 1) {
+                return entries
+            }
+        }
+        return nil
+    }
+
+    /// Checks a remote list against the current list, then against the bundled
+    /// one. The saved list loads before the bundled one, so an app update does
+    /// not replace it, and it can be too old to share half of its rows with
+    /// today's list. The bundled list is the baseline of a fresh install, so
+    /// the second check accepts nothing that a fresh install rejects.
+    nonisolated private static func validatedRemoteEntries(
+        from data: Data,
+        policy: GeoRelayDirectoryValidationPolicy,
+        baselineEntries: Set<Entry>,
+        loadBundledEntries: () -> [Entry]?
+    ) -> [Entry]? {
+        func validated(against baseline: Set<Entry>) -> [Entry]? {
+            validatedEntries(
+                from: data,
+                policy: policy,
+                minimumEntries: policy.minimumRemoteEntries,
+                baselineEntries: baseline
+            )
+        }
+        if let entries = validated(against: baselineEntries) { return entries }
+        // No bundled list means no second baseline: an empty one accepts any list.
+        return loadBundledEntries().flatMap { validated(against: Set($0)) }
     }
 
     /// Parses the fixed three-column format as an all-or-nothing trust unit.
