@@ -79,6 +79,26 @@ struct BLEReceivePipeline {
             highDegreeThreshold: highDegreeThreshold
         )
     }
+
+    static func relayPriority(for packet: BitchatPacket) -> BLEScheduledRelayPriority {
+        let hasDirectedRecipient = !BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID)
+        guard hasDirectedRecipient else {
+            return .low
+        }
+        switch packet.type {
+        case MessageType.noiseHandshake.rawValue:
+            return .high
+        case MessageType.noiseEncrypted.rawValue,
+             MessageType.fragment.rawValue,
+             MessageType.courierEnvelope.rawValue,
+             MessageType.ping.rawValue,
+             MessageType.pong.rawValue,
+             MessageType.nostrCarrier.rawValue:
+            return .normal
+        default:
+            return .low
+        }
+    }
 }
 
 /// Lock-backed traffic-level signal: the receive pipeline records packets,
