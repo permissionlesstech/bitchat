@@ -19,15 +19,15 @@ struct AppInfoView: View {
     @AppStorage(AppTheme.storageKey) private var appThemeRawValue = AppTheme.liquidGlass.rawValue
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @Environment(PrivateConversationModel.self) private var privateConversationModel: PrivateConversationModel?
-    @ObservedObject private var bridgeService: BridgeService
+    private let bridgeService: BridgeService
     #if os(iOS)
-    @ObservedObject private var pushWakeupService: PushWakeupService
+    private let pushWakeupService: PushWakeupService
     private let systemPTTChannelManager: SystemPTTChannelManager
     #else
     private let pushWakeupService: PushWakeupService
     #endif
-    @ObservedObject private var cashuWallet: CashuWalletStore
-    @ObservedObject private var triBandRadio: TriBandRadioCoordinator
+    private let cashuWallet: CashuWalletStore
+    private let triBandRadio: TriBandRadioCoordinator
     private let crewRadarStore: CrewRadarStore
     private let locationStateManager: LocationStateManager
     private let networkActivationService: NetworkActivationService
@@ -108,15 +108,15 @@ struct AppInfoView: View {
         splitLayout: ContentSplitLayout? = nil
     ) {
         let resolvedServices = services ?? .live
-        _bridgeService = ObservedObject(wrappedValue: resolvedServices.bridgeService)
+        self.bridgeService = resolvedServices.bridgeService
         #if os(iOS)
-        _pushWakeupService = ObservedObject(wrappedValue: resolvedServices.pushWakeupService)
+        self.pushWakeupService = resolvedServices.pushWakeupService
         self.systemPTTChannelManager = resolvedServices.systemPTTChannelManager
         #else
         self.pushWakeupService = resolvedServices.pushWakeupService
         #endif
-        _cashuWallet = ObservedObject(wrappedValue: resolvedServices.cashuWalletStore)
-        _triBandRadio = ObservedObject(wrappedValue: resolvedServices.triBandRadioCoordinator)
+        self.cashuWallet = resolvedServices.cashuWalletStore
+        self.triBandRadio = resolvedServices.triBandRadioCoordinator
         self.crewRadarStore = resolvedServices.crewRadarStore
         self.locationStateManager = resolvedServices.locationStateManager
         self.networkActivationService = resolvedServices.networkActivationService
