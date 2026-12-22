@@ -133,7 +133,10 @@ struct MessageFormattingEngineTests {
             "WWW.EXAMPLE.COM",
             "Visit WwW.example.com/docs",
             "Https://example.com",
-            "HTTP://example.com"
+            "HTTP://example.com",
+            "see example.com",
+            "HTTP 404 on example.com",
+            "hTtP example.com"
         ]
         for content in urlInputs {
             let hints = MessageFormattingEngine.scanContentHints(in: content)
@@ -148,14 +151,18 @@ struct MessageFormattingEngineTests {
             "WWW",
             "Www ",
             "ww.",
-            "HTTP 404 on example.com",
-            "hTtP example.com"
+            "HTTP 404",
+            "It costs 3.50. Bye."
         ]
         for content in plainInputs {
             let hints = MessageFormattingEngine.scanContentHints(in: content)
             #expect(!hints.hasURLs, "Did not expect URL hint for \(content)")
             #expect(!hints.any)
         }
+    }
+
+    @Test func bareDomainOpensOverHTTPS() {
+        #expect(MessageFormattingEngine.linkURL(for: "example.com")?.absoluteString == "https://example.com")
     }
 
     // MARK: - String Extension Tests

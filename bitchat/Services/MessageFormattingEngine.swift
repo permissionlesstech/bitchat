@@ -79,6 +79,15 @@ enum MessageFormattingEngine {
         return Array(content.utf8).withUnsafeBufferPointer { scanContentHintsBuffer($0) }
     }
 
+    private static func isDigit(_ byte: UInt8) -> Bool {
+        (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte)
+    }
+
+    /// ASCII letter or digit, or any byte of a non-ASCII character.
+    private static func isDomainByte(_ byte: UInt8) -> Bool {
+        byte >= 0x80 || isDigit(byte) || (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(byte | 0x20)
+    }
+
     private static func scanContentHintsBuffer(_ utf8: UnsafeBufferPointer<UInt8>) -> ContentHints {
         var hints = ContentHints()
         let count = utf8.count
@@ -94,6 +103,13 @@ enum MessageFormattingEngine {
                 if !hints.hasURLs && i + 2 < count
                     && utf8[i + 1] == UInt8(ascii: "/")
                     && utf8[i + 2] == UInt8(ascii: "/") {
+                    hints.hasURLs = true
+                }
+            case UInt8(ascii: "."):
+                // `example.com`: the link detector decides whether it is a domain.
+                if !hints.hasURLs && i > 0 && i + 1 < count
+                    && isDomainByte(utf8[i - 1])
+                    && isDomainByte(utf8[i + 1]) && !isDigit(utf8[i + 1]) {
                     hints.hasURLs = true
                 }
             case UInt8(ascii: "w"), UInt8(ascii: "W"):

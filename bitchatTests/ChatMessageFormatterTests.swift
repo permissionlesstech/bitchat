@@ -266,7 +266,7 @@ struct ChatMessageFormatterTests {
         let plainHTTP = BitchatMessage(
             id: "fmt-www-plain",
             sender: "bob",
-            content: "HTTP 404 on example.com",
+            content: "HTTP 404, try again",
             timestamp: Date(),
             isRelay: false,
             senderPeerID: senderPeerID
