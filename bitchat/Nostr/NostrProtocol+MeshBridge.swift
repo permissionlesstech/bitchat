@@ -1,3 +1,4 @@
+import BitNostrCore
 import BitLogger
 import BitSecp256k1
 import CryptoKit
@@ -5,6 +6,9 @@ import CryptoKit
 import Darwin
 #endif
 import Foundation
+#if canImport(Tor)
+import Tor
+#endif
 
 extension NostrProtocol {
     // MARK: - Mesh bridge (rendezvous) events
@@ -233,7 +237,19 @@ extension NostrProtocol {
         return try event.sign(with: schnorrKey)
     }
 
-    static func validatedRemoteHTTPSURL(_ raw: String) -> URL? {
+    private static var defaultAllowOnionHosts: Bool {
+        #if canImport(Tor)
+        TorURLSession.shared.isUsingTorProxy
+        #else
+        false
+        #endif
+    }
+
+    static func validatedRemoteHTTPSURL(
+        _ raw: String,
+        allowOnion: Bool? = nil
+    ) -> URL? {
+        let onionAllowed = allowOnion ?? defaultAllowOnionHosts
         guard raw.count <= 1024,
               let url = URL(string: raw),
               url.scheme?.lowercased() == "https",
@@ -241,7 +257,7 @@ extension NostrProtocol {
               url.password == nil,
               let rawHost = url.host?.lowercased(),
               !rawHost.isEmpty,
-              !isDisallowedRemoteHost(rawHost) else {
+              !isDisallowedRemoteHost(rawHost, allowOnion: onionAllowed) else {
             return nil
         }
         return url
@@ -250,9 +266,14 @@ extension NostrProtocol {
     /// Rejects local, single-label, private, loopback, link-local, site-local,
     /// documentation, multicast, trailing-dot local, IPv6-zone-scoped, special
     /// IPv6 (IPv4-compatible/mapped/translated, NAT64, Teredo, 6to4, ORCHID,
-    /// benchmarking, discard), and non-canonical IPv4 literals (hex/octal/
+    /// benchmarking, discard), `.onion` hosts when Tor is disabled (RFC 7686),
+    /// bare `.onion` labels, and non-canonical IPv4 literals (hex/octal/
     /// integer/short forms accepted by Darwin `getaddrinfo`).
-    static func isDisallowedRemoteHost(_ rawHost: String) -> Bool {
+    static func isDisallowedRemoteHost(
+        _ rawHost: String,
+        allowOnion: Bool? = nil
+    ) -> Bool {
+        let onionAllowed = allowOnion ?? defaultAllowOnionHosts
         let trimmed = rawHost.lowercased()
         let unbracketed: String
         if trimmed.hasPrefix("["), trimmed.hasSuffix("]"), trimmed.count > 2 {
@@ -278,16 +299,26 @@ extension NostrProtocol {
         }
         guard !host.isEmpty,
               !host.hasSuffix("."),
+              !host.hasPrefix("."),
               host != "localhost",
               host != "local",
               host != "internal",
               host != "home.arpa",
+              host != "onion",
               !host.hasSuffix(".localhost"),
               !host.hasSuffix(".local"),
               !host.hasSuffix(".internal"),
               !host.hasSuffix(".home.arpa"),
               !isNonGlobalIPAddress(host) else {
             return true
+        }
+        if host.hasSuffix(".onion") {
+            let label = String(host.dropLast(".onion".count))
+            guard onionAllowed,
+                  !label.isEmpty,
+                  !label.hasSuffix(".") else {
+                return true
+            }
         }
         // Reject single-label / dotless hostnames (e.g. `intranet`, `metadata`,
         // `router`) while preserving valid global IPv6 literals.
