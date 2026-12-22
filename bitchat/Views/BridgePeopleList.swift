@@ -12,7 +12,7 @@ import SwiftUI
 /// same place, beyond radio range. Display-only in v1 — bridged identities
 /// are per-cell rendezvous keys with no DM route yet.
 struct BridgePeopleList: View {
-    @ObservedObject private var bridgeService = BridgeService.shared
+    private let bridgeService = BridgeService.shared
     @ThemedPalette private var palette
     var searchQuery: String = ""
 

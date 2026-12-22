@@ -19,17 +19,17 @@ import SwiftUI
 struct TriBandRadioSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @ThemedPalette private var palette
-    @ObservedObject private var coordinator: TriBandRadioCoordinator
-    @ObservedObject private var uwb: UWBRangingService
-    @ObservedObject private var wifiBulk: WiFiBulkTransferService
-    @ObservedObject private var lora: LoRaBridgeService
+    private let coordinator: TriBandRadioCoordinator
+    private let uwb: UWBRangingService
+    private let wifiBulk: WiFiBulkTransferService
+    private let lora: LoRaBridgeService
 
     @MainActor
     init(coordinator: TriBandRadioCoordinator) {
-        _coordinator = ObservedObject(wrappedValue: coordinator)
-        _uwb = ObservedObject(wrappedValue: coordinator.uwbService)
-        _wifiBulk = ObservedObject(wrappedValue: coordinator.wifiBulkService)
-        _lora = ObservedObject(wrappedValue: coordinator.loraBridgeService)
+        self.coordinator = coordinator
+        self.uwb = coordinator.uwbService
+        self.wifiBulk = coordinator.wifiBulkService
+        self.lora = coordinator.loraBridgeService
     }
 
     private var isStealthMode: Bool {

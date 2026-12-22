@@ -146,24 +146,9 @@ struct AppEnvironmentModels: Equatable {
     }
 }
 
-private struct AppEnvironmentModelsKey: EnvironmentKey {
-    static let defaultValue: AppEnvironmentModels? = nil
-}
-
-private struct ComposerDraftModelKey: EnvironmentKey {
-    static let defaultValue: ComposerDraftModel? = nil
-}
-
 extension EnvironmentValues {
-    var appEnvironmentModels: AppEnvironmentModels? {
-        get { self[AppEnvironmentModelsKey.self] }
-        set { self[AppEnvironmentModelsKey.self] = newValue }
-    }
-
-    var composerDraftModel: ComposerDraftModel? {
-        get { self[ComposerDraftModelKey.self] }
-        set { self[ComposerDraftModelKey.self] = newValue }
-    }
+    @Entry var appEnvironmentModels: AppEnvironmentModels?
+    @Entry var composerDraftModel: ComposerDraftModel?
 }
 
 extension Optional where Wrapped == AppEnvironmentModels {

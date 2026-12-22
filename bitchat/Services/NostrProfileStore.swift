@@ -74,8 +74,8 @@ struct NostrProfileStoreDependencies {
         // failing lookup retry in a loop.
         defaultRelayConnectedUpdates: {
             Publishers.Merge(
-                NostrRelayManager.shared.$isDMRelayConnected.removeDuplicates().dropFirst(),
-                NostrRelayManager.shared.$isFeedRelayConnected.removeDuplicates().dropFirst()
+                ObservationToken.publisher { NostrRelayManager.shared.isDMRelayConnected }.removeDuplicates().dropFirst(),
+                ObservationToken.publisher { NostrRelayManager.shared.isFeedRelayConnected }.removeDuplicates().dropFirst()
             )
             .eraseToAnyPublisher()
         }

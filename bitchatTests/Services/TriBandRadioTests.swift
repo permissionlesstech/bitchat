@@ -18,6 +18,7 @@ import BitFoundation
 import Combine
 import CryptoKit
 import Foundation
+import Observation
 import os
 import Testing
 @testable import bitchat
@@ -865,10 +866,10 @@ struct UWBRangingServiceTests {
         let groupID = Data(repeating: 0x33, count: 16)
         let memberFP = String(repeating: "c", count: 64)
         var publishedSnapshots: [[String: UWBRangingSample]] = []
-        let cancellable = store.$uwbSamplesByFingerprint.sink { snapshot in
+        let observation = ObservationToken.observe({ store.uwbSamplesByFingerprint }) { snapshot in
             publishedSnapshots.append(snapshot)
         }
-        defer { cancellable.cancel() }
+        defer { observation.cancel() }
 
         // Record UWB fix with ZERO GPS/check-in pins in the store.
         let sample = UWBRangingSample(
@@ -901,7 +902,9 @@ struct UWBRangingServiceTests {
         }
         cont?.resume()
 
-        #expect(await TestHelpers.waitUntil { store.uwbSamplesByFingerprint.isEmpty })
+        #expect(await TestHelpers.waitUntil {
+            store.uwbSamplesByFingerprint.isEmpty && publishedSnapshots.last?.isEmpty == true
+        })
         #expect(store.uwbSamplesByFingerprint.isEmpty)
         #expect(store.activeUWBSample(forFingerprint: memberFP) == nil)
         #expect(store.nextOverallExpiryDate() == nil)
@@ -2588,24 +2591,58 @@ struct LoRaBridgeServiceTests {
         bridge.setEnabled(true)
         bridge.connectToRadio(deviceID: "radio-1")
 
-        var bridgeEmissions = 0
-        var coordinatorEmissions = 0
-        let c1 = bridge.objectWillChange.sink { _ in bridgeEmissions += 1 }
-        let c2 = coordinator.objectWillChange.sink { _ in coordinatorEmissions += 1 }
-        defer {
-            c1.cancel()
-            c2.cancel()
+        @MainActor
+        final class SyncCounter {
+            private var cancelled = false
+            var count = 0
+
+            init(_ track: @escaping @MainActor () -> Void) {
+                arm(track)
+            }
+
+            func cancel() { cancelled = true }
+
+            private func arm(_ track: @escaping @MainActor () -> Void) {
+                guard !cancelled else { return }
+                withObservationTracking {
+                    track()
+                } onChange: { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, !self.cancelled else { return }
+                        self.count += 1
+                        self.arm(track)
+                    }
+                }
+            }
         }
 
-        // Reading view-facing computed properties must NEVER publish objectWillChange
+        let bridgeCounter = SyncCounter {
+            _ = bridge.isEnabled
+            _ = bridge.regionPreset
+            _ = bridge.connectionState
+            _ = bridge.discoveredDevices
+            _ = bridge.packetsBridgedOutbound
+            _ = bridge.packetsBridgedInbound
+            _ = bridge.pendingOutboundCount
+            _ = bridge.recentFramesInLastMinute
+        }
+        let coordinatorCounter = SyncCounter {
+            _ = coordinator.advertisedCapabilities
+        }
+        defer {
+            bridgeCounter.cancel()
+            coordinatorCounter.cancel()
+        }
+
+        // Reading view-facing computed properties must NEVER mutate observed state
         // (doing so inside SwiftUI `body` causes an infinite redraw freeze).
         #expect(bridge.airtimeUtilizationFraction == 0.0)
         #expect(TriBandRadioSheetView.activeBandsSummary(for: coordinator).contains("LoRa"))
-        #expect(bridgeEmissions == 0)
-        #expect(coordinatorEmissions == 0)
+        #expect(bridgeCounter.count == 0)
+        #expect(coordinatorCounter.count == 0)
 
         // Send a packet, then reset counters and verify repeated reads + clock expiry
-        // still do NOT publish during reads.
+        // still do NOT mutate observed state during reads.
         let msg = BitchatPacket(
             type: MessageType.message.rawValue,
             senderID: Data([1, 2, 3, 4, 5, 6, 7, 8]),
@@ -2616,19 +2653,19 @@ struct LoRaBridgeServiceTests {
             ttl: 5
         )
         #expect(bridge.enqueueForLoRaBridge(msg))
-        bridgeEmissions = 0
-        coordinatorEmissions = 0
+        bridgeCounter.count = 0
+        coordinatorCounter.count = 0
 
         #expect(bridge.airtimeUtilizationFraction > 0.0)
         currentNow = currentNow.addingTimeInterval(65.0)
         #expect(bridge.airtimeUtilizationFraction == 0.0)
-        #expect(bridgeEmissions == 0)
-        #expect(coordinatorEmissions == 0)
+        #expect(bridgeCounter.count == 0)
+        #expect(coordinatorCounter.count == 0)
 
-        // Explicit lifecycle refresh (e.g. `.onAppear`) updates the published count once.
+        // Explicit lifecycle refresh (e.g. `.onAppear`) updates the observed count once.
         bridge.refreshAirtimeWindow()
         #expect(bridge.recentFramesInLastMinute == 0)
-        #expect(bridgeEmissions == 1)
+        #expect(bridgeCounter.count == 1)
     }
 }
 

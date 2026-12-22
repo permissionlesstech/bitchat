@@ -1,6 +1,7 @@
 import BitLogger
 import Combine
 import Foundation
+import Observation
 import os
 import Tor
 
@@ -23,8 +24,9 @@ struct RelayPoolKey: Hashable, Sendable {
 }
 
 /// Manages WebSocket connections to Nostr relays
+@Observable
 @MainActor
-final class NostrRelayManager: ObservableObject {
+final class NostrRelayManager {
     static let shared = NostrRelayManager()
     // Track gift-wraps (kind 1059) we initiated so we can log OK acks at info.
     // Bounded FIFO so relays that never ack cannot grow this set unboundedly
@@ -73,8 +75,8 @@ final class NostrRelayManager: ObservableObject {
     /// The relays private messages target: the built-in set plus any added by
     /// hand. Four hardcoded hostnames are four names for a censor to block, so
     /// the added ones are what keeps this reachable without a new build.
-    var defaultRelays: [String] = []
-    var defaultRelaySet: Set<String> = []
+    @ObservationIgnored var defaultRelays: [String] = []
+    @ObservationIgnored var defaultRelaySet: Set<String> = []
 
     /// False while network activation is blocked; `sendEvent` then drops events.
     var isNetworkActivationAllowed: Bool { dependencies.activationAllowed() }
@@ -87,12 +89,12 @@ final class NostrRelayManager: ObservableObject {
         defaultRelaySet = Set(defaultRelays)
     }
 
-    // Kept non-@Published: no UI observes `$relays`, and mutating per-relay
-    // packet counters (`messagesReceived`/`messagesSent`) on every frame
-    // previously triggered `objectWillChange` storms on the main actor.
-    var relayStates: [Relay] = []
-    var relayIndexByKey: [RelayPoolKey: Int] = [:]
-    var knownNormalizedURLs = Set<String>()
+    // Kept `@ObservationIgnored`: no UI observes `relays`, and mutating per-relay
+    // packet counters (`messagesReceived`/`messagesSent`) on every frame must
+    // not churn observation tracking on the main actor.
+    @ObservationIgnored var relayStates: [Relay] = []
+    @ObservationIgnored var relayIndexByKey: [RelayPoolKey: Int] = [:]
+    @ObservationIgnored var knownNormalizedURLs = Set<String>()
     var relays: [Relay] {
         let receivedCounts = inboundRouter.receivedCountsSnapshot()
         guard !receivedCounts.isEmpty else { return relayStates }
@@ -127,48 +129,48 @@ final class NostrRelayManager: ObservableObject {
         inboundRouter.dropRelayReceivedCounts(for: Set(keys.map(\.pipelineKey)))
     }
 
-    @Published var isConnected = false
+    var isConnected = false
     /// Whether a relay that carries private messages in the `.nostrDM` pool is
     /// connected. DMs target the default (gift-wrap-capable) relay set on
     /// `.nostrDM`, so a connected geohash/courier/custom relay alone must not count.
-    @Published var isDMRelayConnected = false
+    var isDMRelayConnected = false
     /// Whether a default relay in the `.nostrFeed` pool is connected. These
     /// pools open on demand and close when idle, so a connected `.nostrDM`
     /// relay says nothing about them.
-    @Published var isFeedRelayConnected = false
+    var isFeedRelayConnected = false
 
-    let dependencies: NostrRelayManagerDependencies
-    var allowDefaultRelays: Bool = false
-    private let defaultRelayPolicySubject = PassthroughSubject<Bool, Never>()
+    @ObservationIgnored let dependencies: NostrRelayManagerDependencies
+    @ObservationIgnored var allowDefaultRelays: Bool = false
+    @ObservationIgnored private let defaultRelayPolicySubject = PassthroughSubject<Bool, Never>()
     var defaultRelayPolicyPublisher: AnyPublisher<Bool, Never> {
         defaultRelayPolicySubject.eraseToAnyPublisher()
     }
-    var hasMutualFavorites: Bool = false
-    var hasLocationPermission: Bool = false
-    var hasNostrGroups: Bool = false
-    var hasFollowedAuthors: Bool = false
-    var connections: [RelayPoolKey: NostrRelayConnectionProtocol] = [:]
+    @ObservationIgnored var hasMutualFavorites: Bool = false
+    @ObservationIgnored var hasLocationPermission: Bool = false
+    @ObservationIgnored var hasNostrGroups: Bool = false
+    @ObservationIgnored var hasFollowedAuthors: Bool = false
+    @ObservationIgnored var connections: [RelayPoolKey: NostrRelayConnectionProtocol] = [:]
     /// Per-context live connection count for dynamic `.nostrGeo` pools so
     /// `syncActiveGeohashContexts` runs in O(activeGeoContexts) instead of
     /// scanning all `connections.keys` on every socket open/close.
-    private var activeGeohashContextCounts: [TorURLSession.IsolationContext: Int] = [:]
-    var subscriptions: [RelayPoolKey: Set<String>] = [:] // pool key -> active subscription IDs
+    @ObservationIgnored private var activeGeohashContextCounts: [TorURLSession.IsolationContext: Int] = [:]
+    @ObservationIgnored var subscriptions: [RelayPoolKey: Set<String>] = [:] // pool key -> active subscription IDs
     struct PendingSubscription {
         let messageString: String // encoded REQ JSON
         let queuedAt: Date
         let sequence: UInt64
     }
-    var pendingSubscriptions: [RelayPoolKey: [String: PendingSubscription]] = [:] // pool key -> (subscription id -> pending REQ)
-    var pendingSubscriptionSequence: UInt64 = 0
-    var messageHandlers: [String: (NostrEvent) -> Void] = [:]
-    var inboundEventLogCount = 0
+    @ObservationIgnored var pendingSubscriptions: [RelayPoolKey: [String: PendingSubscription]] = [:] // pool key -> (subscription id -> pending REQ)
+    @ObservationIgnored var pendingSubscriptionSequence: UInt64 = 0
+    @ObservationIgnored var messageHandlers: [String: (NostrEvent) -> Void] = [:]
+    @ObservationIgnored var inboundEventLogCount = 0
     // Coalesce duplicate subscribe requests for the same id within a short window.
-    let subscribeCoalesceInterval: TimeInterval = 1.0
-    var subscribeCoalesce: [String: Date] = [:]
-    var pendingTorConnectionKeys = Set<RelayPoolKey>()
-    var awaitingTorForConnections = false
-    var torReadyWaitAttempts = 0
-    var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored let subscribeCoalesceInterval: TimeInterval = 1.0
+    @ObservationIgnored var subscribeCoalesce: [String: Date] = [:]
+    @ObservationIgnored var pendingTorConnectionKeys = Set<RelayPoolKey>()
+    @ObservationIgnored var awaitingTorForConnections = false
+    @ObservationIgnored var torReadyWaitAttempts = 0
+    @ObservationIgnored var cancellables = Set<AnyCancellable>()
 
     struct SubscriptionRequestState: Equatable {
         let messageString: String
@@ -176,22 +178,22 @@ final class NostrRelayManager: ObservableObject {
         let usesDefaultRelays: Bool
         let isolationContext: TorURLSession.IsolationContext
     }
-    var subscriptionRequestState: [String: SubscriptionRequestState] = [:]
+    @ObservationIgnored var subscriptionRequestState: [String: SubscriptionRequestState] = [:]
 
-    var eoseTrackers: [String: NostrRelayEOSETracker] = [:]
-    var eoseTrackerEpoch = 0
+    @ObservationIgnored var eoseTrackers: [String: NostrRelayEOSETracker] = [:]
+    @ObservationIgnored var eoseTrackerEpoch = 0
     struct ParkedEOSECallback {
         let epoch: Int
         let allowsEOSEGrace: Bool
         var callback: () -> Void
     }
-    var pendingEOSECallbacks: [String: ParkedEOSECallback] = [:]
+    @ObservationIgnored var pendingEOSECallbacks: [String: ParkedEOSECallback] = [:]
 
     // Bounded lookup from derived per-geohash Nostr pubkey hex -> canonical geohash
     // so outbound Geohash DMs & ACKs route on `.nostrGeo(geohash)` instead of `.nostrDM`.
     private static let derivedGeohashIdentityCap = 128
-    private var geohashByDerivedPubkeyHex: [String: String] = [:]
-    private var derivedPubkeyInsertionOrder: [String] = []
+    @ObservationIgnored private var geohashByDerivedPubkeyHex: [String: String] = [:]
+    @ObservationIgnored private var derivedPubkeyInsertionOrder: [String] = []
 
     func recordDerivedGeohashIdentity(pubkeyHex: String, geohash: String) {
         let normPub = pubkeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -220,7 +222,7 @@ final class NostrRelayManager: ObservableObject {
         var enqueuedAt: Date
         var retryCountByPool: [RelayPoolKey: Int] = [:]
     }
-    var messageQueue: [PendingSend] = []
+    @ObservationIgnored var messageQueue: [PendingSend] = []
 
     struct FireAndForgetWriteKey: Hashable {
         let eventID: String
@@ -246,7 +248,7 @@ final class NostrRelayManager: ObservableObject {
         let enqueuedAt: Date
         let retryCount: Int
     }
-    var inFlightFireAndForgetWrites: [FireAndForgetWriteKey: InFlightFireAndForgetWrite] = [:]
+    @ObservationIgnored var inFlightFireAndForgetWrites: [FireAndForgetWriteKey: InFlightFireAndForgetWrite] = [:]
 
     /// Non-queued sends whose callers require relay durability via NIP-01 `OK`.
     struct ConfirmedSendState {
@@ -260,19 +262,19 @@ final class NostrRelayManager: ObservableObject {
         var pendingWriteTokensByPool: [RelayPoolKey: Set<UUID>]
         var completion: ((Bool) -> Void)?
     }
-    var confirmedSends: [String: ConfirmedSendState] = [:]
-    var pendingSendDropCount = 0
-    let encoder = JSONEncoder()
+    @ObservationIgnored var confirmedSends: [String: ConfirmedSendState] = [:]
+    @ObservationIgnored var pendingSendDropCount = 0
+    @ObservationIgnored let encoder = JSONEncoder()
     var shouldUseTor: Bool { dependencies.userTorEnabled() }
 
     // Exponential backoff & failure classification policy
-    let backoffPolicy: NostrRelayBackoffPolicy = .default
+    @ObservationIgnored let backoffPolicy: NostrRelayBackoffPolicy = .default
     var maxReconnectAttempts: Int { backoffPolicy.maxReconnectAttempts }
 
     // Bump generation to invalidate scheduled reconnects when we reset/disconnect
-    var connectionGeneration: Int = 0
+    @ObservationIgnored var connectionGeneration: Int = 0
     /// Per-pool cancellation tokens for scheduled idle teardowns of non-standing relays.
-    var idleTeardownTokens: [RelayPoolKey: UUID] = [:]
+    @ObservationIgnored var idleTeardownTokens: [RelayPoolKey: UUID] = [:]
     enum KeepalivePhase {
         case sleeping
         case awaitingPong
@@ -287,34 +289,34 @@ final class NostrRelayManager: ObservableObject {
     }
 
     /// Per-pool keepalive sleep/pong-timeout state and cancellation tokens.
-    var keepalives: [RelayPoolKey: KeepaliveState] = [:]
+    @ObservationIgnored var keepalives: [RelayPoolKey: KeepaliveState] = [:]
     /// Controls background and send-timeout keepalive probing; disabled by default
     /// under XCTest so `dependencies.scheduleAfter` assertions stay isolated unless
     /// a test opts in.
-    var isKeepaliveEnabled: Bool = !TestEnvironment.isRunningTests
-    var keepaliveIntervalSeconds: TimeInterval = NostrRelayManager.defaultKeepalivePingIntervalSeconds
-    var keepalivePongTimeoutSeconds: TimeInterval = NostrRelayManager.defaultKeepalivePongTimeoutSeconds
+    @ObservationIgnored var isKeepaliveEnabled: Bool = !TestEnvironment.isRunningTests
+    @ObservationIgnored var keepaliveIntervalSeconds: TimeInterval = NostrRelayManager.defaultKeepalivePingIntervalSeconds
+    @ObservationIgnored var keepalivePongTimeoutSeconds: TimeInterval = NostrRelayManager.defaultKeepalivePongTimeoutSeconds
     /// Per-pool initial connect timeout tasks.
-    var connectTimeoutTasks: [RelayPoolKey: Task<Void, Never>] = [:]
+    @ObservationIgnored var connectTimeoutTasks: [RelayPoolKey: Task<Void, Never>] = [:]
     /// Initial handshake + ping deadline before treating a connect attempt as timed out.
-    var connectPingTimeoutSeconds: TimeInterval = NostrRelayManager.defaultConnectPingTimeoutSeconds
+    @ObservationIgnored var connectPingTimeoutSeconds: TimeInterval = NostrRelayManager.defaultConnectPingTimeoutSeconds
     /// Tracks standing `.nostrDM` pools that failed in the current Tor circuit
     /// wave so we rotate the `.nostrDM` circuit once all attempts in a wave fail.
-    var dmTorFailedPoolsInCurrentWave = Set<RelayPoolKey>()
+    @ObservationIgnored var dmTorFailedPoolsInCurrentWave = Set<RelayPoolKey>()
     /// Consecutive full `.nostrDM` relay failure waves over Tor while no DM
     /// relay is connected; reaching the threshold triggers an Arti restart to
     /// recover silently blackholed guard connections.
-    var dmTorFailedWaveCount: Int = 0
+    @ObservationIgnored var dmTorFailedWaveCount: Int = 0
     /// Rate-limits automatic Arti restarts triggered by consecutive all-DM-relay
     /// failures while Tor still reports ready.
-    var lastStalledTorRestartAt: Date? = nil
+    @ObservationIgnored var lastStalledTorRestartAt: Date? = nil
     /// Stalled-Tor restarts since a DM relay last connected. Each one doubles
     /// the wait before the next, so a relay-side block cannot keep Arti in a
     /// fixed restart loop.
-    var consecutiveStalledTorRestarts: Int = 0
+    @ObservationIgnored var consecutiveStalledTorRestarts: Int = 0
     /// Rate-limits immediate reconnect kicks triggered by outbound DM sends
     /// while no DM relay is connected or connecting.
-    var lastSendTriggeredRecoveryAt: Date? = nil
+    @ObservationIgnored var lastSendTriggeredRecoveryAt: Date? = nil
 
     enum RelaySecurityError: LocalizedError {
         case forgedSignatureFlood
@@ -335,11 +337,11 @@ final class NostrRelayManager: ObservableObject {
         var cooldownUntil: Date?
         var connectedAt: Date?
     }
-    var invalidSignatureStrikes: [RelayPoolKey: InvalidSignatureStrikeState] = [:]
+    @ObservationIgnored var invalidSignatureStrikes: [RelayPoolKey: InvalidSignatureStrikeState] = [:]
 
-    let inboundRouter = InboundFrameRouter()
-    private let activeGeoContextsLock = OSAllocatedUnfairLock(initialState: Set<TorURLSession.IsolationContext>())
-    private let markSessionContextIdleOnDeinit: (@Sendable (TorURLSession.IsolationContext) -> Void)?
+    @ObservationIgnored let inboundRouter = InboundFrameRouter()
+    @ObservationIgnored private let activeGeoContextsLock = OSAllocatedUnfairLock(initialState: Set<TorURLSession.IsolationContext>())
+    @ObservationIgnored private let markSessionContextIdleOnDeinit: (@Sendable (TorURLSession.IsolationContext) -> Void)?
 
     convenience init() {
         self.init(dependencies: .live())

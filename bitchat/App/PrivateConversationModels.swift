@@ -176,6 +176,7 @@ final class PrivateConversationModel {
     @ObservationIgnored private let nostrProfileStore: NostrProfileStore
     @ObservationIgnored private let prekeyBundleStore: PrekeyBundleStore
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private var observations = Set<ObservationToken>()
 
     init(
         chatViewModel: ChatViewModel,
@@ -719,12 +720,14 @@ final class PrivateConversationModel {
     private func bind() {
         observeSelectedPrivatePeer()
 
-        chatViewModel.$allPeers
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refreshSelectedConversation()
-            }
-            .store(in: &cancellables)
+        ObservationToken.observe { [weak self] in
+            guard let self else { return }
+            _ = self.chatViewModel.allPeers
+            _ = self.chatViewModel.allPeersRevision
+        } onChange: { [weak self] in
+            self?.refreshSelectedConversation()
+        }
+        .store(in: &observations)
 
         observePeerIdentityStore()
 
@@ -735,22 +738,24 @@ final class PrivateConversationModel {
             }
             .store(in: &cancellables)
 
-        chatViewModel.groupStore.$groups
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                guard let self else { return }
-                self.groupRevision &+= 1
-                self.refreshSelectedConversation()
-            }
-            .store(in: &cancellables)
+        ObservationToken.observe { [weak self] in
+            guard let self else { return }
+            _ = self.chatViewModel.groupStore.groups
+            _ = self.chatViewModel.groupStore.locallyParticipatedGroupIDs
+            _ = self.chatViewModel.groupStore.verifiedMemberBindingsByGroupID
+        } onChange: { [weak self] in
+            guard let self else { return }
+            self.groupRevision &+= 1
+            self.refreshSelectedConversation()
+        }
+        .store(in: &observations)
 
-        chatViewModel.nostrPeerRouteStore.$routes
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refreshSelectedConversation()
-            }
-            .store(in: &cancellables)
+        ObservationToken.observe { [weak self] in
+            _ = self?.chatViewModel.nostrPeerRouteStore.routes
+        } onChange: { [weak self] in
+            self?.refreshSelectedConversation()
+        }
+        .store(in: &observations)
 
         NotificationCenter.default.publisher(for: Notification.Name("peerStatusUpdated"))
             .receive(on: DispatchQueue.main)
@@ -759,28 +764,26 @@ final class PrivateConversationModel {
             }
             .store(in: &cancellables)
 
-        locationChannelsModel.selectedChannelPublisher
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refreshSelectedConversation()
-            }
-            .store(in: &cancellables)
+        ObservationToken.observe { [weak self] in
+            _ = self?.locationChannelsModel.selectedChannel
+        } onChange: { [weak self] in
+            self?.refreshSelectedConversation()
+        }
+        .store(in: &observations)
 
-        nostrRelayManager.$isDMRelayConnected
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refreshSelectedConversation()
-            }
-            .store(in: &cancellables)
+        ObservationToken.observe({ [weak self] in
+            self?.nostrRelayManager.isDMRelayConnected
+        }) { [weak self] _ in
+            self?.refreshSelectedConversation()
+        }
+        .store(in: &observations)
 
-        networkActivationService.$activationAllowed
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refreshSelectedConversation()
-            }
-            .store(in: &cancellables)
+        ObservationToken.observe({ [weak self] in
+            self?.networkActivationService.activationAllowed
+        }) { [weak self] _ in
+            self?.refreshSelectedConversation()
+        }
+        .store(in: &observations)
 
         notificationCenter.publisher(for: DeviceLinkingService.didChangeNotification, object: linkingService)
             .sink { [weak self] _ in
@@ -797,44 +800,42 @@ final class PrivateConversationModel {
             }
             .store(in: &cancellables)
 
-        Publishers.Merge3(
-            chatViewModel.encryptedHistoryStore.objectWillChange,
-            chatViewModel.groupStore.objectWillChange,
-            chatViewModel.nostrPeerRouteStore.objectWillChange
-        )
-        .receive(on: DispatchQueue.main)
-        .sink { [weak self] _ in
+        ObservationToken.observe { [weak self] in
+            guard let self else { return }
+            _ = self.chatViewModel.encryptedHistoryStore.timers
+            _ = self.chatViewModel.encryptedHistoryStore.isLoadUnavailable
+            _ = self.chatViewModel.encryptedHistoryStore.isLoadInFlight
+            _ = self.chatViewModel.encryptedHistoryStore.hasPendingTimerLoad
+            _ = self.chatViewModel.groupStore.groups
+            _ = self.chatViewModel.groupStore.locallyParticipatedGroupIDs
+            _ = self.chatViewModel.groupStore.verifiedMemberBindingsByGroupID
+            _ = self.chatViewModel.groupStore.hasCompleteRosterState
+            _ = self.chatViewModel.nostrPeerRouteStore.routes
+            _ = self.chatViewModel.nostrPeerRouteStore.hasCompleteRouteState
+        } onChange: { [weak self] in
             self?.settingsRevision &+= 1
         }
-        .store(in: &cancellables)
+        .store(in: &observations)
     }
 
     private func observePeerIdentityStore() {
-        withObservationTracking {
-            _ = peerIdentityStore.encryptionStatuses
-            _ = peerIdentityStore.verifiedFingerprintsRevision
+        ObservationToken.observe { [weak self] in
+            guard let self else { return }
+            _ = self.peerIdentityStore.encryptionStatuses
+            _ = self.peerIdentityStore.verifiedFingerprintsRevision
         } onChange: { [weak self] in
-            guard self != nil else { return }
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.observePeerIdentityStore()
-                    self.refreshSelectedConversation()
-                }
-            }
+            self?.refreshSelectedConversation()
         }
+        .store(in: &observations)
     }
 
     private func observeSelectedPrivatePeer() {
-        withObservationTracking {
-            _ = conversations.selectedPrivatePeerID
+        ObservationToken.observe { [weak self] in
+            _ = self?.conversations.selectedPrivatePeerID
         } onChange: { [weak self] in
-            Task { @MainActor in
-                guard let self else { return }
-                self.observeSelectedPrivatePeer()
-                self.refreshSelectedConversation()
-            }
+            self?.refreshSelectedConversation()
         }
+        .store(in: &observations)
     }
 
     private func refreshSelectedConversation() {
