@@ -175,7 +175,7 @@ SwiftPM suite and `just test-ios` runs the iPhone 17 simulator suite.
 
 - App localizations live in `bitchat/Localizable.xcstrings` (61 locales). Xcode generates `Localizations.zlib` in the built app's resources. SwiftPM compiles the main catalog directly. The tracked plural catalog is `bitchat/Resources/LocalizablePlurals.xcstrings` and system permission prompts live in `bitchat/Resources/InfoPlist.xcstrings`.
 - Share extension strings live in `bitchatShareExtension/Localization/Localizable.xcstrings` (61 locales), and Notification Service Extension strings live in `bitchatNotificationServiceExtension/Localization/Localizable.xcstrings` (61 locales).
-- Prefer keys that describe intent (`app_info.features.offline.title`) and reuse existing ones where possible. After editing `bitchat/Localizable.xcstrings`, regenerate the plural catalog with `python3 scripts/compress_localizations.py --input bitchat/Localizable.xcstrings --plurals-out bitchat/Resources/LocalizablePlurals.xcstrings` and verify 61-locale parity with `swift test --filter LocalizationCoverageTests`.
+- Prefer keys that describe intent (`app_info.settings.hide_previews.title`) and reuse existing ones where possible. After editing `bitchat/Localizable.xcstrings`, regenerate the plural catalog with `python3 scripts/compress_localizations.py --input bitchat/Localizable.xcstrings --plurals-out bitchat/Resources/LocalizablePlurals.xcstrings` and verify 61-locale parity with `swift test --filter LocalizationCoverageTests`.
 - Run `xcodebuild -project bitchat.xcodeproj -scheme "bitchat (macOS)" -configuration Debug CODE_SIGNING_ALLOWED=NO build` to compile-check any localization updates.
 
 ### Adding or changing a string
