@@ -88,6 +88,13 @@ struct IdentityCache: Codable {
     // deleted on block) can still clear both blocklists, even across restarts.
     var blockedNostrPubkeysByFingerprint: [String: String]? = nil
 
+    // Additional distinct lowercased Nostr pubkeys associated with a blocked
+    // fingerprint (for example, when a favorite's stored npub differs from a
+    // newer signed route npub). Stored separately from
+    // `blockedNostrPubkeysByFingerprint` so existing `[String: String]` caches
+    // decode cleanly while unblocking clears every linked key.
+    var additionalBlockedNostrPubkeysByFingerprint: [String: Set<String>]? = nil
+
     // Vouching (transitive verification). All three fields are Optional so
     // caches persisted before this feature decode cleanly — decodeIfPresent
     // is used below, and a missing key must not trip the "unreadable cache"
@@ -137,6 +144,7 @@ struct IdentityCache: Codable {
         verifiedFingerprints = try container.decodeIfPresent(Set<String>.self, forKey: .verifiedFingerprints) ?? []
         blockedNostrPubkeys = try container.decodeIfPresent(Set<String>.self, forKey: .blockedNostrPubkeys) ?? []
         blockedNostrPubkeysByFingerprint = try container.decodeIfPresent([String: String].self, forKey: .blockedNostrPubkeysByFingerprint)
+        additionalBlockedNostrPubkeysByFingerprint = try container.decodeIfPresent([String: Set<String>].self, forKey: .additionalBlockedNostrPubkeysByFingerprint)
         vouchesByVouchee = try container.decodeIfPresent([String: [VouchRecord]].self, forKey: .vouchesByVouchee)
         vouchBatchSentAt = try container.decodeIfPresent([String: Date].self, forKey: .vouchBatchSentAt)
         verifiedAt = try container.decodeIfPresent([String: Date].self, forKey: .verifiedAt)

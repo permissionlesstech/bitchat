@@ -8,6 +8,7 @@ struct BLEPublicMessagePolicyTests {
     func selfAuthoredNonSyncReplayIsRejected() {
         let localPeerID = PeerID(str: "1122334455667788")
         let packet = makePacket(sender: localPeerID, ttl: 3)
+        let nonRSRZeroTTL = makePacket(sender: localPeerID, ttl: 0)
 
         let decision = BLEPublicMessagePolicy.evaluate(
             packet: packet,
@@ -15,14 +16,22 @@ struct BLEPublicMessagePolicyTests {
             localPeerID: localPeerID,
             now: Date(timeIntervalSince1970: 1_000)
         )
+        let zeroTTLDecision = BLEPublicMessagePolicy.evaluate(
+            packet: nonRSRZeroTTL,
+            from: localPeerID,
+            localPeerID: localPeerID,
+            now: Date(timeIntervalSince1970: 1_000)
+        )
 
         #expect(decision == .reject(.selfEcho))
+        #expect(zeroTTLDecision == .reject(.selfEcho))
     }
 
     @Test
     func selfAuthoredSyncReplayIsAccepted() {
         let localPeerID = PeerID(str: "1122334455667788")
-        let packet = makePacket(sender: localPeerID, ttl: 0)
+        var packet = makePacket(sender: localPeerID, ttl: 0)
+        packet.isRSR = true
 
         let decision = BLEPublicMessagePolicy.evaluate(
             packet: packet,

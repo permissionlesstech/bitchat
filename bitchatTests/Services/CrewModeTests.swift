@@ -155,6 +155,22 @@ struct CrewModeTests {
         #expect(silentEnvelope.isSilentTelemetry)
     }
 
+    @Test func crewLocationBeaconClampsTTLToSafeBoundsOnInitAndWireDecode() throws {
+        // Too-short TTL clamps up to 60s; oversize TTL clamps down to 3600s.
+        let tooShort = CrewLocationBeacon(latitude: 37.7749, longitude: -122.4194, ttlSeconds: 5)
+        #expect(tooShort.ttlSeconds == CrewLocationBeacon.minTTLSeconds)
+
+        let tooLong = CrewLocationBeacon(latitude: 37.7749, longitude: -122.4194, ttlSeconds: UInt16.max)
+        #expect(tooLong.ttlSeconds == CrewLocationBeacon.maxTTLSeconds)
+
+        // Raw wire beacon claiming ttlSeconds = 65535 (18.2 hours) clamps to 3600s on decode.
+        var rawWire = tooLong.encode()
+        rawWire[13] = 0xFF
+        rawWire[14] = 0xFF
+        let decoded = try #require(CrewLocationBeacon.decode(rawWire))
+        #expect(decoded.ttlSeconds == CrewLocationBeacon.maxTTLSeconds)
+    }
+
     @Test func oversizedCrewCheckInDoesNotTrapAndIsRejected() throws {
         let alice = makeTestMember("Alice")
         let groupID = Data(repeating: 0xAB, count: 16)
@@ -185,6 +201,15 @@ struct CrewModeTests {
             content: content
         )
         let sig = try alice.signingKey.signature(for: msgSigContent)
+        let msgSigContentV2 = GroupCrypto.messageSigningContentV2(
+            groupID: groupID,
+            epoch: epoch,
+            messageID: messageID,
+            senderNickname: "Alice",
+            timestampMs: timestampMs,
+            content: content
+        )
+        let sigV2 = try alice.signingKey.signature(for: msgSigContentV2)
         func putTLV(_ type: UInt8, _ value: Data, into out: inout Data) {
             out.append(type)
             let len = UInt16(value.count)
@@ -200,6 +225,7 @@ struct CrewModeTests {
         putTLV(0x04, withUnsafeBytes(of: &tsBE) { Data($0) }, into: &inner)
         putTLV(0x05, Data(content.utf8), into: &inner)
         putTLV(0x06, sig, into: &inner)
+        putTLV(0x0D, sigV2, into: &inner)
         putTLV(0x0B, Data(count: 256), into: &inner)
         putTLV(0x0C, Data(repeating: 0xAA, count: 64), into: &inner)
 
@@ -295,6 +321,125 @@ struct CrewModeTests {
         #expect(store.nextExpiryDate(for: groupID) == nil)
     }
 
+    @Test @MainActor func crewRadarStoreSyncsCoordinateCaptureAcrossSharingLifecycle() {
+        var captureStates: [Bool] = []
+        let store = CrewRadarStore(onCoordinateCaptureChanged: { enabled in
+            captureStates.append(enabled)
+        })
+        let groupA = Data(repeating: 0xA1, count: 16)
+        let groupB = Data(repeating: 0xB2, count: 16)
+        let nonSharingGroup = Data(repeating: 0xC3, count: 16)
+
+        store.setLocationSharing(true, for: groupA)
+        #expect(captureStates == [true])
+
+        store.setLocationSharing(true, for: groupB)
+        #expect(captureStates.last == true)
+
+        // Disabling one group keeps capture active while another group remains sharing.
+        store.setLocationSharing(false, for: groupA)
+        #expect(store.sharingGroupIDs == [groupB])
+        #expect(captureStates.last == true)
+
+        // Removing an unrelated non-sharing group leaves sharing and capture untouched.
+        let countBeforeUnrelatedRemove = captureStates.count
+        store.removeGroup(nonSharingGroup)
+        #expect(captureStates.count == countBeforeUnrelatedRemove)
+        #expect(store.sharingGroupIDs == [groupB])
+
+        // Removing the last sharing group disables capture.
+        store.removeGroup(groupB)
+        #expect(store.sharingGroupIDs.isEmpty)
+        #expect(captureStates.last == false)
+
+        // Wiping clears sharing and disables capture.
+        store.setLocationSharing(true, for: groupA)
+        #expect(captureStates.last == true)
+        store.wipe()
+        #expect(store.sharingGroupIDs.isEmpty)
+        #expect(captureStates.last == false)
+    }
+
+    @Test @MainActor func crewRadarPinBroadcastOutcomeHandlesAllPermissionStatesAndStealth() {
+        // Denied and restricted never stall waiting for a GPS fix.
+        #expect(
+            CrewRadarSheetView.resolvePinBroadcast(
+                isStealthMode: false,
+                permissionState: .denied,
+                hasFreshBeacon: false
+            ) == .permissionDenied
+        )
+        #expect(
+            CrewRadarSheetView.resolvePinBroadcast(
+                isStealthMode: false,
+                permissionState: .denied,
+                hasFreshBeacon: true
+            ) == .permissionDenied
+        )
+        #expect(
+            CrewRadarSheetView.resolvePinBroadcast(
+                isStealthMode: false,
+                permissionState: .restricted,
+                hasFreshBeacon: false
+            ) == .permissionDenied
+        )
+
+        // Undetermined waits for the system prompt and first fix.
+        #expect(
+            CrewRadarSheetView.resolvePinBroadcast(
+                isStealthMode: false,
+                permissionState: .notDetermined,
+                hasFreshBeacon: false
+            ) == .waitForFix
+        )
+        #expect(
+            CrewRadarSheetView.resolvePinBroadcast(
+                isStealthMode: false,
+                permissionState: .notDetermined,
+                hasFreshBeacon: true
+            ) == .waitForFix
+        )
+
+        // Authorized sends immediately only when a fresh beacon exists; otherwise waits.
+        #expect(
+            CrewRadarSheetView.resolvePinBroadcast(
+                isStealthMode: false,
+                permissionState: .authorized,
+                hasFreshBeacon: true
+            ) == .sendImmediately
+        )
+        #expect(
+            CrewRadarSheetView.resolvePinBroadcast(
+                isStealthMode: false,
+                permissionState: .authorized,
+                hasFreshBeacon: false
+            ) == .waitForFix
+        )
+
+        // Stealth Mode always disables pin broadcasts regardless of permission state.
+        for state: LocationStateManager.PermissionState in [.notDetermined, .denied, .restricted, .authorized] {
+            #expect(
+                CrewRadarSheetView.resolvePinBroadcast(
+                    isStealthMode: true,
+                    permissionState: state,
+                    hasFreshBeacon: true
+                ) == .disabledInStealth
+            )
+        }
+    }
+
+    @Test @MainActor func crewRadarDeniedLocationNoticeMatchesPermissionAndStealth() {
+        #expect(CrewRadarSheetView.showsLocationPermissionDeniedNotice(isStealthMode: false, permissionState: .denied))
+        #expect(CrewRadarSheetView.showsLocationPermissionDeniedNotice(isStealthMode: false, permissionState: .restricted))
+        #expect(!CrewRadarSheetView.showsLocationPermissionDeniedNotice(isStealthMode: false, permissionState: .notDetermined))
+        #expect(!CrewRadarSheetView.showsLocationPermissionDeniedNotice(isStealthMode: false, permissionState: .authorized))
+
+        // Stealth Mode suppresses the location-settings prompt because sharing is hard-disabled.
+        for state: LocationStateManager.PermissionState in [.notDetermined, .denied, .restricted, .authorized] {
+            #expect(!CrewRadarSheetView.showsLocationPermissionDeniedNotice(isStealthMode: true, permissionState: state))
+        }
+    }
+
     @Test func crewInviteUniversalURLRoundTripAndTamperRejection() throws {
         let founder = makeTestMember("Alice")
         let nostrID = try NostrIdentity.generate()
@@ -315,9 +460,28 @@ struct CrewModeTests {
         ))
 
         let universal = try #require(invite.universalURL)
-        #expect(universal.absoluteString.hasPrefix("https://bitchat.free/crew?"))
+        let universalComponents = try #require(URLComponents(url: universal, resolvingAgainstBaseURL: false))
+        let encodedFragment = try #require(universalComponents.percentEncodedFragment)
+        #expect(universal.scheme == "https")
+        #expect(universal.host == "bitchat.free")
+        #expect(universal.path == "/crew")
+        #expect(universal.absoluteString.hasPrefix("https://bitchat.free/crew#"))
+        #expect(universal.query == nil)
+        #expect(universalComponents.percentEncodedQuery == nil)
+        #expect(universal.fragment != nil)
+        #expect(!universal.absoluteString.contains("?"))
+        #expect(encodedFragment.contains("g=\(Base64URLCoding.encode(invite.groupID))"))
+        #expect(encodedFragment.contains("k=\(Base64URLCoding.encode(invite.inviterNoisePublicKey))"))
+        #expect(encodedFragment.contains("s=\(Base64URLCoding.encode(invite.inviterSigningPublicKey))"))
+        #expect(encodedFragment.contains("p=\(invite.inviterNostrNpub)"))
+        #expect(encodedFragment.contains("t=\(Base64URLCoding.encode(invite.inviteToken))"))
+        #expect(encodedFragment.contains("b=\(Base64URLCoding.encode(invite.bindingSignature))"))
         #expect(CrewInvite.parse(url: universal) == invite)
         #expect(CrewInvite.parse(from: "Join our crew: \(universal.absoluteString)!") == invite)
+
+        let legacyQuery = try #require(invite.universalURL(useFragment: false))
+        #expect(legacyQuery.absoluteString.hasPrefix("https://bitchat.free/crew?"))
+        #expect(CrewInvite.parse(url: legacyQuery) == invite)
 
         let custom = try #require(invite.customSchemeURL)
         #expect(custom.absoluteString.hasPrefix("bitchat://crew?"))
@@ -347,20 +511,30 @@ struct CrewModeTests {
             inviterNostrIdentity: nostrID
         ))
 
-        let fragmentUniversal = try #require(invite.universalURL(useFragment: true))
+        let fragmentUniversal = try #require(invite.universalURL)
         let components = try #require(URLComponents(url: fragmentUniversal, resolvingAgainstBaseURL: false))
         let encodedFragment = try #require(components.percentEncodedFragment)
         let encodedToken = Base64URLCoding.encode(invite.inviteToken)
 
-        // Fragment helper keeps invite token and group metadata strictly in `#` and round-trips.
+        // Default universalURL keeps keys, invite token, and group metadata strictly in `#` and round-trips.
+        #expect(fragmentUniversal.query == nil)
+        #expect(fragmentUniversal.fragment != nil)
         #expect(components.query == nil)
         #expect(components.percentEncodedQuery == nil)
+        #expect(encodedFragment.contains("g=\(Base64URLCoding.encode(invite.groupID))"))
+        #expect(encodedFragment.contains("k=\(Base64URLCoding.encode(invite.inviterNoisePublicKey))"))
+        #expect(encodedFragment.contains("p=\(invite.inviterNostrNpub)"))
         #expect(encodedFragment.contains("t=\(encodedToken)"))
         #expect(!fragmentUniversal.absoluteString.contains("?"))
         #expect(CrewInvite.parse(url: fragmentUniversal) == invite)
         #expect(CrewInvite.parse(from: "Join our crew: \(fragmentUniversal.absoluteString)!") == invite)
 
-        // Both fragment and Phase-1 `?` query formats parse across apex, www, and stray #anchor.
+        // Both fragment (`#`) and legacy `?` query formats parse across apex, www, and stray #anchor.
+        let legacyQueryUniversal = try #require(invite.universalURL(useFragment: false))
+        #expect(legacyQueryUniversal.query != nil)
+        #expect(legacyQueryUniversal.fragment == nil)
+        #expect(CrewInvite.parse(url: legacyQueryUniversal) == invite)
+
         let fragmentWWWURL = try #require(URL(string: "https://www.bitchat.free/crew#\(encodedFragment)"))
         let queryURL = try #require(URL(string: "https://bitchat.free/crew?\(encodedFragment)"))
         let queryWWWURL = try #require(URL(string: "https://www.bitchat.free/crew?\(encodedFragment)"))

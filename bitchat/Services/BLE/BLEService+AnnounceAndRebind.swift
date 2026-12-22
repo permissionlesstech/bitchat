@@ -336,7 +336,7 @@ extension BLEService {
                       let state = self.linkStateStore.state(forPeripheralID: uuid) else { return }
                 self.radio.recordRedundantLinkRetirement(peripheralID: uuid)
                 self.discardPeripheralLinkPhysical(uuid)
-                self.centralManager?.cancelPeripheralConnection(state.peripheral)
+                self.cancelPeripheralConnectionIfPoweredOn(state.peripheral, expected: true)
             }
         }
     }
@@ -496,20 +496,26 @@ extension BLEService {
                 self?.messageDeduplicator.markProcessed(id)
             },
             deliverAnnounceUIEvents: { [weak self] peerID, notifyPeerConnected, scheduleInitialSync in
-                // Single main-actor hop so event order is guaranteed:
-                // .peerConnected → initial sync scheduling → .peerListUpdated.
-                self?.notifyUI { [weak self] in
-                    guard let self = self else { return }
-                    if notifyPeerConnected {
-                        self.deliverTransportEvent(.peerConnected(peerID))
+                guard let self else { return }
+                if notifyPeerConnected || scheduleInitialSync {
+                    // Single main-actor hop so event order is guaranteed:
+                    // .peerConnected → initial sync scheduling → .peerListUpdated.
+                    self.notifyUI { [weak self] in
+                        guard let self = self else { return }
+                        if notifyPeerConnected {
+                            self.deliverTransportEvent(.peerConnected(peerID))
+                        }
+                        if scheduleInitialSync {
+                            self.gossipSyncManager?.scheduleInitialSyncToPeer(peerID, delaySeconds: 1.0)
+                        }
+                        let currentPeerIDs = self.peerRegistry.peerIDs
+                        self.requestPeerDataPublish()
+                        self.deliverTransportEvent(.peerListUpdated(currentPeerIDs))
                     }
-                    if scheduleInitialSync {
-                        self.gossipSyncManager?.scheduleInitialSyncToPeer(peerID, delaySeconds: 1.0)
-                    }
-                    // Get current peer list (after addition)
-                    let currentPeerIDs = self.peerRegistry.peerIDs
-                    self.requestPeerDataPublish()
-                    self.deliverTransportEvent(.peerListUpdated(currentPeerIDs))
+                } else {
+                    // Coalesce multi-hop/attribute updates on the 100ms publish window
+                    // instead of fanning out an O(P²) MainActor sweep per announce.
+                    self.requestPeerDataPublish(includePeerListEvent: true)
                 }
             },
             trackPacketSeen: { [weak self] packet in

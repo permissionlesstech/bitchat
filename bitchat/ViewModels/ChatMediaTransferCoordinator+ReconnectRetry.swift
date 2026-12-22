@@ -94,7 +94,7 @@ extension ChatMediaTransferCoordinator {
                     )
             )
         }
-        guard !candidates.isEmpty else { return }
+        guard !candidates.isEmpty, let context else { return }
 
         let resolutionID = UUID()
         peersResolvingReconnectRetry[normalizedPeerID] = (
@@ -104,9 +104,9 @@ extension ChatMediaTransferCoordinator {
         )
         context.resolvePrivateMediaSendPolicy(
             to: normalizedPeerID
-        ) { [weak self, weak context = self.context] policy in
+        ) { [weak self] policy in
             guard let self,
-                  context != nil,
+                  let context = self.context,
                   let pending =
                     self.peersResolvingReconnectRetry[normalizedPeerID],
                   pending.id == resolutionID else {
@@ -116,7 +116,7 @@ extension ChatMediaTransferCoordinator {
                 forKey: normalizedPeerID
             )
             guard policy == .encrypted,
-                  let provenGeneration = self.context
+                  let provenGeneration = context
                     .authenticatedPrivateMediaReceiptSessionGeneration(
                         to: normalizedPeerID
                     ) else {
@@ -143,7 +143,8 @@ extension ChatMediaTransferCoordinator {
         activeTransferID: String
     ) {
         let normalizedPeerID = peerID.toShort()
-        guard let receiptSessionGeneration = context
+        guard let context,
+              let receiptSessionGeneration = context
                 .authenticatedPrivateMediaReceiptSessionGeneration(
                     to: normalizedPeerID
                 ),
@@ -302,7 +303,7 @@ extension ChatMediaTransferCoordinator {
         if messageIDToTransferId[messageID] == staleTransferID {
             clearTransferMapping(for: messageID)
         }
-        context.cancelTransfer(staleTransferID)
+        context?.cancelTransfer(staleTransferID)
         return startReconnectRetry(messageID: messageID)
     }
 
@@ -315,7 +316,8 @@ extension ChatMediaTransferCoordinator {
                 < reconnectRetryLimits.maxRetriesPerMessage else {
             return false
         }
-        guard context.privateMediaSendPolicy(to: record.peerID)
+        guard let context,
+              context.privateMediaSendPolicy(to: record.peerID)
                 == .encrypted,
               let receiptSessionGeneration = context
                 .authenticatedPrivateMediaReceiptSessionGeneration(
@@ -437,7 +439,7 @@ extension ChatMediaTransferCoordinator {
         // Release ownership before cancellation so its late callback cannot
         // remove a remotely confirmed row.
         clearTransferMapping(for: messageID)
-        context.cancelTransfer(transferID)
+        context?.cancelTransfer(transferID)
     }
 
     func pruneExpiredReconnectRetries() {
@@ -540,7 +542,7 @@ extension ChatMediaTransferCoordinator {
         guard reconnectRetryRecords.removeValue(forKey: messageID) != nil else {
             return
         }
-        context.updateMessageDeliveryStatus(
+        context?.updateMessageDeliveryStatus(
             messageID,
             status: .failed(reason: reason)
         )
@@ -572,13 +574,13 @@ extension ChatMediaTransferCoordinator {
                 TimeInterval(UInt64.max) / 1_000_000_000
             ) * 1_000_000_000
         )
-        reconnectRetryExpiryTasks[messageID] = Task { @MainActor [weak self, weak context = self.context] in
+        reconnectRetryExpiryTasks[messageID] = Task { @MainActor [weak self] in
             if nanoseconds > 0 {
                 try? await Task.sleep(nanoseconds: nanoseconds)
             }
             guard !Task.isCancelled,
                   let self,
-                  context != nil,
+                  self.context != nil,
                   let current =
                     self.reconnectRetryRecords[messageID],
                   current.activeTransferID == nil,
@@ -601,19 +603,17 @@ extension ChatMediaTransferCoordinator {
         }
     }
 
+    nonisolated static func makeApplicationFilesDirectory(
+        in baseDirectory: URL? = nil,
+        fileManager: FileManager = .default
+    ) throws -> URL {
+        try BLEIncomingFileStore.createMediaDirectoryTree(
+            in: baseDirectory,
+            fileManager: fileManager
+        )
+    }
+
     func applicationFilesDirectory() throws -> URL {
-        let base = try FileManager.default.url(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: true
-        )
-        let filesDirectory = base.appendingPathComponent("files", isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: filesDirectory,
-            withIntermediateDirectories: true,
-            attributes: BLEIncomingFileStore.mediaProtectionAttributes
-        )
-        return filesDirectory
+        try Self.makeApplicationFilesDirectory()
     }
 }
