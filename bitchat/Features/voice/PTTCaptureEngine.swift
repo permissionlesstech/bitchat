@@ -50,8 +50,8 @@ final class PTTCaptureGeneration: @unchecked Sendable {
 ///   handles delivery to receivers that missed the live stream.
 /// `@unchecked Sendable`: every mutable property is confined to one executor —
 /// the capture `queue` (resampler/encoder/file/counters) or the main actor
-/// (`engine`, `engineStarted`, `sessionToken`, `configChangeObserver`) — so
-/// weak references may cross the `@Sendable` tap/notification closures, which
+/// (`engine`, `engineStarted`, `sessionToken`) — or guarded by a lock (the
+/// callbacks and `configChangeObserver`), so weak references may cross the `@Sendable` tap/notification closures, which
 /// immediately hop back to the owning executor.
 final class PTTCaptureEngine: @unchecked Sendable {
     /// Hard cap matching `VoiceRecorder.maxRecordingDuration`: past it the
@@ -81,11 +81,21 @@ final class PTTCaptureEngine: @unchecked Sendable {
     @MainActor private var engineStarted = false
     private let configObserverLock = NSLock()
     private var configChangeObserver: NSObjectProtocol?
+    /// The main actor sets the callbacks while the capture queue reads them.
+    private let callbackLock = NSLock()
+    private var framesCallback: (([Data]) -> Void)?
+    private var audioLevelCallback: (@Sendable (Float) -> Void)?
     /// Called on the capture queue with each batch of encoded AAC frames.
-    var onFrames: (([Data]) -> Void)?
+    var onFrames: (([Data]) -> Void)? {
+        get { callbackLock.withLock { framesCallback } }
+        set { callbackLock.withLock { framesCallback = newValue } }
+    }
     /// Called on the capture queue with normalized input loudness in `0...1`
     /// for live voice-level rings in the walkie-talkie UI.
-    var onAudioLevel: (@Sendable (Float) -> Void)?
+    var onAudioLevel: (@Sendable (Float) -> Void)? {
+        get { callbackLock.withLock { audioLevelCallback } }
+        set { callbackLock.withLock { audioLevelCallback = newValue } }
+    }
     private var lastLevelEmit = Date.distantPast
 
     enum CaptureError: Error {
@@ -98,14 +108,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
     }
 
     deinit {
-        let observer = configObserverLock.withLock { () -> NSObjectProtocol? in
-            let current = configChangeObserver
-            configChangeObserver = nil
-            return current
-        }
-        if let observer {
-            NotificationCenter.default.removeObserver(observer)
-        }
+        removeConfigChangeObserver()
     }
 
     /// Async because acquiring the session hops its blocking IPC off the main
@@ -189,10 +192,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
             try engine.start()
         } catch {
             SecureLogger.error("PTT: capture engine failed to start (input: \(Int(inputFormat.sampleRate)) Hz, \(inputFormat.channelCount) ch): \(error)", category: .voice)
-            if let observer = configChangeObserver {
-                NotificationCenter.default.removeObserver(observer)
-                configChangeObserver = nil
-            }
+            removeConfigChangeObserver()
             engine.inputNode.removeTap(onBus: 0)
             queue.sync { self.teardown(deleteFile: true) }
             throw error
@@ -263,18 +263,21 @@ final class PTTCaptureEngine: @unchecked Sendable {
     /// errors — a canceled-before-start hold must not touch the engine.
     @MainActor
     private func stopEngineIfStarted() {
-        let observer = configObserverLock.withLock { () -> NSObjectProtocol? in
-            let current = configChangeObserver
-            configChangeObserver = nil
-            return current
-        }
-        if let observer {
-            NotificationCenter.default.removeObserver(observer)
-        }
+        removeConfigChangeObserver()
         guard engineStarted else { return }
         engineStarted = false
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
+    }
+
+    private func removeConfigChangeObserver() {
+        let observer = configObserverLock.withLock { () -> NSObjectProtocol? in
+            defer { configChangeObserver = nil }
+            return configChangeObserver
+        }
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     @MainActor
