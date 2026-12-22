@@ -10,30 +10,38 @@ import BitLogger
 import BitFoundation
 import Foundation
 import Combine
+import Observation
 import SwiftUI
 
 /// Single source of truth for peer state, combining mesh connectivity and favorites
+@Observable
 @MainActor
-final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
+final class UnifiedPeerService: TransportPeerEventsDelegate {
     
-    // MARK: - Published Properties
+    // MARK: - Observable Properties
     
-    @Published private(set) var peers: [BitchatPeer] = []
-    @Published private(set) var connectedPeerIDs: Set<PeerID> = []
-    @Published private(set) var favorites: [BitchatPeer] = []
+    private(set) var peers: [BitchatPeer] = [] {
+        didSet { peersRevision &+= 1 }
+    }
+    /// Monotonic counter bumped on every `peers` rebuild so observers still
+    /// refresh when peer metadata (nickname, connectivity, favorite, petname)
+    /// changes while `BitchatPeer.==` (peerID-only) compares equal.
+    private(set) var peersRevision: UInt64 = 0
+    private(set) var connectedPeerIDs: Set<PeerID> = []
+    private(set) var favorites: [BitchatPeer] = []
     
     // MARK: - Private Properties
     
-    private var peerIndex: [PeerID: BitchatPeer] = [:]
-    private var fingerprintCache: [PeerID: String] = [:]
-    private var noiseKeyFingerprintCache: [Data: String] = [:]
-    private let meshService: Transport
-    private let identityManager: SecureIdentityStateManagerProtocol
-    weak var messageRouter: MessageRouter?
-    private let favoritesService: FavoritesPersistenceService
-    private weak var nostrPeerRouteStore: NostrPeerRouteStore?
-    private var routeCancellable: AnyCancellable?
-    private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private var peerIndex: [PeerID: BitchatPeer] = [:]
+    @ObservationIgnored private var fingerprintCache: [PeerID: String] = [:]
+    @ObservationIgnored private var noiseKeyFingerprintCache: [Data: String] = [:]
+    @ObservationIgnored private let meshService: Transport
+    @ObservationIgnored private let identityManager: SecureIdentityStateManagerProtocol
+    @ObservationIgnored weak var messageRouter: MessageRouter?
+    @ObservationIgnored private let favoritesService: FavoritesPersistenceService
+    @ObservationIgnored private weak var nostrPeerRouteStore: NostrPeerRouteStore?
+    @ObservationIgnored private var routeObservation: ObservationToken?
+    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
     
     // MARK: - Initialization
     
@@ -84,13 +92,13 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
     }
 
     func configureNostrPeerRouteStore(_ store: NostrPeerRouteStore) {
-        routeCancellable?.cancel()
+        routeObservation?.cancel()
         nostrPeerRouteStore = store
-        routeCancellable = store.$routes
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.updatePeers()
-            }
+        routeObservation = ObservationToken.observe { [weak store] in
+            _ = store?.routes
+        } onChange: { [weak self] in
+            self?.updatePeers()
+        }
         updatePeers()
     }
 
@@ -758,11 +766,6 @@ final class UnifiedPeerService: ObservableObject, TransportPeerEventsDelegate {
         
         // Force update of peers to reflect the change
         updatePeers()
-        
-        // Force UI update by notifying SwiftUI directly
-        DispatchQueue.main.async { [weak self] in
-            self?.objectWillChange.send()
-        }
         return true
     }
     

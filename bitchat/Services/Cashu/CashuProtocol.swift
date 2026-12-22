@@ -91,7 +91,7 @@ struct CashuBlindSignature: Codable, Equatable, Sendable {
 struct CashuBlindedDraft: Sendable {
     let message: CashuBlindedMessage
     let secret: String
-    let blindingFactor: Data // 32-byte scalar r
+    var blindingFactor: Data // 32-byte scalar r
 }
 
 enum CashuProtocolError: Error, Equatable, LocalizedError {
@@ -117,6 +117,30 @@ enum CashuProtocolError: Error, Equatable, LocalizedError {
 enum CashuProtocol {
     static let hashToCurveDomain = Data("Secp256k1_HashToCurve_Cashu_".utf8)
     static let maxProofsPerToken = 256
+
+    /// Wipes sensitive byte buffers in place with `memset_s` before releasing them.
+    static func zeroize(_ data: inout Data) {
+        if !data.isEmpty {
+            data.withUnsafeMutableBytes { raw in
+                if let base = raw.baseAddress, raw.count > 0 {
+                    _ = memset_s(base, raw.count, 0, raw.count)
+                }
+            }
+        }
+        data = Data()
+    }
+
+    /// Wipes sensitive byte arrays in place with `memset_s` before emptying them.
+    static func zeroize(_ bytes: inout [UInt8]) {
+        if !bytes.isEmpty {
+            bytes.withUnsafeMutableBytes { raw in
+                if let base = raw.baseAddress, raw.count > 0 {
+                    _ = memset_s(base, raw.count, 0, raw.count)
+                }
+            }
+        }
+        bytes.removeAll(keepingCapacity: false)
+    }
 
     /// Canonicalizes a Cashu mint base URL by trimming surrounding whitespace,
     /// lowercasing scheme and host, stripping default HTTP/HTTPS ports, and
@@ -163,13 +187,16 @@ enum CashuProtocol {
     /// `0x02 || SHA256(msg_hash || counter_le)` as a compressed secp256k1 point.
     static func hashToCurve(_ message: Data) throws -> Data {
         var domainInput = Data(capacity: hashToCurveDomain.count + message.count)
+        defer { zeroize(&domainInput) }
         domainInput.append(hashToCurveDomain)
         domainInput.append(message)
-        let msgHash = Data(SHA256.hash(data: domainInput))
+        var msgHash = Data(SHA256.hash(data: domainInput))
+        defer { zeroize(&msgHash) }
 
         var candidate = Data(count: 33)
         candidate[0] = 0x02
         var preimage = Data(capacity: 36)
+        defer { zeroize(&preimage) }
         preimage.append(msgHash)
         preimage.append(contentsOf: [0, 0, 0, 0])
 
@@ -191,7 +218,9 @@ enum CashuProtocol {
 
     /// Computes `Y = hash_to_curve(UTF8(secret))` (also used by NUT-07 `/v1/checkstate`).
     static func secretPointY(for secret: String) throws -> Data {
-        try hashToCurve(Data(secret.utf8))
+        var secretData = Data(secret.utf8)
+        defer { zeroize(&secretData) }
+        return try hashToCurve(secretData)
     }
 
     /// Step 1 (Alice): generates a fresh random secret (or uses supplied one) and
@@ -209,31 +238,44 @@ enum CashuProtocol {
             secret = providedSecret
         } else {
             var secretBytes = [UInt8](repeating: 0, count: 32)
+            defer { zeroize(&secretBytes) }
             guard SecRandomCopyBytes(kSecRandomDefault, secretBytes.count, &secretBytes) == errSecSuccess else {
                 throw CashuProtocolError.randomGenerationFailed
             }
-            secret = Data(secretBytes).hexEncodedString()
+            var secretData = Data(secretBytes)
+            defer { zeroize(&secretData) }
+            secret = secretData.hexEncodedString()
         }
 
-        let r: Data
+        var r: Data
+        let ownsR: Bool
         if let providedR {
             guard BitSecp256k1.isValidPrivateKey(providedR) else {
                 throw CashuProtocolError.cryptographicFailure
             }
             r = providedR
+            ownsR = false
         } else {
             r = try generateValidScalar()
+            ownsR = true
         }
 
-        let yPoint = try secretPointY(for: secret)
-        let rG = try BitSecp256k1.publicKeyFromPrivateKey(r)
-        let bPrime = try BitSecp256k1.publicKeyCombine([yPoint, rG])
-        let msg = CashuBlindedMessage(
-            amount: amount,
-            id: keysetID,
-            B_: bPrime.hexEncodedString()
-        )
-        return CashuBlindedDraft(message: msg, secret: secret, blindingFactor: r)
+        do {
+            let yPoint = try secretPointY(for: secret)
+            let rG = try BitSecp256k1.publicKeyFromPrivateKey(r)
+            let bPrime = try BitSecp256k1.publicKeyCombine([yPoint, rG])
+            let msg = CashuBlindedMessage(
+                amount: amount,
+                id: keysetID,
+                B_: bPrime.hexEncodedString()
+            )
+            return CashuBlindedDraft(message: msg, secret: secret, blindingFactor: r)
+        } catch {
+            if ownsR {
+                zeroize(&r)
+            }
+            throw error
+        }
     }
 
     /// Step 2 (Mint / test helper): signs a blinded message `B_` with mint secret `k`: `C_ = k * B_`.
@@ -280,10 +322,18 @@ enum CashuProtocol {
 
         // Per NUT-12 Alice-to-Carol verification with blinding factor `r`:
         // Reconstruct B_ = Y + r*G and C_ = C + r*K, then verify the mint's DLEQ on (B_, C_, K).
+        // Fail closed when `dleq.r` is present (`!= nil`) yet malformed or not a valid scalar,
+        // rather than silently falling back to the `r == nil` path.
         let point1: Data
         let point2: Data
-        if let rHex = dleq.r, let rData = Data(hexString: rHex), rData.count == 32 {
-            guard let rG = try? BitSecp256k1.publicKeyFromPrivateKey(rData),
+        if let rHex = dleq.r {
+            guard var rData = Data(hexString: rHex) else {
+                return false
+            }
+            defer { zeroize(&rData) }
+            guard rData.count == 32,
+                  BitSecp256k1.isValidPrivateKey(rData),
+                  let rG = try? BitSecp256k1.publicKeyFromPrivateKey(rData),
                   let bPrime = try? BitSecp256k1.publicKeyCombine([yPoint, rG]),
                   let rK = try? BitSecp256k1.publicKeyTweakMul(K, scalar: rData),
                   let cPrime = try? BitSecp256k1.publicKeyCombine([cData, rK]) else {
@@ -331,7 +381,20 @@ enum CashuProtocol {
         blindingFactor r: Data? = nil
     ) throws -> CashuDLEQ {
         let K = try BitSecp256k1.publicKeyFromPrivateKey(k)
-        let p = try providedP ?? generateValidScalar()
+        var p: Data
+        let ownsP: Bool
+        if let providedP {
+            p = providedP
+            ownsP = false
+        } else {
+            p = try generateValidScalar()
+            ownsP = true
+        }
+        defer {
+            if ownsP {
+                zeroize(&p)
+            }
+        }
         let r1 = try BitSecp256k1.publicKeyFromPrivateKey(p)
         let r2 = try BitSecp256k1.publicKeyTweakMul(B_, scalar: p)
 
@@ -344,8 +407,10 @@ enum CashuProtocol {
             + kUncompressed.hexEncodedString()
             + cPrimeUncompressed.hexEncodedString()
         let e = Data(SHA256.hash(data: Data(hashInput.utf8)))
-        let ek = try BitSecp256k1.privateKeyTweakMul(k, tweak: e)
-        let s = try BitSecp256k1.privateKeyTweakAdd(p, tweak: ek)
+        var ek = try BitSecp256k1.privateKeyTweakMul(k, tweak: e)
+        defer { zeroize(&ek) }
+        var s = try BitSecp256k1.privateKeyTweakAdd(p, tweak: ek)
+        defer { zeroize(&s) }
         return CashuDLEQ(
             e: e.hexEncodedString(),
             s: s.hexEncodedString(),
@@ -380,9 +445,10 @@ enum CashuProtocol {
             throw CashuProtocolError.invalidToken
         }
         let body = String(bare.dropFirst(6))
-        guard let data = CashuTokenDecoder.decodeBase64URL(body) else {
+        guard var data = CashuTokenDecoder.decodeBase64URL(body) else {
             throw CashuProtocolError.invalidToken
         }
+        defer { zeroize(&data) }
         if bare.hasPrefix("cashuA") {
             return try decodeV3JSON(data)
         } else if bare.hasPrefix("cashuB") {
@@ -408,6 +474,7 @@ enum CashuProtocol {
 
         let nonEmptyMemo = token.memo.flatMap { $0.isEmpty ? nil : $0 }
         var cbor = CBORWriter()
+        defer { zeroize(&cbor.data) }
         let pairCount = 3 + (nonEmptyMemo != nil ? 1 : 0)
         cbor.writeMapHeader(count: pairCount)
 
@@ -445,7 +512,7 @@ enum CashuProtocol {
                 }
                 // Pre-decode optional DLEQ hex bytes BEFORE emitting the proof/DLEQ CBOR
                 // map headers so declared pair counts always match emitted key-value pairs.
-                let encodedDLEQ: (e: Data, s: Data, r: Data?)? = proof.dleq.flatMap { dleq in
+                var encodedDLEQ: (e: Data, s: Data, r: Data?)? = proof.dleq.flatMap { dleq in
                     guard let eBytes = Data(hexString: dleq.e), !eBytes.isEmpty,
                           let sBytes = Data(hexString: dleq.s), !sBytes.isEmpty else {
                         return nil
@@ -455,6 +522,12 @@ enum CashuProtocol {
                         return decoded
                     }
                     return (eBytes, sBytes, rBytes)
+                }
+                defer {
+                    if var rBytes = encodedDLEQ?.r {
+                        encodedDLEQ?.r = nil
+                        zeroize(&rBytes)
+                    }
                 }
                 cbor.writeMapHeader(count: encodedDLEQ != nil ? 4 : 3)
                 cbor.writeText("a")
@@ -505,7 +578,8 @@ enum CashuProtocol {
                             "e": eBytes.hexEncodedString(),
                             "s": sBytes.hexEncodedString()
                         ]
-                        if let r = dleq.r, let rBytes = Data(hexString: r), !rBytes.isEmpty {
+                        if let r = dleq.r, var rBytes = Data(hexString: r), !rBytes.isEmpty {
+                            defer { zeroize(&rBytes) }
                             dleqDict["r"] = rBytes.hexEncodedString()
                         }
                         dict["dleq"] = dleqDict
@@ -518,7 +592,8 @@ enum CashuProtocol {
         if let memo = token.memo, !memo.isEmpty {
             root["memo"] = memo
         }
-        let jsonData = try JSONSerialization.data(withJSONObject: root, options: [.withoutEscapingSlashes])
+        var jsonData = try JSONSerialization.data(withJSONObject: root, options: [.withoutEscapingSlashes])
+        defer { zeroize(&jsonData) }
         return "cashuA" + Base64URLCoding.encode(jsonData)
     }
 
@@ -696,14 +771,16 @@ enum CashuProtocol {
 
     private static func generateValidScalar() throws -> Data {
         var bytes = [UInt8](repeating: 0, count: 32)
+        defer { zeroize(&bytes) }
         for _ in 0..<16 {
             guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
                 throw CashuProtocolError.randomGenerationFailed
             }
-            let data = Data(bytes)
+            var data = Data(bytes)
             if BitSecp256k1.isValidPrivateKey(data) {
                 return data
             }
+            zeroize(&data)
         }
         throw CashuProtocolError.cryptographicFailure
     }

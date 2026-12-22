@@ -210,4 +210,14 @@ struct NostrRelayPolicyTests {
             )
         )
     }
+
+    @Test func diagnosticDescriptionClarifiesTorSOCKS5BadURL() {
+        let badURL = NSError(domain: NSURLErrorDomain, code: NSURLErrorBadURL)
+        let torMessage = NostrRelayManager.diagnosticDescription(for: badURL, viaTor: true)
+        #expect(torMessage.contains("SOCKS5"))
+        #expect(torMessage.contains("-1000"))
+
+        let directMessage = NostrRelayManager.diagnosticDescription(for: badURL, viaTor: false)
+        #expect(directMessage == badURL.localizedDescription)
+    }
 }
