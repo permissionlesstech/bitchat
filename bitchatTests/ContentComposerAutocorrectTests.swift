@@ -136,7 +136,6 @@ struct ContentComposerAutocorrectTests {
 
     @Test @MainActor
     func commandReplacementMovesCaretAndSendingClearsIt() {
-        guard #available(iOS 18.0, macOS 15.0, *) else { return }
         let draft = ComposerDraftModel()
         draft.replaceText("/ni")
 

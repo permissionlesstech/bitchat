@@ -1,6 +1,6 @@
-# App Store Review Notes — bitchat 2.2.3
+# App Store Review Notes — bitchat 2.2.4
 
-This document provides Apple App Review with concise technical context for capabilities, permissions, privacy controls, and decentralized features in **bitchat 2.2.3**.
+This document provides Apple App Review with concise technical context for capabilities, permissions, privacy controls, and decentralized features in **bitchat 2.2.4**.
 
 ---
 
@@ -27,7 +27,7 @@ bitchat is a decentralized peer-to-peer mesh and Nostr client with no central co
 - **`push-to-talk`:** Powers iOS `PTChannelManager` Lock-Screen Push-to-Talk voice channels (`com.apple.developer.push-to-talk`).
 - **`audio`:** Used solely for active Push-to-Talk voice transmission/playback and active voice-note playback while the screen locks or the app transitions to background. Audio sessions are deactivated promptly when playback or Push-to-Talk ends; bitchat does not play silent background audio to stay alive.
 - **`fetch` (`chat.bitchat.refresh`):** Periodic background refresh for pending encrypted message deliveries and maintenance.
-- **`remote-notification`:** Delivers opt-in zero-knowledge APNs wake-ups (Everyday Mode only, off by default) decrypted locally inside `bitchatNotificationServiceExtension`.
+- **`remote-notification`:** Delivers opt-in content-blind APNs wake-ups (Everyday Mode only, off by default) decrypted locally inside `bitchatNotificationServiceExtension`.
 
 ---
 
@@ -66,4 +66,4 @@ bitchat is a decentralized peer-to-peer mesh and Nostr client with no central co
 
 - Bundled `PrivacyInfo.xcprivacy` manifests are included in all three executable targets (`bitchat`, `bitchatShareExtension`, `bitchatNotificationServiceExtension`).
 - No analytics, advertising, or tracking SDKs exist in the app (`NSPrivacyTracking = false`).
-- The main app manifest declares `NSPrivacyCollectedDataTypeDeviceID` (APNs token) and `NSPrivacyCollectedDataTypeUserID` (Nostr public key) under *App Functionality*, *Data Not Linked to You*, reflecting the strictly opt-in zero-knowledge push gateway (`https://bitchat-push.fly.dev`).
+- The main app manifest declares `NSPrivacyCollectedDataTypeDeviceID` (APNs token) and `NSPrivacyCollectedDataTypeUserID` (Nostr public key) under *App Functionality*, *Data Not Linked to You*, reflecting the strictly opt-in content-blind push gateway (`https://bitchat-push.fly.dev`).

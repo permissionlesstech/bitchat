@@ -1,4 +1,4 @@
-// swift-tools-version: 5.9
+// swift-tools-version: 6.0
 
 import PackageDescription
 
@@ -75,12 +75,13 @@ packageTargets.insert(
 let package = Package(
     name: "bitchat-push-gateway",
     platforms: [
-        .macOS(.v14)
+        .macOS(.v15)
     ],
     products: [
         .library(name: "PushGatewayCore", targets: ["PushGatewayCore"]),
         .executable(name: "bitchat-push-gateway", targets: ["bitchat-push-gateway"])
     ],
     dependencies: packageDependencies,
-    targets: packageTargets
+    targets: packageTargets,
+    swiftLanguageModes: [.v5]
 )

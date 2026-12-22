@@ -1131,7 +1131,6 @@ struct LocalizationCoverageTests {
             "groups.transport.mesh",
             "groups.transport.nostr",
             "location_channels.custom_geohash_placeholder",
-            "location_channels.mesh_label",
             "notices.source.mesh",
             "place_feed.badge.pow",
             "place_feed.badge.tor",
