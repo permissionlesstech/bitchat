@@ -1,6 +1,7 @@
 import BitFoundation
 import BitLogger
 import Foundation
+import Security
 
 /// Owns outgoing roster changes and their acknowledgments. A retry applies to
 /// one recipient, key, epoch, route and relay connection. Message delivery has
@@ -74,16 +75,54 @@ final class GroupKeyDelivery {
     func distributeRotation(for group: BitchatGroup, key: Data, change: Change) -> Bool {
         guard let context, let payload = signedStatePayload(for: group, key: key) else { return false }
         let myFingerprint = context.myNoiseFingerprint()
-        var invitedFingerprint: String?
+        var invitedMember: (member: GroupMember, meshPeerID: PeerID?)?
         if case let .invite(invitee, meshPeerID) = change {
-            invitedFingerprint = invitee.fingerprint
-            deliverState(payload, group: group, to: invitee, meshPeerID: meshPeerID, kind: .invite)
+            invitedMember = (invitee, meshPeerID)
         }
-        for member in group.members where member.fingerprint != myFingerprint && member.fingerprint != invitedFingerprint {
-            deliverState(
-                payload, group: group, to: member,
-                meshPeerID: context.connectedPeerID(forFingerprint: member.fingerprint), kind: .keyUpdate
-            )
+        // Pre-record all pending key deliveries in a single batch persist instead of
+        // one GroupStore seal/write per member.
+        var batchEntries: [(memberFingerprint: String, kind: GroupStore.PendingKeyDelivery.Kind, epoch: UInt32)] = []
+        batchEntries.reserveCapacity(group.members.count)
+        if let invited = invitedMember {
+            batchEntries.append((invited.member.fingerprint, .invite, group.epoch))
+        }
+        for member in group.members where member.fingerprint != myFingerprint && member.fingerprint != invitedMember?.member.fingerprint {
+            batchEntries.append((member.fingerprint, .keyUpdate, group.epoch))
+        }
+        context.groupStore.recordPendingKeyDeliveries(groupID: group.groupID, entries: batchEntries)
+
+        var confirmedMeshFingerprints: [String] = []
+        if let invited = invitedMember {
+            if deliverState(
+                payload,
+                group: group,
+                to: invited.member,
+                meshPeerID: invited.meshPeerID,
+                kind: .invite,
+                alreadyRecordedPending: true,
+                deferPendingClear: true
+            ) {
+                confirmedMeshFingerprints.append(invited.member.fingerprint)
+            }
+        }
+        for member in group.members where member.fingerprint != myFingerprint && member.fingerprint != invitedMember?.member.fingerprint {
+            if deliverState(
+                payload,
+                group: group,
+                to: member,
+                meshPeerID: context.connectedPeerID(forFingerprint: member.fingerprint),
+                kind: .keyUpdate,
+                alreadyRecordedPending: true,
+                deferPendingClear: true
+            ) {
+                confirmedMeshFingerprints.append(member.fingerprint)
+            }
+        }
+        if !confirmedMeshFingerprints.isEmpty {
+            for fp in confirmedMeshFingerprints {
+                keyRetries.removeValue(forKey: GroupRecipient(groupID: group.groupID, fingerprint: fp))
+            }
+            context.groupStore.clearPendingKeyDeliveries(groupID: group.groupID, memberFingerprints: confirmedMeshFingerprints)
         }
         if case .remove(let removed) = change {
             notifyRemovedMember(removed, rotated: group)
@@ -227,24 +266,33 @@ private extension GroupKeyDelivery {
         return true
     }
 
+    @discardableResult
     func deliverState(
         _ payload: Data,
         group: BitchatGroup,
         to member: GroupMember,
         meshPeerID: PeerID?,
-        kind: GroupStore.PendingKeyDelivery.Kind
-    ) {
-        guard let context else { return }
+        kind: GroupStore.PendingKeyDelivery.Kind,
+        alreadyRecordedPending: Bool = false,
+        deferPendingClear: Bool = false
+    ) -> Bool {
+        guard let context else { return false }
         let store = context.groupStore
-        store.recordPendingKeyDelivery(groupID: group.groupID, memberFingerprint: member.fingerprint, kind: kind, epoch: group.epoch)
-        guard let pending = store.pendingKeyDelivery(groupID: group.groupID, memberFingerprint: member.fingerprint) else { return }
+        if !alreadyRecordedPending {
+            store.recordPendingKeyDelivery(groupID: group.groupID, memberFingerprint: member.fingerprint, kind: kind, epoch: group.epoch)
+        }
+        guard let pending = store.pendingKeyDelivery(groupID: group.groupID, memberFingerprint: member.fingerprint) else { return false }
+        var deliveredOverAuthenticatedMesh = false
         if let meshPeerID {
             switch pending.kind {
             case .invite: context.sendGroupInvitePayload(payload, to: meshPeerID)
             case .keyUpdate: context.sendGroupKeyUpdatePayload(payload, to: meshPeerID)
             }
             if isAuthenticatedMeshSessionReady(for: meshPeerID, expectedFingerprint: member.fingerprint) {
-                clearPendingKeyDelivery(groupID: group.groupID, fingerprint: member.fingerprint)
+                deliveredOverAuthenticatedMesh = true
+                if !deferPendingClear {
+                    clearPendingKeyDelivery(groupID: group.groupID, fingerprint: member.fingerprint)
+                }
             }
         }
         if context.isNostrDMRelayConnected(), let key = store.key(forGroupID: group.groupID),
@@ -255,6 +303,7 @@ private extension GroupKeyDelivery {
                 publishState(payload, to: member, recipient: recipient, version: version)
             }
         }
+        return deliveredOverAuthenticatedMesh
     }
 
     func stateDestination(for member: GroupMember) -> String? {
@@ -326,7 +375,12 @@ private extension GroupKeyDelivery {
 
     func notifyRemovedMember(_ removed: GroupMember, rotated: BitchatGroup) {
         guard let context else { return }
-        let throwawayKey = Data(count: BitchatGroup.keyLength)
+        var throwawayKey = Data(count: BitchatGroup.keyLength)
+        let randomStatus = throwawayKey.withUnsafeMutableBytes { buf -> OSStatus in
+            guard let base = buf.baseAddress else { return errSecParam }
+            return SecRandomCopyBytes(kSecRandomDefault, BitchatGroup.keyLength, base)
+        }
+        guard randomStatus == errSecSuccess else { return }
         guard let payload = signedStatePayload(for: rotated, key: throwawayKey) else { return }
         if let peerID = context.connectedPeerID(forFingerprint: removed.fingerprint) {
             context.sendGroupKeyUpdatePayload(payload, to: peerID)
