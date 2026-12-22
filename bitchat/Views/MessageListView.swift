@@ -49,7 +49,6 @@ private struct TimelineSignature: Equatable {
 /// traffic never invalidates the public message list.
 struct PublicMessageListView: View {
     @Environment(PublicChatModel.self) private var publicChatModel
-    @Environment(LocationChannelsModel.self) private var locationChannelsModel
 
     @Binding var isAtBottom: Bool
     @Binding var windowCountPublic: Int
@@ -66,7 +65,7 @@ struct PublicMessageListView: View {
             messages: publicChatModel.messages,
             timelineRevision: publicChatModel.timelineRevision,
             contextKey: publicChatModel.activeChannel.contextKey,
-            selectedPublicChannel: locationChannelsModel.selectedChannel,
+            selectedPublicChannel: publicChatModel.activeChannel,
             topContentInset: topContentInset,
             bottomContentInset: bottomContentInset,
             highlightedMessageID: highlightedMessageID,
