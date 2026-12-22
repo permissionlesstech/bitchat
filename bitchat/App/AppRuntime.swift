@@ -492,6 +492,7 @@ final class AppRuntime {
         hasDeferredBackgroundGeoWork = false
         dependencies.prefetchGeoRelays()
         chatViewModel.ensureCurrentGeohashSubscribed()
+        chatViewModel.geoChannelCoordinator?.refreshSampling()
     }
 
     /// Executes a privacy-preserving silent push wake-up fetch: briefly wakes
@@ -929,6 +930,7 @@ private extension AppRuntime {
                 // whose subscribe() was dropped while offline or before default
                 // relays were permitted.
                 self.chatViewModel.ensureCurrentGeohashSubscribed()
+                self.chatViewModel.geoChannelCoordinator?.refreshSampling()
             }
             .store(in: &cancellables)
 
