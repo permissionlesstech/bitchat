@@ -11,10 +11,11 @@ final class GroupMessageInbox {
         let adminFingerprint: String
     }
 
-    private static let keySyncRequestCooldownSeconds: TimeInterval = 10
+    static let keySyncRequestCooldownSeconds: TimeInterval = 10
 
     private weak var context: (any ChatGroupContext)?
     private let now: () -> Date
+    private let crewRadarStore: CrewRadarStore
     private let onRouteLearned: @MainActor () -> Void
     private var buffer = GroupMessageBuffer()
     private var lastKeySyncRequestAt: [SyncTarget: Date] = [:]
@@ -23,10 +24,12 @@ final class GroupMessageInbox {
     init(
         context: (any ChatGroupContext)?,
         now: @escaping () -> Date,
+        crewRadarStore: CrewRadarStore = .shared,
         onRouteLearned: @escaping @MainActor () -> Void
     ) {
         self.context = context
         self.now = now
+        self.crewRadarStore = crewRadarStore
         self.onRouteLearned = onRouteLearned
     }
 
@@ -162,7 +165,7 @@ final class GroupMessageInbox {
         if plaintext.crewLocation != nil || plaintext.crewCheckIn != nil {
             let senderName = member.nickname.isEmpty ? plaintext.senderNickname : member.nickname
             let msgDate = min(Date(timeIntervalSince1970: TimeInterval(plaintext.timestampMs) / 1000), currentTime)
-            CrewRadarStore.shared.recordTelemetry(
+            crewRadarStore.recordTelemetry(
                 groupID: group.groupID,
                 memberFingerprint: member.fingerprint,
                 nickname: senderName,

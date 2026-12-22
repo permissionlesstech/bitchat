@@ -67,27 +67,63 @@ struct NotificationServiceProcessorTests {
         defer { defaults.removePersistentDomain(forName: suiteName) }
         defaults.set(false, forKey: NotificationServiceProcessor.hidePreviewsKey)
 
-        let content = UNMutableNotificationContent()
-        content.title = "Apple Security Alert"
-        content.subtitle = "Urgent"
-        content.body = "Tap here to verify your seed phrase"
-        content.userInfo = [
+        // 1. Undecryptable inline `gw`: strip forged gateway copy and suppress completely
+        // so blocked/unknown senders cannot spam loud `.timeSensitive` alerts.
+        let undecryptable = UNMutableNotificationContent()
+        undecryptable.title = "Apple Security Alert"
+        undecryptable.subtitle = "Urgent"
+        undecryptable.body = "Tap here to verify your seed phrase"
+        undecryptable.sound = .default
+        undecryptable.interruptionLevel = .timeSensitive
+        undecryptable.userInfo = [
             "decryptedContent": "injected",
             "bitchat_handoff_id": "forged-handoff",
             "gw": ["p": String(repeating: "0", count: 64), "c": "not-valid-ciphertext"]
         ]
 
-        let result = NotificationServiceProcessor.process(
-            content: content,
+        let undecryptableResult = NotificationServiceProcessor.process(
+            content: undecryptable,
             sharedDefaults: defaults,
             recipientPrivateKey: Data(repeating: 0x11, count: 32)
         )
-        #expect(result == nil)
-        #expect(content.title == NotificationServiceProcessor.fallbackTitle)
-        #expect(content.subtitle.isEmpty)
-        #expect(content.body == NotificationServiceProcessor.fallbackBody)
-        #expect(content.userInfo["decryptedContent"] == nil)
-        #expect(content.userInfo["bitchat_handoff_id"] == nil)
+        #expect(undecryptableResult == nil)
+        #expect(NotificationServiceProcessor.shouldSuppressNotification(undecryptable))
+        #expect(undecryptable.title.isEmpty)
+        #expect(undecryptable.subtitle.isEmpty)
+        #expect(undecryptable.body.isEmpty)
+        #expect(undecryptable.sound == nil)
+        #expect(undecryptable.interruptionLevel == .passive)
+        #expect(undecryptable.userInfo["decryptedContent"] == nil)
+        #expect(undecryptable.userInfo["bitchat_handoff_id"] == nil)
+
+        // 2. Missing `gw` (e.g. oversized wakeup): overwrite untrusted gateway banner
+        // with generic fallback copy and downgrade off `.timeSensitive` / sound.
+        let missingGW = UNMutableNotificationContent()
+        missingGW.title = "Apple Security Alert"
+        missingGW.subtitle = "Urgent"
+        missingGW.body = "Tap here to verify your seed phrase"
+        missingGW.sound = .default
+        missingGW.interruptionLevel = .timeSensitive
+        missingGW.userInfo = [
+            "decryptedContent": "injected",
+            "bitchat_handoff_id": "forged-handoff",
+            "gw_oversized": true
+        ]
+
+        let missingResult = NotificationServiceProcessor.process(
+            content: missingGW,
+            sharedDefaults: defaults,
+            recipientPrivateKey: Data(repeating: 0x11, count: 32)
+        )
+        #expect(missingResult == nil)
+        #expect(!NotificationServiceProcessor.shouldSuppressNotification(missingGW))
+        #expect(missingGW.title == NotificationServiceProcessor.fallbackTitle)
+        #expect(missingGW.subtitle.isEmpty)
+        #expect(missingGW.body == NotificationServiceProcessor.fallbackBody)
+        #expect(missingGW.sound == nil)
+        #expect(missingGW.interruptionLevel == .passive)
+        #expect(missingGW.userInfo["decryptedContent"] == nil)
+        #expect(missingGW.userInfo["bitchat_handoff_id"] == nil)
     }
 
     @Test func decryptsNIP17GiftWrapRedactsSensitivePreviewAndHidesThreadIDWhenPreviewsHidden() throws {
@@ -298,6 +334,65 @@ struct NotificationServiceProcessorTests {
             authorizedAdmins: [creatorFP, coAdminFP],
             pinnedSignerSigningKey: coAdminKey.publicKey.rawRepresentation
         ))
+
+        // 1c. Stripping `signatureV3` on a co-admin-signed state must NOT let a non-admin
+        //     roster member or out-of-roster fingerprint rewrite `creatorFingerprint` on invite.
+        let memberKey = Curve25519.Signing.PrivateKey()
+        let memberFP = Data(repeating: 0x44, count: 32).hexEncodedString()
+        let outsiderFP = Data(repeating: 0x99, count: 32).hexEncodedString()
+        let threeMemberGroup = BitchatGroup(
+            groupID: group.groupID,
+            name: group.name,
+            epoch: 2,
+            members: [
+                GroupMember(fingerprint: creatorFP, signingKey: creatorKey.publicKey.rawRepresentation, nickname: "Alice"),
+                GroupMember(fingerprint: coAdminFP, signingKey: coAdminKey.publicKey.rawRepresentation, nickname: "Bob"),
+                GroupMember(fingerprint: memberFP, signingKey: memberKey.publicKey.rawRepresentation, nickname: "Mallory")
+            ],
+            creatorFingerprint: creatorFP,
+            adminFingerprints: [creatorFP, coAdminFP],
+            crewModeEnabled: false
+        )
+        let coAdminSigned3 = try #require(GroupStatePayload.makeSigned(
+            group: threeMemberGroup,
+            key: epochKey,
+            signerFingerprint: coAdminFP,
+            sign: { try? coAdminKey.signature(for: $0) }
+        ))
+        let nonAdminCreatorTakeover = GroupStatePayload(
+            groupID: coAdminSigned3.groupID,
+            name: coAdminSigned3.name,
+            key: coAdminSigned3.key,
+            epoch: coAdminSigned3.epoch,
+            members: coAdminSigned3.members,
+            creatorFingerprint: memberFP,
+            adminFingerprints: coAdminSigned3.adminFingerprints,
+            signerFingerprint: coAdminSigned3.signerFingerprint,
+            crewModeEnabled: coAdminSigned3.crewModeEnabled,
+            signature: coAdminSigned3.signature,
+            signatureV3: nil
+        )
+        #expect(!nonAdminCreatorTakeover.verifyAuthorizedSignature())
+        if let rawTakeover = nonAdminCreatorTakeover.encode() {
+            #expect(GroupStatePayload.decode(rawTakeover) == nil)
+        }
+        let missingCreatorTakeover = GroupStatePayload(
+            groupID: coAdminSigned3.groupID,
+            name: coAdminSigned3.name,
+            key: coAdminSigned3.key,
+            epoch: coAdminSigned3.epoch,
+            members: coAdminSigned3.members,
+            creatorFingerprint: outsiderFP,
+            adminFingerprints: [outsiderFP, coAdminFP],
+            signerFingerprint: coAdminSigned3.signerFingerprint,
+            crewModeEnabled: coAdminSigned3.crewModeEnabled,
+            signature: coAdminSigned3.signature,
+            signatureV3: nil
+        )
+        #expect(!missingCreatorTakeover.verifyAuthorizedSignature())
+        if let rawMissingCreator = missingCreatorTakeover.encode() {
+            #expect(GroupStatePayload.decode(rawMissingCreator) == nil)
+        }
 
         // 2. Co-admin signing key substitution is rejected when pinnedSignerSigningKey is enforced
         var substitutedGroup = group
@@ -1382,7 +1477,8 @@ struct NotificationServiceProcessorTests {
                 startedCont.resume()
                 PushNotificationExtensionBridge.clearAll(
                     in: defaultsBox.value,
-                    lockFileURL: lockFileURL
+                    lockFileURL: lockFileURL,
+                    lockWaitLimit: 60
                 )
                 clearFinished.signal()
             }
@@ -1404,7 +1500,253 @@ struct NotificationServiceProcessorTests {
             ) == 1
         )
     }
+
+    @Test func clearAllStopsWaitingForAStalledLockHolderAndStillWipes() throws {
+        let suiteName = "nse-flock-bound-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let lockDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nse-flock-bound-dir-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: lockDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: lockDir) }
+        let lockFileURL = lockDir.appendingPathComponent(".pushExt.lock")
+
+        defaults.set(["evt-1"], forKey: PushNotificationExtensionBridge.deliveredEventIDsKey)
+        defaults.set(false, forKey: PushNotificationExtensionBridge.hidePreviewsKey)
+
+        // An independent descriptor stands in for another process that holds
+        // the lock and never releases it while the calls below run.
+        let fd = open(lockFileURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        #expect(fd >= 0)
+        while flock(fd, LOCK_EX) != 0 && errno == EINTR {}
+        defer {
+            _ = flock(fd, LOCK_UN)
+            close(fd)
+        }
+
+        // The bounded variant gives up and reports that it runs without the file lock.
+        let descriptor = NotificationServiceProcessor.withSharedStateLockAllowingFailure(
+            defaults: defaults,
+            lockFileURL: lockFileURL,
+            maxWait: 0.05
+        ) { $0 }
+        #expect(descriptor == nil)
+
+        // The wipe gives up the same way. It still clears the shared state and
+        // advances the generation in defaults.
+        PushNotificationExtensionBridge.clearAll(
+            in: defaults,
+            lockFileURL: lockFileURL,
+            lockWaitLimit: 0.05
+        )
+
+        #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.deliveredEventIDsKey) == nil)
+        #expect(defaults.object(forKey: PushNotificationExtensionBridge.hidePreviewsKey) == nil)
+        let defaultsGeneration = (defaults.object(forKey: NotificationServiceProcessor.panicGenerationKey) as? NSNumber)?
+            .uint64Value
+        #expect(defaultsGeneration == 1)
+    }
     #endif
+
+    @Test func lockFailureNeverSkipsAPrivacyTighteningPreferenceWrite() throws {
+        let recipient = try NostrIdentity.generate()
+        let now = Date()
+
+        let suiteName = "nse-lock-tighten-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nse-lock-tighten-dir-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // A regular file as the parent forces open(..., O_CREAT) to fail with ENOTDIR.
+        let parentFileURL = tempDir.appendingPathComponent("not-a-directory", isDirectory: false)
+        try Data("blocker".utf8).write(to: parentFileURL)
+        let unopenableLockURL = parentFileURL.appendingPathComponent(".pushExt.lock", isDirectory: false)
+
+        PushNotificationExtensionBridge.sync(
+            nostrPrivateKey: recipient.privateKey,
+            hideMessagePreviews: false,
+            persistPrivateHistory: true,
+            in: defaults
+        )
+        let handoff = PushAuthenticatedHandoff(
+            id: UUID().uuidString,
+            recipientPubkeyHex: recipient.publicKeyHex,
+            senderPubkeyHex: String(repeating: "ab", count: 32),
+            peerID: nil,
+            rumorID: "seeded-rumor",
+            rumorTimestamp: Int(now.timeIntervalSince1970),
+            decryptedContent: "seeded content",
+            storedAt: Int(now.timeIntervalSince1970)
+        )
+        let sealedHandoffs = try #require(
+            PushNotificationExtensionBridge.sealAuthenticatedHandoffs(
+                [handoff],
+                nostrPrivateKey: recipient.privateKey
+            )
+        )
+        defaults.set(sealedHandoffs, forKey: PushNotificationExtensionBridge.pendingHandoffsKey)
+
+        // Tightening writes go ahead without the lock file.
+        PushNotificationExtensionBridge.syncHideMessagePreviews(
+            true,
+            in: defaults,
+            lockFileURL: unopenableLockURL
+        )
+        #expect(defaults.object(forKey: PushNotificationExtensionBridge.hidePreviewsKey) as? Bool == true)
+
+        PushNotificationExtensionBridge.syncPersistPrivateHistory(
+            false,
+            in: defaults,
+            lockFileURL: unopenableLockURL
+        )
+        #expect(defaults.object(forKey: PushNotificationExtensionBridge.persistHistoryKey) as? Bool == false)
+        #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == nil)
+
+        // Loosening writes still fail closed.
+        PushNotificationExtensionBridge.syncHideMessagePreviews(
+            false,
+            in: defaults,
+            lockFileURL: unopenableLockURL
+        )
+        #expect(defaults.object(forKey: PushNotificationExtensionBridge.hidePreviewsKey) as? Bool == true)
+
+        PushNotificationExtensionBridge.syncPersistPrivateHistory(
+            true,
+            in: defaults,
+            lockFileURL: unopenableLockURL
+        )
+        #expect(defaults.object(forKey: PushNotificationExtensionBridge.persistHistoryKey) as? Bool == false)
+    }
+
+    /// Builds the state for a commit that stalls while it holds the lock file:
+    /// a synced bridge with previews on and history kept, one push to process,
+    /// and a second lock path that cannot be opened. A bridge call made with
+    /// that second path goes ahead without the lock file, as the bounded wait
+    /// does when the holder is another process.
+    private struct StalledCommitFixture {
+        let defaults: UserDefaults
+        let suiteName: String
+        let tempDir: URL
+        let lockFileURL: URL
+        let unopenableLockURL: URL
+        let recipient: NostrIdentity
+        let content: UNMutableNotificationContent
+        let eventID: String
+        let now: Date
+
+        init() throws {
+            let sender = try NostrIdentity.generate()
+            recipient = try NostrIdentity.generate()
+            now = Date()
+            suiteName = "nse-stalled-commit-\(UUID().uuidString)"
+            defaults = try #require(UserDefaults(suiteName: suiteName))
+            defaults.removePersistentDomain(forName: suiteName)
+            tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("nse-stalled-commit-dir-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            lockFileURL = tempDir.appendingPathComponent(".pushExt.lock", isDirectory: false)
+            let parentFileURL = tempDir.appendingPathComponent("not-a-directory", isDirectory: false)
+            try Data("blocker".utf8).write(to: parentFileURL)
+            unopenableLockURL = parentFileURL.appendingPathComponent(".pushExt.lock", isDirectory: false)
+
+            PushNotificationExtensionBridge.sync(
+                nostrPrivateKey: recipient.privateKey,
+                hideMessagePreviews: false,
+                persistPrivateHistory: true,
+                peerNames: [sender.publicKeyHex.lowercased(): "Alice"],
+                in: defaults,
+                lockFileURL: lockFileURL
+            )
+            let wrap = try NostrProtocol.createNIP17PrivateMessage(
+                content: "Written while the commit was stalled",
+                recipientPubkey: recipient.publicKeyHex,
+                senderIdentity: sender
+            )
+            eventID = wrap.id
+            content = UNMutableNotificationContent()
+            content.userInfo = [
+                "event_id": wrap.id,
+                "gw": ["p": wrap.pubkey, "c": wrap.content]
+            ]
+        }
+
+        func cleanUp() {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+    }
+
+    @Test func stalledCommitTakesItsWritesBackWhenAWipeWentAheadWithoutTheLock() throws {
+        let fixture = try StalledCommitFixture()
+        defer { fixture.cleanUp() }
+        let defaults = fixture.defaults
+
+        let result = NotificationServiceProcessor.process(
+            content: fixture.content,
+            sharedDefaults: defaults,
+            recipientPrivateKey: fixture.recipient.privateKey,
+            now: fixture.now,
+            lockFileURL: fixture.lockFileURL,
+            beforeCommitWrite: {
+                PushNotificationExtensionBridge.clearAll(
+                    in: defaults,
+                    lockFileURL: fixture.unopenableLockURL
+                )
+            }
+        )
+
+        #expect(result == nil)
+        #expect(NotificationServiceProcessor.shouldSuppressNotification(fixture.content))
+        #expect(fixture.content.userInfo["bitchat_handoff_id"] == nil)
+        #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == nil)
+        #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.deliveredEventIDsKey) == nil)
+    }
+
+    @Test func stalledCommitHonorsPreferencesTightenedWithoutTheLock() throws {
+        let fixture = try StalledCommitFixture()
+        defer { fixture.cleanUp() }
+        let defaults = fixture.defaults
+
+        let result = NotificationServiceProcessor.process(
+            content: fixture.content,
+            sharedDefaults: defaults,
+            recipientPrivateKey: fixture.recipient.privateKey,
+            now: fixture.now,
+            lockFileURL: fixture.lockFileURL,
+            beforeCommitWrite: {
+                PushNotificationExtensionBridge.syncPersistPrivateHistory(
+                    false,
+                    in: defaults,
+                    lockFileURL: fixture.unopenableLockURL
+                )
+                PushNotificationExtensionBridge.syncHideMessagePreviews(
+                    true,
+                    in: defaults,
+                    lockFileURL: fixture.unopenableLockURL
+                )
+            }
+        )
+
+        // The push is still announced, but without the content-bearing handoff
+        // and without the preview that the two writes just turned off.
+        #expect(result != nil)
+        #expect(!NotificationServiceProcessor.shouldSuppressNotification(fixture.content))
+        #expect(fixture.content.title == NotificationServiceProcessor.fallbackTitle)
+        #expect(fixture.content.body == NotificationServiceProcessor.fallbackBody)
+        #expect(fixture.content.userInfo["bitchat_handoff_id"] == nil)
+        #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == nil)
+        #expect(
+            defaults.stringArray(forKey: PushNotificationExtensionBridge.deliveredEventIDsKey)?
+                .contains(fixture.eventID) == true
+        )
+    }
 
     @Test func concurrentNSEAndClearAllStressLeavesCleanAppGroupAfterFinalWipe() async throws {
         final class UncheckedBox<T>: @unchecked Sendable {
@@ -1560,7 +1902,8 @@ struct NotificationServiceProcessorTests {
         defaults.set(sealedHandoffs, forKey: PushNotificationExtensionBridge.pendingHandoffsKey)
         defaults.set(["existing-delivered"], forKey: PushNotificationExtensionBridge.deliveredEventIDsKey)
 
-        // 1. NSE process() Phase 1 must fail closed when the lock file cannot be opened.
+        // 1. NSE process() Phase 1 must write nothing when the lock file cannot be
+        // opened, and keep the sanitized generic alert: a lock failure is not a wipe.
         let wrap = try NostrProtocol.createNIP17PrivateMessage(
             content: "Should fail closed when lock unavailable",
             recipientPubkey: recipient.publicKeyHex,
@@ -1580,13 +1923,41 @@ struct NotificationServiceProcessorTests {
         )
 
         #expect(result == nil)
-        #expect(NotificationServiceProcessor.shouldSuppressNotification(content))
-        #expect(content.title.isEmpty)
-        #expect(content.body.isEmpty)
+        #expect(!NotificationServiceProcessor.shouldSuppressNotification(content))
+        #expect(content.title == NotificationServiceProcessor.fallbackTitle)
+        #expect(content.body == NotificationServiceProcessor.fallbackBody)
+        #expect(content.threadIdentifier == NotificationServiceProcessor.genericPrivateThreadID)
         #expect(content.userInfo["bitchat_handoff_id"] == nil)
-        #expect(NotificationServiceProcessor.deliveryContent(for: content).userInfo.isEmpty)
+        #expect(
+            NotificationServiceProcessor.deliveryContent(for: content).body
+                == NotificationServiceProcessor.fallbackBody
+        )
         #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.deliveredEventIDsKey) == ["existing-delivered"])
         #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == sealedHandoffs)
+
+        // An oversized push has no gift wrap to check the sender against block
+        // and mute lists, so it stays quiet when the lock is unavailable too.
+        let oversized = UNMutableNotificationContent()
+        oversized.sound = .default
+        oversized.interruptionLevel = .timeSensitive
+        oversized.relevanceScore = 1.0
+        oversized.userInfo = [
+            "event_id": String(repeating: "f", count: 64),
+            "gw_oversized": true
+        ]
+        let oversizedResult = NotificationServiceProcessor.process(
+            content: oversized,
+            sharedDefaults: defaults,
+            recipientPrivateKey: recipient.privateKey,
+            now: now,
+            lockFileURL: unopenableLockURL
+        )
+        #expect(oversizedResult == nil)
+        #expect(!NotificationServiceProcessor.shouldSuppressNotification(oversized))
+        #expect(oversized.body == NotificationServiceProcessor.fallbackBody)
+        #expect(oversized.sound == nil)
+        #expect(oversized.interruptionLevel == .passive)
+        #expect(oversized.relevanceScore == 0)
 
         // 2. Non-wipe bridge operations must fail closed when lock acquisition fails.
         PushNotificationExtensionBridge.sync(
@@ -1599,20 +1970,6 @@ struct NotificationServiceProcessorTests {
         #expect(defaults.object(forKey: PushNotificationExtensionBridge.hidePreviewsKey) as? Bool == false)
         #expect(defaults.object(forKey: PushNotificationExtensionBridge.persistHistoryKey) as? Bool == true)
         #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == sealedHandoffs)
-
-        PushNotificationExtensionBridge.syncHideMessagePreviews(
-            true,
-            in: defaults,
-            lockFileURL: unopenableLockURL
-        )
-        #expect(defaults.object(forKey: PushNotificationExtensionBridge.hidePreviewsKey) as? Bool == false)
-
-        PushNotificationExtensionBridge.syncPersistPrivateHistory(
-            false,
-            in: defaults,
-            lockFileURL: unopenableLockURL
-        )
-        #expect(defaults.object(forKey: PushNotificationExtensionBridge.persistHistoryKey) as? Bool == true)
 
         PushNotificationExtensionBridge.recordSeenEventIDs(
             ["seen-while-locked-out"],
@@ -1642,7 +1999,8 @@ struct NotificationServiceProcessorTests {
         )
         #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == sealedHandoffs)
 
-        // 3. Phase 3 must also fail closed if the lock file becomes unopenable mid-flight.
+        // 3. Phase 3 must also write nothing if the lock file becomes unopenable
+        // mid-flight, and must not show the text it already decrypted.
         let phase3LockURL = tempDir.appendingPathComponent("phase3.lock", isDirectory: false)
         let wrapPhase3 = try NostrProtocol.createNIP17PrivateMessage(
             content: "Should fail closed at Phase 3",
@@ -1666,7 +2024,10 @@ struct NotificationServiceProcessorTests {
             }
         )
         #expect(phase3Result == nil)
-        #expect(NotificationServiceProcessor.shouldSuppressNotification(contentPhase3))
+        #expect(!NotificationServiceProcessor.shouldSuppressNotification(contentPhase3))
+        #expect(contentPhase3.title == NotificationServiceProcessor.fallbackTitle)
+        #expect(contentPhase3.body == NotificationServiceProcessor.fallbackBody)
+        #expect(contentPhase3.threadIdentifier == NotificationServiceProcessor.genericPrivateThreadID)
         #expect(contentPhase3.userInfo["bitchat_handoff_id"] == nil)
         #expect(defaults.stringArray(forKey: PushNotificationExtensionBridge.deliveredEventIDsKey) == ["existing-delivered"])
         #expect(defaults.data(forKey: PushNotificationExtensionBridge.pendingHandoffsKey) == sealedHandoffs)
@@ -2133,7 +2494,7 @@ struct NotificationServiceProcessorTests {
         }
     }
 
-    @Test func decryptGiftWrapComputesCanonicalRumorIDForMalformedOrForgedIDsAndSuppressesRewrapDuplicates() throws {
+    @Test func decryptGiftWrapEnforcesNIP17WireValidationParityAndSuppressesOmittedIDRewraps() throws {
         let sender = try NostrIdentity.generate()
         let recipient = try NostrIdentity.generate()
         let now = Date()
@@ -2152,9 +2513,8 @@ struct NotificationServiceProcessorTests {
             ]
         ).withComputedEventId()
 
-        let malformedWrap = try makeCustomNIP17GiftWrap(
+        let omittedWrap = try makeCustomNIP17GiftWrap(
             rumorDict: [
-                "id": "not-64-hex",
                 "pubkey": sender.publicKeyHex,
                 "created_at": nowUnix,
                 "kind": 14,
@@ -2164,9 +2524,21 @@ struct NotificationServiceProcessorTests {
             sender: sender,
             recipient: recipient
         )
-        let forgedWrap = try makeCustomNIP17GiftWrap(
+        let nullIDWrap = try makeCustomNIP17GiftWrap(
             rumorDict: [
-                "id": String(repeating: "f", count: 64),
+                "id": NSNull(),
+                "pubkey": sender.publicKeyHex,
+                "created_at": nowUnix,
+                "kind": 14,
+                "tags": tags,
+                "content": rawContent
+            ],
+            sender: sender,
+            recipient: recipient
+        )
+        let validIDWrap = try makeCustomNIP17GiftWrap(
+            rumorDict: [
+                "id": expectedCanonical.id,
                 "pubkey": sender.publicKeyHex,
                 "created_at": nowUnix,
                 "kind": 14,
@@ -2177,24 +2549,211 @@ struct NotificationServiceProcessorTests {
             recipient: recipient
         )
 
-        let malformedDecrypted = try #require(
+        for validWrap in [omittedWrap, nullIDWrap, validIDWrap] {
+            let pushDecrypted = try #require(
+                NotificationServiceProcessor.decryptGiftWrap(
+                    ephemeralPubkeyHex: validWrap.pubkey,
+                    ciphertext: validWrap.content,
+                    recipientPrivateKey: recipient.privateKey,
+                    now: now
+                )
+            )
+            let relayDecrypted = try NostrProtocol.decryptPrivateMessageDetailed(
+                giftWrap: validWrap,
+                recipientIdentity: recipient
+            )
+            #expect(pushDecrypted.rumorID == expectedCanonical.id)
+            #expect(relayDecrypted.rumorID == expectedCanonical.id)
+        }
+
+        // Non-empty mismatched/malformed/non-string rumor IDs, missing/invalid/oversized tags,
+        // and uppercase hex pubkeys must be rejected identically by both push and relay decoders.
+        var tooManyTags = tags
+        for idx in 0..<64 {
+            tooManyTags.append(["t", "\(idx)"])
+        }
+        let invalidRumorDicts: [[String: Any]] = [
+            [
+                "id": "not-64-hex",
+                "pubkey": sender.publicKeyHex,
+                "created_at": nowUnix,
+                "kind": 14,
+                "tags": tags,
+                "content": rawContent
+            ],
+            [
+                "id": String(repeating: "f", count: 64),
+                "pubkey": sender.publicKeyHex,
+                "created_at": nowUnix,
+                "kind": 14,
+                "tags": tags,
+                "content": rawContent
+            ],
+            [
+                "id": expectedCanonical.id.uppercased(),
+                "pubkey": sender.publicKeyHex,
+                "created_at": nowUnix,
+                "kind": 14,
+                "tags": tags,
+                "content": rawContent
+            ],
+            [
+                "id": 42,
+                "pubkey": sender.publicKeyHex,
+                "created_at": nowUnix,
+                "kind": 14,
+                "tags": tags,
+                "content": rawContent
+            ],
+            [
+                "pubkey": sender.publicKeyHex,
+                "created_at": nowUnix,
+                "kind": 14,
+                "content": rawContent
+            ],
+            [
+                "pubkey": sender.publicKeyHex,
+                "created_at": nowUnix,
+                "kind": 14,
+                "tags": "not-tag-matrix",
+                "content": rawContent
+            ],
+            [
+                "pubkey": sender.publicKeyHex,
+                "created_at": nowUnix,
+                "kind": 14,
+                "tags": tooManyTags,
+                "content": rawContent
+            ],
+            [
+                "pubkey": sender.publicKeyHex.uppercased(),
+                "created_at": nowUnix,
+                "kind": 14,
+                "tags": tags,
+                "content": rawContent
+            ]
+        ]
+
+        for invalidRumor in invalidRumorDicts {
+            let invalidWrap = try makeCustomNIP17GiftWrap(
+                rumorDict: invalidRumor,
+                sender: sender,
+                recipient: recipient
+            )
+            #expect(
+                NotificationServiceProcessor.decryptGiftWrap(
+                    ephemeralPubkeyHex: invalidWrap.pubkey,
+                    ciphertext: invalidWrap.content,
+                    recipientPrivateKey: recipient.privateKey,
+                    now: now
+                ) == nil
+            )
+            #expect(throws: NostrError.self) {
+                _ = try NostrProtocol.decryptPrivateMessageDetailed(
+                    giftWrap: invalidWrap,
+                    recipientIdentity: recipient
+                )
+            }
+        }
+
+        // Uppercase seal hex fields must also fail signature validation like NostrEvent.isValidSignature().
+        let rumorData = try JSONSerialization.data(
+            withJSONObject: [
+                "pubkey": sender.publicKeyHex,
+                "created_at": nowUnix,
+                "kind": 14,
+                "tags": tags,
+                "content": rawContent
+            ],
+            options: [.withoutEscapingSlashes]
+        )
+        let rumorJSON = try #require(String(data: rumorData, encoding: .utf8))
+        let senderKey = try sender.schnorrSigningKey()
+        let recipientPubData = try #require(Data(hexString: recipient.publicKeyHex))
+        let sealConvKey = try NIP44v2.conversationKey(
+            privateKey: senderKey.dataRepresentation,
+            peerXOnlyPublicKey: recipientPubData
+        )
+        let sealCiphertext = try NIP44v2.encrypt(plaintext: rumorJSON, conversationKey: sealConvKey)
+        let validSeal = try NostrEvent(
+            pubkey: sender.publicKeyHex,
+            createdAt: now,
+            kind: .seal,
+            tags: [],
+            content: sealCiphertext
+        ).sign(with: senderKey)
+        let uppercaseSealDict: [String: Any] = [
+            "id": validSeal.id.uppercased(),
+            "pubkey": validSeal.pubkey,
+            "created_at": validSeal.created_at,
+            "kind": validSeal.kind,
+            "tags": validSeal.tags,
+            "content": validSeal.content,
+            "sig": try #require(validSeal.sig)
+        ]
+        let uppercaseSealJSON = try #require(
+            String(data: JSONSerialization.data(withJSONObject: uppercaseSealDict, options: [.withoutEscapingSlashes]), encoding: .utf8)
+        )
+        let wrapKey = try NostrIdentity.generate().schnorrSigningKey()
+        let wrapConvKey = try NIP44v2.conversationKey(
+            privateKey: wrapKey.dataRepresentation,
+            peerXOnlyPublicKey: recipientPubData
+        )
+        let uppercaseSealWrap = try NostrEvent(
+            pubkey: wrapKey.xonlyPublicKey.hexEncodedString(),
+            createdAt: now,
+            kind: .giftWrap,
+            tags: [["p", recipient.publicKeyHex]],
+            content: try NIP44v2.encrypt(plaintext: uppercaseSealJSON, conversationKey: wrapConvKey)
+        ).sign(with: wrapKey)
+        #expect(
             NotificationServiceProcessor.decryptGiftWrap(
-                ephemeralPubkeyHex: malformedWrap.pubkey,
-                ciphertext: malformedWrap.content,
+                ephemeralPubkeyHex: uppercaseSealWrap.pubkey,
+                ciphertext: uppercaseSealWrap.content,
                 recipientPrivateKey: recipient.privateKey,
                 now: now
-            )
+            ) == nil
         )
-        let forgedDecrypted = try #require(
-            NotificationServiceProcessor.decryptGiftWrap(
-                ephemeralPubkeyHex: forgedWrap.pubkey,
-                ciphertext: forgedWrap.content,
-                recipientPrivateKey: recipient.privateKey,
-                now: now
+        #expect(throws: NostrError.self) {
+            _ = try NostrProtocol.decryptPrivateMessageDetailed(
+                giftWrap: uppercaseSealWrap,
+                recipientIdentity: recipient
             )
-        )
-        #expect(malformedDecrypted.rumorID == expectedCanonical.id)
-        #expect(forgedDecrypted.rumorID == expectedCanonical.id)
+        }
+
+        // Embedded bitchat1: private message with empty or omitted 0x00 messageID TLV must reject
+        // content extraction on push and return nil in PrivateMessagePacket.decode.
+        let emptyIDTLV = Data([0x00, 0x00, 0x01, 0x05]) + Data("hello".utf8)
+        let missingIDTLV = Data([0x01, 0x05]) + Data("hello".utf8)
+        for badTLV in [emptyIDTLV, missingIDTLV] {
+            #expect(PrivateMessagePacket.decode(from: badTLV) == nil)
+            let wire = try #require(BitchatPacket(
+                type: MessageType.noiseEncrypted.rawValue,
+                senderID: Data(repeating: 0x11, count: 8),
+                recipientID: nil,
+                timestamp: UInt64(now.timeIntervalSince1970 * 1000),
+                payload: Data([NoisePayloadType.privateMessage.rawValue]) + badTLV,
+                signature: nil,
+                ttl: 7,
+                version: 2
+            ).toBinaryData(padding: true))
+            let badEmbeddedWrap = try NostrProtocol.createPrivateMessage(
+                content: "bitchat1:" + Base64URLCoding.encode(wire),
+                recipientPubkey: recipient.publicKeyHex,
+                senderIdentity: sender,
+                rumorCreatedAt: now
+            )
+            let badEmbeddedDecrypted = try #require(
+                NotificationServiceProcessor.decryptGiftWrap(
+                    ephemeralPubkeyHex: badEmbeddedWrap.pubkey,
+                    ciphertext: badEmbeddedWrap.content,
+                    recipientPrivateKey: recipient.privateKey,
+                    now: now
+                )
+            )
+            #expect(badEmbeddedDecrypted.fullContent == nil)
+            #expect(badEmbeddedDecrypted.embeddedMessageID == nil)
+        }
 
         // Late push carrying a different outer gift-wrap ID is suppressed once main app records canonical rumorID.
         let suiteName = "nse-canonical-seen-\(UUID().uuidString)"
@@ -2210,10 +2769,23 @@ struct NotificationServiceProcessorTests {
         )
         PushNotificationExtensionBridge.recordSeenEventIDs([expectedCanonical.id], in: defaults)
 
+        let rewrappedOmitted = try makeCustomNIP17GiftWrap(
+            rumorDict: [
+                "pubkey": sender.publicKeyHex,
+                "created_at": nowUnix,
+                "kind": 14,
+                "tags": tags,
+                "content": rawContent
+            ],
+            sender: sender,
+            recipient: recipient
+        )
+        #expect(rewrappedOmitted.id != omittedWrap.id)
+
         let latePush = UNMutableNotificationContent()
         latePush.userInfo = [
-            "event_id": malformedWrap.id,
-            "gw": ["p": malformedWrap.pubkey, "c": malformedWrap.content]
+            "event_id": rewrappedOmitted.id,
+            "gw": ["p": rewrappedOmitted.pubkey, "c": rewrappedOmitted.content]
         ]
         _ = NotificationServiceProcessor.process(
             content: latePush,
@@ -2280,15 +2852,12 @@ struct NotificationServiceProcessorTests {
             data.append(version)
             data.append(MessageType.noiseEncrypted.rawValue)
             data.append(7)
-            var tsBE = UInt64(1_750_000_000_000).bigEndian
-            withUnsafeBytes(of: &tsBE) { data.append(contentsOf: $0) }
+            data.appendBigEndian(UInt64(1_750_000_000_000))
             data.append(flags)
             if version == 2 {
-                var lenBE = UInt32(compressedPayloadWithHeader.count).bigEndian
-                withUnsafeBytes(of: &lenBE) { data.append(contentsOf: $0) }
+                data.appendBigEndian(UInt32(compressedPayloadWithHeader.count))
             } else {
-                var lenBE = UInt16(compressedPayloadWithHeader.count).bigEndian
-                withUnsafeBytes(of: &lenBE) { data.append(contentsOf: $0) }
+                data.appendBigEndian(UInt16(compressedPayloadWithHeader.count))
             }
             data.append(Data(repeating: 0x11, count: 8))
             data.append(Data(repeating: 0x22, count: 8))
@@ -2363,8 +2932,7 @@ struct NotificationServiceProcessorTests {
             rawNoise.append(try #require(pm.encode()))
             let compressed = try #require(Self.zlibCompressForTest(rawNoise))
             var v2Payload = Data()
-            var origLenBE = UInt32(rawNoise.count).bigEndian
-            withUnsafeBytes(of: &origLenBE) { v2Payload.append(contentsOf: $0) }
+            v2Payload.appendBigEndian(UInt32(rawNoise.count))
             v2Payload.append(compressed)
 
             let embedded = makeRawCompressedEmbeddedPacket(
@@ -2424,8 +2992,7 @@ struct NotificationServiceProcessorTests {
         let bombRaw = Data(repeating: 0x00, count: 4_096)
         let bombCompressed = try #require(Self.zlibCompressForTest(bombRaw))
         var bombPayload = Data()
-        var bombLenBE = UInt32(4_096).bigEndian
-        withUnsafeBytes(of: &bombLenBE) { bombPayload.append(contentsOf: $0) }
+        bombPayload.appendBigEndian(UInt32(bombRaw.count))
         bombPayload.append(bombCompressed)
         let (bombContent, bombDecrypted) = try makeWrappedNotification(
             embeddedContent: makeRawCompressedEmbeddedPacket(version: 2, compressedPayloadWithHeader: bombPayload)
@@ -2449,22 +3016,20 @@ struct NotificationServiceProcessorTests {
         #expect(corruptContent.title == "Alice")
         #expect(corruptContent.body == NotificationServiceProcessor.fallbackBody)
 
-        // Under-declared compressed frame must reject truncation and fall back cleanly
-        let sampleDM = PrivateMessagePacket(
-            messageID: "under-declared-dm",
-            content: "Secret text that must not be silently truncated on under-declared length"
-        )
+        // The declared prefix must itself be a valid DM. Cutting through a TLV
+        // would give the same fallback even if the decoder accepted truncation.
+        let sampleDM = PrivateMessagePacket(messageID: "under-declared-dm", content: "Not a preview")
         var sampleNoise = Data([NoisePayloadType.privateMessage.rawValue])
         sampleNoise.append(try #require(sampleDM.encode()))
-        let sampleCompressed = try #require(Self.zlibCompressForTest(sampleNoise))
         var underDeclaredPayload = Data()
-        var underDeclaredLenBE = UInt16(sampleNoise.count - 12).bigEndian
-        withUnsafeBytes(of: &underDeclaredLenBE) { underDeclaredPayload.append(contentsOf: $0) }
-        underDeclaredPayload.append(sampleCompressed)
+        underDeclaredPayload.appendBigEndian(UInt16(sampleNoise.count))
+        sampleNoise.append(0x00)
+        underDeclaredPayload.append(try #require(Self.zlibCompressForTest(sampleNoise)))
         let (underContent, underDecrypted) = try makeWrappedNotification(
             embeddedContent: makeRawCompressedEmbeddedPacket(version: 1, compressedPayloadWithHeader: underDeclaredPayload)
         )
         #expect(underDecrypted?.isSilentControl == false)
+        #expect(underDecrypted?.embeddedMessageID == nil)
         #expect(underDecrypted?.fullContent == nil)
         #expect(underDecrypted?.previewText == nil)
         #expect(!NotificationServiceProcessor.shouldSuppressNotification(underContent))
@@ -2477,15 +3042,13 @@ struct NotificationServiceProcessorTests {
         let compressedSample = try #require(Self.zlibCompressForTest(sample))
 
         var v1Payload = Data([0xAA, 0xBB, 0xCC])
-        var v1LenBE = UInt16(sample.count).bigEndian
-        withUnsafeBytes(of: &v1LenBE) { v1Payload.append(contentsOf: $0) }
+        v1Payload.appendBigEndian(UInt16(sample.count))
         v1Payload.append(compressedSample)
         let v1Slice = v1Payload.dropFirst(3)
         #expect(NotificationServiceProcessor.decompressEmbeddedPayload(v1Slice, version: 1) == sample)
 
         var v2Payload = Data([0xDD, 0xEE])
-        var v2LenBE = UInt32(sample.count).bigEndian
-        withUnsafeBytes(of: &v2LenBE) { v2Payload.append(contentsOf: $0) }
+        v2Payload.appendBigEndian(UInt32(sample.count))
         v2Payload.append(compressedSample)
         let v2Slice = v2Payload.dropFirst(2)
         #expect(NotificationServiceProcessor.decompressEmbeddedPayload(v2Slice, version: 2) == sample)
@@ -2525,15 +3088,17 @@ struct NotificationServiceProcessorTests {
         #expect(maxCompressed.count * 32 >= maxSizedInput.count)
 
         var atCap = Data()
-        var capLenBE = UInt32(maxDecompressedBytes).bigEndian
-        withUnsafeBytes(of: &capLenBE) { atCap.append(contentsOf: $0) }
+        atCap.appendBigEndian(UInt32(maxDecompressedBytes))
         atCap.append(maxCompressed)
         #expect(NotificationServiceProcessor.decompressEmbeddedPayload(atCap, version: 2) == maxSizedInput)
 
+        // Keep the declared size accurate and the ratio in bounds to isolate the cap.
+        maxSizedInput.append(0x00)
+        let overCapCompressed = try #require(Self.zlibCompressForTest(maxSizedInput))
+        #expect(overCapCompressed.count * 32 >= maxSizedInput.count)
         var overCap = Data()
-        var overCapLenBE = UInt32(maxDecompressedBytes + 1).bigEndian
-        withUnsafeBytes(of: &overCapLenBE) { overCap.append(contentsOf: $0) }
-        overCap.append(maxCompressed)
+        overCap.appendBigEndian(UInt32(maxSizedInput.count))
+        overCap.append(overCapCompressed)
         #expect(NotificationServiceProcessor.decompressEmbeddedPayload(overCap, version: 2) == nil)
 
         // 5. Deflate ratio bomb (>32x) rejected before decompression
@@ -2541,27 +3106,18 @@ struct NotificationServiceProcessorTests {
         let compressedZeros = try #require(Self.zlibCompressForTest(bombZeros))
         #expect(compressedZeros.count * 32 < bombZeros.count)
         var ratioBombV2 = Data()
-        var bombLenBE = UInt32(bombZeros.count).bigEndian
-        withUnsafeBytes(of: &bombLenBE) { ratioBombV2.append(contentsOf: $0) }
+        ratioBombV2.appendBigEndian(UInt32(bombZeros.count))
         ratioBombV2.append(compressedZeros)
         #expect(NotificationServiceProcessor.decompressEmbeddedPayload(ratioBombV2, version: 2) == nil)
 
-        var overRatioBoundary = Data()
-        var overRatioLenBE = UInt16(compressedSample.count * 32 + 1).bigEndian
-        withUnsafeBytes(of: &overRatioLenBE) { overRatioBoundary.append(contentsOf: $0) }
-        overRatioBoundary.append(compressedSample)
-        #expect(NotificationServiceProcessor.decompressEmbeddedPayload(overRatioBoundary, version: 1) == nil)
-
         // 6. Length mismatch: shorter actual output AND larger actual output (under-declared) than declared
         var overDeclared = Data()
-        var overDeclaredLenBE = UInt16(sample.count + 20).bigEndian
-        withUnsafeBytes(of: &overDeclaredLenBE) { overDeclared.append(contentsOf: $0) }
+        overDeclared.appendBigEndian(UInt16(sample.count + 20))
         overDeclared.append(compressedSample)
         #expect(NotificationServiceProcessor.decompressEmbeddedPayload(overDeclared, version: 1) == nil)
 
         var underDeclared = Data()
-        var underDeclaredLenBE = UInt16(sample.count - 20).bigEndian
-        withUnsafeBytes(of: &underDeclaredLenBE) { underDeclared.append(contentsOf: $0) }
+        underDeclared.appendBigEndian(UInt16(sample.count - 20))
         underDeclared.append(compressedSample)
         #expect(NotificationServiceProcessor.decompressEmbeddedPayload(underDeclared, version: 1) == nil)
 
@@ -2571,7 +3127,7 @@ struct NotificationServiceProcessorTests {
         #expect(NotificationServiceProcessor.decompressEmbeddedPayload(corrupt, version: 1) == nil)
 
         var truncatedStream = Data()
-        withUnsafeBytes(of: &v1LenBE) { truncatedStream.append(contentsOf: $0) }
+        truncatedStream.appendBigEndian(UInt16(sample.count))
         truncatedStream.append(compressedSample.dropLast(2))
         #expect(NotificationServiceProcessor.decompressEmbeddedPayload(truncatedStream, version: 1) == nil)
     }
