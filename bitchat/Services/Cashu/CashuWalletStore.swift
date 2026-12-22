@@ -20,16 +20,17 @@
 
 import BitFoundation
 import BitLogger
-import Combine
 import CryptoKit
 import Foundation
+import Observation
 import Security
 #if os(iOS)
 import UIKit
 #endif
 
+@Observable
 @MainActor
-final class CashuWalletStore: ObservableObject {
+final class CashuWalletStore {
     static let shared = CashuWalletStore()
 
     static let keyAccount = "cashuWalletEncryptionKey"
@@ -179,26 +180,26 @@ final class CashuWalletStore: ObservableObject {
         }
     }
 
-    @Published var proofs: [StoredCashuProof] = [] {
+    var proofs: [StoredCashuProof] = [] {
         didSet { invalidateClaimLookupCache() }
     }
-    @Published var transactions: [CashuWalletTransaction] = [] {
+    var transactions: [CashuWalletTransaction] = [] {
         didSet { invalidateClaimLookupCache() }
     }
     var pendingSwaps: [PendingSwapIntent] = [] {
         didSet { invalidateClaimLookupCache() }
     }
-    var claimedInputProofIDs: [String] = [] {
+    @ObservationIgnored var claimedInputProofIDs: [String] = [] {
         didSet { invalidateClaimLookupCache() }
     }
     /// Lazily rebuilt O(1) lookup indexes backing `isTokenClaimed(_:)` so
     /// SwiftUI `PaymentChipView` renders never re-decode CBOR/JSON on scroll.
     var claimLookupVersion: UInt64 = 0
-    var claimIndexBuiltVersion: UInt64 = UInt64.max
-    var cachedKnownProofIDs: Set<String> = []
-    var cachedReceivedTokenStrings: Set<String> = []
-    var cachedPendingOfflineTokenStrings: Set<String> = []
-    var tokenClaimedCache: [String: (version: UInt64, claimed: Bool)] = [:]
+    @ObservationIgnored var claimIndexBuiltVersion: UInt64 = UInt64.max
+    @ObservationIgnored var cachedKnownProofIDs: Set<String> = []
+    @ObservationIgnored var cachedReceivedTokenStrings: Set<String> = []
+    @ObservationIgnored var cachedPendingOfflineTokenStrings: Set<String> = []
+    @ObservationIgnored var tokenClaimedCache: [String: (version: UInt64, claimed: Bool)] = [:]
     static let maxTokenClaimedCacheEntries = 512
 
     func invalidateClaimLookupCache() {
@@ -215,38 +216,38 @@ final class CashuWalletStore: ObservableObject {
     /// In-flight claim proof IDs reserved synchronously across ALL mint entries of a
     /// `claimToken` call before any network `await` so concurrent multi-mint claims
     /// cannot race on later entries while earlier mints are mid-swap.
-    var inFlightClaimProofIDs: Set<String> = [] {
+    @ObservationIgnored var inFlightClaimProofIDs: Set<String> = [] {
         didSet { invalidateClaimLookupCache() }
     }
     /// IDs of `PendingSwapIntent` entries currently owned by a live `swapProofsWithMint`
     /// task so `recoverPendingSwaps` never races with an in-flight online swap.
-    var activeSwapIntentIDs: Set<String> = []
-    @Published var isSyncing: Bool = false
-    @Published var lastSyncError: String?
+    @ObservationIgnored var activeSwapIntentIDs: Set<String> = []
+    var isSyncing: Bool = false
+    var lastSyncError: String?
     /// `lastSyncError` when a mint's `/v1/checkstate` answer contradicted itself for one of
     /// our proofs. Such a proof reads as `.pending`, so nothing else says why it waits.
     static let conflictingProofStatesMessage = "Mint returned conflicting proof states. Affected funds stay pending."
 
-    var cachedKeysets: [String: [String: [Int: String]]] = [:]
-    var cachedKeysetFees: [String: [String: Int]] = [:]
+    @ObservationIgnored var cachedKeysets: [String: [String: [Int: String]]] = [:]
+    @ObservationIgnored var cachedKeysetFees: [String: [String: Int]] = [:]
     /// Canonical mint URLs explicitly approved by the user for mint contact.
-    var trustedMintURLs: Set<String> = []
-    let keychain: KeychainManagerProtocol
-    let fileStore: AppSupportFileStore
-    let mintClient: CashuMintClientProtocol
-    let now: () -> Date
-    let readData: (URL) throws -> Data
-    let shouldPersistTransactionMetadata: @Sendable () -> Bool
-    var encryptionKey: SymmetricKey?
-    var loadUnavailable = false
-    var canRetryProtectedLoad = false
-    var wipeGeneration: UInt64 = 0
+    @ObservationIgnored var trustedMintURLs: Set<String> = []
+    @ObservationIgnored let keychain: KeychainManagerProtocol
+    @ObservationIgnored let fileStore: AppSupportFileStore
+    @ObservationIgnored let mintClient: CashuMintClientProtocol
+    @ObservationIgnored let now: () -> Date
+    @ObservationIgnored let readData: (URL) throws -> Data
+    @ObservationIgnored let shouldPersistTransactionMetadata: @Sendable () -> Bool
+    @ObservationIgnored var encryptionKey: SymmetricKey?
+    @ObservationIgnored var loadUnavailable = false
+    @ObservationIgnored var canRetryProtectedLoad = false
+    @ObservationIgnored var wipeGeneration: UInt64 = 0
     /// In-memory retry backoff per pending swap intent, so a mint that keeps failing
     /// is not contacted on every app activation or wallet open.
-    var swapRecoveryBackoff: [String: (attempts: Int, nextAttemptAt: Date)] = [:]
+    @ObservationIgnored var swapRecoveryBackoff: [String: (attempts: Int, nextAttemptAt: Date)] = [:]
     static let swapRecoveryBaseDelay: TimeInterval = 60
     static let swapRecoveryMaxDelay: TimeInterval = 24 * 60 * 60
-    private nonisolated(unsafe) var lifecycleObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private nonisolated(unsafe) var lifecycleObservers: [NSObjectProtocol] = []
 
     init(
         keychain: KeychainManagerProtocol = KeychainManager.makeDefault(),
