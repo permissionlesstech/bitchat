@@ -305,7 +305,7 @@ no_includes = true
 sys_includes = ["stdint.h", "stdbool.h"]
 
 [export]
-include = ["arti_start", "arti_stop", "arti_is_running", "arti_bootstrap_progress", "arti_bootstrap_summary", "arti_go_dormant", "arti_wake"]
+include = ["arti_start", "arti_start_authenticated", "arti_stop", "arti_is_running", "arti_bootstrap_progress", "arti_bootstrap_summary", "arti_bound_port", "arti_go_dormant", "arti_wake"]
 
 [fn]
 args = "Auto"
@@ -345,16 +345,26 @@ extern "C" {
 int32_t arti_start(const char *data_dir, uint16_t socks_port);
 
 /**
+ * Start Arti with an authenticated SOCKS5 proxy.
+ *
+ * @param data_dir Path to data directory for Tor state (C string)
+ * @param socks_port Requested port for SOCKS5 proxy (0 for ephemeral loopback port)
+ * @param auth_secret Non-empty per-run RFC 1929 SOCKS5 password prefix/secret (C string)
+ * @return 0 on success, negative on error
+ */
+int32_t arti_start_authenticated(const char *data_dir, uint16_t socks_port, const char *auth_secret);
+
+/**
  * Stop Arti gracefully.
  *
- * @return 0 on success, -1 if not running
+ * @return 0 on success, 1 if background reaping is still in progress, -1 if not running
  */
 int32_t arti_stop(void);
 
 /**
- * Check if Arti is currently running.
+ * Check if Arti is currently running or still reaping a prior runtime.
  *
- * @return 1 if running, 0 if not running
+ * @return 1 if running, 2 if stopping/reaping, 0 if stopped
  */
 int32_t arti_is_running(void);
 
@@ -373,6 +383,13 @@ int32_t arti_bootstrap_progress(void);
  * @return Number of bytes written, -1 on error
  */
 int32_t arti_bootstrap_summary(char *buf, int32_t len);
+
+/**
+ * Get the currently bound loopback SOCKS5 port.
+ *
+ * @return Bound port (1-65535), or 0 if not bound
+ */
+int32_t arti_bound_port(void);
 
 /**
  * Signal Arti to go dormant (reduce resource usage).

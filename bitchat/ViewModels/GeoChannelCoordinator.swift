@@ -2,11 +2,11 @@
 // GeoChannelCoordinator.swift
 // bitchat
 //
-// Centralizes Combine wiring for location channel selection and sampling.
+// Centralizes observation wiring for location channel selection and sampling.
 //
 
-import Combine
 import Foundation
+import Observation
 import Tor
 
 /// The narrow surface `GeoChannelCoordinator` needs from its owner.
@@ -36,26 +36,13 @@ final class GeoChannelCoordinator {
 
     private weak var context: (any GeoChannelContext)?
 
-    private var cancellables = Set<AnyCancellable>()
-    private var regionalChannels: [GeohashChannel] = []
-    private var bookmarkedGeohashes: [String] = []
+    private var observations = Set<ObservationToken>()
     private var permissionState: LocationChannelManager.PermissionState
-    private var locationNotesEnabled: Bool
-    /// Mirrors `NearbyNotesCounter.revealed` (injectable for tests): the
-    /// session's one explicit notes act. Until it happens, background
-    /// sampling must not include the building-precision cell — see
-    /// `sampledRegionalGeohashes`.
-    private var notesRevealed = false
-    private let notesRevealedPublisher: AnyPublisher<Bool, Never>
-    private let locationNotesSettingsPublisher: AnyPublisher<Bool, Never>
 
     init(
         locationManager: LocationChannelManager? = nil,
         bookmarksStore: GeohashBookmarksStore? = nil,
         torManager: TorManager? = nil,
-        notesRevealed: AnyPublisher<Bool, Never>? = nil,
-        locationNotesEnabled: Bool? = nil,
-        locationNotesSettings: AnyPublisher<Bool, Never>? = nil,
         context: any GeoChannelContext
     ) {
         let resolvedLocationManager = locationManager ?? Self.defaultLocationManager()
@@ -63,93 +50,60 @@ final class GeoChannelCoordinator {
         self.bookmarksStore = bookmarksStore ?? GeohashBookmarksStore.shared
         self.torManager = torManager ?? Self.defaultTorManager()
         self.permissionState = resolvedLocationManager.permissionState
-        self.locationNotesEnabled = locationNotesEnabled ?? LocationNotesSettings.enabled
-        self.notesRevealedPublisher = notesRevealed
-            ?? NearbyNotesCounter.shared.revealedPublisher
-        self.locationNotesSettingsPublisher = locationNotesSettings
-            ?? NotificationCenter.default
-                .publisher(for: LocationNotesSettings.didChangeNotification)
-                .map { _ in LocationNotesSettings.enabled }
-                .eraseToAnyPublisher()
         self.context = context
 
         start()
     }
 
     func start() {
-        regionalChannels = locationManager.availableChannels
-        bookmarkedGeohashes = bookmarksStore.bookmarks
+        observations.removeAll()
 
-        locationManager.$selectedChannel
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] channel in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.context?.switchLocationChannel(to: channel)
-                    self.updateSampling()
-                }
+        ObservationToken.observe({ [weak self] in
+            self?.locationManager.selectedChannel
+        }) { [weak self] channel in
+            guard let self, let channel else { return }
+            self.context?.switchLocationChannel(to: channel)
+            self.updateSampling()
+        }
+        .store(in: &observations)
+
+        // These callbacks run one main-queue turn after the change, and a panic
+        // wipe clears both lists in one go. `updateSampling` reads both lists
+        // live, so whichever fires already sees the wipe and never opens the
+        // old cells again.
+        ObservationToken.observe { [weak self] in
+            guard let self else { return }
+            _ = self.locationManager.availableChannels
+            _ = self.bookmarksStore.bookmarks
+        } onChange: { [weak self] in
+            self?.updateSampling()
+        }
+        .store(in: &observations)
+
+        ObservationToken.observe({ [weak self] in
+            self?.locationManager.permissionState
+        }) { [weak self] state in
+            guard let self, let state else { return }
+            self.permissionState = state
+            if state == .authorized {
+                self.locationManager.refreshChannels()
             }
-            .store(in: &cancellables)
+            // Revocation also clears the cached channels, but recompute
+            // regardless of direction so tearing down regional sampling
+            // never depends on that list being current.
+            self.updateSampling()
+        }
+        .store(in: &observations)
 
-        locationManager.$availableChannels
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] channels in
-                guard let self else { return }
-                self.regionalChannels = channels
+        let initialChannel = locationManager.selectedChannel
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self,
+                      self.locationManager.selectedChannel == initialChannel else { return }
+                self.context?.switchLocationChannel(to: initialChannel)
                 self.updateSampling()
             }
-            .store(in: &cancellables)
-
-        // Revealing the nearby-notes counter is the session's explicit notes
-        // act; it widens sampling to include the building cell (below).
-        notesRevealedPublisher
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] revealed in
-                guard let self, self.notesRevealed != revealed else { return }
-                self.notesRevealed = revealed
-                self.updateSampling()
-            }
-            .store(in: &cancellables)
-
-        // The location-notes preference is a live privacy kill switch. It
-        // removes the device-derived building cell even if the session was
-        // previously revealed. Explicit bookmarks remain eligible below.
-        locationNotesSettingsPublisher
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] enabled in
-                guard let self, self.locationNotesEnabled != enabled else { return }
-                self.locationNotesEnabled = enabled
-                self.updateSampling()
-            }
-            .store(in: &cancellables)
-
-        bookmarksStore.$bookmarks
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] bookmarks in
-                guard let self else { return }
-                self.bookmarkedGeohashes = bookmarks
-                self.updateSampling()
-            }
-            .store(in: &cancellables)
-
-        locationManager.$permissionState
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] state in
-                guard let self else { return }
-                self.permissionState = state
-                if state == .authorized {
-                    self.locationManager.refreshChannels()
-                }
-                // Revocation also clears the cached channels, but recompute
-                // regardless of direction so tearing down regional sampling
-                // never depends on that list being current.
-                self.updateSampling()
-            }
-            .store(in: &cancellables)
+        }
 
         permissionState = locationManager.permissionState
         if permissionState == .authorized {
@@ -160,25 +114,18 @@ final class GeoChannelCoordinator {
 
     /// Regional geohashes eligible for background sampling.
     /// Automatic passive disclosure stops at precision ≤ 5 (region/province/city)
-    /// per `docs/GeohashPresenceSpec.md` so neighborhood (6) and block (7, ~153m)
-    /// cells are never subscribed passively while the user stays on Mesh.
-    /// The building-precision cell joins only after the session's explicit notes
-    /// reveal act (and only while Location Notes are enabled). Bookmarks are
-    /// explicit user choices and remain eligible.
+    /// per `docs/GeohashPresenceSpec.md` so neighborhood (6), block (7, ~153m),
+    /// and building (8) cells are never subscribed passively while the user stays
+    /// on Mesh. Bookmarks are explicit user choices and remain eligible.
     private var sampledRegionalGeohashes: [String] {
         guard permissionState == .authorized else { return [] }
-        return regionalChannels
-            .filter { channel in
-                if channel.level.precision <= GeohashChannelLevel.city.precision {
-                    return true
-                }
-                return notesRevealed && locationNotesEnabled && channel.level == .building
-            }
+        return locationManager.availableChannels
+            .filter { $0.level.precision <= GeohashChannelLevel.city.precision }
             .map { $0.geohash }
     }
 
     private func updateSampling() {
-        let union = Array(Set(sampledRegionalGeohashes).union(bookmarkedGeohashes))
+        let union = Array(Set(sampledRegionalGeohashes).union(bookmarksStore.bookmarks))
         guard !union.isEmpty else {
             context?.endGeohashSampling()
             return

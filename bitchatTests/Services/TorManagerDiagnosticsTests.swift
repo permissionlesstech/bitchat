@@ -128,28 +128,54 @@ private func waitForCondition(
     timeout: TimeInterval = TestConstants.settleTimeout,
     condition: @MainActor () -> Bool
 ) async -> Bool {
-    let deadline = Date().addingTimeInterval(timeout)
-    while Date() < deadline {
-        if condition() { return true }
-        try? await Task.sleep(nanoseconds: 10_000_000)
-    }
-    return condition()
+    await TestHelpers.waitUntil(condition, timeout: timeout)
+}
+
+@MainActor
+private func makeDiagnosticsHarness(
+    tempDir: URL?,
+    bootstrapTimeout: TimeInterval = 10.0,
+    restartCooldown: TimeInterval = 0,
+    onStart: ((Int, String, MockArtiRuntimeState) -> Int32)? = nil
+) -> (manager: TorManager, mock: MockArtiRuntimeState, center: NotificationCenter) {
+    let mock = MockArtiRuntimeState()
+    mock.onStart = onStart
+    let center = NotificationCenter()
+    let runtime = ArtiRuntime(
+        start: { path, _ in mock.recordStart(path: path) },
+        stop: { mock.recordStop() },
+        isRunning: { mock.snapshot().running ? 1 : 0 },
+        bootstrapProgress: { mock.snapshot().progress },
+        bootstrapSummary: { mock.snapshot().summary },
+        probeSocks: { _ in mock.snapshot().socksReachable },
+        dataDirectoryURL: { tempDir },
+        bootstrapTimeout: bootstrapTimeout,
+        socksProbeTimeout: bootstrapTimeout,
+        pollIntervalNanoseconds: 10_000_000,
+        stopPollIntervalNanoseconds: 10_000_000,
+        restartCooldown: restartCooldown
+    )
+    let manager = TorManager(runtime: runtime, notificationCenter: center)
+    manager.setAutoStartAllowed(true)
+    manager.setAppForeground(true)
+    return (manager, mock, center)
 }
 
 @Suite(.serialized)
 struct TorManagerDiagnosticsTests {
-    @Test("Recoverable storage error classifier matches Arti storage error tags only")
+    @Test("Storage remediation scopes CacheCorrupted to cache/ and preserves guards on access/IO errors")
     func recoverableStorageErrorClassification() {
-        #expect(TorManager.isRecoverableStorageError("Error [PersistentStateCorrupted]: invalid json"))
-        #expect(TorManager.isRecoverableStorageError("Error [CacheCorrupted]: sqlite database disk image is malformed"))
-        #expect(TorManager.isRecoverableStorageError("Error [CacheAccessFailed]: permission denied"))
-        #expect(TorManager.isRecoverableStorageError("Error [PersistentStateAccessFailed]: locked"))
-        #expect(TorManager.isRecoverableStorageError("Error [StorageIO]: read-only filesystem"))
+        #expect(TorManager.storageRemediation(for: "Error [PersistentStateCorrupted]: invalid json") == .clearAll)
+        #expect(TorManager.storageRemediation(for: "Error [CacheCorrupted]: sqlite database disk image is malformed") == .clearCache)
 
-        #expect(!TorManager.isRecoverableStorageError("Error [TorDirectoryError]: timed out"))
-        #expect(!TorManager.isRecoverableStorageError("Error [ClockSkew]: clock is behind"))
-        #expect(!TorManager.isRecoverableStorageError("Blocked: unable to connect to guard"))
-        #expect(!TorManager.isRecoverableStorageError(""))
+        // Transient permission, lock, and disk-space errors must never wipe persistent Tor guards.
+        #expect(TorManager.storageRemediation(for: "Error [CacheAccessFailed]: permission denied") == nil)
+        #expect(TorManager.storageRemediation(for: "Error [PersistentStateAccessFailed]: locked") == nil)
+        #expect(TorManager.storageRemediation(for: "Error [StorageIO]: read-only filesystem") == nil)
+        #expect(TorManager.storageRemediation(for: "Error [TorDirectoryError]: timed out") == nil)
+        #expect(TorManager.storageRemediation(for: "Error [ClockSkew]: clock is behind") == nil)
+        #expect(TorManager.storageRemediation(for: "Blocked: unable to connect to guard") == nil)
+        #expect(TorManager.storageRemediation(for: "") == nil)
     }
 
     @Test("Early non-storage Arti exit reports stall immediately with diagnostic summary")
@@ -162,30 +188,10 @@ struct TorManagerDiagnosticsTests {
         try Data("sentinel".utf8).write(to: sentinel)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let mock = MockArtiRuntimeState()
-        mock.onStart = { _, _, state in
-            // Simulate Arti starting then exiting immediately with a non-storage error.
+        let (manager, mock, _) = makeDiagnosticsHarness(tempDir: tempDir, bootstrapTimeout: 60.0) { _, _, state in
             state.set(running: false, progress: 0, summary: "Error [ClockSkew]: system clock is behind")
             return 0
         }
-
-        let runtime = ArtiRuntime(
-            start: { path, _ in mock.recordStart(path: path) },
-            stop: { mock.recordStop() },
-            isRunning: { mock.snapshot().running ? 1 : 0 },
-            bootstrapProgress: { mock.snapshot().progress },
-            bootstrapSummary: { mock.snapshot().summary },
-            probeSocks: { _ in mock.snapshot().socksReachable },
-            dataDirectoryURL: { tempDir },
-            bootstrapTimeout: 60.0,
-            socksProbeTimeout: 60.0,
-            pollIntervalNanoseconds: 10_000_000,
-            stopPollIntervalNanoseconds: 10_000_000
-        )
-
-        let manager = TorManager(runtime: runtime)
-        manager.setAutoStartAllowed(true)
-        manager.setAppForeground(true)
         manager.startIfNeeded()
 
         let stalled = await waitForCondition {
@@ -200,65 +206,58 @@ struct TorManagerDiagnosticsTests {
         #expect(FileManager.default.fileExists(atPath: sentinel.path))
     }
 
-    @Test("Corrupt storage exit automatically wipes Arti directory and retries once")
+    @Test("CacheCorrupted exit clears only arti/cache while preserving arti/state guards across triggers")
     @MainActor
     func corruptStorageExitAutoRecoversOnce() async throws {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("tor-diag-corrupt-recover-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        let corruptFile = tempDir.appendingPathComponent("corrupt.sqlite")
-        try Data("garbage".utf8).write(to: corruptFile)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
+        for triggerForegroundRestart in [false, true] {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("tor-diag-corrupt-recover-\(UUID().uuidString)", isDirectory: true)
+            let cacheDir = tempDir.appendingPathComponent("cache", isDirectory: true)
+            let stateDir = tempDir.appendingPathComponent("state", isDirectory: true)
+            try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+            let corruptCacheFile = cacheDir.appendingPathComponent("dir.sqlite3")
+            let guardsFile = stateDir.appendingPathComponent("guards.json")
+            try Data("garbage".utf8).write(to: corruptCacheFile)
+            try Data("{\"guards\":[\"pinned\"]}".utf8).write(to: guardsFile)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let mock = MockArtiRuntimeState()
-        mock.onStart = { attempt, path, state in
-            if attempt == 1 {
-                state.set(
-                    running: false,
-                    progress: 0,
-                    summary: "Error [CacheCorrupted]: sqlite database disk image is malformed",
-                    socksReachable: false
-                )
+            let (manager, mock, _) = makeDiagnosticsHarness(tempDir: tempDir) { attempt, path, state in
+                if attempt == 1 {
+                    state.set(
+                        running: false,
+                        progress: 0,
+                        summary: "Error [CacheCorrupted]: sqlite database disk image is malformed",
+                        socksReachable: false
+                    )
+                    return 0
+                }
+                let root = URL(fileURLWithPath: path, isDirectory: true)
+                let cacheWiped = !FileManager.default.fileExists(atPath: root.appendingPathComponent("cache/dir.sqlite3").path)
+                let guardsPreserved = FileManager.default.fileExists(atPath: root.appendingPathComponent("state/guards.json").path)
+                if cacheWiped && guardsPreserved {
+                    state.set(running: true, progress: 100, summary: "Ready", socksReachable: true)
+                } else {
+                    state.set(running: false, progress: 0, summary: "Error [CacheCorrupted]: still present or guards lost", socksReachable: false)
+                }
                 return 0
             }
-            // On the second attempt the corrupt file must have been wiped.
-            let wasWiped = !FileManager.default.fileExists(atPath: URL(fileURLWithPath: path).appendingPathComponent("corrupt.sqlite").path)
-            if wasWiped {
-                state.set(running: true, progress: 100, summary: "Ready", socksReachable: true)
+
+            if triggerForegroundRestart {
+                manager.ensureRunningOnForeground(forceRestart: true)
             } else {
-                state.set(running: false, progress: 0, summary: "Error [CacheCorrupted]: still present", socksReachable: false)
+                manager.startIfNeeded()
             }
-            return 0
+
+            let becameReady = await waitForCondition { manager.isReady }
+
+            #expect(becameReady)
+            #expect(!manager.bootstrapDidStall)
+            #expect(manager.bootstrapSummary == "Ready")
+            #expect(mock.snapshot().startCalls == 2)
+            #expect(!FileManager.default.fileExists(atPath: corruptCacheFile.path))
+            #expect(FileManager.default.fileExists(atPath: guardsFile.path))
         }
-
-        let runtime = ArtiRuntime(
-            start: { path, _ in mock.recordStart(path: path) },
-            stop: { mock.recordStop() },
-            isRunning: { mock.snapshot().running ? 1 : 0 },
-            bootstrapProgress: { mock.snapshot().progress },
-            bootstrapSummary: { mock.snapshot().summary },
-            probeSocks: { _ in mock.snapshot().socksReachable },
-            dataDirectoryURL: { tempDir },
-            bootstrapTimeout: 10.0,
-            socksProbeTimeout: 10.0,
-            pollIntervalNanoseconds: 10_000_000,
-            stopPollIntervalNanoseconds: 10_000_000
-        )
-
-        let manager = TorManager(runtime: runtime)
-        manager.setAutoStartAllowed(true)
-        manager.setAppForeground(true)
-        manager.startIfNeeded()
-
-        let becameReady = await waitForCondition {
-            manager.isReady
-        }
-
-        #expect(becameReady)
-        #expect(!manager.bootstrapDidStall)
-        #expect(manager.bootstrapSummary == "Ready")
-        #expect(mock.snapshot().startCalls == 2)
-        #expect(!FileManager.default.fileExists(atPath: corruptFile.path))
     }
 
     @Test("Persistent storage error stops after a single auto-recovery attempt")
@@ -269,8 +268,7 @@ struct TorManagerDiagnosticsTests {
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let mock = MockArtiRuntimeState()
-        mock.onStart = { _, _, state in
+        let (manager, mock, _) = makeDiagnosticsHarness(tempDir: tempDir) { _, _, state in
             state.set(
                 running: false,
                 progress: 0,
@@ -279,24 +277,6 @@ struct TorManagerDiagnosticsTests {
             )
             return 0
         }
-
-        let runtime = ArtiRuntime(
-            start: { path, _ in mock.recordStart(path: path) },
-            stop: { mock.recordStop() },
-            isRunning: { mock.snapshot().running ? 1 : 0 },
-            bootstrapProgress: { mock.snapshot().progress },
-            bootstrapSummary: { mock.snapshot().summary },
-            probeSocks: { _ in mock.snapshot().socksReachable },
-            dataDirectoryURL: { tempDir },
-            bootstrapTimeout: 10.0,
-            socksProbeTimeout: 10.0,
-            pollIntervalNanoseconds: 10_000_000,
-            stopPollIntervalNanoseconds: 10_000_000
-        )
-
-        let manager = TorManager(runtime: runtime)
-        manager.setAutoStartAllowed(true)
-        manager.setAppForeground(true)
         manager.startIfNeeded()
 
         let settledStalled = await waitForCondition {
@@ -317,8 +297,7 @@ struct TorManagerDiagnosticsTests {
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let mock = MockArtiRuntimeState()
-        mock.onStart = { attempt, _, state in
+        let (manager, mock, _) = makeDiagnosticsHarness(tempDir: tempDir) { attempt, _, state in
             if attempt == 1 {
                 state.set(running: false, progress: 0, summary: "", socksReachable: false)
                 return -3
@@ -326,24 +305,6 @@ struct TorManagerDiagnosticsTests {
             state.set(running: true, progress: 100, summary: "Ready", socksReachable: true)
             return 0
         }
-
-        let runtime = ArtiRuntime(
-            start: { path, _ in mock.recordStart(path: path) },
-            stop: { mock.recordStop() },
-            isRunning: { mock.snapshot().running ? 1 : 0 },
-            bootstrapProgress: { mock.snapshot().progress },
-            bootstrapSummary: { mock.snapshot().summary },
-            probeSocks: { _ in mock.snapshot().socksReachable },
-            dataDirectoryURL: { tempDir },
-            bootstrapTimeout: 10.0,
-            socksProbeTimeout: 10.0,
-            pollIntervalNanoseconds: 10_000_000,
-            stopPollIntervalNanoseconds: 10_000_000
-        )
-
-        let manager = TorManager(runtime: runtime)
-        manager.setAutoStartAllowed(true)
-        manager.setAppForeground(true)
         manager.startIfNeeded()
 
         let initiallyStalled = await waitForCondition {
@@ -362,68 +323,9 @@ struct TorManagerDiagnosticsTests {
         #expect(mock.snapshot().startCalls == 2)
     }
 
-    @Test("Storage-corruption auto-recovery succeeds immediately after foreground restart")
-    @MainActor
-    func corruptStorageExitAfterForegroundRestartRecoversAtomically() async throws {
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("tor-diag-fg-corrupt-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        let corruptFile = tempDir.appendingPathComponent("corrupt.sqlite")
-        try Data("garbage".utf8).write(to: corruptFile)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        let mock = MockArtiRuntimeState()
-        mock.onStart = { attempt, path, state in
-            if attempt == 1 {
-                state.set(
-                    running: false,
-                    progress: 0,
-                    summary: "Error [CacheCorrupted]: corrupt after foreground restart",
-                    socksReachable: false
-                )
-                return 0
-            }
-            let wasWiped = !FileManager.default.fileExists(atPath: URL(fileURLWithPath: path).appendingPathComponent("corrupt.sqlite").path)
-            if wasWiped {
-                state.set(running: true, progress: 100, summary: "Ready", socksReachable: true)
-            } else {
-                state.set(running: false, progress: 0, summary: "Error [CacheCorrupted]: still present", socksReachable: false)
-            }
-            return 0
-        }
-
-        let runtime = ArtiRuntime(
-            start: { path, _ in mock.recordStart(path: path) },
-            stop: { mock.recordStop() },
-            isRunning: { mock.snapshot().running ? 1 : 0 },
-            bootstrapProgress: { mock.snapshot().progress },
-            bootstrapSummary: { mock.snapshot().summary },
-            probeSocks: { _ in mock.snapshot().socksReachable },
-            dataDirectoryURL: { tempDir },
-            bootstrapTimeout: 10.0,
-            socksProbeTimeout: 10.0,
-            pollIntervalNanoseconds: 10_000_000,
-            stopPollIntervalNanoseconds: 10_000_000
-        )
-
-        let manager = TorManager(runtime: runtime)
-        manager.setAutoStartAllowed(true)
-        manager.setAppForeground(true)
-        manager.ensureRunningOnForeground(forceRestart: true)
-
-        let recovered = await waitForCondition {
-            manager.isReady
-        }
-
-        #expect(recovered)
-        #expect(!manager.bootstrapDidStall)
-        #expect(mock.snapshot().startCalls == 2)
-        #expect(!FileManager.default.fileExists(atPath: corruptFile.path))
-    }
-
     @Test("LocalResourceAlreadyInUse is not misclassified as corrupt-disk storage error")
     func localResourceAlreadyInUseIsNotRecoverableStorageError() {
-        #expect(!TorManager.isRecoverableStorageError("Error [LocalResourceAlreadyInUse]: state lock held"))
+        #expect(TorManager.storageRemediation(for: "Error [LocalResourceAlreadyInUse]: state lock held") == nil)
     }
 
     @Test("Foreground restart clears readiness and rebuilds URLSession before posting TorWillRestart")
@@ -969,6 +871,146 @@ struct TorManagerDiagnosticsTests {
         #expect(!FileManager.default.fileExists(atPath: tempDir.path))
     }
 
+    @Test("Superseded start does not remove the state directory while a panic wipe removes it")
+    @MainActor
+    func supersededStartDirectoryRemovalWaitsForPanicTransaction() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tor-diag-panic-supersede-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let mock = MockArtiRuntimeState()
+        let startGate = AsyncGate()
+        let executorStopGate = AsyncGate()
+        let checkInsidePanicTransaction = OSAllocatedUnfairLock(initialState: false)
+        let removedInsidePanicTransaction = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        mock.onStart = { _, _, state in
+            startGate.pauseOnBackgroundThread()
+            try? Data("lock".utf8).write(to: tempDir.appendingPathComponent("state.lock"))
+            state.set(running: true, progress: 100, summary: "Ready", socksReachable: true)
+            return 0
+        }
+
+        let runtime = ArtiRuntime(
+            start: { path, _ in mock.recordStart(path: path) },
+            stop: {
+                let result = mock.recordStop()
+                // Only the lifecycle executor stops Arti off the main thread:
+                // here, the superseded start. Hold it before its own removal.
+                if !Thread.isMainThread {
+                    executorStopGate.pauseOnBackgroundThread()
+                }
+                return result
+            },
+            isRunning: {
+                let shouldCheck = Thread.isMainThread && checkInsidePanicTransaction.withLock { armed in
+                    defer { armed = false }
+                    return armed
+                }
+                if shouldCheck {
+                    // The panic wipe polls here inside its transaction, before
+                    // it removes the directory. Let the superseded start go on,
+                    // then check that its removal does not run now.
+                    executorStopGate.release()
+                    let deadline = Date().addingTimeInterval(TestConstants.negativeWaitWindow)
+                    var removed = false
+                    while Date() < deadline {
+                        if !FileManager.default.fileExists(atPath: tempDir.path) {
+                            removed = true
+                            break
+                        }
+                        usleep(5_000)
+                    }
+                    removedInsidePanicTransaction.withLock { [removed] result in result = removed }
+                }
+                return mock.snapshot().running ? 1 : 0
+            },
+            bootstrapProgress: { mock.snapshot().progress },
+            bootstrapSummary: { mock.snapshot().summary },
+            probeSocks: { _ in false },
+            dataDirectoryURL: { tempDir },
+            bootstrapTimeout: 10.0,
+            socksProbeTimeout: 10.0,
+            pollIntervalNanoseconds: 10_000_000,
+            stopPollIntervalNanoseconds: 10_000_000
+        )
+
+        let manager = TorManager(runtime: runtime, notificationCenter: NotificationCenter())
+        manager.setAutoStartAllowed(true)
+        manager.setAppForeground(true)
+        manager.startIfNeeded()
+        let startTask = manager.activeStartTask
+
+        // Supersede the in-flight start without a panic, so its start
+        // transaction finishes and it reaches its own stop.
+        await startGate.waitUntilEntered()
+        manager.goDormantOnBackground()
+        startGate.release()
+        await executorStopGate.waitUntilEntered()
+        #expect(FileManager.default.fileExists(atPath: tempDir.path))
+
+        checkInsidePanicTransaction.withLock { $0 = true }
+        let wiped = manager.wipeStateDirectoryForPanic()
+
+        #expect(wiped)
+        #expect(removedInsidePanicTransaction.withLock { $0 } == false)
+        #expect(!FileManager.default.fileExists(atPath: tempDir.path))
+
+        await startTask?.value
+        #expect(mock.snapshot().startCalls == 1)
+        #expect(!mock.snapshot().running)
+        #expect(!FileManager.default.fileExists(atPath: tempDir.path))
+    }
+
+    @Test("Superseded start without a panic wipe keeps the state directory")
+    @MainActor
+    func supersededStartWithoutPanicKeepsStateDirectory() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tor-diag-supersede-keep-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let mock = MockArtiRuntimeState()
+        let startGate = AsyncGate()
+        let marker = tempDir.appendingPathComponent("state.lock")
+        mock.onStart = { _, _, state in
+            startGate.pauseOnBackgroundThread()
+            try? Data("lock".utf8).write(to: marker)
+            state.set(running: true, progress: 100, summary: "Ready", socksReachable: true)
+            return 0
+        }
+
+        let runtime = ArtiRuntime(
+            start: { path, _ in mock.recordStart(path: path) },
+            stop: { mock.recordStop() },
+            isRunning: { mock.snapshot().running ? 1 : 0 },
+            bootstrapProgress: { mock.snapshot().progress },
+            bootstrapSummary: { mock.snapshot().summary },
+            probeSocks: { _ in false },
+            dataDirectoryURL: { tempDir },
+            bootstrapTimeout: 10.0,
+            socksProbeTimeout: 10.0,
+            pollIntervalNanoseconds: 10_000_000,
+            stopPollIntervalNanoseconds: 10_000_000
+        )
+
+        let manager = TorManager(runtime: runtime, notificationCenter: NotificationCenter())
+        manager.setAutoStartAllowed(true)
+        manager.setAppForeground(true)
+        manager.startIfNeeded()
+        let startTask = manager.activeStartTask
+
+        await startGate.waitUntilEntered()
+        manager.goDormantOnBackground()
+        startGate.release()
+        await startTask?.value
+
+        // Dormancy supersedes the start, so it stops Arti. Only a panic wipe
+        // removes the guard and consensus state.
+        #expect(mock.snapshot().startCalls == 1)
+        #expect(mock.snapshot().stopCalls == 1)
+        #expect(!mock.snapshot().running)
+        #expect(FileManager.default.fileExists(atPath: marker.path))
+    }
+
     @Test("startIfNeeded while restart pending with didStart false never wedges restarting")
     @MainActor
     func startIfNeededWhileRestartPendingWithDidStartFalseDoesNotWedgeRestarting() async throws {
@@ -1398,6 +1440,10 @@ struct TorManagerDiagnosticsTests {
         manager.setAutoStartAllowed(true)
         manager.setAppForeground(true)
         manager.startIfNeeded()
+        // The start runs in a detached task. On a busy runner, going dormant
+        // can supersede it before it reaches Arti, and then only the restart
+        // below starts Arti. Let the first start land so the count reaches 2.
+        #expect(await waitForCondition { mock.snapshot().startCalls == 1 })
 
         @MainActor
         func expectImmediateWaiterDrain(
@@ -1509,8 +1555,8 @@ struct TorManagerDiagnosticsTests {
                 stopCalls += 1
                 running = false
                 progress = 0
-                // Exceed `restartArti`'s 40-poll stop budget so `executor.start`
-                // encounters `isRunning() == 1` (simulating `IS_REAPING`).
+                // Simulate a runtime that needs more than the original 40 stop
+                // polls but exits within the combined restart reaping budget.
                 reapingPollsRemaining = 45
                 return 0
             }
@@ -1592,9 +1638,9 @@ struct TorManagerDiagnosticsTests {
         )
 
         let center = NotificationCenter()
-        var stopCount = 0
+        let stopCount = OSAllocatedUnfairLock(initialState: 0)
         let token = center.addObserver(forName: .TorDidStop, object: nil, queue: nil) { _ in
-            stopCount += 1
+            stopCount.withLock { $0 += 1 }
         }
         defer { center.removeObserver(token) }
 
@@ -1602,7 +1648,7 @@ struct TorManagerDiagnosticsTests {
 
         // Idle shutdown does not emit `.TorDidStop`.
         manager.shutdownCompletely()
-        #expect(stopCount == 0)
+        #expect(stopCount.withLock { $0 } == 0)
 
         // Active bootstrap shut down by reachability loss emits `.TorDidStop` synchronously.
         manager.setAutoStartAllowed(true)
@@ -1611,7 +1657,491 @@ struct TorManagerDiagnosticsTests {
         #expect(await waitForCondition { mock.snapshot().startCalls == 1 })
 
         manager.shutdownCompletely()
-        #expect(stopCount == 1)
+        #expect(stopCount.withLock { $0 } == 1)
         #expect(await waitForCondition { mock.snapshot().stopCalls == 1 })
+    }
+
+    @Test("wipeStateDirectoryForPanic fails closed when reaper outlasts poll and re-wipes before fresh start")
+    @MainActor
+    func wipeStateDirectoryForPanicFailsClosedAndRewipesWhenReaperOutlastsPoll() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("arti-panic-reaper-outlast-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        final class SlowReapPanicBox: @unchecked Sendable {
+            private let lock = NSLock()
+            let dir: URL
+            var running = false
+            var reaping = false
+            var progress: Int32 = 0
+            var startCalls = 0
+            var stopCalls = 0
+            var prePanicResiduePresentAtSecondStart = false
+
+            init(dir: URL) { self.dir = dir }
+
+            func start() -> Int32 {
+                lock.lock()
+                defer { lock.unlock() }
+                if running || reaping { return -1 }
+                startCalls += 1
+                if startCalls == 1 {
+                    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    try? Data("pre-panic-guard".utf8).write(to: dir.appendingPathComponent("guards.json"))
+                } else {
+                    prePanicResiduePresentAtSecondStart = FileManager.default.fileExists(
+                        atPath: dir.appendingPathComponent("late-reaper-flush.sqlite").path
+                    )
+                }
+                running = true
+                progress = 100
+                return 0
+            }
+
+            func stop() -> Int32 {
+                lock.lock()
+                defer { lock.unlock() }
+                stopCalls += 1
+                if running {
+                    running = false
+                    reaping = true
+                    progress = 0
+                    return 1
+                }
+                return reaping ? 1 : -1
+            }
+
+            func finishReaperAfterLateFlush() {
+                lock.lock()
+                defer { lock.unlock() }
+                // Simulate an un-aborted blocking job recreating a file right
+                // before the background reaper exits.
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try? Data("late-pre-panic-write".utf8).write(
+                    to: dir.appendingPathComponent("late-reaper-flush.sqlite")
+                )
+                reaping = false
+            }
+
+            func isRunning() -> Int32 {
+                lock.lock()
+                defer { lock.unlock() }
+                if running { return 1 }
+                if reaping { return 1 } // Matches pinned binary (1 while IS_REAPING)
+                return 0
+            }
+
+            func snapshot() -> (running: Bool, reaping: Bool, progress: Int32, startCalls: Int, stopCalls: Int, residueAtSecondStart: Bool) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (running, reaping, progress, startCalls, stopCalls, prePanicResiduePresentAtSecondStart)
+            }
+        }
+
+        let box = SlowReapPanicBox(dir: tempDir)
+        let runtime = ArtiRuntime(
+            start: { _, _ in box.start() },
+            stop: { box.stop() },
+            isRunning: { box.isRunning() },
+            bootstrapProgress: { box.snapshot().progress },
+            bootstrapSummary: { box.snapshot().progress >= 100 ? "Ready" : "" },
+            probeSocks: { _ in box.snapshot().running && box.snapshot().progress >= 100 },
+            dataDirectoryURL: { tempDir },
+            bootstrapTimeout: 5.0,
+            socksProbeTimeout: 5.0,
+            pollIntervalNanoseconds: 5_000_000,
+            stopPollIntervalNanoseconds: 2_000_000,
+            panicStopPollMicroseconds: 50
+        )
+
+        let manager = TorManager(runtime: runtime, notificationCenter: NotificationCenter())
+        manager.setAutoStartAllowed(true)
+        manager.setAppForeground(true)
+        manager.startIfNeeded()
+        #expect(await waitForCondition { manager.isReady && box.snapshot().startCalls == 1 })
+
+        // Reaper outlasts `wipeStateDirectoryForPanic()`'s bounded poll: must return
+        // `false` so durable panic-recovery markers stay pending.
+        let wiped = manager.wipeStateDirectoryForPanic()
+        #expect(!wiped)
+
+        // Post-panic restart (e.g. #2197 temporary Tor hold) arrives while reaper is
+        // still unwinding: must NOT misclassify `isRunning() == 1` as `.alreadyRunning`
+        // and must NOT lose the deferred panic wipe before the fresh run starts.
+        Task.detached {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+            box.finishReaperAfterLateFlush()
+        }
+        manager.startIfNeeded()
+
+        #expect(await waitForCondition {
+            box.snapshot().startCalls == 2 && manager.isReady
+        })
+        #expect(!box.snapshot().residueAtSecondStart)
+        #expect(!FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("late-reaper-flush.sqlite").path))
+    }
+
+    @Test("Failed restart drains awaitReady waiters immediately and preserves reaper wait for subsequent start")
+    @MainActor
+    func failedStartDrainsReadyWaitersImmediatelyAndPreservesReaperWaitOnRetry() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("arti-failed-start-reaper-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        final class LongReapBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var running = false
+            var reaping = false
+            var progress: Int32 = 0
+            var startCalls = 0
+
+            func start() -> Int32 {
+                lock.lock()
+                defer { lock.unlock() }
+                startCalls += 1
+                if reaping { return -1 }
+                running = true
+                progress = 100
+                return 0
+            }
+
+            func stop() -> Int32 {
+                lock.lock()
+                defer { lock.unlock() }
+                running = false
+                reaping = true
+                progress = 0
+                return 1
+            }
+
+            func clearReap() {
+                lock.lock()
+                defer { lock.unlock() }
+                reaping = false
+            }
+
+            func isRunning() -> Int32 {
+                lock.lock()
+                defer { lock.unlock() }
+                return (running || reaping) ? 1 : 0
+            }
+
+            func snapshot() -> (running: Bool, progress: Int32, startCalls: Int) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (running, progress, startCalls)
+            }
+        }
+
+        let box = LongReapBox()
+        let runtime = ArtiRuntime(
+            start: { _, _ in box.start() },
+            stop: { box.stop() },
+            isRunning: { box.isRunning() },
+            bootstrapProgress: { box.snapshot().progress },
+            bootstrapSummary: { box.snapshot().progress >= 100 ? "Ready" : "" },
+            probeSocks: { _ in box.snapshot().running && box.snapshot().progress >= 100 },
+            dataDirectoryURL: { tempDir },
+            bootstrapTimeout: 30.0,
+            socksProbeTimeout: 30.0,
+            pollIntervalNanoseconds: 5_000_000,
+            stopPollIntervalNanoseconds: 1_000_000
+        )
+
+        let manager = TorManager(runtime: runtime, notificationCenter: NotificationCenter())
+        manager.setAutoStartAllowed(true)
+        manager.setAppForeground(true)
+        manager.startIfNeeded()
+        #expect(await waitForCondition { manager.isReady && box.snapshot().startCalls == 1 })
+
+        // Restart while reaper stays wedged past stop's poll budget -> restart defers cleanly
+        // without calling `start()` on top of the reaping runtime and drains waiters immediately.
+        manager.ensureRunningOnForeground(forceRestart: true)
+        // The waiter's own timeout is far beyond the settle deadline, so a
+        // `false` inside that deadline can only come from the deferred restart
+        // draining the waiter, not from the waiter timing out.
+        let firstWaitResult = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        let firstWait = Task {
+            let ready = await manager.awaitReady(timeout: 600.0)
+            firstWaitResult.withLock { $0 = ready }
+        }
+        defer { firstWait.cancel() }
+        #expect(await waitForCondition { firstWaitResult.withLock { $0 } == false })
+        #expect(manager.readyWaiterCount == 0)
+        #expect(box.snapshot().startCalls == 1)
+
+        // Next `awaitReady()` arrives while reaper is STILL unwinding (`isRunning() == 1`),
+        // then reaper finishes 20 ms later: must wait and invoke `start()` (#2), NOT return `.alreadyRunning`.
+        Task.detached {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+            box.clearReap()
+        }
+        let recovered = await manager.awaitReady(timeout: 5.0)
+        #expect(recovered)
+        #expect(box.snapshot().startCalls == 2)
+        #expect(manager.isReady)
+    }
+
+    @Test("Same-turn shutdownCompletely followed by wipeStateDirectoryForPanic does not double-stop")
+    @MainActor
+    func sameTurnShutdownAndPanicWipeDoNotDoubleStop() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("arti-same-turn-panic-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let mock = MockArtiRuntimeState()
+        mock.onStart = { _, _, state in
+            state.set(running: true, progress: 100, summary: "Ready", socksReachable: true)
+            return 0
+        }
+        let runtime = ArtiRuntime(
+            start: { path, _ in mock.recordStart(path: path) },
+            stop: { mock.recordStop() },
+            isRunning: { mock.snapshot().running ? 1 : 0 },
+            bootstrapProgress: { mock.snapshot().progress },
+            bootstrapSummary: { mock.snapshot().summary },
+            probeSocks: { _ in mock.snapshot().socksReachable },
+            dataDirectoryURL: { tempDir },
+            bootstrapTimeout: 5.0,
+            socksProbeTimeout: 5.0,
+            pollIntervalNanoseconds: 5_000_000,
+            stopPollIntervalNanoseconds: 2_000_000,
+            panicStopPollMicroseconds: 50
+        )
+
+        let manager = TorManager(runtime: runtime, notificationCenter: NotificationCenter())
+        manager.setAutoStartAllowed(true)
+        manager.setAppForeground(true)
+        manager.startIfNeeded()
+        #expect(await waitForCondition { manager.isReady && mock.snapshot().startCalls == 1 })
+
+        try Data("guard".utf8).write(to: tempDir.appendingPathComponent("guards.json"))
+
+        // Exact `ChatViewModel.panicClearAllData()` synchronous `@MainActor` sequence:
+        manager.shutdownCompletely()
+        let wiped = manager.wipeStateDirectoryForPanic()
+        #expect(wiped)
+        #expect(mock.snapshot().stopCalls == 1)
+
+        // Let queued tasks drain: superseded `shutdownCompletely()` must not issue
+        // a redundant second `runtime.stop()` after synchronous panic wipe succeeded.
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        #expect(mock.snapshot().stopCalls == 1)
+    }
+
+    @Test("Three-state isRunning == 2 (stopping) triggers immediate early-exit detection and never classifies as alreadyRunning")
+    @MainActor
+    func stoppingStatusTwoTriggersImmediateEarlyExitAndWaitsBeforeStart() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("arti-three-state-stopping-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let status = OSAllocatedUnfairLock(initialState: Int32(2))
+        let startCalls = OSAllocatedUnfairLock(initialState: 0)
+        let summary = OSAllocatedUnfairLock(initialState: "Stopping (awaiting runtime teardown)...")
+
+        let runtime = ArtiRuntime(
+            start: { _, _ in
+                let call = startCalls.withLock {
+                    $0 += 1
+                    return $0
+                }
+                if call == 1 {
+                    // Simulate early exit whose background reaper is still unwinding (`2`).
+                    status.withLock { $0 = 2 }
+                    summary.withLock { $0 = "Error [SocksBind]: Address already in use" }
+                    return 0
+                }
+                status.withLock { $0 = 1 }
+                summary.withLock { $0 = "Ready" }
+                return 0
+            },
+            stop: {
+                status.withLock { $0 = 0 }
+                return 0
+            },
+            isRunning: { status.withLock { $0 } },
+            bootstrapProgress: { status.withLock { $0 == 1 ? 100 : 0 } },
+            bootstrapSummary: { summary.withLock { $0 } },
+            probeSocks: { _ in status.withLock { $0 == 1 } },
+            dataDirectoryURL: { tempDir },
+            bootstrapTimeout: 30.0,
+            socksProbeTimeout: 30.0,
+            pollIntervalNanoseconds: 5_000_000,
+            stopPollIntervalNanoseconds: 2_000_000
+        )
+
+        let manager = TorManager(runtime: runtime, notificationCenter: NotificationCenter())
+        manager.setAutoStartAllowed(true)
+        manager.setAppForeground(true)
+
+        // Initially `status == 2` (prior runtime still stopping) even on a fresh manager
+        // where `awaitingFreshStartAfterStop == false`: must wait for `0` rather than
+        // returning `.alreadyRunning`, then call `start()` (#1) and detect early exit
+        // immediately (`status == 2 != 1`) without waiting for the 30s bootstrap deadline.
+        Task.detached {
+            try? await Task.sleep(nanoseconds: 15_000_000)
+            status.withLock { $0 = 0 }
+        }
+        manager.startIfNeeded()
+        #expect(await waitForCondition(timeout: 3.0) {
+            startCalls.withLock { $0 == 1 } && manager.bootstrapDidStall && !manager.isStarting
+        })
+        #expect(manager.bootstrapSummary.contains("[SocksBind]"))
+    }
+
+    @Test("Manual retryBootstrap does not re-wipe guards after auto-recovery allowance is spent and honors cooldown")
+    @MainActor
+    func retryBootstrapDoesNotReWipeGuardsAndHonorsCooldown() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tor-diag-retry-guard-preserve-\(UUID().uuidString)", isDirectory: true)
+        let stateDir = tempDir.appendingPathComponent("state", isDirectory: true)
+        try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+        let guardsFile = stateDir.appendingPathComponent("guards.json")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let (manager, mock, _) = makeDiagnosticsHarness(
+            tempDir: tempDir,
+            restartCooldown: 0.25
+        ) { attempt, path, state in
+            let root = URL(fileURLWithPath: path, isDirectory: true)
+            let statePath = root.appendingPathComponent("state", isDirectory: true)
+            try? FileManager.default.createDirectory(at: statePath, withIntermediateDirectories: true)
+            let gFile = statePath.appendingPathComponent("guards.json")
+            if !FileManager.default.fileExists(atPath: gFile.path) {
+                try? Data("attempt-\(attempt)".utf8).write(to: gFile)
+            }
+            state.set(
+                running: false,
+                progress: 0,
+                summary: "Error [PersistentStateCorrupted]: invalid json",
+                socksReachable: false
+            )
+            return 0
+        }
+
+        try Data("attempt-0".utf8).write(to: guardsFile)
+        manager.startIfNeeded()
+
+        #expect(await waitForCondition {
+            manager.bootstrapDidStall && !manager.isReadyOrStarting && mock.snapshot().startCalls == 2
+        })
+        // Attempt 2 wrote fresh guards after the single allowed auto-wipe.
+        #expect((try? String(contentsOf: guardsFile, encoding: .utf8)) == "attempt-2")
+
+        // Immediate manual retry within cooldown is throttled.
+        manager.retryBootstrap()
+        #expect(mock.snapshot().startCalls == 2)
+
+        try? await Task.sleep(nanoseconds: 280_000_000)
+        // Manual retry after cooldown restarts Arti WITHOUT wiping `attempt-2` guards again.
+        manager.retryBootstrap()
+        #expect(await waitForCondition {
+            mock.snapshot().startCalls == 3 && !manager.isReadyOrStarting
+        })
+        #expect((try? String(contentsOf: guardsFile, encoding: .utf8)) == "attempt-2")
+    }
+
+    @Test("shutdownCompletely resets bootstrapDidStall; nil dataDirectoryURL and aborted auto-recovery do not strand didStart")
+    @MainActor
+    func shutdownClearsStallAndAbortedRecoveryDoesNotStrandDidStart() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tor-diag-unstrand-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let provideDirectory = OSAllocatedUnfairLock(initialState: false)
+        let mock = MockArtiRuntimeState()
+        mock.onStart = { attempt, _, state in
+            if attempt == 1 {
+                state.set(running: false, progress: 0, summary: "Error [CacheCorrupted]: bad sqlite", socksReachable: false)
+                return 0
+            }
+            state.set(running: true, progress: 100, summary: "Ready", socksReachable: true)
+            return 0
+        }
+        let runtime = ArtiRuntime(
+            start: { path, _ in mock.recordStart(path: path) },
+            stop: { mock.recordStop() },
+            isRunning: { mock.snapshot().running ? 1 : 0 },
+            bootstrapProgress: { mock.snapshot().progress },
+            bootstrapSummary: { mock.snapshot().summary },
+            probeSocks: { _ in mock.snapshot().socksReachable },
+            dataDirectoryURL: { provideDirectory.withLock { $0 } ? tempDir : nil },
+            bootstrapTimeout: 10.0,
+            socksProbeTimeout: 10.0,
+            pollIntervalNanoseconds: 10_000_000,
+            stopPollIntervalNanoseconds: 10_000_000
+        )
+        let manager = TorManager(runtime: runtime, notificationCenter: NotificationCenter())
+        manager.setAutoStartAllowed(true)
+        manager.setAppForeground(true)
+
+        // 1. `dataDirectoryURL() == nil` stalls cleanly without stranding `didStart`,
+        //    and `shutdownCompletely()` clears `bootstrapDidStall`.
+        manager.startIfNeeded()
+        #expect(manager.bootstrapDidStall)
+        #expect(!manager.isStarting)
+        manager.shutdownCompletely()
+        #expect(!manager.bootstrapDidStall)
+
+        // 2. Subsequent `startIfNeeded()` proceeds once directory is available; if
+        //    foreground drops right as auto-recovery claims `restarting`, `TorManager`
+        //    unstrands `didStart` so the next foreground `startIfNeeded()` recovers.
+        provideDirectory.withLock { $0 = true }
+        manager.startIfNeeded()
+        #expect(await waitForCondition { mock.snapshot().startCalls >= 1 })
+        manager.setAppForeground(false)
+        #expect(await waitForCondition { !manager.restarting && !manager.isStarting })
+
+        manager.setAppForeground(true)
+        if !manager.isReady {
+            manager.startIfNeeded()
+        }
+        #expect(await waitForCondition { manager.isReady })
+    }
+
+    @Test("Timed-out stop skips directory unlink while prior runtime is still reaping, and UTF-8 decoder handles split bytes")
+    @MainActor
+    func timedOutReaperSkipsDirectoryUnlinkAndSummaryDecoderRepairsSplitUTF8() async throws {
+        // 1. Split multi-byte UTF-8 sequence (3-byte '—' E2 80 94 cut after E2 80) keeps ASCII prefix intact.
+        let prefix = Array("Error [CacheCorrupted]: path ".utf8).map { CChar(bitPattern: $0) }
+        let splitUTF8 = prefix + [CChar(bitPattern: 0xE2), CChar(bitPattern: 0x80), 0]
+        let decoded = TorManager.decodeBootstrapSummaryBuffer(splitUTF8, written: Int32(splitUTF8.count - 1))
+        #expect(decoded.hasPrefix("Error [CacheCorrupted]: path "))
+        #expect(TorManager.storageRemediation(for: decoded) == .clearCache)
+
+        // 2. While `isRunning() != 0` (`IS_REAPING`) outlives `stop`'s poll budget, `clearState` must not unlink open files.
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tor-diag-reap-skip-unlink-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let openDB = tempDir.appendingPathComponent("open.sqlite")
+        try Data("active-wal".utf8).write(to: openDB)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let runtime = ArtiRuntime(
+            start: { _, _ in -1 },
+            stop: { 0 },
+            isRunning: { 1 },
+            bootstrapProgress: { 0 },
+            bootstrapSummary: { "Error [StartFailed]: rc=-1" },
+            probeSocks: { _ in false },
+            dataDirectoryURL: { tempDir },
+            bootstrapTimeout: 1.0,
+            socksProbeTimeout: 1.0,
+            pollIntervalNanoseconds: 5_000_000,
+            stopPollIntervalNanoseconds: 1_000_000
+        )
+        let manager = TorManager(runtime: runtime, notificationCenter: NotificationCenter())
+        manager.setAutoStartAllowed(true)
+        manager.setAppForeground(true)
+        manager.retryBootstrap(clearState: true)
+        await manager.activeRestartTask?.value
+
+        #expect(FileManager.default.fileExists(atPath: openDB.path))
     }
 }

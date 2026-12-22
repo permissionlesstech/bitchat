@@ -331,6 +331,65 @@ struct ChatVerificationCoordinatorContextTests {
         #expect(context.postedLocalNotifications.count == 1)
         #expect(context.sentResponses.count == 2)
     }
+
+    @MainActor
+    @Test func noiseCallbacksNoOpAfterContextDeallocates() async throws {
+        weak var weakContext: MockChatVerificationContext?
+        let coordinator: ChatVerificationCoordinator
+        let callbacks: (onPeerAuthenticated: (PeerID, String) -> Void, onHandshakeRequired: (PeerID) -> Void)
+
+        do {
+            let context = MockChatVerificationContext()
+            weakContext = context
+            coordinator = ChatVerificationCoordinator(context: context)
+            coordinator.setupNoiseCallbacks()
+            callbacks = try #require(context.installedCallbacks)
+        }
+
+        #expect(weakContext == nil)
+        let peerID = PeerID(str: "1122334455667788")
+        callbacks.onPeerAuthenticated(peerID, String(repeating: "f", count: 64))
+        callbacks.onHandshakeRequired(peerID)
+        await waitForMainQueue()
+        _ = coordinator
+    }
+
+    @MainActor
+    @Test func verifyAuthenticatedFingerprint_pinsLiveNoiseKeyAndRejectsStaleOrRotatedSession() {
+        let context = MockChatVerificationContext()
+        let coordinator = ChatVerificationCoordinator(context: context)
+        let peerID = PeerID(str: "1122334455667788")
+        let liveKey = Data(repeating: 0xAA, count: 32)
+        let liveFingerprint = liveKey.sha256Fingerprint()
+        let rotatedKey = Data(repeating: 0xBB, count: 32)
+        let staleCachedFingerprint = Data(repeating: 0xEE, count: 32).sha256Fingerprint()
+
+        // Seed unifiedPeerService cache with a stale/different fingerprint for the same short ID.
+        context.fingerprintsByPeerID[peerID] = staleCachedFingerprint
+
+        // 1. Without an active Noise session, commit must fail closed.
+        #expect(!coordinator.verifyAuthenticatedFingerprint(liveFingerprint, for: peerID))
+        #expect(context.identityVerifiedCalls.isEmpty)
+
+        // 2. Active Noise session with a DIFFERENT key (session rotated since SAS) must fail closed.
+        context.establishedNoiseSessions = [peerID]
+        context.noiseSessionKeysByPeerID[peerID] = rotatedKey
+        #expect(!coordinator.verifyAuthenticatedFingerprint(liveFingerprint, for: peerID))
+        #expect(context.identityVerifiedCalls.isEmpty)
+        #expect(context.vouchToConnectedVerifiedPeersCount == 0)
+
+        // 3. Active Noise session matching the SAS-bound key pins the live session fingerprint
+        // (never the stale unifiedPeerService cache entry).
+        context.noiseSessionKeysByPeerID[peerID] = liveKey
+        #expect(coordinator.verifyAuthenticatedFingerprint(liveFingerprint.uppercased(), for: peerID))
+        #expect(context.identityVerifiedCalls.count == 1)
+        #expect(context.identityVerifiedCalls.first?.fingerprint == liveFingerprint)
+        #expect(context.identityVerifiedCalls.first?.verified == true)
+        #expect(context.storedVerifiedCalls.first?.fingerprint == liveFingerprint)
+        #expect(context.saveIdentityStateCount == 1)
+        #expect(context.updatedEncryptionStatusPeers == [peerID])
+        #expect(context.vouchToConnectedVerifiedPeersCount == 1)
+    }
 }
 
 /// The installed callbacks hop through `DispatchQueue.main.async`; tests must

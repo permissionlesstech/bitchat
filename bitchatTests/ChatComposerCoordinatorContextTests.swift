@@ -254,10 +254,45 @@ struct ChatComposerCoordinatorContextTests {
         let coordinator = ChatComposerCoordinator(context: context)
         let precomposed = "caf\u{00E9}"
         let decomposed = "cafe\u{0301}"
-        context.meshNicknamesByPeerID = [PeerID(str: "1111111111111111"): precomposed]
+        let nonPrecomposable = "q\u{0301}"
+        let indicNFC = "नमस्ते"
+        context.meshNicknamesByPeerID = [
+            PeerID(str: "1111111111111111"): precomposed,
+            PeerID(str: "2222222222222222"): nonPrecomposable,
+            PeerID(str: "3333333333333333"): indicNFC
+        ]
 
-        let mentions = coordinator.parseMentions(from: "hi @\(decomposed)")
-        #expect(mentions == [precomposed])
+        let mentions = coordinator.parseMentions(
+            from: "hi @\(decomposed) and @\(nonPrecomposable) and @\(indicNFC)"
+        )
+        #expect(mentions.count == 3)
+        #expect(Array(mentions[0].unicodeScalars) == Array(precomposed.unicodeScalars))
+        #expect(Array(mentions[1].unicodeScalars) == Array(nonPrecomposable.unicodeScalars))
+        #expect(Array(mentions[2].unicodeScalars) == Array(indicNFC.unicodeScalars))
+    }
+
+    @Test @MainActor
+    func parseMentions_skipsOversizedCombiningMarkTokensAndRejectsLeadingBareMarks() {
+        let context = MockChatComposerContext()
+        let coordinator = ChatComposerCoordinator(context: context)
+        context.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pru"))
+        let overlong = "a" + String(repeating: "\u{0300}", count: 600)
+        let leadingMark = "\u{0301}alice"
+        let leadingHalfwidthMark = "\u{FF9E}alice"
+        context.geoNicknames[String(repeating: "aa", count: 32)] = overlong
+        context.geoNicknames[String(repeating: "bb", count: 32)] = leadingMark
+        context.geoNicknames[String(repeating: "cc", count: 32)] = leadingHalfwidthMark
+        context.meshNicknamesByPeerID = [PeerID(str: "1111111111111111"): "alice"]
+
+        let mentions = coordinator.parseMentions(
+            from: "hi @\(overlong) @\(leadingMark) @\(leadingHalfwidthMark) @alice"
+        )
+        #expect(mentions == ["alice"])
+
+        // Cap scanned mention matches at 64 so a flood of `@u0 @u1 ...` cannot
+        // allocate unbounded candidates before `@alice` at position 80.
+        let flood = (0..<80).map { "@u\($0)" }.joined(separator: " ") + " @alice"
+        #expect(coordinator.parseMentions(from: flood).isEmpty)
     }
 
     @Test @MainActor
@@ -275,5 +310,30 @@ struct ChatComposerCoordinatorContextTests {
         )
 
         #expect(Set(mentions.map { $0.lowercased() }) == ["me#\(mySuffix)", "bob#\(peerSuffix)"])
+    }
+
+    @Test @MainActor
+    func parseMentions_acceptsMaxLengthNostrNicknameWithGeohashSuffix() {
+        let context = MockChatComposerContext()
+        let coordinator = ChatComposerCoordinator(context: context)
+        context.activeChannel = .location(GeohashChannel(level: .city, geohash: "u4pru"))
+        // Inbound Nostr admits `"n"` tag values up to this many bytes, and
+        // autocomplete appends a five-byte `#abcd` suffix on top of that.
+        let maxNick = String(repeating: "a", count: TransportConfig.nostrMaxEventTagValueBytes)
+        let overNick = String(repeating: "b", count: TransportConfig.nostrMaxEventTagValueBytes + 1)
+        let maxPubkey = String(repeating: "cd", count: 32)
+        let overPubkey = String(repeating: "ef", count: 32)
+        context.geoNicknames[maxPubkey] = maxNick
+        context.geoNicknames[overPubkey] = overNick
+
+        let maxToken = "\(maxNick)#\(maxPubkey.suffix(4))"
+        let overToken = "\(overNick)#\(overPubkey.suffix(4))"
+        let mentions = coordinator.parseMentions(
+            from: "hi @\(maxToken) and @\(maxNick) and @\(overToken) and @\(overNick)"
+        )
+
+        // The suffix does not count against the nickname ceiling, but a
+        // nickname over the ceiling is still skipped with or without one.
+        #expect(mentions == [maxToken, maxNick])
     }
 }

@@ -6,6 +6,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+#if DEBUG
 import BitFoundation
 import Foundation
 
@@ -26,3 +27,4 @@ extension BitchatMessage {
         )
     }
 }
+#endif
