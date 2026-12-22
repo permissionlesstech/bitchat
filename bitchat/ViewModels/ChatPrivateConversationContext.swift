@@ -84,6 +84,20 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     @discardableResult
     func markGeoDeliveryAckSent(_ messageID: String, fromIdentity identityPubkeyHex: String) -> Bool
     func hasSentGeoDeliveryAck(_ messageID: String, fromIdentity identityPubkeyHex: String) -> Bool
+    /// Removes a previously recorded DELIVERED ACK marker when NIP-01 `OK`
+    /// fails so the ACK can be retried cleanly on reconnect/backoff.
+    func unmarkGeoDeliveryAckSent(_ messageID: String, fromIdentity identityPubkeyHex: String)
+    /// True while persisted private history has not finished restoring yet
+    /// (cold launch or locked-screen wake), so authenticated receipts for
+    /// unknown message IDs are buffered and replayed once history loads.
+    var shouldBufferUnmatchedDeliveryReceipt: Bool { get }
+    func bufferPendingDeliveryReceipt(
+        messageID: String,
+        status: DeliveryStatus,
+        from peerIDAliases: Set<PeerID>,
+        senderPubkey: String?,
+        isAccountScoped: Bool
+    )
     /// Records that `messageID` was pre-inserted via NSE push handoff and still
     /// owes its initial Nostr `DELIVERED` ACK once live relay replay arrives.
     func recordPendingPushHandoffAck(_ messageID: String)
@@ -147,6 +161,7 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     )
     func sendGeohashDeliveryAck(for messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity)
     func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity)
+    func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, in peerID: PeerID)
     /// Sends a signed Nostr route binding payload over the Noise session.
     func sendNostrRouteExchangePayload(_ payload: Data, to peerID: PeerID)
     /// Persists a verified mutual-DM Nostr route and refreshes transport routing.
@@ -158,6 +173,15 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     /// True when this device stores a Nostr pubkey for `noiseKey` (favorite,
     /// Nostr route or verified group binding) that differs from `nostrPubkey`.
     func storedNostrPubkeyDiffers(forNoiseKey noiseKey: Data, from nostrPubkey: String) -> Bool
+    /// Validates whether an unauthenticated-for-Noise Nostr invite/acceptance
+    /// may bind `(noiseKey, signingKey)` to `nostrNpub` without hijacking an
+    /// already-known BLE contact or pinned identity.
+    func canBindNostrIdentityFromUnauthenticatedChannel(
+        noiseKey: Data,
+        signingKey: Data,
+        nostrNpub: String,
+        hasVerifiedEd25519Binding: Bool
+    ) -> Bool
     /// True once the stores behind `storedNostrPubkeyDiffers` finished their first load.
     var nostrBindingStoresLoaded: Bool { get }
     /// Waits for that first load; `false` when a store stays unreadable.
@@ -189,6 +213,11 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     func myNoisePublicKey() -> Data
     /// Our own 32-byte Ed25519 signing public key (used to sign mutual-DM Nostr route bindings).
     func mySigningPublicKey() -> Data
+    /// Signs `data` with our Ed25519 mesh signing key (used to co-sign bidirectional invite bindings).
+    func noiseSignData(_ data: Data) -> Data?
+    /// Registers an accepted/verified invite identity; `pinSigningKey` should be
+    /// false for unsolicited Nostr bundles lacking an Ed25519 co-signature.
+    func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite, pinSigningKey: Bool)
     /// Persists that the peer favorited/unfavorited us (favorites store write).
     func updatePeerFavoritedUs(noiseKey: Data, favorited: Bool, nickname: String, nostrPublicKey: String?)
     /// Posts the incoming-private-message local notification.
@@ -208,6 +237,23 @@ extension ChatPrivateConversationContext {
         markPrivateChatUnread(peerID)
     }
     func hasSentGeoDeliveryAck(_ messageID: String, fromIdentity identityPubkeyHex: String) -> Bool { false }
+    func unmarkGeoDeliveryAckSent(_ messageID: String, fromIdentity identityPubkeyHex: String) {}
+    var shouldBufferUnmatchedDeliveryReceipt: Bool { false }
+    func bufferPendingDeliveryReceipt(
+        messageID: String,
+        status: DeliveryStatus,
+        from peerIDAliases: Set<PeerID>,
+        senderPubkey: String?,
+        isAccountScoped: Bool
+    ) {}
+    func sendGeohashReadReceipt(
+        _ messageID: String,
+        toRecipientHex recipientHex: String,
+        from identity: NostrIdentity,
+        in _: PeerID
+    ) {
+        sendGeohashReadReceipt(messageID, toRecipientHex: recipientHex, from: identity)
+    }
     func recordPendingPushHandoffAck(_ messageID: String) {}
     func hasPendingPushHandoffAck(_ messageID: String) -> Bool { false }
     @discardableResult
@@ -231,8 +277,25 @@ extension ChatPrivateConversationContext {
     func currentNostrIdentity() -> NostrIdentity? { nil }
     func geohashForGeoDM(_ peerID: PeerID) -> String? { nil }
     func reconcileDisappearingTimer(from sourcePeerID: PeerID, to destinationPeerID: PeerID) {}
-    func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite) {}
+    func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite) {
+        registerVerifiedFriendInviteIdentity(invite, pinSigningKey: true)
+    }
+    func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite, pinSigningKey: Bool) {}
     func mySigningPublicKey() -> Data { Data() }
+    func noiseSignData(_ data: Data) -> Data? { nil }
+    func canBindNostrIdentityFromUnauthenticatedChannel(
+        noiseKey: Data,
+        signingKey: Data,
+        nostrNpub: String,
+        hasVerifiedEd25519Binding: Bool
+    ) -> Bool {
+        guard nostrBindingStoresLoaded else { return false }
+        if let existingOwner = favoriteNoiseKey(forNostrPubkey: nostrNpub),
+           existingOwner != noiseKey {
+            return false
+        }
+        return !storedNostrPubkeyDiffers(forNoiseKey: noiseKey, from: nostrNpub)
+    }
     func sendNostrRouteExchangePayload(_ payload: Data, to peerID: PeerID) {}
     func storeNostrPeerRoute(noiseKey: Data, nostrPubkey: String, nickname: String, authenticatedOverNoise: Bool) {}
     func hasStoredNostrPeerRoute(forNoiseKey noiseKey: Data) -> Bool { false }
@@ -333,6 +396,9 @@ extension ChatViewModel: ChatPrivateConversationContext {
 
     var isNostrRelayConnected: Bool {
         isNostrDMRelayConnected()
+            || (networkActivationAllowed
+                && isNostrActivationAllowed()
+                && geohashNostrTransportStorage?.hasConnectedDMRelay == true)
     }
 
     var isNostrOutboundAllowed: Bool {
@@ -458,6 +524,15 @@ extension ChatViewModel: ChatPrivateConversationContext {
         makeGeohashNostrTransport().sendReadReceiptGeohash(messageID, toRecipientHex: recipientHex, from: identity)
     }
 
+    func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, in peerID: PeerID) {
+        makeGeohashNostrTransport().sendReadReceiptGeohash(
+            messageID,
+            toRecipientHex: recipientHex,
+            from: identity,
+            threadPeerID: peerID
+        )
+    }
+
     func addSystemMessage(_ content: String) {
         addSystemMessage(content, timestamp: Date())
     }
@@ -518,6 +593,7 @@ extension ChatViewModel: ChatPrivateConversationContext {
             return existing
         }
         let transport = NostrTransport(keychain: keychain, idBridge: idBridge)
+        configureNostrAckCallbacks(on: transport)
         geohashNostrTransportStorage = transport
         return transport
     }
