@@ -900,6 +900,33 @@ struct ChatGroupCoordinatorContextTests {
         #expect(radar.activePins(for: group.groupID).map(\.memberFingerprint) == [creator.fingerprint])
     }
 
+    @Test(arguments: [true, false])
+    func removedMemberKeepsTheirRadioFixOnlyWhileInAnotherCrew(isInAnotherCrew: Bool) throws {
+        let context = MockChatGroupContext(identity: me)
+        let group = myGroup(in: context, others: [creator, member], withNostrKey: true)
+        if isInAnotherCrew {
+            let other = BitchatGroup(
+                groupID: Data(repeating: 0x5C, count: 16),
+                name: "other crew",
+                epoch: 1,
+                members: [me.member, member.member],
+                creatorFingerprint: me.fingerprint
+            )
+            #expect(context.groupStore.upsert(other, key: groupKey))
+        }
+        let radar = CrewRadarStore()
+        let coordinator = ChatGroupCoordinator(context: context, crewRadarStore: radar)
+        context.confirmedStateHandler = { _, _, _, reply in reply(true) }
+        radar.recordUWBSample(
+            UWBRangingSample(peerID: member.peerID, distanceMeters: 2, direction: nil, timestamp: Date()),
+            forFingerprint: member.fingerprint
+        )
+
+        _ = coordinator.removeMember(fingerprint: member.fingerprint, from: group.peerID)
+
+        #expect((radar.activeUWBSample(forFingerprint: member.fingerprint) != nil) == isInAnotherCrew)
+    }
+
     @Test
     func keySyncFromNostrNoiseAliasRepliesViaRelayWhenMeshIsOffline() throws {
         let context = MockChatGroupContext(identity: me)

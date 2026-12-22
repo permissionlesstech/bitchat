@@ -186,15 +186,10 @@ final class CrewRadarStore: ObservableObject {
         rescheduleExpiryTimerIfNeeded()
     }
 
-    /// Drops the pins and radio fixes of people who left the roster of `groupID`.
-    func retainMembers(_ fingerprints: Set<String>, in groupID: Data) {
-        guard let pins = pinsByGroupID[groupID] else { return }
-        let departed = pins.keys.filter { !fingerprints.contains($0) }
-        for fingerprint in departed {
-            pinsByGroupID[groupID]?.removeValue(forKey: fingerprint)
-            removeUWBSample(forFingerprint: fingerprint)
-        }
-        if !departed.isEmpty { rescheduleExpiryTimerIfNeeded() }
+    /// Drops the pin and check-in of a member who left `groupID`.
+    func removePin(forFingerprint fingerprint: String, in groupID: Data) {
+        guard pinsByGroupID[groupID]?.removeValue(forKey: fingerprint) != nil else { return }
+        rescheduleExpiryTimerIfNeeded()
     }
 
     func recordTelemetry(
