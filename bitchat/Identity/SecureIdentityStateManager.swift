@@ -1001,12 +1001,19 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
     
     func isNostrBlocked(pubkeyHexLowercased: String) -> Bool {
         queue.sync {
-            return cache.blockedNostrPubkeys.contains(pubkeyHexLowercased.lowercased())
+            return cache.blockedNostrPubkeys.contains(Self.canonicalNostrPubkey(pubkeyHexLowercased))
         }
     }
-    
+
+    /// Lowercase hex for a hex or `npub1` key. Other strings keep the old
+    /// lowercase form, so entries stored before this check still match.
+    private static func canonicalNostrPubkey(_ raw: String) -> String {
+        NostrProtocol.normalizePubkeyHex(raw)
+            ?? raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
     func setNostrBlocked(_ pubkeyHexLowercased: String, isBlocked: Bool) {
-        let key = pubkeyHexLowercased.lowercased()
+        let key = Self.canonicalNostrPubkey(pubkeyHexLowercased)
         var didChange = false
         withExclusiveAccess {
             var changed: Bool
