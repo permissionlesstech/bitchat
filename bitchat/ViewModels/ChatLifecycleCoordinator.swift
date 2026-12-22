@@ -58,6 +58,7 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     @discardableResult
     func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool
     func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity)
+    func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, in peerID: PeerID)
 
     // MARK: Nostr & geohash
     func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity
@@ -68,6 +69,17 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     /// Confirms the Noise identity key is still present in the keychain.
     @discardableResult
     func verifyIdentityKeyExists() -> Bool
+}
+
+extension ChatLifecycleContext {
+    func sendGeohashReadReceipt(
+        _ messageID: String,
+        toRecipientHex recipientHex: String,
+        from identity: NostrIdentity,
+        in _: PeerID
+    ) {
+        sendGeohashReadReceipt(messageID, toRecipientHex: recipientHex, from: identity)
+    }
 }
 
 extension ChatViewModel: ChatLifecycleContext {
@@ -110,6 +122,17 @@ extension ChatViewModel: ChatLifecycleContext {
     }
 
     func stopMeshServices() {
+        #if os(iOS)
+        // On iOS, `applicationWillTerminate` fires during OS background
+        // termination as well as user force-quit (where iOS tears down BLE on
+        // its own). Calling `stopScan`/`stopAdvertising`/`cancelPeripheralConnection`
+        // here clears CoreBluetooth State Restoration and stops iOS from
+        // relaunching bitchat when a nearby peer appears.
+        if let backgroundLifecycle = meshService as? MeshBackgroundLifecycleControlling {
+            backgroundLifecycle.prepareForSystemTerminationPreservingRestoration()
+            return
+        }
+        #endif
         meshService.stopServices()
     }
 
@@ -280,13 +303,8 @@ final class ChatLifecycleCoordinator {
                   NostrPeerInteropStore.shared.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true else {
                 return
             }
-            let geohash: String? = context.geohashForGeoDM(peerID) ?? {
-                if case .location(let channel) = context.activeChannel {
-                    return channel.geohash
-                }
-                return nil
-            }()
-            guard let geohash,
+            // Only the thread's own geohash signs, never the active channel's.
+            guard let geohash = context.geohashForGeoDM(peerID),
                   let identity = try? context.deriveNostrIdentity(forGeohash: geohash) else {
                 return
             }
@@ -302,7 +320,8 @@ final class ChatLifecycleCoordinator {
                 context.sendGeohashReadReceipt(
                     message.id,
                     toRecipientHex: recipientHex,
-                    from: identity
+                    from: identity,
+                    in: peerID
                 )
                 context.markReadReceiptSent(message.id, in: peerID)
             }
@@ -365,15 +384,30 @@ final class ChatLifecycleCoordinator {
 
     func getPrivateChatMessages(for peerID: PeerID) -> [BitchatMessage] {
         guard let context else { return [] }
-        var combined: [BitchatMessage] = []
+        let primary = context.privateMessages(for: peerID)
         var visited: Set<PeerID> = [peerID]
-        combined.append(contentsOf: context.privateMessages(for: peerID))
+        var extraMessages: [[BitchatMessage]] = []
 
         for alias in resolvedReadAliases(for: peerID).allUnreadAliases where visited.insert(alias).inserted {
-            combined.append(contentsOf: context.privateMessages(for: alias))
+            let aliasMessages = context.privateMessages(for: alias)
+            if !aliasMessages.isEmpty {
+                extraMessages.append(aliasMessages)
+            }
+        }
+
+        // Fast zero-copy path: when no alias thread holds messages, the primary
+        // conversation's messages are already deduplicated and timestamp-ordered.
+        guard !extraMessages.isEmpty else {
+            return primary
+        }
+
+        var combined = primary
+        for chunk in extraMessages {
+            combined.append(contentsOf: chunk)
         }
 
         var bestByID: [String: BitchatMessage] = [:]
+        bestByID.reserveCapacity(combined.count)
         for message in combined {
             if let existing = bestByID[message.id] {
                 let existingRank = deliveryStatusRank(existing.deliveryStatus)

@@ -9,7 +9,10 @@
 import BitFoundation
 import CryptoKit
 import Foundation
+import Network
+import os
 import Testing
+import Tor
 @testable import bitchat
 
 @Suite("Blossom Encrypted Media Service Tests", .serialized)
@@ -61,7 +64,7 @@ struct BlossomEncryptedMediaServiceTests {
             defer { defaults.removePersistentDomain(forName: suiteName) }
 
             let sender = try NostrIdentity.generate()
-            let plaintext = Data("secret-voice-note-\(UUID().uuidString)".utf8)
+            let plaintext = try TestAudioFixtures.makeM4A()
             let uploadedCiphertext = Box<Data?>(nil)
             let requestCount = Box<Int>(0)
 
@@ -107,7 +110,14 @@ struct BlossomEncryptedMediaServiceTests {
             // First download hits network, verifies hashes, decrypts, and caches locally.
             try await SharedStateTestGate.shared.withSharedAccess {
                 let localURL = try await service.downloadAndDecryptBlob(descriptor)
+                #if os(macOS)
+                let rawOnDisk = try Data(contentsOf: localURL)
+                #expect(rawOnDisk.starts(with: BlossomMediaService.macOSCacheMagic))
+                #expect(rawOnDisk != plaintext)
+                #expect(BlossomMediaService.readCachedDecryptedData(at: localURL) == plaintext)
+                #else
                 #expect(try Data(contentsOf: localURL) == plaintext)
+                #endif
                 #expect(requestCount.withLock { $0 } == 2)
 
                 // Second download hits disk cache without a network request.
@@ -191,7 +201,7 @@ struct BlossomEncryptedMediaServiceTests {
                 isNetworkActivationAllowed: { true },
                 performRequest: { req, _ in
                     let svc = panicServiceRef.withLock { $0 }
-                    await MainActor.run { svc?.resetForPanic() }
+                    await MainActor.run { _ = svc?.resetForPanic() }
                     let hash = Data(SHA256.hash(data: req.httpBody ?? Data())).hexEncodedString()
                     return (Data(#"{"url":"https://cdn.example.com/x","sha256":"\#(hash)"}"#.utf8), 200)
                 },
@@ -243,7 +253,14 @@ struct BlossomEncryptedMediaServiceTests {
             let pngURL = try await SharedStateTestGate.shared.withSharedAccess {
                 try await okService.downloadAndDecryptBlob(pngDesc)
             }
+            #if os(macOS)
+            let rawPNGOnDisk = try Data(contentsOf: pngURL)
+            #expect(rawPNGOnDisk.starts(with: BlossomMediaService.macOSCacheMagic))
+            #expect(rawPNGOnDisk != png)
+            #expect(BlossomMediaService.readCachedDecryptedData(at: pngURL) == png)
+            #else
             #expect(try Data(contentsOf: pngURL) == png)
+            #endif
 
             // 2. Non-image bytes disguised as image/png -> .invalidImage.
             let bogus = Data("not-actually-a-png-\(UUID().uuidString)".utf8)
@@ -517,7 +534,7 @@ struct BlossomEncryptedMediaServiceTests {
                 panicAttempts.withLock { $0.append(request.url?.absoluteString ?? "") }
                 if shouldTriggerPanic.withLock({ let v = $0; $0 = false; return v }) {
                     let svc = panicServiceRef.withLock { $0 }
-                    await MainActor.run { svc?.resetForPanic() }
+                    await MainActor.run { _ = svc?.resetForPanic() }
                     return (Data(), 503)
                 }
                 let body = try #require(request.httpBody)
@@ -799,7 +816,7 @@ struct BlossomEncryptedMediaServiceTests {
                 .appendingPathComponent("blossom-outgoing-claim-\(UUID().uuidString)", isDirectory: true)
             defer { try? FileManager.default.removeItem(at: isolatedCache) }
 
-            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+            try BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
                 let suite = "blossom-outgoing-claim-\(UUID().uuidString)"
                 let defaults = try #require(UserDefaults(suiteName: suite))
                 defer {
@@ -1066,6 +1083,538 @@ struct BlossomEncryptedMediaServiceTests {
                 #expect(FileManager.default.fileExists(atPath: keepV2URL.path))
             }
         }
+    }
+
+    @Test("BlossomMediaService assigns distinct TorURLSession isolation contexts across public and encrypted DM uploads and downloads")
+    func blossomTrafficRoutesThroughDistinctIsolationContexts() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let isolatedCache = FileManager.default.temporaryDirectory
+                .appendingPathComponent("blossom-isolation-contexts-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: isolatedCache) }
+
+            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+                let (defaults, suiteName) = try makeIsolatedDefaults()
+                defer {
+                    defaults.removePersistentDomain(forName: suiteName)
+                    BlossomMediaService.clearEncryptedRemoteMediaCache()
+                }
+                PrivacyModeSettings.setMode(.everyday, in: defaults)
+                PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
+
+                let sender = try NostrIdentity.generate()
+                let pngData = makeMinimalValidPNG()
+                let dmPlaintext = try TestAudioFixtures.makeM4A()
+                let recordedContexts = Box<[TorURLSession.IsolationContext]>([])
+                let uploadedPublicBlob = Box<Data?>(nil)
+                let uploadedEncryptedBlob = Box<Data?>(nil)
+
+                let deps = BlossomMediaDependencies(
+                    awaitTorReady: { true },
+                    isNetworkActivationAllowed: { true },
+                    performRequest: { _, _ in
+                        Issue.record("Legacy 2-arg performRequest should not run when performIsolatedRequest is set")
+                        return (Data(), 500)
+                    },
+                    performIsolatedRequest: { request, _, context in
+                        recordedContexts.withLock { $0.append(context) }
+                        switch context {
+                        case .blossomPublicUpload:
+                            let body = try #require(request.httpBody)
+                            uploadedPublicBlob.withLock { $0 = body }
+                            let hash = body.sha256Fingerprint()
+                            let json = #"{"url":"https://nostr.download/\#(hash).jpg","sha256":"\#(hash)"}"#
+                            return (Data(json.utf8), 200)
+                        case .blossomPublicDownload:
+                            let blob = try #require(uploadedPublicBlob.withLock { $0 })
+                            return (blob, 200)
+                        case .blossomDMUpload:
+                            let body = try #require(request.httpBody)
+                            uploadedEncryptedBlob.withLock { $0 = body }
+                            let hash = body.sha256Fingerprint()
+                            let json = #"{"url":"https://nostr.download/\#(hash).bin","sha256":"\#(hash)"}"#
+                            return (Data(json.utf8), 201)
+                        case .blossomDMDownload:
+                            let blob = try #require(uploadedEncryptedBlob.withLock { $0 })
+                            return (blob, 200)
+                        default:
+                            Issue.record("Unexpected Blossom isolation context: \(context.rawValue)")
+                            return (Data(), 500)
+                        }
+                    },
+                    now: { Date() }
+                )
+
+                let service = BlossomMediaService(defaults: defaults, dependencies: deps)
+
+                let attachment = try await service.uploadImage(rawData: pngData, senderIdentity: sender)
+                _ = try await service.fetchVerifiedImage(for: attachment)
+                let descriptor = try await service.uploadEncryptedBlob(
+                    plaintext: dmPlaintext,
+                    mimeType: "audio/mp4",
+                    fileName: "dm-voice.m4a",
+                    senderIdentity: sender
+                )
+                defer { BlossomMediaService.removeCachedDecryptedFile(for: descriptor) }
+                let (downloadedDM, _) = try await service.downloadAndDecryptData(descriptor, allowDiskCache: false)
+                #expect(downloadedDM == dmPlaintext)
+
+                BlossomMediaService.clearEncryptedRemoteMediaCache()
+                let blobURL = try await service.downloadAndDecryptBlob(descriptor)
+                #if os(macOS)
+                #expect(BlossomMediaService.readCachedDecryptedData(at: blobURL) == dmPlaintext)
+                #else
+                #expect(try Data(contentsOf: blobURL) == dmPlaintext)
+                #endif
+
+                let expectedContexts: [TorURLSession.IsolationContext] = [
+                    .blossomPublicUpload,
+                    .blossomPublicDownload,
+                    .blossomDMUpload,
+                    .blossomDMDownload,
+                    .blossomDMDownload
+                ]
+                #expect(recordedContexts.withLock { $0 } == expectedContexts)
+
+                // Overriding `performRequest` clears `performIsolatedRequest` so legacy
+                // test doubles continue intercepting requests cleanly.
+                let legacyOverrideUsed = Box<Bool>(false)
+                var overriddenDeps = deps
+                overriddenDeps.performRequest = { _, _ in
+                    legacyOverrideUsed.withLock { $0 = true }
+                    return (Data(), 204)
+                }
+                #expect(overriddenDeps.performIsolatedRequest == nil)
+                let req = URLRequest(url: try #require(URL(string: "https://nostr.download/test")))
+                let (_, status) = try await overriddenDeps.executeRequest(
+                    req,
+                    maxBytes: 1024,
+                    isolationContext: .blossomDMUpload
+                )
+                #expect(legacyOverrideUsed.withLock { $0 })
+                #expect(status == 204)
+            }
+        }
+    }
+
+    @Test("BlossomMediaDependencies.makeLive transmits distinct RFC 1929 SOCKS5 usernames across public and DM Blossom traffic")
+    func liveBlossomDependenciesSendDistinctSocks5IsolationCredentials() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let isolatedCache = FileManager.default.temporaryDirectory
+                .appendingPathComponent("blossom-live-socks5-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: isolatedCache) }
+
+            let socksServer = try LoopbackSOCKS5AuthServer()
+            defer { socksServer.cancel() }
+
+            let portReady = await TestHelpers.waitUntil(
+                { socksServer.boundPort.withLock { $0 != nil } },
+                timeout: TestConstants.settleTimeout
+            )
+            try #require(portReady)
+            let port = try #require(socksServer.boundPort.withLock { $0 })
+            let captured = socksServer.captured
+
+            let torURLSession = TorURLSession(socksHost: "127.0.0.1", socksPort: Int(port))
+            defer { torURLSession.rebuild() }
+            torURLSession.setProxyMode(useTor: true)
+            let epoch = torURLSession.currentEpochNonce
+
+            let sessions: [URLSession] = [
+                torURLSession.session(for: .blossomPublicUpload),
+                torURLSession.session(for: .blossomPublicDownload),
+                torURLSession.session(for: .blossomDMUpload),
+                torURLSession.session(for: .blossomDMDownload)
+            ]
+            #expect(Set(sessions.map { ObjectIdentifier($0) }).count == 4)
+
+            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+                let overlappingServer = "https://nostr.download"
+                let (defaults, suiteName) = try makeIsolatedDefaults(serverURL: overlappingServer)
+                defer {
+                    defaults.removePersistentDomain(forName: suiteName)
+                    BlossomMediaService.clearEncryptedRemoteMediaCache()
+                }
+
+                var liveDeps = BlossomMediaDependencies.makeLive(torURLSession: torURLSession)
+                liveDeps.awaitTorReady = { true }
+                liveDeps.isNetworkActivationAllowed = { true }
+
+                let service = BlossomMediaService(defaults: defaults, dependencies: liveDeps)
+                let sender = try NostrIdentity.generate()
+                let pngData = makeMinimalValidPNG()
+
+                // 1. Public image upload -> .blossomPublicUpload
+                let publicUploadStart = captured.withLock { $0.count }
+                do {
+                    _ = try await service.uploadImage(rawData: pngData, senderIdentity: sender)
+                    Issue.record("Expected loopback SOCKS5 refusal to fail uploadImage")
+                } catch {}
+                let publicUploadAuths = captured.withLock { Array($0.dropFirst(publicUploadStart)) }
+                #expect(!publicUploadAuths.isEmpty)
+                #expect(publicUploadAuths.allSatisfy { $0.username == "blossom-public-upload" && $0.password == epoch })
+
+                // 2. Public image download -> .blossomPublicDownload
+                let publicAttachment = NostrProtocol.MediaAttachment(
+                    url: try #require(URL(string: "\(overlappingServer)/\(String(repeating: "a", count: 64)).jpg")),
+                    mimeType: "image/jpeg",
+                    sha256Hex: String(repeating: "a", count: 64),
+                    sizeBytes: 128,
+                    dimensions: "1x1"
+                )
+                let publicDownloadStart = captured.withLock { $0.count }
+                do {
+                    _ = try await service.fetchVerifiedImage(for: publicAttachment)
+                    Issue.record("Expected loopback SOCKS5 refusal to fail fetchVerifiedImage")
+                } catch {}
+                let publicDownloadAuths = captured.withLock { Array($0.dropFirst(publicDownloadStart)) }
+                #expect(!publicDownloadAuths.isEmpty)
+                #expect(publicDownloadAuths.allSatisfy { $0.username == "blossom-public-download" && $0.password == epoch })
+
+                // 3. Private DM/group encrypted upload -> .blossomDMUpload
+                let dmPlaintext = Data("wire-dm-payload-\(UUID().uuidString)".utf8)
+                let dmUploadStart = captured.withLock { $0.count }
+                do {
+                    _ = try await service.uploadEncryptedBlob(
+                        plaintext: dmPlaintext,
+                        mimeType: "audio/mp4",
+                        fileName: "voice.m4a",
+                        senderIdentity: sender
+                    )
+                    Issue.record("Expected loopback SOCKS5 refusal to fail uploadEncryptedBlob")
+                } catch {}
+                let dmUploadAuths = captured.withLock { Array($0.dropFirst(dmUploadStart)) }
+                #expect(!dmUploadAuths.isEmpty)
+                #expect(dmUploadAuths.allSatisfy { $0.username == "blossom-dm-upload" && $0.password == epoch })
+
+                // 4. Private DM/group encrypted download -> .blossomDMDownload
+                let sealed = try EncryptedRemoteMedia.seal(plaintext: dmPlaintext)
+                let dmDescriptor = EncryptedRemoteMediaDescriptor(
+                    v: 1,
+                    u: "\(overlappingServer)/\(sealed.cipherSha256Hex).bin",
+                    k: Base64URLCoding.encode(sealed.keyData),
+                    h: sealed.cipherSha256Hex,
+                    p: sealed.plainSha256Hex,
+                    m: "audio/mp4",
+                    n: "voice.m4a",
+                    s: dmPlaintext.count
+                )
+                let dmDownloadStart = captured.withLock { $0.count }
+                do {
+                    _ = try await service.downloadAndDecryptData(dmDescriptor, allowDiskCache: false)
+                    Issue.record("Expected loopback SOCKS5 refusal to fail downloadAndDecryptData")
+                } catch {}
+                let dmDownloadAuths = captured.withLock { Array($0.dropFirst(dmDownloadStart)) }
+                #expect(!dmDownloadAuths.isEmpty)
+                #expect(dmDownloadAuths.allSatisfy { $0.username == "blossom-dm-download" && $0.password == epoch })
+            }
+        }
+    }
+
+    @Test("downloadAndDecryptData enforces strict image UTI matching and audio container validation")
+    func downloadAndDecryptDataEnforcesStrictImageAndAudioContainerValidation() async throws {
+        let isolatedCache = FileManager.default.temporaryDirectory
+            .appendingPathComponent("blossom-strict-containers-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: isolatedCache) }
+
+        try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+            let (defaults, suiteName) = try makeIsolatedDefaults()
+            defer {
+                defaults.removePersistentDomain(forName: suiteName)
+                BlossomMediaService.clearEncryptedRemoteMediaCache()
+            }
+
+            @MainActor
+            func makeDownloadService(ciphertext: Data) -> BlossomMediaService {
+                BlossomMediaService(
+                    defaults: defaults,
+                    dependencies: BlossomMediaDependencies(
+                        awaitTorReady: { true },
+                        isNetworkActivationAllowed: { true },
+                        performRequest: { _, _ in (ciphertext, 200) },
+                        now: { Date() }
+                    )
+                )
+            }
+
+            // 1. Valid JPEG disguised as `image/png` (UTI mismatch) -> rejected with `.invalidImage`.
+            let jpegBytes = TestImageFixtures.makeJPEG(width: 4, height: 4)
+            let sealedSpoofedPNG = try EncryptedRemoteMedia.seal(plaintext: jpegBytes)
+            let spoofedPNGDesc = EncryptedRemoteMediaDescriptor(
+                v: 1,
+                u: "https://cdn.example.com/\(sealedSpoofedPNG.cipherSha256Hex).bin",
+                k: Base64URLCoding.encode(sealedSpoofedPNG.keyData),
+                h: sealedSpoofedPNG.cipherSha256Hex,
+                p: sealedSpoofedPNG.plainSha256Hex,
+                m: "image/png",
+                n: "spoofed.png",
+                s: jpegBytes.count
+            )
+            await #expect(throws: BlossomMediaError.invalidImage) {
+                _ = try await makeDownloadService(ciphertext: sealedSpoofedPNG.ciphertext)
+                    .downloadAndDecryptData(spoofedPNGDesc, allowDiskCache: false)
+            }
+
+            // 2. Unsupported image MIME (`image/tiff`) -> rejected with `.invalidImage`.
+            let tiffHeader = Data([0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00])
+            let sealedTIFF = try EncryptedRemoteMedia.seal(plaintext: tiffHeader)
+            let tiffDesc = EncryptedRemoteMediaDescriptor(
+                v: 1,
+                u: "https://cdn.example.com/\(sealedTIFF.cipherSha256Hex).bin",
+                k: Base64URLCoding.encode(sealedTIFF.keyData),
+                h: sealedTIFF.cipherSha256Hex,
+                p: sealedTIFF.plainSha256Hex,
+                m: "image/tiff",
+                n: "bad.tiff",
+                s: tiffHeader.count
+            )
+            await #expect(throws: BlossomMediaError.invalidImage) {
+                _ = try await makeDownloadService(ciphertext: sealedTIFF.ciphertext)
+                    .downloadAndDecryptData(tiffDesc, allowDiskCache: false)
+            }
+
+            // 3. Plain text / non-audio bytes disguised as `audio/mp4` -> rejected with `.invalidAudio`.
+            let bogusAudio = Data("not-an-m4a-voice-note-\(UUID().uuidString)".utf8)
+            let sealedBogusAudio = try EncryptedRemoteMedia.seal(plaintext: bogusAudio)
+            let bogusAudioDesc = EncryptedRemoteMediaDescriptor(
+                v: 1,
+                u: "https://cdn.example.com/\(sealedBogusAudio.cipherSha256Hex).bin",
+                k: Base64URLCoding.encode(sealedBogusAudio.keyData),
+                h: sealedBogusAudio.cipherSha256Hex,
+                p: sealedBogusAudio.plainSha256Hex,
+                m: "audio/mp4",
+                n: "fake.m4a",
+                s: bogusAudio.count
+            )
+            await #expect(throws: BlossomMediaError.invalidAudio) {
+                _ = try await makeDownloadService(ciphertext: sealedBogusAudio.ciphertext)
+                    .downloadAndDecryptData(bogusAudioDesc, allowDiskCache: false)
+            }
+
+            // 4. Oversized-duration WAV (> 600s cap) -> rejected with `.invalidAudio`.
+            let oversizedWAV = TestAudioFixtures.makeWAV(sampleRate: 10, sampleCount: 7_000)
+            let sealedOversizedWAV = try EncryptedRemoteMedia.seal(plaintext: oversizedWAV)
+            let oversizedWAVDesc = EncryptedRemoteMediaDescriptor(
+                v: 1,
+                u: "https://cdn.example.com/\(sealedOversizedWAV.cipherSha256Hex).bin",
+                k: Base64URLCoding.encode(sealedOversizedWAV.keyData),
+                h: sealedOversizedWAV.cipherSha256Hex,
+                p: sealedOversizedWAV.plainSha256Hex,
+                m: "audio/wav",
+                n: "giant.wav",
+                s: oversizedWAV.count
+            )
+            await #expect(throws: BlossomMediaError.invalidAudio) {
+                _ = try await makeDownloadService(ciphertext: sealedOversizedWAV.ciphertext)
+                    .downloadAndDecryptData(oversizedWAVDesc, allowDiskCache: false)
+            }
+
+            // 5. Valid WAV container with matching `audio/wav` MIME succeeds.
+            let validWAV = TestAudioFixtures.makeWAV()
+            let sealedValidWAV = try EncryptedRemoteMedia.seal(plaintext: validWAV)
+            let validWAVDesc = EncryptedRemoteMediaDescriptor(
+                v: 1,
+                u: "https://cdn.example.com/\(sealedValidWAV.cipherSha256Hex).bin",
+                k: Base64URLCoding.encode(sealedValidWAV.keyData),
+                h: sealedValidWAV.cipherSha256Hex,
+                p: sealedValidWAV.plainSha256Hex,
+                m: "audio/wav",
+                n: "ok.wav",
+                s: validWAV.count
+            )
+            let (downloadedWAV, _) = try await makeDownloadService(ciphertext: sealedValidWAV.ciphertext)
+                .downloadAndDecryptData(validWAVDesc, allowDiskCache: false)
+            #expect(downloadedWAV == validWAV)
+        }
+    }
+
+    #if os(macOS)
+    @Test("macOS private Blossom cache encrypts files at rest with ChaChaPoly, decrypts for downsampling, and crypto-shreds on panic wipe")
+    func macOSEncryptedPrivateCacheRoundTripAndPanicWipe() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let isolatedCache = FileManager.default.temporaryDirectory
+                .appendingPathComponent("blossom-macos-enc-cache-\(UUID().uuidString)", isDirectory: true)
+            let backupDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("blossom-macos-enc-backup-\(UUID().uuidString)", isDirectory: true)
+            defer {
+                try? FileManager.default.removeItem(at: isolatedCache)
+                try? FileManager.default.removeItem(at: backupDir)
+            }
+
+            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(isolatedCache) {
+                let (defaults, suiteName) = try makeIsolatedDefaults()
+                PrivacyModeSettings.setMode(.everyday, in: defaults)
+                PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
+                defer {
+                    defaults.removePersistentDomain(forName: suiteName)
+                    BlossomMediaService.clearEncryptedRemoteMediaCache()
+                }
+
+                let markerSecret = Data("TOP-SECRET-JPEG-COMMENT-PAYLOAD".utf8)
+                let jpegBytes = TestImageFixtures.makeJPEG(width: 8, height: 8, comment: markerSecret)
+                let sealed = try EncryptedRemoteMedia.seal(plaintext: jpegBytes)
+                let descriptor = EncryptedRemoteMediaDescriptor(
+                    v: 1,
+                    u: "https://cdn.example.com/\(sealed.cipherSha256Hex).bin",
+                    k: Base64URLCoding.encode(sealed.keyData),
+                    h: sealed.cipherSha256Hex,
+                    p: sealed.plainSha256Hex,
+                    m: "image/jpeg",
+                    n: "secret.jpg",
+                    s: jpegBytes.count
+                )
+
+                let networkHits = Box<Int>(0)
+                let service = BlossomMediaService(
+                    defaults: defaults,
+                    dependencies: BlossomMediaDependencies(
+                        awaitTorReady: { true },
+                        isNetworkActivationAllowed: { true },
+                        performRequest: { _, _ in
+                            networkHits.withLock { $0 += 1 }
+                            return (sealed.ciphertext, 200)
+                        },
+                        now: { Date() }
+                    )
+                )
+
+                let (firstPlaintext, cachedURLOpt) = try await service.downloadAndDecryptData(descriptor, allowDiskCache: true)
+                let cachedURL = try #require(cachedURLOpt)
+                #expect(firstPlaintext == jpegBytes)
+                #expect(networkHits.withLock { $0 } == 1)
+
+                // On-disk bytes must be ChaChaPoly-sealed with magic header, 0o600 permissions, and zero plaintext leakage.
+                let rawOnDisk = try Data(contentsOf: cachedURL)
+                #expect(rawOnDisk.starts(with: BlossomMediaService.macOSCacheMagic))
+                #expect(rawOnDisk != jpegBytes)
+                #expect(rawOnDisk.range(of: markerSecret) == nil)
+                let attrs = try FileManager.default.attributesOfItem(atPath: cachedURL.path)
+                #expect((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+
+                // Disk cache hit decrypts transparently without network I/O.
+                let (cachedPlaintext, secondURL) = try await service.downloadAndDecryptData(descriptor, allowDiskCache: true)
+                #expect(cachedPlaintext == jpegBytes)
+                #expect(secondURL == cachedURL)
+                #expect(networkHits.withLock { $0 } == 1)
+
+                // ImageDownsampler transparently decrypts the sealed cache file in memory.
+                let downsampled = ImageDownsampler.loadDownsampledImage(from: cachedURL, maxPixelSize: 64)
+                #expect(downsampled != nil)
+
+                // Moving/renaming the sealed file breaks its filename-bound AAD and fails closed.
+                try FileManager.default.createDirectory(at: backupDir, withIntermediateDirectories: true)
+                let renamedCopy = backupDir.appendingPathComponent("renamed-other.jpg")
+                try rawOnDisk.write(to: renamedCopy, options: .atomic)
+                #expect(BlossomMediaService.readCachedDecryptedData(at: renamedCopy) == nil)
+                #expect(ImageDownsampler.loadDownsampledImage(from: renamedCopy, maxPixelSize: 64) == nil)
+
+                // Keep a same-named backup copy prior to panic wipe.
+                let sameNameCopy = backupDir.appendingPathComponent(cachedURL.lastPathComponent)
+                try rawOnDisk.write(to: sameNameCopy, options: .atomic)
+                #expect(BlossomMediaService.readCachedDecryptedData(at: sameNameCopy) == jpegBytes)
+
+                // Panic wipe deletes cache directory AND crypto-shreds the macOS cache Keychain key.
+                service.resetForPanic()
+                #expect(!FileManager.default.fileExists(atPath: cachedURL.path))
+                #expect(BlossomMediaService.readCachedDecryptedData(at: sameNameCopy) == nil)
+                #expect(ImageDownsampler.loadDownsampledImage(from: sameNameCopy, maxPixelSize: 64) == nil)
+            }
+        }
+    }
+    #endif
+}
+
+private struct CapturedSocksAuth: Equatable, Sendable {
+    let username: String
+    let password: String
+}
+
+private final class LoopbackSOCKS5AuthServer: @unchecked Sendable {
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "blossom.tor.socks5.test.server")
+    let boundPort = OSAllocatedUnfairLock<UInt16?>(initialState: nil)
+    let captured = OSAllocatedUnfairLock(initialState: [CapturedSocksAuth]())
+
+    init() throws {
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        let listener = try NWListener(using: params)
+        self.listener = listener
+
+        let boundPort = self.boundPort
+        let captured = self.captured
+        let queue = self.queue
+
+        listener.stateUpdateHandler = { [weak listener] state in
+            if case .ready = state, let port = listener?.port?.rawValue {
+                boundPort.withLock { $0 = port }
+            }
+        }
+        listener.newConnectionHandler = { conn in
+            conn.start(queue: queue)
+            conn.receive(minimumIncompleteLength: 2, maximumLength: 260) { greeting, _, _, err in
+                guard err == nil, let greeting, greeting.count >= 2, greeting[0] == 0x05 else {
+                    conn.cancel()
+                    return
+                }
+                let nmethods = Int(greeting[1])
+                let finishGreeting: @Sendable (Data) -> Void = { fullGreeting in
+                    guard fullGreeting.count >= 2 + nmethods else {
+                        conn.cancel()
+                        return
+                    }
+                    conn.send(content: Data([0x05, 0x02]), completion: .contentProcessed { sendErr in
+                        guard sendErr == nil else {
+                            conn.cancel()
+                            return
+                        }
+                        conn.receive(minimumIncompleteLength: 3, maximumLength: 520) { authData, _, _, authErr in
+                            guard authErr == nil, let authData, authData.count >= 3, authData[0] == 0x01 else {
+                                conn.cancel()
+                                return
+                            }
+                            let ulen = Int(authData[1])
+                            guard authData.count >= 2 + ulen + 1 else {
+                                conn.cancel()
+                                return
+                            }
+                            let uBytes = authData.subdata(in: 2..<(2 + ulen))
+                            let plen = Int(authData[2 + ulen])
+                            guard authData.count >= 3 + ulen + plen else {
+                                conn.cancel()
+                                return
+                            }
+                            let pBytes = authData.subdata(in: (3 + ulen)..<(3 + ulen + plen))
+                            let user = String(data: uBytes, encoding: .utf8) ?? ""
+                            let pass = String(data: pBytes, encoding: .utf8) ?? ""
+                            captured.withLock { $0.append(CapturedSocksAuth(username: user, password: pass)) }
+                            conn.send(content: Data([0x01, 0x00]), completion: .contentProcessed { _ in
+                                conn.receive(minimumIncompleteLength: 4, maximumLength: 520) { _, _, _, _ in
+                                    conn.send(
+                                        content: Data([0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]),
+                                        completion: .contentProcessed { _ in conn.cancel() }
+                                    )
+                                }
+                            })
+                        }
+                    })
+                }
+                if greeting.count >= 2 + nmethods {
+                    finishGreeting(greeting)
+                } else {
+                    let missing = (2 + nmethods) - greeting.count
+                    conn.receive(minimumIncompleteLength: missing, maximumLength: missing) { rest, _, _, _ in
+                        finishGreeting(greeting + (rest ?? Data()))
+                    }
+                }
+            }
+        }
+        listener.start(queue: queue)
+    }
+
+    func cancel() {
+        listener.stateUpdateHandler = nil
+        listener.newConnectionHandler = nil
+        listener.cancel()
     }
 }
 

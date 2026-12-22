@@ -131,15 +131,8 @@ struct ThemePalette {
     }
 }
 
-private struct AppThemeKey: EnvironmentKey {
-    static let defaultValue: AppTheme = .liquidGlass
-}
-
 extension EnvironmentValues {
-    var appTheme: AppTheme {
-        get { self[AppThemeKey.self] }
-        set { self[AppThemeKey.self] = newValue }
-    }
+    @Entry var appTheme: AppTheme = .liquidGlass
 }
 
 /// Resolves the active theme's palette against the view's color scheme.
