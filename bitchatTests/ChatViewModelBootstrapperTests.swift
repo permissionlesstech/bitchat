@@ -465,6 +465,99 @@ struct ChatViewModelBootstrapperTests {
         }
     }
 
+    @Test("markLocallyParticipated notifies @Observable observers without relying on groups self-assignment")
+    func groupLocalParticipationNotifiesObserversWithoutMutatingGroupsArray() async {
+        let viewModel = makeViewModel()
+        let groupID = Data(repeating: 0x31, count: BitchatGroup.groupIDLength)
+        let key = Data(repeating: 0x42, count: BitchatGroup.keyLength)
+        let creator = GroupMember(
+            fingerprint: String(repeating: "aa", count: 32),
+            signingKey: Data(repeating: 0x11, count: 32),
+            nickname: "creator"
+        )
+        let localMember = GroupMember(
+            fingerprint: String(repeating: "bb", count: 32),
+            signingKey: Data(repeating: 0x22, count: 32),
+            nickname: "me"
+        )
+        let group = BitchatGroup(
+            groupID: groupID,
+            name: "Unsolicited Crew",
+            epoch: 1,
+            members: [creator, localMember],
+            creatorFingerprint: creator.fingerprint
+        )
+        #expect(viewModel.groupStore.upsert(group, key: key, isUnsolicitedInvite: true))
+        await drainMainQueue()
+        #expect(!viewModel.groupStore.isLocallyParticipated(groupID: groupID))
+        #expect(!viewModel.shouldActivateHybridNostr(forRoutes: [:]))
+
+        var notifications = 0
+        let token = ObservationToken.observe {
+            _ = viewModel.groupStore.groups
+            _ = viewModel.groupStore.locallyParticipatedGroupIDs
+        } onChange: {
+            notifications += 1
+        }
+        defer { token.cancel() }
+
+        viewModel.groupStore.markLocallyParticipated(groupID: groupID)
+        let notified = await TestHelpers.waitUntil { notifications == 1 }
+        #expect(notified)
+        #expect(viewModel.groupStore.isLocallyParticipated(groupID: groupID))
+        #expect(viewModel.shouldActivateHybridNostr(forRoutes: [:]))
+    }
+
+    @Test("recordVerifiedMemberNostrPubkey notifies @Observable observers even when unverified member key already matches")
+    func verifiedMemberBindingNotifiesObserversWhenGroupsArrayIsEqual() async {
+        let viewModel = makeViewModel()
+        let groupID = Data(repeating: 0x51, count: BitchatGroup.groupIDLength)
+        let key = Data(repeating: 0x62, count: BitchatGroup.keyLength)
+        let memberNostrHex = String(repeating: "cd", count: 32)
+        let creator = GroupMember(
+            fingerprint: String(repeating: "cc", count: 32),
+            signingKey: Data(repeating: 0x33, count: 32),
+            nickname: "creator"
+        )
+        let member = GroupMember(
+            fingerprint: String(repeating: "dd", count: 32),
+            signingKey: Data(repeating: 0x44, count: 32),
+            nickname: "bob",
+            nostrPubkeyHex: memberNostrHex
+        )
+        let group = BitchatGroup(
+            groupID: groupID,
+            name: "Verified Route Group",
+            epoch: 1,
+            members: [creator, member],
+            creatorFingerprint: creator.fingerprint
+        )
+        #expect(viewModel.groupStore.upsert(group, key: key))
+        await drainMainQueue()
+        #expect(viewModel.groupStore.verifiedMemberNostrPubkeyHex(inGroup: groupID, member: member) == nil)
+
+        var notifications = 0
+        let token = ObservationToken.observe {
+            _ = viewModel.groupStore.groups
+            _ = viewModel.groupStore.verifiedMemberBindingsByGroupID
+        } onChange: {
+            notifications += 1
+        }
+        defer { token.cancel() }
+
+        #expect(
+            viewModel.groupStore.recordVerifiedMemberNostrPubkey(
+                groupID: groupID,
+                memberFingerprint: member.fingerprint,
+                signingKey: member.signingKey,
+                nostrPubkeyHex: memberNostrHex
+            )
+        )
+        let notified = await TestHelpers.waitUntil { notifications == 1 }
+        #expect(notified)
+        #expect(viewModel.groupStore.verifiedMemberNostrPubkeyHex(inGroup: groupID, member: member) == memberNostrHex)
+    }
+
     private struct BridgeWiringHarness {
         let viewModel: ChatViewModel
         let stubBLE: StubMeshBridgingTransport
@@ -481,6 +574,7 @@ struct ChatViewModelBootstrapperTests {
         @MainActor
         func cleanup() {
             viewModel.cancellables.removeAll()
+            viewModel.observations.removeAll()
             viewModel.endGeohashSampling()
             relayManager.resetForPanicWipe()
             bridge.resetForPanic()
