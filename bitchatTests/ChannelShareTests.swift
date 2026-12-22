@@ -27,7 +27,7 @@ struct ChannelShareTests {
         let text = ChannelShare.payload(forGeohash: "u4pru")
         #expect(text.contains("#u4pru"))
         #expect(text.contains("bitchat://geohash/u4pru"))
-        #expect(text.contains(ChannelShare.appStoreURL))
+        #expect(text.contains(ChannelShare.downloadURL))
         #expect(!text.lowercased().contains("i'm in"))
     }
 
@@ -47,7 +47,7 @@ struct ChannelShareTests {
             let links = detector.matches(in: text, range: NSRange(text.startIndex..., in: text))
                 .compactMap { $0.url?.absoluteString }
             #expect(links.contains("bitchat://geohash/u4pru"), "\(locale): deep link not intact in \(links)")
-            #expect(links.contains(ChannelShare.appStoreURL), "\(locale): store link not intact in \(links)")
+            #expect(links.contains(ChannelShare.downloadURL), "\(locale): store link not intact in \(links)")
             #expect(
                 Self.allHashtagsAreStandalone("#u4pru", in: text),
                 "\(locale): #u4pru is glued to a non-whitespace prefix in '\(text)'"
@@ -89,7 +89,7 @@ struct ChannelShareTests {
             let links = detector.matches(in: text, range: NSRange(text.startIndex..., in: text))
                 .compactMap { $0.url?.absoluteString }
             #expect(links.contains(inviteLink), "\(locale): invite link not intact in \(links)")
-            #expect(links.contains(ChannelShare.appStoreURL), "\(locale): store link not intact in \(links)")
+            #expect(links.contains(ChannelShare.downloadURL), "\(locale): store link not intact in \(links)")
             #expect(FriendInvite.parse(from: text) == invite, "\(locale): invite failed to round-trip from share text")
         }
 
