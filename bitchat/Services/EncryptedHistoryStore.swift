@@ -626,7 +626,7 @@ final class EncryptedHistoryStore: ObservableObject {
         let handleReadResult: @Sendable (Result<Data?, Error>) -> Void = { [weak self] result in
             enum OffMainOutcome {
                 case empty
-                case loaded(Snapshot, [EncryptedRemoteMediaDescriptor], SymmetricKey)
+                case loaded(Snapshot, [OrphanedMedia], SymmetricKey)
                 case unavailable(Error)
                 case keyUnavailable
                 case failed
@@ -719,8 +719,8 @@ final class EncryptedHistoryStore: ObservableObject {
                     // Publish readiness only after installing persisted timers.
                     self.isLoadInFlight = false
                     runWithTestCacheScope {
-                        for descriptor in orphanedMedia {
-                            BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
+                        for media in orphanedMedia {
+                            media.removeFromCache()
                         }
                         completion(pruned, true)
                     }
@@ -802,8 +802,8 @@ final class EncryptedHistoryStore: ObservableObject {
             let decoded = try JSONDecoder().decode(Snapshot.self, from: plaintext)
                 .movingLocationThreadsToGeohashKeys()
             let (pruned, orphanedMedia) = Self.pruneSnapshotCollectingOrphanedMedia(decoded, now: now)
-            for descriptor in orphanedMedia {
-                BlossomMediaService.shared.invalidateEncryptedMediaCache(for: descriptor)
+            for media in orphanedMedia {
+                media.removeFromCache()
             }
             loadUnavailable = false
             applyLoadedTimers(pruned.timersByPeerID)
@@ -1159,14 +1159,14 @@ final class EncryptedHistoryStore: ObservableObject {
         if !orphanedMedia.isEmpty {
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
-                    for descriptor in orphanedMedia {
-                        BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
+                    for media in orphanedMedia {
+                        media.removeFromCache()
                     }
                 }
             } else {
                 Task { @MainActor in
-                    for descriptor in orphanedMedia {
-                        BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
+                    for media in orphanedMedia {
+                        media.removeFromCache()
                     }
                 }
             }
@@ -1174,10 +1174,26 @@ final class EncryptedHistoryStore: ObservableObject {
         return pruned
     }
 
+    /// Cached media that only dropped messages used.
+    private struct OrphanedMedia: Sendable {
+        let descriptor: EncryptedRemoteMediaDescriptor
+        /// A kept message uses the same key under another file extension, so
+        /// only this extension's file may go.
+        let sharesCacheKey: Bool
+
+        func removeFromCache() {
+            if sharesCacheKey {
+                BlossomMediaService.removeCachedDecryptedFileOnly(for: descriptor)
+            } else {
+                BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
+            }
+        }
+    }
+
     private nonisolated static func pruneSnapshotCollectingOrphanedMedia(
         _ snapshot: Snapshot,
         now: Date
-    ) -> (snapshot: Snapshot, orphanedDescriptors: [EncryptedRemoteMediaDescriptor]) {
+    ) -> (snapshot: Snapshot, orphanedMedia: [OrphanedMedia]) {
         var prunedMessages: [String: [BitchatMessage]] = [:]
         var validUnread: [String] = []
         var validFirstUnread: [String: String] = [:]
@@ -1214,24 +1230,31 @@ final class EncryptedHistoryStore: ObservableObject {
             }
         }
 
-        var orphanedDescriptors: [EncryptedRemoteMediaDescriptor] = []
+        var orphanedMedia: [OrphanedMedia] = []
         if !droppedMessages.isEmpty {
             var survivingCacheKeys = Set<String>()
+            var survivingFileNames = Set<String>()
             for messages in prunedMessages.values {
                 for message in messages {
                     if let descriptor = EncryptedRemoteMedia.parseMarker(from: message.content),
-                       let cacheKey = BlossomMediaService.decryptedCacheKey(for: descriptor) {
+                       let cacheKey = BlossomMediaService.decryptedCacheKey(for: descriptor),
+                       let fileName = BlossomMediaService.decryptedCacheFileName(for: descriptor) {
                         survivingCacheKeys.insert(cacheKey)
+                        survivingFileNames.insert(fileName)
                     }
                 }
             }
-            var seenRemovedKeys = Set<String>()
+            var seenRemovedFileNames = Set<String>()
             for message in droppedMessages {
                 if let descriptor = EncryptedRemoteMedia.parseMarker(from: message.content),
-                   let cacheKey = BlossomMediaService.decryptedCacheKey(for: descriptor) {
-                    if !survivingCacheKeys.contains(cacheKey),
-                       seenRemovedKeys.insert(cacheKey).inserted {
-                        orphanedDescriptors.append(descriptor)
+                   let cacheKey = BlossomMediaService.decryptedCacheKey(for: descriptor),
+                   let fileName = BlossomMediaService.decryptedCacheFileName(for: descriptor) {
+                    if !survivingFileNames.contains(fileName),
+                       seenRemovedFileNames.insert(fileName).inserted {
+                        orphanedMedia.append(OrphanedMedia(
+                            descriptor: descriptor,
+                            sharesCacheKey: survivingCacheKeys.contains(cacheKey)
+                        ))
                     }
                 }
             }
@@ -1284,7 +1307,7 @@ final class EncryptedHistoryStore: ObservableObject {
             deletedThreadMessages: keptDeletedThreadMessages,
             deletedBeforeByKey: keptDeletedBefore
         )
-        return (pruned, orphanedDescriptors)
+        return (pruned, orphanedMedia)
     }
 
     private static func mergeSnapshots(
