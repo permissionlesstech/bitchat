@@ -16,9 +16,9 @@
 //
 
 import BitFoundation
-import Combine
 import CryptoKit
 import Foundation
+import Observation
 import Security
 
 struct LinkedDeviceRecord: Codable, Equatable, Identifiable, Sendable {
@@ -71,8 +71,9 @@ enum DeviceLinkError: Error, Equatable, LocalizedError {
     }
 }
 
+@Observable
 @MainActor
-final class DeviceLinkingService: ObservableObject {
+final class DeviceLinkingService {
     static let shared = DeviceLinkingService()
     nonisolated static let didChangeNotification = Notification.Name("bitchat.deviceLinkingDidChange")
 
@@ -88,11 +89,11 @@ final class DeviceLinkingService: ObservableObject {
     /// that still holds the keys does not silently link it again.
     static let implicitRelinkBlockedKey = "linkedDevicesImplicitRelinkBlockedV1"
 
-    @Published private(set) var linkedDevices: [LinkedDeviceRecord] = []
-    @Published private(set) var pendingOffers: [PendingLinkOffer] = []
+    private(set) var linkedDevices: [LinkedDeviceRecord] = []
+    private(set) var pendingOffers: [PendingLinkOffer] = []
     /// The unlink block for this process, so it holds even when the Keychain
     /// write of `implicitRelinkBlockedKey` fails.
-    private var implicitRelinkBlockedInProcess = false
+    @ObservationIgnored private var implicitRelinkBlockedInProcess = false
 
     /// True only when at least one secondary/primary device has completed pairing
     /// (pending offers never activate permanent NIP-17 self-copy fanout).
@@ -371,15 +372,18 @@ final class DeviceLinkingService: ObservableObject {
     func recordImplicitLinkedDeviceIfNeeded() -> Bool {
         let currentDate = now()
         pruneExpiredPendingOffers(at: currentDate)
+        // Fast path: when no pending link offer awaits confirmation and at least
+        // one linked device is already recorded, a self-copy is a no-op — avoid
+        // synchronous Keychain IPC on every inbound NIP-17 self-copy.
+        guard !pendingOffers.isEmpty || linkedDevices.isEmpty else {
+            return false
+        }
         // After an unlink, a self-copy can come from the removed device, which
         // still holds the keys. It must not confirm a pending offer or link a
         // device; the user confirms a new link in the linking sheet.
         guard !isImplicitRelinkBlocked else { return false }
         if let oldest = pendingOffers.min(by: { $0.createdAt < $1.createdAt }) {
             return confirmLinkOffer(id: oldest.id)
-        }
-        guard linkedDevices.isEmpty else {
-            return false
         }
         let siblingPlatform = Self.currentPlatformName == "macOS" ? "iOS" : "macOS"
         let siblingName = siblingPlatform == "macOS" ? "Linked Mac / Device" : "Linked iPhone / Device"
@@ -418,19 +422,32 @@ final class DeviceLinkingService: ObservableObject {
         }
     }
 
+    /// Cached non-transient Keychain state for `implicitRelinkBlockedKey`.
+    /// Transient Keychain failures (locked device, access denied) are never cached
+    /// and fail closed as blocked.
+    private var implicitRelinkBlockedCached: Bool?
+
     /// True after the user removed a linked device and has not confirmed a new
     /// link since. A Keychain read that fails (for example on a locked device)
     /// also counts as blocked.
     private var isImplicitRelinkBlocked: Bool {
         if implicitRelinkBlockedInProcess { return true }
-        if case .itemNotFound = keychain.getIdentityKeyWithResult(forKey: Self.implicitRelinkBlockedKey) {
+        if let cached = implicitRelinkBlockedCached { return cached }
+        switch keychain.getIdentityKeyWithResult(forKey: Self.implicitRelinkBlockedKey) {
+        case .itemNotFound:
+            implicitRelinkBlockedCached = false
             return false
+        case .success:
+            implicitRelinkBlockedCached = true
+            return true
+        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+            return true
         }
-        return true
     }
 
     private func clearImplicitRelinkBlock() {
         implicitRelinkBlockedInProcess = false
+        implicitRelinkBlockedCached = false
         _ = keychain.deleteIdentityKey(forKey: Self.implicitRelinkBlockedKey)
     }
 

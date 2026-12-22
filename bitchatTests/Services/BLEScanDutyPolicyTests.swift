@@ -83,6 +83,37 @@ struct BLEScanDutyPolicyTests {
         )
         #expect(activePlan == .continuous)
     }
+
+    @Test
+    func allowDuplicateDiscoveriesOnlyWhenForegroundNotLowPowerAndSolo() {
+        #expect(BLERadioController.shouldAllowDuplicateDiscoveries(
+            appIsActive: true,
+            lowPowerMode: false,
+            connectedOrConnectingCount: 0
+        ))
+        // Once at least one peer is connected or connecting, hardware coalescing
+        // prevents 30-60 Hz bluetoothd assertion storms from already-known peers.
+        #expect(!BLERadioController.shouldAllowDuplicateDiscoveries(
+            appIsActive: true,
+            lowPowerMode: false,
+            connectedOrConnectingCount: 1
+        ))
+        #expect(!BLERadioController.shouldAllowDuplicateDiscoveries(
+            appIsActive: true,
+            lowPowerMode: false,
+            connectedOrConnectingCount: 3
+        ))
+        #expect(!BLERadioController.shouldAllowDuplicateDiscoveries(
+            appIsActive: false,
+            lowPowerMode: false,
+            connectedOrConnectingCount: 0
+        ))
+        #expect(!BLERadioController.shouldAllowDuplicateDiscoveries(
+            appIsActive: true,
+            lowPowerMode: true,
+            connectedOrConnectingCount: 0
+        ))
+    }
 }
 
 struct BLEFragmentScanPauseTrackerTests {
