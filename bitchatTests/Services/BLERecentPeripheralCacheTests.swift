@@ -96,4 +96,19 @@ struct BLERecentPeripheralCacheTests {
         #expect(cache.reconnectTargets(now: base, limit: 0) { _ in false }.isEmpty)
         #expect(cache.reconnectTargets(now: base, limit: -3) { _ in false }.isEmpty)
     }
+
+    @Test
+    func removeDropsSpecificEntryAndRemoveAllClearsCache() {
+        let cache = makeCache()
+        cache.record("p1", peripheralID: "A", at: base)
+        cache.record("p2", peripheralID: "B", at: base.addingTimeInterval(1))
+
+        cache.remove(peripheralID: "A")
+        #expect(cache.count == 1)
+        let remaining = cache.reconnectTargets(now: base.addingTimeInterval(2), limit: 10) { _ in false }
+        #expect(remaining.map(\.peripheralID) == ["B"])
+
+        cache.removeAll()
+        #expect(cache.count == 0)
+    }
 }

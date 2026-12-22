@@ -2,7 +2,7 @@
 // main.swift
 // bitchat-push-gateway
 //
-// Entry point for the BitChat zero-knowledge APNs push gateway.
+// Entry point for the BitChat content-blind APNs push gateway.
 //
 // Usage:
 //   APNS_KEY_PATH=~/Downloads/AuthKey_XXXXXXXXXX.p8 \
@@ -44,7 +44,7 @@ if let rawPath = env["APNS_KEY_PATH"], !rawPath.isEmpty {
     pem = contents
     inferredKeyID = APNSConfiguration.inferKeyID(fromPath: expandedPath)
 } else if let b64 = env["APNS_KEY_BASE64"],
-          let data = Data(base64Encoded: b64),
+          let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters),
           let decoded = String(data: data, encoding: .utf8) {
     pem = decoded
 } else {
@@ -78,10 +78,13 @@ let dataPath = env["PUSH_DATA_PATH"] ?? "./data/registrations.json"
 let ttlDays = max(1, Int(env["PUSH_TTL_DAYS"] ?? "30") ?? 30)
 let registrationTTL = TimeInterval(ttlDays) * 24 * 60 * 60
 let region = env["FLY_REGION"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-let relays = (env["NOSTR_RELAYS"]?
-    .split(separator: ",")
-    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-    .filter { $0.hasPrefix("wss://") }) ?? RelayWatcher.defaultRelays
+let relays: [String] = {
+    let parsed = env["NOSTR_RELAYS"]?
+        .split(separator: ",")
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { $0.hasPrefix("wss://") } ?? []
+    return parsed.isEmpty ? RelayWatcher.defaultRelays : parsed
+}()
 let configuredOrigins: Set<String> = {
     let raw = env["PUBLIC_ORIGINS"] ?? env["PUBLIC_ORIGIN"] ?? ""
     var origins = Set(
@@ -180,19 +183,29 @@ let clusterConfig: ClusterConfiguration? = {
         return cfg
     }
     if let flyApp = rawFlyApp, !flyApp.isEmpty {
-        return ClusterConfiguration.fly6PN(
+        let cfg = ClusterConfiguration.fly6PN(
             appName: flyApp,
             port: internalPort ?? port,
             authToken: authToken,
             privateIPOverride: env["FLY_PRIVATE_IP"],
             syncIntervalSeconds: clusterSyncInterval
         )
+        if cfg == nil {
+            fputs("WARNING: FLY_APP_NAME is set ('\(flyApp)'), but Fly 6PN cluster initialization failed (could not resolve fly-local-6pn or FLY_PRIVATE_IP). Running standalone without peer replication!\n", stderr)
+        }
+        return cfg
     }
     return nil
 }()
 
 final class WatcherBox: @unchecked Sendable {
-    var watcher: RelayWatcher?
+    private let lock = NSLock()
+    private var storage: RelayWatcher?
+
+    var watcher: RelayWatcher? {
+        get { lock.withLock { storage } }
+        set { lock.withLock { storage = newValue } }
+    }
 }
 let watcherBox = WatcherBox()
 
@@ -208,6 +221,9 @@ let cluster: ClusterCoordinator? = clusterConfig.map { cfg in
 
 let ownedPubkeysFilter: (@Sendable ([String]) -> [String])? = cluster.map { coord in
     { @Sendable pubkeys in coord.ownedPubkeys(from: pubkeys) }
+}
+let topologyGenerationProvider: (@Sendable () -> UInt64)? = cluster.map { coord in
+    { @Sendable in coord.currentTopologyGeneration }
 }
 let onTokenInvalidated: (@Sendable (String, String, Date) -> Void)? = cluster.map { coord in
     { @Sendable pubkey, token, deletedAt in
@@ -234,12 +250,25 @@ let onUnregisterReplicated: (@Sendable (String, String, Date) -> Void)? = cluste
     }
 }
 
+let maxPubkeysPerSub = env["RELAY_MAX_PUBKEYS_PER_SUB"]
+    .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    .map { max(1, min(RelayWatcher.maxAdaptivePubkeysPerSubscription, $0)) }
+    ?? RelayWatcher.defaultMaxPubkeysPerSubscription
+let minRegisterPoWBits = env["REGISTER_MIN_POW_BITS"]
+    .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    .map { max(0, min(32, $0)) }
+    ?? 0
+
 let watcher = RelayWatcher(
     relayURLs: relays,
     store: store,
     apns: apns,
     ownedPubkeysFilter: ownedPubkeysFilter,
-    onTokenInvalidated: onTokenInvalidated
+    topologyGenerationProvider: topologyGenerationProvider,
+    onTokenInvalidated: onTokenInvalidated,
+    maxPubkeysPerSubscription: maxPubkeysPerSub,
+    incrementalChunkRefresh: true,
+    subscriptionRefreshDebounceSeconds: 0.5
 )
 watcherBox.watcher = watcher
 
@@ -250,6 +279,7 @@ let publicRouter = PushGatewayRouter(
     apns: apns,
     allowedOrigins: configuredOrigins,
     relayCountProvider: { watcher.relayCount },
+    connectedRelayCountProvider: { watcher.connectedRelayCount },
     onSubscriptionsChanged: { watcher.refreshSubscriptionsIfNeeded() },
     clusterAuthToken: internalPort == nil ? activeClusterToken : nil,
     clusterPeerCountProvider: { cluster?.peerCount ?? 1 },
@@ -257,16 +287,18 @@ let publicRouter = PushGatewayRouter(
     region: region,
     routeScope: internalPort == nil ? .all : .publicOnly,
     trustFlyClientIP: trustFlyClientIP,
+    minRegisterPoWBits: minRegisterPoWBits,
     onRegisterReplicated: onRegisterReplicated,
     onUnregisterReplicated: onUnregisterReplicated
 )
 
-let internalServer: POSIXHTTPServer? = internalPort.map { iPort in
-    let internalRouter = PushGatewayRouter(
+let internalRouter: PushGatewayRouter? = internalPort.map { _ in
+    PushGatewayRouter(
         store: store,
         apns: apns,
         allowedOrigins: configuredOrigins,
         relayCountProvider: { watcher.relayCount },
+        connectedRelayCountProvider: { watcher.connectedRelayCount },
         onSubscriptionsChanged: { watcher.refreshSubscriptionsIfNeeded() },
         clusterAuthToken: activeClusterToken,
         clusterPeerCountProvider: { cluster?.peerCount ?? 1 },
@@ -277,23 +309,63 @@ let internalServer: POSIXHTTPServer? = internalPort.map { iPort in
         onRegisterReplicated: onRegisterReplicated,
         onUnregisterReplicated: onUnregisterReplicated
     )
-    return POSIXHTTPServer(port: iPort, router: internalRouter, bindHost: internalBindHost)
 }
 
-let server = POSIXHTTPServer(port: port, router: publicRouter)
+#if os(Linux)
+let internalServer: NIOHTTPServer? = internalPort.flatMap { iPort in
+    internalRouter.map { iRouter in
+        NIOHTTPServer(
+            port: iPort,
+            router: iRouter,
+            bindHost: internalBindHost
+        )
+    }
+}
 
-// Install SIGINT/SIGTERM handlers to flush debounced RegistrationStore writes cleanly on shutdown.
+let server = NIOHTTPServer(
+    port: port,
+    router: publicRouter
+)
+#else
+let internalServer: POSIXHTTPServer? = internalPort.flatMap { iPort in
+    internalRouter.map { iRouter in
+        POSIXHTTPServer(
+            port: iPort,
+            router: iRouter,
+            bindHost: internalBindHost,
+            maxConnectionsPerIP: 2,
+            maxConcurrentReads: 8,
+            maxConcurrentWrites: 4
+        )
+    }
+}
+
+let server = POSIXHTTPServer(
+    port: port,
+    router: publicRouter,
+    maxConnectionsPerIP: 4,
+    maxConcurrentReads: 16,
+    maxConcurrentWrites: 8
+)
+#endif
+
+// Synchronize SIGINT/SIGTERM and normal return paths so `store.flush()` ALWAYS completes
+// before the process exits (preventing `server.stop()` from unblocking `startBlocking()`
+// and terminating `main` mid-flush).
 signal(SIGINT, SIG_IGN)
 signal(SIGTERM, SIG_IGN)
-let shutdownQueue = DispatchQueue(label: "chat.bitchat.push-gateway.shutdown")
-let sigIntSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: shutdownQueue)
-let sigTermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: shutdownQueue)
-let performGracefulShutdown: @Sendable () -> Void = {
+let shutdownCoordinator = GracefulShutdownCoordinator {
     watcher.stop()
     cluster?.stop()
     internalServer?.stop()
     server.stop()
     store.flush()
+}
+let shutdownQueue = DispatchQueue(label: "chat.bitchat.push-gateway.shutdown")
+let sigIntSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: shutdownQueue)
+let sigTermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: shutdownQueue)
+let performGracefulShutdown: @Sendable () -> Void = {
+    shutdownCoordinator.runOnceAndWait()
     exit(0)
 }
 sigIntSource.setEventHandler(handler: performGracefulShutdown)
@@ -305,11 +377,14 @@ if let internalServer, let internalPort {
     do {
         try internalServer.startInBackground()
     } catch {
+        shutdownCoordinator.runOnceAndWait()
         fail("Internal HTTP server failed on :\(internalPort): \(error.localizedDescription)")
     }
 }
 
-cluster?.start()
+// Wait briefly (bounded at 2s) for initial 6PN discovery/sync before starting RelayWatcher
+// so cloned/restarted machines subscribe only to their Rendezvous shard.
+cluster?.startAndWaitForInitialDiscovery(timeoutSeconds: 2.0)
 watcher.start()
 print("bitchat-push-gateway listening on :\(port)")
 if let internalPort {
@@ -331,7 +406,8 @@ if let cluster {
 
 do {
     try server.startBlocking()
+    shutdownCoordinator.runOnceAndWait()
 } catch {
-    store.flush()
+    shutdownCoordinator.runOnceAndWait()
     fail("HTTP server failed: \(error.localizedDescription)")
 }

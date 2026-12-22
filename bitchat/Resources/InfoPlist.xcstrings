@@ -2968,6 +2968,377 @@
           }
         }
       }
+    },
+    "NSPhotoLibraryAddUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat ምስሎችን ወደ ፎቶ ቤተ-መጽሐፍትዎ የሚያስቀምጠው ምስል ለማስቀመጥ ሲመርጡ ብቻ ነው።"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "يحفظ bitchat الصور في مكتبة الصور لديك فقط عندما تختار حفظ صورة."
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat şəkilləri yalnız bir şəkli yadda saxlamağı seçdiyiniz zaman foto kitabxananıza saxlayır."
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat захоўвае выявы ў вашу медыятэку толькі тады, калі вы самі вырашыце захаваць выяву."
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat запазва изображения във вашата фототека само когато изберете да запазите изображение."
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "আপনি যখন কোনো ছবি সংরক্ষণ করতে বেছে নেন, কেবল তখনই bitchat আপনার ফটো লাইব্রেরিতে ছবি সংরক্ষণ করে।"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat تەنها کاتێک وێنەکان لە کتێبخانەی وێنەکانت پاشەکەوت دەکات کە خۆت هەڵتبژاردبێت وێنەیەک پاشەکەوت بکەیت."
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat ukládá obrázky do vaší knihovny fotografií pouze tehdy, když se rozhodnete obrázek uložit."
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat gemmer kun billeder i dit fotobibliotek, når du vælger at gemme et billede."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat speichert Bilder nur dann in deiner Fotomediathek, wenn du ein Bild ausdrücklich sicherst."
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Το bitchat αποθηκεύει εικόνες στη βιβλιοθήκη φωτογραφιών σας μόνο όταν επιλέγετε να αποθηκεύσετε μια εικόνα."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat saves images to your photo library only when you choose to save an image."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat guarda imágenes en tu fototeca solo cuando eliges guardar una imagen."
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat guarda imágenes en tu fototeca solo cuando decides guardar una imagen."
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat فقط زمانی که شما ذخیره کردن یک تصویر را انتخاب کنید، تصاویر را در گالری عکس شما ذخیره می‌کند."
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat tallentaa kuvia kuvakirjastoosi vain, kun valitset tallentaa kuvan."
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nagsa-save lang ang bitchat ng mga larawan sa iyong photo library kapag pinili mong mag-save ng larawan."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat enregistre des images dans votre photothèque uniquement lorsque vous choisissez d’en enregistrer une."
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "જ્યારે તમે કોઈ છબી સાચવવાનું પસંદ કરો ત્યારે જ bitchat તમારી ફોટો લાઇબ્રેરીમાં છબીઓ સાચવે છે."
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat yana adana hotuna a ɗakin hotunanka ne kawai lokacin da ka zaɓi adana hoto."
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat שומר תמונות בספריית התמונות שלך רק כאשר תבחר לשמור תמונה."
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat आपकी फ़ोटो लाइब्रेरी में छवियाँ केवल तभी सहेजता है जब आप कोई छवि सहेजना चुनते हैं।"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat sprema slike u vašu fototeku samo kada odaberete spremanje slike."
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A bitchat csak akkor ment képeket a fotókönyvtáradba, ha kifejezetten egy kép mentését választod."
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat hanya menyimpan gambar ke perpustakaan foto Anda saat Anda memilih untuk menyimpan gambar."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat salva le immagini nella tua libreria foto solo quando scegli di salvare un’immagine."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchatは、画像を保存することを選択した場合にのみ、写真ライブラリに画像を保存します。"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat სურათებს თქვენს ფოტო ბიბლიოთეკაში მხოლოდ მაშინ ინახავს, როცა თავად აირჩევთ შენახვას."
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat суреттерді фото кітапханаңызға тек суретті сақтауды таңдағанда ғана сақтайды."
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat រក្សាទុករូបភាពទៅក្នុងបណ្ណាល័យរូបថតរបស់អ្នក លុះត្រាតែអ្នកជ្រើសរើសរក្សាទុករូបភាព។"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ನೀವು ಚಿತ್ರವನ್ನು ಉಳಿಸಲು ಆಯ್ಕೆ ಮಾಡಿದಾಗ ಮಾತ್ರ bitchat ನಿಮ್ಮ ಫೋಟೋ ಲೈಬ್ರರಿಗೆ ಚಿತ್ರಗಳನ್ನು ಉಳಿಸುತ್ತದೆ."
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat은 사용자가 이미지 저장을 선택할 때만 사진 보관함에 이미지를 저장합니다."
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ഒരു ചിത്രം സംരക്ഷിക്കാൻ നിങ്ങൾ തിരഞ്ഞെടുക്കുമ്പോൾ മാത്രമാണ് bitchat നിങ്ങളുടെ ഫോട്ടോ ലൈബ്രറിയിൽ ചിത്രങ്ങൾ സംരക്ഷിക്കുന്നത്."
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "तुम्ही एखादी प्रतिमा जतन करणे निवडता तेव्हाच bitchat तुमच्या फोटो लायब्ररीमध्ये प्रतिमा जतन करते."
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat hanya menyimpan imej ke pustaka foto anda apabila anda memilih untuk menyimpan imej."
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ပုံတစ်ပုံကို သိမ်းဆည်းရန် သင်ရွေးချယ်သည့်အခါမှသာ bitchat သည် သင့်ဓာတ်ပုံစာကြည့်တိုက်သို့ ပုံများကို သိမ်းဆည်းပါသည်။"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat lagrer bilder i bildebiblioteket ditt bare når du velger å lagre et bilde."
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "तपाईंले छवि सुरक्षित गर्न छनौट गर्दा मात्र bitchat ले तपाईंको फोटो लाइब्रेरीमा छविहरू सुरक्षित गर्दछ।"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat slaat alleen afbeeldingen op in je fotobibliotheek wanneer je ervoor kiest een afbeelding te bewaren."
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat ਤੁਹਾਡੀ ਫ਼ੋਟੋ ਲਾਇਬ੍ਰੇਰੀ ਵਿੱਚ ਤਸਵੀਰਾਂ ਸਿਰਫ਼ ਉਦੋਂ ਹੀ ਸੰਭਾਲਦਾ ਹੈ ਜਦੋਂ ਤੁਸੀਂ ਕੋਈ ਤਸਵੀਰ ਸੰਭਾਲਣ ਦੀ ਚੋਣ ਕਰਦੇ ਹੋ।"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat zapisuje obrazy w bibliotece zdjęć tylko wtedy, gdy zdecydujesz się zapisać obraz."
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat یوازې هغه وخت ستاسو د انځورونو کتابتون ته انځورونه خوندي کوي کله چې تاسو د انځور خوندي کول غوره کړئ."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O bitchat salva imagens na sua fototeca apenas quando você escolhe salvar uma imagem."
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O bitchat guarda imagens na sua biblioteca de fotografias apenas quando escolhe guardar uma imagem."
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat salvează imagini în biblioteca dvs. foto doar atunci când alegeți să salvați o imagine."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat сохраняет изображения в вашу медиатеку только тогда, когда вы сами выбираете сохранение изображения."
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ඔබ පින්තූරයක් සුරැකීමට තෝරාගත් විට පමණක් bitchat ඔබගේ ඡායාරූප පුස්තකාලයට පින්තූර සුරකියි."
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat чува слике у вашој фототеци само када одаберете да сачувате слику."
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat sparar bilder i ditt bildbibliotek endast när du väljer att spara en bild."
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat huhifadhi picha kwenye maktaba yako ya picha tu unapochagua kuhifadhi picha."
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ஒரு படத்தைச் சேமிக்க நீங்கள் தேர்ந்தெடுக்கும்போது மட்டுமே bitchat உங்கள் புகைப்பட நூலகத்தில் படங்களைச் சேமிக்கும்."
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "మీరు చిత్రాన్ని సేవ్ చేయాలని ఎంచుకున్నప్పుడు మాత్రమే bitchat మీ ఫోటో లైబ్రరీలో చిత్రాలను సేవ్ చేస్తుంది."
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat จะบันทึกรูปภาพลงในคลังรูปภาพของคุณเฉพาะเมื่อคุณเลือกบันทึกรูปภาพเท่านั้น"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat, yalnızca bir görseli kaydetmeyi seçtiğinizde görselleri fotoğraf arşivinize kaydeder."
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat зберігає зображення у вашу медіатеку лише тоді, коли ви обираєте зберегти зображення."
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat آپ کی فوٹو لائبریری میں تصاویر صرف اس وقت محفوظ کرتا ہے جب آپ کوئی تصویر محفوظ کرنے کا انتخاب کریں۔"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat rasmlarni faqat siz rasmni saqlashni tanlaganingizda fotokutubxonangizga saqlaydi."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat chỉ lưu hình ảnh vào thư viện ảnh của bạn khi bạn chọn lưu hình ảnh."
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "bitchat 只會在你選擇儲存圖片時，才將圖片儲存至你的相片圖庫。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅在您选择保存图片时，bitchat 才会将图片保存到您的照片图库。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "僅在您選擇儲存圖片時，bitchat 才會將圖片儲存至您的照片圖庫。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

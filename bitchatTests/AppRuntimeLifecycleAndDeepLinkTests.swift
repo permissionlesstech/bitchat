@@ -8,6 +8,7 @@
 
 import BitFoundation
 import Combine
+import CryptoKit
 import Foundation
 import Testing
 import Tor
@@ -59,7 +60,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             disconnectNostrRelays: {},
             resetAllNostrConnections: {},
             rebuildTorURLSession: {},
-            configurePushExtensionSyncProviders: { _, _, _ in },
+            configurePushExtensionSyncProviders: { _, _, _, _ in },
             refreshPushRegistrationIfNeeded: {
                 refreshPushCalls.withLock { $0 += 1 }
             },
@@ -75,6 +76,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             torAwaitReady: { _ in true }
         )
         deps.torIsReady = { torIsReady }
+        deps.setTorAppForeground = { _ in }
         deps.notificationCenter = NotificationCenter()
         deps.shouldRequestNotificationsAtStart = { false }
         deps.registerNotificationCategories = {}
@@ -82,7 +84,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         return deps
     }
 
-    @Test("handleOpenURL teleports valid geohash links, ignores invalid ones, and handles signed crew invite links")
+    @Test("handleOpenURL teleports valid geohash links, ignores invalid ones, and holds signed crew invite links for Add")
     func handleOpenURLGeohashAndCrewInvite() async throws {
         let locationManager = makeLocationManager()
         let clearedThreads = Box<[Set<String>]>([])
@@ -125,7 +127,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         runtime.handleOpenURL(URL(string: "bitchat://geohash/not-valid-!!!")!)
         #expect(clearedThreads.withLock { $0.count } == countBefore)
 
-        // Signed crew invite deep link records favorite and posts system notice.
+        // Signed crew invite link.
         let inviter = try NostrIdentity.generate()
         let inviterNoise = Data((1...32).map(UInt8.init))
         let inviterSigning = Data((33...64).map(UInt8.init))
@@ -150,8 +152,18 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             inviterSigningPublicKey: inviterSigning,
             inviterNostrIdentity: inviter
         ))
+        // Both link forms only wait for the Add Friend sheet.
+        for url in [try #require(invite.universalURL), try #require(invite.customSchemeURL)] {
+            runtime.handleOpenURL(url)
+            #expect(crewInvites.withLock { $0 }.isEmpty)
+            let confirmation = try #require(runtime.appChromeModel.beginPendingFriendInviteConfirmation())
+            #expect(confirmation.link == url.absoluteString)
+            runtime.appChromeModel.endFriendInviteConfirmation(confirmation.id)
+        }
+
+        // The sheet's Add button records the favorite.
         let crewURL = try #require(invite.universalURL)
-        runtime.handleOpenURL(crewURL)
+        #expect(runtime.appChromeModel.acceptFriendInvite(from: crewURL.absoluteString) == .success(PeerID(hexData: inviterNoise)))
         let recorded = crewInvites.withLock { $0 }
         #expect(recorded.count == 1)
         #expect(recorded[0].0 == inviterNoise)
@@ -159,9 +171,270 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         #expect(recorded[0].2 == "Alice")
     }
 
+    private func crewLinkURL(noiseKey: Data, nickname: String, nostr: NostrIdentity) throws -> URL {
+        let member = GroupMember(
+            fingerprint: noiseKey.sha256Fingerprint(),
+            signingKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
+            nickname: nickname
+        )
+        let group = BitchatGroup(
+            groupID: Data((0..<16).map { _ in UInt8.random(in: 0...255) }),
+            name: "crew",
+            epoch: 1,
+            members: [member],
+            creatorFingerprint: member.fingerprint,
+            crewModeEnabled: true
+        )
+        let invite = try #require(CrewInvite.makeSigned(
+            group: group,
+            inviterNickname: nickname,
+            inviterNoisePublicKey: noiseKey,
+            inviterSigningPublicKey: member.signingKey,
+            inviterNostrIdentity: nostr
+        ))
+        return try #require(invite.universalURL)
+    }
+
+    @Test("A crew link that pairs a favorite's Noise key with another npub adds nothing")
+    func crewLinkFromAnotherNpubKeepsFavoriteNpub() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let crewInvites = Box<[(Data, String?, String)]>([])
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: makeDeps(locationManager: makeLocationManager(), crewInvites: crewInvites)
+            )
+            let favorites = FavoritesPersistenceService.shared
+            let bob = try NostrIdentity.generate()
+            let dave = try NostrIdentity.generate()
+            let bobNoise = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            favorites.addFavorite(peerNoisePublicKey: bobNoise, peerNostrPublicKey: bob.npub, peerNickname: "Bob")
+            favorites.updatePeerFavoritedUs(peerNoisePublicKey: bobNoise, favorited: true)
+            defer {
+                favorites.updatePeerFavoritedUs(peerNoisePublicKey: bobNoise, favorited: false)
+                favorites.removeFavorite(peerNoisePublicKey: bobNoise)
+            }
+
+            let spoofedURL = try crewLinkURL(noiseKey: bobNoise, nickname: "Bob", nostr: dave)
+            runtime.handleOpenURL(spoofedURL)
+            #expect(crewInvites.withLock { $0 }.isEmpty)
+            _ = runtime.appChromeModel.acceptFriendInvite(from: spoofedURL.absoluteString)
+            #expect(crewInvites.withLock { $0 }.isEmpty)
+
+            // Control: Bob's own crew link still adds him after confirmation.
+            let bobURL = try crewLinkURL(noiseKey: bobNoise, nickname: "Bob", nostr: bob)
+            runtime.handleOpenURL(bobURL)
+            #expect(runtime.appChromeModel.pendingFriendInvite?.link == bobURL.absoluteString)
+            _ = runtime.appChromeModel.acceptFriendInvite(from: bobURL.absoluteString)
+            let recorded = crewInvites.withLock { $0 }
+            #expect(recorded.count == 1)
+            #expect(recorded.first?.1 == bob.npub)
+        }
+    }
+
+    @Test("A crew link with another npub adds nothing for a group member with a verified npub")
+    func crewLinkFromAnotherNpubKeepsVerifiedGroupBinding() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let crewInvites = Box<[(Data, String?, String)]>([])
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: makeDeps(locationManager: makeLocationManager(), crewInvites: crewInvites)
+            )
+            let groupStore = runtime.chatViewModel.groupStore
+            let bob = try NostrIdentity.generate()
+            let dave = try NostrIdentity.generate()
+            let bobNoise = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let bobSigning = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+            let me = GroupMember(
+                fingerprint: Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation.sha256Fingerprint(),
+                signingKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
+                nickname: "me"
+            )
+            let bobMember = GroupMember(fingerprint: bobNoise.sha256Fingerprint(), signingKey: bobSigning, nickname: "Bob")
+            let group = BitchatGroup(
+                groupID: Data((0..<BitchatGroup.groupIDLength).map { _ in UInt8.random(in: 0...255) }),
+                name: "team",
+                epoch: 1,
+                members: [me, bobMember],
+                creatorFingerprint: me.fingerprint
+            )
+            #expect(groupStore.upsert(group, key: Data(repeating: 0x42, count: 32)))
+            defer { groupStore.removeGroup(withID: group.groupID) }
+            #expect(groupStore.recordVerifiedMemberNostrPubkey(
+                groupID: group.groupID,
+                memberFingerprint: bobMember.fingerprint,
+                signingKey: bobSigning,
+                nostrPubkeyHex: bob.publicKeyHex
+            ))
+            // Bob is not a favorite, so only the group binding knows his npub.
+            #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: bobNoise) == nil)
+
+            let spoofedURL = try crewLinkURL(noiseKey: bobNoise, nickname: "Bob", nostr: dave)
+            runtime.handleOpenURL(spoofedURL)
+            _ = runtime.appChromeModel.acceptFriendInvite(from: spoofedURL.absoluteString)
+            #expect(crewInvites.withLock { $0 }.isEmpty)
+
+            // Control: Bob's own crew link still adds him after confirmation.
+            let bobURL = try crewLinkURL(noiseKey: bobNoise, nickname: "Bob", nostr: bob)
+            runtime.handleOpenURL(bobURL)
+            _ = runtime.appChromeModel.acceptFriendInvite(from: bobURL.absoluteString)
+            #expect(crewInvites.withLock { $0 }.count == 1)
+        }
+    }
+
+    @Test("handleOpenURL ignores share, friend invite, crew invite, and geohash deep links while panic recovery is blocked")
+    func handleOpenURLBlockedDuringPanicRecovery() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let locSuite = "runtime-dl-panic-\(UUID().uuidString)"
+            let locDefaults = try #require(UserDefaults(suiteName: locSuite))
+            locDefaults.removePersistentDomain(forName: locSuite)
+            defer { locDefaults.removePersistentDomain(forName: locSuite) }
+            let locationManager = LocationChannelManager(storage: locDefaults)
+
+            let shareSuite = "runtime-dl-share-\(UUID().uuidString)"
+            let shareDefaults = try #require(UserDefaults(suiteName: shareSuite))
+            shareDefaults.removePersistentDomain(forName: shareSuite)
+            defer { shareDefaults.removePersistentDomain(forName: shareSuite) }
+            let sharedStore = SharedContentStore(
+                defaults: shareDefaults,
+                keyStore: InMemorySharedContentKeyStore(scope: "runtime-dl-\(UUID().uuidString)")
+            )
+            let stagedPayload = SharedContentPayload.text("pending share")
+            try sharedStore.stage(stagedPayload)
+
+            let runtimeSuite = "runtime-dl-ud-\(UUID().uuidString)"
+            let runtimeDefaults = try #require(UserDefaults(suiteName: runtimeSuite))
+            runtimeDefaults.removePersistentDomain(forName: runtimeSuite)
+            defer { runtimeDefaults.removePersistentDomain(forName: runtimeSuite) }
+
+            let clearedThreads = Box<[Set<String>]>([])
+            let crewInvites = Box<[(Data, String?, String)]>([])
+            let transport = MockTransport()
+
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                sharedContentStore: sharedStore,
+                dependencies: makeDeps(
+                    locationManager: locationManager,
+                    clearedThreads: clearedThreads,
+                    crewInvites: crewInvites
+                ),
+                transport: transport,
+                userDefaults: runtimeDefaults
+            )
+
+            let friendNoise = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let friendSigning = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+            let friendNostr = try NostrIdentity.generate()
+            defer {
+                FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: friendNoise)
+            }
+            let friendInvite = try #require(FriendInvite.makeSigned(
+                nickname: "RemoteBob",
+                noisePublicKey: friendNoise,
+                signingPublicKey: friendSigning,
+                nostrIdentity: friendNostr
+            ))
+            let friendURL = try #require(friendInvite.deepLinkURL)
+
+            let crewNostr = try NostrIdentity.generate()
+            let crewNoise = Data((1...32).map(UInt8.init))
+            let crewSigning = Data((33...64).map(UInt8.init))
+            let crewMember = GroupMember(
+                fingerprint: crewNoise.sha256Fingerprint(),
+                signingKey: crewSigning,
+                nickname: "Alice",
+                nostrPubkeyHex: crewNostr.publicKeyHex
+            )
+            let crewGroup = BitchatGroup(
+                groupID: Data(repeating: 0x43, count: 16),
+                name: "Ridge",
+                epoch: 1,
+                members: [crewMember],
+                creatorFingerprint: crewMember.fingerprint,
+                crewModeEnabled: true
+            )
+            let crewInvite = try #require(CrewInvite.makeSigned(
+                group: crewGroup,
+                inviterNickname: "Alice",
+                inviterNoisePublicKey: crewNoise,
+                inviterSigningPublicKey: crewSigning,
+                inviterNostrIdentity: crewNostr
+            ))
+            let crewURL = try #require(crewInvite.universalURL)
+
+            let initialPeer = PeerID(str: "0123456789abcdef")
+            runtime.chatViewModel.selectedPrivateChatPeer = initialPeer
+            let initialDismissToken = runtime.appChromeModel.dismissWalkieTalkieToken
+            let initialPlaceModeToken = runtime.appChromeModel.requestPlaceChatModeToken
+
+            runtime.chatViewModel.setPanicRecoveryBlocked(true)
+            #expect(!runtime.chatViewModel.networkActivationAllowed)
+
+            // Every deep-link / universal-link route must fail closed while panic recovery is blocked.
+            runtime.handleOpenURL(URL(string: "bitchat://share")!)
+            #expect(runtime.environmentModels.sharedContentImportModel.offer == nil)
+
+            runtime.handleOpenURL(friendURL)
+            #expect(runtime.appChromeModel.pendingFriendInvite == nil)
+            #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: friendNoise) == nil)
+            #expect(runtime.chatViewModel.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: friendNoise) == nil)
+            #expect(runtime.chatViewModel.nostrKeyMapping[friendInvite.stablePeerID] == nil)
+            #expect(runtime.chatViewModel.selectedPrivateChatPeer == initialPeer)
+
+            runtime.handleOpenURL(crewURL)
+            #expect(runtime.appChromeModel.pendingFriendInvite == nil)
+            #expect(crewInvites.withLock { $0 }.isEmpty)
+            #expect(runtime.conversations.conversationsByID[.mesh]?.messages.isEmpty ?? true)
+
+            let clearedCountBefore = clearedThreads.withLock { $0.count }
+            runtime.handleOpenURL(URL(string: "bitchat://geohash/U4PRU")!)
+            #expect(runtime.chatViewModel.selectedPrivateChatPeer == initialPeer)
+            #expect(locationManager.selectedChannel == .mesh)
+            #expect(clearedThreads.withLock { $0.count } == clearedCountBefore)
+            #expect(runtime.appChromeModel.dismissWalkieTalkieToken == initialDismissToken)
+            #expect(runtime.appChromeModel.requestPlaceChatModeToken == initialPlaceModeToken)
+
+            // Once unblocked, deep links resume normal handling.
+            runtime.chatViewModel.setPanicRecoveryBlocked(false)
+            #expect(runtime.chatViewModel.networkActivationAllowed)
+
+            runtime.handleOpenURL(URL(string: "bitchat://share")!)
+            #expect(runtime.environmentModels.sharedContentImportModel.offer?.payload == stagedPayload)
+
+            runtime.handleOpenURL(crewURL)
+            #expect(runtime.appChromeModel.pendingFriendInvite?.link == crewURL.absoluteString)
+            #expect(runtime.appChromeModel.acceptFriendInvite(from: crewURL.absoluteString) == .success(PeerID(hexData: crewNoise)))
+            #expect(crewInvites.withLock { $0 }.count == 1)
+
+            runtime.handleOpenURL(friendURL)
+            #expect(runtime.appChromeModel.pendingFriendInvite?.link == friendURL.absoluteString)
+            #expect(runtime.appChromeModel.acceptFriendInvite(from: friendURL.absoluteString) == .success(friendInvite.stablePeerID))
+            #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: friendNoise) != nil)
+            #expect(runtime.chatViewModel.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: friendNoise) == friendNostr.publicKeyHex)
+            #expect(runtime.chatViewModel.nostrKeyMapping[friendInvite.stablePeerID] == friendNostr.publicKeyHex)
+            #expect(runtime.chatViewModel.selectedPrivateChatPeer == friendInvite.stablePeerID)
+
+            runtime.handleOpenURL(URL(string: "bitchat://geohash/U4PRU")!)
+            #expect(runtime.chatViewModel.selectedPrivateChatPeer == nil)
+            let expectedChannel = ChannelID.location(GeohashChannel(level: .city, geohash: "u4pru"))
+            let teleported = await TestHelpers.waitUntil(
+                { locationManager.selectedChannel == expectedChannel },
+                timeout: TestConstants.longTimeout
+            )
+            #expect(teleported)
+            #expect(clearedThreads.withLock { $0 }.contains([NotificationService.geohashThreadID(for: "u4pru")]))
+        }
+    }
+
     @Test("AppRuntime start wires Tor status announcement, relay reconnect handling, and foreground Cashu/push refresh")
-    func startRelayReconnectAndDidBecomeActive() async {
-        let loc1 = makeLocationManager()
+    func startRelayReconnectAndDidBecomeActive() async throws {
+        let suite1 = "runtime-start-1-\(UUID().uuidString)"
+        let defaults1 = try #require(UserDefaults(suiteName: suite1))
+        defer { defaults1.removePersistentDomain(forName: suite1) }
+        let loc1 = LocationChannelManager(storage: defaults1)
         let nostrSubject = CurrentValueSubject<Bool, Never>(false)
         let refreshPushCalls = Box<Int>(0)
         let syncCashuCalls = Box<Int>(0)
@@ -177,7 +450,9 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
                 nostrConnected: nostrSubject.eraseToAnyPublisher(),
                 refreshPushCalls: refreshPushCalls,
                 syncCashuCalls: syncCashuCalls
-            )
+            ),
+            transport: MockTransport(),
+            userDefaults: defaults1
         )
 
         runtime.chatViewModel.setPanicRecoveryBlocked(false)
@@ -197,12 +472,15 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         runtime.handleDidBecomeActiveNotification()
         let synced = await TestHelpers.waitUntil(
             { syncCashuCalls.withLock { $0 } >= 1 && refreshPushCalls.withLock { $0 } >= 2 },
-            timeout: TestConstants.longTimeout
+            timeout: TestConstants.settleTimeout
         )
         #expect(synced)
 
         // Dev-bypass Tor announcement branch on a fresh runtime.
-        let loc2 = makeLocationManager()
+        let suite2 = "runtime-start-2-\(UUID().uuidString)"
+        let defaults2 = try #require(UserDefaults(suiteName: suite2))
+        defer { defaults2.removePersistentDomain(forName: suite2) }
+        let loc2 = LocationChannelManager(storage: defaults2)
         let runtimeBypass = AppRuntime(
             keychain: MockKeychain(),
             idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
@@ -211,7 +489,9 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
                 torEnforced: false,
                 userTorEnabled: false,
                 torAutoStartAllowed: false
-            )
+            ),
+            transport: MockTransport(),
+            userDefaults: defaults2
         )
         runtimeBypass.chatViewModel.setPanicRecoveryBlocked(false)
         runtimeBypass.start()
@@ -1443,6 +1723,705 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
                     )
                     #expect(BlossomMediaService.cachedDecryptedFileURL(for: keepDesc) == nil)
                 }
+            }
+        }
+    }
+
+    @Test("Background refresh heals local BLE mesh without activating Nostr or Tor when Push Wakeup is off")
+    func backgroundRefreshPerformsLocalBLEHealthRefreshWithoutNostrOrTorWhenPushDisabled() async throws {
+        let suiteName = "runtime-bg-ble-refresh-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let events = Box<[String]>([])
+        let settledDuration = Box<TimeInterval?>(nil)
+        var deps = makeDeps(locationManager: makeLocationManager())
+        deps.activationAllowed = { false }
+        deps.startNetworkActivation = { events.withLock { $0.append("startNetworkActivation") } }
+        deps.connectNostrRelays = { events.withLock { $0.append("connectNostrRelays") } }
+        deps.torEnsureRunningOnForeground = { events.withLock { $0.append("torEnsureRunningOnForeground") } }
+        deps.isApplicationBackgrounded = { true }
+        deps.isPushWakeupEnabled = { false }
+        deps.backgroundMeshRefreshSettleSeconds = 0.01
+        deps.sleepForBackgroundMeshRefresh = { duration in
+            settledDuration.withLock { $0 = duration }
+        }
+
+        let transport = MockTransport()
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: deps,
+            transport: transport,
+            userDefaults: defaults
+        )
+
+        let outcome = await runtime.performBackgroundRefreshWork()
+        #expect(outcome == .noData)
+        #expect(transport.backgroundMeshHealthRefreshCallCount == 1)
+        #expect(settledDuration.withLock { $0 } == 0.01)
+        #expect(events.withLock { $0 }.isEmpty)
+    }
+
+    #if os(iOS)
+    @Test("iOS applicationWillTerminate preserves CoreBluetooth state restoration instead of calling stopServices")
+    func iOSTerminationPreservesCoreBluetoothRestoration() throws {
+        let suiteName = "runtime-ios-terminate-restore-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let transport = MockTransport()
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: makeDeps(locationManager: makeLocationManager()),
+            transport: transport,
+            userDefaults: defaults
+        )
+
+        runtime.applicationWillTerminate()
+        #expect(transport.prepareForSystemTerminationCallCount == 1)
+        #expect(transport.stopServicesCallCount == 0)
+    }
+
+    @Test("iOS Bluetooth background restoration launch notifies transport")
+    func iOSBluetoothRestorationLaunchNotifiesTransport() throws {
+        let suiteName = "runtime-ios-bt-restore-launch-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let transport = MockTransport()
+        let runtime = AppRuntime(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: makeDeps(locationManager: makeLocationManager()),
+            transport: transport,
+            userDefaults: defaults
+        )
+
+        runtime.handleBluetoothBackgroundRestorationLaunch(
+            centralIdentifiers: [BLEService.centralRestorationID],
+            peripheralIdentifiers: [BLEService.peripheralRestorationID]
+        )
+        #expect(transport.backgroundRestorationLaunches.count == 1)
+        #expect(transport.backgroundRestorationLaunches.first?.centrals == [BLEService.centralRestorationID])
+        #expect(transport.backgroundRestorationLaunches.first?.peripherals == [BLEService.peripheralRestorationID])
+    }
+    #endif
+
+    @Test("AppRuntime preserves Stealth, global RAM-only, and per-chat timer suppression of self-copies across handleDidBecomeActiveNotification")
+    func appRuntimePreservesSelfCopyPrivacyAcrossDidBecomeActive() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let suiteName = "runtime-selfcopy-\(UUID().uuidString)"
+            let defaults = try #require(UserDefaults(suiteName: suiteName))
+            defaults.removePersistentDomain(forName: suiteName)
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            var deps = makeDeps(locationManager: makeLocationManager())
+            deps.hasLinkedDevices = { true }
+            deps.isApplicationBackgrounded = { false }
+
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: deps,
+                transport: MockTransport(),
+                userDefaults: defaults
+            )
+            let nostrTransport = try #require(runtime.chatViewModel.messageRouter.nostrTransport)
+            let peerA = PeerID(hexData: TestHelpers.generateRandomData(length: 32))
+            let peerB = PeerID(hexData: TestHelpers.generateRandomData(length: 32))
+
+            // Wait for initial async encrypted-history store load (if any) to settle.
+            let settled = await TestHelpers.waitUntil(
+                { !runtime.chatViewModel.encryptedHistoryStore.isLoadInFlight },
+                timeout: TestConstants.settleTimeout
+            )
+            try #require(settled)
+
+            // Everyday + .off permits self-copies at init and after foreground activation.
+            #expect(nostrTransport.shouldPublishMultiDeviceSelfCopies?(peerA) == true)
+            #expect(nostrTransport.shouldPublishMultiDeviceSelfCopies?(peerB) == true)
+
+            // Per-chat ephemeral / disappearing timers block peerA while keeping peerB enabled across foregrounding.
+            for timer in [DisappearingTimer.ephemeral, .hours24, .days7] {
+                runtime.chatViewModel.setDisappearingTimer(timer, for: peerA)
+                #expect(nostrTransport.shouldPublishMultiDeviceSelfCopies?(peerA) == false)
+                #expect(nostrTransport.shouldPublishMultiDeviceSelfCopies?(peerB) == true)
+            }
+            runtime.handleDidBecomeActiveNotification()
+            #expect(nostrTransport.shouldPublishMultiDeviceSelfCopies?(peerA) == false)
+            #expect(nostrTransport.shouldPublishMultiDeviceSelfCopies?(peerB) == true)
+
+            let isolatedNotificationCenter = NotificationCenter()
+
+            // Stealth Mode blocks both peers across foreground activation.
+            PrivacyModeSettings.setMode(.stealth, in: defaults, notificationCenter: isolatedNotificationCenter)
+            #expect(nostrTransport.shouldPublishMultiDeviceSelfCopies?(peerB) == false)
+            runtime.handleDidBecomeActiveNotification()
+            #expect(nostrTransport.shouldPublishMultiDeviceSelfCopies?(peerA) == false)
+            #expect(nostrTransport.shouldPublishMultiDeviceSelfCopies?(peerB) == false)
+
+            // Global RAM-only in Everyday Mode blocks both peers across foreground activation.
+            PrivacyModeSettings.setMode(.everyday, in: defaults, notificationCenter: isolatedNotificationCenter)
+            PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults, notificationCenter: isolatedNotificationCenter)
+            #expect(nostrTransport.shouldPublishMultiDeviceSelfCopies?(peerB) == false)
+            runtime.handleDidBecomeActiveNotification()
+            #expect(nostrTransport.shouldPublishMultiDeviceSelfCopies?(peerB) == false)
+
+            // Re-enabling persistence restores peerB while peerA (.days7) stays suppressed.
+            PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults, notificationCenter: isolatedNotificationCenter)
+            #expect(nostrTransport.shouldPublishMultiDeviceSelfCopies?(peerA) == false)
+            #expect(nostrTransport.shouldPublishMultiDeviceSelfCopies?(peerB) == true)
+        }
+    }
+
+    @Test("AppRuntime preserves BLE media across restarts in Everyday mode and wipes it on Stealth transition, terminate, and cold launch")
+    func localBLEMediaPersistenceFollowsPrivacyModeAcrossLifecycle() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let suiteName = "runtime-ble-media-\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suiteName)!
+            nonisolated(unsafe) let isolatedDefaults = defaults
+            let mediaRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("runtime-ble-media-\(UUID().uuidString)", isDirectory: true)
+            defer {
+                defaults.removePersistentDomain(forName: suiteName)
+                try? FileManager.default.removeItem(at: mediaRoot)
+            }
+
+            let fileStore = BLEIncomingFileStore(
+                baseDirectory: mediaRoot,
+                persistenceEnabledProvider: {
+                    PrivacyModeSettings.shouldPersistPrivateHistory(in: isolatedDefaults)
+                }
+            )
+            let ledgerURL = mediaRoot
+                .appendingPathComponent("files", isDirectory: true)
+                .appendingPathComponent(BLEPrivateMediaReceiptStore.ledgerFileName)
+            let messageID = "media-00112233445566778899aabbccddeeff"
+
+            try await MainActor.run {
+                try LocalBLEMediaTestScope.$storeOverride.withValue(fileStore) {
+                    // 1. Everyday Mode preserves saved BLE media and receipt ledger across terminate & cold launch.
+                    PrivacyModeSettings.setMode(.everyday, in: defaults)
+                    PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
+
+                    let everydayImage = try #require(fileStore.save(
+                        data: TestImageFixtures.makeJPEG(width: 4, height: 4),
+                        preferredName: "everyday.jpg",
+                        subdirectory: "images/incoming",
+                        fallbackExtension: "jpg",
+                        defaultPrefix: "img"
+                    ))
+                    let everydayVoice = try #require(fileStore.save(
+                        data: Data([0x01, 0x02, 0x03]),
+                        preferredName: "everyday.m4a",
+                        subdirectory: "voicenotes/incoming",
+                        fallbackExtension: "m4a",
+                        defaultPrefix: "voice"
+                    ))
+                    #expect(fileStore.commitPrivateMediaFile(messageID: messageID, storedURL: everydayImage))
+                    #expect(FileManager.default.fileExists(atPath: ledgerURL.path))
+
+                    let everydayRuntime = AppRuntime(
+                        keychain: MockKeychain(),
+                        idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                        dependencies: makeDeps(locationManager: makeLocationManager()),
+                        transport: MockTransport(),
+                        userDefaults: defaults
+                    )
+                    #expect(FileManager.default.fileExists(atPath: everydayImage.path))
+                    #expect(FileManager.default.fileExists(atPath: everydayVoice.path))
+
+                    everydayRuntime.applicationWillTerminate()
+                    #expect(FileManager.default.fileExists(atPath: everydayImage.path))
+                    #expect(FileManager.default.fileExists(atPath: everydayVoice.path))
+                    let relaunchedEverydayStore = BLEIncomingFileStore(
+                        baseDirectory: mediaRoot,
+                        persistenceEnabledProvider: {
+                            PrivacyModeSettings.shouldPersistPrivateHistory(in: isolatedDefaults)
+                        }
+                    )
+                    #expect(relaunchedEverydayStore.privateMediaReceiptState(messageID: messageID) == .accepted(everydayImage))
+
+                    // 2. Switching Everyday -> Stealth clears existing BLE media and receipts immediately.
+                    PrivacyModeSettings.setMode(.stealth, in: defaults)
+                    everydayRuntime.chatViewModel.clearPersistedPrivateHistory()
+                    #expect(!FileManager.default.fileExists(atPath: everydayImage.path))
+                    #expect(!FileManager.default.fileExists(atPath: everydayVoice.path))
+                    #expect(!FileManager.default.fileExists(atPath: ledgerURL.path))
+                    #expect(fileStore.privateMediaReceiptState(messageID: messageID) == .absent)
+
+                    // 3. New Stealth BLE media works in RAM for the session without writing a ledger, then wipes on terminate.
+                    let stealthImage = try #require(fileStore.save(
+                        data: TestImageFixtures.makeJPEG(width: 4, height: 4),
+                        preferredName: "stealth.jpg",
+                        subdirectory: "images/incoming",
+                        fallbackExtension: "jpg",
+                        defaultPrefix: "img"
+                    ))
+                    #expect(fileStore.commitPrivateMediaFile(messageID: messageID, storedURL: stealthImage))
+                    #expect(fileStore.privateMediaReceiptState(messageID: messageID) == .accepted(stealthImage))
+                    #expect(!FileManager.default.fileExists(atPath: ledgerURL.path))
+
+                    everydayRuntime.applicationWillTerminate()
+                    #expect(!FileManager.default.fileExists(atPath: stealthImage.path))
+                    #expect(!FileManager.default.fileExists(atPath: ledgerURL.path))
+                    #expect(fileStore.privateMediaReceiptState(messageID: messageID) == .absent)
+
+                    // 3b. Switching Stealth -> Everyday and backgrounding/terminating flushes RAM receipts before restart.
+                    let stealthToEverydayImage = try #require(fileStore.save(
+                        data: TestImageFixtures.makeJPEG(width: 4, height: 4),
+                        preferredName: "promoted.jpg",
+                        subdirectory: "images/incoming",
+                        fallbackExtension: "jpg",
+                        defaultPrefix: "img"
+                    ))
+                    #expect(fileStore.commitPrivateMediaFile(messageID: messageID, storedURL: stealthToEverydayImage))
+                    #expect(!FileManager.default.fileExists(atPath: ledgerURL.path))
+
+                    PrivacyModeSettings.setMode(.everyday, in: defaults)
+                    PrivacyModeSettings.setPersistPrivateHistory(true, in: defaults)
+                    #if os(iOS)
+                    everydayRuntime.handleScenePhaseChange(.background)
+                    #else
+                    everydayRuntime.applicationWillTerminate()
+                    #endif
+                    #expect(FileManager.default.fileExists(atPath: ledgerURL.path))
+                    let flushedStore = BLEIncomingFileStore(
+                        baseDirectory: mediaRoot,
+                        persistenceEnabledProvider: {
+                            PrivacyModeSettings.shouldPersistPrivateHistory(in: isolatedDefaults)
+                        }
+                    )
+                    #expect(flushedStore.privateMediaReceiptState(messageID: messageID) == .accepted(stealthToEverydayImage))
+
+                    PrivacyModeSettings.setMode(.stealth, in: defaults)
+                    everydayRuntime.chatViewModel.clearPersistedPrivateHistory()
+
+                    // 4. Cold launch after ungraceful kill in Stealth or RAM-only Everyday mode sweeps leftover BLE media.
+                    let orphanStealthVoice = try #require(fileStore.save(
+                        data: Data([0x04, 0x05]),
+                        preferredName: "crash_orphan.m4a",
+                        subdirectory: "voicenotes/incoming",
+                        fallbackExtension: "m4a",
+                        defaultPrefix: "voice"
+                    ))
+                    #expect(FileManager.default.fileExists(atPath: orphanStealthVoice.path))
+
+                    _ = AppRuntime(
+                        keychain: MockKeychain(),
+                        idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                        dependencies: makeDeps(locationManager: makeLocationManager()),
+                        transport: MockTransport(),
+                        userDefaults: defaults
+                    )
+                    #expect(!FileManager.default.fileExists(atPath: orphanStealthVoice.path))
+
+                    PrivacyModeSettings.setMode(.everyday, in: defaults)
+                    PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults)
+                    let ramOnlyRuntime = AppRuntime(
+                        keychain: MockKeychain(),
+                        idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                        dependencies: makeDeps(locationManager: makeLocationManager()),
+                        transport: MockTransport(),
+                        userDefaults: defaults
+                    )
+                    let ramOnlyImage = try #require(fileStore.save(
+                        data: TestImageFixtures.makeJPEG(width: 2, height: 2),
+                        preferredName: "ram_only.jpg",
+                        subdirectory: "images/incoming",
+                        fallbackExtension: "jpg",
+                        defaultPrefix: "img"
+                    ))
+                    #if os(iOS)
+                    let everydayPTTChannel = SystemPTTChannelInfo(
+                        channelKey: "mesh.public",
+                        displayName: "Nearby (#mesh)",
+                        target: .publicMesh
+                    )
+                    SystemPTTChannelManager.shared.joinChannel(everydayPTTChannel)
+                    defer { SystemPTTChannelManager.shared.leaveCurrentChannel() }
+                    #expect(SystemPTTChannelManager.shared.isActive)
+                    #expect(SystemPTTChannelManager.shared.activeChannel == everydayPTTChannel)
+                    #endif
+                    ramOnlyRuntime.applicationWillTerminate()
+                    #expect(!FileManager.default.fileExists(atPath: ramOnlyImage.path))
+                    #expect(!FileManager.default.fileExists(atPath: ledgerURL.path))
+                    #if os(iOS)
+                    #expect(SystemPTTChannelManager.shared.isActive)
+                    #expect(SystemPTTChannelManager.shared.activeChannel == everydayPTTChannel)
+                    SystemPTTChannelManager.shared.leaveCurrentChannel()
+                    #endif
+
+                    // 5. Real BLEService transport suspends and drains its messageQueue before wipe on terminate.
+                    PrivacyModeSettings.setMode(.stealth, in: defaults)
+                    let bleKeychain = MockKeychain()
+                    let bleBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
+                    let bleService = BLEService(
+                        keychain: bleKeychain,
+                        idBridge: bleBridge,
+                        identityManager: MockIdentityManager(bleKeychain),
+                        initializeBluetoothManagers: false,
+                        incomingFileStore: fileStore
+                    )
+                    let bleRuntime = AppRuntime(
+                        keychain: bleKeychain,
+                        idBridge: bleBridge,
+                        dependencies: makeDeps(locationManager: makeLocationManager()),
+                        transport: bleService,
+                        userDefaults: defaults
+                    )
+                    let bleStealthImage = try #require(fileStore.save(
+                        data: TestImageFixtures.makeJPEG(width: 2, height: 2),
+                        preferredName: "ble_stealth.jpg",
+                        subdirectory: "images/incoming",
+                        fallbackExtension: "jpg",
+                        defaultPrefix: "img"
+                    ))
+                    #expect(!bleService.isPanicSuspended)
+                    bleRuntime.applicationWillTerminate()
+                    #expect(bleService.isPanicSuspended)
+                    #expect(!FileManager.default.fileExists(atPath: bleStealthImage.path))
+                    #expect(!FileManager.default.fileExists(atPath: ledgerURL.path))
+                }
+            }
+        }
+    }
+
+    @MainActor
+    @Test("AppRuntime stops active live-voice captures and joins off-main image writers before Stealth terminate wipe")
+    func applicationWillTerminateJoinsImagePrepAndLiveVoiceBeforeWipe() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let suiteName = "runtime-ble-term-fence-\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suiteName)!
+            let mediaRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("runtime-ble-term-fence-\(UUID().uuidString)", isDirectory: true)
+            let terminateSourceURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("runtime-term-src-\(UUID().uuidString).jpg")
+            defer {
+                defaults.removePersistentDomain(forName: suiteName)
+                try? FileManager.default.removeItem(at: mediaRoot)
+                try? FileManager.default.removeItem(at: terminateSourceURL)
+            }
+            try TestImageFixtures.makeJPEG(width: 2, height: 2).write(to: terminateSourceURL, options: .atomic)
+
+            let fileStore = BLEIncomingFileStore(
+                baseDirectory: mediaRoot,
+                persistenceEnabledProvider: { false }
+            )
+            PrivacyModeSettings.setMode(.stealth, in: defaults)
+            let voiceBurstID = Data(repeating: 0x5A, count: VoiceBurstPacket.burstIDSize)
+            let outgoingDir = try BLEIncomingFileStore.createMediaDirectoryTree(
+                in: mediaRoot,
+                subdirectory: "images/outgoing"
+            )
+            let delayedOutgoingURL = outgoingDir.appendingPathComponent("image_term_inflight.jpg")
+
+            final class TerminatePrepGate: @unchecked Sendable {
+                private let lock = NSLock()
+                let started = DispatchSemaphore(value: 0)
+                let release = DispatchSemaphore(value: 0)
+                private var finished = false
+                let outputURL: URL
+                init(outputURL: URL) { self.outputURL = outputURL }
+                var hasFinished: Bool {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    return finished
+                }
+                func run() throws -> ChatPreparedImage {
+                    started.signal()
+                    release.wait()
+                    let data = TestImageFixtures.makeJPEG(width: 2, height: 2)
+                    try FileManager.default.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try data.write(to: outputURL, options: .atomic)
+                    lock.lock()
+                    finished = true
+                    lock.unlock()
+                    let packet = BitchatFilePacket(fileName: outputURL.lastPathComponent, fileSize: UInt64(data.count), mimeType: "image/jpeg", content: data)
+                    return ChatPreparedImage(outputURL: outputURL, packet: packet)
+                }
+            }
+            let termGate = TerminatePrepGate(outputURL: delayedOutgoingURL)
+            let termRuntime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: makeDeps(locationManager: makeLocationManager()),
+                transport: MockTransport(),
+                userDefaults: defaults
+            )
+            let termVoice = ChatLiveVoiceCoordinator(
+                context: termRuntime.chatViewModel,
+                fileStore: fileStore,
+                sweepsOnInit: false,
+                asyncStartupSweep: false
+            )
+            termVoice.liveVoiceEnabled = { true }
+            termRuntime.chatViewModel.liveVoiceCoordinator = termVoice
+            termRuntime.chatViewModel.mediaTransferCoordinator = ChatMediaTransferCoordinator(
+                context: termRuntime.chatViewModel,
+                prepareImagePacket: { _ in try termGate.run() }
+            )
+
+            try await LocalBLEMediaTestScope.$storeOverride.withValue(fileStore) {
+                let liveStart = try #require(VoiceBurstPacket(burstID: voiceBurstID, seq: 0, kind: .start(codec: .aacLC16kMono)))
+                let liveFrame = try #require(VoiceBurstPacket(burstID: voiceBurstID, seq: 1, kind: .frames([Data(repeating: 0x22, count: 16)])))
+                let peer = PeerID(str: "2233445566778899")
+                termVoice.handlePublicVoiceFramePayload(from: peer, nickname: "Peer", payload: liveStart.encode(), timestamp: Date())
+                termVoice.handlePublicVoiceFramePayload(from: peer, nickname: "Peer", payload: liveFrame.encode(), timestamp: Date())
+
+                let voiceDir = try fileStore.incomingDirectory(subdirectory: "voicenotes/incoming")
+                #expect(await TestHelpers.waitUntil({
+                    let files = (try? FileManager.default.contentsOfDirectory(at: voiceDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+                    return files.contains { $0.lastPathComponent.hasPrefix(BLEIncomingFileStore.liveCapturePrefix) }
+                }))
+
+                termRuntime.chatViewModel.mediaTransferCoordinator.sendImage(from: terminateSourceURL)
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        termGate.started.wait()
+                        continuation.resume()
+                    }
+                }
+                Thread.detachNewThread {
+                    Thread.sleep(forTimeInterval: 0.02)
+                    termGate.release.signal()
+                }
+
+                termRuntime.applicationWillTerminate()
+                #expect(termGate.hasFinished)
+                #expect(!FileManager.default.fileExists(atPath: delayedOutgoingURL.path))
+                let remainingVoice = (try? FileManager.default.contentsOfDirectory(at: voiceDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+                #expect(remainingVoice.isEmpty)
+                #expect(termRuntime.chatViewModel.activePublicVoiceTalker == nil)
+            }
+        }
+    }
+
+    nonisolated private static func makeRuntimeTestVoiceRecorder(
+        coordinator: AudioSessionCoordinator,
+        factory: any VoiceAudioRecorderCreating & Sendable,
+        outputDirectory: URL
+    ) -> VoiceRecorder {
+        VoiceRecorder(
+            sessionCoordinator: coordinator,
+            recorderFactory: factory,
+            permissionGranted: { true },
+            paddingInterval: 0,
+            outputDirectory: outputDirectory
+        )
+    }
+
+    @MainActor
+    @Test("AppRuntime cancels active and suspended outgoing voice captures on ephemeral terminate while preserving drafts and Everyday PTT channel")
+    func applicationWillTerminateCancelsOutgoingVoiceCapturesBeforeWipe() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let suiteName = "runtime-voice-term-\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suiteName)!
+            let mediaRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("runtime-voice-term-\(UUID().uuidString)", isDirectory: true)
+            defer {
+                defaults.removePersistentDomain(forName: suiteName)
+                try? FileManager.default.removeItem(at: mediaRoot)
+            }
+
+            let fileStore = BLEIncomingFileStore(
+                baseDirectory: mediaRoot,
+                persistenceEnabledProvider: { false }
+            )
+            PrivacyModeSettings.setMode(.everyday, in: defaults)
+            PrivacyModeSettings.setPersistPrivateHistory(false, in: defaults)
+
+            final class RuntimeTestSession: SessionApplying, @unchecked Sendable {
+                private let lock = NSLock()
+                private let gate = DispatchSemaphore(value: 0)
+                private let gateFirst: Bool
+                private var gated = false
+                private var _calls: [Bool] = []
+                private var _didEnterGate = false
+
+                init(gateFirst: Bool = false) { self.gateFirst = gateFirst }
+
+                var calls: [Bool] { lock.withLock { _calls } }
+                var didEnterGate: Bool { lock.withLock { _didEnterGate } }
+
+                func setCategory(_ category: AudioSessionCoordinator.Category) throws {}
+
+                func setActive(_ active: Bool, notifyOthersOnDeactivation: Bool) throws {
+                    let shouldWait = lock.withLock { () -> Bool in
+                        _calls.append(active)
+                        guard active, gateFirst, !gated else { return false }
+                        gated = true
+                        _didEnterGate = true
+                        return true
+                    }
+                    if shouldWait {
+                        gate.wait()
+                    }
+                }
+
+                func releaseGate() {
+                    gate.signal()
+                }
+            }
+
+            final class RuntimeTestRecorder: VoiceAudioRecording, @unchecked Sendable {
+                private let lock = NSLock()
+                private var _isRecording = false
+                private var _stopCount = 0
+
+                var isRecording: Bool { lock.withLock { _isRecording } }
+                var stopCount: Int { lock.withLock { _stopCount } }
+
+                func prepareToRecord() -> Bool { true }
+                func record(forDuration duration: TimeInterval) -> Bool {
+                    lock.withLock { _isRecording = true }
+                    return true
+                }
+                func stop() {
+                    lock.withLock {
+                        _stopCount += 1
+                        _isRecording = false
+                    }
+                }
+            }
+
+            final class RuntimeTestRecorderFactory: VoiceAudioRecorderCreating, @unchecked Sendable {
+                private let lock = NSLock()
+                private var _recorders: [RuntimeTestRecorder] = []
+                private var _urls: [URL] = []
+
+                var recorders: [RuntimeTestRecorder] { lock.withLock { _recorders } }
+                var urls: [URL] { lock.withLock { _urls } }
+
+                func makeRecorder(url: URL) throws -> any VoiceAudioRecording {
+                    try Data([0x01]).write(to: url)
+                    let recorder = RuntimeTestRecorder()
+                    lock.withLock {
+                        _recorders.append(recorder)
+                        _urls.append(url)
+                    }
+                    return recorder
+                }
+            }
+
+            @MainActor
+            final class AutoGrantSession: VoiceCaptureSession {
+                private let wrapped: VoiceCaptureSession
+                var isLive: Bool { wrapped.isLive }
+                init(_ wrapped: VoiceCaptureSession) { self.wrapped = wrapped }
+                func requestPermission() async -> Bool { true }
+                func start() async throws { try await wrapped.start() }
+                func finish() async -> URL? { await wrapped.finish() }
+                func cancel() async { await wrapped.cancel() }
+                func panicCancelSynchronously() { wrapped.panicCancelSynchronously() }
+            }
+
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                dependencies: makeDeps(locationManager: makeLocationManager()),
+                transport: MockTransport(),
+                userDefaults: defaults
+            )
+            let outgoingVoiceDir = try BLEIncomingFileStore.createMediaDirectoryTree(
+                in: mediaRoot,
+                subdirectory: "voicenotes/outgoing"
+            )
+
+            let draftModel = ComposerDraftModel()
+            draftModel.replaceText("ram-only draft")
+
+            let activeSession = RuntimeTestSession()
+            let activeCoordinator = AudioSessionCoordinator(session: activeSession)
+            let activeFactory = RuntimeTestRecorderFactory()
+            let activeVoiceRecorder = Self.makeRuntimeTestVoiceRecorder(
+                coordinator: activeCoordinator,
+                factory: activeFactory,
+                outputDirectory: outgoingVoiceDir
+            )
+            let activeVM = VoiceRecordingViewModel()
+            activeVM.sessionProvider = { AutoGrantSession(VoiceNoteCaptureSession(recorder: activeVoiceRecorder)) }
+
+            let suspendedSession = RuntimeTestSession(gateFirst: true)
+            defer { suspendedSession.releaseGate() }
+            let suspendedCoordinator = AudioSessionCoordinator(session: suspendedSession)
+            let suspendedFactory = RuntimeTestRecorderFactory()
+            let suspendedVoiceRecorder = Self.makeRuntimeTestVoiceRecorder(
+                coordinator: suspendedCoordinator,
+                factory: suspendedFactory,
+                outputDirectory: outgoingVoiceDir
+            )
+            let suspendedVM = VoiceRecordingViewModel()
+            suspendedVM.sessionProvider = { AutoGrantSession(VoiceNoteCaptureSession(recorder: suspendedVoiceRecorder)) }
+
+            let secondWindowID = UUID()
+            runtime.appChromeModel.setLocalMediaWipePreparation({ [weak activeVM] in
+                ContentView.prepareForLocalMediaWipe(voiceRecordingVM: activeVM)
+            }, id: draftModel.id)
+            runtime.appChromeModel.setLocalMediaWipePreparation({ [weak suspendedVM] in
+                ContentView.prepareForLocalMediaWipe(voiceRecordingVM: suspendedVM)
+            }, id: secondWindowID)
+            defer {
+                runtime.appChromeModel.setLocalMediaWipePreparation(nil, id: draftModel.id)
+                runtime.appChromeModel.setLocalMediaWipePreparation(nil, id: secondWindowID)
+            }
+
+            try await LocalBLEMediaTestScope.$storeOverride.withValue(fileStore) {
+                activeVM.start(shouldShow: true, target: .publicMesh, owner: WalkieTalkieOwner.pad)
+                #expect(await TestHelpers.waitUntil({
+                    if case .recording = activeVM.state {
+                        return activeFactory.recorders.count == 1
+                    }
+                    return false
+                }))
+                let runningRecorder = try #require(activeFactory.recorders.first)
+                let activeURL = try #require(activeFactory.urls.first)
+                #expect(FileManager.default.fileExists(atPath: activeURL.path))
+
+                suspendedVM.start(shouldShow: true, target: .publicMesh, owner: ContentView.SystemPTTOwner.channel)
+                #expect(await TestHelpers.waitUntil({ suspendedSession.didEnterGate }))
+                #expect(suspendedVM.state == .preparing)
+
+                #if os(iOS)
+                let everydayPTTChannel = SystemPTTChannelInfo(
+                    channelKey: "mesh.public",
+                    displayName: "Nearby (#mesh)",
+                    target: .publicMesh
+                )
+                SystemPTTChannelManager.shared.joinChannel(everydayPTTChannel)
+                defer { SystemPTTChannelManager.shared.leaveCurrentChannel() }
+                #expect(SystemPTTChannelManager.shared.isActive)
+                #expect(SystemPTTChannelManager.shared.activeChannel == everydayPTTChannel)
+                #endif
+
+                runtime.applicationWillTerminate()
+                #if os(iOS)
+                #expect(SystemPTTChannelManager.shared.isActive)
+                #expect(SystemPTTChannelManager.shared.activeChannel == everydayPTTChannel)
+                SystemPTTChannelManager.shared.leaveCurrentChannel()
+                #endif
+                suspendedSession.releaseGate()
+                await activeCoordinator.drain()
+                await suspendedCoordinator.drain()
+
+                #expect(runningRecorder.stopCount == 1)
+                #expect(!runningRecorder.isRecording)
+                #expect(!FileManager.default.fileExists(atPath: activeURL.path))
+                #expect(activeVM.state == .idle)
+                #expect(suspendedVM.state == .idle)
+                #expect(await TestHelpers.waitUntil({
+                    suspendedSession.calls == [true, false]
+                }))
+                #expect(suspendedFactory.recorders.isEmpty)
+                let remaining = (try? FileManager.default.contentsOfDirectory(
+                    at: outgoingVoiceDir,
+                    includingPropertiesForKeys: nil,
+                    options: [.skipsHiddenFiles]
+                )) ?? []
+                #expect(remaining.isEmpty)
+                #expect(draftModel.messageText == "ram-only draft")
             }
         }
     }

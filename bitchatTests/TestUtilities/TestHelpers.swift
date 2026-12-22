@@ -68,6 +68,15 @@ final class TestHelpers {
 
     // MARK: - Async Helpers
     
+    /// Wait for work already submitted to the main queue, such as the
+    /// initial channel selection delivered by Combine during startup.
+    @MainActor
+    static func waitForMainQueueTurn() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+    }
+
     static func waitFor(_ condition: () -> Bool, timeout: TimeInterval = TestConstants.settleTimeout) async throws {
         let start = Date()
         while !condition() {
