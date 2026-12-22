@@ -223,10 +223,16 @@ extension BLEService {
             maintenanceTimer = nil
             radio.stopDutyCycle()
             radio.cancelFragmentScanPauses()
-            centralManager?.stopScan()
-            peripheralManager?.stopAdvertising()
-            for state in linkStateStore.peripheralStates {
-                centralManager?.cancelPeripheralConnection(state.peripheral)
+            if let central = centralManager, central.state == .poweredOn {
+                if central.isScanning {
+                    central.stopScan()
+                }
+                for state in linkStateStore.peripheralStates {
+                    _ = radio.cancelPeripheralConnection(state.peripheral, using: central, expected: true)
+                }
+            }
+            if let peripheral = peripheralManager, peripheral.state == .poweredOn, peripheral.isAdvertising {
+                peripheral.stopAdvertising()
             }
         }
     }
@@ -597,6 +603,7 @@ extension BLEService {
         sessionGeneration: UUID?,
         nonce: UUID
     ) {
+        let peerID = peerID.toShort()
         // If a pre-handshake proof timer fires right as the Noise handshake
         // finishes on `noiseQueue` (before `handleNoisePeerAuthenticated` has
         // reconciled the new generation), reconcile the live generation so
@@ -684,9 +691,10 @@ extension BLEService {
     }
     
     func getNoiseSessionState(for peerID: PeerID) -> LazyHandshakeState {
-        if noiseService.hasEstablishedSession(with: peerID) {
+        let normalizedPeerID = peerID.toShort()
+        if noiseService.hasEstablishedSession(with: normalizedPeerID) {
             return .established
-        } else if noiseService.hasSession(with: peerID) {
+        } else if noiseService.hasSession(with: normalizedPeerID) {
             return .handshaking
         } else {
             return .none
@@ -694,17 +702,18 @@ extension BLEService {
     }
     
     func triggerHandshake(with peerID: PeerID) {
+        let normalizedPeerID = peerID.toShort()
         // Callers are on the main actor; the handshake broadcast sync-waits
         // on bleQueue for link state, so hop off main first.
         messageQueue.async { [weak self] in
-            self?.initiateNoiseHandshake(with: peerID)
+            self?.initiateNoiseHandshake(with: normalizedPeerID)
         }
     }
     
     // MARK: Noise identity/session access (narrow Transport wrappers)
 
     func noiseSessionPublicKeyData(for peerID: PeerID) -> Data? {
-        noiseService.getPeerPublicKeyData(peerID)
+        noiseService.getPeerPublicKeyData(peerID.toShort())
     }
 
     func noisePublicKeyData(for peerID: PeerID) -> Data? {

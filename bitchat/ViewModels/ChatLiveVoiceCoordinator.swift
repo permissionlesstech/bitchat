@@ -77,6 +77,8 @@ protocol ChatLiveVoiceContext: AnyObject {
     /// Resolves the current direct conversation key holding `messageID` (e.g.
     /// after a short-ID chat migrated to a 64-hex Noise key on disconnect).
     func directConversationPeerID(containingMessageID messageID: String) -> PeerID?
+    /// Current delivery status of `messageID` in the conversation store, if any.
+    func deliveryStatus(forMessageID messageID: String) -> DeliveryStatus?
     /// Whether `peerID` (DM contact or private group) is trusted for automatic
     /// encrypted remote-media upgrades without an explicit tap.
     func isTrustedRemoteMediaPeer(_ peerID: PeerID) -> Bool
@@ -93,6 +95,7 @@ extension ChatLiveVoiceContext {
     func isConversationMutedForLiveVoice(_ peerID: PeerID) -> Bool { false }
     func containsPrivateMessage(withID messageID: String, in peerID: PeerID) -> Bool { true }
     func directConversationPeerID(containingMessageID messageID: String) -> PeerID? { nil }
+    func deliveryStatus(forMessageID messageID: String) -> DeliveryStatus? { nil }
     func isTrustedRemoteMediaPeer(_ peerID: PeerID) -> Bool { false }
     func allowsEncryptedMediaDiskCache(for peerID: PeerID) -> Bool { false }
 }
@@ -992,23 +995,29 @@ final class ChatLiveVoiceCoordinator {
     #if os(iOS)
     /// Publishes whenever `manager` pins, switches, activates, or leaves its Lock-Screen PTT channel.
     static func systemPTTTargetChanges(for manager: SystemPTTChannelManager) -> AnyPublisher<Void, Never> {
-        Publishers.Merge(
-            manager.$activeChannel
-                .dropFirst()
-                .removeDuplicates()
-                .map { _ in () },
-            manager.$status
-                .dropFirst()
-                .compactMap { status -> Void? in
-                    guard case .active = status else { return nil }
-                    return ()
+        let subject = PassthroughSubject<Void, Never>()
+        // `ObservationToken` hops once onto the next main-actor turn after `didSet`
+        // so `SystemPTTChannelManager` reads the updated `activeChannel.channelUUID`.
+        let activeChannelToken = ObservationToken.observe({ [weak manager] in
+            manager?.activeChannel
+        }) { _ in
+            subject.send(())
+        }
+        let statusToken = ObservationToken.observe({ [weak manager] in
+            manager?.status
+        }) { status in
+            if case .active = status {
+                subject.send(())
+            }
+        }
+        return subject
+            .handleEvents(receiveCancel: {
+                Task { @MainActor in
+                    activeChannelToken.cancel()
+                    statusToken.cancel()
                 }
-        )
-        // `@Published` emits in `willSet` before `activeChannel` and `requestJoinChannel`
-        // finish updating on the current turn; hop once on main so `SystemPTTChannelManager`
-        // reads the new `activeChannel.channelUUID`.
-        .receive(on: DispatchQueue.main)
-        .eraseToAnyPublisher()
+            })
+            .eraseToAnyPublisher()
     }
     #endif
 
@@ -1205,9 +1214,9 @@ final class ChatLiveVoiceCoordinator {
 
     private func republishBubble(of assembly: Assembly, fileURL: URL) {
         guard let context else { return }
-        // Same row (same ID), content re-pointed at `fileURL`; the delivery
-        // status is carried over because the inbound pipeline may have
-        // updated it on the shared original.
+        // Same row (same ID), content re-pointed at `fileURL`; read the live
+        // delivery status from the store so any receipt applied after the
+        // burst began is preserved across the upsert.
         let isPrivate: Bool = switch assembly.scope {
         case .directMessage, .group: true
         case .publicMesh: false
@@ -1215,6 +1224,7 @@ final class ChatLiveVoiceCoordinator {
         let targetPeerID: PeerID? = assembly.scope == .directMessage
             ? (context.directConversationPeerID(containingMessageID: assembly.messageID) ?? assembly.peerID)
             : nil
+        let deliveryStatus = context.deliveryStatus(forMessageID: assembly.messageID) ?? assembly.message.deliveryStatus
         let message = BitchatMessage(
             id: assembly.messageID,
             sender: assembly.nickname,
@@ -1224,7 +1234,7 @@ final class ChatLiveVoiceCoordinator {
             isPrivate: isPrivate,
             recipientNickname: isPrivate ? context.nickname : nil,
             senderPeerID: targetPeerID ?? assembly.peerID,
-            deliveryStatus: assembly.message.deliveryStatus
+            deliveryStatus: deliveryStatus
         )
         switch assembly.scope {
         case .directMessage:

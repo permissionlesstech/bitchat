@@ -102,15 +102,8 @@ struct ChildModalPresentationAction: Sendable {
     }
 }
 
-private struct ChildModalPresentationActionKey: EnvironmentKey {
-    static let defaultValue = ChildModalPresentationAction()
-}
-
 extension EnvironmentValues {
-    var reportChildModalPresentation: ChildModalPresentationAction {
-        get { self[ChildModalPresentationActionKey.self] }
-        set { self[ChildModalPresentationActionKey.self] = newValue }
-    }
+    @Entry var reportChildModalPresentation = ChildModalPresentationAction()
 }
 
 enum MediaPickerMode: Equatable {
@@ -240,7 +233,7 @@ enum AppRootTab: String, Hashable {
 
     static let storageKey = "app.lastSelectedTab"
 
-    static func persisted(in defaults: UserDefaults = .standard) -> AppRootTab {
+    static func persisted(in defaults: UserDefaults = TestEnvironment.appUserDefaults) -> AppRootTab {
         guard let raw = defaults.string(forKey: storageKey),
               let tab = AppRootTab(rawValue: raw) else {
             return .chats
@@ -248,7 +241,7 @@ enum AppRootTab: String, Hashable {
         return tab
     }
 
-    static func persist(_ tab: AppRootTab, in defaults: UserDefaults = .standard) {
+    static func persist(_ tab: AppRootTab, in defaults: UserDefaults = TestEnvironment.appUserDefaults) {
         defaults.set(tab.rawValue, forKey: storageKey)
     }
 }
