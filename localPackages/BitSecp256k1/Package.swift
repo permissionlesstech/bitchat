@@ -33,7 +33,7 @@ let package = Package(
                 .define("ENABLE_MODULE_EXTRAKEYS"),
                 .define("ENABLE_MODULE_SCHNORRSIG"),
                 .define("ENABLE_MODULE_ECDH"),
-                .unsafeFlags(["-O3"], .when(configuration: .release))
+                .unsafeFlags(["-Oz"], .when(configuration: .release))
             ]
         ),
         .target(
@@ -41,7 +41,7 @@ let package = Package(
             dependencies: ["CLibSecp256k1"],
             swiftSettings: [
                 .enableExperimentalFeature("StrictConcurrency"),
-                .unsafeFlags(["-O"], .when(configuration: .release))
+                .unsafeFlags(["-Osize"], .when(configuration: .release))
             ]
         ),
         .testTarget(
