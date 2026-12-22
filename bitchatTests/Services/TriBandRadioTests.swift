@@ -30,6 +30,7 @@ private final class MockUWBBackend: UWBSessionBackend {
     var supportsDirectionMeasurement: Bool = true
     var tokenToReturn = Data("mock-uwb-token-bytes-0123456789".utf8)
     var runSessionSucceeds: Bool = true
+    var createSessionSucceeds: Bool = true
 
     private(set) var createdPeers: [PeerID] = []
     private(set) var ranPeers: [(PeerID, Data)] = []
@@ -59,6 +60,7 @@ private final class MockUWBBackend: UWBSessionBackend {
     ) -> Data? {
         guard isHardwareSupported else { return nil }
         activeRunningPeers.remove(peerID)
+        guard createSessionSucceeds else { return nil }
         createdPeers.append(peerID)
         updateHandlers[peerID] = onUpdate
         invalidationHandlers[peerID] = onInvalidated
@@ -812,6 +814,23 @@ struct UWBRangingServiceTests {
             return
         }
         #expect(sasAlice == sasBob)
+    }
+
+    @Test func failedSessionRestartClearsPreviousSessionState() {
+        let defaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        let backend = MockUWBBackend()
+        let service = UWBRangingService(backend: backend, userDefaults: defaults)
+        service.setEnabled(true)
+
+        let peer = PeerID(str: "aabbccddeeff0011")
+        let groupID = Data(repeating: 1, count: 16)
+        #expect(service.startCrewRanging(with: peer, groupID: groupID))
+        #expect(service.activeSessionPeers == [peer])
+
+        backend.createSessionSucceeds = false
+        #expect(!service.startCrewRanging(with: peer, groupID: groupID))
+        #expect(service.activeSessionPeers.isEmpty)
     }
 
     @Test func stealthModeAndPanicWipeDisableUWBAndClearSamples() {

@@ -972,6 +972,8 @@ final class UWBRangingService: ObservableObject {
                 self?.stopSession(for: peerID, notifyPeer: false)
             }
         ) else {
+            // The backend already replaced the old handle, so its state is stale.
+            stopSession(for: peerID, notifyPeer: false)
             return nil
         }
 
@@ -983,7 +985,7 @@ final class UWBRangingService: ObservableObject {
             groupID: groupID,
             timestampMs: UInt64(max(0, now().timeIntervalSince1970) * 1000)
         ) else {
-            backend.invalidateSession(for: peerID)
+            stopSession(for: peerID, notifyPeer: false)
             return nil
         }
 
