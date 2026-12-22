@@ -85,7 +85,7 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
         let dir = makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let url = dir.appendingPathComponent("peer_routes.sealed")
-        let empty = NostrPeerRouteStore(keychain: keychain, fileURL: url, loadSynchronously: true)
+        let empty = NostrPeerRouteStore(keychain: keychain, fileURL: url, loadSynchronously: true, persistenceEnabledProvider: { true })
         XCTAssertTrue(empty.hasCompleteRouteState)
 
         let key = Data(repeating: 0x11, count: 32)
@@ -93,14 +93,14 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
         XCTAssertTrue(empty.upsert(noisePublicKey: key, nostrPubkey: pubkey, nickname: "alice"))
         AppSupportFileStore.drainPendingWrites()
         keychain.simulatedReadError = .deviceLocked
-        let loading = NostrPeerRouteStore(keychain: keychain, fileURL: url, loadSynchronously: false)
+        let loading = NostrPeerRouteStore(keychain: keychain, fileURL: url, loadSynchronously: false, persistenceEnabledProvider: { true })
         XCTAssertFalse(loading.hasCompleteRouteState)
         let settled = await TestHelpers.waitUntil { loading.isInitialLoadSettled }
         XCTAssertTrue(settled)
         XCTAssertFalse(loading.hasCompleteRouteState)
 
         keychain.simulatedReadError = nil
-        let loaded = NostrPeerRouteStore(keychain: keychain, fileURL: url, loadSynchronously: true)
+        let loaded = NostrPeerRouteStore(keychain: keychain, fileURL: url, loadSynchronously: true, persistenceEnabledProvider: { true })
         XCTAssertTrue(loaded.hasCompleteRouteState)
         XCTAssertEqual(loaded.nostrPubkeyHex(forNoiseKey: key), pubkey)
     }
@@ -174,7 +174,7 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
         let store = NostrPeerRouteStore(
             keychain: MockKeychain(), notificationCenter: center,
             fileURL: dir.appendingPathComponent("peer_routes.sealed"),
-            loadSynchronously: false, readRoutesAsync: { reads.append($0) }
+            loadSynchronously: false, readRoutesAsync: { reads.append($0) }, persistenceEnabledProvider: { true }
         )
         defer { store.wipe() }
         guard reads.count == 1 else { return XCTFail("Expected the initial read") }
@@ -211,13 +211,13 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
         let kept = Data(repeating: 0x11, count: 32)
         let removed = Data(repeating: 0x22, count: 32)
         let pubkey = String(repeating: "a", count: 64)
-        let seed = NostrPeerRouteStore(keychain: keychain, fileURL: url)
+        let seed = NostrPeerRouteStore(keychain: keychain, fileURL: url, persistenceEnabledProvider: { true })
         XCTAssertTrue(seed.upsert(noisePublicKey: kept, nostrPubkey: pubkey, nickname: "alice"))
         XCTAssertTrue(seed.upsert(noisePublicKey: removed, nostrPubkey: String(repeating: "b", count: 64), nickname: "bob"))
         AppSupportFileStore.drainPendingWrites()
 
         keychain.simulatedReadError = .deviceLocked
-        let store = NostrPeerRouteStore(keychain: keychain, notificationCenter: center, fileURL: url, loadSynchronously: false)
+        let store = NostrPeerRouteStore(keychain: keychain, notificationCenter: center, fileURL: url, loadSynchronously: false, persistenceEnabledProvider: { true })
         let settled = await TestHelpers.waitUntil { store.isInitialLoadSettled }
         XCTAssertTrue(settled)
         XCTAssertTrue(store.routes.isEmpty)
@@ -239,7 +239,7 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
         XCTAssertTrue(recovered)
         XCTAssertNil(store.nostrPubkeyHex(forNoiseKey: removed))
         AppSupportFileStore.drainPendingWrites()
-        let reloaded = NostrPeerRouteStore(keychain: keychain, fileURL: url)
+        let reloaded = NostrPeerRouteStore(keychain: keychain, fileURL: url, persistenceEnabledProvider: { true })
         XCTAssertEqual(reloaded.noisePublicKey(forNostrPubkey: pubkey), kept)
         XCTAssertNil(reloaded.nostrPubkeyHex(forNoiseKey: removed))
     }
@@ -250,7 +250,7 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
         let dir = makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let url = dir.appendingPathComponent("peer_routes.sealed")
-        let store = NostrPeerRouteStore(keychain: keychain, notificationCenter: center, fileURL: url)
+        let store = NostrPeerRouteStore(keychain: keychain, notificationCenter: center, fileURL: url, persistenceEnabledProvider: { true })
         let noise = Data(repeating: 0x33, count: 32)
         let pubkey = String(repeating: "c", count: 64)
 
@@ -263,7 +263,7 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
         center.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
         let saved = await TestHelpers.waitUntil { FileManager.default.fileExists(atPath: url.path) }
         XCTAssertTrue(saved)
-        let reloaded = NostrPeerRouteStore(keychain: keychain, fileURL: url)
+        let reloaded = NostrPeerRouteStore(keychain: keychain, fileURL: url, persistenceEnabledProvider: { true })
         XCTAssertEqual(reloaded.noisePublicKey(forNostrPubkey: pubkey), noise)
     }
 
