@@ -336,7 +336,7 @@ extension BLEService {
                       let state = self.linkStateStore.state(forPeripheralID: uuid) else { return }
                 self.radio.recordRedundantLinkRetirement(peripheralID: uuid)
                 self.discardPeripheralLinkPhysical(uuid)
-                self.centralManager?.cancelPeripheralConnection(state.peripheral)
+                self.cancelPeripheralConnectionIfPoweredOn(state.peripheral, expected: true)
             }
         }
     }

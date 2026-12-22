@@ -66,7 +66,7 @@ struct MeshTopologySnapshot: Equatable {
 }
 
 /// Which binding a refused announce's signing key contradicted.
-enum SigningKeyRefusalReason: Equatable {
+enum SigningKeyRefusalReason: Equatable, Sendable {
     /// The signing key first seen for this peer (trust on first use).
     case pinnedKey
     /// The signing key bound to this Noise identity inside an authenticated
@@ -74,7 +74,7 @@ enum SigningKeyRefusalReason: Equatable {
     case authenticatedKey
 }
 
-enum TransportEvent: @unchecked Sendable {
+enum TransportEvent: Sendable {
     case messageReceived(BitchatMessage)
     case publicMessageReceived(peerID: PeerID, nickname: String, content: String, timestamp: Date, messageID: String?)
     case noisePayloadReceived(peerID: PeerID, type: NoisePayloadType, payload: Data, timestamp: Date)

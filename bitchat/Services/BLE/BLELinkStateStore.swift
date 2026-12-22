@@ -22,6 +22,11 @@ struct BLEPeripheralLinkState {
     /// link lives on an old BLE address the peer no longer advertises,
     /// so it must never be kept over a freshly connected duplicate.
     var lastConnectedAt: Date? = nil
+    /// Latched at connect admission when the peripheral's discovery RSSI fell
+    /// inside the fringe band (`bleFringeLinkRSSIFloor...bleFringeLinkRSSICeiling`).
+    /// Fixing the slot class at admission prevents transient RSSI dips on a held
+    /// close link from freeing a strong slot and leaking the reserved fringe slot.
+    var isFringeLink: Bool = false
     var assembler: NotificationStreamAssembler
 }
 
@@ -111,6 +116,27 @@ final class BLELinkStateStore {
         return count
     }
 
+    static func isFringeRSSI(
+        _ rssi: Int?,
+        rssiCeiling: Int = TransportConfig.bleFringeLinkRSSICeiling,
+        rssiFloor: Int = TransportConfig.bleFringeLinkRSSIFloor
+    ) -> Bool {
+        guard let rssi, rssi < 0 else { return false }
+        return rssi <= rssiCeiling && rssi >= rssiFloor
+    }
+
+    /// Number of connected or connecting central links admitted as fringe links.
+    /// Restored or speculative background links default to `false` so they never
+    /// falsely claim the reserved foreground fringe slot is filled.
+    var fringeLinkCount: Int {
+        assertOwned()
+        var count = 0
+        for state in peripherals.values where (state.isConnected || state.isConnecting) && state.isFringeLink {
+            count += 1
+        }
+        return count
+    }
+
     var backgroundPendingConnectStates: [BLEPeripheralLinkState] {
         assertOwned()
         return peripherals.values.filter {
@@ -118,33 +144,27 @@ final class BLELinkStateStore {
         }
     }
 
-    /// Picks the oldest non-connected pending connect that can be safely
-    /// cancelled to make room for a live discovery (or a fresher wake-on-proximity
-    /// target). Prefers speculative/restored background pending connects over
-    /// fresh live connect attempts, with restored (`pendingArmedAt == nil`)
-    /// entries treated as oldest.
+    /// Picks the oldest speculative/restored background pending connect that
+    /// can be safely cancelled to make room for an eligible live discovery or
+    /// fresher wake-on-proximity target. Never evicts an active live connect
+    /// attempt. Restored (`pendingArmedAt == nil`) entries sort oldest first.
     func oldestEvictablePendingConnect(
-        excluding excludedPeripheralID: String? = nil,
-        backgroundPendingOnly: Bool = false
+        excluding excludedPeripheralID: String? = nil
     ) -> BLEPeripheralLinkState? {
         assertOwned()
         let candidates = peripherals.values.filter { state in
-            guard state.isConnecting && !state.isConnected else { return false }
+            guard state.isConnecting && !state.isConnected && state.isBackgroundPendingConnect else {
+                return false
+            }
             if let excludedPeripheralID,
                state.peripheral.identifier.uuidString == excludedPeripheralID {
                 return false
             }
-            if backgroundPendingOnly {
-                return state.isBackgroundPendingConnect
-            }
             return true
         }
         return candidates.min { lhs, rhs in
-            if lhs.isBackgroundPendingConnect != rhs.isBackgroundPendingConnect {
-                return lhs.isBackgroundPendingConnect
-            }
-            let lhsDate = lhs.pendingArmedAt ?? lhs.lastConnectionAttempt ?? .distantPast
-            let rhsDate = rhs.pendingArmedAt ?? rhs.lastConnectionAttempt ?? .distantPast
+            let lhsDate = lhs.pendingArmedAt ?? .distantPast
+            let rhsDate = rhs.pendingArmedAt ?? .distantPast
             if lhsDate != rhsDate {
                 return lhsDate < rhsDate
             }
@@ -187,7 +207,7 @@ final class BLELinkStateStore {
         return body(&peripherals[peripheralID]!)
     }
 
-    func beginConnecting(to peripheral: CBPeripheral, at date: Date) {
+    func beginConnecting(to peripheral: CBPeripheral, at date: Date, isFringeLink: Bool = false) {
         setPeripheralState(
             BLEPeripheralLinkState(
                 peripheral: peripheral,
@@ -197,6 +217,7 @@ final class BLELinkStateStore {
                 lastConnectionAttempt: date,
                 isBackgroundPendingConnect: false,
                 pendingArmedAt: nil,
+                isFringeLink: isFringeLink,
                 assembler: NotificationStreamAssembler()
             ),
             for: peripheral.identifier.uuidString

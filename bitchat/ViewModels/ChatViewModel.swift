@@ -140,9 +140,15 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     @MainActor
     var canSendMediaInCurrentContext: Bool {
         if let peer = selectedPrivateChatPeer {
+            if peer.isGeoDM || peer.isGeoChat {
+                return false
+            }
+            if peer.isGroup {
+                return isActiveGroup(peer)
+            }
             // Photos and voice notes work in 1:1 DMs (BLE Noise when nearby,
             // encrypted Blossom over Nostr when remote) and encrypted groups.
-            return !(peer.isGeoDM || peer.isGeoChat)
+            return true
         }
         switch activeChannel {
         case .mesh: return true
@@ -175,7 +181,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         if let cached = visibleMessagesCache { return cached }
         // Read-only lookup (never creates the conversation): this getter
         // runs during SwiftUI renders, where mutating the store's
-        // `@Published` collections would publish mid-view-update.
+        // observed collections would invalidate mid-view-update.
         let current = conversations.conversationsByID[ConversationID(channelID: activeChannel)]?.messages ?? []
         visibleMessagesCache = current
         return current
@@ -228,7 +234,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     lazy var composerCoordinator = ChatComposerCoordinator(context: self)
     lazy var publicConversationCoordinator = ChatPublicConversationCoordinator(context: self)
     lazy var privateConversationCoordinator = ChatPrivateConversationCoordinator(context: self)
-    lazy var nostrCoordinator = ChatNostrCoordinator(context: self)
+    lazy var nostrCoordinator = ChatNostrCoordinator(context: self, peerInteropStore: .shared)
     lazy var mediaTransferCoordinator = ChatMediaTransferCoordinator(context: self)
     lazy var liveVoiceCoordinator = ChatLiveVoiceCoordinator(
         context: self,
@@ -344,6 +350,25 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         selectedPrivateChatFingerprint != nil
     }
 
+    @MainActor
+    private var voiceCapturePanicHandlers: [UUID: @MainActor () -> Void] = [:]
+
+    @MainActor
+    func setVoiceCapturePanicHandler(_ handler: (@MainActor () -> Void)?, id: UUID) {
+        if let handler {
+            voiceCapturePanicHandlers[id] = handler
+        } else {
+            voiceCapturePanicHandlers.removeValue(forKey: id)
+        }
+    }
+
+    @MainActor
+    func abortActiveVoiceCaptures() {
+        for handler in Array(voiceCapturePanicHandlers.values) {
+            handler()
+        }
+    }
+
     var peerIndex: [PeerID: BitchatPeer] = [:]
 
     // MARK: - Autocomplete Properties
@@ -375,6 +400,11 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     let panicNotificationOperations: PanicNotificationOperations
     let isNostrActivationAllowed: @MainActor () -> Bool
     var isPanicResetting = false
+    /// Per-window hooks that synchronously cancel active outgoing voice capture
+    /// before local media wipes (`clearPersistedPrivateHistory` and ephemeral
+    /// `applicationWillTerminate`), keyed by window ID so closing one window
+    /// never clears another window's hook.
+    var localMediaWipePreparations: [UUID: @MainActor () -> Void] = [:]
     /// Private group membership: keys in the keychain, metadata on disk.
     let groupStore: GroupStore
     let groupOutboxStore: GroupOutboxStore?
@@ -493,6 +523,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     // production; injectable so tests can use a scratch suite that does not
     // leak state between runs.
     let readReceiptsDefaults: UserDefaults
+    private let ephemeralReadReceiptsSuiteName: String?
 
     /// Default read-receipt persistence store. Production uses `.standard`.
     /// Under test, every instance gets its own scratch suite: a per-process
@@ -500,12 +531,12 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     /// test's freshly constructed view model (surfaced as an order-dependent
     /// CI flake on a duplicated message ID), and tests never pollute
     /// `.standard`.
-    static func defaultReadReceiptsDefaults() -> UserDefaults {
-        guard TestEnvironment.isRunningTests else { return .standard }
+    private static func makeDefaultReadReceiptsDefaults() -> (defaults: UserDefaults, suiteName: String?) {
+        guard TestEnvironment.isRunningTests else { return (.standard, nil) }
         let suiteName = "chat.bitchat.tests.readReceipts.\(UUID().uuidString)"
-        guard let scratch = UserDefaults(suiteName: suiteName) else { return .standard }
+        guard let scratch = UserDefaults(suiteName: suiteName) else { return (.standard, nil) }
         scratch.removePersistentDomain(forName: suiteName)
-        return scratch
+        return (scratch, suiteName)
     }
 
     // Track sent read receipts to avoid duplicates. Persisted exclusively inside
@@ -543,6 +574,11 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     // these IDs, so a READ the user chose not to send never goes out later.
     // Persisted next to `sentReadReceipts` in the sealed history snapshot.
     private(set) var withheldReadReceipts: Set<String> = []
+
+    /// Whether Stealth Mode is currently active for this app's privacy posture.
+    var isStealthMode: Bool {
+        PrivacyModeSettings.currentMode(in: userDefaults) == .stealth
+    }
 
     // Handled reads in `nostr_` threads, kept per thread (see
     // `ScopedReadReceipt`). Persisted next to `sentReadReceipts` in the
@@ -634,6 +670,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     }
 
     /// Binds a GeoDM conversation key to the geohash whose derived identity owns it.
+    /// The first binding stays: another geohash would sign the thread's next
+    /// reply with a different location identity.
     @MainActor
     func registerGeoDMGeohash(_ geohash: String, for peerID: PeerID) {
         registerGeoDMGeohash(geohash, for: peerID, syncRoutes: true)
@@ -641,7 +679,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
 
     @MainActor
     func registerGeoDMGeohash(_ geohash: String, for peerID: PeerID, syncRoutes: Bool) {
-        guard peerID.isGeoDM, !geohash.isEmpty else { return }
+        guard peerID.isGeoDM, !geohash.isEmpty, geoDMGeohashByPeerID[peerID] == nil else { return }
         geoDMGeohashByPeerID[peerID] = geohash
         if syncRoutes,
            let pubkey = nostrKeyMapping[peerID],
@@ -947,6 +985,11 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         }
     }
 
+    @MainActor
+    func hasPendingPushHandoffAck(_ messageID: String) -> Bool {
+        pendingPushHandoffAckIDs.contains(messageID)
+    }
+
     /// Consumes a pending push-handoff ACK flag for `messageID`, returning `true`
     /// when a live `DELIVERED` ACK is still owed.
     @MainActor
@@ -1120,25 +1163,59 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         nostrActivationAllowed: @escaping @MainActor () -> Bool = { NetworkActivationService.shared.activationAllowed }
     ) {
         let livePanicRecoveryOperations = PanicRecoveryOperations.live()
-        let startSuspendedForRecovery: Bool
+        enum PanicPreflightStatus {
+            case clear
+            case pending
+            case indeterminate(Error)
+        }
+        let preflightStatus: PanicPreflightStatus
         do {
-            startSuspendedForRecovery =
-                try livePanicRecoveryOperations.isPending()
+            preflightStatus = try livePanicRecoveryOperations.isPending() ? .pending : .clear
         } catch {
+            preflightStatus = .indeterminate(error)
+        }
+        let startSuspendedForRecovery: Bool
+        switch preflightStatus {
+        case .clear:
+            startSuspendedForRecovery = false
+        case .pending, .indeterminate:
             startSuspendedForRecovery = true
         }
-        // Preserve the preflight decision used to defer CoreBluetooth. A
-        // transiently successful second read must not skip recovery and leave
-        // the service permanently suspended without running the wipe.
+        // Preserve the preflight decision used to defer CoreBluetooth on the
+        // initial check:
+        // - `.pending` affirms a user-initiated wipe so startup completes it.
+        // - `.indeterminate` rethrows the lookup failure so startup suspends
+        //   sensitive services WITHOUT initiating an unsolicited destructive
+        //   wipe, while subsequent retries can re-query live storage.
+        final class PreflightLatch: @unchecked Sendable {
+            private let lock = NSLock()
+            private var consumed = false
+            func take(_ status: PanicPreflightStatus) -> PanicPreflightStatus? {
+                lock.lock()
+                defer { lock.unlock() }
+                guard !consumed else { return nil }
+                consumed = true
+                return status
+            }
+        }
+        let preflightLatch = PreflightLatch()
         let panicRecoveryOperations = PanicRecoveryOperations(
             isPending: {
-                if startSuspendedForRecovery {
-                    return true
+                if let initial = preflightLatch.take(preflightStatus) {
+                    switch initial {
+                    case .pending:
+                        return true
+                    case .indeterminate(let error):
+                        throw error
+                    case .clear:
+                        return false
+                    }
                 }
                 return try livePanicRecoveryOperations.isPending()
             },
             begin: livePanicRecoveryOperations.begin,
             wipeMedia: livePanicRecoveryOperations.wipeMedia,
+            wipeTransientContainers: livePanicRecoveryOperations.wipeTransientContainers,
             complete: livePanicRecoveryOperations.complete
         )
         let meshService = BLEService(
@@ -1178,12 +1255,16 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         peerIdentityStore: PeerIdentityStore? = nil,
         locationPresenceStore: LocationPresenceStore? = nil,
         locationManager: LocationChannelManager = .shared,
+        favoritesService: FavoritesPersistenceService = .shared,
         userDefaults: UserDefaults = .standard,
         readReceiptsDefaults: UserDefaults? = nil,
         outboxStore: MessageOutboxStore? = nil,
         encryptedHistoryStore: EncryptedHistoryStore? = nil,
+        nostrPeerRouteStore: NostrPeerRouteStore? = nil,
         nostrTransport: NostrTransport? = nil,
-        nostrActivationAllowed: @escaping @MainActor () -> Bool = { NetworkActivationService.shared.activationAllowed },
+        nostrActivationAllowed: @escaping @MainActor () -> Bool = {
+            TestEnvironment.isRunningTests ? true : NetworkActivationService.shared.activationAllowed
+        },
         notificationService: NotificationService = .shared,
         panicMediaWipe: (() throws -> Void)? = nil,
         panicRecoveryOperations: PanicRecoveryOperations? = nil,
@@ -1198,6 +1279,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             idBridge: idBridge,
             identityManager: identityManager,
             meshService: transport,
+            favoritesService: favoritesService,
             outboxStore: outboxStore,
             nostrTransport: nostrTransport
         )
@@ -1212,6 +1294,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         self.groupStore = GroupStore(
             keychain: keychain,
             persistsToDisk: !TestEnvironment.isRunningTests,
+            defaults: userDefaults,
             loadSynchronously: TestEnvironment.isRunningTests
         )
         self.groupOutboxStore = GroupOutboxStore(
@@ -1219,9 +1302,12 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             persistsToDisk: !TestEnvironment.isRunningTests,
             defaults: userDefaults
         )
-        self.nostrPeerRouteStore = NostrPeerRouteStore(
+        self.nostrPeerRouteStore = nostrPeerRouteStore ?? NostrPeerRouteStore(
             keychain: keychain,
-            persistsToDisk: !TestEnvironment.isRunningTests
+            persistsToDisk: !TestEnvironment.isRunningTests,
+            persistenceEnabledProvider: { [userDefaults] in
+                PrivacyModeSettings.shouldPersistPrivateHistory(in: userDefaults)
+            }
         )
         self.encryptedHistoryStore = encryptedHistoryStore ?? EncryptedHistoryStore(
             keychain: keychain,
@@ -1250,9 +1336,15 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         self.autocompleteService = services.autocompleteService
         self.deduplicationService = services.deduplicationService
         self.publicMessagePipeline = services.publicMessagePipeline
-        let readReceiptsDefaults = readReceiptsDefaults ?? Self.defaultReadReceiptsDefaults()
-        self.readReceiptsDefaults = readReceiptsDefaults
-        self.sentReadReceipts = ChatViewModelBootstrapper.loadPersistedReadReceipts(userDefaults: readReceiptsDefaults)
+        let resolvedReadReceipts: (defaults: UserDefaults, suiteName: String?)
+        if let readReceiptsDefaults {
+            resolvedReadReceipts = (readReceiptsDefaults, nil)
+        } else {
+            resolvedReadReceipts = Self.makeDefaultReadReceiptsDefaults()
+        }
+        self.readReceiptsDefaults = resolvedReadReceipts.defaults
+        self.ephemeralReadReceiptsSuiteName = resolvedReadReceipts.suiteName
+        self.sentReadReceipts = ChatViewModelBootstrapper.loadPersistedReadReceipts(userDefaults: resolvedReadReceipts.defaults)
 
         self.messageRouter.isNostrDeliveryAllowed = { [weak self] in
             guard let self else { return false }
@@ -1271,6 +1363,14 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
                 if self.changeAffectsActivePublicConversation(change) {
                     self.visibleMessagesCache = nil
                 }
+                switch change {
+                case .cleared(.direct(let handle)), .removed(.direct(let handle)):
+                    self.privateConversationCoordinator.discardPendingGeohashDMs(for: handle.routingPeerID)
+                case .messageRemoved(.direct, let messageID):
+                    self.privateConversationCoordinator.discardPendingGeohashDM(messageID: messageID)
+                default:
+                    break
+                }
                 if !self.isRestoringPersistedHistory && self.changeAffectsDirectConversation(change) {
                     self.pruneExpiredIfIncomingDirectChange(change)
                     self.scheduleNextExpirationSweep()
@@ -1279,26 +1379,44 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             }
             .store(in: &cancellables)
 
-        let recoveryRequired: Bool
+        NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.privateConversationCoordinator.pruneBlockedPendingGeohashDMs()
+            }
+            .store(in: &cancellables)
+
+        enum StartupRecoveryDisposition {
+            case clear
+            case pending
+            case indeterminate
+        }
+        let recoveryDisposition: StartupRecoveryDisposition
         do {
-            recoveryRequired = try self.panicRecoveryOperations.isPending()
+            recoveryDisposition = try self.panicRecoveryOperations.isPending() ? .pending : .clear
         } catch {
-            // Failure to read the latch cannot fail open. Re-run the complete
-            // transaction; a persistent storage failure leaves services
-            // blocked below.
-            recoveryRequired = true
+            // A storage lookup failure is NOT affirmative evidence that the
+            // user requested a panic wipe. Fail safe by suspending sensitive
+            // transports/network until storage becomes readable rather than
+            // destroying identity, history, groups, and wallet state.
+            recoveryDisposition = .indeterminate
             SecureLogger.error(
-                "Could not read panic-recovery state; retrying the full wipe before startup: \(error)",
+                "Could not determine panic-recovery state; suspending services without wiping until storage is readable: \(error)",
                 category: .security
             )
         }
 
-        if recoveryRequired {
+        switch recoveryDisposition {
+        case .pending:
             SecureLogger.warning(
                 "Pending panic recovery detected; wiping before runtime services start",
                 category: .security
             )
             _ = panicClearAllData(restartServices: false)
+        case .indeterminate:
+            setPanicRecoveryBlocked(true)
+        case .clear:
+            break
         }
 
         // Eagerly initialize coordinators before transports attach so an
@@ -1309,6 +1427,12 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         if networkActivationAllowed {
             restorePersistedPrivateHistoryIfEnabled()
             ChatViewModelBootstrapper(viewModel: self).configure()
+        }
+    }
+
+    deinit {
+        if let suiteName = ephemeralReadReceiptsSuiteName {
+            UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
         }
     }
 

@@ -14,6 +14,7 @@
 import BitFoundation
 import Combine
 import Foundation
+import Observation
 import Testing
 @testable import bitchat
 
@@ -857,9 +858,9 @@ struct ConversationStoreTests {
         #expect(store.conversation(for: makeDirectConversationID("gg")).cap == TransportConfig.privateChatCap)
     }
 
-    // MARK: - Publish isolation
+    // MARK: - Observation isolation
 
-    @Test("appending to one conversation does not publish another")
+    @Test("appending to one conversation does not invalidate another")
     @MainActor
     func perConversationPublishIsolation() {
         let store = ConversationStore()
@@ -868,26 +869,54 @@ struct ConversationStoreTests {
         let conversationA = store.conversation(for: a)
         let conversationB = store.conversation(for: b)
 
-        var aWillChangeCount = 0
-        var bWillChangeCount = 0
-        var cancellables = Set<AnyCancellable>()
-        conversationA.objectWillChange
-            .sink { aWillChangeCount += 1 }
-            .store(in: &cancellables)
-        conversationB.objectWillChange
-            .sink { bWillChangeCount += 1 }
-            .store(in: &cancellables)
+        let bInvalidations = ObservationCounter()
+        withObservationTracking {
+            _ = conversationB.messages
+            _ = conversationB.timelineRevision
+            _ = conversationB.isUnread
+            _ = conversationB.firstUnreadMessageID
+        } onChange: {
+            bInvalidations.increment()
+        }
 
+        // Each mutation on A invalidates A's observers and never touches B.
+        let aMessageInvalidations = ObservationCounter()
+        withObservationTracking {
+            _ = conversationA.messages
+        } onChange: {
+            aMessageInvalidations.increment()
+        }
         store.append(makeMessage(id: "m1", timestamp: 1), to: a)
-        store.append(makeMessage(id: "m2", timestamp: 2), to: a)
-        store.setDeliveryStatus(.sent, forMessageID: "m1", in: a)
-        store.markUnread(a)
+        #expect(aMessageInvalidations.value == 1)
 
-        #expect(aWillChangeCount >= 4)
-        #expect(bWillChangeCount == 0)
+        withObservationTracking {
+            _ = conversationA.messages
+        } onChange: {
+            aMessageInvalidations.increment()
+        }
+        store.append(makeMessage(id: "m2", timestamp: 2), to: a)
+        #expect(aMessageInvalidations.value == 2)
+
+        withObservationTracking {
+            _ = conversationA.timelineRevision
+        } onChange: {
+            aMessageInvalidations.increment()
+        }
+        store.setDeliveryStatus(.sent, forMessageID: "m1", in: a)
+        #expect(aMessageInvalidations.value == 3)
+
+        let aUnreadInvalidations = ObservationCounter()
+        withObservationTracking {
+            _ = conversationA.isUnread
+        } onChange: {
+            aUnreadInvalidations.increment()
+        }
+        store.markUnread(a)
+        #expect(aUnreadInvalidations.value == 1)
+        #expect(bInvalidations.value == 0)
 
         store.append(makeMessage(id: "m3", timestamp: 3), to: b)
-        #expect(bWillChangeCount > 0)
+        #expect(bInvalidations.value == 1)
     }
 
     // MARK: - Public timelines (mesh/geohash, ex-PublicTimelineStore behavior)
@@ -1117,14 +1146,14 @@ struct ConversationStoreTests {
         #expect(store.conversationIDs(forMessageID: "m2").isEmpty)
     }
 
-    @Test("shared message instance across conversations stays consistent")
+    @Test("mirrored copies across conversations stay consistent")
     @MainActor
     func sharedInstanceMirroredCopiesStayConsistent() {
         let store = ConversationStore()
         let stable = makeDirectConversationID("stable")
         let ephemeral = makeDirectConversationID("ephemeral")
-        // The production mirroring path upserts the SAME BitchatMessage
-        // instance (reference type) into both conversations.
+        // The production mirroring path upserts the same BitchatMessage value
+        // into both conversations; each holds an independent copy.
         let message = makeMessage(id: "dm-1", timestamp: 1, isPrivate: true, deliveryStatus: .sent)
         store.upsertByID(message, in: stable)
         store.upsertByID(message, in: ephemeral)
@@ -1150,11 +1179,19 @@ struct ConversationStoreTests {
         store.upsertByID(message, in: ephemeral)
 
         var cancellables = Set<AnyCancellable>()
-        var publishedIDs: [ConversationID] = []
-        for id in [stable, ephemeral] {
-            store.conversation(for: id).objectWillChange
-                .sink { publishedIDs.append(id) }
-                .store(in: &cancellables)
+        let stableInvalidations = ObservationCounter()
+        let ephemeralInvalidations = ObservationCounter()
+        withObservationTracking {
+            _ = store.conversation(for: stable).messages
+            _ = store.conversation(for: stable).timelineRevision
+        } onChange: {
+            stableInvalidations.increment()
+        }
+        withObservationTracking {
+            _ = store.conversation(for: ephemeral).messages
+            _ = store.conversation(for: ephemeral).timelineRevision
+        } onChange: {
+            ephemeralInvalidations.increment()
         }
         var statusChangedIDs: [ConversationID] = []
         store.changes
@@ -1164,18 +1201,38 @@ struct ConversationStoreTests {
             .store(in: &cancellables)
 
         let read = DeliveryStatus.read(by: "bob", at: Date())
+        let stableRevBefore = store.conversation(for: stable).timelineRevision
+        let ephemeralRevBefore = store.conversation(for: ephemeral).timelineRevision
         #expect(store.setDeliveryStatus(read, forMessageID: "dm-2"))
 
-        // The shared instance is mutated once, but a view observing EITHER
-        // conversation must re-render, and both emit a change event.
-        #expect(Set(publishedIDs) == Set([stable, ephemeral]))
+        // Each conversation owns its own value copy, so both apply the status
+        // transition, notify @Observable observers, bump timelineRevision, and
+        // emit a change event.
+        #expect(stableInvalidations.value == 1)
+        #expect(ephemeralInvalidations.value == 1)
+        #expect(store.conversation(for: stable).timelineRevision == stableRevBefore + 1)
+        #expect(store.conversation(for: ephemeral).timelineRevision == ephemeralRevBefore + 1)
         #expect(Set(statusChangedIDs) == Set([stable, ephemeral]))
 
-        // A duplicate ack applies nowhere and must publish nothing.
-        publishedIDs.removeAll()
+        // A duplicate ack applies nowhere and must trigger no observation.
+        let duplicateStableInvalidations = ObservationCounter()
+        let duplicateEphemeralInvalidations = ObservationCounter()
+        withObservationTracking {
+            _ = store.conversation(for: stable).messages
+            _ = store.conversation(for: stable).timelineRevision
+        } onChange: {
+            duplicateStableInvalidations.increment()
+        }
+        withObservationTracking {
+            _ = store.conversation(for: ephemeral).messages
+            _ = store.conversation(for: ephemeral).timelineRevision
+        } onChange: {
+            duplicateEphemeralInvalidations.increment()
+        }
         statusChangedIDs.removeAll()
         #expect(!store.setDeliveryStatus(read, forMessageID: "dm-2"))
-        #expect(publishedIDs.isEmpty)
+        #expect(duplicateStableInvalidations.value == 0)
+        #expect(duplicateEphemeralInvalidations.value == 0)
         #expect(statusChangedIDs.isEmpty)
     }
 
@@ -1213,11 +1270,21 @@ struct ConversationStoreTests {
         )
 
         var cancellables = Set<AnyCancellable>()
-        var publishedIDs: [ConversationID] = []
-        for id in [ephemeral, stable, other, .mesh] {
-            store.conversation(for: id).objectWillChange
-                .sink { publishedIDs.append(id) }
-                .store(in: &cancellables)
+        let ephemeralInvalidations = ObservationCounter()
+        let stableInvalidations = ObservationCounter()
+        let otherInvalidations = ObservationCounter()
+        let meshInvalidations = ObservationCounter()
+        for (id, counter) in [
+            (ephemeral, ephemeralInvalidations),
+            (stable, stableInvalidations),
+            (other, otherInvalidations),
+            (.mesh, meshInvalidations)
+        ] {
+            withObservationTracking {
+                _ = store.conversation(for: id).messages
+            } onChange: {
+                counter.increment()
+            }
         }
         var statusChangedIDs: [ConversationID] = []
         store.changes
@@ -1236,7 +1303,10 @@ struct ConversationStoreTests {
             inDirectPeerAliases: [ephemeralPeer, stablePeer]
         ))
 
-        #expect(Set(publishedIDs) == Set([ephemeral, stable]))
+        #expect(ephemeralInvalidations.value == 1)
+        #expect(stableInvalidations.value == 1)
+        #expect(otherInvalidations.value == 0)
+        #expect(meshInvalidations.value == 0)
         #expect(Set(statusChangedIDs) == Set([ephemeral, stable]))
         #expect(store.conversation(for: ephemeral).message(withID: messageID)?.deliveryStatus == delivered)
         #expect(store.conversation(for: stable).message(withID: messageID)?.deliveryStatus == delivered)
@@ -1475,5 +1545,143 @@ struct ConversationStoreTests {
         store.clearSessionUnreadAnchor(for: idStableA)
         #expect(store.activeSessionUnreadAnchor == nil)
         #expect(store.auditInvariants().isEmpty)
+    }
+
+    // MARK: - @Observable property isolation & @ObservationIgnored discipline
+
+    @Test("Conversation isolates messages/timelineRevision from unread state mutations")
+    @MainActor
+    func conversationIsolatesTimelineFromUnreadProperties() {
+        let store = ConversationStore()
+        let id = makeDirectConversationID("iso")
+        let conversation = store.conversation(for: id)
+        store.append(makeMessage(id: "m1", timestamp: 1, isPrivate: true), to: id)
+
+        // Marking unread/read must NOT invalidate observers of messages or timelineRevision.
+        let timelineInvalidations = ObservationCounter()
+        withObservationTracking {
+            _ = conversation.messages
+            _ = conversation.timelineRevision
+        } onChange: {
+            timelineInvalidations.increment()
+        }
+        store.markUnread(id, firstUnreadMessageID: "m1")
+        store.markRead(id)
+        #expect(timelineInvalidations.value == 0)
+
+        // Appending / updating delivery status must NOT invalidate observers of isUnread.
+        let unreadInvalidations = ObservationCounter()
+        withObservationTracking {
+            _ = conversation.isUnread
+            _ = conversation.firstUnreadMessageID
+        } onChange: {
+            unreadInvalidations.increment()
+        }
+        store.append(makeMessage(id: "m2", timestamp: 2, isPrivate: true), to: id)
+        store.setDeliveryStatus(.sent, forMessageID: "m2", in: id)
+        #expect(unreadInvalidations.value == 0)
+    }
+
+    @Test("@ObservationIgnored indices and store dictionary do not cause spurious invalidations")
+    @MainActor
+    func observationIgnoredIndexDiscipline() {
+        let store = ConversationStore()
+        let idA = makeDirectConversationID("idx-a")
+        let idB = makeDirectConversationID("idx-b")
+        let convA = store.conversation(for: idA)
+        let convB = store.conversation(for: idB)
+
+        // Reading @ObservationIgnored bookkeeping (conversationsByID, appendCount,
+        // messageIDMapCount, containsMessage) must not register observation dependencies.
+        let ignoredInvalidations = ObservationCounter()
+        withObservationTracking {
+            _ = store.conversationsByID
+            _ = store.appendCount
+            _ = store.messageIDMapCount
+            _ = convA.containsMessage(withID: "m1")
+            _ = convB.containsMessage(withID: "m1")
+        } onChange: {
+            ignoredInvalidations.increment()
+        }
+
+        store.append(makeMessage(id: "m1", timestamp: 1, isPrivate: true), to: idA)
+        store.append(makeMessage(id: "m2", timestamp: 2, isPrivate: true), to: idB)
+        store.appendBatch(
+            [makeMessage(id: "m3", timestamp: 3, isPrivate: true), makeMessage(id: "m4", timestamp: 4, isPrivate: true)],
+            to: idA
+        )
+        store.setDeliveryStatus(.sent, forMessageID: "m1", in: idA)
+        #expect(ignoredInvalidations.value == 0)
+
+        // Mutating messages in existing conversations must not invalidate store-level
+        // selection, unread, or conversationIDs observers.
+        let storeMetaInvalidations = ObservationCounter()
+        withObservationTracking {
+            _ = store.conversationIDs
+            _ = store.selectedConversationID
+            _ = store.unreadConversations
+            _ = store.activeChannel
+            _ = store.selectedPrivatePeerID
+        } onChange: {
+            storeMetaInvalidations.increment()
+        }
+
+        store.append(makeMessage(id: "m5", timestamp: 5, isPrivate: true), to: idA)
+        store.setDeliveryStatus(.delivered(to: "bob", at: Date()), forMessageID: "m5", in: idA)
+        _ = store.removeMessage(withID: "m5", from: idA)
+        #expect(storeMetaInvalidations.value == 0)
+    }
+
+    @Test("PublicChatModel and PrivateInboxModel invalidate cleanly across clearAll and re-creation")
+    @MainActor
+    func featureModelsTrackClearAllAndRecreation() {
+        let store = ConversationStore()
+        let peerID = PeerID(str: "0011223344556677")
+        let publicModel = PublicChatModel(conversations: store)
+        let privateModel = PrivateInboxModel(conversations: store)
+
+        store.append(makeMessage(id: "pub-1", timestamp: 1), to: .mesh)
+        store.append(makeMessage(id: "dm-1", timestamp: 1, isPrivate: true), to: .directPeer(peerID))
+
+        let pubClearInvalidations = ObservationCounter()
+        let dmClearInvalidations = ObservationCounter()
+        withObservationTracking {
+            _ = publicModel.messages
+        } onChange: {
+            pubClearInvalidations.increment()
+        }
+        withObservationTracking {
+            _ = privateModel.messages(for: peerID)
+        } onChange: {
+            dmClearInvalidations.increment()
+        }
+
+        store.clearAll()
+        #expect(pubClearInvalidations.value == 1)
+        #expect(dmClearInvalidations.value == 1)
+        #expect(publicModel.messages.isEmpty)
+        #expect(privateModel.messages(for: peerID).isEmpty)
+
+        // Re-arm after clearAll (when conversationsByID has no entries yet) and
+        // confirm the next append invalidates and exposes the recreated timeline.
+        let pubRecreateInvalidations = ObservationCounter()
+        let dmRecreateInvalidations = ObservationCounter()
+        withObservationTracking {
+            _ = publicModel.messages
+        } onChange: {
+            pubRecreateInvalidations.increment()
+        }
+        withObservationTracking {
+            _ = privateModel.messages(for: peerID)
+        } onChange: {
+            dmRecreateInvalidations.increment()
+        }
+
+        store.append(makeMessage(id: "pub-2", timestamp: 2), to: .mesh)
+        store.append(makeMessage(id: "dm-2", timestamp: 2, isPrivate: true), to: .directPeer(peerID))
+        #expect(pubRecreateInvalidations.value == 1)
+        #expect(dmRecreateInvalidations.value == 1)
+        #expect(publicModel.messages.map(\.id) == ["pub-2"])
+        #expect(privateModel.messages(for: peerID).map(\.id) == ["dm-2"])
     }
 }
