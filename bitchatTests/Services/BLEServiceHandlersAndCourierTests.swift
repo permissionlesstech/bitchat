@@ -1073,6 +1073,81 @@ struct BLEServiceHandlersAndCourierTests {
         await receiver._test_drainAllPipelines()
         #expect(receiver.meshTopology.computeRoute(from: receiver.myPeerIDData, to: v2Dest.myPeerIDData, requiringVersion: 2) == nil)
     }
+
+    @Test("Synchronized BLEService stores and callbacks handle concurrent reads and writes safely")
+    func concurrentServiceRefsAndCallbacksAccessIsThreadSafe() {
+        let ble = makeService()
+        let courierA = CourierStore(persistsToDisk: false)
+        let courierB = CourierStore(persistsToDisk: false)
+        let boardA = BoardStore(persistsToDisk: false)
+        let boardB = BoardStore(persistsToDisk: false)
+        let prekeyA = PrekeyBundleStore(persistsToDisk: false)
+        let prekeyB = PrekeyBundleStore(persistsToDisk: false)
+
+        final class StoreBundle: @unchecked Sendable {
+            let courierA: CourierStore
+            let courierB: CourierStore
+            let boardA: BoardStore
+            let boardB: BoardStore
+            let prekeyA: PrekeyBundleStore
+            let prekeyB: PrekeyBundleStore
+
+            init(
+                courierA: CourierStore,
+                courierB: CourierStore,
+                boardA: BoardStore,
+                boardB: BoardStore,
+                prekeyA: PrekeyBundleStore,
+                prekeyB: PrekeyBundleStore
+            ) {
+                self.courierA = courierA
+                self.courierB = courierB
+                self.boardA = boardA
+                self.boardB = boardB
+                self.prekeyA = prekeyA
+                self.prekeyB = prekeyB
+            }
+        }
+        let stores = StoreBundle(
+            courierA: courierA,
+            courierB: courierB,
+            boardA: boardA,
+            boardB: boardB,
+            prekeyA: prekeyA,
+            prekeyB: prekeyB
+        )
+
+        DispatchQueue.concurrentPerform(iterations: 64) { index in
+            if index.isMultiple(of: 2) {
+                ble.courierStore = stores.courierA
+                ble.boardStore = stores.boardA
+                ble.prekeyBundleStore = stores.prekeyA
+                ble.courierDepositPolicy = { _, _ in .favorite }
+                ble.onNostrCarrierPacket = { _, _, _ in }
+                ble.onVerifiedPeerAnnounce = { _ in }
+            } else {
+                ble.courierStore = stores.courierB
+                ble.boardStore = stores.boardB
+                ble.prekeyBundleStore = stores.prekeyB
+                ble.courierDepositPolicy = { _, isVerified in isVerified ? .verified : nil }
+                ble.onNostrCarrierPacket = nil
+                ble.onVerifiedPeerAnnounce = nil
+            }
+            _ = ble.courierStore.isEmpty
+            _ = ble.boardStore.syncCandidates()
+            _ = ble.prekeyBundleStore.hasUsableBundle(for: Data(repeating: 0, count: 32))
+            _ = ble.courierDepositPolicy
+            _ = ble.onNostrCarrierPacket
+            ble.onVerifiedPeerAnnounce?(PeerID(str: "0123456789abcdef"))
+        }
+
+        ble.courierStore = courierA
+        ble.boardStore = boardA
+        ble.prekeyBundleStore = prekeyA
+        #expect(ble.courierStore === courierA)
+        #expect(ble.boardStore === boardA)
+        #expect(ble.prekeyBundleStore === prekeyA)
+    }
 }
 
 private extension BLEService {
