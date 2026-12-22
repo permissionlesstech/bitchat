@@ -22,8 +22,8 @@ enum NotificationPrivacySettings {
     private static let hidePreviewsKey = "notifications.hideMessagePreviews"
 
     static var hideMessagePreviews: Bool {
-        get { hideMessagePreviews(in: .standard) }
-        set { setHideMessagePreviews(newValue, in: .standard) }
+        get { hideMessagePreviews(in: TestEnvironment.appUserDefaults) }
+        set { setHideMessagePreviews(newValue, in: TestEnvironment.appUserDefaults) }
     }
 
     /// Store-injecting forms, so tests can assert the default and both settings

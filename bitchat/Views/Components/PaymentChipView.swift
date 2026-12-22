@@ -220,6 +220,7 @@ private struct LightningPaymentChipBody: View {
 }
 
 private struct CashuPaymentChipBody: View {
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.colorScheme) private var colorScheme
     @ThemedPalette private var palette
 
@@ -228,11 +229,25 @@ private struct CashuPaymentChipBody: View {
     let cashuInfo: CashuTokenDecoder.TokenInfo?
     let bareCashuToken: String?
 
-    @ObservedObject private var wallet = CashuWalletStore.shared
-    @State private var showWebRedeemConfirmation = false
+    private enum ActiveAlert: Equatable {
+        case webRedeem
+        case untrustedMint([String])
+    }
+
+    private var wallet: CashuWalletStore { viewServices.cashuWalletStore }
+    @State private var activeAlert: ActiveAlert?
     @State private var isClaiming = false
     @State private var claimStatusText: String?
     @State private var claimErrorText: String?
+
+    private var activeAlertTitle: String {
+        switch activeAlert {
+        case .webRedeem, .none:
+            return String(localized: "content.payment.redeem_web", comment: "Context menu action opening a Cashu token in the web redemption page")
+        case .untrustedMint:
+            return String(localized: "cashu.wallet.receive_title", defaultValue: "Claim Cashu Token", comment: "Section title for claiming a Cashu bearer token")
+        }
+    }
 
     private var isAlreadyInWallet: Bool {
         guard let token = bareCashuToken else { return false }
@@ -295,7 +310,7 @@ private struct CashuPaymentChipBody: View {
                         .foregroundColor(palette.accent)
                 } else if alreadyClaimed {
                     Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 12))
+                        .font(.bitchatSystem(size: 12))
                         .foregroundColor(palette.accent)
                 }
             }
@@ -325,29 +340,56 @@ private struct CashuPaymentChipBody: View {
                     Label(String(localized: "content.payment.redeem_wallet", comment: "Context menu action opening a Cashu token in an ecash wallet app"), systemImage: "wallet.pass")
                 }
                 Button {
-                    showWebRedeemConfirmation = true
+                    activeAlert = .webRedeem
                 } label: {
                     Label(String(localized: "content.payment.redeem_web", comment: "Context menu action opening a Cashu token in the web redemption page"), systemImage: "safari")
                 }
             }
         }
         .alert(
-            String(localized: "content.payment.redeem_web", comment: "Context menu action opening a Cashu token in the web redemption page"),
-            isPresented: $showWebRedeemConfirmation
-        ) {
-            if let token = bareCashuToken {
-                Button(String(localized: "content.payment.copy_token", comment: "Context menu action copying a Cashu token to the pasteboard")) {
-                    copyToPasteboard(token)
-                }
-                Button(String(localized: "content.payment.redeem_web", comment: "Context menu action opening a Cashu token in the web redemption page")) {
-                    if let webURL = paymentType.cashuWebRedeemURL {
-                        openExternalURL(webURL)
+            activeAlertTitle,
+            isPresented: Binding(
+                get: { activeAlert != nil },
+                set: { presented in
+                    if !presented {
+                        activeAlert = nil
                     }
                 }
+            )
+        ) {
+            switch activeAlert {
+            case .webRedeem:
+                if let token = bareCashuToken {
+                    Button(String(localized: "content.payment.copy_token", comment: "Context menu action copying a Cashu token to the pasteboard")) {
+                        copyToPasteboard(token)
+                    }
+                    Button(String(localized: "content.payment.redeem_web", comment: "Context menu action opening a Cashu token in the web redemption page")) {
+                        if let webURL = paymentType.cashuWebRedeemURL {
+                            openExternalURL(webURL)
+                        }
+                    }
+                }
+                Button(String(localized: "common.cancel", comment: "Cancel button"), role: .cancel) {}
+            case .untrustedMint:
+                Button(String(localized: "cashu.chip.claim_action", defaultValue: "Claim", comment: "Short button label on a Cashu chip to claim into the built-in pocket wallet")) {
+                    activeAlert = nil
+                    claimIntoNativeWallet(alreadyClaimed: isAlreadyInWallet, allowUntrustedMint: true)
+                }
+                Button(String(localized: "common.cancel", comment: "Cancel button"), role: .cancel) {
+                    activeAlert = nil
+                }
+            case .none:
+                Button(String(localized: "common.cancel", comment: "Cancel button"), role: .cancel) {}
             }
-            Button(String(localized: "common.cancel", comment: "Cancel button"), role: .cancel) {}
         } message: {
-            Text(verbatim: "https://redeem.cashu.me")
+            switch activeAlert {
+            case .webRedeem:
+                Text(verbatim: "https://redeem.cashu.me")
+            case .untrustedMint(let mintURLs):
+                Text(verbatim: CashuWalletStore.untrustedMintAlertMessage(for: mintURLs))
+            case .none:
+                EmptyView()
+            }
         }
         .accessibilityLabel(Text(verbatim: PaymentChipView.buildAccessibilityText(
             typeLabel: paymentType.label,
@@ -364,7 +406,7 @@ private struct CashuPaymentChipBody: View {
 
     // MARK: - Actions
 
-    private func claimIntoNativeWallet(alreadyClaimed: Bool) {
+    private func claimIntoNativeWallet(alreadyClaimed: Bool, allowUntrustedMint: Bool = false) {
         guard let token = bareCashuToken else {
             redeemCashu()
             return
@@ -376,7 +418,11 @@ private struct CashuPaymentChipBody: View {
         Task {
             defer { isClaiming = false }
             do {
-                let outcome = try await wallet.claimToken(token, attemptOnlineSwap: true)
+                let outcome = try await wallet.claimToken(
+                    token,
+                    attemptOnlineSwap: true,
+                    allowUntrustedMint: allowUntrustedMint
+                )
                 switch outcome {
                 case .claimedOnline(let amount, let unit, _):
                     claimStatusText = String(
@@ -402,6 +448,9 @@ private struct CashuPaymentChipBody: View {
                 case .alreadyClaimed:
                     claimStatusText = String(localized: "cashu.chip.claimed", defaultValue: "Claimed in pocket wallet", comment: "Status shown on a Cashu payment chip after claiming into the built-in wallet")
                 }
+            } catch CashuWalletError.untrustedMint(let mintURL) {
+                let untrusted = wallet.untrustedMintURLs(in: token)
+                activeAlert = .untrustedMint(untrusted.isEmpty ? [mintURL] : untrusted)
             } catch {
                 claimErrorText = error.localizedDescription
             }
@@ -418,18 +467,18 @@ private struct CashuPaymentChipBody: View {
             UIApplication.shared.open(walletURL, options: [:]) { accepted in
                 if !accepted, bareCashuToken != nil {
                     DispatchQueue.main.async {
-                        showWebRedeemConfirmation = true
+                        activeAlert = .webRedeem
                     }
                 }
             }
         } else if bareCashuToken != nil {
-            showWebRedeemConfirmation = true
+            activeAlert = .webRedeem
         }
         #else
         if let walletURL, NSWorkspace.shared.urlForApplication(toOpen: walletURL) != nil {
             NSWorkspace.shared.open(walletURL)
         } else if bareCashuToken != nil {
-            showWebRedeemConfirmation = true
+            activeAlert = .webRedeem
         }
         #endif
     }
