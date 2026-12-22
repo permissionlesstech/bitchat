@@ -287,6 +287,8 @@ struct IdentityRestoreNostrAndSeedCleanupTests {
             }
             bridge.openSubscription = { cells in openedSubscriptions.append(cells) }
             bridge.closeSubscription = { closedSubscriptions += 1 }
+            // Another test can leave the app's closure on the shared bridge.
+            bridge.isSubscriptionRegistered = { true }
             bridge.publishToRelays = { event, targetCell, _ in
                 publishedBridgeEvents.append((event, targetCell))
             }

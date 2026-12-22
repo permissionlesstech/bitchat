@@ -244,4 +244,44 @@ struct NostrProfileStoreTests {
         #expect(!store.isPublicHandleEnabled)
         #expect(!unsubscribed.isEmpty)
     }
+
+    @Test("resetForPanic does not send the running lookup of the old identity again")
+    func resetDropsTheRunningLookup() async throws {
+        let oldContact = try NostrIdentity.generate().publicKeyHex
+        let newContact = try NostrIdentity.generate().publicKeyHex
+        let relaysBecameUsable = PassthroughSubject<Bool, Never>()
+        var lookups: [[String]] = []
+        var runningLookups: [String: () -> Void] = [:]
+
+        let store = NostrProfileStore(
+            keychain: MockKeychain(),
+            dependencies: NostrProfileStoreDependencies(
+                subscribe: { filter, id, _, onEOSE in
+                    lookups.append(filter.authors ?? [])
+                    runningLookups[id] = onEOSE
+                },
+                // As in NostrRelayManager, an unsubscribe ends the lookup.
+                unsubscribe: { id in runningLookups.removeValue(forKey: id)?() },
+                sendEvent: { _ in },
+                currentIdentity: { nil },
+                now: Date.init,
+                isAnyDefaultRelayConnected: { false },
+                defaultRelayConnectedUpdates: { relaysBecameUsable.eraseToAnyPublisher() }
+            )
+        )
+
+        store.ensureProfiles(for: [oldContact])
+        store.resetForPanic()
+
+        // The new identity asks for its own contact while the relays are still down.
+        store.ensureProfiles(for: [newContact])
+        let newLookupID = try #require(runningLookups.keys.first)
+        runningLookups.removeValue(forKey: newLookupID)?()
+        #expect(lookups == [[oldContact], [newContact]])
+
+        relaysBecameUsable.send(true)
+        let retried = await TestHelpers.waitUntil({ lookups.count == 3 }, timeout: TestConstants.settleTimeout)
+        #expect(retried)
+        #expect(lookups.last == [newContact])
+    }
 }

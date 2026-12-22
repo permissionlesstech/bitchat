@@ -946,6 +946,10 @@ final class NostrRelayManager: ObservableObject {
             }
         }
         messageQueue.removeAll { $0.pendingPools.isEmpty }
+        // A failed write goes back to the queue, so drop unfinished writes too.
+        inFlightFireAndForgetWrites = inFlightFireAndForgetWrites.filter {
+            !$0.key.poolKey.context.isDynamicGeohash || shouldPreserveInDynamicGeohash($0.value.event)
+        }
 
         var failedConfirmedCompletions: [(Bool) -> Void] = []
         for (eventID, var state) in Array(confirmedSends) {
@@ -973,12 +977,13 @@ final class NostrRelayManager: ObservableObject {
         }
     }
 
-    /// Purges queued outbound events, fails pending confirmed sends, clears
-    /// derived per-geohash identity mappings, and resets pending gift-wrap IDs
-    /// when replacing the active identity, while keeping standing relay
-    /// connections alive for the incoming identity's subscriptions.
+    /// Purges queued and unfinished outbound events, fails pending confirmed
+    /// sends, clears derived per-geohash identity mappings, and resets pending
+    /// gift-wrap IDs when replacing the active identity, while keeping standing
+    /// relay connections alive for the incoming identity's subscriptions.
     func resetOutboundQueuesAndDerivedIdentitiesForIdentityChange() {
         messageQueue.removeAll()
+        inFlightFireAndForgetWrites.removeAll()
         pendingSendDropCount = 0
         let pendingConfirmed = Array(confirmedSends.values)
         confirmedSends.removeAll()
