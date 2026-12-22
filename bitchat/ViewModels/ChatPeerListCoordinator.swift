@@ -117,8 +117,8 @@ final class ChatPeerListCoordinator {
     }
 
     deinit {
-        networkResetTimer?.invalidate()
-        networkEmptyTimer?.invalidate()
+        MainThreadDeinit.invalidate(networkResetTimer)
+        MainThreadDeinit.invalidate(networkEmptyTimer)
     }
 
     nonisolated func didUpdatePeerList(_ peers: [PeerID]) {

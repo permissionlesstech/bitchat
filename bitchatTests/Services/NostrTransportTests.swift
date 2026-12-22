@@ -1929,7 +1929,7 @@ struct NostrTransportTests {
                 registerPendingGiftWrap: { NostrRelayManager.registerPendingGiftWrap(id: $0) },
                 sendEvent: { relayManager.sendEvent($0, isolationContext: .nostrDM) },
                 scheduleAfter: { _, action in action() },
-                relayConnectivity: { relayManager.$isDMRelayConnected.eraseToAnyPublisher() },
+                relayConnectivity: { ObservationToken.publisher { relayManager.isDMRelayConnected } },
                 peerInteropStore: NostrPeerInteropStore(),
                 sendEventIsolated: { event, ctx in
                     relayManager.sendEvent(event, isolationContext: ctx)
@@ -1982,6 +1982,193 @@ struct NostrTransportTests {
         #expect(decodedTypes.count == 2)
         #expect(decodedTypes.contains { $0.0 == .delivered && $0.1 == "acct-msg-live-1" })
         #expect(decodedTypes.contains { $0.0 == .readReceipt && $0.1 == "acct-msg-live-1" })
+        withExtendedLifetime(transport) {}
+    }
+
+    @Test("sendPrivateMessageConfirmed invokes completion(false, nil) when transport deallocates before execution")
+    @MainActor
+    func sendPrivateMessageConfirmedCompletesFalseWhenTransportDeallocates() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let noiseKey = Data((200..<232).map(UInt8.init))
+        let peerID = PeerID(hexData: noiseKey).toShort()
+        let relationship = makeRelationship(
+            peerNoisePublicKey: noiseKey,
+            peerNostrPublicKey: recipient.npub,
+            peerNickname: "Ephemeral"
+        )
+        let currentIdentityCalled = OSAllocatedUnfairLock(initialState: false)
+        let sendCalled = OSAllocatedUnfairLock(initialState: false)
+        let results = OSAllocatedUnfairLock(initialState: [(accepted: Bool, npub: String?)]())
+        weak var weakTransport: NostrTransport?
+
+        do {
+            var transport: NostrTransport? = NostrTransport(
+                keychain: keychain,
+                idBridge: idBridge,
+                dependencies: NostrTransport.Dependencies(
+                    notificationCenter: NotificationCenter(),
+                    loadFavorites: { [noiseKey: relationship] },
+                    favoriteStatusForNoiseKey: { $0 == noiseKey ? relationship : nil },
+                    favoriteStatusForPeerID: { $0 == peerID ? relationship : nil },
+                    currentIdentity: {
+                        currentIdentityCalled.withLock { $0 = true }
+                        return sender
+                    },
+                    registerPendingGiftWrap: { _ in },
+                    sendEvent: { _ in sendCalled.withLock { $0 = true } },
+                    sendEventImmediately: { _, completion in
+                        sendCalled.withLock { $0 = true }
+                        completion(true)
+                    },
+                    scheduleAfter: { _, _ in },
+                    relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                    peerInteropStore: NostrPeerInteropStore()
+                )
+            )
+            weakTransport = transport
+            transport?.sendPrivateMessageConfirmed(
+                "drop on dealloc",
+                to: peerID,
+                messageID: "pm-dealloc-1",
+                timestamp: nil
+            ) { accepted, npub in
+                results.withLock { $0.append((accepted, npub)) }
+            }
+            // Deallocate synchronously before the spawned MainActor Task begins executing.
+            transport = nil
+        }
+
+        #expect(weakTransport == nil)
+
+        let settled = await TestHelpers.waitUntil(
+            { results.withLock { $0.count == 1 } },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(settled)
+
+        let recorded = results.withLock { $0 }
+        #expect(recorded.count == 1)
+        #expect(recorded[0].accepted == false)
+        #expect(recorded[0].npub == nil)
+        #expect(!currentIdentityCalled.withLock { $0 })
+        #expect(!sendCalled.withLock { $0 })
+    }
+
+    @Test("Confirmed READ and DELIVERED ACKs report relay acceptance, rejection, and policy suppression accurately")
+    @MainActor
+    func confirmedReadAndDeliveryAcksReportOutcomesAccurately() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let peerKey = Data(repeating: 0x7A, count: 32)
+        let peerID = PeerID(hexData: peerKey)
+        let geoPeerID = PeerID(nostr_: recipient.publicKeyHex, geohash: "u4pru")
+        let interopStore = NostrPeerInteropStore()
+
+        var relayAccepts = false
+        var readReceiptsAllowed = true
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { _, completion in completion(relayAccepts) },
+                scheduleAfter: { _, action in action() },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                peerInteropStore: interopStore,
+                readReceiptsAllowed: { readReceiptsAllowed }
+            )
+        )
+        transport.updateAdditionalNostrRoutes([peerID: recipient.publicKeyHex])
+
+        var enqueued: [(String, PeerID?)] = []
+        var completed: [(messageID: String, peerID: PeerID?, accepted: Bool, suppressed: Bool)] = []
+        var failedDeliveries: [String] = []
+        transport.onReadReceiptEnqueued = { messageID, peer in
+            enqueued.append((messageID, peer))
+        }
+        transport.onReadReceiptCompleted = { messageID, peer, accepted, suppressed in
+            completed.append((messageID, peer, accepted, suppressed))
+        }
+        transport.onDeliveryAckSendFailed = { failure in
+            switch failure {
+            case .direct(let mid, _), .geohash(let mid, _, _):
+                failedDeliveries.append(mid)
+            }
+        }
+
+        // 1. Relay rejects READ and DELIVERED -> failure callbacks fire (not suppressed).
+        transport.sendReadReceipt(
+            ReadReceipt(originalMessageID: "read-fail-1", readerID: PeerID(str: "0011223344556677"), readerNickname: "Me"),
+            to: peerID
+        )
+        transport.sendReadReceiptGeohash(
+            "geo-read-fail-1",
+            toRecipientHex: recipient.publicKeyHex,
+            from: sender,
+            threadPeerID: geoPeerID
+        )
+        transport.sendDeliveryAck(for: "deliv-fail-1", to: peerID)
+        transport.sendDeliveryAckGeohash(for: "geo-deliv-fail-1", toRecipientHex: recipient.publicKeyHex, from: sender)
+
+        let failuresSettled = await TestHelpers.waitUntil({
+            completed.count == 2 && failedDeliveries.count == 2
+        }, timeout: TestConstants.settleTimeout)
+        #expect(failuresSettled)
+        #expect(enqueued.map(\.0) == ["read-fail-1", "geo-read-fail-1"])
+        #expect(completed.contains { $0.messageID == "read-fail-1" && $0.peerID == peerID && !$0.accepted && !$0.suppressed })
+        #expect(completed.contains { $0.messageID == "geo-read-fail-1" && $0.peerID == geoPeerID && !$0.accepted && !$0.suppressed })
+        #expect(Set(failedDeliveries) == ["deliv-fail-1", "geo-deliv-fail-1"])
+
+        // 2. Relay accepts -> READ completes accepted=true, DELIVERED emits no failure.
+        relayAccepts = true
+        transport.sendReadReceipt(
+            ReadReceipt(originalMessageID: "read-ok-1", readerID: PeerID(str: "0011223344556677"), readerNickname: "Me"),
+            to: peerID
+        )
+        transport.sendDeliveryAckGeohash(for: "geo-deliv-ok-1", toRecipientHex: recipient.publicKeyHex, from: sender)
+        let okSettled = await TestHelpers.waitUntil({ completed.count == 3 }, timeout: TestConstants.settleTimeout)
+        #expect(okSettled)
+        #expect(completed.last?.messageID == "read-ok-1")
+        #expect(completed.last?.accepted == true)
+        #expect(completed.last?.suppressed == false)
+        #expect(failedDeliveries.count == 2)
+
+        // 3. Plaintext NIP-17 peer or disabled read receipts -> suppressedByPolicy=true (no retry unmark).
+        readReceiptsAllowed = false
+        transport.sendReadReceiptGeohash(
+            "geo-read-suppressed",
+            toRecipientHex: recipient.publicKeyHex,
+            from: sender,
+            threadPeerID: geoPeerID
+        )
+        let suppressedSettled = await TestHelpers.waitUntil({ completed.count == 4 }, timeout: TestConstants.settleTimeout)
+        #expect(suppressedSettled)
+        #expect(completed.last?.messageID == "geo-read-suppressed")
+        #expect(completed.last?.accepted == false)
+        #expect(completed.last?.suppressed == true)
+
+        readReceiptsAllowed = true
+        interopStore.recordMode(.standardNIP17Plaintext, forPubkeyHex: recipient.publicKeyHex)
+        transport.sendReadReceipt(
+            ReadReceipt(originalMessageID: "read-nip17-suppressed", readerID: PeerID(str: "0011223344556677"), readerNickname: "Me"),
+            to: peerID
+        )
+        let nip17Settled = await TestHelpers.waitUntil({ completed.count == 5 }, timeout: TestConstants.settleTimeout)
+        #expect(nip17Settled)
+        #expect(completed.last?.messageID == "read-nip17-suppressed")
+        #expect(completed.last?.accepted == false)
+        #expect(completed.last?.suppressed == true)
         withExtendedLifetime(transport) {}
     }
 }
