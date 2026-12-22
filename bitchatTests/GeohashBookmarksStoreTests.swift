@@ -2,6 +2,7 @@ import Testing
 import Foundation
 @testable import bitchat
 
+@MainActor
 struct GeohashBookmarksStoreTests {
     private let storeKey = "locationChannel.bookmarks"
     private let storage = UserDefaults(suiteName: UUID().uuidString)!
