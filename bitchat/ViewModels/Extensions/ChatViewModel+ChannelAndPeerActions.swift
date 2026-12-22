@@ -440,9 +440,10 @@ extension ChatViewModel {
 
     /// Decides if an inbound Crew Radar UWB handshake may start ranging.
     /// The peer must be a member of the group. Membership alone is not enough:
-    /// a stranger's group invite is accepted without a tap. So this user must
-    /// also have created or used the group, have asked this peer first
-    /// (`isReply`), or trust the peer (verified or favorite).
+    /// a stranger's group invite is accepted without a tap, and its sender
+    /// chooses the creator name. So this user must also have used the group
+    /// (creating it counts), have asked this peer first (`isReply`), or trust
+    /// the peer (verified or favorite).
     func isAuthorizedForCrewRanging(_ peerID: PeerID, groupID: Data, isReply: Bool) -> Bool {
         guard let group = groupStore.group(withID: groupID),
               let fingerprint = getFingerprint(for: peerID),
@@ -450,7 +451,6 @@ extension ChatViewModel {
             return false
         }
         return isReply
-            || group.creatorFingerprint == myNoiseFingerprint()
             || groupStore.isLocallyParticipated(groupID: groupID)
             || isVerifiedFingerprint(fingerprint)
             || FavoritesPersistenceService.shared.favorite(forFingerprint: fingerprint)?.relationship.isFavorite == true

@@ -3453,16 +3453,21 @@ struct TriBandRadioCoordinatorTests {
                 userDefaults: defaults,
                 panicMediaWipe: {}
             )
-            func member(_ nickname: String, _ fingerprint: String) -> GroupMember {
+            func member(
+                _ nickname: String,
+                _ fingerprint: String,
+                signer: Curve25519.Signing.PrivateKey = Curve25519.Signing.PrivateKey()
+            ) -> GroupMember {
                 GroupMember(
                     fingerprint: fingerprint,
-                    signingKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
+                    signingKey: signer.publicKey.rawRepresentation,
                     nickname: nickname
                 )
             }
+            let carolSigner = Curve25519.Signing.PrivateKey()
             let me = member("me", viewModel.myNoiseFingerprint())
             let bob = member("bob", String(repeating: "b", count: 64))
-            let carol = member("carol", String(repeating: "c", count: 64))
+            let carol = member("carol", String(repeating: "c", count: 64), signer: carolSigner)
             let bobID = PeerID(str: "bbbbbbbbbbbbbbbb")
             let carolID = PeerID(str: "cccccccccccccccc")
             transport.peerFingerprints[bobID] = bob.fingerprint
@@ -3492,6 +3497,27 @@ struct TriBandRadioCoordinatorTests {
 
             viewModel.groupStore.markLocallyParticipated(groupID: invited.groupID)
             #expect(viewModel.isAuthorizedForCrewRanging(carolID, groupID: invited.groupID, isReply: false))
+
+            // Carol names this user as the creator and signs as a co-admin.
+            // The invite is accepted, but the creator name gives no right to range.
+            let forged = BitchatGroup(
+                groupID: Data(repeating: 0x5B, count: 16),
+                name: "forged",
+                epoch: 1,
+                members: [carol, me],
+                creatorFingerprint: me.fingerprint,
+                adminFingerprints: [me.fingerprint, carol.fingerprint]
+            )
+            let invite = try #require(GroupStatePayload.makeSigned(
+                group: forged,
+                key: Data(repeating: 0x12, count: 32),
+                signerFingerprint: carol.fingerprint,
+                sign: { try? carolSigner.signature(for: $0) }
+            )?.encode())
+            viewModel.groupCoordinator.handleGroupInvitePayload(from: carolID, payload: invite)
+            let stored = try #require(viewModel.groupStore.group(withID: forged.groupID))
+            #expect(stored.creatorFingerprint == viewModel.myNoiseFingerprint())
+            #expect(!viewModel.isAuthorizedForCrewRanging(carolID, groupID: forged.groupID, isReply: false))
         }
     }
 }
