@@ -43,7 +43,7 @@ final class AppRouteCoordinator {
     private let models: AppEnvironmentModels
     private let dependencies: Dependencies
     private var cancellables = Set<AnyCancellable>()
-    private var lastObservedPrivatePeerID: PeerID?
+    private var observations = Set<ObservationToken>()
     private var pendingHandoffDrainTask: Task<Void, Never>?
     private var pendingHandoffDrainGeneration: UInt64 = 0
 
@@ -57,8 +57,13 @@ final class AppRouteCoordinator {
     }
 
     private func observeSelections() {
-        lastObservedPrivatePeerID = conversations.selectedPrivatePeerID
-        observeSelectedPrivatePeer()
+        ObservationToken.observe({ [weak self] in
+            self?.conversations.selectedPrivatePeerID
+        }) { [weak self] peerID in
+            guard let self, let peerID else { return }
+            self.clearDeliveredNotifications(forPrivatePeer: peerID)
+        }
+        .store(in: &observations)
 
         models.locationChannelsModel.selectedChannelPublisher
             .dropFirst()
@@ -70,23 +75,6 @@ final class AppRouteCoordinator {
                 ])
             }
             .store(in: &cancellables)
-    }
-
-    private func observeSelectedPrivatePeer() {
-        withObservationTracking {
-            _ = conversations.selectedPrivatePeerID
-        } onChange: { [weak self] in
-            Task { @MainActor in
-                guard let self else { return }
-                let peerID = self.conversations.selectedPrivatePeerID
-                self.observeSelectedPrivatePeer()
-                guard peerID != self.lastObservedPrivatePeerID else { return }
-                self.lastObservedPrivatePeerID = peerID
-                if let peerID {
-                    self.clearDeliveredNotifications(forPrivatePeer: peerID)
-                }
-            }
-        }
     }
 
     func checkForSharedContent() {

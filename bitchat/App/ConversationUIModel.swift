@@ -32,6 +32,7 @@ final class ConversationUIModel {
     @ObservationIgnored private let privateConversationModel: PrivateConversationModel
     @ObservationIgnored private let conversations: ConversationStore
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private var observations = Set<ObservationToken>()
     /// My geochat sender ID for the location channel on screen, kept with the
     /// public key it was built from. `publicKeyHex` hex-encodes on every
     /// access, too slow to repeat per row render; keying on the key itself
@@ -425,19 +426,18 @@ final class ConversationUIModel {
     }
 
     private func observeConversationContext() {
-        withObservationTracking {
-            _ = conversations.activeChannel
-            _ = conversations.selectedPrivatePeerID
+        ObservationToken.observe { [weak self] in
+            guard let self else { return }
+            _ = self.conversations.activeChannel
+            _ = self.conversations.selectedPrivatePeerID
         } onChange: { [weak self] in
-            Task { @MainActor in
-                guard let self else { return }
-                self.observeConversationContext()
-                if self.conversations.activeChannel == .mesh {
-                    self.ownGeoChatSender = nil
-                }
-                self.refreshComputedState()
+            guard let self else { return }
+            if self.conversations.activeChannel == .mesh {
+                self.ownGeoChatSender = nil
             }
+            self.refreshComputedState()
         }
+        .store(in: &observations)
     }
 
     private func refreshComputedState() {

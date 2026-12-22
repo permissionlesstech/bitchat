@@ -21,7 +21,7 @@ struct AppInfoView: View {
     @Environment(PrivateConversationModel.self) private var privateConversationModel: PrivateConversationModel?
     @ObservedObject private var bridgeService: BridgeService
     #if os(iOS)
-    @ObservedObject private var pushWakeupService: PushWakeupService
+    private let pushWakeupService: PushWakeupService
     private let systemPTTChannelManager: SystemPTTChannelManager
     #else
     private let pushWakeupService: PushWakeupService
@@ -110,7 +110,7 @@ struct AppInfoView: View {
         let resolvedServices = services ?? .live
         _bridgeService = ObservedObject(wrappedValue: resolvedServices.bridgeService)
         #if os(iOS)
-        _pushWakeupService = ObservedObject(wrappedValue: resolvedServices.pushWakeupService)
+        self.pushWakeupService = resolvedServices.pushWakeupService
         self.systemPTTChannelManager = resolvedServices.systemPTTChannelManager
         #else
         self.pushWakeupService = resolvedServices.pushWakeupService
