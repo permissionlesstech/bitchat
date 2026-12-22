@@ -157,7 +157,7 @@ final class CourierStore: @unchecked Sendable {
         now: @escaping () -> Date = Date.init,
         readData: @escaping (URL) throws -> Data = { try Data(contentsOf: $0) },
         notificationCenter: NotificationCenter = .default,
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = TestEnvironment.appUserDefaults
     ) {
         self.now = now
         self.readData = readData

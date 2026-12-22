@@ -542,7 +542,7 @@ struct CourierStoreTests {
             let dir = FileManager.default.temporaryDirectory
                 .appendingPathComponent("courier-stealth-std-\(UUID().uuidString)", isDirectory: true)
             let fileURL = dir.appendingPathComponent("envelopes.json")
-            let defaults = UserDefaults.standard
+            let defaults = TestEnvironment.appUserDefaults
             let previousMode = defaults.object(forKey: PrivacyModeSettings.modeKey)
             let previousPersist = defaults.object(forKey: PrivacyModeSettings.persistHistoryKey)
             defer {
