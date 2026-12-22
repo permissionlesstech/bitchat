@@ -104,7 +104,7 @@ struct PrivateMessageListView: View {
         MessageListContentView(
             privatePeer: privatePeer,
             messages: privateInboxModel.messages(for: privatePeer),
-            timelineRevision: privateInboxModel.selectedTimelineRevision,
+            timelineRevision: privateInboxModel.timelineRevision(for: privatePeer),
             contextKey: Self.contextKey(for: privatePeer),
             selectedPublicChannel: nil,
             topContentInset: 0,
@@ -147,15 +147,14 @@ private struct MessageListContentView: View {
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.composerDraftModel) private var composerDraftModel
     @Environment(\.isSplitLayout) private var isSplitLayout
+    @Environment(\.reportChildModalPresentation) private var reportChildModalPresentation
     @Environment(\.scenePhase) private var scenePhase
 
     let privatePeer: PeerID?
     let messages: [BitchatMessage]
-    /// Monotonic revision token from the owning timeline model. `BitchatMessage`
-    /// is a reference type whose `deliveryStatus` is mutated in place by
-    /// `ConversationStore`, so status-only changes (sending → sent → delivered
-    /// → read) leave `messages` element-by-element pointer-equal; carrying the
-    /// revision here prevents SwiftUI from skipping `body` until the next append.
+    /// Monotonic revision token from the owning `@Observable` timeline model so
+    /// SwiftUI invalidates `body` whenever `ConversationStore` updates the
+    /// timeline (appends, edits, or delivery status transitions).
     let timelineRevision: UInt64
     let contextKey: String
     let selectedPublicChannel: ChannelID?
@@ -178,6 +177,7 @@ private struct MessageListContentView: View {
     var isTextFieldFocused: FocusState<Bool>.Binding
 
     @State private var selectedProfileTarget: MessageSenderProfileTarget?
+    @State private var senderProfileModalID = UUID()
     @State private var pendingOpenConversationPeerID: PeerID?
     @State private var pendingMentionSender: String?
     @State private var showClearConfirmation = false
@@ -223,9 +223,7 @@ private struct MessageListContentView: View {
     /// the foreground reconciles any `scrollTo` UIKit skipped while backgrounded.
     @State private var didReceiveTimelineChangeWhileInactive = false
     @State private var lastViewportSize: CGSize = .zero
-    #if os(iOS)
     @State private var viewportMonitor = ScrollViewportMonitor()
-    #endif
     /// Visible height of the scroll viewport, read non-structurally only while
     /// the empty mesh state needs it to center its radar. No GeometryReader
     /// wraps the ScrollView, so the Liquid Glass chrome insets reach it once,
@@ -360,6 +358,9 @@ private struct MessageListContentView: View {
             .sheet(item: $selectedProfileTarget, onDismiss: handleProfileSheetDismiss) { target in
                 senderProfileSheet(for: target)
             }
+            .onChange(of: selectedProfileTarget != nil) { _, presented in
+                reportChildModalPresentation(id: senderProfileModalID, isPresented: presented)
+            }
             .onDisappear {
                 handleListDisappear()
             }
@@ -368,6 +369,14 @@ private struct MessageListContentView: View {
         // scroll offset from a populated room never carries over into a
         // shorter or empty timeline on iOS.
         .id(contextKey)
+        .onChange(of: appEnvironmentModels?.appChromeModel.panicResetToken) { _, _ in
+            if selectedProfileTarget != nil {
+                selectedProfileTarget = nil
+            }
+            pendingOpenConversationPeerID = nil
+            pendingMentionSender = nil
+            showClearConfirmation = false
+        }
         .environment(\.openURL, OpenURLAction { url in
             guard MessageListExternalURLPolicy.isAllowed(url) else {
                 return .discarded
@@ -459,18 +468,25 @@ private struct MessageListContentView: View {
                                     }
                                     MessageRowView(
                                         message: message,
-                                        deliveryStatus: message.deliveryStatus,
                                         privatePeer: privatePeer,
                                         reactions: reactionSummary.reactionsByMessageID[message.id] ?? [],
                                         isHighlighted: activeHighlightID == message.id,
                                         groupPosition: item.groupPosition,
+                                        actionsTargetThisList: actionsTargetThisList,
+                                        isSplitLayout: isSplitLayout,
+                                        conversationTarget: listConversationTarget,
                                         showSidebar: $showSidebar,
-                                        onInsertMention: insertMention,
+                                        onInsertMention: { sender in
+                                            guard actionsTargetThisList else { return }
+                                            insertMention(sender)
+                                        },
                                         onReply: { target in
+                                            guard actionsTargetThisList else { return }
                                             composerDraftModel?.setReplyTarget(target)
                                             isTextFieldFocused.wrappedValue = true
                                         },
                                         onReact: { emoji in
+                                            guard actionsTargetThisList else { return }
                                             let payload = MessageInteractionCodec.encodeReaction(
                                                 emoji: emoji,
                                                 toMessageID: MessageInteractionCodec.reactionTargetID(for: message)
@@ -567,11 +583,13 @@ private struct MessageListContentView: View {
                 }
             }
             #if os(iOS)
-            .background(ScrollViewOffsetClamper(monitor: viewportMonitor))
+            .background(ScrollViewOffsetClamper())
             #endif
         }
+        .modifier(ScrollViewportMonitorModifier(monitor: viewportMonitor))
         .modifier(ChatDefaultScrollAnchorModifier())
         .scrollDismissesKeyboard(.interactively)
+        .accessibilityIdentifier("bitchat.messages.list")
         .modifier(ScrollChromeInsetsModifier(top: topContentInset, bottom: bottomContentInset))
         .background {
             if isEmptyPublic {
@@ -650,24 +668,22 @@ private struct MessageListContentView: View {
     }
 
     private func handleListAppear(proxy: ScrollViewProxy) {
-        #if os(iOS)
         viewportMonitor.onUserInteraction = {
             handleUserInterruptedLanding()
         }
-        #endif
         land(on: proxy, privatePeer: privatePeer)
     }
 
     private func handleListDisappear() {
+        reportChildModalPresentation(id: senderProfileModalID, isPresented: false)
         cancelLanding()
         cancelFollowScroll()
         quoteHighlightTask?.cancel()
         quoteHighlightTask = nil
         readReceiptRetryTask?.cancel()
         readReceiptRetryTask = nil
-        #if os(iOS)
         viewportMonitor.onUserInteraction = nil
-        #endif
+        viewportMonitor.reset()
     }
 
     private func handleScenePhaseChange(_ newPhase: ScenePhase, proxy: ScrollViewProxy) {
@@ -849,6 +865,7 @@ private extension MessageListContentView {
         .padding(.trailing, 12)
         .padding(.bottom, 10)
         .accessibilityLabel(jumpToLatestAccessibilityLabel)
+        .accessibilityIdentifier("bitchat.messages.scroll_to_bottom")
     }
 
     var jumpToLatestAccessibilityLabel: String {
@@ -1061,15 +1078,7 @@ private extension MessageListContentView {
             bottomSettledContextKey = currentContextKey
         }
         if wasLandingInFlight {
-            #if os(iOS)
-            if let atBottom = viewportMonitor.isAtBottom {
-                isAtBottom = atBottom
-            } else {
-                isAtBottom = isBottomSentinelVisible
-            }
-            #else
-            isAtBottom = isBottomSentinelVisible
-            #endif
+            isAtBottom = viewportMonitor.isAtBottom ?? isBottomSentinelVisible
         }
     }
 
@@ -1078,16 +1087,11 @@ private extension MessageListContentView {
         on proxy: ScrollViewProxy,
         privatePeer: PeerID?
     ) {
-        #if os(iOS)
-        let viewportAtBottom = viewportMonitor.isAtBottom
-        #else
-        let viewportAtBottom: Bool? = nil
-        #endif
         guard MessageListScrollPolicy.shouldScrollToBottomForComposer(
             trigger: trigger,
             actionsTargetThisList: actionsTargetThisList,
             isAtBottom: isAtBottom,
-            isViewportAtBottom: viewportAtBottom,
+            isViewportAtBottom: viewportMonitor.isAtBottom,
             isLandingInFlight: isLandingInFlight,
             userScrolledUpSinceComposerFocus: userScrolledUpSinceComposerFocus
         ) else {
@@ -1160,11 +1164,7 @@ private extension MessageListContentView {
         )
         guard newestRowID(for: privatePeer) != nil else { return }
 
-        #if os(iOS)
         let canScrollImmediately = !onlyWhenScrollable || viewportMonitor.hasScrollableOverflow != false
-        #else
-        let canScrollImmediately = true
-        #endif
         if canScrollImmediately {
             performLandingScroll(target: .bottom, contextKey: expectedContextKey, privatePeer: privatePeer, proxy: proxy)
         }
@@ -1183,20 +1183,15 @@ private extension MessageListContentView {
                     isLandingInFlight = false
                     return
                 }
-                #if os(iOS)
                 if onlyWhenScrollable && viewportMonitor.hasScrollableOverflow == false {
                     continue
                 }
-                let viewportAtBottom = viewportMonitor.isAtBottom
-                #else
-                let viewportAtBottom: Bool? = nil
-                #endif
                 let newest = newestRowID(for: privatePeer)
                 if MessageListScrollPolicy.needsBottomLanding(
                     newestRowID: newest,
                     bottomRowID: bottomRowID,
                     isBottomSentinelVisible: isBottomSentinelVisible,
-                    isViewportAtBottom: viewportAtBottom
+                    isViewportAtBottom: viewportMonitor.isAtBottom
                 ) {
                     performLandingScroll(target: .bottom, contextKey: expectedContextKey, privatePeer: privatePeer, proxy: scrollProxy)
                 }
@@ -1208,15 +1203,7 @@ private extension MessageListContentView {
             }
             isLandingInFlight = false
             bottomSettledContextKey = expectedContextKey
-            #if os(iOS)
-            if let atBottom = viewportMonitor.isAtBottom {
-                isAtBottom = atBottom
-            } else {
-                isAtBottom = isBottomSentinelVisible
-            }
-            #else
-            isAtBottom = isBottomSentinelVisible
-            #endif
+            isAtBottom = viewportMonitor.isAtBottom ?? isBottomSentinelVisible
             if isAtBottom, let newest = newestRowID(for: privatePeer) {
                 bottomRowID = newest
             }
@@ -1314,16 +1301,11 @@ private extension MessageListContentView {
                 switch liveTarget {
                 case .bottom:
                     let newest = newestRowID(for: privatePeer)
-                    #if os(iOS)
-                    let viewportAtBottom = viewportMonitor.isAtBottom
-                    #else
-                    let viewportAtBottom: Bool? = nil
-                    #endif
                     if MessageListScrollPolicy.needsBottomLanding(
                         newestRowID: newest,
                         bottomRowID: bottomRowID,
                         isBottomSentinelVisible: isBottomSentinelVisible,
-                        isViewportAtBottom: viewportAtBottom
+                        isViewportAtBottom: viewportMonitor.isAtBottom
                     ) {
                         performLandingScroll(target: .bottom, contextKey: expectedContextKey, privatePeer: privatePeer, proxy: scrollProxy)
                     }
@@ -1344,15 +1326,7 @@ private extension MessageListContentView {
             isLandingInFlight = false
             bottomSettledContextKey = expectedContextKey
 
-            #if os(iOS)
-            if let atBottom = viewportMonitor.isAtBottom {
-                isAtBottom = atBottom
-            } else {
-                isAtBottom = isBottomSentinelVisible
-            }
-            #else
-            isAtBottom = isBottomSentinelVisible
-            #endif
+            isAtBottom = viewportMonitor.isAtBottom ?? isBottomSentinelVisible
             if isAtBottom, let newest = newestRowID(for: privatePeer) {
                 bottomRowID = newest
             }
