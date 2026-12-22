@@ -38,7 +38,7 @@ struct GroupChatList: View {
                     count: filteredGroups.count
                 )
 
-                ThemedCard(padding: 0, spacing: 0) {
+                ThemedLazyCard {
                     ForEach(filteredGroups) { group in
                         Button {
                             onTapGroup(group.peerID)
@@ -60,7 +60,7 @@ struct GroupChatList: View {
 
                                         if group.isCreator {
                                             Image(systemName: "crown.fill")
-                                                .font(.system(size: 11))
+                                                .font(.bitchatSystem(size: 11))
                                                 .foregroundColor(.yellow)
                                                 .help(Strings.creator)
                                         }
@@ -82,7 +82,7 @@ struct GroupChatList: View {
                                 }
 
                                 Image(systemName: "chevron.right")
-                                    .font(.system(size: ChromeMetrics.rowChevronSize, weight: .semibold))
+                                    .font(.bitchatSystem(size: ChromeMetrics.rowChevronSize, weight: .semibold))
                                     .flipsForRightToLeftLayoutDirection(true)
                                     .foregroundColor(palette.secondary.opacity(0.6))
                             }

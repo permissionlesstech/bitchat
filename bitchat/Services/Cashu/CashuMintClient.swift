@@ -15,10 +15,17 @@
 //
 
 import BitLogger
+import BitSecp256k1
+import CryptoKit
 import Foundation
 import Tor
 
 struct CashuKeysetInfo: Codable, Equatable, Sendable {
+    /// Upper bound on NUT-02 `input_fee_ppk` (parts per thousand per input proof:
+    /// 1_000_000 ppk = 1_000 base units per proof). Rejects malicious mints that
+    /// advertise absurd fee rates (e.g. `Int.max`) to trigger overflow traps.
+    static let maxInputFeePPK = 1_000_000
+
     let id: String
     let unit: String
     let active: Bool
@@ -34,7 +41,7 @@ struct CashuKeysetInfo: Codable, Equatable, Sendable {
         self.id = id
         self.unit = unit
         self.active = active
-        self.inputFeePPK = max(0, inputFeePPK)
+        self.inputFeePPK = min(Self.maxInputFeePPK, max(0, inputFeePPK))
     }
 
     init(from decoder: Decoder) throws {
@@ -43,6 +50,13 @@ struct CashuKeysetInfo: Codable, Equatable, Sendable {
         unit = try c.decode(String.self, forKey: .unit)
         active = try c.decode(Bool.self, forKey: .active)
         let rawFee = try c.decodeIfPresent(Int.self, forKey: .inputFeePPK) ?? 0
+        guard rawFee <= Self.maxInputFeePPK else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .inputFeePPK,
+                in: c,
+                debugDescription: "input_fee_ppk exceeds maximum allowed bound (\(Self.maxInputFeePPK))"
+            )
+        }
         inputFeePPK = max(0, rawFee)
     }
 }
@@ -107,11 +121,11 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
                 await TorManager.shared.awaitReady()
             },
             performRequest: { request in
-                let session = TorURLSession.shared.session(for: .cashu)
                 do {
                     return try await BoundedHTTPDataReader.fetchResponse(
                         request: request,
-                        using: session,
+                        using: TorURLSession.shared,
+                        context: .cashu,
                         maximumBytes: CashuMintClient.maxResponseBytes
                     )
                 } catch let error as URLError where error.code == .dataLengthExceedsMaximum {
@@ -222,6 +236,63 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
         return decoded.keysets
     }
 
+    /// Computes the Cashu NUT-02 v1 keyset ID (`"00"` + first 7 bytes of SHA-256 over
+    /// the concatenation of 33-byte compressed public keys sorted ascending by numeric amount).
+    nonisolated static func deriveNUT02V1KeysetID(from keys: [Int: String]) -> String? {
+        guard !keys.isEmpty else { return nil }
+        let sorted = keys.sorted { $0.key < $1.key }
+        var preimage = Data()
+        preimage.reserveCapacity(sorted.count * 33)
+        for (amount, pubHex) in sorted {
+            guard amount > 0,
+                  let pubData = Data(hexString: pubHex),
+                  pubData.count == 33,
+                  BitSecp256k1.isValidCompressedPublicKey(pubData) else {
+                return nil
+            }
+            preimage.append(pubData)
+        }
+        let digest = Data(SHA256.hash(data: preimage))
+        var idBytes = Data([0x00])
+        idBytes.append(contentsOf: digest.prefix(7))
+        return idBytes.hexEncodedString()
+    }
+
+    /// Computes the Cashu NUT-02 v2 keyset ID (`"01"` + 32-byte SHA-256 over
+    /// `"amount:pubkey_hex,..."` + `"|unit:<unit>"` [+ `"|input_fee_ppk:<fee>"`] [+ `"|final_expiry:<exp>"`]).
+    nonisolated static func deriveNUT02V2KeysetID(
+        from keys: [Int: String],
+        unit: String,
+        inputFeePPK: Int?,
+        finalExpiry: Int?
+    ) -> String? {
+        guard !keys.isEmpty, !unit.isEmpty else { return nil }
+        let sorted = keys.sorted { $0.key < $1.key }
+        var pairs: [String] = []
+        pairs.reserveCapacity(sorted.count)
+        for (amount, pubHex) in sorted {
+            guard amount > 0,
+                  let pubData = Data(hexString: pubHex),
+                  pubData.count == 33,
+                  BitSecp256k1.isValidCompressedPublicKey(pubData) else {
+                return nil
+            }
+            pairs.append("\(amount):\(pubHex.lowercased())")
+        }
+        var preimage = pairs.joined(separator: ",")
+        preimage += "|unit:\(unit.lowercased())"
+        if let inputFeePPK, inputFeePPK > 0 {
+            preimage += "|input_fee_ppk:\(inputFeePPK)"
+        }
+        if let finalExpiry {
+            preimage += "|final_expiry:\(finalExpiry)"
+        }
+        let digest = Data(SHA256.hash(data: Data(preimage.utf8)))
+        var idBytes = Data([0x01])
+        idBytes.append(digest)
+        return idBytes.hexEncodedString()
+    }
+
     func fetchKeys(mintURL: String, keysetID: String) async throws -> [Int: String] {
         let trimmedID = keysetID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedID.isEmpty,
@@ -233,7 +304,16 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
         let data = try await send(mintURL: mintURL, path: "/v1/keys/\(normalizedID)", method: "GET", body: nil)
         struct KeysetEntry: Decodable {
             let id: String
+            let unit: String?
+            let inputFeePPK: Int?
+            let finalExpiry: Int?
             let keys: [String: String]
+
+            enum CodingKeys: String, CodingKey {
+                case id, unit, keys
+                case inputFeePPK = "input_fee_ppk"
+                case finalExpiry = "final_expiry"
+            }
         }
         struct Response: Decodable {
             let keysets: [KeysetEntry]
@@ -244,11 +324,40 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
         }
         var result: [Int: String] = [:]
         for (amountStr, pubHex) in entry.keys {
-            if let amount = Int(amountStr), amount > 0, Data(hexString: pubHex)?.count == 33 {
+            if let amount = Int(amountStr),
+               amount > 0,
+               let pubData = Data(hexString: pubHex),
+               pubData.count == 33,
+               BitSecp256k1.isValidCompressedPublicKey(pubData) {
                 result[amount] = pubHex.lowercased()
             }
         }
         guard !result.isEmpty else {
+            throw CashuMintError.invalidResponse
+        }
+        // NUT-02 keyset ID commitment verification: bind returned denomination pubkeys
+        // cryptographically to `keysetID` so a malicious mint cannot serve unique
+        // user-tagging pubkeys under a shared keyset ID.
+        if normalizedID.hasPrefix("00") {
+            guard normalizedID.count == 16,
+                  Self.deriveNUT02V1KeysetID(from: result) == normalizedID else {
+                throw CashuMintError.invalidResponse
+            }
+        } else if normalizedID.hasPrefix("01") {
+            if let fee = entry.inputFeePPK, fee > CashuKeysetInfo.maxInputFeePPK {
+                throw CashuMintError.invalidResponse
+            }
+            guard normalizedID.count == 66,
+                  let unit = entry.unit,
+                  Self.deriveNUT02V2KeysetID(
+                      from: result,
+                      unit: unit,
+                      inputFeePPK: entry.inputFeePPK,
+                      finalExpiry: entry.finalExpiry
+                  ) == normalizedID else {
+                throw CashuMintError.invalidResponse
+            }
+        } else {
             throw CashuMintError.invalidResponse
         }
         return result
@@ -301,8 +410,8 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
         lhs == rhs ? lhs : .pending
     }
 
-    /// Normalizes `(Y, state)` entries by trimming whitespace, lowercasing `Y`, skipping
-    /// empty keys, and folding duplicate keys with `mergeCheckState`.
+    /// Normalizes `(Y, state)` entries by lowercasing `Y`, skipping empty keys, and
+    /// folding duplicate keys with `mergeCheckState`.
     static func normalizeCheckStates<S: Sequence>(
         _ entries: S
     ) -> [String: CashuProofState] where S.Element == (String, CashuProofState) {
@@ -317,20 +426,20 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
         _ entries: S
     ) -> (states: [String: CashuProofState], conflictCount: Int) where S.Element == (String, CashuProofState) {
         var result: [String: CashuProofState] = [:]
-        var conflictCount = 0
+        var conflictedKeys = Set<String>()
         for (rawY, state) in entries {
-            let key = rawY.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let key = rawY.lowercased()
             guard !key.isEmpty else { continue }
             if let existing = result[key] {
                 if existing != state {
-                    conflictCount += 1
+                    conflictedKeys.insert(key)
                 }
                 result[key] = mergeCheckState(existing, state)
             } else {
                 result[key] = state
             }
         }
-        return (result, conflictCount)
+        return (result, conflictedKeys.count)
     }
 
     func checkStates(mintURL: String, ys: [String]) async throws -> [String: CashuProofState] {
@@ -349,10 +458,16 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
         guard let decoded = try? JSONDecoder().decode(CheckResponse.self, from: data) else {
             throw CashuMintError.invalidResponse
         }
-        let normalized = Self.normalizeCheckStatesWithConflicts(decoded.states.map { ($0.Y, $0.state) })
-        if normalized.conflictCount > 0 {
+        // A row counts only when its `Y` is one of the requested proofs (hex case aside).
+        // Rows for other proofs, and rows whose `Y` is padded or empty, are ignored, so a
+        // malformed row can neither set a proof's state nor create a conflict for it.
+        let requested = Set(ys.map { $0.lowercased() })
+        let answered = decoded.states.filter { requested.contains($0.Y.lowercased()) }
+        let ignoredCount = decoded.states.count - answered.count
+        let normalized = Self.normalizeCheckStatesWithConflicts(answered.map { ($0.Y, $0.state) })
+        if normalized.conflictCount > 0 || ignoredCount > 0 {
             SecureLogger.warning(
-                "CashuMintClient: conflicting duplicate /v1/checkstate rows collapsed to pending (\(normalized.conflictCount))",
+                "CashuMintClient: /v1/checkstate had \(normalized.conflictCount) proof(s) with conflicting rows (collapsed to pending) and \(ignoredCount) row(s) for proofs not requested (ignored)",
                 category: .session
             )
         }
