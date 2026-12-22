@@ -1486,6 +1486,7 @@ struct PushWakeupServiceTests {
         #expect(Set(payload.mutedPubkeys).contains(aliceIdentity.publicKeyHex.lowercased()))
         #expect(Set(payload.mutedPubkeys).contains(charlieIdentity.publicKeyHex.lowercased()))
         #expect(Set(payload.mutedPubkeys).contains(daveIdentity.publicKeyHex.lowercased()))
+        #expect(Set(payload.favoritePubkeys) == [aliceIdentity.publicKeyHex.lowercased(), bobIdentity.publicKeyHex.lowercased()])
 
         // Stealth mode suppresses extension sync completely.
         let countBeforeStealth = syncedPayloads.value.count

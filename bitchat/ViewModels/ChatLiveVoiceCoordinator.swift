@@ -142,10 +142,12 @@ extension ChatViewModel: ChatLiveVoiceContext {
             let groupName = groupStore.group(for: groupPeerID)?.name ?? groupPeerID.id
             notifyGroupMessage(
                 from: message.sender,
+                senderPeerID: message.senderPeerID,
                 groupName: groupName,
                 message: message.content,
                 groupPeerID: groupPeerID,
-                isCatchUp: false
+                isCatchUp: false,
+                isCrewEmergency: false
             )
         }
     }

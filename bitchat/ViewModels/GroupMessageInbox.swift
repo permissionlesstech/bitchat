@@ -219,14 +219,25 @@ final class GroupMessageInbox {
                 let isCatchUp = age > TransportConfig.notificationCatchUpThresholdSeconds
                 context.notifyGroupMessage(
                     from: senderName,
+                    senderPeerID: senderPeerID,
                     groupName: group.name,
                     message: plaintext.content,
                     groupPeerID: groupPeerID,
-                    isCatchUp: isCatchUp
+                    isCatchUp: isCatchUp,
+                    isCrewEmergency: isEmergency(plaintext.crewCheckIn, in: group)
                 )
             }
         }
         return true
+    }
+
+    /// An SOS or "need help" check-in from a crew that the user chose to be in.
+    /// Anyone can add the user to a group, so being a member is not enough: the
+    /// user must have created the group or share their location with it.
+    private func isEmergency(_ checkIn: CrewCheckInPayload?, in group: BitchatGroup) -> Bool {
+        guard let status = checkIn?.status, status == .sos || status == .needHelp else { return false }
+        return group.creatorFingerprint == context?.myNoiseFingerprint()
+            || crewRadarStore.isSharingLocation(for: group.groupID)
     }
 
     // MARK: - Membership and key recovery

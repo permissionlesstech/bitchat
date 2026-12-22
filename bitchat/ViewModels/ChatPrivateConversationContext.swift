@@ -570,6 +570,22 @@ extension ChatViewModel: ChatPrivateConversationContext {
         )
     }
 
+    /// Whether we starred the person behind a direct thread, whichever ID the
+    /// thread uses: a full Noise key, a short mesh ID or a Nostr account.
+    func isStarredContact(_ peerID: PeerID) -> Bool {
+        if let noiseKey = peerID.noiseKey {
+            return FavoritesPersistenceService.shared.isFavorite(noiseKey)
+        }
+        if peerID.isGeoDM {
+            // A location DM is a pseudonym: never tie it to a contact.
+            guard geohashForGeoDM(peerID) == nil,
+                  let pubkey = nostrKeyMapping[peerID],
+                  let noiseKey = favoriteNoiseKey(forNostrPubkey: pubkey) else { return false }
+            return FavoritesPersistenceService.shared.isFavorite(noiseKey)
+        }
+        return FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: peerID.toShort())?.isFavorite == true
+    }
+
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool) {
         guard !isConversationMuted(for: peerID, in: userDefaults) else { return }
         let threadKey = canonicalMuteKey(for: peerID)
@@ -579,6 +595,7 @@ extension ChatViewModel: ChatPrivateConversationContext {
             peerID: peerID,
             threadKey: threadKey,
             isCatchUp: isCatchUp,
+            breaksThroughFocus: isStarredContact(peerID),
             forceRedact: !allowsEncryptedMediaDiskCache(for: peerID)
         )
     }

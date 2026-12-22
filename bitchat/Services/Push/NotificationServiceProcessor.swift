@@ -54,23 +54,27 @@ enum NotificationServiceProcessor {
         var blockedPubkeys: [String]
         var mutedPubkeys: [String]
         var ephemeralPubkeys: [String]
+        /// Senders the user starred: only their pushes may break through Focus.
+        var favoritePubkeys: [String]
 
         init(
             peerNames: [String: String] = [:],
             peerIDs: [String: String] = [:],
             blockedPubkeys: [String] = [],
             mutedPubkeys: [String] = [],
-            ephemeralPubkeys: [String] = []
+            ephemeralPubkeys: [String] = [],
+            favoritePubkeys: [String] = []
         ) {
             self.peerNames = peerNames
             self.peerIDs = peerIDs
             self.blockedPubkeys = blockedPubkeys
             self.mutedPubkeys = mutedPubkeys
             self.ephemeralPubkeys = ephemeralPubkeys
+            self.favoritePubkeys = favoritePubkeys
         }
 
         enum CodingKeys: String, CodingKey {
-            case peerNames, peerIDs, blockedPubkeys, mutedPubkeys, ephemeralPubkeys
+            case peerNames, peerIDs, blockedPubkeys, mutedPubkeys, ephemeralPubkeys, favoritePubkeys
         }
 
         init(from decoder: Decoder) throws {
@@ -80,6 +84,7 @@ enum NotificationServiceProcessor {
             blockedPubkeys = try c.decodeIfPresent([String].self, forKey: .blockedPubkeys) ?? []
             mutedPubkeys = try c.decodeIfPresent([String].self, forKey: .mutedPubkeys) ?? []
             ephemeralPubkeys = try c.decodeIfPresent([String].self, forKey: .ephemeralPubkeys) ?? []
+            favoritePubkeys = try c.decodeIfPresent([String].self, forKey: .favoritePubkeys) ?? []
         }
     }
 
@@ -90,6 +95,9 @@ enum NotificationServiceProcessor {
     static let maxCiphertextBytes = 87_472
     static let maxPlaintextBytes = 16 * 1024
     static let maxRumorLookbackSeconds = 86_400
+    /// A push for an older message is a catch-up after the phone was offline, so
+    /// it does not break through Focus.
+    private static let maxTimeSensitiveMessageAgeSeconds: TimeInterval = 300
     static let maxRumorClockSkewSeconds = 900
     static let maxEventTags = 64
     static let maxEventTagValues = 16
@@ -1069,6 +1077,15 @@ enum NotificationServiceProcessor {
             handoffIDToAttach = nil
         }
 
+        // The gateway marks every push time-sensitive because it cannot tell who
+        // sent it. Keep that only for a recent message from a starred sender, so a
+        // stranger's message does not break through Focus.
+        let isFromFavorite = commitMetadata.favoritePubkeys.contains { $0.lowercased() == senderHex }
+        let oldestSentAt = now.timeIntervalSince1970 - maxTimeSensitiveMessageAgeSeconds
+        if !isFromFavorite || TimeInterval(decrypted.createdAt ?? 0) < oldestSentAt {
+            mutable.interruptionLevel = .active
+        }
+
         var updatedInfo = sanitizedInfo
         if let handoffIDToAttach {
             updatedInfo["bitchat_handoff_id"] = handoffIDToAttach
@@ -1596,7 +1613,8 @@ enum NotificationServiceProcessor {
         let estimated = 32
             + metadata.peerNames.count * 84
             + metadata.peerIDs.count * 136
-            + (metadata.blockedPubkeys.count + metadata.mutedPubkeys.count + metadata.ephemeralPubkeys.count) * 68
+            + (metadata.blockedPubkeys.count + metadata.mutedPubkeys.count
+                + metadata.ephemeralPubkeys.count + metadata.favoritePubkeys.count) * 68
         out.reserveCapacity(estimated)
         out.append(contentsOf: binaryMetadataMagic)
 
@@ -1628,6 +1646,7 @@ enum NotificationServiceProcessor {
         appendList(metadata.blockedPubkeys)
         appendList(metadata.mutedPubkeys)
         appendList(metadata.ephemeralPubkeys)
+        appendList(metadata.favoritePubkeys)
         return out
     }
 
@@ -1685,6 +1704,8 @@ enum NotificationServiceProcessor {
                   let blockedPubkeys = readList(),
                   let mutedPubkeys = readList(),
                   let ephemeralPubkeys = readList(),
+                  // Absent in a blob that an earlier app version sealed.
+                  let favoritePubkeys = offset == total ? [] : readList(),
                   offset == total else {
                 return nil
             }
@@ -1693,7 +1714,8 @@ enum NotificationServiceProcessor {
                 peerIDs: peerIDs,
                 blockedPubkeys: blockedPubkeys,
                 mutedPubkeys: mutedPubkeys,
-                ephemeralPubkeys: ephemeralPubkeys
+                ephemeralPubkeys: ephemeralPubkeys,
+                favoritePubkeys: favoritePubkeys
             )
         }
     }

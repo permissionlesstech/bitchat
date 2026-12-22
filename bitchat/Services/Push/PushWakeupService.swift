@@ -55,6 +55,7 @@ final class PushWakeupService {
         let blockedPubkeys: [String]
         let mutedPubkeys: [String]
         let ephemeralPubkeys: [String]
+        let favoritePubkeys: [String]
 
         init(
             nostrPrivateKey: Data,
@@ -64,7 +65,8 @@ final class PushWakeupService {
             peerIDs: [String: String],
             blockedPubkeys: [String],
             mutedPubkeys: [String],
-            ephemeralPubkeys: [String] = []
+            ephemeralPubkeys: [String] = [],
+            favoritePubkeys: [String] = []
         ) {
             self.nostrPrivateKey = nostrPrivateKey
             self.hideMessagePreviews = hideMessagePreviews
@@ -74,6 +76,7 @@ final class PushWakeupService {
             self.blockedPubkeys = blockedPubkeys
             self.mutedPubkeys = mutedPubkeys
             self.ephemeralPubkeys = ephemeralPubkeys
+            self.favoritePubkeys = favoritePubkeys
         }
     }
 
@@ -121,7 +124,8 @@ final class PushWakeupService {
                     peerIDs: payload.peerIDs,
                     blockedPubkeys: payload.blockedPubkeys,
                     mutedPubkeys: payload.mutedPubkeys,
-                    ephemeralPubkeys: payload.ephemeralPubkeys
+                    ephemeralPubkeys: payload.ephemeralPubkeys,
+                    favoritePubkeys: payload.favoritePubkeys
                 )
             },
             now: @escaping @Sendable () -> Date
@@ -694,6 +698,7 @@ final class PushWakeupService {
         let mutedKeys = InboxMutedChats.mutedKeys(in: defaults)
         var mutedPubkeys = Set<String>()
         var ephemeralPubkeys = Set<String>()
+        var favoritePubkeys = Set<String>()
 
         for fav in dependencies.favorites().values {
             guard let rawNostr = fav.peerNostrPublicKey, !rawNostr.isEmpty else { continue }
@@ -715,6 +720,9 @@ final class PushWakeupService {
                     names[hex] = fav.peerNickname
                 }
                 peerIDs[hex] = fullID
+                if fav.isFavorite {
+                    favoritePubkeys.insert(hex)
+                }
                 if isFingerprintBlockedProvider?(fp) == true {
                     blockedPubkeys.insert(hex)
                 }
@@ -801,7 +809,8 @@ final class PushWakeupService {
                 peerIDs: peerIDs,
                 blockedPubkeys: Array(blockedPubkeys),
                 mutedPubkeys: Array(mutedPubkeys),
-                ephemeralPubkeys: Array(ephemeralPubkeys)
+                ephemeralPubkeys: Array(ephemeralPubkeys),
+                favoritePubkeys: Array(favoritePubkeys)
             )
         )
     }

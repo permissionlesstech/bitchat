@@ -149,6 +149,19 @@ private final class MockChatGroupContext: ChatGroupContext {
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID) {
         notifiedMessages.append((senderName, message, peerID))
     }
+    private(set) var groupAlertEmergencies: [Bool] = []
+    func notifyGroupMessage(
+        from senderName: String,
+        senderPeerID _: PeerID?,
+        groupName _: String,
+        message: String,
+        groupPeerID: PeerID,
+        isCatchUp _: Bool,
+        isCrewEmergency: Bool
+    ) {
+        notifiedMessages.append((senderName, message, groupPeerID))
+        groupAlertEmergencies.append(isCrewEmergency)
+    }
 
     func clearRecordedEffects() {
         unreadMarkedPeers.removeAll()
@@ -518,6 +531,47 @@ struct ChatGroupCoordinatorContextTests {
 
         #expect(context.unreadMarkedPeers.isEmpty)
         #expect(context.notifiedMessages.isEmpty)
+    }
+
+    /// Anyone can add us to a group. Their SOS counts as an emergency only once we
+    /// share our location with that crew, and an ordinary check-in never does.
+    @Test
+    func crewSOSIsAnEmergencyOnlyForACrewWeTakePartIn() throws {
+        let radar = CrewRadarStore()
+        let context = MockChatGroupContext(identity: me)
+        let coordinator = ChatGroupCoordinator(context: context, crewRadarStore: radar)
+        context.fingerprintsByPeerID[creator.peerID] = creator.fingerprint
+        coordinator.handleGroupInvitePayload(
+            from: creator.peerID,
+            payload: try creatorState(epoch: joinedEpoch, members: [creator.member, member.member, me.member], key: groupKey)
+        )
+        context.selectedPrivateChatPeer = nil
+        context.clearRecordedEffects()
+
+        var count = 0
+        func receive(_ status: CrewCheckInStatus) throws {
+            count += 1
+            let payload = try GroupCrypto.sealMessage(
+                content: "check-in \(count)",
+                messageID: "grp-sos-\(count)",
+                senderNickname: member.nickname,
+                senderSigningKey: member.member.signingKey,
+                crewCheckIn: CrewCheckInPayload(status: status, batteryPercent: 50),
+                timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+                groupID: groupID,
+                epoch: joinedEpoch,
+                key: groupKey,
+                sign: member.sign
+            )
+            coordinator.handleGroupMessagePayload(payload, timestamp: Date())
+        }
+
+        try receive(.sos)
+        radar.setLocationSharing(true, for: groupID)
+        try receive(.sos)
+        try receive(.needHelp)
+        try receive(.safe)
+        #expect(context.groupAlertEmergencies == [false, true, true, false])
     }
 
     @Test

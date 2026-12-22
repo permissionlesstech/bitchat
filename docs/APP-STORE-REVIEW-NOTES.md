@@ -34,7 +34,7 @@ bitchat is a decentralized peer-to-peer mesh and Nostr client with no central co
 ## 4. Entitlements & Special Capabilities
 
 - **`com.apple.developer.usernotifications.filtering` (Notification Service Extension):** Used strictly to suppress notifications locally on-device after decrypting an incoming `kind 1059` Nostr gift wrap when the sender is blocked, the conversation is muted, or the event was already delivered—preventing unwanted or blank alerts without exposing sender metadata to the push gateway.
-- **`com.apple.developer.push-to-talk` & `com.apple.developer.usernotifications.time-sensitive`:** Used for opt-in Push-to-Talk channels and user-initiated Offline Crew Mode SOS / urgent check-in alerts.
+- **`com.apple.developer.push-to-talk` & `com.apple.developer.usernotifications.time-sensitive`:** Used for opt-in Push-to-Talk channels, live direct and group messages from people the user marked as favorites, and user-initiated Offline Crew Mode SOS / urgent check-in alerts. Never used in Stealth Mode, for mentions, for group invites, or for senders who are not favorites.
 - **macOS `com.apple.security.network.server`:** Used solely for:
   1. The bundled in-process Tor/Arti local loopback SOCKS5 proxy (`127.0.0.1` only), and
   2. Direct peer-to-peer local Wi-Fi bulk file transfers (`_bitchat-bulk._tcp` over AWDL/Bonjour) between Noise-authenticated nearby peers.

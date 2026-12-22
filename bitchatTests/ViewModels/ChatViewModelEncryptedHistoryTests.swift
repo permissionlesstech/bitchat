@@ -1468,6 +1468,69 @@ struct ChatViewModelEncryptedHistoryTests {
         }
     }
 
+    @Test("Only messages from people we starred, and crew emergencies, break through Focus")
+    func onlyFavoritesAndCrewEmergenciesBreakThroughFocus() async throws {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            var levels: [UNNotificationInterruptionLevel] = []
+            var deps = NotificationService.Dependencies.noop
+            deps.deliver = { levels.append($0.content.interruptionLevel) }
+            let notifService = NotificationService(
+                isRunningTestsProvider: { false },
+                dependencies: deps,
+                hidePreviewsProvider: { false },
+                isStealthModeProvider: { false }
+            )
+            let (vm, _, url, defaults, suiteName) = makeViewModel(notificationService: notifService)
+            defer {
+                try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            let friendKey = TestHelpers.generateRandomData(length: 32)
+            let strangerKey = TestHelpers.generateRandomData(length: 32)
+            let friendPubkey = TestHelpers.generateRandomData(length: 32).hexEncodedString()
+            let favorites = FavoritesPersistenceService.shared
+            favorites.addFavorite(
+                peerNoisePublicKey: friendKey,
+                peerNostrPublicKey: friendPubkey,
+                peerNickname: "friend"
+            )
+            defer { favorites.removeFavorite(peerNoisePublicKey: friendKey) }
+            let friendNostrThread = PeerID(nostr_: friendPubkey)
+            vm.registerNostrKeyMapping(friendPubkey, for: friendNostrThread)
+
+            for peerID in [PeerID(hexData: friendKey), PeerID(publicKey: friendKey), friendNostrThread] {
+                vm.notifyPrivateMessage(from: "friend", message: "hi", peerID: peerID, isCatchUp: false)
+            }
+            #expect(levels == [.timeSensitive, .timeSensitive, .timeSensitive])
+
+            levels.removeAll()
+            for peerID in [PeerID(hexData: strangerKey), PeerID(publicKey: strangerKey), PeerID(nostr_: strangerKey.hexEncodedString())] {
+                vm.notifyPrivateMessage(from: "friend", message: "hi", peerID: peerID, isCatchUp: false)
+            }
+            #expect(levels == [.active, .active, .active])
+
+            levels.removeAll()
+            let group = PeerID(str: "group_11223344556677889900aabbccddeeff")
+            @MainActor func notifyGroup(from sender: Data, isCrewEmergency: Bool) {
+                vm.notifyGroupMessage(
+                    from: "friend",
+                    senderPeerID: PeerID(publicKey: sender),
+                    groupName: "Crew",
+                    message: "hi",
+                    groupPeerID: group,
+                    isCatchUp: false,
+                    isCrewEmergency: isCrewEmergency
+                )
+            }
+            notifyGroup(from: friendKey, isCrewEmergency: false)
+            notifyGroup(from: strangerKey, isCrewEmergency: false)
+            notifyGroup(from: strangerKey, isCrewEmergency: true)
+            vm.notifyGroupInvite(from: "friend", groupName: "Crew", notice: "Added", groupPeerID: group)
+            #expect(levels == [.timeSensitive, .active, .timeSensitive, .active])
+        }
+    }
+
     @Test("RAM-only chats, disabled history, peer aliases, and unloaded timers force-redact local notifications")
     func ramOnlyLocalNotificationsRedactAcrossHistoryTimersAliasesAndLoad() async throws {
         try await SharedStateTestGate.shared.withSharedAccess {
