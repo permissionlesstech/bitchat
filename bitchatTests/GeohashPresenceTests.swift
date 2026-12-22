@@ -8,7 +8,7 @@
 
 import Testing
 import Foundation
-import Combine
+import Observation
 @testable import bitchat
 
 // MARK: - NostrProtocol Presence Event Tests
@@ -579,26 +579,37 @@ struct ParticipantTrackerPresenceTests {
         #expect(tracker.participantCount(for: "active_gh") == 0)
     }
 
-    @Test func objectWillChange_firesOnNonActiveGeohashUpdate() async {
+    @Test func participantCountsRevision_firesOnNonActiveGeohashUpdate() async {
         let tracker = GeohashParticipantTracker()
         let context = PresenceTestParticipantContext()
         tracker.configure(context: context)
 
         tracker.setActiveGeohash("active_gh")
 
-        var changeCount = 0
-        let cancellable = tracker.objectWillChange.sink { _ in
-            changeCount += 1
+        let changeBox = MainActorChangeBox()
+        withObservationTracking {
+            _ = tracker.participantCountsRevision
+        } onChange: {
+            MainActor.assumeIsolated {
+                changeBox.count += 1
+            }
         }
 
         // Record to non-active geohash
         tracker.recordParticipant(pubkeyHex: "user1", geohash: "other_gh")
 
-        // Should fire objectWillChange even for non-active geohash
-        #expect(changeCount >= 1)
-
-        _ = cancellable // Keep alive
+        tracker.recordParticipant(pubkeyHex: "user2", geohash: "other_gh")
+        #expect(changeBox.count == 0)
+        await tracker.pendingRefreshTask?.value
+        #expect(changeBox.count == 1)
+        #expect(tracker.participantCount(for: "other_gh") == 2)
+        #expect(tracker.visiblePeople.isEmpty)
     }
+}
+
+@MainActor
+private final class MainActorChangeBox {
+    var count = 0
 }
 
 // MARK: - Mock for Participant Context (Presence Tests)

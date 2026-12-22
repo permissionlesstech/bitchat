@@ -7,7 +7,7 @@ final class ChatMessageFormatter {
     typealias Patterns = MessageFormattingEngine.Patterns
     private static let allowedGeohashChars = Set("0123456789bcdefghjkmnpqrstuvwxyz")
 
-    private unowned let viewModel: ChatViewModel
+    private weak var viewModel: ChatViewModel?
     private let meshPalette = MinimalDistancePalette(config: .mesh)
     private let nostrPalette = MinimalDistancePalette(config: .nostr)
     /// Memoized `PeerID(nostr:)` for the active geohash identity so formatting
@@ -72,6 +72,7 @@ final class ChatMessageFormatter {
     }
 
     func formatMessageAsText(_ message: BitchatMessage, colorScheme: ColorScheme, theme: AppTheme = .matrix) -> AttributedString {
+        guard let viewModel else { return AttributedString(message.content) }
         let design = theme.bodyFontDesign
         let isSelf = isSelfMessage(message)
 
@@ -85,7 +86,7 @@ final class ChatMessageFormatter {
         // cache lives in memory only, so the color's hash can stand for it.
         let cacheVariant = theme.formatCacheVariant + (isVerifiedSender ? "-vf" : "")
             + "|\(baseColor.hashValue)|" + viewModel.nickname
-        if let cachedText = message.getCachedFormattedText(isDark: isDark, isSelf: isSelf, variant: cacheVariant) {
+        if let cachedText = MessageRenderCache.shared.formattedText(for: message, isDark: isDark, isSelf: isSelf, variant: cacheVariant) {
             return cachedText
         }
 
@@ -340,7 +341,7 @@ final class ChatMessageFormatter {
                                     weight: isSelf ? .bold : .semibold,
                                     design: design
                                 ),
-                                link: isURL ? URL(string: matchText) : nil,
+                                link: isURL ? MessageFormattingEngine.linkURL(for: matchText) : nil,
                                 underlineStyle: isURL ? .single : nil
                             )
                             result.append(AttributedString(matchText).mergingAttributes(matchStyle))
@@ -390,7 +391,7 @@ final class ChatMessageFormatter {
             result.append(timestamp.mergingAttributes(timestampStyle))
         }
 
-        message.setCachedFormattedText(result, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
+        MessageRenderCache.shared.setFormattedText(result, for: message, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
         return result
     }
 
@@ -412,7 +413,7 @@ final class ChatMessageFormatter {
         let baseColor: Color = isSelf ? PeerColorContrast.selfColor(isDark: isDark) : peerColor(for: message, isDark: isDark)
         let cacheVariant = Self.modernHeaderCacheNamespace + theme.formatCacheVariant + (isVerifiedSender ? "-vf" : "")
             + "|\(baseColor.hashValue)"
-        if let cached = message.getCachedFormattedText(isDark: isDark, isSelf: isSelf, variant: cacheVariant) {
+        if let cached = MessageRenderCache.shared.formattedText(for: message, isDark: isDark, isSelf: isSelf, variant: cacheVariant) {
             return cached
         }
 
@@ -435,7 +436,7 @@ final class ChatMessageFormatter {
         if isVerifiedSender, !message.isPrivate {
             appendVerifiedSeal(to: &result, baseColor: baseColor, design: design)
         }
-        message.setCachedFormattedText(result, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
+        MessageRenderCache.shared.setFormattedText(result, for: message, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
         return result
     }
 
@@ -443,6 +444,7 @@ final class ChatMessageFormatter {
     /// suffix) for modern Liquid Glass chat bubbles while preserving rich
     /// mentions, clickable geohash hashtags, links, and Cashu/Lightning spacing.
     func formatMessageBody(_ message: BitchatMessage, colorScheme: ColorScheme, theme: AppTheme = .liquidGlass) -> AttributedString {
+        guard let viewModel else { return AttributedString(message.content) }
         let design = theme.bodyFontDesign
         let isSelf = isSelfMessage(message)
         let isDark = colorScheme == .dark
@@ -452,7 +454,7 @@ final class ChatMessageFormatter {
         let mentionHighlightColor: Color = isSelf ? palette.accentForeground : PeerColorContrast.selfColor(isDark: isDark)
         let cacheVariant = Self.bodyCacheNamespace + theme.formatCacheVariant
             + "|\(bodyColor.hashValue)|" + viewModel.nickname
-        if let cached = message.getCachedFormattedText(isDark: isDark, isSelf: isSelf, variant: cacheVariant) {
+        if let cached = MessageRenderCache.shared.formattedText(for: message, isDark: isDark, isSelf: isSelf, variant: cacheVariant) {
             return cached
         }
 
@@ -641,7 +643,7 @@ final class ChatMessageFormatter {
                         let matchStyle = AttributeContainer.chatStyle(
                             foregroundColor: isURL ? linkColor : bodyColor,
                             font: .bitchatSystem(size: 15, weight: .medium, design: design),
-                            link: isURL ? URL(string: matchText) : nil,
+                            link: isURL ? MessageFormattingEngine.linkURL(for: matchText) : nil,
                             underlineStyle: isURL ? .single : nil
                         )
                         result.append(AttributedString(matchText).mergingAttributes(matchStyle))
@@ -663,7 +665,7 @@ final class ChatMessageFormatter {
             }
         }
 
-        message.setCachedFormattedText(result, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
+        MessageRenderCache.shared.setFormattedText(result, for: message, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
         return result
     }
 
@@ -679,7 +681,7 @@ final class ChatMessageFormatter {
         // a full text never answer each other's lookups.
         let cacheVariant = Self.headerCacheNamespace + theme.formatCacheVariant + (isVerifiedSender ? "-vf" : "")
             + "|\(baseColor.hashValue)"
-        if let cachedHeader = message.getCachedFormattedText(isDark: isDark, isSelf: isSelf, variant: cacheVariant) {
+        if let cachedHeader = MessageRenderCache.shared.formattedText(for: message, isDark: isDark, isSelf: isSelf, variant: cacheVariant) {
             return cachedHeader
         }
 
@@ -689,7 +691,7 @@ final class ChatMessageFormatter {
                 font: .bitchatSystem(size: 14, weight: .medium, design: design)
             )
             let header = AttributedString(message.sender).mergingAttributes(style)
-            message.setCachedFormattedText(header, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
+            MessageRenderCache.shared.setFormattedText(header, for: message, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
             return header
         }
 
@@ -713,11 +715,12 @@ final class ChatMessageFormatter {
             appendVerifiedSeal(to: &result, baseColor: baseColor, design: design)
         }
         result.append(AttributedString("> ").mergingAttributes(senderStyle))
-        message.setCachedFormattedText(result, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
+        MessageRenderCache.shared.setFormattedText(result, for: message, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
         return result
     }
 
     func isSelfMessage(_ message: BitchatMessage) -> Bool {
+        guard let viewModel else { return false }
         if let spid = message.senderPeerID {
             if case .location(let channel) = viewModel.activeChannel, spid.isGeoChat {
                 if let myGeo = viewModel.geohashIdentity(for: channel.geohash) {
@@ -751,8 +754,8 @@ final class ChatMessageFormatter {
     /// geochat vs Bluetooth mesh) so avatars and chat messages always match.
     func colorForPeer(id peerID: PeerID, isDark: Bool) -> Color {
         if peerID.isGeoDM || peerID.isGeoChat {
-            let full = viewModel.fullNostrHex(forSenderPeerID: peerID)?.lowercased()
-                ?? viewModel.nostrKeyMapping[peerID]?.lowercased()
+            let full = viewModel?.fullNostrHex(forSenderPeerID: peerID)?.lowercased()
+                ?? viewModel?.nostrKeyMapping[peerID]?.lowercased()
                 ?? peerID.bare.lowercased()
             return getNostrPaletteColor(for: full, isDark: isDark)
         }
@@ -763,6 +766,9 @@ final class ChatMessageFormatter {
     /// active geohash participants, or deterministic seed fallback.
     func colorForSenderName(_ senderName: String, isDark: Bool) -> Color {
         let trimmed = senderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let viewModel else {
+            return Color(peerSeed: trimmed.lowercased(), isDark: isDark)
+        }
         let (baseName, _) = trimmed.splitSuffix()
         let normalizedBase = baseName.normalizedNickname
         let myNormalized = viewModel.nickname.normalizedNickname
@@ -782,6 +788,7 @@ final class ChatMessageFormatter {
     }
 
     private func ensureSenderNameIndexes() {
+        guard let viewModel else { return }
         let meshRev = viewModel.meshPeerDisplayNameRevision
         if meshNameIndexRevision != meshRev {
             meshNameIndexRevision = meshRev
@@ -823,7 +830,8 @@ private extension ChatMessageFormatter {
     /// Used for the in-chat seal next to `<@name>` so verification is visible
     /// without opening the fingerprint sheet (#1439).
     func isVerifiedSender(of message: BitchatMessage) -> Bool {
-        guard let peerID = message.senderPeerID,
+        guard let viewModel,
+              let peerID = message.senderPeerID,
               let fingerprint = viewModel.getFingerprint(for: peerID) else {
             return false
         }
@@ -846,7 +854,7 @@ private extension ChatMessageFormatter {
     func peerColor(for message: BitchatMessage, isDark: Bool) -> Color {
         if let spid = message.senderPeerID {
             if spid.isGeoChat || spid.isGeoDM {
-                let full = viewModel.nostrKeyMapping[spid]?.lowercased() ?? spid.bare.lowercased()
+                let full = viewModel?.nostrKeyMapping[spid]?.lowercased() ?? spid.bare.lowercased()
                 return getNostrPaletteColor(for: full, isDark: isDark)
             } else if spid.id.count == 16 {
                 return getPeerPaletteColor(for: spid, isDark: isDark)
@@ -858,14 +866,14 @@ private extension ChatMessageFormatter {
     }
 
     func meshSeed(for peerID: PeerID) -> String {
-        if let full = viewModel.cachedStablePeerID(for: peerID)?.id.lowercased() {
+        if let full = viewModel?.cachedStablePeerID(for: peerID)?.id.lowercased() {
             return "noise:" + full
         }
         return peerID.id.lowercased()
     }
 
     func getPeerPaletteColor(for peerID: PeerID, isDark: Bool) -> Color {
-        if peerID == viewModel.meshService.myPeerID {
+        if let viewModel, peerID == viewModel.meshService.myPeerID {
             return PeerColorContrast.selfColor(isDark: isDark)
         }
 
@@ -877,6 +885,7 @@ private extension ChatMessageFormatter {
     }
 
     func ensureMeshPalette() {
+        guard let viewModel else { return }
         let myID = viewModel.meshService.myPeerID
         let key = MeshPaletteKey(
             membershipRevision: viewModel.meshPeerMembershipRevision,
@@ -910,6 +919,7 @@ private extension ChatMessageFormatter {
     /// its membership changed. Rebuilding it from a fresh roster scan per
     /// lookup made every people-sheet render O(N²) in the participant count.
     func ensureNostrPalette(excluding myHex: String?) {
+        guard let viewModel else { return }
         let tracker = viewModel.participantTracker
         let key = NostrPaletteKey(
             membershipRevision: tracker.visibleMembershipRevision,
@@ -927,6 +937,7 @@ private extension ChatMessageFormatter {
     }
 
     func currentGeohashIdentityHex() -> String? {
+        guard let viewModel else { return nil }
         if case .location(let channel) = viewModel.activeChannel,
            let identity = viewModel.geohashIdentity(for: channel.geohash) {
             return identity.publicKeyHex.lowercased()

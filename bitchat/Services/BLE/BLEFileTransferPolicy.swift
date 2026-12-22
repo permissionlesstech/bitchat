@@ -10,7 +10,7 @@ struct BLEFileTransferDeliveryPlan: Equatable {
 
 enum BLEFileTransferPolicy {
     static func isSelfEcho(packet: BitchatPacket, from peerID: PeerID, localPeerID: PeerID) -> Bool {
-        peerID == localPeerID && packet.ttl != 0
+        peerID == localPeerID && !(packet.isRSR && packet.ttl == 0)
     }
 
     static func deliveryPlan(packet: BitchatPacket, localPeerID: PeerID) -> BLEFileTransferDeliveryPlan? {
@@ -23,7 +23,9 @@ enum BLEFileTransferPolicy {
             return BLEFileTransferDeliveryPlan(isPrivateMessage: false, shouldTrackForSync: true)
         }
 
-        guard PeerID(hexData: recipientID) == localPeerID else {
+        // Gossip sync never archives or serves directed file transfers.
+        guard !packet.isRSR,
+              PeerID(hexData: recipientID) == localPeerID else {
             return nil
         }
 
