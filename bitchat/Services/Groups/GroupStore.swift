@@ -13,9 +13,9 @@
 
 import BitFoundation
 import BitLogger
-import Combine
 import CryptoKit
 import Foundation
+import Observation
 import os
 import Security
 #if os(iOS)
@@ -24,8 +24,9 @@ import UIKit
 import AppKit
 #endif
 
+@Observable
 @MainActor
-final class GroupStore: ObservableObject {
+final class GroupStore {
     struct VerifiedMemberNostrBinding: Codable, Equatable, Sendable {
         let signingKey: Data
         let nostrPubkeyHex: String
@@ -119,54 +120,56 @@ final class GroupStore: ObservableObject {
     }
 
     /// All groups this device is a member of, in creation/join order.
-    @Published private(set) var groups: [BitchatGroup] = [] {
+    private(set) var groups: [BitchatGroup] = [] {
         didSet { verifiedMemberIndexDirty = true }
     }
 
-    private let keychain: KeychainManagerProtocol
-    private let fileStore: AppSupportFileStore
+    @ObservationIgnored private let keychain: KeychainManagerProtocol
+    @ObservationIgnored private let fileStore: AppSupportFileStore
     typealias RosterReadCompletion = @Sendable (Result<Data?, Error>) -> Void
-    private let readRosterAsync: (@escaping RosterReadCompletion) -> Void
-    private let defaults: UserDefaults
-    private let notificationCenter: NotificationCenter
-    private nonisolated(unsafe) var privacyModeObserver: NSObjectProtocol?
-    private nonisolated(unsafe) var keyScrubRecoveryObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private let readRosterAsync: (@escaping RosterReadCompletion) -> Void
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let notificationCenter: NotificationCenter
+    @ObservationIgnored private nonisolated(unsafe) var privacyModeObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var keyScrubRecoveryObservers: [NSObjectProtocol] = []
     /// True when a key scrub (RAM-only switch or `wipe()`) failed because the
     /// keychain was locked or blocked. See `retryKeyScrubIfPending()`.
-    private var keyScrubPending = false
-    private var lastPersistenceEnabled: Bool
-    private var cachedEncryptionKey: SymmetricKey?
-    private var keyCache: [Data: Data] = [:]
-    private var verifiedMemberBindingsByGroupID: [Data: [String: VerifiedMemberNostrBinding]] = [:] {
+    @ObservationIgnored private var keyScrubPending = false
+    @ObservationIgnored private var lastPersistenceEnabled: Bool
+    @ObservationIgnored private var cachedEncryptionKey: SymmetricKey?
+    @ObservationIgnored private var keyCache: [Data: Data] = [:]
+    private(set) var verifiedMemberBindingsByGroupID: [Data: [String: VerifiedMemberNostrBinding]] = [:] {
         didSet { verifiedMemberIndexDirty = true }
     }
     /// Reverse index (`lowercasedNostrPubkeyHex -> [(group, member)]`) rebuilt
     /// lazily on read whenever `groups` or `verifiedMemberBindingsByGroupID` mutates.
-    private var verifiedMemberIndexDirty = true
-    private var verifiedMembersByNostrPubkey: [String: [(group: BitchatGroup, member: GroupMember)]] = [:]
+    @ObservationIgnored private var verifiedMemberIndexDirty = true
+    @ObservationIgnored private var verifiedMembersByNostrPubkey: [String: [(group: BitchatGroup, member: GroupMember)]] = [:]
     /// Latest-wins write coalescing gate so bursty group mutations skip stale
     /// queued JSON + ChaChaPoly off-main writes without stalling callers.
-    private let writeGate = OSAllocatedUnfairLock<UInt64>(initialState: 0)
-    private var locallyParticipatedGroupIDs: Set<Data> = []
-    private var pendingKeyDeliveriesByGroupID: [Data: [String: PendingKeyDelivery]] = [:]
-    private var removedMemberships: [RemovedMembership] = []
-    private var lifecycleGeneration: UInt64 = 0
+    @ObservationIgnored private let writeGate = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+    private(set) var locallyParticipatedGroupIDs: Set<Data> = []
+    @ObservationIgnored private var pendingKeyDeliveriesByGroupID: [Data: [String: PendingKeyDelivery]] = [:]
+    @ObservationIgnored private var removedMemberships: [RemovedMembership] = []
+    @ObservationIgnored private var lifecycleGeneration: UInt64 = 0
     /// True when initial disk or keychain load failed with a transient error
     /// (such as locked background boot). Prevents `persist()` from overwriting
     /// durable group metadata on disk with a truncated in-memory roster.
-    @Published private var loadUnavailable = false
-    @Published private var isInitialLoadPending = false
-    private nonisolated(unsafe) var rosterWaiters: [CheckedContinuation<Bool, Never>] = []
-    private var needsPersistAfterLoad = false
+    private var loadUnavailable = false
+    private var isInitialLoadPending = false
+    @ObservationIgnored private nonisolated(unsafe) var rosterWaiters: [CheckedContinuation<Bool, Never>] = []
+    @ObservationIgnored private var needsPersistAfterLoad = false
     /// Group IDs explicitly removed while `loadUnavailable` or initial async
     /// load was pending so a subsequent load completion does not resurrect them.
-    private var removedGroupIDsWhileUnavailable: Set<Data> = []
+    @ObservationIgnored private var removedGroupIDsWhileUnavailable: Set<Data> = []
 
     /// True once initial disk/keychain load has settled with a complete roster.
     /// Callers must not prune cross-store state (such as `GroupOutboxStore`)
     /// against `groups` while this is false.
     var hasCompleteRosterState: Bool {
-        !isInitialLoadPending && !loadUnavailable
+        let pending = isInitialLoadPending
+        let unavailable = loadUnavailable
+        return !pending && !unavailable
     }
 
     /// True once the initial asynchronous load has finished, even if
@@ -351,7 +354,6 @@ final class GroupStore: ObservableObject {
     func markLocallyParticipated(groupID: Data) {
         guard groups.contains(where: { $0.groupID == groupID }) else { return }
         guard locallyParticipatedGroupIDs.insert(groupID).inserted else { return }
-        groups = groups
         persist()
     }
 
