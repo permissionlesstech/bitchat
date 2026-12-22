@@ -115,53 +115,45 @@ enum PostExpiry: String, CaseIterable, Identifiable, Equatable, Hashable, Sendab
 
     // MARK: - Last-used persistence
 
-    private static let lastUsedKey = "bitchat.postExpiry.lastUsed"
+    /// Written by earlier builds for the geo composers. Not read any more;
+    /// panic wipe still removes it.
+    private static let legacyGeoLastUsedKey = "bitchat.postExpiry.lastUsed"
     private static let lastUsedMeshKey = "bitchat.postExpiry.lastUsedMesh"
 
-    /// Returns the user's last-selected expiry for the given scope capability,
-    /// defaulting to `.permanent` (`∞`) when permanent posts are allowed and
-    /// `.days7` on mesh-only boards.
+    /// Returns the expiry a new composer starts with.
+    ///
+    /// Composers that allow permanent posts (Place Feed, Geo Notices) always
+    /// start at `.permanent` (`∞`). A non-∞ geo post also goes to the mesh
+    /// board, signed with the device's mesh key, so it stays a choice for
+    /// one post and is never saved. Mesh Notices start at the last mesh
+    /// choice, else `.days7`.
     static func lastUsed(
         allowsPermanent: Bool,
         in defaults: UserDefaults = .standard
     ) -> PostExpiry {
-        if allowsPermanent {
-            if let raw = defaults.string(forKey: lastUsedKey),
-               let saved = PostExpiry(rawValue: raw) {
-                return saved
-            }
-            return defaultPermanentCapable
-        } else {
-            if let raw = defaults.string(forKey: lastUsedMeshKey),
-               let saved = PostExpiry(rawValue: raw),
-               !saved.isPermanent {
-                return saved
-            }
-            if let raw = defaults.string(forKey: lastUsedKey),
-               let saved = PostExpiry(rawValue: raw),
-               !saved.isPermanent {
-                return saved
-            }
-            return defaultMesh
+        guard !allowsPermanent else { return defaultPermanentCapable }
+        if let raw = defaults.string(forKey: lastUsedMeshKey),
+           let saved = PostExpiry(rawValue: raw),
+           !saved.isPermanent {
+            return saved
         }
+        return defaultMesh
     }
 
-    /// Persists the user's selected expiry for future composer sessions.
+    /// Saves a Mesh Notices choice for the next mesh composer. Choices in
+    /// composers that allow permanent posts are not saved.
     static func persistLastUsed(
         _ expiry: PostExpiry,
         allowsPermanent: Bool,
         in defaults: UserDefaults = .standard
     ) {
-        if allowsPermanent {
-            defaults.set(expiry.rawValue, forKey: lastUsedKey)
-        } else if !expiry.isPermanent {
-            defaults.set(expiry.rawValue, forKey: lastUsedMeshKey)
-        }
+        guard !allowsPermanent, !expiry.isPermanent else { return }
+        defaults.set(expiry.rawValue, forKey: lastUsedMeshKey)
     }
 
-    /// Clears persisted last-used expiry preferences (e.g. during panic wipe).
+    /// Clears saved expiry choices (e.g. during panic wipe).
     static func clearPersisted(in defaults: UserDefaults = .standard) {
-        defaults.removeObject(forKey: lastUsedKey)
+        defaults.removeObject(forKey: legacyGeoLastUsedKey)
         defaults.removeObject(forKey: lastUsedMeshKey)
     }
 }

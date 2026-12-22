@@ -14,14 +14,24 @@ enum MessageFormattingEngine {
     enum Patterns {
         static let hashtag = SafeRegex.compile("#([a-zA-Z0-9_]+)")
 
-        // \p{M} keeps a decomposed nickname (base letter + combining mark) as
-        // one token. NFC forms are already covered by \p{L}.
-        static let mention = SafeRegex.compile("@([\\p{L}\\p{M}0-9_]+(?:#[a-fA-F0-9]{4})?)")
+        // Allow combining marks (\p{M}) after a non-extending starter so both NFD
+        // accents and mark-bearing NFC scripts (Indic, Thai, Arabic) stay in one
+        // token without fusing a leading mark/extender (e.g. U+0301, U+FF9E) into `@`
+        // or splitting a `#abcd` suffix right before a trailing mark.
+        static let mention = SafeRegex.compile(
+            "@(?!\\p{Grapheme_Extend})([\\p{L}0-9_][\\p{L}\\p{M}0-9_]*(?:#[a-fA-F0-9]{4})?)(?!\\p{M})"
+        )
 
         /// Trailing partial `@nickname` at the composer cursor — autocomplete only.
-        static let mentionAutocomplete = SafeRegex.compile("@([\\p{L}\\p{M}0-9_]*)$")
+        static let mentionAutocomplete = SafeRegex.compile(
+            "@(?!\\p{Grapheme_Extend})((?:[\\p{L}0-9_][\\p{L}\\p{M}0-9_]*)?)$"
+        )
 
-        static let cashu = SafeRegex.compile("\\bcashu[AB][A-Za-z0-9._-]{40,}\\b")
+        // Ends on a base64url character, not `\b`: `-` is not a word character,
+        // so a trailing `\b` stopped one short of a token whose encoding ends in
+        // `-`, and that token no longer decoded. A `.` after the token is still
+        // left out, and the minimum length is unchanged.
+        static let cashu = SafeRegex.compile("\\bcashu[AB][A-Za-z0-9._-]{39,}[A-Za-z0-9_-]")
 
         static let bolt11 = SafeRegex.compile("(?i)\\bln(bc|tb|bcrt)[0-9][a-z0-9]{50,}\\b")
 
@@ -32,6 +42,20 @@ enum MessageFormattingEngine {
         static let linkDetector: NSDataDetector? = {
             try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
         }()
+    }
+
+    /// The URL that a tap on a detected link opens. A web link typed without a
+    /// scheme (`www.example.com`) gets `https://`; a URL with no scheme cannot open.
+    static func linkURL(for matchText: String) -> URL? {
+        if let url = URL(string: matchText), url.scheme != nil {
+            return url
+        }
+        let range = NSRange(location: 0, length: (matchText as NSString).length)
+        let detectedScheme = Patterns.linkDetector?.firstMatch(in: matchText, options: [], range: range)?.url?.scheme?.lowercased()
+        guard detectedScheme == "http" || detectedScheme == "https" else {
+            return URL(string: matchText)
+        }
+        return URL(string: "https://" + matchText)
     }
 
     struct ContentHints {
@@ -72,10 +96,10 @@ enum MessageFormattingEngine {
                     && utf8[i + 2] == UInt8(ascii: "/") {
                     hints.hasURLs = true
                 }
-            case UInt8(ascii: "w"):
+            case UInt8(ascii: "w"), UInt8(ascii: "W"):
                 if !hints.hasURLs && i + 3 < count
-                    && utf8[i + 1] == UInt8(ascii: "w")
-                    && utf8[i + 2] == UInt8(ascii: "w")
+                    && (utf8[i + 1] | 0x20) == UInt8(ascii: "w")
+                    && (utf8[i + 2] | 0x20) == UInt8(ascii: "w")
                     && utf8[i + 3] == UInt8(ascii: ".") {
                     hints.hasURLs = true
                 }

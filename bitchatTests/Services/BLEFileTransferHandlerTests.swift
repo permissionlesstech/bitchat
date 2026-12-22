@@ -28,6 +28,7 @@ struct BLEFileTransferHandlerTests {
         var deliveredMessages: [BitchatMessage] = []
         var shouldAcceptDelivery = true
         var deliveryOutcome = TransportEventDeliveryOutcome.accepted
+        var now = Date(timeIntervalSince1970: 1_000)
         var saveOverride: ((
             _ data: Data,
             _ preferredName: String?,
@@ -118,7 +119,8 @@ struct BLEFileTransferHandlerTests {
                 }
                 outcome = .accepted
                 completion()
-            }
+            },
+            now: { recorder.now }
         )
         return BLEFileTransferHandler(environment: environment)
     }
@@ -228,17 +230,18 @@ struct BLEFileTransferHandlerTests {
 
     @Test
     func signedSelfBroadcastReplayIsDelivered() throws {
-        // Our own broadcast file replayed via gossip sync arrives with ttl==0;
+        // Our own broadcast file replayed via gossip sync arrives with ttl==0 and isRSR==true;
         // it is verified against our local signing key before delivery.
         let recorder = Recorder()
         recorder.signatureVerifies = true
         let handler = makeHandler(recorder: recorder)
-        let packet = try makeFileTransferPacket(
+        var packet = try makeFileTransferPacket(
             sender: localPeerID,
             mimeType: "application/pdf",
             content: Data("%PDF-1.7".utf8),
             ttl: 0
         )
+        packet.isRSR = true
 
         #expect(handler.handle(packet, from: localPeerID))
 
@@ -932,6 +935,44 @@ struct BLEFileTransferHandlerTests {
         #expect(recorder.deliveredMessages.isEmpty)
     }
 
+    @Test(arguments: [
+        ("text/html", Data("<html><script>alert(1)</script></html>".utf8)),
+        ("image/svg+xml", Data("<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".utf8))
+    ])
+    func disallowedMimeStringsAreRejectedAsUnsupportedMime(
+        mimeType: String,
+        content: Data
+    ) throws {
+        let filePacket = BitchatFilePacket(
+            fileName: "payload",
+            fileSize: UInt64(content.count),
+            mimeType: mimeType,
+            content: content
+        )
+        let payload = try #require(filePacket.encode())
+
+        let result = BLEIncomingFileValidator.validate(payload: payload)
+        guard case .failure(.unsupportedMime(let rejectedMime, let rejectedBytes)) = result else {
+            Issue.record("Expected unsupportedMime for \(mimeType), got \(result)")
+            return
+        }
+        #expect(rejectedMime == mimeType)
+        #expect(rejectedBytes == content.count)
+
+        let recorder = Recorder()
+        recorder.peers = [remotePeerID: makePeerInfo(remotePeerID, nickname: "Alice", isVerified: true, signingPublicKey: sampleSigningKey)]
+        recorder.signatureVerifies = true
+        let handler = makeHandler(recorder: recorder)
+        let packet = try makeFileTransferPacket(sender: remotePeerID, mimeType: mimeType, content: content)
+
+        #expect(handler.handle(packet, from: remotePeerID))
+
+        #expect(recorder.trackedPackets.isEmpty)
+        #expect(recorder.quotaReservations.isEmpty)
+        #expect(recorder.saveCalls.isEmpty)
+        #expect(recorder.deliveredMessages.isEmpty)
+    }
+
     @Test
     func oversizedBroadcastFileIsRelayedButNeverTrackedForSync() {
         let recorder = Recorder()
@@ -1310,6 +1351,249 @@ struct BLEFileTransferHandlerTests {
         #expect(recorder.saveCalls.isEmpty)
         #expect(recorder.lastSeenUpdates.isEmpty)
         #expect(recorder.deliveredMessages.isEmpty)
+    }
+
+    @Test
+    func staleAndDirectedRSRFileTransfersAreRejectedBeforeDiskWork() throws {
+        let content = Data("%PDF-1.7".utf8)
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let maxAgeMs = UInt64(TransportConfig.syncMaxMessageAgeSeconds * 1000)
+
+        // 1. Broadcast file transfer older than syncMaxMessageAgeSeconds (e.g. via RSR replay) is dropped.
+        let staleRecorder = Recorder()
+        staleRecorder.now = Date(timeIntervalSince1970: TimeInterval(nowMs) / 1000)
+        staleRecorder.peers = [remotePeerID: makePeerInfo(remotePeerID, nickname: "Alice", isVerified: true, signingPublicKey: sampleSigningKey)]
+        staleRecorder.signatureVerifies = true
+        let staleHandler = makeHandler(recorder: staleRecorder)
+        var stalePacket = try makeFileTransferPacket(sender: remotePeerID, mimeType: "application/pdf", content: content)
+        stalePacket = BitchatPacket(
+            type: stalePacket.type,
+            senderID: stalePacket.senderID,
+            recipientID: nil,
+            timestamp: nowMs - maxAgeMs - 1_000,
+            payload: stalePacket.payload,
+            signature: stalePacket.signature,
+            ttl: 0,
+            isRSR: true
+        )
+
+        #expect(!staleHandler.handle(stalePacket, from: remotePeerID))
+        #expect(staleRecorder.trackedPackets.isEmpty)
+        #expect(staleRecorder.quotaReservations.isEmpty)
+        #expect(staleRecorder.saveCalls.isEmpty)
+        #expect(staleRecorder.deliveredMessages.isEmpty)
+
+        // 2. Directed file transfer marked isRSR is forged (gossip never serves private files) and is dropped.
+        let directedRSRRecorder = Recorder()
+        directedRSRRecorder.now = Date(timeIntervalSince1970: TimeInterval(nowMs) / 1000)
+        directedRSRRecorder.peers = [remotePeerID: makePeerInfo(remotePeerID, nickname: "Alice", isVerified: true, signingPublicKey: sampleSigningKey)]
+        directedRSRRecorder.signatureVerifies = true
+        let directedRSRHandler = makeHandler(recorder: directedRSRRecorder)
+        let directedRSRPacket = BitchatPacket(
+            type: stalePacket.type,
+            senderID: stalePacket.senderID,
+            recipientID: localPeerID.routingData,
+            timestamp: nowMs - 1_000,
+            payload: stalePacket.payload,
+            signature: stalePacket.signature,
+            ttl: 0,
+            isRSR: true
+        )
+
+        #expect(!directedRSRHandler.handle(directedRSRPacket, from: remotePeerID))
+        #expect(directedRSRRecorder.quotaReservations.isEmpty)
+        #expect(directedRSRRecorder.saveCalls.isEmpty)
+        #expect(directedRSRRecorder.deliveredMessages.isEmpty)
+    }
+
+    @Test
+    func rawPublicMediaIsRejectedAndRolledBackWhenWipeGenerationAdvancesBeforeDelivery() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ble-raw-wipe-gen-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let fileStore = BLEIncomingFileStore(
+            baseDirectory: tempRoot,
+            persistenceEnabledProvider: { true }
+        )
+
+        final class DeliveryState: @unchecked Sendable {
+            var shouldDeliver: (() -> Bool)?
+            var completion: (() -> Void)?
+            var finalization: ((TransportEventDeliveryOutcome) -> Void)?
+            var savedURL: URL?
+        }
+        let delivery = DeliveryState()
+
+        var environment = BLEFileTransferHandlerEnvironment(
+            localPeerID: { localPeerID },
+            localNickname: { "Me" },
+            peersSnapshot: { [remotePeerID: makePeerInfo(remotePeerID, nickname: "Peer", isVerified: true, signingPublicKey: sampleSigningKey)] },
+            verifyPacketSignature: { _, _ in true },
+            localSigningPublicKey: { Data(repeating: 0xEE, count: 32) },
+            signedSenderDisplayName: { _, _ in nil },
+            trackPacketSeen: { _ in },
+            enforceStorageQuota: { bytes, isPrivate in
+                fileStore.enforceQuota(reservingBytes: bytes, isPrivate: isPrivate)
+            },
+            saveIncomingFile: { data, preferredName, subdirectory, fallbackExtension, defaultPrefix in
+                let saved = fileStore.save(
+                    data: data,
+                    preferredName: preferredName,
+                    subdirectory: subdirectory,
+                    fallbackExtension: fallbackExtension,
+                    defaultPrefix: defaultPrefix
+                )
+                delivery.savedURL = saved
+                return saved
+            },
+            privateMediaReceiptState: { messageID in
+                fileStore.privateMediaReceiptState(messageID: messageID)
+            },
+            commitPrivateMediaFile: { messageID, storedURL in
+                fileStore.commitPrivateMediaFile(messageID: messageID, storedURL: storedURL)
+            },
+            removeIncomingFile: { storedURL in
+                fileStore.removeIncomingFile(at: storedURL)
+            },
+            beginPendingDelivery: { storedURL in
+                fileStore.beginPendingDelivery(at: storedURL)
+            },
+            finishPendingDelivery: { storedURL in
+                fileStore.finishPendingDelivery(at: storedURL)
+            },
+            isPrivateMediaSenderBlocked: { _ in false },
+            updatePeerLastSeen: { _ in },
+            acknowledgePrivateMedia: { _, _ in },
+            deliverMessage: { _, shouldDeliver, completion, finalization in
+                delivery.shouldDeliver = shouldDeliver
+                delivery.completion = completion
+                delivery.finalization = finalization
+            },
+            now: { Date(timeIntervalSince1970: 1_000) }
+        )
+        environment.mediaWipeGeneration = { fileStore.currentWipeGeneration }
+        let handler = BLEFileTransferHandler(environment: environment)
+
+        let packet = try makeFileTransferPacket(
+            sender: remotePeerID,
+            mimeType: "image/jpeg",
+            content: TestImageFixtures.makeJPEG(),
+            fileName: "public.jpg"
+        )
+        #expect(handler.handle(packet, from: remotePeerID))
+        let savedURL = try #require(delivery.savedURL)
+        #expect(FileManager.default.fileExists(atPath: savedURL.path))
+
+        // Wipe lands after queuing main-actor delivery, before UI sinks run.
+        fileStore.clearAllMedia()
+        let shouldDeliver = try #require(delivery.shouldDeliver)
+        #expect(!shouldDeliver())
+        delivery.finalization?(.rejected)
+        #expect(!FileManager.default.fileExists(atPath: savedURL.path))
+    }
+
+    @Test
+    func privateMediaCommitRejectsAndRollsBackWhenWipeGenerationAdvancesBetweenSaveAndCommit() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ble-priv-wipe-gen-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let fileStore = BLEIncomingFileStore(
+            baseDirectory: tempRoot,
+            persistenceEnabledProvider: { true }
+        )
+
+        final class State: @unchecked Sendable {
+            var savedURL: URL?
+            var ackCount = 0
+            var deliverCount = 0
+        }
+        let state = State()
+
+        var environment = BLEFileTransferHandlerEnvironment(
+            localPeerID: { localPeerID },
+            localNickname: { "Me" },
+            peersSnapshot: { [remotePeerID: makePeerInfo(remotePeerID, nickname: "Peer", isVerified: true, signingPublicKey: sampleSigningKey)] },
+            verifyPacketSignature: { _, _ in true },
+            localSigningPublicKey: { Data(repeating: 0xEE, count: 32) },
+            signedSenderDisplayName: { _, _ in nil },
+            trackPacketSeen: { _ in },
+            enforceStorageQuota: { bytes, isPrivate in
+                fileStore.enforceQuota(reservingBytes: bytes, isPrivate: isPrivate)
+            },
+            saveIncomingFile: { data, preferredName, subdirectory, fallbackExtension, defaultPrefix in
+                // Concurrent wipe lands right between generation capture and save/commit.
+                fileStore.clearAllMedia()
+                let saved = fileStore.save(
+                    data: data,
+                    preferredName: preferredName,
+                    subdirectory: subdirectory,
+                    fallbackExtension: fallbackExtension,
+                    defaultPrefix: defaultPrefix
+                )
+                state.savedURL = saved
+                return saved
+            },
+            privateMediaReceiptState: { messageID in
+                fileStore.privateMediaReceiptState(messageID: messageID)
+            },
+            commitPrivateMediaFile: { messageID, storedURL in
+                fileStore.commitPrivateMediaFile(messageID: messageID, storedURL: storedURL)
+            },
+            removeIncomingFile: { storedURL in
+                fileStore.removeIncomingFile(at: storedURL)
+            },
+            beginPendingDelivery: { storedURL in
+                fileStore.beginPendingDelivery(at: storedURL)
+            },
+            finishPendingDelivery: { storedURL in
+                fileStore.finishPendingDelivery(at: storedURL)
+            },
+            isPrivateMediaSenderBlocked: { _ in false },
+            updatePeerLastSeen: { _ in },
+            acknowledgePrivateMedia: { _, _ in
+                state.ackCount += 1
+            },
+            deliverMessage: { _, _, _, finalization in
+                state.deliverCount += 1
+                finalization(.rejected)
+            },
+            now: { Date(timeIntervalSince1970: 1_000) }
+        )
+        environment.mediaWipeGeneration = { fileStore.currentWipeGeneration }
+        environment.commitPrivateMediaFileForGeneration = { messageID, storedURL, expectedWipeGeneration in
+            fileStore.commitPrivateMediaFile(
+                messageID: messageID,
+                storedURL: storedURL,
+                expectedWipeGeneration: expectedWipeGeneration
+            )
+        }
+        let handler = BLEFileTransferHandler(environment: environment)
+
+        let payloadBytes = TestImageFixtures.makeJPEG()
+        let fileName = "img_20260725_105708_1CC2760D-76AA-40C3-8013-C7FAA6C2EF99.jpg"
+        let filePacket = BitchatFilePacket(
+            fileName: fileName,
+            fileSize: UInt64(payloadBytes.count),
+            mimeType: "image/jpeg",
+            content: payloadBytes
+        )
+        let encodedPayload = try #require(filePacket.encode())
+        let messageID = try #require(
+            PrivateMediaMessageIdentity.stableID(
+                for: filePacket,
+                senderPeerID: remotePeerID,
+                recipientPeerID: localPeerID
+            )
+        )
+
+        #expect(!handler.handlePrivatePayload(encodedPayload, from: remotePeerID, timestamp: Date(timeIntervalSince1970: 1_000)))
+        let savedURL = try #require(state.savedURL)
+        #expect(!FileManager.default.fileExists(atPath: savedURL.path))
+        #expect(state.deliverCount == 0)
+        #expect(state.ackCount == 0)
+        #expect(fileStore.privateMediaReceiptState(messageID: messageID) == .absent)
     }
 
     private func makePeerInfo(

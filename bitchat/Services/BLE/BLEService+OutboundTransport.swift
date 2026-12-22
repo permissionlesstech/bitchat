@@ -106,6 +106,11 @@ extension BLEService {
         _test_onOutboundPacket?(packetToSend)
         #endif
 
+        // Band 3: forward compact eligible mesh packets (Group SOS/Crew,
+        // Courier envelopes, compact messages/notices) to an attached LoRa
+        // bridge without blocking BLE transmission.
+        forwardPacketToLoRaBridgeIfEligible(packetToSend)
+
         if packetToSend.type == MessageType.fileTransfer.rawValue {
             sendFragmentedPacket(
                 packetToSend,
@@ -190,11 +195,19 @@ extension BLEService {
         let directPeripheralState = directLinks.peripheralState
         let recipientCentral = directLinks.central
 
-        if let peripheralMaxLen = directPeripheralState?.peripheral.maximumWriteValueLength(for: .withoutResponse),
-           data.count > peripheralMaxLen {
-            let chunk = BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: peripheralMaxLen)
-            sendFragmentedPacket(packet, pad: pad, maxChunk: chunk, directedOnlyPeer: linkTargetPeerID)
-            return
+        // Only query peripheral MTU when the peripheral link is actually connected
+        // and ready to write; an unconnected CBPeripheral reports CoreBluetooth's
+        // default 20-byte fallback, which would spuriously fragment traffic bound
+        // for a high-MTU dual-role central link below.
+        if let state = directPeripheralState,
+           state.isConnected,
+           state.characteristic != nil {
+            let peripheralMaxLen = state.peripheral.maximumWriteValueLength(for: .withoutResponse)
+            if data.count > peripheralMaxLen {
+                let chunk = BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: peripheralMaxLen)
+                sendFragmentedPacket(packet, pad: pad, maxChunk: chunk, directedOnlyPeer: linkTargetPeerID)
+                return
+            }
         }
         if let centralMaxLen = recipientCentral?.maximumUpdateValueLength,
            data.count > centralMaxLen {
@@ -241,7 +254,7 @@ extension BLEService {
         }
     }
 
-    private func enqueuePendingNotification(data: Data, centrals: [CBCentral]?, context: String, attempt: Int = 0) {
+    private func enqueuePendingNotification(data: Data, centrals: [CBCentral]?, context: String) {
         guard !isPanicSuspended else { return }
         bleQueue.async { [weak self] in
             guard let self = self else { return }
@@ -257,14 +270,30 @@ extension BLEService {
                 return
             }
 
-            if attempt >= TransportConfig.bleNotificationRetryMaxAttempts {
-                SecureLogger.error("❌ Dropping \(context) packet after exhausting retry window (pending=\(self.pendingNotifications.count))", category: .ble)
-                return
-            }
-
-            let backoff = TransportConfig.bleNotificationRetryDelayMs * max(1, attempt + 1)
-            self.engineScheduler.schedule(after: Double(backoff) / 1_000) { [weak self] in
-                self?.enqueuePendingNotification(data: data, centrals: centrals, context: context, attempt: attempt + 1)
+            // Primary ring is full: stage into the bounded readiness-driven FIFO
+            // overflow backlog (drained by `peripheralManagerIsReady`) instead of
+            // spawning an independent 80-attempt polling timer per packet.
+            let maxAttempts = max(1, TransportConfig.bleNotificationRetryMaxAttempts)
+            let retryWindowSeconds = Double(
+                TransportConfig.bleNotificationRetryDelayMs * maxAttempts * (maxAttempts + 1) / 2
+            ) / 1_000.0
+            let now = Date()
+            let admitted = self.pendingNotifications.enqueueOverflow(
+                data: data,
+                targets: centrals,
+                expiresAt: now.addingTimeInterval(retryWindowSeconds),
+                maxOverflowCount: max(TransportConfig.blePendingNotificationsCapCount * 8, 1024),
+                now: now
+            )
+            if admitted {
+                self.logBackpressureSampled(
+                    "📋 Staged \(context) packet into overflow backlog (pending=\(self.pendingNotifications.count), overflow=\(self.pendingNotifications.overflowCount))"
+                )
+            } else {
+                SecureLogger.error(
+                    "❌ Dropping \(context) packet: notification overflow backlog full (pending=\(self.pendingNotifications.count), overflow=\(self.pendingNotifications.overflowCount))",
+                    category: .ble
+                )
             }
         }
     }

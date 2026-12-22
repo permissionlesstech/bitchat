@@ -10,6 +10,7 @@ import BitFoundation
 import BitLogger
 import Combine
 import Foundation
+import Observation
 
 /// Policy engine for the mesh bridge: an opt-in stitcher of disjoint BLE
 /// mesh islands that share a place. While the toggle is on, this device's
@@ -59,8 +60,9 @@ import Foundation
 ///
 /// All dependencies are closure-injected (repo convention) so the policy
 /// layer is unit-testable without relays, radios, or CoreLocation.
+@Observable
 @MainActor
-final class BridgeService: ObservableObject {
+final class BridgeService {
     enum Limits {
         /// Uplink deposits held while relays are unreachable.
         static let maxQueuedUplinks = 20
@@ -131,102 +133,103 @@ final class BridgeService: ObservableObject {
 
     /// The user toggle. While true this device publishes its own public mesh
     /// messages to the rendezvous and subscribes to it when online.
-    @Published private(set) var isEnabled: Bool
+    private(set) var isEnabled: Bool
     /// Distinct rendezvous participants seen within the freshness window.
     /// Radio-copy hints never alter signer locality: their public coordinates
     /// can suppress a duplicate row but cannot authenticate a Nostr signer.
-    @Published private(set) var bridgedPeerCount: Int = 0
+    private(set) var bridgedPeerCount: Int = 0
     /// The people behind the count, newest activity first.
-    @Published private(set) var bridgedParticipants: [BridgedParticipant] = []
+    private(set) var bridgedParticipants: [BridgedParticipant] = []
     /// The rendezvous cell currently in use, when the bridge is active.
-    @Published private(set) var activeCell: String?
+    private(set) var activeCell: String?
     /// Per-session compose flag: while true, outgoing messages stay on the
     /// radio — no rendezvous copy is composed, so no gateway can carry them.
-    @Published var nearbyOnly: Bool = false
+    var nearbyOnly: Bool = false
 
     // MARK: Wiring (set once by the bootstrapper; fakes in tests)
 
     /// Publishes a signed event to the geo relays for a cell.
     /// `fromOwnLocation` is true only for this device's own events in a cell
     /// from its own location fix; carried peer events pass false.
-    var publishToRelays: (@MainActor (_ event: NostrEvent, _ cell: String, _ fromOwnLocation: Bool) -> Void)?
+    @ObservationIgnored var publishToRelays: (@MainActor (_ event: NostrEvent, _ cell: String, _ fromOwnLocation: Bool) -> Void)?
     /// Opens the rendezvous subscription for (cell + neighbors); events are
     /// fed back via `handleRendezvousEvent`.
-    var openSubscription: (@MainActor ([String]) -> Void)?
+    @ObservationIgnored var openSubscription: (@MainActor ([String]) -> Void)?
     /// Closes the rendezvous subscription.
-    var closeSubscription: (@MainActor () -> Void)?
+    @ObservationIgnored var closeSubscription: (@MainActor () -> Void)?
     /// Whether the rendezvous subscription is currently registered on the
     /// relay manager. When `false` after an offline → online transition,
     /// `ensureSubscriptionOpen()` re-opens it.
-    var isSubscriptionRegistered: (@MainActor () -> Bool)?
+    @ObservationIgnored var isSubscriptionRegistered: (@MainActor () -> Bool)?
     /// Whether any Nostr relay connection is currently working.
-    var relaysConnected: (@MainActor () -> Bool)?
+    @ObservationIgnored var relaysConnected: (@MainActor () -> Bool)?
     /// The local neighborhood cell from CoreLocation, if permitted.
-    var locationCell: (@MainActor () -> String?)?
+    @ObservationIgnored var locationCell: (@MainActor () -> String?)?
     /// Asks the location layer for a fresh one-shot fix. The bridge must
     /// pump location itself: channel data otherwise only flows while some
     /// other feature (channels sheet, location notes) happens to be active —
     /// a field failure mode where the bridge silently never got a cell.
-    var requestLocationFix: (@MainActor () -> Void)?
+    @ObservationIgnored var requestLocationFix: (@MainActor () -> Void)?
     /// A rendezvous cell advertised by a reachable mesh bridge peer's
     /// announce — lets a mesh-only, location-less device still compose
     /// correctly tagged events.
-    var meshAdvertisedCell: (@MainActor () -> String?)?
+    @ObservationIgnored var meshAdvertisedCell: (@MainActor () -> String?)?
     /// Sends an encoded `toBridge` carrier directed to a bridge peer.
-    var sendToBridgePeer: (@MainActor (Data, PeerID) -> Bool)?
+    @ObservationIgnored var sendToBridgePeer: (@MainActor (Data, PeerID) -> Bool)?
     /// Reachable mesh peers advertising the `.bridge` capability.
-    var availableBridgePeers: (@MainActor () -> [PeerID])?
+    @ObservationIgnored var availableBridgePeers: (@MainActor () -> [PeerID])?
     /// Broadcasts an encoded `fromBridge` carrier on the mesh.
-    var broadcastToMesh: (@MainActor (Data) -> Void)?
+    @ObservationIgnored var broadcastToMesh: (@MainActor (Data) -> Void)?
     /// Delivers a validated inbound bridge message to the mesh timeline.
-    var injectInbound: (@MainActor (InboundBridgeMessage) -> Void)?
+    @ObservationIgnored var injectInbound: (@MainActor (InboundBridgeMessage) -> Void)?
     /// Removes a previously injected bridge row when an authenticated radio
     /// copy arrives later. The UI hook also discards a not-yet-flushed row.
-    var removeInjectedInbound: (@MainActor (String) -> Void)?
+    @ObservationIgnored var removeInjectedInbound: (@MainActor (String) -> Void)?
     /// Exact liveness check for a bridge row in either the pending UI pipeline
     /// or bounded conversation store. Alias pruning may discard proof only
     /// after the corresponding row is already gone.
-    var isInjectedInboundPresent: (@MainActor (String) -> Bool)?
+    @ObservationIgnored var isInjectedInboundPresent: (@MainActor (String) -> Bool)?
     /// True when the mesh timeline already holds this message ID (the radio
     /// copy) — used to skip pointless downlink airtime.
-    var isMessageSeenLocally: (@MainActor (String) -> Bool)?
+    @ObservationIgnored var isMessageSeenLocally: (@MainActor (String) -> Bool)?
     /// Derives the unlinkable per-cell rendezvous identity.
-    var deriveIdentity: (@MainActor (String) throws -> NostrIdentity)?
+    @ObservationIgnored var deriveIdentity: (@MainActor (String) throws -> NostrIdentity)?
     /// Local nickname for the `n` tag.
-    var myNickname: (@MainActor () -> String)?
+    @ObservationIgnored var myNickname: (@MainActor () -> String)?
     /// Fired on toggle changes (advertise/withdraw `.bridge` + re-announce).
-    var onEnabledChanged: (@MainActor (Bool) -> Void)?
+    @ObservationIgnored var onEnabledChanged: (@MainActor (Bool) -> Void)?
     /// Fired when the active rendezvous cell changes (including to nil) so
     /// the announce advertisement stays current.
-    var onActiveCellChanged: (@MainActor (String?) -> Void)?
+    @ObservationIgnored var onActiveCellChanged: (@MainActor (String?) -> Void)?
     /// Schedules a closure after a delay; nil arms a real `Task`. Injected so
     /// timers are deterministic in tests.
-    var scheduleTimer: (@MainActor (TimeInterval, @escaping @MainActor () -> Void) -> Void)?
+    @ObservationIgnored var scheduleTimer: (@MainActor (TimeInterval, @escaping @MainActor () -> Void) -> Void)?
 
     // MARK: State
 
-    private let relayEngine: CarrierRelayEngine
+    @ObservationIgnored private let relayEngine: CarrierRelayEngine
     /// Timeline message IDs already injected (either arrival path).
-    private var injectedMessageIDs: BoundedIDSet
+    @ObservationIgnored private var injectedMessageIDs: BoundedIDSet
     /// Signed relay/carrier events already accepted. Kept separate from the
     /// loop caches so a mesh arrival can still mark loop suppression even when
     /// the relay copy won the race.
-    private var receivedEventIDs: BoundedIDSet
+    @ObservationIgnored private var receivedEventIDs: BoundedIDSet
     /// Authenticated radio IDs observed this session. These close the
     /// bridge-first race even before the UI pipeline flushes its radio row.
-    private var observedRadioMessageIDs: BoundedIDSet
+    @ObservationIgnored private var observedRadioMessageIDs: BoundedIDSet
     /// event ID -> untrusted radio hint. Event IDs own bridge
     /// dedup; this bounded reverse index is used only to replace bridge rows
     /// after the genuine radio packet has authenticated successfully.
-    private var injectedRadioAliases: [String: String] = [:]
-    private var injectedEventIDsByRadioID: [String: Set<String>] = [:]
-    private var injectedRadioAliasOrder: [String] = []
+    @ObservationIgnored private var injectedRadioAliases: [String: String] = [:]
+    @ObservationIgnored private var injectedEventIDsByRadioID: [String: Set<String>] = [:]
+    @ObservationIgnored private var injectedRadioAliasOrder: [String] = []
+    @ObservationIgnored private var nextAliasPruneThreshold: Int = Limits.maxTrackedRadioAliases + max(1, Limits.maxTrackedRadioAliases / 4)
 
     /// Cells the rendezvous subscription covers (own + neighbor ring).
-    private(set) var subscribedCells: Set<String> = []
+    @ObservationIgnored private(set) var subscribedCells: Set<String> = []
     /// Whether `activeCell` came from this device's own location fix rather
     /// than a nearby bridge peer's announce.
-    private var activeCellFromOwnLocation = false
+    @ObservationIgnored private var activeCellFromOwnLocation = false
     /// Whether the active (or resolved) rendezvous cell derives from this
     /// device's own location fix, so this device's own queued sends for it
     /// drop on revocation while peer-advertised bridging keeps working
@@ -237,21 +240,22 @@ final class BridgeService: ObservableObject {
         }
         return resolveCell()?.fromOwnLocation ?? false
     }
-    private var inboundEventTimes: [Date] = []
-    private var inboundEventTimesBySigner: [String: [Date]] = [:]
-    private var signatureVerificationTokens = Double(Limits.signatureVerificationAttemptsPerMinute)
-    private var signatureVerificationLastRefillAt: Date?
-    private var presenceTimerArmed = false
-    private var presenceTimerTask: Task<Void, Never>?
-    private var lastPresenceAt = Date.distantPast
+    @ObservationIgnored private var inboundEventTimes: [Date] = []
+    @ObservationIgnored private var inboundEventTimesBySigner: [String: [Date]] = [:]
+    @ObservationIgnored private var signatureVerificationTokens = Double(Limits.signatureVerificationAttemptsPerMinute)
+    @ObservationIgnored private var signatureVerificationLastRefillAt: Date?
+    @ObservationIgnored private var presenceTimerArmed = false
+    @ObservationIgnored private var presenceTimerTask: Task<Void, Never>?
+    @ObservationIgnored private var lastPresenceAt = Date.distantPast
 
     /// pubkey -> (lastSeen, last known nickname).
-    private var participants: [String: (lastSeen: Date, nickname: String?)] = [:]
+    @ObservationIgnored private var participants: [String: (lastSeen: Date, nickname: String?)] = [:]
+    @ObservationIgnored private var oldestParticipantSeenAt: Date = .distantFuture
 
-    private let defaults: UserDefaults
-    private let now: () -> Date
-    private let verifyEventSignature: (NostrEvent) -> Bool
-    private var privacyModeCancellable: AnyCancellable?
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let now: () -> Date
+    @ObservationIgnored private let verifyEventSignature: (NostrEvent) -> Bool
+    @ObservationIgnored private var privacyModeCancellable: AnyCancellable?
     private static let enabledKey = "bridge.userEnabled"
 
     var queuedUplinks: [CarrierRelayEngine.QueuedUplink] {
@@ -336,6 +340,7 @@ final class BridgeService: ObservableObject {
             inboundEventTimes.removeAll()
             inboundEventTimesBySigner.removeAll()
             participants.removeAll()
+            oldestParticipantSeenAt = .distantFuture
             bridgedPeerCount = 0
             bridgedParticipants = []
         }
@@ -367,6 +372,7 @@ final class BridgeService: ObservableObject {
         signatureVerificationTokens = Double(Limits.signatureVerificationAttemptsPerMinute)
         signatureVerificationLastRefillAt = nil
         participants.removeAll(keepingCapacity: false)
+        oldestParticipantSeenAt = .distantFuture
         bridgedPeerCount = 0
         bridgedParticipants = []
         injectedMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
@@ -375,6 +381,7 @@ final class BridgeService: ObservableObject {
         injectedRadioAliases.removeAll(keepingCapacity: false)
         injectedEventIDsByRadioID.removeAll(keepingCapacity: false)
         injectedRadioAliasOrder.removeAll(keepingCapacity: false)
+        nextAliasPruneThreshold = Limits.maxTrackedRadioAliases + max(1, Limits.maxTrackedRadioAliases / 4)
         onEnabledChanged?(false)
     }
 
@@ -412,34 +419,62 @@ final class BridgeService: ObservableObject {
         // Own cell + neighbors: islands straddling a cell edge still meet.
         // Publishes go to the own cell only; symmetric because both sides
         // subscribe to each other's cell via the neighbor ring.
-        let cells = [cell] + Geohash.neighbors(of: cell)
-        subscribedCells = Set(cells)
-        openSubscription?(cells)
-        SecureLogger.info("🌉 Bridge: rendezvous open for cell \(cell)", category: .courier)
-        publishPresence()
+        if openRendezvousSubscription(for: cell) {
+            SecureLogger.info("🌉 Bridge: rendezvous open for cell \(cell)", category: .courier)
+            publishPresence()
+        }
         armPresenceTimerIfNeeded()
     }
 
-    /// Re-opens the rendezvous subscription when relays come back online after
-    /// an outage during which the original `openSubscription` call was dropped
-    /// by the network activation gate. Idempotent when already registered.
+    /// Re-opens the rendezvous subscription when relays come back online or
+    /// the geo relay directory loads after the initial `openSubscription` call
+    /// was skipped. Idempotent when already registered.
     func ensureSubscriptionOpen() {
         guard isEnabled, let cell = activeCell else { return }
         if isSubscriptionRegistered?() == true { return }
+        if openRendezvousSubscription(for: cell) {
+            SecureLogger.info("🌉 Bridge: restored rendezvous subscription for cell \(cell)", category: .courier)
+        }
+    }
+
+    @discardableResult
+    private func openRendezvousSubscription(for cell: String) -> Bool {
         let cells = [cell] + Geohash.neighbors(of: cell)
         subscribedCells = Set(cells)
         openSubscription?(cells)
-        SecureLogger.info("🌉 Bridge: restored rendezvous subscription for cell \(cell)", category: .courier)
+        guard isEnabled else {
+            subscribedCells = []
+            return false
+        }
+        guard activeCell == cell else {
+            return false
+        }
+        guard isSubscriptionRegistered?() ?? true else {
+            subscribedCells = []
+            return false
+        }
+        return true
+    }
+
+    /// Discovery can create the bridge's first socket. Open before flushing,
+    /// which remains gated on a live relay connection.
+    func handleRelayDirectoryRefresh() {
+        ensureSubscriptionOpen()
+        flushQueuedUplinks()
     }
 
     /// The rendezvous cell: our own location when we have it, else the cell
     /// a reachable bridge gateway advertises in its announce.
     private func resolveCell() -> (cell: String, fromOwnLocation: Bool)? {
-        if let own = locationCell?(), !own.isEmpty {
-            return (String(own.prefix(Limits.cellPrecision)), true)
+        if let rawOwn = locationCell?(),
+           Geohash.isValidGeohash(rawOwn),
+           rawOwn.utf8.count >= Limits.cellPrecision {
+            return (String(rawOwn.lowercased().prefix(Limits.cellPrecision)), true)
         }
-        if let advertised = meshAdvertisedCell?(), Geohash.isValidGeohash(advertised) {
-            return (String(advertised.prefix(Limits.cellPrecision)), false)
+        if let rawAdvertised = meshAdvertisedCell?(),
+           Geohash.isValidGeohash(rawAdvertised),
+           rawAdvertised.utf8.count >= Limits.cellPrecision {
+            return (String(rawAdvertised.lowercased().prefix(Limits.cellPrecision)), false)
         }
         return nil
     }
@@ -506,7 +541,7 @@ final class BridgeService: ObservableObject {
     /// relay reconnect) can coincide, and same-second heartbeats are
     /// byte-identical events anyway.
     func publishPresence() {
-        guard isEnabled, let cell = activeCell, relaysConnected?() ?? false else { return }
+        guard isEnabled, let cell = activeCell, !subscribedCells.isEmpty, relaysConnected?() ?? false else { return }
         guard now().timeIntervalSince(lastPresenceAt) >= 30 else { return }
         lastPresenceAt = now()
         guard let identity = try? deriveIdentity?(cell),
@@ -530,7 +565,12 @@ final class BridgeService: ObservableObject {
             // taken from a bridge peer, so it must go once that peer is no
             // longer reachable. Without a cell this also asks for a fix,
             // which recovers a launch that raced the permission callback.
+            let previousCell = self.activeCell
             self.refreshRendezvous()
+            if self.activeCell == previousCell,
+               self.subscribedCells.isEmpty || self.isSubscriptionRegistered?() == false {
+                self.ensureSubscriptionOpen()
+            }
             // Location refresh: migrates cells on a moving device.
             if self.activeCell != nil {
                 self.requestLocationFix?()
@@ -630,7 +670,8 @@ final class BridgeService: ObservableObject {
             removeInjectedInbound?(eventID)
             injectedRadioAliases.removeValue(forKey: eventID)
         }
-        injectedRadioAliasOrder.removeAll { eventIDs.contains($0) }
+        // Leave removed IDs lazily tombstoned in `injectedRadioAliasOrder`;
+        // `recordRadioAlias` compacts dead tombstones in amortized O(1).
 
         // A relay event can already be waiting inside the multi-gateway jitter
         // window. Remove it now so it cannot consume BLE airtime after the
@@ -842,20 +883,26 @@ final class BridgeService: ObservableObject {
         injectedRadioAliases[eventID] = radioMessageID
         injectedEventIDsByRadioID[radioMessageID, default: []].insert(eventID)
         injectedRadioAliasOrder.append(eventID)
-        guard injectedRadioAliasOrder.count > Limits.maxTrackedRadioAliases,
-              let isInjectedInboundPresent else { return }
+        guard injectedRadioAliasOrder.count >= nextAliasPruneThreshold else { return }
 
         // Arrival order and signed event timestamps are independent. The
         // conversation cap trims by timestamp, so blindly evicting the oldest
         // alias could discard the proof for a still-visible row and then
         // actively delete that history. Prune only aliases whose exact row is
         // already absent; temporary overflow is safer than losing radio-wins
-        // reconciliation for any visible bridge message.
-        var overflow = injectedRadioAliasOrder.count - Limits.maxTrackedRadioAliases
+        // reconciliation for any visible bridge message. Amortize pruning via
+        // a high-water threshold + backoff so sustained live bursts stay O(1)
+        // amortized instead of rescanning on every insert.
+        let beforeCount = injectedRadioAliasOrder.count
+        var overflow = max(0, injectedRadioAliases.count - Limits.maxTrackedRadioAliases)
         var retained: [String] = []
-        retained.reserveCapacity(injectedRadioAliasOrder.count)
+        retained.reserveCapacity(beforeCount)
         for candidate in injectedRadioAliasOrder {
-            if overflow > 0, !isInjectedInboundPresent(candidate) {
+            guard injectedRadioAliases[candidate] != nil else {
+                // Lazy tombstone removed by `handleAuthenticatedRadioMessage`.
+                continue
+            }
+            if overflow > 0, let isInjectedInboundPresent, !isInjectedInboundPresent(candidate) {
                 if let removedRadioID = injectedRadioAliases.removeValue(forKey: candidate) {
                     injectedEventIDsByRadioID[removedRadioID]?.remove(candidate)
                     if injectedEventIDsByRadioID[removedRadioID]?.isEmpty == true {
@@ -868,11 +915,24 @@ final class BridgeService: ObservableObject {
             }
         }
         injectedRadioAliasOrder = retained
+        let baseIncrement = max(1, Limits.maxTrackedRadioAliases / 4)
+        if retained.count <= Limits.maxTrackedRadioAliases {
+            nextAliasPruneThreshold = Limits.maxTrackedRadioAliases + baseIncrement
+        } else {
+            let reclaimed = beforeCount - retained.count
+            let increment = (reclaimed * 10 < beforeCount)
+                ? max(baseIncrement, retained.count / 4)
+                : baseIncrement
+            nextAliasPruneThreshold = retained.count + increment
+        }
     }
 
     private func recordParticipant(_ pubkey: String, nickname: String?) {
-        let cutoff = now().addingTimeInterval(-Limits.participantFreshnessSeconds)
-        participants = participants.filter { $0.value.lastSeen >= cutoff }
+        let timestamp = now()
+        let cutoff = timestamp.addingTimeInterval(-Limits.participantFreshnessSeconds)
+        if oldestParticipantSeenAt < cutoff {
+            pruneExpiredParticipants(cutoff: cutoff)
+        }
         if participants[pubkey] == nil, participants.count >= Limits.maxParticipants,
            let oldest = participants.min(by: { $0.value.lastSeen < $1.value.lastSeen })?.key {
             participants.removeValue(forKey: oldest)
@@ -881,22 +941,34 @@ final class BridgeService: ObservableObject {
         // Presence events carry no nickname, so a known name is never
         // forgotten. Radio hints deliberately do not mutate this record.
         participants[pubkey] = (
-            lastSeen: now(),
+            lastSeen: timestamp,
             nickname: nickname?.trimmedOrNilIfEmpty ?? previous?.nickname
         )
+        if timestamp < oldestParticipantSeenAt {
+            oldestParticipantSeenAt = timestamp
+        }
         recomputeBridgedCount()
     }
 
     private func pruneParticipants() {
         let cutoff = now().addingTimeInterval(-Limits.participantFreshnessSeconds)
-        participants = participants.filter { $0.value.lastSeen >= cutoff }
+        if oldestParticipantSeenAt < cutoff {
+            pruneExpiredParticipants(cutoff: cutoff)
+        }
         recomputeBridgedCount()
     }
 
+    private func pruneExpiredParticipants(cutoff: Date) {
+        participants = participants.filter { $0.value.lastSeen >= cutoff }
+        var minSeen = Date.distantFuture
+        for entry in participants.values where entry.lastSeen < minSeen {
+            minSeen = entry.lastSeen
+        }
+        oldestParticipantSeenAt = minSeen
+    }
+
     private func recomputeBridgedCount() {
-        let cutoff = now().addingTimeInterval(-Limits.participantFreshnessSeconds)
         let visible = participants
-            .filter { $0.value.lastSeen >= cutoff }
             .map { BridgedParticipant(pubkey: $0.key, nickname: $0.value.nickname, lastSeen: $0.value.lastSeen) }
             .sorted { $0.lastSeen > $1.lastSeen }
         if visible.count != bridgedPeerCount {
@@ -965,7 +1037,7 @@ final class BridgeService: ObservableObject {
     /// verification — callers dedup/rate-limit first, Schnorr-verify last.
     private func structurallyValidEvent(from carrier: NostrCarrierPacket) -> (event: NostrEvent, kind: RendezvousKind)? {
         guard carrier.eventJSON.count <= NostrCarrierPacket.maxEventJSONBytes,
-              Geohash.isValidGeohash(carrier.geohash),
+              GatewayService.isValidGeohash(carrier.geohash),
               let event = carrier.event(),
               let kind = classify(event, cell: carrier.geohash) else {
             return nil

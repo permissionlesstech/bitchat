@@ -132,7 +132,11 @@ extension NostrRelayManager {
 
     func subscriptionStateExists(id: String, requestState: SubscriptionRequestState) -> Bool {
         guard !requestState.relayURLs.isEmpty else { return true }
-        return requestState.relayURLs.allSatisfy { url in
+        let activeURLs = requestState.relayURLs.filter {
+            !isPermanentlyFailed(RelayPoolKey(url: $0, context: requestState.isolationContext))
+        }
+        guard !activeURLs.isEmpty else { return true }
+        return activeURLs.allSatisfy { url in
             let poolKey = RelayPoolKey(url: url, context: requestState.isolationContext)
             return pendingSubscriptions[poolKey]?[id]?.messageString == requestState.messageString ||
                 subscriptions[poolKey]?.contains(id) == true
@@ -219,12 +223,15 @@ extension NostrRelayManager {
             return
         }
 
-        if requestState.relayURLs.isEmpty {
+        let activeURLs = Set(requestState.relayURLs.filter {
+            !isPermanentlyFailed(RelayPoolKey(url: $0, context: requestState.isolationContext))
+        })
+        if activeURLs.isEmpty {
             parked.callback()
         } else {
             startEOSETracking(
                 id: id,
-                relayURLs: requestState.relayURLs,
+                relayURLs: activeURLs,
                 allowsEOSEGrace: parked.allowsEOSEGrace,
                 keepsTargetsUntilFirstSend: true,
                 callback: parked.callback
@@ -249,10 +256,16 @@ extension NostrRelayManager {
         if isPermanentlyFailed(poolKey) {
             return
         }
-        if let index = relayIndexByKey[poolKey],
-           relayStates[index].reconnectAttempts >= maxReconnectAttempts {
-            relayStates[index].reconnectAttempts = 0
-            relayStates[index].lastError = nil
+        if let index = relayIndexByKey[poolKey] {
+            if let nextReconnectTime = relayStates[index].nextReconnectTime,
+               dependencies.now() < nextReconnectTime {
+                return
+            }
+            relayStates[index].nextReconnectTime = nil
+            if relayStates[index].reconnectAttempts >= maxReconnectAttempts {
+                relayStates[index].reconnectAttempts = 0
+                relayStates[index].lastError = nil
+            }
         }
 
         if shouldWaitForTorBeforeConnecting {
@@ -264,7 +277,7 @@ extension NostrRelayManager {
         let session = dependencies.makeSessionForContext?(poolKey.context) ?? dependencies.makeSession()
         let task = session.webSocketTask(with: url)
 
-        connections[poolKey] = task
+        storeConnection(task, for: poolKey)
         idleTeardownTokens.removeValue(forKey: poolKey)
         task.resume()
 
@@ -273,68 +286,110 @@ extension NostrRelayManager {
         receiveMessage(from: task, poolKey: poolKey, connectionID: connectionID)
 
         let connectGeneration = connectionGeneration
-        let handled = OSAllocatedUnfairLock(initialState: false)
         cancelConnectTimeoutTask(for: poolKey)
-        let timeoutSeconds = connectPingTimeoutSeconds
-        if timeoutSeconds > 0 {
-            let timeoutNs = UInt64(timeoutSeconds * 1_000_000_000)
-            connectTimeoutTasks[poolKey] = Task { @MainActor [weak self, weak task] in
-                try? await Task.sleep(nanoseconds: timeoutNs)
-                guard !Task.isCancelled else { return }
-                let shouldHandle = handled.withLock { alreadyHandled -> Bool in
-                    if alreadyHandled { return false }
-                    alreadyHandled = true
-                    return true
-                }
-                guard shouldHandle,
-                      let self,
-                      let task,
-                      self.connectionGeneration == connectGeneration,
-                      self.connections[poolKey] === task else { return }
-                self.connectTimeoutTasks.removeValue(forKey: poolKey)
+        connectTimeoutTasks[poolKey] = sendBoundedPing(
+            on: task,
+            timeoutSeconds: connectPingTimeoutSeconds
+        ) { [weak self, weak task] outcome in
+            guard let self,
+                  let task,
+                  self.connectionGeneration == connectGeneration,
+                  self.connections[poolKey] === task else { return }
+            self.cancelConnectTimeoutTask(for: poolKey)
+            switch outcome {
+            case .timedOut:
                 SecureLogger.warning("⏱️ Timed out connecting to Nostr relay \(poolKey.pipelineKey)", category: .nostr)
-                let timeoutError = URLError(.timedOut)
-                self.updateRelayStatus(poolKey, isConnected: false, error: timeoutError)
                 self.handleDisconnection(
                     poolKey: poolKey,
-                    error: timeoutError,
+                    error: URLError(.timedOut),
+                    connection: task
+                )
+            case .pong(nil):
+                SecureLogger.debug("✅ Connected to Nostr relay: \(poolKey.pipelineKey)", category: .nostr)
+                self.updateRelayStatus(poolKey, isConnected: true)
+                self.flushPendingSubscriptions(for: poolKey)
+                self.scheduleKeepalivePing(for: poolKey, connection: task, generation: connectGeneration)
+            case .pong(let error?):
+                SecureLogger.error(
+                    "❌ Failed to connect to Nostr relay \(poolKey.pipelineKey): \(Self.diagnosticDescription(for: error, viaTor: self.shouldUseTor))",
+                    category: .nostr
+                )
+                self.handleDisconnection(
+                    poolKey: poolKey,
+                    error: error,
                     connection: task
                 )
             }
         }
-        task.sendPing { [weak self] error in
-            let shouldHandle = handled.withLock { alreadyHandled -> Bool in
-                if alreadyHandled { return false }
-                alreadyHandled = true
-                return true
-            }
-            guard shouldHandle else { return }
-            Task { @MainActor [weak self] in
-                guard let self, self.connections[poolKey] === task else { return }
-                self.cancelConnectTimeoutTask(for: poolKey)
-                if error == nil {
-                    SecureLogger.debug("✅ Connected to Nostr relay: \(poolKey.pipelineKey)", category: .nostr)
-                    self.updateRelayStatus(poolKey, isConnected: true)
-                    self.flushPendingSubscriptions(for: poolKey)
-                    self.scheduleKeepalivePing(for: poolKey, connection: task, generation: connectGeneration)
-                } else {
-                    SecureLogger.error("❌ Failed to connect to Nostr relay \(poolKey.pipelineKey): \(error?.localizedDescription ?? "Unknown error")", category: .nostr)
-                    self.updateRelayStatus(poolKey, isConnected: false, error: error)
-                    self.handleDisconnection(
-                        poolKey: poolKey,
-                        error: error ?? NSError(domain: "NostrRelay", code: -1, userInfo: nil),
-                        connection: task
-                    )
-                }
-            }
+    }
+
+    nonisolated static func diagnosticDescription(for error: Error, viaTor: Bool) -> String {
+        let ns = error as NSError
+        if viaTor && ns.domain == NSURLErrorDomain && ns.code == NSURLErrorBadURL {
+            // CFNetwork maps Tor SOCKS5 connect failures (e.g. RFC 1928 status 5:
+            // connection refused / exit blocked) to NSURLErrorBadURL (-1000).
+            return "Tor SOCKS5 connection refused or blocked (CFNetwork NSURLErrorBadURL -1000)"
         }
+        return error.localizedDescription
     }
 
     nonisolated static let defaultConnectPingTimeoutSeconds: TimeInterval = 20.0
-    nonisolated static let keepalivePingIntervalSeconds: TimeInterval = 45.0
+    nonisolated static let defaultKeepalivePingIntervalSeconds: TimeInterval = 45.0
+    nonisolated static let defaultKeepalivePongTimeoutSeconds: TimeInterval = 15.0
     nonisolated static let stalledTorRestartCooldownSeconds: TimeInterval = 120.0
+    nonisolated static let stalledTorRestartMaxCooldownSeconds: TimeInterval = 1800.0
     nonisolated static let sendTriggeredRecoveryCooldownSeconds: TimeInterval = 5.0
     nonisolated static let stalledTorFailedWaveThreshold: Int = 2
+
+    /// Minimum time after the last stalled-Tor restart before the next one:
+    /// 120s after the first, doubling after each restart that brought no DM
+    /// relay back, capped at 30 minutes.
+    nonisolated static func stalledTorRestartCooldown(afterConsecutiveRestarts restarts: Int) -> TimeInterval {
+        let doublings = min(max(restarts - 1, 0), 16)
+        return min(
+            stalledTorRestartCooldownSeconds * pow(2.0, Double(doublings)),
+            stalledTorRestartMaxCooldownSeconds
+        )
+    }
+
+    enum BoundedPingOutcome: Sendable {
+        case pong(Error?)
+        case timedOut
+    }
+
+    func sendBoundedPing(
+        on connection: NostrRelayConnectionProtocol,
+        timeoutSeconds: TimeInterval,
+        onCompletion: @escaping @MainActor @Sendable (BoundedPingOutcome) -> Void
+    ) -> Task<Void, Never>? {
+        let settled = OSAllocatedUnfairLock(initialState: false)
+        let timeoutTask: Task<Void, Never>? = timeoutSeconds > 0
+            ? Task { @MainActor in
+                try? await Task.sleep(for: .seconds(timeoutSeconds))
+                guard !Task.isCancelled else { return }
+                let shouldHandle = settled.withLock { alreadySettled -> Bool in
+                    guard !alreadySettled else { return false }
+                    alreadySettled = true
+                    return true
+                }
+                guard shouldHandle else { return }
+                onCompletion(.timedOut)
+            }
+            : nil
+        connection.sendPing { error in
+            let shouldHandle = settled.withLock { alreadySettled -> Bool in
+                guard !alreadySettled else { return false }
+                alreadySettled = true
+                return true
+            }
+            guard shouldHandle else { return }
+            timeoutTask?.cancel()
+            Task { @MainActor in
+                onCompletion(.pong(error))
+            }
+        }
+        return timeoutTask
+    }
 
     func cancelConnectTimeoutTask(for poolKey: RelayPoolKey) {
         connectTimeoutTasks.removeValue(forKey: poolKey)?.cancel()
@@ -348,118 +403,148 @@ extension NostrRelayManager {
     }
 
     func cancelKeepaliveTask(for poolKey: RelayPoolKey) {
-        keepaliveTokens.removeValue(forKey: poolKey)
-        keepaliveTasks.removeValue(forKey: poolKey)?.cancel()
+        keepalives.removeValue(forKey: poolKey)?.task?.cancel()
     }
 
     func cancelAllKeepaliveTasks() {
-        keepaliveTokens.removeAll(keepingCapacity: false)
-        for task in keepaliveTasks.values {
-            task.cancel()
+        for state in keepalives.values {
+            state.task?.cancel()
         }
-        keepaliveTasks.removeAll(keepingCapacity: false)
+        keepalives.removeAll(keepingCapacity: false)
     }
 
-    nonisolated static let keepalivePongTimeoutSeconds: TimeInterval = 15.0
+    private func isKeepaliveCurrent(
+        for poolKey: RelayPoolKey,
+        token: UUID,
+        connection: NostrRelayConnectionProtocol,
+        generation: Int
+    ) -> Bool {
+        guard let state = keepalives[poolKey] else { return false }
+        return state.token == token
+            && state.connection === connection
+            && state.generation == generation
+            && connectionGeneration == generation
+            && connections[poolKey] === connection
+    }
 
     func scheduleKeepalivePing(
         for poolKey: RelayPoolKey,
         connection: NostrRelayConnectionProtocol,
-        generation: Int,
-        intervalSeconds: TimeInterval = keepalivePingIntervalSeconds,
-        pongTimeoutSeconds: TimeInterval = keepalivePongTimeoutSeconds,
-        ignoreTestGuard: Bool = false
+        generation: Int
     ) {
-        guard ignoreTestGuard || !TestEnvironment.isRunningTests else { return }
+        guard isKeepaliveEnabled else { return }
         cancelKeepaliveTask(for: poolKey)
         let token = UUID()
-        keepaliveTokens[poolKey] = token
-        let intervalNs = UInt64(max(0, intervalSeconds) * 1_000_000_000)
-        keepaliveTasks[poolKey] = Task { @MainActor [weak self, weak connection] in
-            if intervalNs > 0 {
-                try? await Task.sleep(nanoseconds: intervalNs)
+        let intervalSeconds = keepaliveIntervalSeconds
+        let sleepTask = Task { @MainActor [weak self, weak connection] in
+            if intervalSeconds > 0 {
+                try? await Task.sleep(for: .seconds(intervalSeconds))
             }
             guard !Task.isCancelled,
                   let self,
                   let connection,
-                  self.keepaliveTokens[poolKey] == token,
-                  self.connectionGeneration == generation,
-                  self.connections[poolKey] === connection else { return }
+                  self.isKeepaliveCurrent(
+                      for: poolKey,
+                      token: token,
+                      connection: connection,
+                      generation: generation
+                  ) else { return }
             self.sendKeepalivePing(
                 for: poolKey,
                 connection: connection,
                 generation: generation,
-                token: token,
-                intervalSeconds: intervalSeconds,
-                pongTimeoutSeconds: pongTimeoutSeconds,
-                ignoreTestGuard: ignoreTestGuard
+                token: token
             )
         }
+        keepalives[poolKey] = KeepaliveState(
+            token: token,
+            connection: connection,
+            generation: generation,
+            phase: .sleeping,
+            task: sleepTask
+        )
     }
 
-    func sendKeepalivePing(
+    func probeKeepaliveNowIfIdle(for poolKey: RelayPoolKey) {
+        guard isKeepaliveEnabled,
+              let connection = connectedConnection(for: poolKey) else { return }
+        let generation = connectionGeneration
+        if let existing = keepalives[poolKey],
+           existing.phase == .awaitingPong,
+           existing.connection === connection,
+           existing.generation == generation {
+            return
+        }
+        cancelKeepaliveTask(for: poolKey)
+        let token = UUID()
+        keepalives[poolKey] = KeepaliveState(
+            token: token,
+            connection: connection,
+            generation: generation,
+            phase: .awaitingPong,
+            task: nil
+        )
+        sendKeepalivePing(
+            for: poolKey,
+            connection: connection,
+            generation: generation,
+            token: token
+        )
+    }
+
+    private func sendKeepalivePing(
         for poolKey: RelayPoolKey,
         connection: NostrRelayConnectionProtocol,
         generation: Int,
-        token: UUID,
-        intervalSeconds: TimeInterval,
-        pongTimeoutSeconds: TimeInterval = keepalivePongTimeoutSeconds,
-        ignoreTestGuard: Bool
+        token: UUID
     ) {
-        let handled = OSAllocatedUnfairLock(initialState: false)
-        let timeoutNs = UInt64(max(0, pongTimeoutSeconds) * 1_000_000_000)
-        if timeoutNs > 0 {
-            keepaliveTasks[poolKey] = Task { @MainActor [weak self, weak connection] in
-                try? await Task.sleep(nanoseconds: timeoutNs)
-                guard !Task.isCancelled else { return }
-                let shouldHandle = handled.withLock { alreadyHandled -> Bool in
-                    if alreadyHandled { return false }
-                    alreadyHandled = true
-                    return true
-                }
-                guard shouldHandle,
-                      let self,
-                      let connection,
-                      self.keepaliveTokens[poolKey] == token,
-                      self.connectionGeneration == generation,
-                      self.connections[poolKey] === connection else { return }
+        let timeoutTask = sendBoundedPing(
+            on: connection,
+            timeoutSeconds: keepalivePongTimeoutSeconds
+        ) { [weak self, weak connection] outcome in
+            guard let self,
+                  let connection,
+                  self.isKeepaliveCurrent(
+                      for: poolKey,
+                      token: token,
+                      connection: connection,
+                      generation: generation
+                  ) else { return }
+            self.keepalives[poolKey]?.task?.cancel()
+            self.keepalives[poolKey]?.task = nil
+            switch outcome {
+            case .timedOut:
                 SecureLogger.debug("💔 Relay keepalive pong timed out for \(poolKey.pipelineKey)", category: .nostr)
                 self.handleDisconnection(
                     poolKey: poolKey,
                     error: URLError(.timedOut),
                     connection: connection
                 )
+            case .pong(let error?):
+                SecureLogger.debug(
+                    "💔 Relay keepalive ping failed for \(poolKey.pipelineKey): \(Self.diagnosticDescription(for: error, viaTor: self.shouldUseTor))",
+                    category: .nostr
+                )
+                self.handleDisconnection(
+                    poolKey: poolKey,
+                    error: error,
+                    connection: connection
+                )
+            case .pong(nil):
+                self.scheduleKeepalivePing(
+                    for: poolKey,
+                    connection: connection,
+                    generation: generation
+                )
             }
         }
-        connection.sendPing { [weak self, weak connection] error in
-            let shouldHandle = handled.withLock { alreadyHandled -> Bool in
-                if alreadyHandled { return false }
-                alreadyHandled = true
-                return true
-            }
-            guard shouldHandle else { return }
-            Task { @MainActor [weak self, weak connection] in
-                guard let self,
-                      let connection,
-                      self.keepaliveTokens[poolKey] == token,
-                      self.connectionGeneration == generation,
-                      self.connections[poolKey] === connection else { return }
-                self.keepaliveTasks.removeValue(forKey: poolKey)?.cancel()
-                if let error {
-                    SecureLogger.debug("💔 Relay keepalive ping failed for \(poolKey.pipelineKey): \(error.localizedDescription)", category: .nostr)
-                    self.handleDisconnection(poolKey: poolKey, error: error, connection: connection)
-                } else {
-                    self.scheduleKeepalivePing(
-                        for: poolKey,
-                        connection: connection,
-                        generation: generation,
-                        intervalSeconds: intervalSeconds,
-                        pongTimeoutSeconds: pongTimeoutSeconds,
-                        ignoreTestGuard: ignoreTestGuard
-                    )
-                }
-            }
-        }
+        keepalives[poolKey] = KeepaliveState(
+            token: token,
+            connection: connection,
+            generation: generation,
+            phase: .awaitingPong,
+            task: timeoutTask
+        )
     }
 
     func flushPendingSubscriptions(for poolKey: RelayPoolKey) {
@@ -480,12 +565,15 @@ extension NostrRelayManager {
             subscriptions[poolKey, default: []].insert(id)
             pendingSubscriptions[poolKey]?.removeValue(forKey: id)
             markEOSESubscribed(id: id, poolKey: poolKey)
+            let sendGeneration = connectionGeneration
             connection.send(.string(messageString)) { [weak self, weak connection] error in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
+                Task { @MainActor [weak self, weak connection] in
+                    guard let self,
+                          self.connectionGeneration == sendGeneration,
+                          let connection,
+                          self.connections[poolKey] === connection else { return }
                     if let error = error {
                         SecureLogger.error("❌ Failed to send pending subscription to \(poolKey.pipelineKey): \(error)", category: .nostr)
-                        guard let connection, self.connections[poolKey] === connection else { return }
                         self.subscriptions[poolKey]?.remove(id)
                         if self.subscriptionRequestState[id]?.isolationContext == poolKey.context {
                             self.queuePendingSubscription(id: id, messageString: messageString, for: poolKey)
@@ -500,8 +588,7 @@ extension NostrRelayManager {
                                 self.eoseTrackers[id] = tracker
                             }
                         }
-                    } else if let connection, self.connections[poolKey] === connection,
-                              self.subscriptionRequestState[id]?.isolationContext == poolKey.context {
+                    } else if self.subscriptionRequestState[id]?.isolationContext == poolKey.context {
                         self.eoseTrackers[id]?.hasSentREQ = true
                     }
                 }
@@ -532,7 +619,30 @@ extension NostrRelayManager {
         }
     }
 
-    func deliverVerifiedInboundEvent(subscriptionID subId: String, event: NostrEvent, from poolKey: RelayPoolKey) {
+    func deliverVerifiedInboundEvents(
+        _ batch: [(subId: String, event: NostrEvent, expectedResetEpoch: UInt64)],
+        from poolKey: RelayPoolKey
+    ) {
+        if !batch.isEmpty, invalidSignatureStrikes[poolKey] != nil {
+            maybeResetInvalidSignatureEscalationForHealthyConnection(for: poolKey, now: dependencies.now())
+        }
+        for item in batch {
+            deliverVerifiedInboundEvent(
+                subscriptionID: item.subId,
+                event: item.event,
+                from: poolKey,
+                expectedResetEpoch: item.expectedResetEpoch
+            )
+        }
+    }
+
+    func deliverVerifiedInboundEvent(
+        subscriptionID subId: String,
+        event: NostrEvent,
+        from poolKey: RelayPoolKey,
+        expectedResetEpoch: UInt64
+    ) {
+        guard inboundRouter.currentResetEpoch() == expectedResetEpoch else { return }
         if let expectedContext = subscriptionRequestState[subId]?.isolationContext,
            expectedContext != poolKey.context {
             SecureLogger.warning(
@@ -554,7 +664,12 @@ extension NostrRelayManager {
         }
     }
 
-    func handleParsedMessage(_ parsed: ParsedInbound, from poolKey: RelayPoolKey) {
+    func handleParsedMessage(
+        _ parsed: ParsedInbound,
+        from poolKey: RelayPoolKey,
+        expectedResetEpoch: UInt64
+    ) {
+        guard inboundRouter.currentResetEpoch() == expectedResetEpoch else { return }
         switch parsed {
         case .event:
             assertionFailure("inbound EVENT bypassed the verified pipeline")
@@ -586,6 +701,7 @@ extension NostrRelayManager {
             }
         case .ok(let eventId, let success, let reason):
             resolveConfirmedSend(eventID: eventId, poolKey: poolKey, accepted: success)
+            resolveFireAndForgetOK(eventID: eventId, poolKey: poolKey, accepted: success)
             if success {
                 _ = Self.removePendingGiftWrap(id: eventId)
                 SecureLogger.debug("✅ Accepted id=\(eventId.prefix(16))… relay=\(poolKey.pipelineKey)", category: .nostr)
@@ -620,14 +736,19 @@ extension NostrRelayManager {
     ) {
         SecureLogger.debug("📤 Send kind=\(event.kind) id=\(event.id.prefix(16))… relay=\(poolKey.pipelineKey)", category: .nostr)
 
-        connection.send(.string(encodedMessage)) { [weak self] error in
-            Task { @MainActor [weak self] in
+        let sendGeneration = connectionGeneration
+        connection.send(.string(encodedMessage)) { [weak self, weak connection] error in
+            Task { @MainActor [weak self, weak connection] in
+                guard let self,
+                      self.connectionGeneration == sendGeneration,
+                      let connection,
+                      self.connections[poolKey] === connection else { return }
                 if let error = error {
                     SecureLogger.error("❌ Failed to send event to \(poolKey.pipelineKey): \(error)", category: .nostr)
                     completion?(false)
                 } else {
-                    if let index = self?.relayIndexByKey[poolKey] {
-                        self?.relayStates[index].messagesSent += 1
+                    if let index = self.relayIndexByKey[poolKey] {
+                        self.relayStates[index].messagesSent += 1
                     }
                     completion?(true)
                 }
@@ -636,6 +757,7 @@ extension NostrRelayManager {
     }
 
     func updateRelayStatus(_ poolKey: RelayPoolKey, isConnected: Bool, error: Error? = nil) {
+        let now = dependencies.now()
         if let index = relayIndexByKey[poolKey] {
             relayStates[index].isConnected = isConnected
             relayStates[index].lastError = error
@@ -643,7 +765,15 @@ extension NostrRelayManager {
                 relayStates[index].reconnectAttempts = 0
                 relayStates[index].nextReconnectTime = nil
             } else {
-                relayStates[index].lastDisconnectedAt = dependencies.now()
+                relayStates[index].lastDisconnectedAt = now
+            }
+        }
+        if invalidSignatureStrikes[poolKey] != nil {
+            if isConnected {
+                invalidSignatureStrikes[poolKey]?.connectedAt = now
+                invalidSignatureStrikes[poolKey]?.cooldownUntil = nil
+            } else {
+                invalidSignatureStrikes[poolKey]?.connectedAt = nil
             }
         }
         updateConnectionStatus()
@@ -652,6 +782,7 @@ extension NostrRelayManager {
                 dmTorFailedPoolsInCurrentWave.removeAll()
                 dmTorFailedWaveCount = 0
                 lastStalledTorRestartAt = nil
+                consecutiveStalledTorRestarts = 0
             }
             flushConfirmedSendsAwaitingConnect(for: poolKey)
             flushMessageQueue(for: poolKey)
@@ -668,6 +799,12 @@ extension NostrRelayManager {
         }
         if nextDMConnected != isDMRelayConnected {
             isDMRelayConnected = nextDMConnected
+        }
+        let nextFeedConnected = relayStates.contains {
+            $0.isConnected && $0.isolationContext == .nostrFeed && defaultRelaySet.contains($0.url)
+        }
+        if nextFeedConnected != isFeedRelayConnected {
+            isFeedRelayConnected = nextFeedConnected
         }
     }
 
@@ -722,8 +859,14 @@ extension NostrRelayManager {
         connection: NostrRelayConnectionProtocol? = nil
     ) {
         if let connection, connections[poolKey] !== connection { return }
-        let removedConnection = connections.removeValue(forKey: poolKey)
+        let removedConnection = removeConnection(for: poolKey)
         removedConnection?.cancel(with: .goingAway, reason: nil)
+        if let removedConnection {
+            requeueInFlightFireAndForgetWrites(for: poolKey, connectionID: ObjectIdentifier(removedConnection))
+        }
+        if invalidSignatureStrikes[poolKey] != nil {
+            maybeResetInvalidSignatureEscalationForHealthyConnection(for: poolKey, now: dependencies.now())
+        }
         syncActiveGeohashContexts()
         idleTeardownTokens.removeValue(forKey: poolKey)
         cancelConnectTimeoutTask(for: poolKey)
@@ -758,10 +901,11 @@ extension NostrRelayManager {
                 relayStates[index].nextReconnectTime = nil
             }
             pendingSubscriptions[poolKey] = nil
-            // Standing default DM pools must not stay dead forever after a
-            // transient DNS/WAF outage: schedule a cooldown retry so they
-            // recover automatically once `failureCooldownSeconds` elapses.
-            if isStandingDefaultPool(poolKey) && allowDefaultRelays {
+            // Standing default DM pools, and feed pools with a registered
+            // subscription, must not stay dead forever after a transient
+            // DNS/WAF outage: schedule a cooldown retry so they recover
+            // automatically once `failureCooldownSeconds` elapses.
+            if recoversAfterFailureCooldown(poolKey) && allowDefaultRelays {
                 scheduleStandingPoolCooldownRetry(for: poolKey, delay: backoffPolicy.failureCooldownSeconds + 1.0)
             }
             return
@@ -773,7 +917,7 @@ extension NostrRelayManager {
 
         if relayStates[index].reconnectAttempts >= maxReconnectAttempts {
             SecureLogger.warning("Max reconnection attempts (\(maxReconnectAttempts)) reached for \(poolKey.pipelineKey)", category: .nostr)
-            if isStandingDefaultPool(poolKey) && allowDefaultRelays {
+            if recoversAfterFailureCooldown(poolKey) && allowDefaultRelays {
                 let retryDelay = isDMRelayConnected
                     ? backoffPolicy.failureCooldownSeconds + 1.0
                     : backoffPolicy.maxBackoffInterval
@@ -796,13 +940,18 @@ extension NostrRelayManager {
         )
 
         let gen = connectionGeneration
+        let expectedAttempt = relayStates[index].reconnectAttempts
         dependencies.scheduleAfter(backoffInterval) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 guard gen == self.connectionGeneration else { return }
-                if self.relayIndexByKey[poolKey] != nil {
-                    self.connectToRelayPool(poolKey)
+                guard let currentIndex = self.relayIndexByKey[poolKey],
+                      self.relayStates[currentIndex].nextReconnectTime == nextReconnectTime,
+                      self.relayStates[currentIndex].reconnectAttempts == expectedAttempt else {
+                    return
                 }
+                self.relayStates[currentIndex].nextReconnectTime = nil
+                self.connectToRelayPool(poolKey)
             }
         }
     }
@@ -841,11 +990,13 @@ extension NostrRelayManager {
                dependencies.torIsForeground(),
                dependencies.restartTorForStalledCircuits != nil {
                 let now = dependencies.now()
+                let cooldown = Self.stalledTorRestartCooldown(afterConsecutiveRestarts: consecutiveStalledTorRestarts)
                 let cooldownPassed = lastStalledTorRestartAt.map {
-                    now.timeIntervalSince($0) >= Self.stalledTorRestartCooldownSeconds
+                    now.timeIntervalSince($0) >= cooldown
                 } ?? true
                 if cooldownPassed {
                     lastStalledTorRestartAt = now
+                    consecutiveStalledTorRestarts += 1
                     dmTorFailedWaveCount = 0
                     SecureLogger.warning(
                         "🔄 All DM relays failed across consecutive Tor circuits while Tor reported ready; restarting Arti",
@@ -868,8 +1019,9 @@ extension NostrRelayManager {
     }
 
     private func scheduleStandingPoolCooldownRetry(for poolKey: RelayPoolKey, delay: TimeInterval) {
+        let scheduledReconnectTime = dependencies.now().addingTimeInterval(delay)
         if let index = relayIndexByKey[poolKey] {
-            relayStates[index].nextReconnectTime = dependencies.now().addingTimeInterval(delay)
+            relayStates[index].nextReconnectTime = scheduledReconnectTime
         }
         let gen = connectionGeneration
         dependencies.scheduleAfter(delay) { [weak self] in
@@ -877,9 +1029,10 @@ extension NostrRelayManager {
                 guard let self,
                       gen == self.connectionGeneration,
                       self.dependencies.activationAllowed(),
-                      self.isStandingDefaultPool(poolKey),
+                      self.recoversAfterFailureCooldown(poolKey),
                       self.allowDefaultRelays,
                       let index = self.relayIndexByKey[poolKey],
+                      self.relayStates[index].nextReconnectTime == scheduledReconnectTime,
                       !self.relayStates[index].isConnected,
                       self.connections[poolKey] == nil else { return }
                 self.relayStates[index].reconnectAttempts = 0
@@ -915,6 +1068,7 @@ extension NostrRelayManager {
             relayStates[index].reconnectAttempts = 0
             relayStates[index].nextReconnectTime = nil
             relayStates[index].lastError = nil
+            invalidSignatureStrikes.removeValue(forKey: poolKey)
             subscriptions.removeValue(forKey: poolKey)
             idleTeardownTokens.removeValue(forKey: poolKey)
             cancelConnectTimeoutTask(for: poolKey)
@@ -926,9 +1080,9 @@ extension NostrRelayManager {
                 resolveConfirmedSend(eventID: eventID, poolKey: poolKey, accepted: false)
             }
 
-            if let connection = connections[poolKey] {
+            if let connection = removeConnection(for: poolKey) {
+                requeueInFlightFireAndForgetWrites(for: poolKey, connectionID: ObjectIdentifier(connection))
                 connection.cancel(with: .goingAway, reason: nil)
-                connections.removeValue(forKey: poolKey)
                 teardownRelayInboundPipeline(for: poolKey)
             }
         }
@@ -953,6 +1107,15 @@ extension NostrRelayManager {
     #if DEBUG
     var debugPendingMessageQueueCount: Int {
         messageQueue.count
+    }
+
+    var debugInFlightFireAndForgetWriteCount: Int {
+        inFlightFireAndForgetWrites.count
+    }
+
+    func debugInvalidSignatureStrikeCount(for relayUrl: String) -> Int {
+        let normalized = NostrRelayURL.normalized(relayUrl) ?? relayUrl
+        return invalidSignatureStrikes[RelayPoolKey(url: normalized, context: .nostrDM)]?.strikeTimestamps.count ?? 0
     }
 
     func debugPendingSubscriptionCount(
@@ -1000,25 +1163,6 @@ extension NostrRelayManager {
     func debugFlushMessageQueue() {
         flushMessageQueue(for: nil)
     }
-
-    func debugScheduleKeepalivePing(
-        for relayUrl: String,
-        isolationContext: TorURLSession.IsolationContext = .nostrDM,
-        intervalSeconds: TimeInterval,
-        pongTimeoutSeconds: TimeInterval = keepalivePongTimeoutSeconds
-    ) {
-        let normalized = NostrRelayURL.normalized(relayUrl) ?? relayUrl
-        let poolKey = RelayPoolKey(url: normalized, context: isolationContext)
-        guard let connection = connections[poolKey] else { return }
-        scheduleKeepalivePing(
-            for: poolKey,
-            connection: connection,
-            generation: connectionGeneration,
-            intervalSeconds: intervalSeconds,
-            pongTimeoutSeconds: pongTimeoutSeconds,
-            ignoreTestGuard: true
-        )
-    }
     #endif
 
     /// Reset all relay connections
@@ -1035,8 +1179,189 @@ extension NostrRelayManager {
         connect()
     }
 
+    // MARK: - Forged-Signature Strike Tracking & Cooldown
+
+    nonisolated static func invalidSignatureCooldownSeconds(forEscalation escalation: Int) -> TimeInterval {
+        let ladder = TransportConfig.nostrInvalidSignatureCooldownLadderSeconds
+        guard !ladder.isEmpty else { return 60.0 }
+        let index = min(max(escalation - 1, 0), ladder.count - 1)
+        return ladder[index]
+    }
+
+    func isStrikeCooldownActive(_ poolKey: RelayPoolKey) -> Bool {
+        guard let cooldownUntil = invalidSignatureStrikes[poolKey]?.cooldownUntil else { return false }
+        let now = dependencies.now()
+        if now >= cooldownUntil {
+            invalidSignatureStrikes[poolKey]?.cooldownUntil = nil
+            return false
+        }
+        let maxCooldown = TransportConfig.nostrInvalidSignatureCooldownLadderSeconds.last ?? 300.0
+        if cooldownUntil.timeIntervalSince(now) > maxCooldown {
+            let clamped = now.addingTimeInterval(maxCooldown)
+            invalidSignatureStrikes[poolKey]?.cooldownUntil = clamped
+            if let index = relayIndexByKey[poolKey] {
+                relayStates[index].nextReconnectTime = clamped
+            }
+        }
+        return true
+    }
+
+    func maybeResetInvalidSignatureEscalationForHealthyConnection(for poolKey: RelayPoolKey, now: Date) {
+        guard var state = invalidSignatureStrikes[poolKey] else { return }
+        let window = TransportConfig.nostrInvalidSignatureStrikeWindowSeconds
+        state.strikeTimestamps.removeAll { ts in
+            let age = now.timeIntervalSince(ts)
+            return age < 0 || age >= window
+        }
+        if let connectedAt = state.connectedAt {
+            let uptime = now.timeIntervalSince(connectedAt)
+            if uptime < 0 {
+                state.connectedAt = now
+            } else if state.strikeTimestamps.isEmpty,
+                      uptime >= TransportConfig.nostrInvalidSignatureHealthyResetSeconds {
+                state.escalationCount = 0
+            }
+        }
+        if state.strikeTimestamps.isEmpty && state.escalationCount == 0 && state.cooldownUntil == nil {
+            invalidSignatureStrikes.removeValue(forKey: poolKey)
+        } else {
+            invalidSignatureStrikes[poolKey] = state
+        }
+    }
+
+    /// Records a Schnorr signature verification failure for `poolKey`.
+    /// Returns `true` when the relay pool exceeded the rolling strike threshold
+    /// and has been disconnected into cooldown so the inbound consumer stops
+    /// processing remaining frames immediately.
+    func recordInvalidSignatureStrike(
+        for poolKey: RelayPoolKey,
+        connectionID: ObjectIdentifier,
+        expectedResetEpoch: UInt64
+    ) -> Bool {
+        guard inboundRouter.currentResetEpoch() == expectedResetEpoch,
+              let activeConnection = connections[poolKey],
+              ObjectIdentifier(activeConnection) == connectionID else {
+            return false
+        }
+        let now = dependencies.now()
+        let window = TransportConfig.nostrInvalidSignatureStrikeWindowSeconds
+        var state = invalidSignatureStrikes[poolKey] ?? InvalidSignatureStrikeState()
+        if state.connectedAt == nil,
+           let index = relayIndexByKey[poolKey],
+           relayStates[index].isConnected {
+            state.connectedAt = now
+        }
+        state.strikeTimestamps.removeAll { ts in
+            let age = now.timeIntervalSince(ts)
+            return age < 0 || age >= window
+        }
+        if state.strikeTimestamps.isEmpty, let connectedAt = state.connectedAt {
+            let uptime = now.timeIntervalSince(connectedAt)
+            if uptime < 0 {
+                state.connectedAt = now
+            } else if uptime >= TransportConfig.nostrInvalidSignatureHealthyResetSeconds {
+                state.escalationCount = 0
+            }
+        }
+        state.strikeTimestamps.append(now)
+        if state.strikeTimestamps.count < TransportConfig.nostrInvalidSignatureStrikeThreshold {
+            invalidSignatureStrikes[poolKey] = state
+            return false
+        }
+
+        state.strikeTimestamps.removeAll(keepingCapacity: false)
+        state.connectedAt = nil
+        state.escalationCount += 1
+        let cooldown = Self.invalidSignatureCooldownSeconds(forEscalation: state.escalationCount)
+        let cooldownUntil = now.addingTimeInterval(cooldown)
+        state.cooldownUntil = cooldownUntil
+        invalidSignatureStrikes[poolKey] = state
+
+        quarantineRelayPoolForForgedSignatures(
+            poolKey: poolKey,
+            connection: activeConnection,
+            cooldown: cooldown,
+            cooldownUntil: cooldownUntil,
+            escalation: state.escalationCount,
+            now: now
+        )
+        return true
+    }
+
+    private func quarantineRelayPoolForForgedSignatures(
+        poolKey: RelayPoolKey,
+        connection: NostrRelayConnectionProtocol,
+        cooldown: TimeInterval,
+        cooldownUntil: Date,
+        escalation: Int,
+        now: Date
+    ) {
+        guard connections[poolKey] === connection else { return }
+        SecureLogger.warning(
+            "🚫 Quarantining Nostr relay \(poolKey.pipelineKey) after \(TransportConfig.nostrInvalidSignatureStrikeThreshold) invalid signatures in \(Int(TransportConfig.nostrInvalidSignatureStrikeWindowSeconds))s (ban #\(escalation), cooldown \(Int(cooldown))s)",
+            category: .nostr
+        )
+        let removedConnection = removeConnection(for: poolKey)
+        removedConnection?.cancel(with: .policyViolation, reason: nil)
+        let quarantinedWriteKeys = inFlightFireAndForgetWrites.keys.filter { $0.poolKey == poolKey }
+        for key in quarantinedWriteKeys {
+            inFlightFireAndForgetWrites.removeValue(forKey: key)
+        }
+        syncActiveGeohashContexts()
+        idleTeardownTokens.removeValue(forKey: poolKey)
+        cancelConnectTimeoutTask(for: poolKey)
+        cancelKeepaliveTask(for: poolKey)
+        teardownRelayInboundPipeline(for: poolKey, dropBuffered: true, cancelTask: true)
+        subscriptions.removeValue(forKey: poolKey)
+        let awaitingConfirmation = confirmedSends.compactMap { eventID, state in
+            (state.awaitingPools.contains(poolKey) || state.awaitingConnectPools.contains(poolKey)) ? eventID : nil
+        }
+        for eventID in awaitingConfirmation {
+            resolveConfirmedSend(eventID: eventID, poolKey: poolKey, accepted: false)
+        }
+        if let index = relayIndexByKey[poolKey] {
+            relayStates[index].isConnected = false
+            relayStates[index].lastError = RelaySecurityError.forgedSignatureFlood
+            relayStates[index].lastDisconnectedAt = now
+            relayStates[index].nextReconnectTime = cooldownUntil
+        }
+        updateConnectionStatus()
+        settleEOSETrackers(droppingPoolKey: poolKey)
+
+        guard dependencies.activationAllowed(), relayIndexByKey[poolKey] != nil else { return }
+        scheduleStrikeCooldownReconnect(for: poolKey, cooldown: cooldown, cooldownUntil: cooldownUntil)
+    }
+
+    private func scheduleStrikeCooldownReconnect(
+        for poolKey: RelayPoolKey,
+        cooldown: TimeInterval,
+        cooldownUntil: Date
+    ) {
+        let gen = connectionGeneration
+        dependencies.scheduleAfter(cooldown) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      gen == self.connectionGeneration,
+                      self.dependencies.activationAllowed(),
+                      let index = self.relayIndexByKey[poolKey],
+                      self.invalidSignatureStrikes[poolKey]?.cooldownUntil == cooldownUntil,
+                      !self.relayStates[index].isConnected,
+                      self.connections[poolKey] == nil else {
+                    return
+                }
+                self.invalidSignatureStrikes[poolKey]?.cooldownUntil = nil
+                self.relayStates[index].nextReconnectTime = nil
+                self.relayStates[index].lastError = nil
+                self.connectToRelayPool(poolKey)
+            }
+        }
+    }
+
     // MARK: - Failure classification
     func isPermanentlyFailed(_ poolKey: RelayPoolKey) -> Bool {
+        if isStrikeCooldownActive(poolKey) {
+            return true
+        }
         guard let index = relayIndexByKey[poolKey] else { return false }
         let r = relayStates[index]
         return backoffPolicy.isPermanentlyFailed(
