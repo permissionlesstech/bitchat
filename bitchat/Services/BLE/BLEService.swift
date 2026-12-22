@@ -251,9 +251,10 @@ final class BLEService: NSObject, @unchecked Sendable {
     let keychain: KeychainManagerProtocol
     let idBridge: NostrIdentityBridge
     let localIdentityState = BLELocalIdentityStateStore()
-    /// Engine-confined latch set when `reloadIdentityFromKeychain()` is deferred
-    /// by a transient Keychain error so protected-data unlock or app activation
-    /// retries the reload once Keychain access recovers.
+    /// Engine-confined latch set when `BLEService` boots on ephemeral keys
+    /// (e.g. Before First Unlock) or when `reloadIdentityFromKeychain()` is
+    /// deferred by a transient Keychain error so protected-data unlock or app
+    /// activation retries the reload once Keychain access recovers.
     private var pendingIdentityReload = false
 
     // MARK: - Advertising Privacy
@@ -472,6 +473,8 @@ final class BLEService: NSObject, @unchecked Sendable {
             ordinaryHandshakeTimeout: noiseHandshakeTimeout,
             ordinaryResponderHandshakeTimeout: noiseResponderHandshakeTimeout
         )
+        self.pendingIdentityReload =
+            _noiseService.usesEphemeralStaticIdentityKey || _noiseService.usesEphemeralSigningKey
         self.identityManager = identityManager
         super.init()
         
@@ -796,10 +799,10 @@ final class BLEService: NSObject, @unchecked Sendable {
     /// identity restore or Mac ↔ iPhone device link (preserving the newly
     /// imported Curve25519 static key and Ed25519 signing key).
     func reloadIdentityFromKeychain(onlyIfPending: Bool = false) {
-        let didReload: Bool = onEngine {
-            guard !isPanicSuspended else { return false }
+        let reloadOutcome: (didReload: Bool, clearedPeerIDs: Set<PeerID>) = onEngine {
+            guard !isPanicSuspended else { return (false, []) }
             if onlyIfPending {
-                guard pendingIdentityReload else { return false }
+                guard pendingIdentityReload else { return (false, []) }
             }
             for account in ["noiseStaticKey", "ed25519SigningKey"] {
                 switch keychain.getIdentityKeyWithResult(forKey: account) {
@@ -808,8 +811,18 @@ final class BLEService: NSObject, @unchecked Sendable {
                 case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
                     pendingIdentityReload = true
                     SecureLogger.warning("Keychain unavailable for \(account); deferring BLE identity reload", category: .keychain)
-                    return false
+                    return (false, [])
                 }
+            }
+            let reloaded = NoiseEncryptionService(
+                keychain: keychain,
+                ordinaryHandshakeTimeout: noiseHandshakeTimeout,
+                ordinaryResponderHandshakeTimeout: noiseResponderHandshakeTimeout
+            )
+            if reloaded.usesEphemeralStaticIdentityKey || reloaded.usesEphemeralSigningKey {
+                pendingIdentityReload = true
+                SecureLogger.warning("Keychain could not persist durable BLE identity; deferring reload", category: .keychain)
+                return (false, [])
             }
             noisePacketHandler.resetForPanic()
             pendingNoiseSessionQueues.removeAll()
@@ -819,23 +832,28 @@ final class BLEService: NSObject, @unchecked Sendable {
             linkAuth.removeAll()
             privateMediaSessions.panicReset()
             lastPrekeyBundleSentAt = nil
-            noiseService.clearEphemeralStateForPanic()
-            let reloaded = NoiseEncryptionService(
-                keychain: keychain,
-                ordinaryHandshakeTimeout: noiseHandshakeTimeout,
-                ordinaryResponderHandshakeTimeout: noiseResponderHandshakeTimeout
-            )
+            var clearedPeerIDs = Set(peerRegistry.read(\.peerIDs))
+            clearedPeerIDs.formUnion(noiseService.clearEphemeralStateForPanic())
             noiseService = reloaded
             configureNoiseServiceCallbacks(for: reloaded)
             refreshPeerIdentity()
             selfBroadcastTracker.removeAll()
             announceThrottle.reset()
-            pendingIdentityReload = reloaded.usesEphemeralStaticIdentityKey || reloaded.usesEphemeralSigningKey
-            return true
+            pendingIdentityReload = false
+            return (true, clearedPeerIDs)
         }
-        guard didReload, !isPanicSuspended else { return }
+        guard reloadOutcome.didReload, !isPanicSuspended else { return }
+        if !reloadOutcome.clearedPeerIDs.isEmpty {
+            let cleared = reloadOutcome.clearedPeerIDs
+            notifyUI { [weak self] in
+                guard let self else { return }
+                for peerID in cleared {
+                    self.deliverTransportEvent(.noiseSessionCleared(peerID.toShort()))
+                }
+            }
+        }
         restartGossipManager()
-        requestPeerDataPublish()
+        requestPeerDataPublish(includePeerListEvent: true)
         sendAnnounce(forceSend: true)
         if Thread.isMainThread {
             MainActor.assumeIsolated {

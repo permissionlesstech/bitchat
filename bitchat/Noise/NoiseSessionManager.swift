@@ -410,12 +410,15 @@ final class NoiseSessionManager: @unchecked Sendable {
         }
     }
 
-    func removeAllSessions() {
+    @discardableResult
+    func removeAllSessions() -> Set<PeerID> {
         managerQueue.sync {
+            let removedPeers = Set(slots.keys)
             for var slot in slots.values {
                 slot.resetAll()
             }
             slots.removeAll()
+            return removedPeers
         }
     }
 

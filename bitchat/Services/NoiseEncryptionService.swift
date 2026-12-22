@@ -880,12 +880,15 @@ final class NoiseEncryptionService: @unchecked Sendable {
         )
     }
 
-    func clearEphemeralStateForPanic() {
-        sessionManager.removeAllSessions()
+    @discardableResult
+    func clearEphemeralStateForPanic() -> Set<PeerID> {
+        var clearedPeers = sessionManager.removeAllSessions()
         serviceQueue.sync(flags: .barrier) {
+            clearedPeers.formUnion(peerFingerprints.keys)
             peerFingerprints.removeAll()
         }
         rateLimiter.resetAll()
+        return clearedPeers
     }
 
     /// Clear session for a specific peer (e.g., on decryption failure to allow re-handshake)
