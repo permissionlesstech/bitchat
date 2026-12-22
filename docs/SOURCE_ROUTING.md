@@ -142,6 +142,7 @@ When a node receives a packet **not** addressed to itself:
     *   **Last Hop:** If `i` is the last index, the Next Hop is the `RecipientID`.
     *   **Action:** Attempt to unicast (`sendToPeer`) to the Next Hop.
     *   **Fallback:** If the Next Hop is unreachable, **fall back to broadcast/flood** to ensure delivery.
+    *   **Off-Route Nodes:** Because healthy source-routed hops travel over point-to-point GATT unicast and the signed `route` cannot be stripped without invalidating the sender's Ed25519 signature, an off-route node (neither `SenderID` nor in `route`) only sees a source-routed packet after an upstream hop falls back to flooding. Off-route nodes **allow normal flood relay** (they do not suppress relay and do not route backward to `route[0]`), letting flood fallback heal around multi-hop breaks.
 3.  **If NO (Standard):**
     *   Flood the packet to all connected neighbors (subject to TTL and probability rules).
 

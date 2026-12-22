@@ -194,7 +194,7 @@ struct BridgeServiceTests {
         #expect(fixture.service.subscribedCells.count == 9)
     }
 
-    @Test func ensureSubscriptionOpenReopensOnlyWhenDroppedOffline() {
+    @Test func directoryRefreshReopensSubscriptionEvenBeforeFirstSocket() {
         let fixture = Fixture(enabled: true)
         var registered = false
         fixture.service.isSubscriptionRegistered = { registered }
@@ -204,14 +204,114 @@ struct BridgeServiceTests {
         #expect(fixture.service.activeCell == Self.cell)
         #expect(fixture.openedSubscriptions.count == 1)
 
-        // Relays come back online with no registered subscription -> reopens.
-        fixture.service.ensureSubscriptionOpen()
+        // Discovery recovers while there's still no live socket. Opening the
+        // newly available relays must not depend on a preexisting connection.
+        fixture.relaysConnected = false
+        fixture.service.handleRelayDirectoryRefresh()
         #expect(fixture.openedSubscriptions.count == 2)
 
         // Once registered, ensureSubscriptionOpen is a no-op.
         registered = true
         fixture.service.ensureSubscriptionOpen()
         #expect(fixture.openedSubscriptions.count == 2)
+    }
+
+    @Test func skippedSubscriptionClearsSubscribedCellsUntilRegistered() {
+        let fixture = Fixture(enabled: false)
+        var registered = false
+        fixture.service.isSubscriptionRegistered = { registered }
+
+        // Initial subscribe skips (e.g. empty geo relays): activeCell is saved for
+        // retry, subscribedCells stays empty, and opening presence is neither dropped
+        // nor stamped into the 30s throttle window.
+        fixture.service.setEnabled(true)
+        #expect(fixture.service.activeCell == Self.cell)
+        #expect(fixture.service.subscribedCells.isEmpty)
+        #expect(fixture.published.isEmpty)
+
+        fixture.service.publishPresence()
+        #expect(fixture.published.isEmpty)
+
+        // Once registered, ensureSubscriptionOpen tracks all 9 cells so presence can publish.
+        var openedBatches: [[String]] = []
+        fixture.service.openSubscription = { cells in
+            openedBatches.append(cells)
+            registered = true
+        }
+        fixture.service.ensureSubscriptionOpen()
+        fixture.service.publishPresence()
+        #expect(openedBatches.count == 1)
+        #expect(fixture.service.subscribedCells.count == 9)
+        #expect(fixture.published.count == 1)
+        #expect(fixture.published.first?.event.kind == NostrProtocol.EventKind.geohashPresence.rawValue)
+
+        // Moving to a new cell whose subscription skips closes the prior cell and clears subscribedCells.
+        let closedBefore = fixture.closedSubscriptions
+        fixture.locationCell = "u4prux"
+        fixture.service.openSubscription = { cells in
+            openedBatches.append(cells)
+            registered = false
+        }
+        fixture.service.refreshRendezvous()
+        #expect(openedBatches.count == 2)
+        #expect(fixture.service.activeCell == "u4prux")
+        #expect(fixture.closedSubscriptions == closedBefore + 1)
+        #expect(fixture.service.subscribedCells.isEmpty)
+        #expect(fixture.published.count == 1)
+
+        // Subsequent 4-minute maintenance timer tick recovers same-cell skipped subscription.
+        fixture.advance(BridgeService.Limits.presenceIntervalSeconds)
+        fixture.service.openSubscription = { cells in
+            openedBatches.append(cells)
+            registered = true
+        }
+        fixture.fireScheduledTimers()
+        #expect(openedBatches.count == 3)
+        #expect(fixture.service.subscribedCells.count == 9)
+        fixture.service.publishPresence()
+        #expect(fixture.published.count == 2)
+    }
+
+    @Test func timerTransitionAndReentrantSwitchKeepSubscribedCellsAccurate() {
+        // Re-entrant cell switch inside openSubscription must keep the newer cell's subscribedCells.
+        let fixture = Fixture(enabled: false)
+        var didSwitch = false
+        fixture.service.isSubscriptionRegistered = { true }
+        fixture.service.openSubscription = { [weak fixture] _ in
+            guard let fixture, !didSwitch else { return }
+            didSwitch = true
+            fixture.locationCell = "u4prux"
+            fixture.service.refreshRendezvous()
+        }
+        fixture.service.setEnabled(true)
+        #expect(fixture.service.activeCell == "u4prux")
+        #expect(fixture.service.subscribedCells == Set(["u4prux"] + Geohash.neighbors(of: "u4prux")))
+
+        // Timer tick transitioning to a relay-less cell calls openSubscription once, not twice.
+        var registered = true
+        var timerOpens: [[String]] = []
+        fixture.service.isSubscriptionRegistered = { registered }
+        fixture.service.openSubscription = { cells in
+            timerOpens.append(cells)
+        }
+        fixture.locationCell = "u4pruw"
+        registered = false
+        fixture.advance(BridgeService.Limits.presenceIntervalSeconds)
+        fixture.fireScheduledTimers()
+        #expect(timerOpens.count == 1)
+        #expect(timerOpens.first?.first == "u4pruw")
+        #expect(fixture.service.activeCell == "u4pruw")
+        #expect(fixture.service.subscribedCells.isEmpty)
+
+        // Following tick on the same cell retries once and restores subscribedCells when registered.
+        fixture.service.openSubscription = { cells in
+            timerOpens.append(cells)
+            registered = true
+        }
+        fixture.advance(BridgeService.Limits.presenceIntervalSeconds)
+        fixture.fireScheduledTimers()
+        #expect(timerOpens.count == 2)
+        #expect(fixture.service.subscribedCells == Set(["u4pruw"] + Geohash.neighbors(of: "u4pruw")))
     }
 
     @Test func missingCellRequestsALocationFix() {
@@ -1098,5 +1198,26 @@ struct BridgeServiceTests {
         // message with the old hint must not try to remove pre-panic rows.
         fixture.service.handleAuthenticatedRadioMessage(messageID: radioHint)
         #expect(removedIDs.isEmpty)
+    }
+
+    @Test func resolveCellLowercasesAdvertisedGeohashAndRejectsInvalidOwnCell() {
+        let fixture = Fixture(enabled: false)
+        fixture.locationCell = "!!!"
+        fixture.meshAdvertisedCell = "9"
+        fixture.service.setEnabled(true)
+        #expect(fixture.openedSubscriptions.isEmpty)
+
+        fixture.meshAdvertisedCell = "9q8yy\u{212A}"
+        fixture.service.refreshRendezvous()
+        #expect(fixture.openedSubscriptions.isEmpty)
+
+        fixture.meshAdvertisedCell = "9Q8YYK"
+        fixture.service.refreshRendezvous()
+
+        #expect(fixture.openedSubscriptions.count == 1)
+        let cells = fixture.openedSubscriptions[0]
+        #expect(cells.first == "9q8yyk")
+        #expect(cells.allSatisfy { $0 == $0.lowercased() })
+        #expect(fixture.published.allSatisfy { $0.cell == "9q8yyk" })
     }
 }
