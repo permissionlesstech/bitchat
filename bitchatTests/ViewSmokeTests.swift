@@ -243,19 +243,16 @@ private func makeTemporaryImageURL() throws -> URL {
     return url
 }
 
-/// Hosts a view in a real window and reads its platform scroll view.
+/// Hosts a view in a real window, on both platforms.
 @MainActor
-private final class ScrollTestWindow {
+private final class HostedTestWindow {
     #if os(iOS)
-    typealias PlatformView = UIView
-    typealias PlatformScrollView = UIScrollView
     private let window: UIWindow
+    private let root: UIView
     #else
-    typealias PlatformView = NSView
-    typealias PlatformScrollView = NSScrollView
     private let window: NSWindow
+    private let root: NSView
     #endif
-    private let root: PlatformView
 
     init(_ view: some View, size: CGSize) {
         let frame = CGRect(origin: .zero, size: size)
@@ -294,41 +291,6 @@ private final class ScrollTestWindow {
         #else
         root.layoutSubtreeIfNeeded()
         #endif
-    }
-
-    var scrollView: PlatformScrollView? {
-        func find(_ view: PlatformView) -> PlatformScrollView? {
-            if let scrollView = view as? PlatformScrollView { return scrollView }
-            for subview in view.subviews {
-                if let found = find(subview) { return found }
-            }
-            return nil
-        }
-        return find(root)
-    }
-
-    /// True within 8pt of the end of content that is taller than the viewport.
-    var isScrolledToBottom: Bool {
-        guard let scrollView else { return false }
-        #if os(iOS)
-        let height = scrollView.contentSize.height
-        let visibleBottom = scrollView.bounds.maxY - scrollView.adjustedContentInset.bottom
-        #else
-        let height = scrollView.documentView?.bounds.height ?? 0
-        let visibleBottom = scrollView.documentVisibleRect.maxY
-        #endif
-        return height > scrollView.bounds.height && visibleBottom >= height - 8
-    }
-
-    func scrollToTop() {
-        guard let scrollView else { return }
-        #if os(iOS)
-        scrollView.contentOffset.y = -scrollView.adjustedContentInset.top
-        #else
-        scrollView.contentView.scroll(to: .zero)
-        scrollView.reflectScrolledClipView(scrollView.contentView)
-        #endif
-        layout()
     }
 }
 
@@ -1453,27 +1415,31 @@ struct ViewSmokeTests {
 
     /// `.id(contextKey)` shows the next chat's list before the previous list's
     /// `onDisappear` runs, and both share one state. The late cleanup must not
-    /// cancel the landing that the new list has started.
-    @Test("Switching from one DM to another keeps the new list's landing alive")
-    func messageList_chatSwitchKeepsLanding() async throws {
+    /// cancel the tasks that the new list has started. The read receipt retry
+    /// stands for all of them, because it needs no scrolling and no display.
+    @Test("Switching from one DM to another keeps the new list's tasks alive")
+    func messageList_chatSwitchKeepsNewListTasks() async {
         let (viewModel, _, _) = makeSmokeViewModel()
         let models = makeSmokeFeatureModels(for: viewModel)
+        let store = viewModel.conversations
         let alice = PeerID(str: "0123456789abcdef")
         let bob = PeerID(str: "fedcba9876543210")
         for peer in [alice, bob] {
-            viewModel.conversations.appendBatch((0..<80).map { i in
+            store.append(
                 BitchatMessage(
-                    id: "\(peer)-\(i)",
+                    id: "from-\(peer)",
                     sender: "peer",
-                    content: "message number \(i)",
-                    timestamp: Date(timeIntervalSince1970: 1_700_000_000 + Double(i)),
+                    content: "hello",
+                    timestamp: Date(timeIntervalSince1970: 1_700_000_000),
                     isRelay: false,
                     isPrivate: true,
                     senderPeerID: peer
-                )
-            }, to: .directPeer(peer))
+                ),
+                to: .directPeer(peer)
+            )
+            store.markUnread(.directPeer(peer))
         }
-        viewModel.conversations.setSelectedPrivatePeer(alice)
+        store.setSelectedPrivatePeer(alice)
 
         struct Host: View {
             let models: SmokeFeatureModels
@@ -1494,33 +1460,22 @@ struct ViewSmokeTests {
             }
         }
 
-        let window = ScrollTestWindow(Host(models: models), size: CGSize(width: 390, height: 600))
+        let window = HostedTestWindow(Host(models: models), size: CGSize(width: 390, height: 600))
         defer { window.close() }
-        #expect(await TestHelpers.waitUntil { window.isScrolledToBottom })
 
-        // The landing's later checkpoints bring a moved list back, but only if
-        // they still run. One return is not enough: on macOS a `scrollTo` that
-        // had nothing to do stays queued and brings the list back once. The
-        // last checkpoint is at 380 ms, so a slow machine can need a new switch.
-        var landingSurvived = false
-        for peer in [bob, alice, bob, alice, bob] where !landingSurvived {
-            let previousList = try #require(window.scrollView)
-            viewModel.conversations.setSelectedPrivatePeer(peer)
+        // A list marks its chat as read when it appears, then again at 0.1 s
+        // and 0.5 s. So this waits for both appearances.
+        for peer in [alice, bob] {
+            store.setSelectedPrivatePeer(peer)
             #expect(await TestHelpers.waitUntil {
                 window.layout()
-                return window.scrollView != nil && window.scrollView !== previousList && window.isScrolledToBottom
+                return !store.unreadConversations.contains(.directPeer(peer))
             })
-
-            var returns = 0
-            while returns < 2 {
-                window.scrollToTop()
-                // test-timing-ok: a miss only repeats the switch.
-                guard await TestHelpers.waitUntil({ window.isScrolledToBottom }, timeout: 1) else { break }
-                returns += 1
-            }
-            landingSurvived = returns == 2
         }
-        #expect(landingSurvived)
+
+        // Now only the retry of the new list can mark the chat as read.
+        store.markUnread(.directPeer(bob))
+        #expect(await TestHelpers.waitUntil { !store.unreadConversations.contains(.directPeer(bob)) })
     }
 
     /// Hand-made `ScrollGeometry` values cannot tell `visibleRect` from
@@ -1533,7 +1488,7 @@ struct ViewSmokeTests {
     func scrollViewportMetrics_matchHostedList(contentHeight: CGFloat, isAtBottom: Bool, hasOverflow: Bool) async {
         // 600pt high, minus the insets: 472pt are visible.
         let monitor = ScrollViewportMonitor()
-        let window = ScrollTestWindow(
+        let window = HostedTestWindow(
             ScrollView { Color.clear.frame(height: contentHeight) }
                 .modifier(ScrollViewportMonitorModifier(monitor: monitor))
                 .modifier(ScrollChromeInsetsModifier(top: 56, bottom: 72)),
