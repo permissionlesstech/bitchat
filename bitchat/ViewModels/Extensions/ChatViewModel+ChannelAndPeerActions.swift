@@ -438,6 +438,24 @@ extension ChatViewModel {
         }
     }
 
+    /// Decides if an inbound Crew Radar UWB handshake may start ranging.
+    /// The peer must be a member of the group. Membership alone is not enough:
+    /// a stranger's group invite is accepted without a tap, and its sender
+    /// chooses the creator name. So this user must also have used the group
+    /// (creating it counts), have asked this peer first (`isReply`), or trust
+    /// the peer (verified or favorite).
+    func isAuthorizedForCrewRanging(_ peerID: PeerID, groupID: Data, isReply: Bool) -> Bool {
+        guard let group = groupStore.group(withID: groupID),
+              let fingerprint = getFingerprint(for: peerID),
+              group.isMember(fingerprint: fingerprint) else {
+            return false
+        }
+        return isReply
+            || groupStore.isLocallyParticipated(groupID: groupID)
+            || isVerifiedFingerprint(fingerprint)
+            || FavoritesPersistenceService.shared.favorite(forFingerprint: fingerprint)?.relationship.isFavorite == true
+    }
+
     /// Rebuilds supplemental 1:1 Nostr DM routes from mutual-DM key exchanges
     /// (`nostrPeerRouteStore`) and member-proven group bindings (`groupStore`),
     /// pushing them to `NostrTransport` and keeping default Nostr relay

@@ -763,11 +763,11 @@ struct UWBRangingServiceTests {
         alice.localFingerprintProvider = { aliceFP }
         alice.peerFingerprintProvider = { _ in bobFP }
         alice.hasEstablishedNoiseSession = { _ in true }
-        alice.isPeerAuthorizedForCrewRanging = { _, _ in true }
+        alice.isPeerAuthorizedForCrewRanging = { _, _, _ in true }
         bob.localFingerprintProvider = { bobFP }
         bob.peerFingerprintProvider = { _ in aliceFP }
         bob.hasEstablishedNoiseSession = { _ in true }
-        bob.isPeerAuthorizedForCrewRanging = { _, _ in true }
+        bob.isPeerAuthorizedForCrewRanging = { _, _, _ in true }
 
         var aToBCount = 0
         var bToACount = 0
@@ -813,6 +813,44 @@ struct UWBRangingServiceTests {
             return
         }
         #expect(sasAlice == sasBob)
+    }
+
+    /// A member who only asked must get the answer, and a first request from
+    /// the same peer must not count as an answer.
+    @Test func crewHandshakeIsMarkedAsReplyOnlyWhileWeWaitForThePeerToken() throws {
+        let defaults = makeIsolatedDefaults()
+        PrivacyModeSettings.setMode(.everyday, in: defaults)
+        let backend = MockUWBBackend()
+        let service = UWBRangingService(backend: backend, userDefaults: defaults)
+        service.setEnabled(true)
+        service.hasEstablishedNoiseSession = { _ in true }
+        var replyFlags: [Bool] = []
+        service.isPeerAuthorizedForCrewRanging = { _, _, isReply in
+            replyFlags.append(isReply)
+            return isReply
+        }
+
+        let peer = PeerID(str: "aabbccddeeff0011")
+        let groupID = Data(repeating: 0x09, count: 16)
+        let handshake = try #require(UWBHandshakePayload(
+            purpose: .crewRadar,
+            discoveryTokenData: Data("remote-uwb-token-123456".utf8),
+            groupID: groupID
+        )).encode()
+
+        service.handleInboundHandshakePayload(handshake, from: peer)
+        #expect(replyFlags == [false])
+        #expect(backend.createdPeers.isEmpty)
+
+        #expect(service.startCrewRanging(with: peer, groupID: groupID))
+        service.handleInboundHandshakePayload(handshake, from: peer)
+        #expect(replyFlags == [false, true])
+        #expect(backend.ranPeers.count == 1)
+
+        // The session has the token now, so a later handshake is a new request.
+        service.handleInboundHandshakePayload(handshake, from: peer)
+        #expect(replyFlags == [false, true, false])
+        #expect(backend.ranPeers.count == 1)
     }
 
     @Test func stealthModeAndPanicWipeDisableUWBAndClearSamples() {
@@ -3398,6 +3436,88 @@ struct TriBandRadioCoordinatorTests {
             #expect(viewModel.mediaTransferCoordinator.reconnectRetryRecords[carolMsgID] != nil)
             #expect(viewModel.mediaTransferCoordinator.messageIDToTransferId[carolMsgID] == carolTxID)
             #expect(TransferProgressManager.shared.snapshot(id: carolTxID) != nil)
+        }
+    }
+
+    @Test func crewRangingNeedsMembershipAndLocalConsentButNotTheCrewModeFlag() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let defaults = makeIsolatedDefaults()
+            let keychain = MockKeychain()
+            let transport = MockTransport()
+            let viewModel = ChatViewModel(
+                keychain: keychain,
+                idBridge: NostrIdentityBridge(keychain: keychain),
+                identityManager: MockIdentityManager(keychain),
+                transport: transport,
+                locationManager: LocationChannelManager(storage: defaults),
+                userDefaults: defaults,
+                panicMediaWipe: {}
+            )
+            func member(
+                _ nickname: String,
+                _ fingerprint: String,
+                signer: Curve25519.Signing.PrivateKey = Curve25519.Signing.PrivateKey()
+            ) -> GroupMember {
+                GroupMember(
+                    fingerprint: fingerprint,
+                    signingKey: signer.publicKey.rawRepresentation,
+                    nickname: nickname
+                )
+            }
+            let carolSigner = Curve25519.Signing.PrivateKey()
+            let me = member("me", viewModel.myNoiseFingerprint())
+            let bob = member("bob", String(repeating: "b", count: 64))
+            let carol = member("carol", String(repeating: "c", count: 64), signer: carolSigner)
+            let bobID = PeerID(str: "bbbbbbbbbbbbbbbb")
+            let carolID = PeerID(str: "cccccccccccccccc")
+            transport.peerFingerprints[bobID] = bob.fingerprint
+            transport.peerFingerprints[carolID] = carol.fingerprint
+
+            // A normal group that this user made. No app code sets `crewModeEnabled`.
+            let created = try #require(viewModel.groupStore.createGroup(named: "crew", creator: me))
+            let own = try #require(viewModel.groupStore.rotateKey(groupID: created.groupID, members: [me, bob])).group
+            #expect(!own.crewModeEnabled)
+            #expect(viewModel.isAuthorizedForCrewRanging(bobID, groupID: own.groupID, isReply: false))
+            #expect(!viewModel.isAuthorizedForCrewRanging(carolID, groupID: own.groupID, isReply: false))
+            #expect(!viewModel.isAuthorizedForCrewRanging(carolID, groupID: own.groupID, isReply: true))
+            #expect(!viewModel.isAuthorizedForCrewRanging(bobID, groupID: Data(repeating: 0x01, count: 16), isReply: true))
+
+            // Carol's invite added this user without a tap. The flag in it gives no right to range.
+            let invited = BitchatGroup(
+                groupID: Data(repeating: 0x5A, count: 16),
+                name: "hello",
+                epoch: 1,
+                members: [carol, me],
+                creatorFingerprint: carol.fingerprint,
+                crewModeEnabled: true
+            )
+            #expect(viewModel.groupStore.upsert(invited, key: Data(repeating: 0x11, count: 32), isUnsolicitedInvite: true))
+            #expect(!viewModel.isAuthorizedForCrewRanging(carolID, groupID: invited.groupID, isReply: false))
+            #expect(viewModel.isAuthorizedForCrewRanging(carolID, groupID: invited.groupID, isReply: true))
+
+            viewModel.groupStore.markLocallyParticipated(groupID: invited.groupID)
+            #expect(viewModel.isAuthorizedForCrewRanging(carolID, groupID: invited.groupID, isReply: false))
+
+            // Carol names this user as the creator and signs as a co-admin.
+            // The invite is accepted, but the creator name gives no right to range.
+            let forged = BitchatGroup(
+                groupID: Data(repeating: 0x5B, count: 16),
+                name: "forged",
+                epoch: 1,
+                members: [carol, me],
+                creatorFingerprint: me.fingerprint,
+                adminFingerprints: [me.fingerprint, carol.fingerprint]
+            )
+            let invite = try #require(GroupStatePayload.makeSigned(
+                group: forged,
+                key: Data(repeating: 0x12, count: 32),
+                signerFingerprint: carol.fingerprint,
+                sign: { try? carolSigner.signature(for: $0) }
+            )?.encode())
+            viewModel.groupCoordinator.handleGroupInvitePayload(from: carolID, payload: invite)
+            let stored = try #require(viewModel.groupStore.group(withID: forged.groupID))
+            #expect(stored.creatorFingerprint == viewModel.myNoiseFingerprint())
+            #expect(!viewModel.isAuthorizedForCrewRanging(carolID, groupID: forged.groupID, isReply: false))
         }
     }
 }

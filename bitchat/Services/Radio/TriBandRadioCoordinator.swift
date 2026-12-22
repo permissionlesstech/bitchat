@@ -91,7 +91,7 @@ final class TriBandRadioCoordinator {
         transport: any MeshTriBandTransporting,
         localFingerprint: @escaping @MainActor () -> String?,
         isPeerBlocked: @escaping @MainActor (PeerID) -> Bool,
-        isPeerAuthorizedForCrewRanging: @escaping @MainActor (PeerID, Data) -> Bool = { _, _ in false },
+        isPeerAuthorizedForCrewRanging: @escaping @MainActor (PeerID, Data, Bool) -> Bool = { _, _, _ in false },
         isPeerAuthorizedForWiFiBulk: @escaping @MainActor (PeerID) -> Bool = { _ in false },
         hasEstablishedNoiseSession: @escaping @MainActor (PeerID) -> Bool,
         peerFingerprint: @escaping @MainActor (PeerID) -> String?,
