@@ -41,4 +41,22 @@ final class AppInfoPlistContractTests: XCTestCase {
         let orientations = try XCTUnwrap(plist["UISupportedInterfaceOrientations"] as? [String])
         XCTAssertEqual(orientations, ["UIInterfaceOrientationPortrait"])
     }
+
+    func test_infoPlistDeclaresExemptEncryption() throws {
+        let plist = try loadAppInfoPlist()
+        XCTAssertEqual(
+            plist["ITSAppUsesNonExemptEncryption"] as? Bool,
+            false,
+            "ITSAppUsesNonExemptEncryption must stay false so App Store Connect skips manual export compliance prompts."
+        )
+    }
+
+    func test_infoPlistDeclaresPhotoLibraryAddUsageDescription() throws {
+        let plist = try loadAppInfoPlist()
+        let description = try XCTUnwrap(plist["NSPhotoLibraryAddUsageDescription"] as? String)
+        XCTAssertFalse(
+            description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            "NSPhotoLibraryAddUsageDescription is required when ImagePreviewView ShareLink saves images to Photos."
+        )
+    }
 }

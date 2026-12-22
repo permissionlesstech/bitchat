@@ -23,7 +23,7 @@ struct NoisePrekeyTests {
         let prekey = try #require(bundle.prekeys.first)
 
         let payload = Data("meet at the north gate".utf8)
-        let sealed = try alice.sealPrekeyPayload(payload, recipientPrekey: prekey)
+        let sealed = try alice.sealPrekeyPayload(payload, recipientPrekey: prekey, recipientStaticKey: bob.getStaticPublicKeyData())
 
         let opened = try bob.openPrekeyPayload(sealed, prekeyID: prekey.id)
         #expect(opened.payload == payload)
@@ -39,7 +39,7 @@ struct NoisePrekeyTests {
         let bundle = try #require(bob.currentPrekeyBundle())
         #expect(bundle.prekeys.count >= 2)
 
-        let sealed = try alice.sealPrekeyPayload(Data("secret".utf8), recipientPrekey: bundle.prekeys[0])
+        let sealed = try alice.sealPrekeyPayload(Data("secret".utf8), recipientPrekey: bundle.prekeys[0], recipientStaticKey: bob.getStaticPublicKeyData())
         #expect(throws: (any Error).self) {
             _ = try bob.openPrekeyPayload(sealed, prekeyID: bundle.prekeys[1].id)
         }
@@ -51,7 +51,7 @@ struct NoisePrekeyTests {
         let bundle = try #require(bob.currentPrekeyBundle())
         let prekey = try #require(bundle.prekeys.first)
 
-        let sealed = try alice.sealPrekeyPayload(Data("secret".utf8), recipientPrekey: prekey)
+        let sealed = try alice.sealPrekeyPayload(Data("secret".utf8), recipientPrekey: prekey, recipientStaticKey: bob.getStaticPublicKeyData())
         #expect(throws: NoiseEncryptionError.unknownPrekey) {
             _ = try bob.openPrekeyPayload(sealed, prekeyID: 0xDEAD_BEEF)
         }
@@ -66,7 +66,7 @@ struct NoisePrekeyTests {
         _ = try #require(carol.currentPrekeyBundle())
         let prekey = try #require(bobBundle.prekeys.first)
 
-        let sealed = try alice.sealPrekeyPayload(Data("secret".utf8), recipientPrekey: prekey)
+        let sealed = try alice.sealPrekeyPayload(Data("secret".utf8), recipientPrekey: prekey, recipientStaticKey: bob.getStaticPublicKeyData())
         #expect(throws: (any Error).self) {
             _ = try carol.openPrekeyPayload(sealed, prekeyID: prekey.id)
         }
@@ -78,7 +78,7 @@ struct NoisePrekeyTests {
         let bundle = try #require(bob.currentPrekeyBundle())
         let prekey = try #require(bundle.prekeys.first)
 
-        var sealed = try alice.sealPrekeyPayload(Data("secret".utf8), recipientPrekey: prekey)
+        var sealed = try alice.sealPrekeyPayload(Data("secret".utf8), recipientPrekey: prekey, recipientStaticKey: bob.getStaticPublicKeyData())
         sealed[sealed.count - 1] ^= 0x01
         #expect(throws: (any Error).self) {
             _ = try bob.openPrekeyPayload(sealed, prekeyID: prekey.id)
@@ -93,7 +93,7 @@ struct NoisePrekeyTests {
         let bundle = try #require(bob.currentPrekeyBundle())
         let prekey = try #require(bundle.prekeys.first)
 
-        let sealed = try alice.sealPrekeyPayload(Data("hello".utf8), recipientPrekey: prekey)
+        let sealed = try alice.sealPrekeyPayload(Data("hello".utf8), recipientPrekey: prekey, recipientStaticKey: bob.getStaticPublicKeyData())
         let first = try bob.openPrekeyPayload(sealed, prekeyID: prekey.id)
         let second = try bob.openPrekeyPayload(sealed, prekeyID: prekey.id)
         #expect(first.payload == second.payload)
@@ -112,7 +112,7 @@ struct NoisePrekeyTests {
             _ = try bob.openPrekeyPayload(staticSealed, prekeyID: prekey.id)
         }
 
-        let prekeySealed = try alice.sealPrekeyPayload(Data("x".utf8), recipientPrekey: prekey)
+        let prekeySealed = try alice.sealPrekeyPayload(Data("x".utf8), recipientPrekey: prekey, recipientStaticKey: bob.getStaticPublicKeyData())
         #expect(throws: (any Error).self) {
             _ = try bob.openCourierPayload(prekeySealed)
         }
@@ -120,11 +120,12 @@ struct NoisePrekeyTests {
 
     @Test func sealRejectsInvalidPrekeyPublicKey() {
         let alice = NoiseEncryptionService(keychain: MockKeychain())
+        let bobStatic = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
         #expect(throws: (any Error).self) {
-            _ = try alice.sealPrekeyPayload(Data("x".utf8), recipientPrekey: PrekeyBundle.Prekey(id: 1, publicKey: Data(repeating: 0, count: 32)))
+            _ = try alice.sealPrekeyPayload(Data("x".utf8), recipientPrekey: PrekeyBundle.Prekey(id: 1, publicKey: Data(repeating: 0, count: 32)), recipientStaticKey: bobStatic)
         }
         #expect(throws: (any Error).self) {
-            _ = try alice.sealPrekeyPayload(Data("x".utf8), recipientPrekey: PrekeyBundle.Prekey(id: 1, publicKey: Data(repeating: 1, count: 8)))
+            _ = try alice.sealPrekeyPayload(Data("x".utf8), recipientPrekey: PrekeyBundle.Prekey(id: 1, publicKey: Data(repeating: 1, count: 8)), recipientStaticKey: bobStatic)
         }
     }
 
@@ -136,10 +137,37 @@ struct NoisePrekeyTests {
         let prekey = try #require(bundle.prekeys.first)
         let payload = Data("same message".utf8)
 
-        let a = try alice.sealPrekeyPayload(payload, recipientPrekey: prekey)
-        let b = try alice.sealPrekeyPayload(payload, recipientPrekey: prekey)
+        let a = try alice.sealPrekeyPayload(payload, recipientPrekey: prekey, recipientStaticKey: bob.getStaticPublicKeyData())
+        let b = try alice.sealPrekeyPayload(payload, recipientPrekey: prekey, recipientStaticKey: bob.getStaticPublicKeyData())
         #expect(a != b)
         #expect(a.prefix(32) != b.prefix(32))
+    }
+
+    @Test func skipsPrekeyConsumptionWhenPredicateReturnsFalse() throws {
+        let alice = NoiseEncryptionService(keychain: MockKeychain())
+        let bob = NoiseEncryptionService(keychain: MockKeychain())
+        let before = try #require(bob.currentPrekeyBundle())
+        let prekey = try #require(before.prekeys.first)
+        let payload = Data("blocked sender payload".utf8)
+
+        let sealed = try alice.sealPrekeyPayload(payload, recipientPrekey: prekey, recipientStaticKey: bob.getStaticPublicKeyData())
+        let skipped = try bob.openPrekeyPayload(sealed, prekeyID: prekey.id) { senderKey in
+            senderKey != alice.getStaticPublicKeyData()
+        }
+        #expect(skipped.payload == payload)
+        #expect(skipped.senderStaticKey == alice.getStaticPublicKeyData())
+        #expect(!skipped.consumedPrekey)
+
+        let afterSkip = try #require(bob.currentPrekeyBundle())
+        #expect(afterSkip.prekeys == before.prekeys)
+        #expect(afterSkip.generatedAt == before.generatedAt)
+
+        // When allowed later, the same unconsumed prekey retires cleanly.
+        let consumed = try bob.openPrekeyPayload(sealed, prekeyID: prekey.id)
+        #expect(consumed.consumedPrekey)
+        let afterConsume = try #require(bob.currentPrekeyBundle())
+        #expect(!afterConsume.prekeys.contains(where: { $0.id == prekey.id }))
+        #expect(afterConsume.generatedAt > before.generatedAt)
     }
 }
 

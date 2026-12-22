@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import os
 import Testing
 import BitFoundation
@@ -849,9 +850,14 @@ struct CommandProcessorTests {
         #expect(reloaded.getFavoriteStatus(for: noiseKey) == nil)
 
         var emissions = 0
-        let cancellable = reloaded.$favorites.dropFirst().sink { _ in emissions += 1 }
+        withObservationTracking {
+            _ = reloaded.favorites
+        } onChange: {
+            MainActor.assumeIsolated {
+                emissions += 1
+            }
+        }
         reloaded.clearFavoriteRelationship(peerNoisePublicKey: Data(repeating: 0x8C, count: 32))
-        cancellable.cancel()
         #expect(emissions == 0)
     }
 
@@ -1345,27 +1351,19 @@ struct CommandProcessorTests {
     }
 
     @MainActor
-    @Test func dropCommandEnforcesNotesToggleUsageAndLocationPermission() async {
-        await SharedStateTestGate.shared.withExclusiveAccess {
-            let context = MockCommandContextProvider()
-            let processor = makePayProcessor(context: context)
-            let prevEnabled = LocationNotesSettings.enabled
-            defer { LocationNotesSettings.enabled = prevEnabled }
+    @Test func dropCommandIsRemovedAndOmittedFromHelp() {
+        let context = MockCommandContextProvider()
+        let processor = makePayProcessor(context: context)
 
-            LocationNotesSettings.enabled = false
-            if case .error = processor.process("/drop hello") {
-                // Expected notes-off error
-            } else {
-                Issue.record("Expected error when location notes disabled")
-            }
-
-            LocationNotesSettings.enabled = true
-            if case .error = processor.process("/drop   ") {
-                // Expected usage error
-            } else {
-                Issue.record("Expected usage error for empty /drop")
-            }
+        if case .error(let message) = processor.process("/drop hello") {
+            #expect(message.contains("/drop"))
+        } else {
+            Issue.record("Expected unknown command error for removed /drop command")
         }
+
+        #expect(!CommandProcessor.helpText.contains("/drop"))
+        #expect(!CommandInfo.all(isGeoPublic: false, isGeoDM: false).map(\.alias).contains("/drop"))
+        #expect(!CommandInfo.all(isGeoPublic: true, isGeoDM: false).map(\.alias).contains("/drop"))
     }
 
     /// 21-sat single-mint V3 token (proofs of 1+4+16).
@@ -1698,4 +1696,9 @@ private final class MockCommandContextProvider: CommandContextProvider {
         groupCommands.append(("list", ""))
         return .handled
     }
+
+    func isPeerBlocked(_ peerID: PeerID) -> Bool { false }
+    func isGeoDMBlocked(_ peerID: PeerID) -> Bool { false }
+    func hasGeoDMRecipientKey(_ peerID: PeerID) -> Bool { true }
+    func isGroupMember(_ groupPeerID: PeerID) -> Bool { true }
 }

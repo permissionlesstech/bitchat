@@ -124,8 +124,8 @@ struct ChatOutgoingCoordinatorContextTests {
         let context = MockChatOutgoingContext()
         let coordinator = ChatOutgoingCoordinator(context: context)
 
-        coordinator.sendMessage("   ")
-        coordinator.sendMessage("/who all")
+        #expect(!coordinator.sendMessage("   "))
+        #expect(coordinator.sendMessage("/who all"))
         await drainMainActorTasks()
 
         #expect(context.handledCommands == ["/who all"])
@@ -150,7 +150,7 @@ struct ChatOutgoingCoordinatorContextTests {
 
         // If the refresh clears the selection, nothing is sent.
         context.selectedPeerAfterUpdate = PeerID??.some(nil)
-        coordinator.sendMessage("dropped")
+        #expect(!coordinator.sendMessage("dropped"))
         await drainMainActorTasks()
         #expect(context.sentPrivateMessages.count == 1)
         #expect(context.appendedPublicMessages.isEmpty)
@@ -216,6 +216,44 @@ struct ChatOutgoingCoordinatorContextTests {
         #expect(context.systemMessages.count == 1)
         #expect(context.appendedPublicMessages.count == 1)
         #expect(context.sentGeohashContexts.count == 1)
+    }
+
+    @Test("A failed Places send preserves the original reply until a successful retry")
+    @MainActor
+    func locationDraftSurvivesPreparationFailure() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let context = MockChatOutgoingContext()
+            let coordinator = ChatOutgoingCoordinator(context: context)
+            let channel = GeohashChannel(level: .city, geohash: "u4pru")
+            context.activeChannel = .location(channel)
+            let key = ComposerDraftStore.Key.location(geohash: channel.geohash)
+            let draft = ComposerDraftModel()
+            draft.loadInitialDraft(for: key)
+            let original = "  Meet there?  "
+            let reply = MessageReplyTarget(messageID: "previous", sender: "alice", content: "Library")
+            draft.replaceText(original, caretOffset: 4)
+            draft.setReplyTarget(reply)
+            draft.saveCurrentDraft()
+
+            context.deriveNostrIdentityError = MockChatOutgoingContext.IdentityUnavailable()
+            let failed = draft.takeMessageToSend(ifAcceptedBy: coordinator.sendMessage)
+            #expect(failed == nil)
+            #expect(draft.messageText == original)
+            #expect(draft.replyTarget == reply)
+            #expect(ComposerDraftStore.load(key, scope: draft.id) == original)
+            #expect(context.appendedPublicMessages.isEmpty)
+            #expect(context.sentGeohashContexts.isEmpty)
+
+            context.deriveNostrIdentityError = nil
+            let accepted = draft.takeMessageToSend(ifAcceptedBy: coordinator.sendMessage)
+            let expected = MessageInteractionCodec.encodeReply(to: reply, body: "Meet there?")
+            #expect(accepted == expected)
+            #expect(context.appendedPublicMessages.map(\.message.content) == [expected])
+            #expect(context.sentGeohashContexts.count == 1)
+            #expect(draft.messageText.isEmpty)
+            #expect(draft.replyTarget == nil)
+            #expect(ComposerDraftStore.load(key, scope: draft.id).isEmpty)
+        }
     }
 
     @Test @MainActor
