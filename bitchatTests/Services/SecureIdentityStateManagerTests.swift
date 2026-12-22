@@ -360,6 +360,19 @@ final class SecureIdentityStateManagerTests: XCTestCase {
         XCTAssertTrue(manager.getBlockedNostrPubkeys().isEmpty)
     }
 
+    func test_identityCache_normalizesNostrBlocksSavedInAnOlderForm() throws {
+        let identity = try NostrIdentity.generate()
+        let hex = identity.publicKeyHex.lowercased()
+        var saved = IdentityCache()
+        saved.blockedNostrPubkeys = [identity.npub, " \(hex) "]
+        saved.blockedNostrPubkeysByFingerprint = ["fp": identity.npub]
+
+        let loaded = try JSONDecoder().decode(IdentityCache.self, from: JSONEncoder().encode(saved))
+
+        XCTAssertEqual(loaded.blockedNostrPubkeys, [hex])
+        XCTAssertEqual(loaded.blockedNostrPubkeysByFingerprint, ["fp": hex])
+    }
+
     func test_setNostrBlocked_falseRemovesExistingKey() async {
         let manager = SecureIdentityStateManager(MockKeychain())
         let pubkey = "ABCDEF1234"
