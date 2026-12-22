@@ -265,6 +265,7 @@ struct Tier1BurnDownFixTests {
                 return PanicRecoveryIntent(fileMarkerEstablished: true, externalMarkerEstablished: true)
             },
             wipeMedia: { _ in wipeCalls += 1 },
+            wipeTransientContainers: { true },
             complete: {}
         )
         let transport = MockTransport()
@@ -322,6 +323,7 @@ struct Tier1BurnDownFixTests {
                     isPending: { false },
                     begin: { PanicRecoveryIntent(fileMarkerEstablished: true, externalMarkerEstablished: true) },
                     wipeMedia: { _ in },
+                    wipeTransientContainers: { true },
                     complete: { completeCalled = true }
                 )
                 let (viewModel, _, _, suiteName) = try makeViewModel(panicRecoveryOperations: operations)

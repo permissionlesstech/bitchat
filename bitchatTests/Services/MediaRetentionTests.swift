@@ -1051,7 +1051,7 @@ struct MediaRetentionTests {
             try Data([0x01, 0x02]).write(to: file)
         }
 
-        let succeeded = ChatViewModel.clearTransientContainersForPanic(
+        let succeeded = TransientContainerCleaner.clearForPanic(
             temporaryDirectory: tempDir,
             libraryDirectory: libraryDir,
             bundleID: bundleID
@@ -1063,6 +1063,39 @@ struct MediaRetentionTests {
         #expect(!FileManager.default.fileExists(atPath: webKitDir.path))
         #expect(!FileManager.default.fileExists(atPath: webKitCacheDir.path))
         #expect(FileManager.default.fileExists(atPath: unrelatedFile.path))
+    }
+
+    @Test
+    func panicCleanupCountsMissingFoldersAsClean() {
+        let sandbox = makeRoot()
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        #expect(TransientContainerCleaner.clearForPanic(
+            temporaryDirectory: sandbox.appendingPathComponent("tmp", isDirectory: true),
+            libraryDirectory: sandbox.appendingPathComponent("Library", isDirectory: true),
+            bundleID: "chat.bitchat.test"
+        ))
+    }
+
+    @Test(arguments: ["tmp", "Library/HTTPStorages/chat.bitchat.test"])
+    func panicCleanupReportsAFileItCannotRemove(folder: String) throws {
+        let sandbox = makeRoot()
+        let lockedDir = sandbox.appendingPathComponent(folder, isDirectory: true)
+        try FileManager.default.createDirectory(at: lockedDir, withIntermediateDirectories: true)
+        let file = lockedDir.appendingPathComponent("leftover")
+        try Data([0x01]).write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: lockedDir.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lockedDir.path)
+            try? FileManager.default.removeItem(at: sandbox)
+        }
+
+        #expect(!TransientContainerCleaner.clearForPanic(
+            temporaryDirectory: sandbox.appendingPathComponent("tmp", isDirectory: true),
+            libraryDirectory: sandbox.appendingPathComponent("Library", isDirectory: true),
+            bundleID: "chat.bitchat.test"
+        ))
+        #expect(FileManager.default.fileExists(atPath: file.path))
     }
 
     @Test
@@ -1084,7 +1117,7 @@ struct MediaRetentionTests {
         try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: staleFile.path)
         try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: nestedDir.path)
 
-        let removed = ChatViewModel.sweepStaleTemporaryFiles(
+        let removed = TransientContainerCleaner.sweepStaleTemporaryFiles(
             in: tempDir,
             maxAge: 24 * 3600,
             now: now
@@ -1096,6 +1129,6 @@ struct MediaRetentionTests {
 
         // Without a private app container, default temp sweeping must no-op so
         // unsandboxed macOS dev builds never touch shared user `$TMPDIR` files.
-        #expect(ChatViewModel.sweepStaleTemporaryFiles(hasPrivateContainer: false) == 0)
+        #expect(TransientContainerCleaner.sweepStaleTemporaryFiles(hasPrivateContainer: false) == 0)
     }
 }

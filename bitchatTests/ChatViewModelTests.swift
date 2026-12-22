@@ -2839,6 +2839,7 @@ struct ChatViewModelPanicTests {
                     )
                 },
                 wipeMedia: { _ in events.append("wipe") },
+                wipeTransientContainers: { true },
                 complete: { events.append("complete") }
             )
             let lifecycle = PanicNetworkLifecycle(
@@ -2878,6 +2879,7 @@ struct ChatViewModelPanicTests {
                 )
             },
             wipeMedia: { _ in events.append("wipe") },
+            wipeTransientContainers: { true },
             complete: { events.append("complete") }
         )
 
@@ -2904,6 +2906,7 @@ struct ChatViewModelPanicTests {
                 )
             },
             wipeMedia: { _ in throw WipeFailure.failed },
+            wipeTransientContainers: { true },
             complete: { completedMarker = true }
         )
 
@@ -2932,6 +2935,7 @@ struct ChatViewModelPanicTests {
                 )
             },
             wipeMedia: { _ in events.append("wipe") },
+            wipeTransientContainers: { true },
             complete: { events.append("complete") }
         )
 

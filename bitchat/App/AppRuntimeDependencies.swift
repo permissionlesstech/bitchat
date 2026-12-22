@@ -155,7 +155,7 @@ struct AppRuntimeDependencies {
                     store.expireAgedMedia()
                     store.migrateFileProtectionIfNeeded()
                     _ = TorManager.removeLegacyCTorDirectories()
-                    ChatViewModel.sweepStaleTemporaryFiles()
+                    TransientContainerCleaner.sweepStaleTemporaryFiles()
                 }
             }
         )
