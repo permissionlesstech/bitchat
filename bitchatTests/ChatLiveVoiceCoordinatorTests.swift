@@ -229,6 +229,40 @@ struct ChatLiveVoiceCoordinatorTests {
         ) {}
     }
 
+    @Test func leavingTheChatStopsTheTailOfAFinishedBurst() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let wasMuted = PTTSettings.isAutoListenMuted
+            defer { PTTSettings.isAutoListenMuted = wasMuted }
+            PTTSettings.isAutoListenMuted = false
+            let context = MockChatLiveVoiceContext()
+            context.isViewingPublicMeshTimeline = true
+            context.selectedPrivateChatPeer = peer
+            let coordinator = ChatLiveVoiceCoordinator(context: context, sweepsOnInit: false)
+            coordinator.liveVoiceEnabled = { true }
+            coordinator.isForegroundAppActive = { true }
+            let session = AudioSessionCoordinator(
+                session: SilentSession(),
+                testingHooks: .init(beforeAcquireHandoff: { try? await Task.sleep(nanoseconds: 60_000_000_000) })
+            )
+            let player = try #require(PTTBurstPlayer(coordinator: session, makeEngine: { SilentPlaybackEngine() }))
+            coordinator.makeBurstPlayer = { player }
+            let burstID = makeBurstID(0xD8)
+            send(try #require(VoiceBurstPacket(burstID: burstID, seq: 1, kind: .frames([Data(repeating: 7, count: 50)]))), to: coordinator, from: peer)
+            send(try #require(VoiceBurstPacket(burstID: burstID, seq: 2, kind: .end(totalDataPackets: 1, durationMs: 64))), to: coordinator, from: peer)
+            coordinator.stopPlaybackOutsideVisibleConversation()
+            #expect(!player.stopped)
+
+            context.selectedPrivateChatPeer = nil
+            coordinator.stopPlaybackOutsideVisibleConversation()
+            #expect(player.stopped)
+        }
+    }
+
+    private struct SilentSession: SessionApplying {
+        func setCategory(_ category: AudioSessionCoordinator.Category) throws {}
+        func setActive(_ active: Bool, notifyOthersOnDeactivation: Bool) throws {}
+    }
+
     @Test func leavingTheChatStopsPlaybackAndKeepsRecording() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
             let wasMuted = PTTSettings.isAutoListenMuted

@@ -422,6 +422,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         set {
             guard conversations.activeChannel != newValue else { return }
             conversations.setActiveChannel(newValue)
+            liveVoiceCoordinator.stopPlaybackOutsideVisibleConversation()
             visibleMessagesCache = nil
         }
     }

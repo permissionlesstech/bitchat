@@ -449,7 +449,7 @@ final class ChatLiveVoiceCoordinator {
     /// mid-tail (or mid session-acquire, killing the whole burst's audio)
     /// and its registered session token would only be reclaimed by the
     /// deinit backstop. Entries remove themselves via `onStopped`.
-    private var drainingPlayers: [ObjectIdentifier: PTTBurstPlayer] = [:]
+    private var drainingPlayers: [ObjectIdentifier: (player: PTTBurstPlayer, scope: VoiceBurstScope, peerID: PeerID)] = [:]
 
     deinit {
         for task in pendingRemoteUpgradeTasks.values {
@@ -618,8 +618,8 @@ final class ChatLiveVoiceCoordinator {
             assembly.player?.stop()
             assembly.player = nil
         }
-        for player in drainingPlayers.values {
-            player.stop()
+        for draining in Array(drainingPlayers.values) {
+            draining.player.stop()
         }
         drainingPlayers.removeAll(keepingCapacity: false)
     }
@@ -631,6 +631,10 @@ final class ChatLiveVoiceCoordinator {
             guard !isViewing(assembly.scope, peerID: assembly.peerID) else { continue }
             assembly.player?.stop()
             assembly.player = nil
+        }
+        // A finished burst can still be playing its buffered tail.
+        for draining in Array(drainingPlayers.values) where !isViewing(draining.scope, peerID: draining.peerID) {
+            draining.player.stop()
         }
     }
 
@@ -659,8 +663,8 @@ final class ChatLiveVoiceCoordinator {
         for assembly in Array(assemblies.values) {
             cancelAssembly(assembly)
         }
-        for player in drainingPlayers.values {
-            player.stop()
+        for draining in Array(drainingPlayers.values) {
+            draining.player.stop()
         }
         drainingPlayers.removeAll(keepingCapacity: false)
         finishedBursts.removeAll(keepingCapacity: false)
@@ -1250,7 +1254,7 @@ final class ChatLiveVoiceCoordinator {
             // still be playing out its tail — or still acquiring the audio
             // session off-main — so it must stay alive until it stops.
             let id = ObjectIdentifier(player)
-            drainingPlayers[id] = player
+            drainingPlayers[id] = (player, assembly.scope, assembly.peerID)
             player.onStopped = { [weak self] in
                 self?.drainingPlayers.removeValue(forKey: id)
             }
