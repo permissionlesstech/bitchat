@@ -35,6 +35,7 @@ struct ContactDetailSheet: View {
     @Environment(PrivateInboxModel.self) private var privateInboxModel
     @Environment(ConversationUIModel.self) private var conversationUIModel
     @Environment(PeerListModel.self) private var peerListModel
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
     @ThemedPalette private var palette
@@ -81,7 +82,7 @@ struct ContactDetailSheet: View {
         let avatarTint = summary.isBridgedPeer
             ? Color.cyan
             : peerListModel.colorForPeer(id: peerID, isDark: colorScheme == .dark)
-        let nostrProfile = summary.nostrPubkeyHex.flatMap { NostrProfileStore.shared.profile(for: $0) }
+        let nostrProfile = summary.nostrPubkeyHex.flatMap { viewServices.nostrProfileStore.profile(for: $0) }
         let showsQuickActions = hasQuickActions(summary: summary)
         let showsControlsCard = !summary.isBridgedPeer
             && resolvedConvPeerID != nil
@@ -297,7 +298,7 @@ struct ContactDetailSheet: View {
         Button(action: action) {
             VStack(spacing: 5) {
                 Image(systemName: systemImage)
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.bitchatSystem(size: 16, weight: .semibold))
                     .foregroundColor(isPrimary ? palette.accentForeground : tint)
                 Text(verbatim: title)
                     .bitchatFont(size: 11, weight: .semibold)
@@ -348,11 +349,11 @@ struct ContactDetailSheet: View {
                             if !summary.isGeoPeer && !summary.isBridgedPeer {
                                 if fpState.isVerified {
                                     Image(systemName: "checkmark.seal.fill")
-                                        .font(.system(size: 14))
+                                        .font(.bitchatSystem(size: 14))
                                         .foregroundColor(.green)
                                 } else if fpState.isVouched {
                                     Image(systemName: "checkmark.seal")
-                                        .font(.system(size: 14))
+                                        .font(.bitchatSystem(size: 14))
                                         .foregroundColor(.teal)
                                 }
                             }
@@ -368,7 +369,7 @@ struct ContactDetailSheet: View {
                         HStack(spacing: 6) {
                             let status = reachabilityBadge(for: summary.availability)
                             Image(systemName: status.icon)
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.bitchatSystem(size: 11, weight: .semibold))
                                 .foregroundColor(status.color)
                             Text(status.label)
                                 .bitchatFont(size: 12, weight: .medium)
@@ -431,7 +432,7 @@ struct ContactDetailSheet: View {
             VStack(spacing: 0) {
                 HStack(spacing: 12) {
                     Image(systemName: isMuted ? "bell.slash.fill" : "bell.fill")
-                        .font(.system(size: 15, weight: .medium))
+                        .font(.bitchatSystem(size: 15, weight: .medium))
                         .foregroundColor(isMuted ? .orange : palette.secondary)
                         .frame(width: 22)
 
@@ -456,7 +457,7 @@ struct ContactDetailSheet: View {
 
                 HStack(spacing: 12) {
                     Image(systemName: activeTimer.iconName)
-                        .font(.system(size: 15, weight: .medium))
+                        .font(.bitchatSystem(size: 15, weight: .medium))
                         .foregroundColor(activeTimer == .off ? palette.secondary : .orange)
                         .frame(width: 22)
 
@@ -485,7 +486,7 @@ struct ContactDetailSheet: View {
                                 .bitchatFont(size: 13, weight: .semibold)
                                 .foregroundColor(activeTimer == .off ? palette.secondary : .orange)
                             Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.bitchatSystem(size: 10, weight: .semibold))
                                 .foregroundColor(palette.secondary)
                         }
                         .padding(.horizontal, 8)
@@ -506,7 +507,7 @@ struct ContactDetailSheet: View {
                     let autoListen = privateConversationModel.autoListenPolicy(for: convPeerID)
                     HStack(spacing: 12) {
                         Image(systemName: autoListen == .never ? "speaker.slash.fill" : "radio")
-                            .font(.system(size: 15, weight: .medium))
+                            .font(.bitchatSystem(size: 15, weight: .medium))
                             .foregroundColor(autoListen == .always ? palette.accent : palette.secondary)
                             .frame(width: 22)
 
@@ -535,7 +536,7 @@ struct ContactDetailSheet: View {
                                     .bitchatFont(size: 13, weight: .semibold)
                                     .foregroundColor(autoListen == .automatic ? palette.secondary : palette.accent)
                                 Image(systemName: "chevron.up.chevron.down")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.bitchatSystem(size: 10, weight: .semibold))
                                     .foregroundColor(palette.secondary)
                             }
                             .padding(.horizontal, 8)
@@ -599,7 +600,7 @@ struct ContactDetailSheet: View {
                     } label: {
                         HStack(spacing: 10) {
                             Image(systemName: "person.3.fill")
-                                .font(.system(size: 13, weight: .semibold))
+                                .font(.bitchatSystem(size: 13, weight: .semibold))
                                 .foregroundColor(palette.accent)
                                 .frame(width: 28, height: 28)
                                 .background(palette.accent.opacity(0.14))
@@ -623,7 +624,7 @@ struct ContactDetailSheet: View {
                             Spacer()
 
                             Image(systemName: "chevron.right")
-                                .font(.system(size: ChromeMetrics.rowChevronSize, weight: .semibold))
+                                .font(.bitchatSystem(size: ChromeMetrics.rowChevronSize, weight: .semibold))
                                 .flipsForRightToLeftLayoutDirection(true)
                                 .foregroundColor(palette.secondary)
                         }
@@ -641,8 +642,8 @@ struct ContactDetailSheet: View {
         displayName: String,
         sourceGeohash: String?
     ) -> some View {
-        let followsStore = NostrFollowsStore.shared
-        let profileStore = NostrProfileStore.shared
+        let followsStore = viewServices.nostrFollowsStore
+        let profileStore = viewServices.nostrProfileStore
         let normalizedHex = pubkeyHex.flatMap { NostrProtocol.normalizePubkeyHex($0) }
         let isFollowing = normalizedHex.map { followsStore.isFollowing($0) } ?? false
         let isExplicitlyFollowing = normalizedHex.map { followsStore.isExplicitlyFollowing($0) } ?? false
@@ -652,7 +653,7 @@ struct ContactDetailSheet: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Image(systemName: "lock.shield.fill")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.bitchatSystem(size: 16, weight: .semibold))
                         .foregroundColor(.purple)
 
                     VStack(alignment: .leading, spacing: 2) {
@@ -709,7 +710,7 @@ struct ContactDetailSheet: View {
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: isFollowing ? "checkmark" : "person.badge.plus")
-                                .font(.system(size: 13, weight: .semibold))
+                                .font(.bitchatSystem(size: 13, weight: .semibold))
                             Text(
                                 isFollowing
                                     ? String(localized: "public_profile.status.following", defaultValue: "Following", comment: "Button indicating contact is followed in Home Feed")
@@ -739,7 +740,7 @@ struct ContactDetailSheet: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
                     Image(systemName: fpState.isVerified ? "checkmark.shield.fill" : "lock.shield.fill")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.bitchatSystem(size: 16, weight: .semibold))
                         .foregroundColor(fpState.isVerified ? .green : palette.accent)
 
                     VStack(alignment: .leading, spacing: 2) {
@@ -759,7 +760,7 @@ struct ContactDetailSheet: View {
                         }
                     } label: {
                         Image(systemName: showFingerprints ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.bitchatSystem(size: 12, weight: .semibold))
                             .foregroundColor(palette.secondary)
                             .frame(width: 28, height: 28)
                             .contentShape(Rectangle().inset(by: -8))
@@ -777,7 +778,7 @@ struct ContactDetailSheet: View {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
                             Image(systemName: "checkmark.seal")
-                                .font(.system(size: 12))
+                                .font(.bitchatSystem(size: 12))
                                 .foregroundColor(.teal)
                             Text(
                                 String(
@@ -893,7 +894,7 @@ struct ContactDetailSheet: View {
                 ClipboardHelper.copy(fingerprint)
             } label: {
                 Image(systemName: "doc.on.doc")
-                    .font(.system(size: 12))
+                    .font(.bitchatSystem(size: 12))
                     .foregroundColor(palette.secondary)
             }
             .buttonStyle(.plain)
@@ -919,7 +920,7 @@ struct ContactDetailSheet: View {
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "trash")
-                                .font(.system(size: 14, weight: .medium))
+                                .font(.bitchatSystem(size: 14, weight: .medium))
                                 .frame(width: 22)
                             Text(String(localized: "content.clear.confirm_action", defaultValue: "Clear Chat", comment: "Action to clear messages in this conversation"))
                                 .bitchatFont(size: 14, weight: .medium)
@@ -950,7 +951,7 @@ struct ContactDetailSheet: View {
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: isBlocked ? "hand.raised.slash" : "hand.raised.fill")
-                                .font(.system(size: 14, weight: .medium))
+                                .font(.bitchatSystem(size: 14, weight: .medium))
                                 .frame(width: 22)
                             Text(
                                 isBlocked
@@ -1039,7 +1040,7 @@ private struct ContactMediaThumbnail: View {
                         .scaledToFill()
                 } else {
                     Image(systemName: "photo")
-                        .font(.system(size: 16))
+                        .font(.bitchatSystem(size: 16))
                         .foregroundColor(.secondary)
                 }
             }
