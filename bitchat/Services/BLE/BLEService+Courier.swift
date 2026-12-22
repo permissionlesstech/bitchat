@@ -28,7 +28,11 @@ extension BLEService {
             let sealed: Data
             let prekeyID: UInt32?
             if let prekey = assignRecipientPrekey(messageID: messageID, recipientNoiseKey: recipientNoiseKey) {
-                sealed = try noiseService.sealPrekeyPayload(typedPayload, recipientPrekey: prekey)
+                sealed = try noiseService.sealPrekeyPayload(
+                    typedPayload,
+                    recipientPrekey: prekey,
+                    recipientStaticKey: recipientNoiseKey
+                )
                 prekeyID = prekey.id
             } else {
                 sealed = try noiseService.sealCourierPayload(typedPayload, recipientStaticKey: recipientNoiseKey)
@@ -190,7 +194,37 @@ extension BLEService {
         do {
             let typedPayload: Data
             let senderStaticKey: Data
+            var consumedPrekey = false
+            var isBlockedSender: Bool?
             if let prekeyID = envelope.prekeyID {
+                let opened = try noiseService.openPrekeyPayload(
+                    envelope.ciphertext,
+                    prekeyID: prekeyID,
+                    shouldConsume: { [identityManager] senderKey in
+                        let blocked = identityManager.isBlocked(fingerprint: senderKey.sha256Fingerprint())
+                        isBlockedSender = blocked
+                        return !blocked
+                    }
+                )
+                (typedPayload, senderStaticKey, consumedPrekey) = (
+                    opened.payload,
+                    opened.senderStaticKey,
+                    opened.consumedPrekey
+                )
+            } else {
+                (typedPayload, senderStaticKey) = try noiseService.openCourierPayload(envelope.ciphertext)
+            }
+            // Couriered mail arrives while the sender is absent, so the UI's
+            // block check can't resolve their fingerprint from a live session.
+            // Gate here, where the full static key is in hand, before prekey
+            // replenishment/broadcasts or inner-message dedup state changes.
+            let senderIsBlocked = isBlockedSender
+                ?? identityManager.isBlocked(fingerprint: senderStaticKey.sha256Fingerprint())
+            guard !senderIsBlocked else {
+                SecureLogger.debug("🚫 Dropping courier envelope from blocked sender", category: .security)
+                return true
+            }
+            if consumedPrekey {
                 // Envelope v2: sealed to one of our one-time prekeys. Opening
                 // consumes the prekey (48h redelivery grace), which shrinks our
                 // published bundle under a strictly newer generatedAt. Re-gossip
@@ -198,14 +232,8 @@ extension BLEService {
                 // consumed ID before the grace lapses; force the broadcast when
                 // the batch also topped back up (low-water), otherwise let the
                 // rebroadcast throttle coalesce bursts.
-                let opened = try noiseService.openPrekeyPayload(envelope.ciphertext, prekeyID: prekeyID)
-                (typedPayload, senderStaticKey) = (opened.payload, opened.senderStaticKey)
-                if opened.consumedPrekey {
-                    let replenished = noiseService.replenishPrekeysIfNeeded()
-                    sendPrekeyBundle(force: replenished)
-                }
-            } else {
-                (typedPayload, senderStaticKey) = try noiseService.openCourierPayload(envelope.ciphertext)
+                let replenished = noiseService.replenishPrekeysIfNeeded()
+                sendPrekeyBundle(force: replenished)
             }
             guard let typeRaw = typedPayload.first,
                   let payloadType = NoisePayloadType(rawValue: typeRaw),
@@ -228,13 +256,6 @@ extension BLEService {
             }
             guard firstOpen else {
                 SecureLogger.debug("📦 Dropping duplicate courier envelope for message \(innerMessageID.prefix(8))…", category: .courier)
-                return true
-            }
-            // Couriered mail arrives while the sender is absent, so the UI's
-            // block check can't resolve their fingerprint from a live session.
-            // Gate here, where the full static key is in hand.
-            guard !identityManager.isBlocked(fingerprint: senderStaticKey.sha256Fingerprint()) else {
-                SecureLogger.debug("🚫 Dropping courier envelope from blocked sender", category: .security)
                 return true
             }
             // A present sender resolves to their live mesh thread via the
@@ -262,6 +283,10 @@ extension BLEService {
         }
     }
 
+    private func isDepositorBlocked(_ depositorKey: Data) -> Bool {
+        identityManager.isBlocked(fingerprint: depositorKey.sha256Fingerprint())
+    }
+
     private func acceptCourierDeposit(_ envelope: CourierEnvelope, from peerID: PeerID, packet: BitchatPacket) {
         // A deposit must come from its depositor over the direct link: the
         // claimed sender has to be the ingress peer, and the packet signature
@@ -277,6 +302,10 @@ extension BLEService {
             SecureLogger.debug("📦 Courier deposit from unknown peer \(peerID.id.prefix(8))… rejected", category: .courier)
             return
         }
+        guard !isDepositorBlocked(depositorKey) else {
+            SecureLogger.debug("🚫 Courier deposit from blocked peer \(peerID.id.prefix(8))… rejected", category: .security)
+            return
+        }
         guard let signingKey = depositorInfo?.signingPublicKey,
               noiseService.verifyPacketSignature(packet, publicKey: signingKey) else {
             SecureLogger.debug("📦 Courier deposit from \(peerID.id.prefix(8))… rejected (missing/invalid signature)", category: .security)
@@ -288,13 +317,18 @@ extension BLEService {
         guard let generation = capturePanicLifecycleGeneration() else { return }
         notifyUI { [weak self] in
             guard let self else { return }
+            guard !self.isDepositorBlocked(depositorKey) else {
+                SecureLogger.debug("🚫 Courier deposit from blocked peer \(peerID.id.prefix(8))… rejected", category: .security)
+                return
+            }
             guard let tier = policy(depositorKey, isVerifiedPeer) else {
                 SecureLogger.debug("📦 Courier deposit from \(peerID.id.prefix(8))… rejected (neither favorite nor verified)", category: .courier)
                 return
             }
             self.messageQueue.async { [weak self] in
                 guard let self,
-                      self.isCurrentPanicLifecycleGeneration(generation) else { return }
+                      self.isCurrentPanicLifecycleGeneration(generation),
+                      !self.isDepositorBlocked(depositorKey) else { return }
                 if store.deposit(envelope, from: depositorKey, tier: tier) {
                     SecureLogger.debug("📦 Carrying courier envelope deposited by \(peerID.id.prefix(8))… (\(tier.rawValue))", category: .courier)
                 }

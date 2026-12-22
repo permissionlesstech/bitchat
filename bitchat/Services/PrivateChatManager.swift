@@ -145,9 +145,7 @@ final class PrivateChatManager {
             // and the destination's copy when both transports delivered it.
             store.migrateConversation(from: .directPeer(sourcePeerID), to: destination)
             if !aliasMessages.isEmpty {
-                for message in messages(for: peerID) where message.senderPeerID == sourcePeerID {
-                    store.upsertByID(message.withSenderPeerID(peerID), in: destination)
-                }
+                store.rewriteSenderPeerID(from: sourcePeerID, to: peerID, in: destination)
             }
             migrateDisappearingTimer?(sourcePeerID, peerID)
             carryReadRecords?(sourcePeerID, peerID)

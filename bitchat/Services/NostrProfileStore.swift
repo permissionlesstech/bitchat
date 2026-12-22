@@ -61,13 +61,23 @@ struct NostrProfileStoreDependencies {
             try NostrIdentityBridge.shared.getCurrentNostrIdentity()
         },
         now: Date.init,
+        // Kind-0 lookups run in the `.nostrFeed` context (the relay manager
+        // resolves it from the filter). A lookup had a socket only when that
+        // pool was connected.
         isAnyDefaultRelayConnected: {
-            NostrRelayManager.shared.isDMRelayConnected
+            NostrRelayManager.shared.isFeedRelayConnected
         },
+        // The feed pool opens on demand, so a pending lookup must also wake
+        // when the DM pool connects (the network gate or the relay policy
+        // opened): the new request then opens the feed pool. Only changes
+        // count, not the current value, so a connected DM pool cannot make a
+        // failing lookup retry in a loop.
         defaultRelayConnectedUpdates: {
-            NostrRelayManager.shared.$isDMRelayConnected
-                .removeDuplicates()
-                .eraseToAnyPublisher()
+            Publishers.Merge(
+                ObservationToken.publisher { NostrRelayManager.shared.isDMRelayConnected }.removeDuplicates().dropFirst(),
+                ObservationToken.publisher { NostrRelayManager.shared.isFeedRelayConnected }.removeDuplicates().dropFirst()
+            )
+            .eraseToAnyPublisher()
         }
     )
 }
@@ -97,7 +107,6 @@ final class NostrProfileStore {
     }
 
     static let shared = NostrProfileStore()
-    static let didChangeNotification = Notification.Name("bitchat.nostrProfileDidChange")
 
     private static let keychainService = "chat.bitchat.nostr.profile"
     private static let storageKey = "own-public-profile"
@@ -110,7 +119,10 @@ final class NostrProfileStore {
     @ObservationIgnored private let keychain: KeychainManagerProtocol
     @ObservationIgnored private nonisolated(unsafe) let dependencies: NostrProfileStoreDependencies
     @ObservationIgnored private var fetchOrder: [String] = []
+    @ObservationIgnored private var fetchOrderHead = 0
     @ObservationIgnored private var lastRequestedAt: [String: Date] = [:]
+    @ObservationIgnored private var lastRequestedOrder: [(pubkey: String, timestamp: Date)] = []
+    @ObservationIgnored private var lastRequestedOrderHead = 0
     @ObservationIgnored private var activeSubscriptionIDs: Set<String> = []
     @ObservationIgnored private var pendingRetryPubkeys: Set<String> = []
     @ObservationIgnored private nonisolated(unsafe) var connectivityCancellable: AnyCancellable?
@@ -159,11 +171,7 @@ final class NostrProfileStore {
 
     private func retryDeferredLoad() {
         guard loadUnavailable else { return }
-        let wasEnabled = ownProfile.isEnabled
         loadOwnProfile()
-        if ownProfile.isEnabled != wasEnabled {
-            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
-        }
     }
 
     // MARK: - Own Opt-In Public Handle
@@ -187,12 +195,8 @@ final class NostrProfileStore {
         if loadUnavailable {
             retryDeferredLoad()
         }
-        let wasEnabled = ownProfile.isEnabled
         ownProfile = updated
         saveOwnProfile()
-        if ownProfile.isEnabled != wasEnabled {
-            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
-        }
 
         guard updated.isEnabled else {
             return true
@@ -219,12 +223,8 @@ final class NostrProfileStore {
     func disablePublicHandle() {
         var updated = ownProfile
         updated.isEnabled = false
-        let wasEnabled = ownProfile.isEnabled
         ownProfile = updated
         saveOwnProfile()
-        if ownProfile.isEnabled != wasEnabled {
-            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
-        }
     }
 
     // MARK: - Remote Profile Lookup & Cache
@@ -257,9 +257,11 @@ final class NostrProfileStore {
                 continue
             }
             lastRequestedAt[hex] = now
+            lastRequestedOrder.append((pubkey: hex, timestamp: now))
             toFetch.append(hex)
             if toFetch.count >= 64 { break }
         }
+        trimLastRequestedIfNeeded(now: now)
         guard !toFetch.isEmpty else { return }
 
         let subID = "profiles-\(UUID().uuidString.prefix(8))"
@@ -306,8 +308,10 @@ final class NostrProfileStore {
     private func flushPendingRetries() {
         connectivityCancellable?.cancel()
         connectivityCancellable = nil
-        guard !pendingRetryPubkeys.isEmpty,
-              dependencies.isAnyDefaultRelayConnected() else { return }
+        // Both callers saw connectivity just before. Do not ask again whether
+        // the lookup pool is connected: it opens on demand, so the new request
+        // is what connects it.
+        guard !pendingRetryPubkeys.isEmpty else { return }
         let retryList = Array(pendingRetryPubkeys)
         pendingRetryPubkeys.removeAll(keepingCapacity: false)
         // Chunk retries in batches of 64 so pending sets > 64 are never dropped.
@@ -322,22 +326,47 @@ final class NostrProfileStore {
     func ingestMetadataEvent(_ event: NostrEvent) {
         guard let metadata = NostrProtocol.parseMetadataEvent(event) else { return }
         let pubkey = event.pubkey.lowercased()
-        if let existing = profiles[pubkey], existing.createdAt >= event.created_at {
-            return
+        let isNew: Bool
+        if let existing = profiles[pubkey] {
+            guard existing.createdAt < event.created_at else { return }
+            isNew = false
+        } else {
+            isNew = true
         }
         profiles[pubkey] = CachedProfile(metadata: metadata, createdAt: event.created_at)
-        if !fetchOrder.contains(pubkey) {
+        if isNew {
             fetchOrder.append(pubkey)
-            if fetchOrder.count > Self.maxCachedProfiles {
-                let evicted = fetchOrder.removeFirst()
-                profiles.removeValue(forKey: evicted)
-                lastRequestedAt.removeValue(forKey: evicted)
+            while profiles.count > Self.maxCachedProfiles, fetchOrderHead < fetchOrder.count {
+                let evicted = fetchOrder[fetchOrderHead]
+                fetchOrderHead += 1
+                if profiles.removeValue(forKey: evicted) != nil {
+                    lastRequestedAt.removeValue(forKey: evicted)
+                }
+            }
+            if fetchOrderHead >= 64 && fetchOrderHead * 2 >= fetchOrder.count {
+                fetchOrder.removeFirst(fetchOrderHead)
+                fetchOrderHead = 0
             }
         }
-        // Keep `lastRequestedAt` bounded even for pubkeys that never returned a kind-0 profile.
-        if lastRequestedAt.count > Self.maxCachedProfiles * 2 {
-            let cutoff = dependencies.now().addingTimeInterval(-Self.fetchCooldownSeconds)
-            lastRequestedAt = lastRequestedAt.filter { $0.value >= cutoff }
+        trimLastRequestedIfNeeded(now: dependencies.now())
+    }
+
+    private func trimLastRequestedIfNeeded(now: Date) {
+        let cap = Self.maxCachedProfiles * 2
+        guard lastRequestedAt.count > cap else { return }
+        let cutoff = now.addingTimeInterval(-Self.fetchCooldownSeconds)
+        while lastRequestedAt.count > cap, lastRequestedOrderHead < lastRequestedOrder.count {
+            let entry = lastRequestedOrder[lastRequestedOrderHead]
+            lastRequestedOrderHead += 1
+            if let current = lastRequestedAt[entry.pubkey], current == entry.timestamp {
+                if current < cutoff || lastRequestedAt.count > cap {
+                    lastRequestedAt.removeValue(forKey: entry.pubkey)
+                }
+            }
+        }
+        if lastRequestedOrderHead >= 128 && lastRequestedOrderHead * 2 >= lastRequestedOrder.count {
+            lastRequestedOrder.removeFirst(lastRequestedOrderHead)
+            lastRequestedOrderHead = 0
         }
     }
 
@@ -354,13 +383,12 @@ final class NostrProfileStore {
         activeSubscriptionIDs.removeAll(keepingCapacity: false)
         profiles.removeAll(keepingCapacity: false)
         fetchOrder.removeAll(keepingCapacity: false)
+        fetchOrderHead = 0
         lastRequestedAt.removeAll(keepingCapacity: false)
-        let wasEnabled = ownProfile.isEnabled
+        lastRequestedOrder.removeAll(keepingCapacity: false)
+        lastRequestedOrderHead = 0
         ownProfile = OwnPublicProfile()
         keychain.delete(key: Self.storageKey, service: Self.keychainService)
-        if wasEnabled {
-            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
-        }
     }
 
     // MARK: - Persistence
