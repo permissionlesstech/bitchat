@@ -5,7 +5,6 @@
 // Tests for UnifiedPeerService fingerprint and block resolution.
 //
 
-import BitNostrCore
 import Testing
 import Combine
 import Foundation

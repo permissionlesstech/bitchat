@@ -1,4 +1,3 @@
-import BitNostrCore
 import BitLogger
 import BitFoundation
 import Foundation

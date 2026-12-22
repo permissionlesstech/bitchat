@@ -8,7 +8,6 @@
 // `ChatPrivateConversationCoordinatorContextTests` exemplars.
 //
 
-import BitNostrCore
 import Testing
 import Foundation
 import BitFoundation
