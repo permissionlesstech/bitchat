@@ -509,6 +509,25 @@ struct AudioSessionCoordinatorTests {
     }
 
     #if os(iOS)
+    @Test func preparedCaptureCategoryDoesNotPinLaterPlayback() async throws {
+        let session = MockAudioSession()
+        let coordinator = AudioSessionCoordinator(session: session)
+
+        coordinator.prepareForExternalActivation(.capture)
+        let playback = try await coordinator.acquire(.playback) {}
+        #expect(session.categoryCalls == [.playAndRecord, .playback])
+        coordinator.release(playback)
+        await coordinator.drain()
+
+        // An active Push to Talk session keeps the capture category.
+        coordinator.prepareForExternalActivation(.capture)
+        coordinator.handleExternalActivation()
+        let duringTalk = try await coordinator.acquire(.playback) {}
+        #expect(session.categoryCalls == [.playAndRecord, .playback, .playAndRecord])
+        coordinator.release(duringTalk)
+        await coordinator.drain()
+    }
+
     @Test func externalActivationSkipsSetActiveOnAcquireAndRelease() async throws {
         let session = MockAudioSession()
         let coordinator = AudioSessionCoordinator(session: session)
