@@ -162,6 +162,8 @@ enum NIP44v2 {
         guard padded.count >= 2 + 32 else {
             throw Error.invalidPadding
         }
+        // The offsets below count from zero; a slice keeps its parent's indices.
+        let padded = padded.startIndex == 0 ? padded : Data(padded)
         let unpaddedLen = (Int(padded[0]) << 8) | Int(padded[1])
         guard unpaddedLen >= minPlaintextSize, unpaddedLen <= maxPlaintextSize else {
             throw Error.invalidPadding

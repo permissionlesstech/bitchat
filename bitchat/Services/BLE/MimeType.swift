@@ -113,6 +113,8 @@ enum MimeType: CaseIterable, Hashable {
     // MARK: - Byte signature validation
     func matches(data: Data) -> Bool {
         guard !data.isEmpty else { return false }
+        // The checks below index from zero; a slice keeps its parent's indices.
+        let data = data.startIndex == 0 ? data : Data(data)
 
         // Generic type → skip validation
         if self == .octetStream { return true }

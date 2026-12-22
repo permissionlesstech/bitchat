@@ -223,6 +223,7 @@ enum LoRaFrameCodec {
             compressed = false
         }
 
+        let bodyStart = body.startIndex
         let chunkCount = (body.count + maxChunkPayload - 1) / maxChunkPayload
         guard chunkCount >= 1, chunkCount <= LoRaChunkFrame.maxChunks else { return nil }
 
@@ -238,7 +239,7 @@ enum LoRaFrameCodec {
                     packetID: packetID,
                     chunkIndex: UInt8(index),
                     chunkTotal: UInt8(chunkCount),
-                    payload: body.subdata(in: start..<end)
+                    payload: body.subdata(in: (bodyStart + start)..<(bodyStart + end))
                 )
             )
         }

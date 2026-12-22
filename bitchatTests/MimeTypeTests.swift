@@ -104,6 +104,29 @@ struct MimeTypeTests {
                 "Expected \(mime.mimeString) to match its signature")
     }
 
+    // MARK: - Slices
+
+    @Test func matchesReadsASliceFromItsOwnStart() {
+        let png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        let slice = (Data([0xFF, 0xD8, 0xFF, 0x00]) + png).dropFirst(4)
+        #expect(slice.startIndex == 4)
+        #expect(MimeType.png.matches(data: slice))
+        #expect(!MimeType.jpeg.matches(data: slice))
+    }
+
+    @Test func loRaEncoderAcceptsASlice() throws {
+        let body = Data((0..<48).map { UInt8($0) })
+        let slice = (Data(repeating: 0xEE, count: 7) + body).dropFirst(7)
+        let frames = try #require(LoRaFrameCodec.encodeRawPayload(slice, maxAirFrameBytes: 200, packetIDOverride: 1))
+        #expect(frames.map(\.payload) == [body])
+    }
+
+    @Test func nip44UnpadAcceptsASlice() throws {
+        let padded = Data([0x00, 0x02]) + Data("hi".utf8) + Data(count: 30)
+        let slice = (Data(repeating: 0xEE, count: 5) + padded).dropFirst(5)
+        #expect(try NIP44v2.unpad(slice) == NIP44v2.unpad(padded))
+    }
+
     // MARK: - Negative Tests
     @Test func invalidDataDoesNotMatch() throws {
         let badData = Data(repeating: 0x00, count: 16)

@@ -149,7 +149,9 @@ public struct CourierEnvelope: Equatable, Sendable {
 
     /// UTC day number used to rotate recipient tags.
     public static func epochDay(for date: Date) -> UInt32 {
-        UInt32(max(0, date.timeIntervalSince1970) / 86_400)
+        let day = max(0, date.timeIntervalSince1970) / 86_400
+        // `UInt32(_:)` traps on a value it cannot represent.
+        return day < Double(UInt32.max) ? UInt32(day) : UInt32.max
     }
 
     /// Rotating recipient hint for a given day. Computable only by parties
@@ -166,7 +168,7 @@ public struct CourierEnvelope: Equatable, Sendable {
     /// modest clock skew) still match while being carried.
     public static func candidateTags(noiseStaticKey: Data, around date: Date) -> [Data] {
         let day = epochDay(for: date)
-        return [day == 0 ? 0 : day - 1, day, day + 1].map {
+        return [day == 0 ? 0 : day - 1, day, day == .max ? day : day + 1].map {
             recipientTag(noiseStaticKey: noiseStaticKey, epochDay: $0)
         }
     }

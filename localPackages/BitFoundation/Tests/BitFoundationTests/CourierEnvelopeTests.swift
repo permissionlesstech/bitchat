@@ -139,6 +139,13 @@ struct CourierEnvelopeTests {
             != CourierEnvelope.recipientTag(noiseStaticKey: otherKey, epochDay: day))
     }
 
+    @Test func epochDayClampsDatesOutsideItsRange() {
+        #expect(CourierEnvelope.epochDay(for: .distantPast) == 0)
+        let farFuture = Date(timeIntervalSince1970: 1e18)
+        #expect(CourierEnvelope.epochDay(for: farFuture) == .max)
+        #expect(CourierEnvelope.candidateTags(noiseStaticKey: Data(repeating: 0x33, count: 32), around: farFuture).count == 3)
+    }
+
     @Test func candidateTagsCoverAdjacentDays() {
         let key = Data(repeating: 0x33, count: 32)
         let date = Date(timeIntervalSince1970: 1_750_000_000)
