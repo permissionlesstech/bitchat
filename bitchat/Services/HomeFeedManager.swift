@@ -379,6 +379,9 @@ final class HomeFeedManager {
         filter: PlaceFeedFilter,
         query: String = ""
     ) -> [HomeFeedItem] {
+        // The Vouched filter reads trust that is not tracked. An empty result
+        // has no rows that read the revision, so read it here.
+        _ = metadataRevision
         let scoped = items.filter { item in
             switch scope {
             case .all:
