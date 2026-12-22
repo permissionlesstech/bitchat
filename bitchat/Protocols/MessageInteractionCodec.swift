@@ -202,22 +202,47 @@ enum MessageInteractionCodec {
         return nil
     }
 
-    /// Matches a quoted reply snippet against a candidate message's content.
-    /// Checks the formatted preview first (so localized media labels like
-    /// `"Voice message"`, `"Photo"`, and `"File"` match their source media
-    /// messages) and falls back to the raw unwrapped body for compatibility
-    /// with older quotes captured before media previews were formatted.
-    static func matchesQuotedSnippet(_ snippet: String, in content: String) -> Bool {
-        let needle = snippet.hasSuffix("…") ? String(snippet.dropLast()) : snippet
-        guard !needle.isEmpty else { return false }
-        if formattedPreview(for: content).localizedCaseInsensitiveContains(needle) {
-            return true
-        }
-        let rawBody = parseReply(from: content)?.body ?? content
-        return rawBody.localizedCaseInsensitiveContains(needle)
+    // MARK: - Quoted Replies
+
+    /// Whether a quote of `sender` saying `snippet` was made from `message`.
+    ///
+    /// A quoted reply is plain text that its sender writes, so the quote alone
+    /// proves nothing. Name and snippet must be exactly what a reply to `message`
+    /// contains: a part of the text does not count, as "agree" is also part of
+    /// "I don't agree". Media labels are localized, so a media quote from someone
+    /// who uses the app in another language does not match.
+    static func isQuoteSource(_ message: BitchatMessage, sender: String, snippet: String) -> Bool {
+        message.sender != "system"
+            && isSameName(quotedName(for: message.sender), sender)
+            && parseReaction(from: message.content) == nil
+            && makeSnippet(from: message.content) == snippet
     }
 
-    // MARK: - Quoted Replies
+    /// A phone adds a `#abcd` suffix to a name only while it sees two people with
+    /// that name, so the suffix may be missing on one side. Two suffixes must match.
+    private static func isSameName(_ lhs: String, _ rhs: String) -> Bool {
+        let (lhsName, lhsSuffix) = lhs.splitSuffix()
+        let (rhsName, rhsSuffix) = rhs.splitSuffix()
+        return lhsName == rhsName
+            && (lhsSuffix.isEmpty || rhsSuffix.isEmpty || lhsSuffix.lowercased() == rhsSuffix.lowercased())
+    }
+
+    /// `sender` as a quoted reply header shows it: on one line, without the
+    /// separators that `parseReply` splits on.
+    static func quotedName(for sender: String) -> String {
+        var name = sender
+            .replacingOccurrences(of: "\r\n", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\r", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        while name.contains(": ") {
+            name = name.replacingOccurrences(of: ": ", with: " ")
+        }
+        while name.hasPrefix("> ") {
+            name = String(name.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+        }
+        return name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     /// Condenses a message into a single-line bounded preview suitable for reply quotes.
     static func makeSnippet(from content: String) -> String {
@@ -231,18 +256,7 @@ enum MessageInteractionCodec {
     /// Encodes a quoted reply in a human-readable format that degrades gracefully
     /// on older iOS/Android clients (`> @sender: snippet\nbody`).
     static func encodeReply(to target: MessageReplyTarget, body: String) -> String {
-        var cleanSender = target.sender
-            .replacingOccurrences(of: "\r\n", with: "")
-            .replacingOccurrences(of: "\n", with: "")
-            .replacingOccurrences(of: "\r", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        while cleanSender.contains(": ") {
-            cleanSender = cleanSender.replacingOccurrences(of: ": ", with: " ")
-        }
-        while cleanSender.hasPrefix("> ") {
-            cleanSender = String(cleanSender.dropFirst(2)).trimmingCharacters(in: .whitespaces)
-        }
-        cleanSender = cleanSender.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSender = quotedName(for: target.sender)
         let cleanSnippet = makeSnippet(from: target.snippet)
         let cleanBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanSender.isEmpty, !cleanSnippet.isEmpty else {

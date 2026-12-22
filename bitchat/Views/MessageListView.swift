@@ -234,6 +234,7 @@ private struct MessageListContentView: View {
     @State private var readReceiptRetryTask: Task<Void, Never>?
 
     @State private var reactionCache = MessageReactionSummaryCache()
+    @State private var quoteVerifier = QuotedReplyVerifier()
     @Environment(\.appTheme) private var theme
     @ThemedPalette private var palette
 
@@ -241,6 +242,11 @@ private struct MessageListContentView: View {
         let _ = timelineRevision
         let currentWindowCount = liveWindowCount(privatePeer)
         let reactionSummary = reactionCache.summary(
+            contextKey: contextKey,
+            messages: messages,
+            isCurrentUser: { conversationUIModel.isSentByCurrentUser($0) }
+        )
+        let verifiedReplyIDs = quoteVerifier.verifiedReplyIDs(
             contextKey: contextKey,
             messages: messages,
             isCurrentUser: { conversationUIModel.isSentByCurrentUser($0) }
@@ -304,6 +310,7 @@ private struct MessageListContentView: View {
                 proxy: proxy,
                 messageItems: messageItems,
                 reactionSummary: reactionSummary,
+                verifiedReplyIDs: verifiedReplyIDs,
                 activeHighlightID: activeHighlightID,
                 unreadBoundary: unreadBoundary,
                 firstRowID: firstRowID,
@@ -445,6 +452,7 @@ private struct MessageListContentView: View {
         proxy: ScrollViewProxy,
         messageItems: [MessageDisplayItem],
         reactionSummary: MessageInteractionCodec.ReactionSummary,
+        verifiedReplyIDs: Set<String>,
         activeHighlightID: String?,
         unreadBoundary: MessageListScrollPolicy.UnreadBoundary?,
         firstRowID: String?,
@@ -477,6 +485,7 @@ private struct MessageListContentView: View {
                                         message: message,
                                         privatePeer: privatePeer,
                                         reactions: reactionSummary.reactionsByMessageID[message.id] ?? [],
+                                        isQuoteVerified: verifiedReplyIDs.contains(message.id),
                                         isHighlighted: activeHighlightID == message.id,
                                         groupPosition: item.groupPosition,
                                         actionsTargetThisList: actionsTargetThisList,
@@ -1465,13 +1474,8 @@ private extension MessageListContentView {
         let all = liveMessages(privatePeer)
         let searchLimit = all.firstIndex(where: { $0.id == beforeMessageID }) ?? all.count
         let prefix = all.prefix(searchLimit)
-        guard let match = prefix.last(where: { candidate in
-            guard candidate.sender != "system",
-                  MessageInteractionCodec.parseReaction(from: candidate.content) == nil else {
-                return false
-            }
-            return candidate.sender.caseInsensitiveCompare(sender) == .orderedSame
-                && MessageInteractionCodec.matchesQuotedSnippet(snippet, in: candidate.content)
+        guard let match = prefix.last(where: {
+            MessageInteractionCodec.isQuoteSource($0, sender: sender, snippet: snippet)
         }) else { return }
 
         quoteHighlightTask?.cancel()

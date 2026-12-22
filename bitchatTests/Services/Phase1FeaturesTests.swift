@@ -2066,31 +2066,41 @@ final class InboxPinnedChatsTests: XCTestCase {
         XCTAssertTrue(MessageInteractionCodec.matchesFormattedPreview(content: stored, sender: "alice", trimmedQuery: "porch"))
     }
 
-    func test_matchesQuotedSnippetHandlesFormattedMediaAndLegacyRawSnippets() {
-        let voiceRaw = "[voice] 0D84B302-F93A-45D5-986A-CE9196C.m4a"
-        let photoRaw = "[image] 9F11B2C3-1111-2222-3333-444455556666.jpg"
-        let fileRaw = "[file] itinerary.pdf"
+    func test_quoteSourceNeedsTheExactNameAndSnippet() throws {
+        func message(_ content: String, from sender: String = "alice") -> BitchatMessage {
+            BitchatMessage(sender: sender, content: content, timestamp: Date(), isRelay: false, isPrivate: true)
+        }
+        func isSource(_ message: BitchatMessage, _ sender: String, _ snippet: String) -> Bool {
+            MessageInteractionCodec.isQuoteSource(message, sender: sender, snippet: snippet)
+        }
 
-        // Formatted media snippets produced by makeSnippet
-        XCTAssertTrue(MessageInteractionCodec.matchesQuotedSnippet(
-            MessageInteractionCodec.makeSnippet(from: voiceRaw),
-            in: voiceRaw
-        ))
-        XCTAssertTrue(MessageInteractionCodec.matchesQuotedSnippet(
-            MessageInteractionCodec.makeSnippet(from: photoRaw),
-            in: photoRaw
-        ))
-        XCTAssertTrue(MessageInteractionCodec.matchesQuotedSnippet(
-            MessageInteractionCodec.makeSnippet(from: fileRaw),
-            in: fileRaw
-        ))
+        // The quote that a reply really contains always matches its message.
+        for content in [
+            "See you at noon",
+            String(repeating: "long text ", count: 40),
+            "[voice] 0D84B302-F93A-45D5-986A-CE9196C.m4a",
+            "[image] 9F11B2C3-1111-2222-3333-444455556666.jpg",
+            "[file] itinerary.pdf",
+            "> @bob: earlier\nSee you at noon"
+        ] {
+            for sender in ["alice", "al: ice", "> alice", "alice#12ab"] {
+                let target = MessageReplyTarget(messageID: "m", sender: sender, content: content)
+                let reply = try XCTUnwrap(MessageInteractionCodec.parseReply(
+                    from: MessageInteractionCodec.encodeReply(to: target, body: "ok")
+                ))
+                XCTAssertTrue(isSource(message(content, from: sender), reply.quotedSender, reply.quotedSnippet), "\(sender): \(content)")
+            }
+        }
 
-        // Legacy raw media snippets remain navigable
-        XCTAssertTrue(MessageInteractionCodec.matchesQuotedSnippet("[voice] 0D84B302…", in: voiceRaw))
+        // A part of the text is not a quote of it.
+        XCTAssertFalse(isSource(message("I don't agree"), "alice", "agree"))
+        XCTAssertFalse(isSource(message("I agree"), "alice", "I agree…"))
+        XCTAssertFalse(isSource(message("I agree"), "bob", "I agree"))
+        XCTAssertFalse(isSource(message("I agree", from: "system"), "system", "I agree"))
 
-        // Normal text & nested quoted replies
-        let quotedText = "> @alice: earlier\nSee you at noon"
-        XCTAssertTrue(MessageInteractionCodec.matchesQuotedSnippet("See you at noon", in: quotedText))
-        XCTAssertFalse(MessageInteractionCodec.matchesQuotedSnippet("unrelated", in: voiceRaw))
+        // A phone adds the suffix only while it sees two people with one name.
+        XCTAssertTrue(isSource(message("I agree", from: "alice#12ab"), "alice", "I agree"))
+        XCTAssertTrue(isSource(message("I agree"), "alice#12ab", "I agree"))
+        XCTAssertFalse(isSource(message("I agree", from: "alice#12ab"), "alice#99ff", "I agree"))
     }
 }

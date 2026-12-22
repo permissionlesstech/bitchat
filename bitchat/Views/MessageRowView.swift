@@ -12,6 +12,9 @@ struct MessageRowView: View, Equatable {
     let message: BitchatMessage
     let privatePeer: PeerID?
     let reactions: [AggregatedReaction]
+    /// Whether the message that this reply quotes is in the timeline
+    /// (`QuotedReplyVerifier`).
+    let isQuoteVerified: Bool
     let isHighlighted: Bool
     let groupPosition: MessageGroupPosition
     /// True when the active composer targets this list. In split layout with a
@@ -30,6 +33,7 @@ struct MessageRowView: View, Equatable {
         message: BitchatMessage,
         privatePeer: PeerID?,
         reactions: [AggregatedReaction],
+        isQuoteVerified: Bool = false,
         isHighlighted: Bool,
         groupPosition: MessageGroupPosition = .standalone,
         actionsTargetThisList: Bool = true,
@@ -44,6 +48,7 @@ struct MessageRowView: View, Equatable {
         self.message = message
         self.privatePeer = privatePeer
         self.reactions = reactions
+        self.isQuoteVerified = isQuoteVerified
         self.isHighlighted = isHighlighted
         self.groupPosition = groupPosition
         self.actionsTargetThisList = actionsTargetThisList
@@ -91,6 +96,7 @@ struct MessageRowView: View, Equatable {
         lhs.message == rhs.message
             && lhs.privatePeer == rhs.privatePeer
             && lhs.reactions == rhs.reactions
+            && lhs.isQuoteVerified == rhs.isQuoteVerified
             && lhs.isHighlighted == rhs.isHighlighted
             && lhs.groupPosition == rhs.groupPosition
             && lhs.actionsTargetThisList == rhs.actionsTargetThisList
@@ -270,6 +276,7 @@ struct MessageRowView: View, Equatable {
                 message: message,
                 privatePeer: privatePeer,
                 reactions: reactions,
+                isQuoteVerified: isQuoteVerified,
                 isHighlighted: isHighlighted,
                 groupPosition: groupPosition,
                 onToggleReaction: onReact,

@@ -18,6 +18,7 @@ struct TextMessageView: View, Equatable {
     let message: BitchatMessage
     private let privatePeer: PeerID?
     private let reactions: [AggregatedReaction]
+    private let isQuoteVerified: Bool
     private let isHighlighted: Bool
     private let groupPosition: MessageGroupPosition
     private let onToggleReaction: ((String) -> Void)?
@@ -31,6 +32,7 @@ struct TextMessageView: View, Equatable {
         message: BitchatMessage,
         privatePeer: PeerID? = nil,
         reactions: [AggregatedReaction] = [],
+        isQuoteVerified: Bool = false,
         isHighlighted: Bool = false,
         groupPosition: MessageGroupPosition = .standalone,
         onToggleReaction: ((String) -> Void)? = nil,
@@ -39,6 +41,7 @@ struct TextMessageView: View, Equatable {
         self.message = message
         self.privatePeer = privatePeer
         self.reactions = reactions
+        self.isQuoteVerified = isQuoteVerified
         self.isHighlighted = isHighlighted
         self.groupPosition = groupPosition
         self.onToggleReaction = onToggleReaction
@@ -49,6 +52,7 @@ struct TextMessageView: View, Equatable {
         lhs.message == rhs.message
             && lhs.privatePeer == rhs.privatePeer
             && lhs.reactions == rhs.reactions
+            && lhs.isQuoteVerified == rhs.isQuoteVerified
             && lhs.isHighlighted == rhs.isHighlighted
             && lhs.groupPosition == rhs.groupPosition
     }
@@ -121,7 +125,12 @@ struct TextMessageView: View, Equatable {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    if let parsedReply {
+                    if let parsedReply, !isQuoteVerified {
+                        unverifiedQuoteText(
+                            parsedReply,
+                            color: isSelf ? palette.accentForeground.opacity(0.8) : palette.secondary
+                        )
+                    } else if let parsedReply {
                         let quoteTint = isSelf
                             ? palette.accentForeground
                             : conversationUIModel.colorForSenderName(
@@ -223,6 +232,17 @@ struct TextMessageView: View, Equatable {
         }
     }
 
+    /// A quote without its source in the timeline, as the plain text its sender
+    /// typed: no author color, no quote block and nothing to tap, so it does not
+    /// look like something the named person said.
+    private func unverifiedQuoteText(_ reply: ParsedReplyContent, color: Color) -> some View {
+        Text(verbatim: "> @\(reply.quotedSender): \(reply.quotedSnippet)")
+            .bitchatFont(size: 13)
+            .foregroundColor(color)
+            .lineLimit(3)
+            .multilineTextAlignment(.leading)
+    }
+
     /// Classic Matrix terminal layout preserving inline `<@name> message [HH:mm]`.
     private var matrixBody: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -231,7 +251,10 @@ struct TextMessageView: View, Equatable {
             let parsedReply = MessageInteractionCodec.parseReply(from: message.content)
             let showsDeliveryStatus = conversationUIModel.showsDeliveryStatus(for: message, status: deliveryStatus)
 
-            if let parsedReply {
+            if let parsedReply, !isQuoteVerified {
+                unverifiedQuoteText(parsedReply, color: palette.secondary)
+                    .padding(.bottom, 4)
+            } else if let parsedReply {
                 let quoteTint = conversationUIModel.colorForSenderName(
                     parsedReply.quotedSender,
                     isDark: colorScheme == .dark
