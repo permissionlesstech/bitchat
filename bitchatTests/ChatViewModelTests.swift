@@ -20,6 +20,7 @@ private func makeTestableViewModel(
     panicMediaWipe: (() throws -> Void)? = {},
     panicRecoveryOperations: PanicRecoveryOperations? = nil,
     panicNetworkLifecycle: PanicNetworkLifecycle = .noop,
+    panicNotificationOperations: PanicNotificationOperations = .live,
     locationManager: LocationChannelManager? = nil,
     userDefaults: UserDefaults? = nil,
     encryptedHistoryStore: EncryptedHistoryStore? = nil
@@ -48,7 +49,8 @@ private func makeTestableViewModel(
         encryptedHistoryStore: encryptedHistoryStore,
         panicMediaWipe: panicMediaWipe,
         panicRecoveryOperations: panicRecoveryOperations,
-        panicNetworkLifecycle: panicNetworkLifecycle
+        panicNetworkLifecycle: panicNetworkLifecycle,
+        panicNotificationOperations: panicNotificationOperations
     )
 
     return (viewModel, transport)
@@ -59,15 +61,16 @@ private func makeTestableViewModel(
 struct ChatViewModelInitializationTests {
 
     @Test @MainActor
-    func initialization_deletesRetiredMeshSightingsData() throws {
-        let suiteName = "chat.bitchat.tests.retiredSightings.\(UUID().uuidString)"
+    func initialization_deletesRetiredUserDefaults() throws {
+        let suiteName = "chat.bitchat.tests.retiredDefaults.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let retiredKeys = [
             "meshSightings.dayKey",
             "meshSightings.salt",
             "meshSightings.hashes",
-            "meshSightings.lastSeenAt"
+            "meshSightings.lastSeenAt",
+            "locationNotes.enabled"
         ]
         retiredKeys.forEach { defaults.set(Data([1, 2, 3]), forKey: $0) }
         let keychain = MockKeychain()
@@ -762,7 +765,8 @@ struct ChatViewModelFormattingTests {
         #expect(String(fullText.characters).hasPrefix("<@Alice#a1b2> hello"))
         let senderColor = viewModel.colorForPeer(id: PeerID(str: "00000000000000b3"), isDark: true)
         #expect(
-            message.getCachedFormattedText(
+            MessageRenderCache.shared.formattedText(
+                for: message,
                 isDark: true,
                 isSelf: false,
                 variant: ChatMessageFormatter.headerCacheNamespace + "|\(senderColor.hashValue)"
@@ -2798,6 +2802,28 @@ struct ChatViewModelPanicTests {
     }
 
     @Test @MainActor
+    func panicClearAllData_fencesNotificationExtensionBeforeClearingNotifications() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            var events: [String] = []
+            let notifications = PanicNotificationOperations(
+                fenceExtension: { events.append("fence") },
+                clear: { events.append("clear") }
+            )
+            let (viewModel, _) = makeTestableViewModel(
+                panicMediaWipe: { events.append("wipe") },
+                panicNotificationOperations: notifications
+            )
+
+            let completed = viewModel.panicClearAllData()
+
+            #expect(completed)
+            // The second sweep catches a banner from an extension run that
+            // committed just before the fence.
+            #expect(events == ["fence", "clear", "wipe", "clear"])
+        }
+    }
+
+    @Test @MainActor
     func panicKeychainFailureKeepsRecoveryPendingAndServicesStopped() async {
         await SharedStateTestGate.shared.withExclusiveAccess {
             let keychain = MockKeychain()
@@ -2922,6 +2948,82 @@ struct ChatViewModelPanicTests {
     }
 
     @Test @MainActor
+    func failedTransientContainerWipeRetainsRecoveryMarkersAndBlocksRestart() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            var events: [String] = []
+            let operations = PanicRecoveryOperations(
+                isPending: { false },
+                begin: {
+                    events.append("begin")
+                    return PanicRecoveryIntent(
+                        fileMarkerEstablished: true,
+                        externalMarkerEstablished: true
+                    )
+                },
+                wipeMedia: { _ in events.append("wipeMedia") },
+                wipeTransientContainers: {
+                    events.append("wipeTransient")
+                    return false
+                },
+                complete: { events.append("complete") }
+            )
+            let lifecycle = PanicNetworkLifecycle(
+                stop: { events.append("stop") },
+                restart: { events.append("restart") }
+            )
+            let (viewModel, transport) = makeTestableViewModel(
+                panicRecoveryOperations: operations,
+                panicNetworkLifecycle: lifecycle
+            )
+            let startsBeforePanic = transport.startServicesCallCount
+
+            let completed = viewModel.panicClearAllData()
+
+            #expect(!completed)
+            #expect(events == ["stop", "begin", "wipeTransient", "wipeMedia"])
+            #expect(transport.startServicesCallCount == startsBeforePanic)
+            #expect(!viewModel.networkActivationAllowed)
+        }
+    }
+
+    @Test @MainActor
+    func transientContainerWipeRunsBeforeDurablePanicCommit() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            var events: [String] = []
+            let operations = PanicRecoveryOperations(
+                isPending: { false },
+                begin: {
+                    events.append("begin")
+                    return PanicRecoveryIntent(
+                        fileMarkerEstablished: true,
+                        externalMarkerEstablished: true
+                    )
+                },
+                wipeMedia: { _ in events.append("wipeMedia") },
+                wipeTransientContainers: {
+                    events.append("wipeTransient")
+                    return true
+                },
+                complete: { events.append("complete") }
+            )
+            let lifecycle = PanicNetworkLifecycle(
+                stop: { events.append("stop") },
+                restart: { events.append("restart") }
+            )
+            let (viewModel, _) = makeTestableViewModel(
+                panicRecoveryOperations: operations,
+                panicNetworkLifecycle: lifecycle
+            )
+
+            let completed = viewModel.panicClearAllData()
+
+            #expect(completed)
+            #expect(events == ["stop", "begin", "wipeTransient", "wipeMedia", "complete", "restart"])
+            #expect(viewModel.networkActivationAllowed)
+        }
+    }
+
+    @Test @MainActor
     func panicClearAllData_delegatesToTransport() async {
         await SharedStateTestGate.shared.withExclusiveAccess {
             let (viewModel, transport) = makeTestableViewModel()
@@ -3024,13 +3126,14 @@ struct ChatViewModelPanicTests {
     }
 
     @Test @MainActor
-    func panicClearAllData_clearsLegacyMeshSightingsKeys() async {
+    func panicClearAllData_clearsRetiredUserDefaults() async {
         await SharedStateTestGate.shared.withExclusiveAccess {
             let legacyKeys = [
                 "meshSightings.dayKey",
                 "meshSightings.salt",
                 "meshSightings.hashes",
-                "meshSightings.lastSeenAt"
+                "meshSightings.lastSeenAt",
+                "locationNotes.enabled"
             ]
             defer {
                 legacyKeys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
@@ -3041,12 +3144,47 @@ struct ChatViewModelPanicTests {
             UserDefaults.standard.set(Data([1, 2, 3]), forKey: "meshSightings.salt")
             UserDefaults.standard.set(["abc"], forKey: "meshSightings.hashes")
             UserDefaults.standard.set(1_700_000_000.0, forKey: "meshSightings.lastSeenAt")
+            UserDefaults.standard.set(false, forKey: "locationNotes.enabled")
 
             viewModel.panicClearAllData()
 
             for key in legacyKeys {
                 #expect(UserDefaults.standard.object(forKey: key) == nil)
             }
+        }
+    }
+
+    @Test @MainActor
+    func panicClearAllData_resetsLifecycleScreenshotCooldown() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let (viewModel, transport) = makeTestableViewModel()
+            let fixedTime = Date(timeIntervalSince1970: 1_700_000_000)
+            viewModel.lifecycleCoordinator = ChatLifecycleCoordinator(
+                context: viewModel,
+                now: { fixedTime }
+            )
+            let peerID = PeerID(str: "1122334455667788")
+            transport.simulateConnect(peerID, nickname: "Alice")
+            transport.peerNoiseStates[peerID] = .established
+            viewModel.startPrivateChat(with: peerID)
+
+            viewModel.handleScreenshotCaptured()
+            #expect(transport.sentPrivateMessages.count == 1)
+
+            // Sanity-check that the frozen clock still blocks a second notice pre-wipe.
+            viewModel.handleScreenshotCaptured()
+            #expect(transport.sentPrivateMessages.count == 1)
+
+            viewModel.panicClearAllData()
+
+            // Reconnect at the exact same frozen timestamp: without
+            // `lifecycleCoordinator.resetForPanic()`, the pre-wipe PeerID entry
+            // would still suppress the post-wipe screenshot notice.
+            transport.simulateConnect(peerID, nickname: "Alice")
+            transport.peerNoiseStates[peerID] = .established
+            viewModel.startPrivateChat(with: peerID)
+            viewModel.handleScreenshotCaptured()
+            #expect(transport.sentPrivateMessages.count == 2)
         }
     }
 }
@@ -3087,5 +3225,85 @@ struct ChatViewModelLiveVoiceGateTests {
         // The same hold goes live once the switch is on, so the test above
         // fails if the gate is removed instead of passing vacuously.
         #expect(viewModel.makeVoiceCaptureSession().isLive)
+    }
+}
+
+// MARK: - Own Nickname NFC Storage Tests
+
+struct ChatViewModelOwnNicknameNormalizationTests {
+
+    @Test @MainActor
+    func nicknameAssignment_canonicalizesDecomposedUTF8BytesAndFitsAnnouncementTLV() {
+        let (viewModel, transport) = makeTestableViewModel()
+        let decomposed = "cafe\u{0301}"
+        let precomposed = "caf\u{00E9}"
+
+        viewModel.nickname = decomposed
+        #expect(Array(viewModel.nickname.utf8) == Array(precomposed.utf8))
+        #expect(Array(transport.myNickname.utf8) == Array(precomposed.utf8))
+
+        // 100 decomposed "e + U+0301" graphemes occupy 300 UTF-8 bytes (> 255 TLV cap),
+        // whereas their NFC form occupies 200 UTF-8 bytes and must encode cleanly.
+        let longDecomposed = String(repeating: "e\u{0301}", count: 100)
+        viewModel.nickname = longDecomposed
+        #expect(viewModel.nickname.utf8.count == 200)
+        #expect(transport.myNickname.utf8.count == 200)
+
+        let packet = AnnouncementPacket(
+            nickname: transport.myNickname,
+            noisePublicKey: Data(repeating: 0x11, count: 32),
+            signingPublicKey: Data(repeating: 0x22, count: 32),
+            directNeighbors: nil
+        )
+        #expect(packet.encode() != nil)
+    }
+
+    @Test @MainActor
+    func nicknameMirrors_receiveCanonicalNFCBytesFromChatViewModel() async throws {
+        let locSuite = "ChatViewModelOwnNicknameNormalizationTests.loc.\(UUID().uuidString)"
+        let locDefaults = try #require(UserDefaults(suiteName: locSuite))
+        defer { locDefaults.removePersistentDomain(forName: locSuite) }
+        let locationManager = LocationChannelManager(storage: locDefaults)
+        let (viewModel, _) = makeTestableViewModel(locationManager: locationManager)
+        let inbox = PrivateInboxModel(conversations: viewModel.conversations)
+        let chrome = AppChromeModel(chatViewModel: viewModel, privateInboxModel: inbox)
+        let locationChannelsModel = LocationChannelsModel(manager: locationManager)
+        let privateConversationModel = PrivateConversationModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            locationChannelsModel: locationChannelsModel
+        )
+        let verification = VerificationModel(
+            chatViewModel: viewModel,
+            privateConversationModel: privateConversationModel
+        )
+        let conversationUI = ConversationUIModel(
+            chatViewModel: viewModel,
+            privateConversationModel: privateConversationModel,
+            conversations: viewModel.conversations
+        )
+        let decomposed = "cafe\u{0301}"
+        let precomposed = "caf\u{00E9}"
+
+        // 1. Direct `setNickname` canonicalizes immediately without waiting for `validateAndSaveNickname`.
+        viewModel.nickname = precomposed
+        chrome.setNickname(decomposed)
+        #expect(Array(viewModel.nickname.utf8) == Array(precomposed.utf8))
+        #expect(Array(chrome.nickname.utf8) == Array(precomposed.utf8))
+
+        // 2. Direct assignment on `ChatViewModel.nickname` (300-byte NFD -> 200-byte NFC)
+        // publishes canonical NFC bytes once to every downstream model (`AppChromeModel`,
+        // `VerificationModel`, `ConversationUIModel`) without ever emitting raw NFD.
+        let longDecomposed = String(repeating: "e\u{0301}", count: 100)
+        viewModel.nickname = longDecomposed
+        let mirrored = await TestHelpers.waitUntil({
+            chrome.nickname.utf8.count == 200
+                && verification.currentNickname.utf8.count == 200
+                && conversationUI.currentNickname.utf8.count == 200
+        }, timeout: TestConstants.settleTimeout)
+        #expect(mirrored)
+        #expect(Array(chrome.nickname.utf8) == Array(viewModel.nickname.utf8))
+        #expect(Array(verification.currentNickname.utf8) == Array(viewModel.nickname.utf8))
+        #expect(Array(conversationUI.currentNickname.utf8) == Array(viewModel.nickname.utf8))
     }
 }

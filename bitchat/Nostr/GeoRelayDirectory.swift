@@ -91,12 +91,12 @@ private extension GeoRelayDirectoryDependencies {
                 return await MainActor.run { NetworkActivationService.shared.activationAllowed }
             },
             makeFetchData: {
-                let session = TorURLSession.shared.session(for: .directory)
                 let maximumBytes = validationPolicy.maximumBytes
                 return { request in
                     try await BoundedHTTPDataReader.fetch(
                         request: request,
-                        using: session,
+                        using: TorURLSession.shared,
+                        context: .directory,
                         maximumBytes: maximumBytes
                     )
                 }
