@@ -17,6 +17,7 @@ enum SpamVerdict: Equatable {
     case repeatedMessage
     case repeatedAcrossUsers
     case repeatedCharacters
+    case blockedWord
 
     var isSpam: Bool { self != .allowed }
 }
@@ -29,12 +30,14 @@ enum SpamVerdict: Equatable {
 /// near-copy of what *other* senders posted recently. The last one catches spam
 /// spread over many throwaway identities, which per-sender limits cannot see.
 /// Hidden messages never spend tokens, but they do enter the repetition history
-/// so a spammer cannot cycle the same text.
+/// so a spammer cannot cycle the same text. Last, a message that contains one of
+/// the user's `blockedWords` is hidden, whoever sent it.
 ///
 /// Verdicts are remembered by message ID, so the same message arriving over
 /// several links or relays is judged once and counted once.
 ///
-/// Mirrors bitchat-android's `spam` package, with the same defaults.
+/// Mirrors bitchat-android's `spam` package, with the same defaults. Android
+/// has no blocked words.
 final class SpamFilter: @unchecked Sendable {
 
     /// Process-wide filter shared by the mesh and geohash intake, starting
@@ -42,6 +45,7 @@ final class SpamFilter: @unchecked Sendable {
     static let shared: SpamFilter = {
         let filter = SpamFilter()
         filter.enabled = SpamFilterSettings.isEnabled(in: .standard)
+        filter.blockedWords = SpamFilterSettings.savedBlockedWords(in: .standard)
         return filter
     }()
 
@@ -67,6 +71,9 @@ final class SpamFilter: @unchecked Sendable {
     private let clock: () -> Date
     private var _enabled = true
     private var _config: SpamFilterConfig
+    private var _blockedWords: [String] = []
+    /// `_blockedWords` as `foldForWords` returns them, ready to compare.
+    private var foldedBlockedWords: [[Int]] = []
     private var senders: [String: SenderState] = [:]
     private var activity: UInt64 = 0
     /// Recent texts from every sender, for the cross-user repeat check.
@@ -97,6 +104,18 @@ final class SpamFilter: @unchecked Sendable {
             lock.withLock {
                 _config = newValue
                 clearLocked()
+            }
+        }
+    }
+
+    /// Words that hide a message, as the user typed them. `reset()` keeps them.
+    var blockedWords: [String] {
+        get { lock.withLock { _blockedWords } }
+        set {
+            let folded = newValue.map { Self.foldForWords($0) }.filter { !$0.isEmpty }
+            lock.withLock {
+                _blockedWords = newValue
+                foldedBlockedWords = folded
             }
         }
     }
@@ -192,6 +211,8 @@ final class SpamFilter: @unchecked Sendable {
                 verdict = .repeatedMessage
             } else if repeatsOtherSenders(senderKey, length: text.count, message: fingerprint, config: repetition) {
                 verdict = .repeatedAcrossUsers
+            } else if containsBlockedWord(content, config: config) {
+                verdict = .blockedWord
             } else {
                 verdict = admitRate(&state, content: content, time: time, isText: effectiveIsText)
             }
@@ -274,6 +295,21 @@ final class SpamFilter: @unchecked Sendable {
         verdictOrder.removeAll()
         verdictHead = 0
         activity = 0
+    }
+
+    private func containsBlockedWord(_ content: String, config: SpamFilterConfig) -> Bool {
+        // `admitRate` hides anything longer, so that text needs no folding here.
+        guard !foldedBlockedWords.isEmpty,
+              Double(content.unicodeScalars.count) <= config.characterBucket.capacity
+        else { return false }
+        let text = Self.foldForWords(content)
+        return foldedBlockedWords.contains { text.contains($0) }
+    }
+
+    /// Text as the word check compares it. The length fits a full character
+    /// bucket of Hangul, where one syllable becomes up to three letters.
+    static func foldForWords(_ text: String) -> [Int] {
+        RepetitionDetector.normalize(text, maxLength: 4_000, keepsLetterMarks: true)
     }
 
     private func hasRepeatedCharacters(_ text: [Int], config: RepetitionConfig) -> Bool {
