@@ -45,7 +45,7 @@ struct ChatSearchBar: View {
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 13, weight: .medium))
+                .font(.bitchatSystem(size: 13, weight: .medium))
                 .foregroundColor(palette.secondary)
 
             TextField(
@@ -84,7 +84,7 @@ struct ChatSearchBar: View {
                 HStack(spacing: 2) {
                     Button(action: onPrevious) {
                         Image(systemName: "chevron.up")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.bitchatSystem(size: 12, weight: .semibold))
                             .foregroundColor(matchCount > 0 ? palette.primary : palette.secondary.opacity(0.4))
                             .frame(width: 28, height: 28)
                             .contentShape(Rectangle().inset(by: -8))
@@ -95,7 +95,7 @@ struct ChatSearchBar: View {
 
                     Button(action: onNext) {
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.bitchatSystem(size: 12, weight: .semibold))
                             .foregroundColor(matchCount > 0 ? palette.primary : palette.secondary.opacity(0.4))
                             .frame(width: 28, height: 28)
                             .contentShape(Rectangle().inset(by: -8))
@@ -111,7 +111,7 @@ struct ChatSearchBar: View {
                 onClose()
             }) {
                 Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 16))
+                    .font(.bitchatSystem(size: 16))
                     .foregroundColor(palette.secondary)
                     .frame(width: 28, height: 28)
                     .contentShape(Rectangle().inset(by: -8))

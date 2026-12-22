@@ -680,9 +680,10 @@ struct MediaRetentionTests {
             withIntermediateDirectories createIntermediates: Bool,
             attributes: [FileAttributeKey: Any]? = nil
         ) throws {
+            let key = BLEIncomingFileStore.canonicalFileURL(for: url).path
             if let attributes {
                 lock.withLock {
-                    directoryAttributesByPath[url.standardizedFileURL.path] = attributes
+                    directoryAttributesByPath[key] = attributes
                 }
             }
             try super.createDirectory(
@@ -696,22 +697,26 @@ struct MediaRetentionTests {
             _ attributes: [FileAttributeKey: Any],
             ofItemAtPath path: String
         ) throws {
-            let standardizedPath = URL(fileURLWithPath: path).standardizedFileURL.path
+            let canonicalPath = BLEIncomingFileStore.canonicalFileURL(
+                for: URL(fileURLWithPath: path)
+            ).path
             lock.withLock {
-                fileAttributesByPath[standardizedPath] = attributes
+                fileAttributesByPath[canonicalPath] = attributes
             }
             try super.setAttributes(attributes, ofItemAtPath: path)
         }
 
         func recordedDirectoryAttributes(for url: URL) -> [FileAttributeKey: Any]? {
-            lock.withLock {
-                directoryAttributesByPath[url.standardizedFileURL.path]
+            let key = BLEIncomingFileStore.canonicalFileURL(for: url).path
+            return lock.withLock {
+                directoryAttributesByPath[key]
             }
         }
 
         func recordedFileAttributes(for url: URL) -> [FileAttributeKey: Any]? {
-            lock.withLock {
-                fileAttributesByPath[url.standardizedFileURL.path]
+            let key = BLEIncomingFileStore.canonicalFileURL(for: url).path
+            return lock.withLock {
+                fileAttributesByPath[key]
             }
         }
     }
@@ -989,5 +994,108 @@ struct MediaRetentionTests {
             )
             #expect(WaveformCache.shared.cachedWaveform(for: incomingVoice) == nil)
         }
+    }
+
+    @Test
+    func saveAndReceiptLookupPreserveFilenamesUnderPrivateSymlinkPrefix() throws {
+        // Real iOS devices store app containers under `/var/mobile` -> `/private/var/mobile`.
+        // Passing a `/private/...`-prefixed root reproduces the exact asymmetry where
+        // `URL.standardizedFileURL` strips `/private` on existing directories while keeping
+        // `/private` on not-yet-created files.
+        let resolvedTmp = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+        let root = resolvedTmp.appendingPathComponent("media-private-prefix-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = BLEIncomingFileStore(baseDirectory: root, persistenceEnabledProvider: { true })
+        let saved = try #require(store.save(
+            data: Data([0xFF, 0xD8, 0xFF, 0xD9]),
+            preferredName: "voice_123456789abcdef0.m4a",
+            subdirectory: "voicenotes/incoming",
+            fallbackExtension: "m4a",
+            defaultPrefix: "voice"
+        ))
+        #expect(saved.lastPathComponent.hasSuffix("_voice_123456789abcdef0.m4a"))
+        #expect(!saved.lastPathComponent.hasPrefix("blocked_"))
+
+        let messageID = "media-aabbccddeeff00112233445566778899"
+        #expect(store.commitPrivateMediaFile(messageID: messageID, storedURL: saved))
+        #expect(store.privateMediaReceiptState(messageID: messageID) == .accepted(saved))
+
+        let relaunched = BLEIncomingFileStore(baseDirectory: root, persistenceEnabledProvider: { true })
+        #expect(relaunched.privateMediaReceiptState(messageID: messageID) == .accepted(saved))
+    }
+
+    @Test
+    func clearTransientContainersForPanicRemovesTmpAttachmentsHTTPStoragesAndWebKitData() throws {
+        let sandbox = makeRoot()
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+        let tempDir = sandbox.appendingPathComponent("tmp", isDirectory: true)
+        let libraryDir = sandbox.appendingPathComponent("Library", isDirectory: true)
+        let bundleID = "chat.bitchat.test"
+        let attachmentsDir = libraryDir.appendingPathComponent("Caches/Attachments", isDirectory: true)
+        let httpDir = libraryDir.appendingPathComponent("HTTPStorages/\(bundleID)", isDirectory: true)
+        let webKitDir = libraryDir.appendingPathComponent("WebKit/WebsiteData", isDirectory: true)
+        let webKitCacheDir = libraryDir.appendingPathComponent("Caches/WebKit", isDirectory: true)
+        let unrelatedDir = libraryDir.appendingPathComponent("Preferences", isDirectory: true)
+
+        for dir in [tempDir, attachmentsDir, httpDir, webKitDir, webKitCacheDir, unrelatedDir] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        let tempFile = tempDir.appendingPathComponent("PushToTalk-1234.jpeg")
+        let attachmentFile = attachmentsDir.appendingPathComponent("preview.jpg")
+        let httpFile = httpDir.appendingPathComponent("httpstorages.sqlite")
+        let webKitFile = webKitDir.appendingPathComponent("cache.db")
+        let webKitCacheFile = webKitCacheDir.appendingPathComponent("blob")
+        let unrelatedFile = unrelatedDir.appendingPathComponent("keep.plist")
+        for file in [tempFile, attachmentFile, httpFile, webKitFile, webKitCacheFile, unrelatedFile] {
+            try Data([0x01, 0x02]).write(to: file)
+        }
+
+        let succeeded = ChatViewModel.clearTransientContainersForPanic(
+            temporaryDirectory: tempDir,
+            libraryDirectory: libraryDir,
+            bundleID: bundleID
+        )
+        #expect(succeeded)
+        #expect(!FileManager.default.fileExists(atPath: tempFile.path))
+        #expect(!FileManager.default.fileExists(atPath: attachmentsDir.path))
+        #expect(!FileManager.default.fileExists(atPath: httpDir.path))
+        #expect(!FileManager.default.fileExists(atPath: webKitDir.path))
+        #expect(!FileManager.default.fileExists(atPath: webKitCacheDir.path))
+        #expect(FileManager.default.fileExists(atPath: unrelatedFile.path))
+    }
+
+    @Test
+    func sweepStaleTemporaryFilesRemovesOnlyOldRegularFiles() throws {
+        let tempDir = makeRoot()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let now = Date()
+        let staleFile = tempDir.appendingPathComponent("PushToTalk-old.jpeg")
+        let freshFile = tempDir.appendingPathComponent("PushToTalk-fresh.jpeg")
+        let nestedDir = tempDir.appendingPathComponent("nested-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        let nestedFile = nestedDir.appendingPathComponent("inside.jpg")
+
+        try Data([0xAA]).write(to: staleFile)
+        try Data([0xBB]).write(to: freshFile)
+        try Data([0xCC]).write(to: nestedFile)
+
+        let oldDate = now.addingTimeInterval(-(48 * 3600))
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: staleFile.path)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: nestedDir.path)
+
+        let removed = ChatViewModel.sweepStaleTemporaryFiles(
+            in: tempDir,
+            maxAge: 24 * 3600,
+            now: now
+        )
+        #expect(removed == 1)
+        #expect(!FileManager.default.fileExists(atPath: staleFile.path))
+        #expect(FileManager.default.fileExists(atPath: freshFile.path))
+        #expect(FileManager.default.fileExists(atPath: nestedFile.path))
+
+        // Without a private app container, default temp sweeping must no-op so
+        // unsandboxed macOS dev builds never touch shared user `$TMPDIR` files.
+        #expect(ChatViewModel.sweepStaleTemporaryFiles(hasPrivateContainer: false) == 0)
     }
 }
