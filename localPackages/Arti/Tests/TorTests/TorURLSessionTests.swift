@@ -845,6 +845,50 @@ struct TorURLSessionTests {
         manager.shutdownCompletely()
     }
 
+    @Test @MainActor func panicWipeAndStartupRemoveLegacyCTorDirectories() async throws {
+        let sandbox = FileManager.default.temporaryDirectory.appendingPathComponent("arti-legacy-test-\(UUID().uuidString)", isDirectory: true)
+        let artiDir = sandbox.appendingPathComponent("arti", isDirectory: true)
+        let legacyAppSupportTor = sandbox.appendingPathComponent("tor", isDirectory: true)
+        let legacyCacheTor = sandbox.appendingPathComponent("cache-tor", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: sandbox) }
+
+        try FileManager.default.createDirectory(at: artiDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: legacyAppSupportTor, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: legacyCacheTor, withIntermediateDirectories: true)
+        try Data([0xAA]).write(to: artiDir.appendingPathComponent("state"))
+        try Data([0xBB]).write(to: legacyAppSupportTor.appendingPathComponent("cached-microdescs"))
+        try Data([0xCC]).write(to: legacyCacheTor.appendingPathComponent("cached-certs"))
+
+        let runtime = ArtiRuntime(
+            start: { _, _ in 0 },
+            stop: { 0 },
+            isRunning: { 0 },
+            bootstrapProgress: { 100 },
+            bootstrapSummary: { "Ready" },
+            probeSocks: { _ in true },
+            dataDirectoryURL: { artiDir },
+            legacyCTorDirectoryURLs: { [legacyAppSupportTor, legacyCacheTor] },
+            bootstrapTimeout: 0.1,
+            socksProbeTimeout: 0.1,
+            pollIntervalNanoseconds: 1_000_000,
+            stopPollIntervalNanoseconds: 1_000_000
+        )
+
+        let manager = TorManager(runtime: runtime, notificationCenter: NotificationCenter())
+        #expect(manager.wipeStateDirectoryForPanic())
+        #expect(!FileManager.default.fileExists(atPath: artiDir.path))
+        #expect(!FileManager.default.fileExists(atPath: legacyAppSupportTor.path))
+        #expect(!FileManager.default.fileExists(atPath: legacyCacheTor.path))
+
+        // Recreate legacy dirs and verify normal startup also reclaims them.
+        try FileManager.default.createDirectory(at: legacyAppSupportTor, withIntermediateDirectories: true)
+        try Data([0xDD]).write(to: legacyAppSupportTor.appendingPathComponent("state"))
+        manager.setAutoStartAllowed(true)
+        manager.startIfNeeded()
+        try #require(await waitUntilMainActor { !FileManager.default.fileExists(atPath: legacyAppSupportTor.path) })
+        manager.shutdownCompletely()
+    }
+
 }
 
 @MainActor

@@ -461,8 +461,8 @@ final class BLEFileTransferHandler {
                         env.privateMediaReceiptState(messageID) else {
                     return false
                 }
-                return resolvedURL.standardizedFileURL
-                    == expectedURL.standardizedFileURL
+                return BLEIncomingFileStore.canonicalFileURL(for: resolvedURL)
+                    == BLEIncomingFileStore.canonicalFileURL(for: expectedURL)
             },
             {
                 env.acknowledgePrivateMedia(messageID, peerID)

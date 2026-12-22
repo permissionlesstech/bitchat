@@ -14,6 +14,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import BitNostrCore
 import BitFoundation
 import BitSecp256k1
 import CryptoKit
