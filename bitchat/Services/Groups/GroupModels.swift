@@ -156,6 +156,8 @@ struct BitchatGroup: Codable, Equatable {
 /// a `GroupMessageEnvelope` (`InnerField.crewLocation`).
 struct CrewLocationBeacon: Codable, Equatable, Sendable {
     static let wireByteCount = 15
+    static let minTTLSeconds: UInt16 = 60
+    static let maxTTLSeconds: UInt16 = 3600
 
     let latitude: Double
     let longitude: Double
@@ -164,7 +166,7 @@ struct CrewLocationBeacon: Codable, Equatable, Sendable {
     let headingDegrees: UInt16?
     /// Device battery percentage (`0...100`), or `nil` if unavailable.
     let batteryPercent: UInt8?
-    /// Beacon validity lifetime in seconds (default 1800 = 30 min).
+    /// Beacon validity lifetime in seconds (clamped to `60...3600`, default 1800 = 30 min).
     let ttlSeconds: UInt16
 
     init(
@@ -180,7 +182,7 @@ struct CrewLocationBeacon: Codable, Equatable, Sendable {
         self.accuracyMeters = accuracyMeters
         self.headingDegrees = headingDegrees.map { $0 % 360 }
         self.batteryPercent = batteryPercent.map { min($0, 100) }
-        self.ttlSeconds = max(60, ttlSeconds)
+        self.ttlSeconds = min(max(Self.minTTLSeconds, ttlSeconds), Self.maxTTLSeconds)
     }
 
     func encode() -> Data {
