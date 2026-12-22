@@ -1216,10 +1216,8 @@ struct AppArchitectureTests {
         let completedInA = autocompleteModel.completeSelectedSuggestion(in: draftA)
         #expect(completedInA)
         #expect(draftA.messageText == "👋 hi @alice and bob")
-        if #available(iOS 18.0, macOS 15.0, *) {
-            let insertionPoint = draftA.messageText.index(draftA.messageText.startIndex, offsetBy: "👋 hi @alice".count)
-            #expect(draftA.textSelection == .init(insertionPoint: insertionPoint))
-        }
+        let insertionPoint = draftA.messageText.index(draftA.messageText.startIndex, offsetBy: "👋 hi @alice".count)
+        #expect(draftA.textSelection == .init(insertionPoint: insertionPoint))
         #expect(autocompleteModel.activeOwnerID == nil)
     }
 

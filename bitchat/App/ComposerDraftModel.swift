@@ -16,15 +16,13 @@ final class ComposerDraftModel {
     var messageText = ""
     var replyTarget: MessageReplyTarget?
 
-    // TextSelection is newer than the app's minimum deployment targets.
-    private var selectionStorage: Any?
+    private var textSelectionStorage: TextSelection?
 
-    @available(iOS 18.0, macOS 15.0, *)
     var textSelection: TextSelection? {
-        get { selectionStorage as? TextSelection }
+        get { textSelectionStorage }
         set {
-            if newValue != textSelection {
-                selectionStorage = newValue
+            if newValue != textSelectionStorage {
+                textSelectionStorage = newValue
             }
         }
     }
@@ -95,12 +93,10 @@ final class ComposerDraftModel {
     func replaceText(_ text: String, caretOffset: Int? = nil) {
         cancelAutocompleteDebounce()
         messageText = text
-        if #available(iOS 18.0, macOS 15.0, *) {
-            let insertionPoint = caretOffset.flatMap {
-                text.index(text.startIndex, offsetBy: max(0, $0), limitedBy: text.endIndex)
-            } ?? text.endIndex
-            textSelection = text.isEmpty ? nil : TextSelection(insertionPoint: insertionPoint)
-        }
+        let insertionPoint = caretOffset.flatMap {
+            text.index(text.startIndex, offsetBy: max(0, $0), limitedBy: text.endIndex)
+        } ?? text.endIndex
+        textSelection = text.isEmpty ? nil : TextSelection(insertionPoint: insertionPoint)
     }
 
     /// Appends an @mention to the composer draft without overwriting existing text.
