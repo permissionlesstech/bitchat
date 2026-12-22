@@ -168,12 +168,13 @@ struct MessageFormattingEngineTests {
     }
 
     @Test func search_doesNotMatchARawMediaMarkerAfterLeadingWhitespace() {
-        for prefix in ["", " ", "\t", "\u{0B}", "\u{0C}"] {
+        for prefix in ["", " ", "\t", "\u{0B}", "\u{0C}", "\u{00A0}"] {
             let content = "\(prefix)[image] 3f2a-photo.jpg"
             #expect(!MessageInteractionCodec.matchesFormattedPreview(content: content, trimmedQuery: "3f2a"))
             #expect(MessageInteractionCodec.formattedPreview(for: content) == MessageInteractionCodec.formattedPreview(for: "[image] x"))
         }
         #expect(MessageInteractionCodec.matchesFormattedPreview(content: "  plain text", trimmedQuery: "plain"))
+        #expect(MessageInteractionCodec.matchesFormattedPreview(content: " [file] report.pdf", trimmedQuery: "report"))
     }
 
     // MARK: - String Extension Tests

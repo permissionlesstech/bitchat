@@ -542,9 +542,10 @@ enum MessageInteractionCodec {
     ) -> Bool {
         // Plain single-line message fast path (no reply header, no media marker, no newlines,
         // and no Cashu bearer token that `formattedPreview` redacts to "Cashu ecash").
-        let firstByte = content.utf8.first { $0 != 0x20 && !(0x09...0x0D).contains($0) }
-        let isPlainSingleLine = firstByte != 0x3E /* '>' */
-            && firstByte != 0x5B /* '[' */
+        // Skips the same leading whitespace that `formattedPreview` trims.
+        let first = content.unicodeScalars.first { !CharacterSet.whitespacesAndNewlines.contains($0) }
+        let isPlainSingleLine = first != ">"
+            && first != "["
             && !content.utf8.contains { $0 == 0x0A || $0 == 0x0D }
             && !NotificationServiceProcessor.mightContainCashuBearerToken(content)
         if isPlainSingleLine {
@@ -570,7 +571,7 @@ enum MessageInteractionCodec {
     /// The name of a received `[file] <uuid>_<name>` message (see `BLEIncomingFileStore`),
     /// without the storage UUID, so search does not match fragments of it.
     private static func receivedFileName(in content: String) -> String? {
-        let body = parseReply(from: content)?.body ?? content
+        let body = (parseReply(from: content)?.body ?? content).trimmingCharacters(in: .whitespacesAndNewlines)
         let prefix = MimeType.Category.file.messagePrefix
         guard body.hasPrefix(prefix) else { return nil }
         let storedName = body.dropFirst(prefix.count)
