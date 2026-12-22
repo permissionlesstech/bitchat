@@ -86,7 +86,7 @@ final class ChatMessageFormatter {
         // cache lives in memory only, so the color's hash can stand for it.
         let cacheVariant = theme.formatCacheVariant + (isVerifiedSender ? "-vf" : "")
             + "|\(baseColor.hashValue)|" + viewModel.nickname
-        if let cachedText = message.getCachedFormattedText(isDark: isDark, isSelf: isSelf, variant: cacheVariant) {
+        if let cachedText = MessageRenderCache.shared.formattedText(for: message, isDark: isDark, isSelf: isSelf, variant: cacheVariant) {
             return cachedText
         }
 
@@ -391,7 +391,7 @@ final class ChatMessageFormatter {
             result.append(timestamp.mergingAttributes(timestampStyle))
         }
 
-        message.setCachedFormattedText(result, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
+        MessageRenderCache.shared.setFormattedText(result, for: message, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
         return result
     }
 
@@ -413,7 +413,7 @@ final class ChatMessageFormatter {
         let baseColor: Color = isSelf ? PeerColorContrast.selfColor(isDark: isDark) : peerColor(for: message, isDark: isDark)
         let cacheVariant = Self.modernHeaderCacheNamespace + theme.formatCacheVariant + (isVerifiedSender ? "-vf" : "")
             + "|\(baseColor.hashValue)"
-        if let cached = message.getCachedFormattedText(isDark: isDark, isSelf: isSelf, variant: cacheVariant) {
+        if let cached = MessageRenderCache.shared.formattedText(for: message, isDark: isDark, isSelf: isSelf, variant: cacheVariant) {
             return cached
         }
 
@@ -436,7 +436,7 @@ final class ChatMessageFormatter {
         if isVerifiedSender, !message.isPrivate {
             appendVerifiedSeal(to: &result, baseColor: baseColor, design: design)
         }
-        message.setCachedFormattedText(result, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
+        MessageRenderCache.shared.setFormattedText(result, for: message, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
         return result
     }
 
@@ -454,7 +454,7 @@ final class ChatMessageFormatter {
         let mentionHighlightColor: Color = isSelf ? palette.accentForeground : PeerColorContrast.selfColor(isDark: isDark)
         let cacheVariant = Self.bodyCacheNamespace + theme.formatCacheVariant
             + "|\(bodyColor.hashValue)|" + viewModel.nickname
-        if let cached = message.getCachedFormattedText(isDark: isDark, isSelf: isSelf, variant: cacheVariant) {
+        if let cached = MessageRenderCache.shared.formattedText(for: message, isDark: isDark, isSelf: isSelf, variant: cacheVariant) {
             return cached
         }
 
@@ -665,7 +665,7 @@ final class ChatMessageFormatter {
             }
         }
 
-        message.setCachedFormattedText(result, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
+        MessageRenderCache.shared.setFormattedText(result, for: message, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
         return result
     }
 
@@ -681,7 +681,7 @@ final class ChatMessageFormatter {
         // a full text never answer each other's lookups.
         let cacheVariant = Self.headerCacheNamespace + theme.formatCacheVariant + (isVerifiedSender ? "-vf" : "")
             + "|\(baseColor.hashValue)"
-        if let cachedHeader = message.getCachedFormattedText(isDark: isDark, isSelf: isSelf, variant: cacheVariant) {
+        if let cachedHeader = MessageRenderCache.shared.formattedText(for: message, isDark: isDark, isSelf: isSelf, variant: cacheVariant) {
             return cachedHeader
         }
 
@@ -691,7 +691,7 @@ final class ChatMessageFormatter {
                 font: .bitchatSystem(size: 14, weight: .medium, design: design)
             )
             let header = AttributedString(message.sender).mergingAttributes(style)
-            message.setCachedFormattedText(header, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
+            MessageRenderCache.shared.setFormattedText(header, for: message, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
             return header
         }
 
@@ -715,7 +715,7 @@ final class ChatMessageFormatter {
             appendVerifiedSeal(to: &result, baseColor: baseColor, design: design)
         }
         result.append(AttributedString("> ").mergingAttributes(senderStyle))
-        message.setCachedFormattedText(result, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
+        MessageRenderCache.shared.setFormattedText(result, for: message, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
         return result
     }
 
