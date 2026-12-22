@@ -8,6 +8,7 @@
 
 import Foundation
 import Testing
+import Tor
 @testable import bitchat
 
 @Suite("CashuMintClient Tests")
@@ -401,6 +402,40 @@ struct CashuMintClientTests {
             _ = try await client.checkStates(mintURL: "https://mint.example.com", ys: [yHex])
         }
         #expect(called.value == 0)
+    }
+
+    @Test("Trailing-dot .onion. URLs are rejected regardless of Tor proxy state")
+    func trailingDotOnionURLsRejectedRegardlessOfTorProxyState() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let previousProxyMode = TorURLSession.shared.isUsingTorProxy
+            TorURLSession.shared.setProxyMode(useTor: true)
+            defer { TorURLSession.shared.setProxyMode(useTor: previousProxyMode) }
+
+            for rejected in [
+                "https://example1234567.onion.",
+                "https://example1234567.onion..",
+                "https://example1234567.onion%2e",
+                "https://onion.",
+                "https://bad_label.onion."
+            ] {
+                #expect(CashuMintClient.validatedMintBaseURL(rejected, allowOnion: false) == nil)
+                #expect(CashuMintClient.validatedMintBaseURL(rejected, allowOnion: true) == nil)
+            }
+
+            #expect(CashuMintClient.validatedMintBaseURL("https://example1234567.onion", allowOnion: true) != nil)
+            #expect(CashuMintClient.validatedMintBaseURL("https://example1234567.onion", allowOnion: false) == nil)
+            #expect(CashuMintClient.validatedMintBaseURL("https://mint.example.com.", allowOnion: false) != nil)
+
+            let called = CallCounter()
+            let client = makeClient(networkAllowed: true, torEnabled: false, handler: { req in
+                called.increment()
+                return (Data(), self.makeHTTPResponse(url: req.url!, statusCode: 200))
+            })
+            await #expect(throws: CashuMintError.invalidMintURL) {
+                _ = try await client.fetchKeysets(mintURL: "https://example1234567.onion.")
+            }
+            #expect(called.value == 0)
+        }
     }
 }
 

@@ -196,7 +196,10 @@ final class CashuMintClient: CashuMintClientProtocol, @unchecked Sendable {
             }
             return url
         }
-        return NostrProtocol.validatedRemoteHTTPSURL(canonical)
+        // Any valid `.onion` host is handled above; force clearnet validation
+        // fail-closed against `.onion` (including trailing-dot `.onion.`)
+        // regardless of `TorURLSession.shared.isUsingTorProxy`.
+        return NostrProtocol.validatedRemoteHTTPSURL(canonical, allowOnion: false)
     }
 
     private static func isValidOnionHost(_ rawHost: String) -> Bool {
