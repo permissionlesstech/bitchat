@@ -1522,21 +1522,9 @@ struct PushWakeupServiceTests {
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let artiState = FakeArtiRuntimeState()
-        let torManager = TorManager(
-            runtime: ArtiRuntime(
-                start: { path, _ in artiState.start(at: path) },
-                stop: { artiState.stop() },
-                isRunning: { artiState.isRunning() },
-                bootstrapProgress: { artiState.progress() },
-                bootstrapSummary: { "" },
-                probeSocks: { _ in artiState.isRunning() != 0 },
-                dataDirectoryURL: { tempDir },
-                bootstrapTimeout: 5.0,
-                socksProbeTimeout: 5.0,
-                pollIntervalNanoseconds: 5_000_000,
-                stopPollIntervalNanoseconds: 5_000_000
-            )
-        )
+        let center = NotificationCenter()
+        let torManager = artiState.makeManager(in: tempDir, notificationCenter: center)
+        defaults.set(true, forKey: NetworkActivationService.torPreferenceKey)
         let favoritesSubject = CurrentValueSubject<Set<Data>, Never>([Data(repeating: 0x01, count: 32)])
         let permissionSubject = CurrentValueSubject<LocationChannelManager.PermissionState, Never>(.denied)
         let relayController = MockPushActivationRelayController()
@@ -1552,7 +1540,7 @@ struct PushWakeupServiceTests {
             torController: torManager,
             relayController: relayController,
             proxyController: proxyController,
-            notificationCenter: NotificationCenter()
+            notificationCenter: center
         )
 
         let keychain = PreviewKeychainManager()
@@ -1573,11 +1561,11 @@ struct PushWakeupServiceTests {
                     NetworkActivationService.persistedTorPreference(in: defaultsBox.value)
                 },
                 awaitTorReady: {
-                    await torManager.awaitReady(timeout: 5.0)
+                    await torManager.awaitReady(timeout: TestConstants.settleTimeout)
                 },
                 awaitTorReadyForPanic: {
                     await PushWakeupService.Dependencies.awaitPanicTorReady(
-                        timeout: 5.0,
+                        timeout: TestConstants.settleTimeout,
                         isTorBootstrapActive: {
                             await MainActor.run { torManager.isReadyOrStarting || torManager.isAutoStartAllowed() }
                         },
@@ -1607,8 +1595,8 @@ struct PushWakeupServiceTests {
 
         // 1. Register push while a mutual favorite enables network without Location permission.
         networkActivation.start()
-        let initialTorReady = await TestHelpers.waitUntil { torManager.isReady }
-        #expect(initialTorReady)
+        try #require(torManager.isReadyOrStarting)
+        try #require(await TestHelpers.waitUntil { torManager.isReady })
         service.updateDeviceToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
         await service.configure(enabled: true, gatewayURL: "https://push.bitchat.free")
         #expect(requestBox.all.contains(where: { $0.url?.path == "/v1/register" }))
@@ -1662,21 +1650,9 @@ struct PushWakeupServiceTests {
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let artiState = FakeArtiRuntimeState()
-        let torManager = TorManager(
-            runtime: ArtiRuntime(
-                start: { path, _ in artiState.start(at: path) },
-                stop: { artiState.stop() },
-                isRunning: { artiState.isRunning() },
-                bootstrapProgress: { artiState.progress() },
-                bootstrapSummary: { "" },
-                probeSocks: { _ in artiState.isRunning() != 0 },
-                dataDirectoryURL: { tempDir },
-                bootstrapTimeout: 5.0,
-                socksProbeTimeout: 5.0,
-                pollIntervalNanoseconds: 5_000_000,
-                stopPollIntervalNanoseconds: 5_000_000
-            )
-        )
+        let center = NotificationCenter()
+        let torManager = artiState.makeManager(in: tempDir, notificationCenter: center)
+        defaults.set(true, forKey: NetworkActivationService.torPreferenceKey)
         let favoritesSubject = CurrentValueSubject<Set<Data>, Never>([Data(repeating: 0x02, count: 32)])
         let permissionSubject = CurrentValueSubject<LocationChannelManager.PermissionState, Never>(.denied)
         let networkActivation = NetworkActivationService(
@@ -1689,7 +1665,7 @@ struct PushWakeupServiceTests {
             torController: torManager,
             relayController: MockPushActivationRelayController(),
             proxyController: MockPushActivationProxyController(),
-            notificationCenter: NotificationCenter()
+            notificationCenter: center
         )
         let keychain = PreviewKeychainManager()
         let defaultsBox = MutableBox(defaults)
@@ -1705,11 +1681,11 @@ struct PushWakeupServiceTests {
                     await MainActor.run { networkActivation.activationAllowed }
                 },
                 isTorEnabled: { NetworkActivationService.persistedTorPreference(in: defaultsBox.value) },
-                awaitTorReady: { await torManager.awaitReady(timeout: 5.0) },
+                awaitTorReady: { await torManager.awaitReady(timeout: TestConstants.settleTimeout) },
                 awaitTorReadyForPanic: {
                     awaitTorReadyCalled.value = true
                     return await PushWakeupService.Dependencies.awaitPanicTorReady(
-                        timeout: 5.0,
+                        timeout: TestConstants.settleTimeout,
                         isTorBootstrapActive: {
                             await MainActor.run { torManager.isReadyOrStarting || torManager.isAutoStartAllowed() }
                         },
@@ -1736,7 +1712,8 @@ struct PushWakeupServiceTests {
         )
 
         networkActivation.start()
-        #expect(await TestHelpers.waitUntil { torManager.isReady })
+        try #require(torManager.isReadyOrStarting)
+        try #require(await TestHelpers.waitUntil { torManager.isReady })
         service.updateDeviceToken(Data([0xDE, 0xAD, 0xBE, 0xEF]))
         await service.configure(enabled: true, gatewayURL: "https://push.bitchat.free")
 
@@ -2276,6 +2253,165 @@ struct PushWakeupServiceTests {
         #expect(runtime.conversations.selectedPrivatePeerID == nil)
     }
 
+    @Test @MainActor func standardNIP17PushPreservesRawWhitespaceAndEmptyIDHandoffAnchorsUnreadDivider() async throws {
+        let sender = try NostrIdentity.generate()
+        let legacySender = try NostrIdentity.generate()
+        let suiteName = "push-raw-content-and-anchor-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
+        let localIdentity = try #require(try idBridge.getCurrentNostrIdentity())
+        let now = Date()
+
+        defaults.set(false, forKey: NotificationServiceProcessor.hidePreviewsKey)
+        defaults.set(true, forKey: NotificationServiceProcessor.persistHistoryKey)
+
+        // 1. Standard NIP-17 DM with leading indentation and trailing newline preserves rawContent
+        //    in fullContent / push handoff while trimming the lock-screen banner preview.
+        let indentedCode = "  func greet() {\n    print(\"hi\")\n  }\n"
+        let nip17Wrap = try NostrProtocol.createNIP17PrivateMessage(
+            content: indentedCode,
+            recipientPubkey: localIdentity.publicKeyHex,
+            senderIdentity: sender,
+            rumorCreatedAt: now
+        )
+        let notifContent = UNMutableNotificationContent()
+        notifContent.userInfo = ["event_id": nip17Wrap.id, "gw": ["p": nip17Wrap.pubkey, "c": nip17Wrap.content]]
+        let decrypted = try #require(
+            NotificationServiceProcessor.process(
+                content: notifContent,
+                sharedDefaults: defaults,
+                recipientPrivateKey: localIdentity.privateKey,
+                now: now
+            )
+        )
+        #expect(decrypted.fullContent == indentedCode)
+        #expect(notifContent.body == "func greet() {     print(\"hi\")   }")
+        let nip17HandoffID = try #require(notifContent.userInfo["bitchat_handoff_id"] as? String)
+
+        let runtime = makeIsolatedPushRuntime(defaults: defaults, idBridge: idBridge, now: now)
+        runtime.chatViewModel.setAppActive(true)
+        runtime.handleNotificationResponse(
+            identifier: UUID().uuidString,
+            userInfo: [
+                "bitchat_wakeup": true,
+                "bitchat_handoff_id": nip17HandoffID
+            ],
+            isRemote: true
+        )
+
+        let senderPeerID = PeerID(nostr_: sender.publicKeyHex)
+        #expect(runtime.chatViewModel.privateMessages(for: senderPeerID).map(\.content) == [indentedCode])
+
+        // Relay replay deduplicates by canonical rumorID and leaves the raw content intact.
+        await runtime.chatViewModel.nostrCoordinator.inbound.processNostrMessage(nip17Wrap)
+        #expect(runtime.chatViewModel.privateMessages(for: senderPeerID).map(\.content) == [indentedCode])
+
+        // 2. Standard NIP-17 handoff (`isBitChatEmbedded == false`) ignores any stray `embeddedMessageID`
+        //    in `openPush` so `recordSessionUnreadAnchor` does not pull the unread divider back onto
+        //    an earlier already-viewed NIP-17 message (which has no BitChat READ receipt).
+        let firstRumorID = try #require(decrypted.rumorID)
+        runtime.conversations.setSelectedPrivatePeer(nil)
+        let secondNIP17Handoff = PushAuthenticatedHandoff(
+            id: "nip17-second-handoff",
+            recipientPubkeyHex: localIdentity.publicKeyHex,
+            senderPubkeyHex: sender.publicKeyHex,
+            peerID: nil,
+            rumorID: "second-nip17-rumor",
+            rumorTimestamp: Int(now.timeIntervalSince1970) + 5,
+            decryptedContent: "Second standard NIP-17 message",
+            storedAt: Int(now.timeIntervalSince1970) + 5,
+            embeddedMessageID: firstRumorID,
+            isBitChatEmbedded: false
+        )
+        #expect(secondNIP17Handoff.preferredMessageID == "second-nip17-rumor")
+        let embeddedHandoff = PushAuthenticatedHandoff(
+            id: "embedded-precedence-check",
+            recipientPubkeyHex: localIdentity.publicKeyHex,
+            senderPubkeyHex: sender.publicKeyHex,
+            peerID: nil,
+            rumorID: "outer-rumor-id",
+            rumorTimestamp: Int(now.timeIntervalSince1970),
+            decryptedContent: nil,
+            storedAt: Int(now.timeIntervalSince1970),
+            embeddedMessageID: "embedded-tlv-id",
+            isBitChatEmbedded: true
+        )
+        #expect(embeddedHandoff.preferredMessageID == "embedded-tlv-id")
+        let embeddedFallbackHandoff = PushAuthenticatedHandoff(
+            id: "embedded-fallback-check",
+            recipientPubkeyHex: localIdentity.publicKeyHex,
+            senderPubkeyHex: sender.publicKeyHex,
+            peerID: nil,
+            rumorID: "outer-rumor-id",
+            rumorTimestamp: Int(now.timeIntervalSince1970),
+            decryptedContent: nil,
+            storedAt: Int(now.timeIntervalSince1970),
+            embeddedMessageID: "",
+            isBitChatEmbedded: true
+        )
+        #expect(embeddedFallbackHandoff.preferredMessageID == "outer-rumor-id")
+        let sealedSecond = try #require(
+            PushNotificationExtensionBridge.sealAuthenticatedHandoffs(
+                [secondNIP17Handoff],
+                nostrPrivateKey: localIdentity.privateKey
+            )
+        )
+        defaults.set(sealedSecond, forKey: PushNotificationExtensionBridge.pendingHandoffsKey)
+
+        runtime.handleNotificationResponse(
+            identifier: UUID().uuidString,
+            userInfo: [
+                "bitchat_wakeup": true,
+                "bitchat_handoff_id": "nip17-second-handoff"
+            ],
+            isRemote: true
+        )
+        #expect(runtime.conversations.activeSessionUnreadAnchor?.conversationID == .directPeer(senderPeerID))
+        #expect(runtime.conversations.activeSessionUnreadAnchor?.firstUnreadMessageID == "second-nip17-rumor")
+
+        // 3. Pre-upgrade sealed handoff with empty rumorID + empty embeddedMessageID generates one
+        //    fallback message ID and records activeSessionUnreadAnchor on that exact inserted message.
+        let legacyHandoff = PushAuthenticatedHandoff(
+            id: "legacy-empty-ids-1",
+            recipientPubkeyHex: localIdentity.publicKeyHex,
+            senderPubkeyHex: legacySender.publicKeyHex,
+            peerID: nil,
+            rumorID: "",
+            rumorTimestamp: Int(now.timeIntervalSince1970),
+            decryptedContent: "Legacy push message with empty IDs",
+            storedAt: Int(now.timeIntervalSince1970),
+            embeddedMessageID: "",
+            isBitChatEmbedded: true,
+            isLegacyV2: false
+        )
+        #expect(legacyHandoff.preferredMessageID == nil)
+        let sealedLegacy = try #require(
+            PushNotificationExtensionBridge.sealAuthenticatedHandoffs(
+                [legacyHandoff],
+                nostrPrivateKey: localIdentity.privateKey
+            )
+        )
+        defaults.set(sealedLegacy, forKey: PushNotificationExtensionBridge.pendingHandoffsKey)
+
+        runtime.handleNotificationResponse(
+            identifier: UUID().uuidString,
+            userInfo: [
+                "bitchat_wakeup": true,
+                "bitchat_handoff_id": "legacy-empty-ids-1"
+            ],
+            isRemote: true
+        )
+
+        let legacyPeerID = PeerID(nostr_: legacySender.publicKeyHex)
+        let inserted = try #require(runtime.chatViewModel.privateMessages(for: legacyPeerID).first)
+        #expect(!inserted.id.isEmpty)
+        #expect(runtime.conversations.activeSessionUnreadAnchor?.conversationID == .directPeer(legacyPeerID))
+        #expect(runtime.conversations.activeSessionUnreadAnchor?.firstUnreadMessageID == inserted.id)
+    }
+
     @MainActor
     private func makeIsolatedPushRuntime(
         defaults: UserDefaults,
@@ -2304,7 +2440,7 @@ struct PushWakeupServiceTests {
             disconnectNostrRelays: {},
             resetAllNostrConnections: {},
             rebuildTorURLSession: {},
-            configurePushExtensionSyncProviders: { _, _, _ in },
+            configurePushExtensionSyncProviders: { _, _, _, _ in },
             refreshPushRegistrationIfNeeded: {},
             addCrewInviteFavorite: { _, _, _ in },
             hasLinkedDevices: { false },
@@ -2346,6 +2482,29 @@ struct PushWakeupServiceTests {
 }
 
 private final class FakeArtiRuntimeState: @unchecked Sendable {
+    /// Keep synthetic lifecycle events local to one activation service. This
+    /// fixture tests ordering, so use the suite's normal scheduling budget
+    /// for the fake runtime and its callers, including under simulator load.
+    @MainActor
+    func makeManager(in directory: URL, notificationCenter: NotificationCenter) -> TorManager {
+        TorManager(
+            runtime: ArtiRuntime(
+                start: { path, _ in self.start(at: path) },
+                stop: { self.stop() },
+                isRunning: { self.isRunning() },
+                bootstrapProgress: { self.progress() },
+                bootstrapSummary: { "" },
+                probeSocks: { _ in self.isRunning() != 0 },
+                dataDirectoryURL: { directory },
+                bootstrapTimeout: TestConstants.settleTimeout,
+                socksProbeTimeout: TestConstants.settleTimeout,
+                pollIntervalNanoseconds: 5_000_000,
+                stopPollIntervalNanoseconds: 5_000_000
+            ),
+            notificationCenter: notificationCenter
+        )
+    }
+
     private let lock = NSLock()
     private var running = false
     private var startCount = 0

@@ -15,10 +15,11 @@
 import AVFoundation
 import BitFoundation
 import BitLogger
-import Combine
+import Observation
 import SwiftUI
 
 struct EncryptedRemoteMediaMessageView: View {
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
     @Environment(\.openImagePreview) private var openImagePreview
@@ -75,11 +76,12 @@ struct EncryptedRemoteMediaMessageView: View {
         }
     }
 
-    private let deliveryStatus: DeliveryStatus
     @State private var loadState = LoadState()
     @State private var inMemoryImage: ImageDownsampler.PlatformImage?
     @State private var loadingDescriptorHash: String?
     @State private var showDeliveryDetail = false
+
+    private var deliveryStatus: DeliveryStatus { message.deliveryStatus }
 
     private var isLoadingCurrentDescriptor: Bool {
         loadingDescriptorHash == descriptor.h
@@ -95,7 +97,6 @@ struct EncryptedRemoteMediaMessageView: View {
         self.descriptor = descriptor
         self.privatePeer = privatePeer
         self.groupPosition = groupPosition
-        self.deliveryStatus = message.deliveryStatus
     }
 
     private var isRAMOnlyConversation: Bool {
@@ -123,16 +124,16 @@ struct EncryptedRemoteMediaMessageView: View {
                 || model.groupStore.isLocallyParticipated(groupID: group.groupID) {
                 return true
             }
-            if FavoritesPersistenceService.shared.favorite(forFingerprint: group.creatorFingerprint)?.relationship.isFavorite == true {
+            if viewServices.favoritesPersistenceService.favorite(forFingerprint: group.creatorFingerprint)?.relationship.isFavorite == true {
                 return true
             }
             return false
         }
         if let noiseKey = peer.noiseKey,
-           FavoritesPersistenceService.shared.isFavorite(noiseKey) {
+           viewServices.favoritesPersistenceService.isFavorite(noiseKey) {
             return true
         }
-        if FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: peer.toShort())?.isFavorite == true {
+        if viewServices.favoritesPersistenceService.getFavoriteStatus(forPeerID: peer.toShort())?.isFavorite == true {
             return true
         }
         if let header = privateConversationModel?.selectedHeaderState,
@@ -192,7 +193,11 @@ struct EncryptedRemoteMediaMessageView: View {
                         }
                         Text(conversationUIModel.formatMessageHeader(message, colorScheme: colorScheme, theme: theme))
                             .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(verbatim: "[\(message.formattedTimestamp)]")
+                            .bitchatFont(size: 10)
+                            .foregroundColor(Color.gray.opacity(0.7))
+                            .fixedSize()
+                        Spacer(minLength: 4)
                         if showsDeliveryStatus {
                             MessageDeliveryStatusButton(status: deliveryStatus, showDetail: $showDeliveryDetail)
                         }
@@ -216,9 +221,28 @@ struct EncryptedRemoteMediaMessageView: View {
             if descriptorChanged {
                 inMemoryImage = nil
             }
+            #if os(macOS)
+            if !ramOnly, let cachedURL = loadState.localURL {
+                if descriptor.isAudio {
+                    let decrypted = await Task.detached(priority: .userInitiated) {
+                        BlossomMediaService.readCachedDecryptedData(at: cachedURL)
+                    }.value
+                    guard !Task.isCancelled, loadState.descriptorHash == targetHash else { return }
+                    if let decrypted {
+                        loadState.inMemoryData = decrypted
+                        return
+                    }
+                    // Unreadable or rotated encrypted cache file: clear and fall through.
+                    loadState.localURL = nil
+                } else {
+                    return
+                }
+            }
+            #else
             if !ramOnly, loadState.localURL != nil {
                 return
             }
+            #endif
             if let existingMem = loadState.inMemoryData {
                 if descriptor.isImage, inMemoryImage == nil {
                     loadState.isInMemoryImageBlurred = !isFromMe
@@ -263,6 +287,27 @@ struct EncryptedRemoteMediaMessageView: View {
 
         if let localURL = currentLocalURL, !isRAMOnlyConversation {
             if descriptor.isAudio {
+                #if os(macOS)
+                if let inMemoryData = currentInMemoryData {
+                    EphemeralDataVoiceNoteView(data: inMemoryData)
+                } else {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(String(localized: "media.encrypted.loading_voice", defaultValue: "Decrypting voice note…", comment: "Loading indicator for encrypted remote voice note"))
+                            .bitchatFont(size: 13)
+                            .foregroundColor(palette.secondary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .background(palette.cardBackground)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(palette.cardBorder, lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                #else
                 VoiceNoteView(
                     url: localURL,
                     isSending: false,
@@ -270,6 +315,7 @@ struct EncryptedRemoteMediaMessageView: View {
                     isLive: false,
                     onCancel: nil
                 )
+                #endif
             } else if descriptor.isImage {
                 BlockRevealImageView(
                     url: localURL,
@@ -328,7 +374,7 @@ struct EncryptedRemoteMediaMessageView: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: currentLoadError == nil ? "arrow.down.circle.fill" : "arrow.clockwise.circle.fill")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.bitchatSystem(size: 16, weight: .semibold))
                         .foregroundColor(palette.accent)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(
@@ -436,7 +482,7 @@ struct EncryptedRemoteMediaMessageView: View {
             }
         }
         do {
-            let (plaintext, cachedURL) = try await BlossomMediaService.shared.downloadAndDecryptData(
+            let (plaintext, cachedURL) = try await viewServices.blossomMediaService.downloadAndDecryptData(
                 descriptor,
                 allowDiskCache: !ramOnly,
                 mayWriteDisk: { !isRAMOnlyConversation }
@@ -455,6 +501,11 @@ struct EncryptedRemoteMediaMessageView: View {
                 }
             } else {
                 loadState.localURL = cachedURL
+                #if os(macOS)
+                if descriptor.isAudio {
+                    loadState.inMemoryData = plaintext
+                }
+                #endif
             }
         } catch {
             guard !Task.isCancelled, loadState.descriptorHash == targetHash else { return }
@@ -463,45 +514,63 @@ struct EncryptedRemoteMediaMessageView: View {
     }
 }
 
+@Observable
 @MainActor
-final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate, ExclusivePlayback {
-    @Published private(set) var isPlaying = false
-    @Published private(set) var duration: TimeInterval = 0
-    @Published private(set) var progress: Double = 0
+final class EphemeralDataAudioPlayer: NSObject, AVAudioPlayerDelegate, ExclusivePlayback {
+    private(set) var isPlaying = false
+    private(set) var duration: TimeInterval = 0
+    private(set) var progress: Double = 0
 
     /// Internal lifecycle visibility for deterministic session-acquisition tests.
-    var isPlaybackStartPending: Bool { sessionAcquireInFlight }
+    var isPlaybackStartPending: Bool { playbackSession.isPending }
 
-    private nonisolated(unsafe) var player: AVAudioPlayer?
-    private nonisolated(unsafe) var timer: Timer?
-    private nonisolated(unsafe) var sessionToken: AudioSessionCoordinator.Token?
-    private let sessionCoordinatorOverride: AudioSessionCoordinator?
-    private let exclusivity: VoiceNotePlaybackCoordinator
-    private var sessionAcquireInFlight = false
-    private let data: Data
+    @ObservationIgnored private nonisolated(unsafe) var player: AVAudioPlayer?
+    @ObservationIgnored private nonisolated(unsafe) var timer: Timer?
+    @ObservationIgnored private let playbackSession: VoiceNotePlaybackSession
+    @ObservationIgnored private let exclusivity: VoiceNotePlaybackCoordinator
+    @ObservationIgnored private var data: Data
+    @ObservationIgnored private(set) var wipedByPanic = false
 
     init(
         data: Data,
         sessionCoordinator: AudioSessionCoordinator? = nil,
         exclusivity: VoiceNotePlaybackCoordinator? = nil
     ) {
-        self.data = data
-        self.sessionCoordinatorOverride = sessionCoordinator
+        var owned = Data(count: data.count)
+        owned.withUnsafeMutableBytes { raw in
+            _ = data.copyBytes(to: raw)
+        }
+        self.data = owned
+        self.playbackSession = VoiceNotePlaybackSession(coordinator: sessionCoordinator)
         self.exclusivity = exclusivity ?? .shared
         super.init()
-        if let p = try? AVAudioPlayer(data: data) {
-            p.delegate = self
-            self.player = p
-            self.duration = p.duration.isFinite ? max(0, p.duration) : 0
-        }
+        self.exclusivity.registerPrepared(self)
+    }
+
+    /// Parses container duration off the main thread when a RAM-only voice note
+    /// row enters the viewport, avoiding synchronous CoreAudio decode stalls
+    /// during SwiftUI `StateObject` initialization while scrolling.
+    func loadDurationIfNeeded() async {
+        guard !wipedByPanic, !data.isEmpty, duration <= 0, player == nil else { return }
+        let payload = data
+        let parsedDuration: TimeInterval = await Task.detached(priority: .utility) {
+            guard let probe = try? AVAudioPlayer(data: payload), probe.duration.isFinite else {
+                return 0
+            }
+            return max(0, probe.duration)
+        }.value
+        guard !Task.isCancelled, !wipedByPanic, duration <= 0, parsedDuration > 0 else { return }
+        duration = parsedDuration
     }
 
     deinit {
-        timer?.invalidate()
-        player?.stop()
-        if let token = sessionToken {
-            (sessionCoordinatorOverride ?? .shared).release(token)
-            sessionToken = nil
+        let timer = self.timer
+        let player = self.player
+        if timer != nil || player != nil {
+            MainThreadDeinit.perform(with: (timer, player)) { pair in
+                pair.0?.invalidate()
+                pair.1?.stop()
+            }
         }
     }
 
@@ -517,11 +586,14 @@ final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerD
     }
 
     func play() {
+        guard !wipedByPanic, !data.isEmpty else {
+            stop()
+            return
+        }
+        guard !isPlaying else { return }
         if player == nil {
             do {
-                let decoded = try AVAudioPlayer(data: data)
-                decoded.delegate = self
-                player = decoded
+                player = try AVAudioPlayer(data: data)
             } catch {
                 SecureLogger.error("Failed to decode ephemeral voice note: \(error)", category: .voice)
                 stop()
@@ -534,9 +606,25 @@ final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerD
         }
         duration = player.duration.isFinite ? max(0, player.duration) : 0
         exclusivity.activate(self)
+        self.player = nil
         isPlaying = true
-        startTimer()
-        startPlayerAfterAcquiringSession()
+        playbackSession.start(player, onInterrupted: { [weak self] in
+            self?.stop()
+        }) { [weak self] prepared in
+            guard let self else { return }
+            guard let prepared else {
+                self.stop()
+                return
+            }
+            self.player = prepared
+            prepared.delegate = self
+            guard prepared.play() else {
+                SecureLogger.error("Ephemeral voice note player refused to start", category: .voice)
+                self.stop()
+                return
+            }
+            self.startTimer()
+        }
     }
 
     func stop() {
@@ -546,12 +634,31 @@ final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerD
         player?.currentTime = 0
         progress = 0
         isPlaying = false
-        releaseSession()
+        playbackSession.release()
         exclusivity.deactivate(self)
     }
 
     func pauseForExclusivity() {
         stop()
+    }
+
+    func stopForPanic() {
+        wipedByPanic = true
+        timer?.invalidate()
+        timer = nil
+        player?.stop()
+        player = nil
+        data.withUnsafeMutableBytes { raw in
+            if let base = raw.baseAddress, raw.count > 0 {
+                _ = memset_s(base, raw.count, 0, raw.count)
+            }
+        }
+        data = Data()
+        duration = 0
+        progress = 0
+        isPlaying = false
+        playbackSession.release()
+        exclusivity.deactivate(self)
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully _: Bool) {
@@ -577,59 +684,6 @@ final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerD
         }
     }
 
-    /// Acquires a `.playback` session token off the main thread before starting
-    /// `AVAudioPlayer`, mirroring `VoiceNotePlaybackController.startPlayerAfterAcquiringSession()`.
-    private func startPlayerAfterAcquiringSession() {
-        if sessionToken != nil {
-            startPreparedPlayer()
-            return
-        }
-        guard !sessionAcquireInFlight else { return }
-        sessionAcquireInFlight = true
-        let coordinator = sessionCoordinatorOverride ?? AudioSessionCoordinator.shared
-        Task { @MainActor [weak self] in
-            var token: AudioSessionCoordinator.Token?
-            do {
-                token = try await coordinator.acquire(.playback) { [weak self] in
-                    self?.stop()
-                }
-            } catch {
-                SecureLogger.error("Failed to activate audio session for ephemeral voice note: \(error)", category: .voice)
-            }
-            guard let self else {
-                token.map(coordinator.release)
-                return
-            }
-            self.sessionAcquireInFlight = false
-            guard self.isPlaying else {
-                token.map(coordinator.release)
-                return
-            }
-            guard let token else {
-                self.stop()
-                return
-            }
-            self.sessionToken = token
-            self.startPreparedPlayer()
-        }
-    }
-
-    private func startPreparedPlayer() {
-        guard let player,
-              player.prepareToPlay(),
-              player.play()
-        else {
-            SecureLogger.error("Ephemeral voice note player refused to start", category: .voice)
-            stop()
-            return
-        }
-    }
-
-    private func releaseSession() {
-        sessionToken.map((sessionCoordinatorOverride ?? .shared).release)
-        sessionToken = nil
-    }
-
     private func startTimer() {
         if timer != nil { return }
         let nextTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
@@ -645,18 +699,22 @@ final class EphemeralDataAudioPlayer: NSObject, ObservableObject, AVAudioPlayerD
 }
 
 private struct EphemeralDataVoiceNoteView: View {
+    let data: Data
     @Environment(\.colorScheme) private var colorScheme
     @ThemedPalette private var palette
-    @StateObject private var player: EphemeralDataAudioPlayer
+    @State private var player: EphemeralDataAudioPlayer?
 
-    init(data: Data) {
-        _player = StateObject(wrappedValue: EphemeralDataAudioPlayer(data: data))
+    private func ensurePlayer() -> EphemeralDataAudioPlayer {
+        if let player { return player }
+        let created = EphemeralDataAudioPlayer(data: data)
+        player = created
+        return created
     }
 
     var body: some View {
         HStack(spacing: 12) {
-            Button(action: player.toggle) {
-                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+            Button(action: { ensurePlayer().toggle() }) {
+                Image(systemName: (player?.isPlaying ?? false) ? "pause.fill" : "play.fill")
                     .foregroundColor(.white)
                     .frame(width: 36, height: 36)
                     .background(Circle().fill(palette.accent))
@@ -665,13 +723,13 @@ private struct EphemeralDataVoiceNoteView: View {
 
             WaveformView(
                 samples: Array(repeating: 0.25, count: 64),
-                playbackProgress: player.progress,
+                playbackProgress: player?.progress ?? 0,
                 sendProgress: nil,
                 onSeek: { _ in },
                 isInteractive: false
             )
 
-            Text(player.formattedLabel)
+            Text(player?.formattedLabel ?? "--:--")
                 .bitchatFont(size: 13)
                 .foregroundColor(palette.secondary)
         }
@@ -684,8 +742,11 @@ private struct EphemeralDataVoiceNoteView: View {
             RoundedRectangle(cornerRadius: 14)
                 .stroke(colorScheme == .dark ? palette.accent.opacity(0.3) : palette.accent.opacity(0.2), lineWidth: 1)
         )
+        .task {
+            await ensurePlayer().loadDurationIfNeeded()
+        }
         .onDisappear {
-            player.stop()
+            player?.stop()
         }
     }
 }

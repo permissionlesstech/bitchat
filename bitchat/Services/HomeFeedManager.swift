@@ -15,6 +15,7 @@
 import BitLogger
 import Combine
 import Foundation
+import Observation
 import Tor
 
 struct HomeFeedDependencies {
@@ -85,18 +86,18 @@ struct HomeFeedDependencies {
         },
         networkBecameAvailable: {
             Publishers.Merge4(
-                NetworkActivationService.shared.$activationAllowed
+                ObservationToken.publisher { NetworkActivationService.shared.activationAllowed }
                     .removeDuplicates()
                     .filter { $0 }
                     .map { _ in () },
                 NostrRelayManager.shared.defaultRelayPolicyPublisher
                     .filter { $0 }
                     .map { _ in () },
-                NostrRelayManager.shared.$isDMRelayConnected
+                ObservationToken.publisher { NostrRelayManager.shared.isDMRelayConnected }
                     .removeDuplicates()
                     .filter { $0 }
                     .map { _ in () },
-                NostrRelayManager.shared.$isConnected
+                ObservationToken.publisher { NostrRelayManager.shared.isConnected }
                     .removeDuplicates()
                     .filter { $0 }
                     .map { _ in () }
@@ -124,8 +125,9 @@ struct HomeFeedItem: Identifiable, Equatable {
     }
 }
 
+@Observable
 @MainActor
-final class HomeFeedManager: ObservableObject {
+final class HomeFeedManager {
     static let shared = HomeFeedManager()
 
     /// Cap concurrently subscribed Saved Places to keep Tor circuit/socket load bounded.
@@ -138,31 +140,35 @@ final class HomeFeedManager: ObservableObject {
     private static let maxRequestedProfilePubkeys = 1_000
     private static let maxDeletedFollowingIDs = 500
 
-    @Published private(set) var items: [HomeFeedItem] = []
-    @Published private(set) var isLoadingFollowing: Bool = false
-    @Published private(set) var isSending: Bool = false
-    @Published private(set) var errorMessage: String?
+    private(set) var items: [HomeFeedItem] = []
+    private(set) var isLoadingFollowing: Bool = false
+    private(set) var isSending: Bool = false
+    private(set) var errorMessage: String?
+    /// Monotonic revision bumped when replies or reactions change on existing
+    /// items without altering the top-level `items` array.
+    private(set) var metadataRevision: UInt64 = 0
 
-    private nonisolated(unsafe) let dependencies: HomeFeedDependencies
-    private var placeManagers: [String: LocationNotesManager] = [:]
-    private var placeCancellables: [String: AnyCancellable] = [:]
-    private var networkAvailableCancellable: AnyCancellable?
-    private var relayDirectoryCancellable: AnyCancellable?
-    private var followingNotes: [LocationNotesManager.Note] = []
-    private var followingRepliesByRootID: [String: [LocationNotesManager.Note]] = [:]
-    private var followingNoteIDs = Set<String>()
-    private var deletedFollowingIDs = Set<String>()
-    private var followingSubscriptionID: String?
-    private var geoFollowingSubscriptionIDs: [String: String] = [:]
-    private var pendingFollowingEOSEIDs = Set<String>()
-    private var subscribedBookmarks: [String] = []
-    private var subscribedFollows: [String] = []
-    private var subscribedFollowsByGeohash: [String: [String]] = [:]
-    private var subscribedOwnPublicHex: String?
-    private nonisolated(unsafe) var expiryPruneTimer: Timer?
-    private var isActive = false
-    private var rebuildScheduled = false
-    private var requestedProfilePubkeys = Set<String>()
+    @ObservationIgnored private nonisolated(unsafe) let dependencies: HomeFeedDependencies
+    @ObservationIgnored private var placeManagers: [String: LocationNotesManager] = [:]
+    @ObservationIgnored private var placeObservations: [String: ObservationToken] = [:]
+    @ObservationIgnored private var networkAvailableCancellable: AnyCancellable?
+    @ObservationIgnored private var relayDirectoryCancellable: AnyCancellable?
+    @ObservationIgnored private var followingNotes: [LocationNotesManager.Note] = []
+    @ObservationIgnored private var followingRepliesByRootID: [String: [LocationNotesManager.Note]] = [:]
+    @ObservationIgnored private var followingNoteIDs = Set<String>()
+    @ObservationIgnored private var deletedFollowingIDs = Set<String>()
+    @ObservationIgnored private var followingSubscriptionID: String?
+    @ObservationIgnored private var geoFollowingSubscriptionIDs: [String: String] = [:]
+    @ObservationIgnored private var pendingFollowingEOSEIDs = Set<String>()
+    @ObservationIgnored private var subscribedBookmarks: [String] = []
+    @ObservationIgnored private var subscribedFollows: [String] = []
+    @ObservationIgnored private var subscribedFollowsByGeohash: [String: [String]] = [:]
+    @ObservationIgnored private var subscribedOwnPublicHex: String?
+    @ObservationIgnored private nonisolated(unsafe) var expiryPruneTimer: Timer?
+    @ObservationIgnored private var isActive = false
+    @ObservationIgnored private var rebuildScheduled = false
+    @ObservationIgnored private nonisolated(unsafe) var rebuildTask: Task<Void, Never>?
+    @ObservationIgnored private var requestedProfilePubkeys = Set<String>()
 
     init(dependencies: HomeFeedDependencies = .live) {
         self.dependencies = dependencies
@@ -181,7 +187,8 @@ final class HomeFeedManager: ObservableObject {
     }
 
     deinit {
-        expiryPruneTimer?.invalidate()
+        rebuildTask?.cancel()
+        MainThreadDeinit.invalidate(expiryPruneTimer)
         var subIDs = Array(geoFollowingSubscriptionIDs.values)
         if let sub = followingSubscriptionID {
             subIDs.append(sub)
@@ -290,6 +297,8 @@ final class HomeFeedManager: ObservableObject {
     func deactivate() {
         isActive = false
         rebuildScheduled = false
+        rebuildTask?.cancel()
+        rebuildTask = nil
         stopExpiryPruneTimer()
         releaseAllPlaceManagers()
         closeFollowingSubscription()
@@ -328,6 +337,7 @@ final class HomeFeedManager: ObservableObject {
     }
 
     func replyCount(for item: HomeFeedItem) -> Int {
+        _ = metadataRevision
         var ids = Set<String>()
         if let gh = item.savedPlaceGeohash, let manager = placeManagers[gh] {
             for r in manager.replies(forRootID: item.id) { ids.insert(r.id) }
@@ -339,6 +349,7 @@ final class HomeFeedManager: ObservableObject {
     }
 
     func reactions(for item: HomeFeedItem) -> [AggregatedReaction] {
+        _ = metadataRevision
         guard let gh = item.savedPlaceGeohash, let manager = placeManagers[gh] else {
             return []
         }
@@ -498,27 +509,29 @@ final class HomeFeedManager: ObservableObject {
     private func reconcilePlaceManagers(targetBookmarks: [String]) {
         let targetSet = Set(targetBookmarks)
         for existingKey in Array(placeManagers.keys) where !targetSet.contains(existingKey) {
-            placeCancellables.removeValue(forKey: existingKey)
+            placeObservations.removeValue(forKey: existingKey)?.cancel()
             let manager = placeManagers.removeValue(forKey: existingKey)
             dependencies.releasePlaceManager(manager)
         }
         for gh in targetBookmarks where placeManagers[gh] == nil {
             let manager = dependencies.acquirePlaceManager(gh)
             placeManagers[gh] = manager
-            placeCancellables[gh] = Publishers.Merge3(
-                manager.$notes.map { _ in () },
-                manager.$repliesByRootID.map { _ in () },
-                manager.$reactionsByNoteID.map { _ in () }
-            )
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
+            placeObservations[gh] = ObservationToken.observe { [weak manager] in
+                guard let manager else { return }
+                _ = manager.notes
+                _ = manager.repliesByRootID
+                _ = manager.reactionsByNoteID
+            } onChange: { [weak self] in
                 self?.scheduleRebuildItems()
             }
         }
     }
 
     private func releaseAllPlaceManagers() {
-        placeCancellables.removeAll()
+        for token in placeObservations.values {
+            token.cancel()
+        }
+        placeObservations.removeAll()
         let managers = Array(placeManagers.values)
         placeManagers.removeAll()
         for manager in managers {
@@ -740,7 +753,11 @@ final class HomeFeedManager: ObservableObject {
                 let liveNoteIDs = Set(followingNotes.map(\.id))
                 let orphans = followingRepliesByRootID.keys.filter { !liveNoteIDs.contains($0) }
                 for key in orphans.prefix(max(1, followingRepliesByRootID.count / 4)) {
-                    followingRepliesByRootID.removeValue(forKey: key)
+                    if let evictedReplies = followingRepliesByRootID.removeValue(forKey: key) {
+                        for evicted in evictedReplies {
+                            followingNoteIDs.remove(evicted.id)
+                        }
+                    }
                 }
             }
             var thread = followingRepliesByRootID[rootID] ?? []
@@ -756,7 +773,11 @@ final class HomeFeedManager: ObservableObject {
             }
             thread.insert(note, at: low)
             if thread.count > Self.maxFollowingRepliesPerThread {
-                thread = Array(thread.suffix(Self.maxFollowingRepliesPerThread))
+                let overflow = thread.count - Self.maxFollowingRepliesPerThread
+                for evicted in thread.prefix(overflow) {
+                    followingNoteIDs.remove(evicted.id)
+                }
+                thread.removeFirst(overflow)
             }
             followingRepliesByRootID[rootID] = thread
         } else {
@@ -772,7 +793,11 @@ final class HomeFeedManager: ObservableObject {
             }
             followingNotes.insert(note, at: low)
             if followingNotes.count > Self.maxFollowingNotesInMemory {
-                followingNotes.removeLast(followingNotes.count - Self.maxFollowingNotesInMemory)
+                let overflow = followingNotes.count - Self.maxFollowingNotesInMemory
+                for evicted in followingNotes.suffix(overflow) {
+                    followingNoteIDs.remove(evicted.id)
+                }
+                followingNotes.removeLast(overflow)
             }
         }
         if note.expiresAt != nil {
@@ -788,12 +813,15 @@ final class HomeFeedManager: ObservableObject {
         }
         guard !rebuildScheduled else { return }
         rebuildScheduled = true
-        DispatchQueue.main.async { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, self.rebuildScheduled else { return }
-                self.rebuildScheduled = false
-                self.rebuildItems()
-            }
+        rebuildTask?.cancel()
+        // Coalesce bursty relay backfill across up to 12 saved-place managers +
+        // following stream into a single merge/sort pass per 80 ms window.
+        rebuildTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled, let self, self.rebuildScheduled else { return }
+            self.rebuildScheduled = false
+            self.rebuildTask = nil
+            self.rebuildItems()
         }
     }
 
@@ -849,6 +877,9 @@ final class HomeFeedManager: ObservableObject {
     }
 
     private func rebuildItems() {
+        rebuildScheduled = false
+        rebuildTask?.cancel()
+        rebuildTask = nil
         let now = dependencies.now()
         // Drop any expired following entries before merging so an expired
         // saved-place post cannot be resurrected from the Following cache.
@@ -951,7 +982,7 @@ final class HomeFeedManager: ObservableObject {
         } else {
             // Replies or reactions on existing items may have changed; notify
             // observers without re-allocating/diffing an identical list.
-            objectWillChange.send()
+            metadataRevision &+= 1
         }
     }
 }
