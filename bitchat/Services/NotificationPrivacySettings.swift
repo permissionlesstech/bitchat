@@ -22,15 +22,17 @@ enum NotificationPrivacySettings {
     private static let hidePreviewsKey = "notifications.hideMessagePreviews"
 
     static var hideMessagePreviews: Bool {
-        get { hideMessagePreviews(in: .standard) }
-        set { setHideMessagePreviews(newValue, in: .standard) }
+        get { hideMessagePreviews(in: TestEnvironment.appUserDefaults) }
+        set { setHideMessagePreviews(newValue, in: TestEnvironment.appUserDefaults) }
     }
 
     /// Store-injecting forms, so tests can assert the default and both settings
     /// without touching the shared preferences other tests read.
-    /// Stealth Mode always enforces hidden previews regardless of prior toggle state.
+    /// Stealth Mode and disabled private history always enforce hidden previews
+    /// regardless of prior toggle state.
     static func hideMessagePreviews(in defaults: UserDefaults) -> Bool {
-        if PrivacyModeSettings.currentMode(in: defaults) == .stealth {
+        if PrivacyModeSettings.currentMode(in: defaults) == .stealth
+            || !PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) {
             return true
         }
         return defaults.object(forKey: hidePreviewsKey) as? Bool ?? true

@@ -21,6 +21,7 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
     private var _simulatedSaveError: KeychainSaveResult?
     private var _simulatedGenericReadError: KeychainReadResult?
     private var _simulatedDeleteAllResult = true
+    private var _simulatedIdentityDeleteFailure = false
     private var _deleteAllCallCount = 0
     private var _saveIdentityKeyCallCount = 0
     private var _getIdentityKeyCallCount = 0
@@ -45,6 +46,11 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
     var simulatedDeleteAllResult: Bool {
         get { lock.withLock { _simulatedDeleteAllResult } }
         set { lock.withLock { _simulatedDeleteAllResult = newValue } }
+    }
+    /// When true, identity key deletes fail and delete nothing, as with a locked keychain.
+    var simulatedIdentityDeleteFailure: Bool {
+        get { lock.withLock { _simulatedIdentityDeleteFailure } }
+        set { lock.withLock { _simulatedIdentityDeleteFailure = newValue } }
     }
     var deleteAllCallCount: Int { lock.withLock { _deleteAllCallCount } }
     // periphery:ignore - test double call-count inspection API
@@ -78,7 +84,16 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
 
     func deleteIdentityKey(forKey key: String) -> Bool {
         lock.withLock {
+            guard !_simulatedIdentityDeleteFailure else { return false }
             storage.removeValue(forKey: key)
+            return true
+        }
+    }
+
+    func deleteIdentityKeys(withPrefix prefix: String) -> Bool {
+        lock.withLock {
+            guard !_simulatedIdentityDeleteFailure else { return false }
+            storage = storage.filter { !$0.key.hasPrefix(prefix) }
             return true
         }
     }

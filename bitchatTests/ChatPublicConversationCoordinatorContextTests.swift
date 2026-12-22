@@ -172,7 +172,9 @@ private final class MockChatPublicConversationContext: ChatPublicConversationCon
     // Inbound public message processing
     var blockedMessageIDs: Set<String> = []
     var rateLimitAllowed = true
-    private(set) var rateLimitChecks: [(senderKey: String, contentKey: String)] = []
+    var rateLimiter: MessageRateLimiter?
+    var rateLimitNow: ContinuousClock.Instant?
+    private(set) var rateLimitChecks: [(senderKey: String, contentKey: String?)] = []
     private(set) var enqueuedMessages: [(messageID: String, conversationID: ConversationID)] = []
     var enqueuedMessageIDs: [String] { enqueuedMessages.map(\.messageID) }
     var stablePeerIDs: [PeerID: PeerID] = [:]
@@ -181,15 +183,21 @@ private final class MockChatPublicConversationContext: ChatPublicConversationCon
         blockedMessageIDs.contains(message.id)
     }
 
-    func allowPublicMessage(senderKey: String, contentKey: String) -> Bool {
+    func allowPublicMessage(senderKey: String, contentKey: String?) -> Bool {
         rateLimitChecks.append((senderKey, contentKey))
+        if rateLimiter != nil {
+            let now = rateLimitNow ?? ContinuousClock.now
+            return rateLimiter?.allow(senderKey: senderKey, contentKey: contentKey, now: now) ?? true
+        }
         return rateLimitAllowed
     }
 
     let spamFilter = SpamFilter()
+    var publicPipeline: PublicMessagePipeline?
 
     func enqueuePublicMessage(_ message: BitchatMessage, to conversationID: ConversationID) {
         enqueuedMessages.append((message.id, conversationID))
+        publicPipeline?.enqueue(message, to: conversationID)
     }
 
     func cachedStablePeerID(for shortPeerID: PeerID) -> PeerID? {
@@ -239,13 +247,14 @@ private func makePublicMessage(
     id: String = UUID().uuidString,
     sender: String = "alice",
     content: String = "hello world",
+    timestamp: Date = Date(),
     senderPeerID: PeerID? = PeerID(str: "aabbccddeeff0011")
 ) -> BitchatMessage {
     BitchatMessage(
         id: id,
         sender: sender,
         content: content,
-        timestamp: Date(),
+        timestamp: timestamp,
         isRelay: false,
         isPrivate: false,
         senderPeerID: senderPeerID
@@ -835,5 +844,254 @@ struct ChatPublicConversationCoordinatorContextTests {
         coordinator.sendPublicRaw("hello geo", to: .location(channel))
         try? await Task.sleep(nanoseconds: 30_000_000)
         #expect(context.sentMeshMessages.isEmpty)
+    }
+
+    @Test @MainActor
+    func handlePublicMessage_productionLimiterAndPipeline_retainPublicReactionsWhileBlockingSpam() async {
+        let context = MockChatPublicConversationContext()
+        let pipeline = PublicMessagePipeline()
+        context.publicPipeline = pipeline
+        context.rateLimiter = MessageRateLimiter(
+            senderCapacity: TransportConfig.uiSenderRateBucketCapacity,
+            senderRefillPerSec: TransportConfig.uiSenderRateBucketRefillPerSec,
+            contentCapacity: TransportConfig.uiContentRateBucketCapacity,
+            contentRefillPerSec: TransportConfig.uiContentRateBucketRefillPerSec
+        )
+        let coordinator = ChatPublicConversationCoordinator(context: context)
+        pipeline.delegate = coordinator
+        defer { pipeline.reset() }
+
+        let channel = GeohashChannel(level: .city, geohash: "u4pruy")
+        let geoConv = ConversationID(channelID: .location(channel))
+        context.activeChannel = .location(channel)
+        context.currentGeohash = "u4pruy"
+
+        let now = Date()
+        let clockStart = ContinuousClock.now
+        context.rateLimitNow = clockStart
+        let targetID = "7831339C-1111-2222-3333-444455556666"
+        let reactionPayload = MessageInteractionCodec.encodeReaction(emoji: "👍", toMessageID: targetID)
+
+        // Rapid same-sender reaction toggles (<1s) + 5 other users sending identical reactions all commit.
+        let bobKey = String(repeating: "11", count: 32)
+        for i in 0..<3 {
+            let offset = Double(i) * 0.1
+            context.rateLimitNow = clockStart.advanced(by: .milliseconds(Int(offset * 1_000)))
+            coordinator.handlePublicMessage(makePublicMessage(
+                id: "react-toggle-\(i)",
+                sender: "bob#1111",
+                content: reactionPayload,
+                timestamp: now.addingTimeInterval(offset),
+                senderPeerID: PeerID(nostr: bobKey)
+            ))
+        }
+        for i in 0..<5 {
+            let pubkey = String(repeating: String(format: "%02x", i + 2), count: 32)
+            let offset = 0.4 + Double(i) * 0.05
+            context.rateLimitNow = clockStart.advanced(by: .milliseconds(Int(offset * 1_000)))
+            coordinator.handlePublicMessage(makePublicMessage(
+                id: "react-peer-\(i)",
+                sender: "peer\(i)",
+                content: reactionPayload,
+                timestamp: now.addingTimeInterval(offset),
+                senderPeerID: PeerID(nostr: pubkey)
+            ))
+        }
+
+        pipeline.flushIfNeeded()
+        let committedIDs = Set(context.publicMessages(in: geoConv).map(\.id))
+        for i in 0..<3 { #expect(committedIDs.contains("react-toggle-\(i)")) }
+        for i in 0..<5 { #expect(committedIDs.contains("react-peer-\(i)")) }
+
+        // Negative guards: identical trailing-text reaction spam still hits contentBuckets on the 4th sender,
+        // and a single sender flooding >5 rapid valid reactions hits senderBuckets.
+        let later = now.addingTimeInterval(2.0)
+        context.rateLimitNow = clockStart.advanced(by: .seconds(2))
+        for i in 0..<4 {
+            let pubkey = String(repeating: String(format: "%02x", i + 40), count: 32)
+            coordinator.handlePublicMessage(makePublicMessage(
+                id: "fake-react-\(i)",
+                sender: "faker\(i)",
+                content: "[react:7831339C:👍] buy widgets now",
+                timestamp: later,
+                senderPeerID: PeerID(nostr: pubkey)
+            ))
+        }
+        let burstFlooder = String(repeating: "bb", count: 32)
+        for i in 0..<6 {
+            coordinator.handlePublicMessage(makePublicMessage(
+                id: "react-flood-\(i)",
+                sender: "flooder",
+                content: "[react:7831339C:🔥]",
+                timestamp: later,
+                senderPeerID: PeerID(nostr: burstFlooder)
+            ))
+        }
+
+        pipeline.flushIfNeeded()
+        let afterSpamIDs = Set(context.publicMessages(in: geoConv).map(\.id))
+        #expect(afterSpamIDs.contains("fake-react-2"))
+        #expect(!afterSpamIDs.contains("fake-react-3"))
+        #expect(afterSpamIDs.contains("react-flood-4"))
+        #expect(!afterSpamIDs.contains("react-flood-5"))
+    }
+
+    @Test @MainActor
+    func handlePublicMessage_remoteSystemSenderReactionSpoofIsRateLimitedAndFiltered() {
+        let context = MockChatPublicConversationContext()
+        let pipeline = PublicMessagePipeline()
+        context.publicPipeline = pipeline
+        context.rateLimiter = MessageRateLimiter(
+            senderCapacity: TransportConfig.uiSenderRateBucketCapacity,
+            senderRefillPerSec: TransportConfig.uiSenderRateBucketRefillPerSec,
+            contentCapacity: TransportConfig.uiContentRateBucketCapacity,
+            contentRefillPerSec: TransportConfig.uiContentRateBucketRefillPerSec
+        )
+        let coordinator = ChatPublicConversationCoordinator(context: context)
+        pipeline.delegate = coordinator
+        defer { pipeline.reset() }
+
+        context.activeChannel = .mesh
+        let baseDate = Date().addingTimeInterval(-120)
+        let clockStart = ContinuousClock.now
+        context.rateLimitNow = clockStart
+
+        // 1. Remote peers announcing nickname "system" get a non-nil contentKey and hit contentBuckets on the 4th peer.
+        for i in 0..<4 {
+            let peerID = PeerID(str: String(format: "cc%014x", i + 1))
+            let accepted = coordinator.handlePublicMessage(makePublicMessage(
+                id: "sys-rate-\(i)",
+                sender: "system",
+                content: "[react:7831339C:👍]",
+                timestamp: baseDate,
+                senderPeerID: peerID
+            ))
+            #expect(accepted == (i < 3))
+        }
+        #expect(context.rateLimitChecks.count == 4)
+        #expect(context.rateLimitChecks.allSatisfy { $0.contentKey != nil })
+        #expect(!context.spamFilter.wasHidden(messageID: "sys-rate-3"))
+
+        // 2. Spaced past MessageRateLimiter refill, SpamFilter still treats "system" reaction payloads as text.
+        for i in 0..<4 {
+            let offsetSeconds = 10 * (i + 1)
+            context.rateLimitNow = clockStart.advanced(by: .seconds(offsetSeconds))
+            let peerID = PeerID(str: String(format: "dd%014x", i + 1))
+            let accepted = coordinator.handlePublicMessage(makePublicMessage(
+                id: "sys-spam-\(i)",
+                sender: "system",
+                content: "[react:AABBCCDD:🔥]",
+                timestamp: baseDate.addingTimeInterval(TimeInterval(offsetSeconds)),
+                senderPeerID: peerID
+            ))
+            #expect(accepted == (i < 3))
+        }
+        #expect(context.spamFilter.wasHidden(messageID: "sys-spam-3"))
+
+        // 3. Same-sender rapid duplicates from a "system" peer still collapse in PublicMessagePipeline.
+        let dupPeer = PeerID(str: "ee00000000000001")
+        let dupTime = baseDate.addingTimeInterval(60)
+        context.rateLimitNow = clockStart.advanced(by: .seconds(60))
+        #expect(coordinator.handlePublicMessage(makePublicMessage(
+            id: "sys-dup-0",
+            sender: "system",
+            content: "[react:11223344:🎉]",
+            timestamp: dupTime,
+            senderPeerID: dupPeer
+        )))
+        #expect(coordinator.handlePublicMessage(makePublicMessage(
+            id: "sys-dup-1",
+            sender: "system",
+            content: "[react:11223344:🎉]",
+            timestamp: dupTime.addingTimeInterval(0.2),
+            senderPeerID: dupPeer
+        )))
+
+        pipeline.flushIfNeeded()
+        let committedIDs = Set(context.publicMessages(in: .mesh).map(\.id))
+        #expect(committedIDs.contains("sys-dup-0"))
+        #expect(!committedIDs.contains("sys-dup-1"))
+    }
+
+    @Test @MainActor
+    func handlePublicMessage_forgedReactionMentionsAndHapticsAreSuppressedAndThrottled() {
+        let context = MockChatPublicConversationContext()
+        let pipeline = PublicMessagePipeline()
+        context.publicPipeline = pipeline
+        context.rateLimiter = MessageRateLimiter(
+            senderCapacity: TransportConfig.uiSenderRateBucketCapacity,
+            senderRefillPerSec: TransportConfig.uiSenderRateBucketRefillPerSec,
+            contentCapacity: TransportConfig.uiContentRateBucketCapacity,
+            contentRefillPerSec: TransportConfig.uiContentRateBucketRefillPerSec
+        )
+        let coordinator = ChatPublicConversationCoordinator(context: context)
+        pipeline.delegate = coordinator
+        defer { pipeline.reset() }
+
+        context.activeChannel = .mesh
+        let now = Date()
+        let clockStart = ContinuousClock.now
+        context.rateLimitNow = clockStart
+
+        let mentionSpoofs = [
+            ("[react:@me:👍]", ["me"]),
+            ("[react:7831339C:@me]", ["me"]),
+            ("[react:@me:👍" + String(repeating: "\u{0301}", count: 90) + "]", ["me"])
+        ]
+        for (idx, (payload, mentions)) in mentionSpoofs.enumerated() {
+            for sybil in 0..<4 {
+                let msg = BitchatMessage(
+                    id: "mention-spoof-\(idx)-\(sybil)",
+                    sender: "sybil\(sybil)",
+                    content: payload,
+                    timestamp: now,
+                    isRelay: false,
+                    senderPeerID: PeerID(str: String(format: "e%x%014x", idx, sybil + 1)),
+                    mentions: mentions
+                )
+                let accepted = coordinator.handlePublicMessage(msg)
+                #expect(accepted == (sybil < 3))
+                coordinator.checkForMentions(msg)
+            }
+        }
+        #expect(context.mentionNotifications.isEmpty)
+
+        // Real non-reaction mention still notifies.
+        let genuineMention = BitchatMessage(
+            id: "genuine-mention",
+            sender: "alice",
+            content: "hello @me",
+            timestamp: now,
+            isRelay: false,
+            senderPeerID: PeerID(str: "f100000000000001"),
+            mentions: ["me"]
+        )
+        #expect(coordinator.handlePublicMessage(genuineMention))
+        coordinator.checkForMentions(genuineMention)
+        #expect(context.mentionNotifications.count == 1)
+
+        // Hug/slap payloads hidden as reaction syntax never trigger haptics, and hit contentBuckets on the 4th sybil.
+        let hapticSpoofs = ["[react:hugs you:🫂]", "[react:slaps you around:🐟]"]
+        for (idx, payload) in hapticSpoofs.enumerated() {
+            for sybil in 0..<4 {
+                let msg = BitchatMessage(
+                    id: "haptic-spoof-\(idx)-\(sybil)",
+                    sender: "sybil\(sybil)",
+                    content: payload,
+                    timestamp: now,
+                    isRelay: false,
+                    senderPeerID: PeerID(str: String(format: "f%x%014x", idx + 2, sybil + 1))
+                )
+                let accepted = coordinator.handlePublicMessage(msg)
+                #expect(accepted == (sybil < 3))
+                #expect(coordinator.actionHapticKind(for: msg) == nil)
+            }
+        }
+
+        // Genuine hug/slap action messages still resolve their haptic kind.
+        let genuineHug = makePublicMessage(id: "genuine-hug", sender: "alice", content: "alice hugs you 🫂", timestamp: now)
+        let genuineSlap = makePublicMessage(id: "genuine-slap", sender: "alice", content: "alice slaps you around 🐟", timestamp: now)
+        #expect(coordinator.actionHapticKind(for: genuineHug) == .hug)
+        #expect(coordinator.actionHapticKind(for: genuineSlap) == .slap)
     }
 }

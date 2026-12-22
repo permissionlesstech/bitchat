@@ -106,6 +106,26 @@ struct PreviewKeychainManagerTests {
         ))
     }
 
+    @Test("Prefix deletion matches only identity keys whose name has the prefix")
+    func identityKeyPrefixDeletionMatchesOnlyThePrefix() {
+        let items: [[String: Any]] = [
+            [kSecAttrAccount as String: "identity_groupKey-aa"],
+            [kSecAttrAccount as String: "identity_groupKey-bb"],
+            [kSecAttrAccount as String: "identity_groupStoreEncryptionKey"],
+            [kSecAttrAccount as String: "groupKey-cc"],
+            [kSecAttrService as String: "chat.bitchat"]
+        ]
+        #expect(KeychainManager.identityAccounts(in: items, withPrefix: "groupKey-")
+            == ["identity_groupKey-aa", "identity_groupKey-bb"])
+
+        let manager = PreviewKeychainManager()
+        #expect(manager.saveIdentityKey(Data([1]), forKey: "groupKey-aa"))
+        #expect(manager.saveIdentityKey(Data([2]), forKey: "noiseStaticKey"))
+        #expect(manager.deleteIdentityKeys(withPrefix: "groupKey-"))
+        #expect(manager.getIdentityKey(forKey: "groupKey-aa") == nil)
+        #expect(manager.getIdentityKey(forKey: "noiseStaticKey") == Data([2]))
+    }
+
     @Test("Preview keychain manager stores identity and service-scoped data in memory")
     func previewKeychainManagerRoundTripsData() {
         let manager = PreviewKeychainManager()
