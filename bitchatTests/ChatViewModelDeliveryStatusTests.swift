@@ -820,6 +820,121 @@ struct ChatViewModelDeliveryStatusTests {
         #expect(vm.persistedSentReadReceipts.contains("incoming-read-1"))
     }
 
+    @Test("Purging queued READ receipts in AckPacer settles pending confirmation as withheld so re-enabling receipts never replays them")
+    @MainActor
+    func purgedQueuedReadReceiptsSettlePendingTrackingAndStayPersistedAfterReenable() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let sender = try NostrIdentity.generate()
+        let peer = try NostrIdentity.generate()
+        _ = try idBridge.importNostrIdentity(sender)
+
+        let peerKey = Data(repeating: 0x6E, count: 32)
+        let peerID = PeerID(hexData: peerKey)
+        let suiteName = "ChatViewModelDeliveryStatusTests.purge.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        PrivacyModeSettings.setSendReadReceipts(true, in: defaults)
+
+        // Do not run pacing callbacks so message #2 stays queued inside AckPacer when purged.
+        let pacer = NostrTransport.AckPacer(scheduleAfter: { _, _ in })
+        var pendingConfirmations: [@MainActor (Bool) -> Void] = []
+        var readReceiptsAllowed = true
+
+        let nostr = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { _, completion in
+                    pendingConfirmations.append(completion)
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                ackPacer: pacer,
+                readReceiptsAllowed: { readReceiptsAllowed }
+            )
+        )
+
+        let vm = ChatViewModel(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: MockIdentityManager(keychain),
+            transport: MockTransport(),
+            userDefaults: defaults,
+            readReceiptsDefaults: defaults,
+            nostrTransport: nostr
+        )
+        _ = vm.nostrPeerRouteStore.upsert(
+            noisePublicKey: peerKey,
+            nostrPubkey: peer.npub,
+            nickname: "lulu",
+            authenticatedOverNoise: true
+        )
+        vm.syncDirectNostrRoutes()
+        #expect(await TestHelpers.waitUntil({ nostr.hasConnectedDMRelay }, timeout: TestConstants.settleTimeout))
+
+        vm.setAppActive(true)
+        vm.seedPrivateChat([
+            BitchatMessage(
+                id: "purge-msg-1",
+                sender: "lulu",
+                content: "First",
+                timestamp: Date(timeIntervalSince1970: 100),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: vm.nickname,
+                senderPeerID: peerID
+            ),
+            BitchatMessage(
+                id: "purge-msg-2",
+                sender: "lulu",
+                content: "Second",
+                timestamp: Date(timeIntervalSince1970: 101),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: vm.nickname,
+                senderPeerID: peerID
+            )
+        ], for: peerID)
+
+        // Open chat: msg-1 starts wrapping/sending, msg-2 stays queued in AckPacer.
+        vm.markPrivateMessagesAsRead(from: peerID)
+        try #require(await TestHelpers.waitUntil({ pendingConfirmations.count == 1 }, timeout: TestConstants.settleTimeout))
+        #expect(vm.pendingConfirmedPlainReadReceipts.contains("purge-msg-2"))
+
+        // User disables read receipts while msg-2 is still waiting in AckPacer:
+        // purgeReadReceipts() must synchronously settle msg-2 as suppressed/withheld.
+        readReceiptsAllowed = false
+        PrivacyModeSettings.setSendReadReceipts(false, in: defaults)
+        pacer.purgeReadReceipts()
+        pendingConfirmations.removeFirst()(false)
+
+        #expect(!vm.pendingConfirmedPlainReadReceipts.contains("purge-msg-1"))
+        #expect(!vm.pendingConfirmedPlainReadReceipts.contains("purge-msg-2"))
+        #expect(vm.hasWithheldReadReceipt("purge-msg-1"))
+        #expect(vm.hasWithheldReadReceipt("purge-msg-2"))
+
+        // Re-enabling read receipts must still persist both handled markers so a
+        // subsequent restart/reopen never replays the cancelled READ receipts.
+        readReceiptsAllowed = true
+        PrivacyModeSettings.setSendReadReceipts(true, in: defaults)
+        #expect(vm.persistedSentReadReceipts.contains("purge-msg-1"))
+        #expect(vm.persistedSentReadReceipts.contains("purge-msg-2"))
+
+        // Even a subsequent BLE disconnect unmark cannot clear withheld markers.
+        vm.unmarkReadReceiptsSent(["purge-msg-1", "purge-msg-2"])
+        #expect(vm.hasHandledRead("purge-msg-1", in: peerID))
+        #expect(vm.hasHandledRead("purge-msg-2", in: peerID))
+    }
+
     @Test("Early Nostr READ receipt arriving before encrypted history restore completes upgrades the restored message")
     @MainActor
     func earlyNostrReceiptDuringPendingHistoryRestoreReplaysOnRestore() async throws {

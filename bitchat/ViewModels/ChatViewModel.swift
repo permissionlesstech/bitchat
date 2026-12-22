@@ -1259,12 +1259,19 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         transport.onReadReceiptCompleted = { [weak self] messageID, peerID, accepted, suppressedByPolicy in
             guard let self else { return }
             var clearedPending = false
+            var markedWithheld = false
             if let peerID, let threadID = ScopedReadReceipt.threadID(for: peerID) {
                 let record = ScopedReadReceipt(threadID: threadID, messageID: messageID)
                 clearedPending = self.pendingConfirmedScopedReadReceipts.remove(record) != nil
+                if suppressedByPolicy, self.scopedReadReceipts.contains(record) {
+                    markedWithheld = self.scopedWithheldReadReceipts.insert(record).inserted
+                }
             } else {
                 if self.pendingConfirmedPlainReadReceipts.remove(messageID) != nil {
                     clearedPending = true
+                }
+                if suppressedByPolicy, self.sentReadReceipts.contains(messageID) {
+                    markedWithheld = self.withheldReadReceipts.insert(messageID).inserted || markedWithheld
                 }
                 if let peerID,
                    let nostrAlias = self.peerIdentityCoordinator.accountNostrPeerID(for: peerID),
@@ -1273,10 +1280,13 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
                     if self.pendingConfirmedScopedReadReceipts.remove(record) != nil {
                         clearedPending = true
                     }
+                    if suppressedByPolicy, self.scopedReadReceipts.contains(record) {
+                        markedWithheld = self.scopedWithheldReadReceipts.insert(record).inserted || markedWithheld
+                    }
                 }
             }
             if accepted || suppressedByPolicy {
-                if clearedPending {
+                if clearedPending || markedWithheld {
                     self.notifyReadStateMutated()
                 }
             } else {

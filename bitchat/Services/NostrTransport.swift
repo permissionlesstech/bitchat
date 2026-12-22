@@ -267,6 +267,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
 
         private struct PendingAck {
             let send: () -> Void
+            let onPurged: (@Sendable () -> Void)?
             let evictable: Bool
             let isReadReceipt: Bool
         }
@@ -303,17 +304,37 @@ final class NostrTransport: Transport, @unchecked Sendable {
             lane laneKey: String = directLane,
             evictable: Bool = true,
             isReadReceipt: Bool = false,
+            onPurged: (@Sendable () -> Void)? = nil,
+            onDropped: (@Sendable () -> Void)? = nil,
             _ send: @escaping @Sendable () -> Void
         ) {
             queue.async {
-                self.enqueueLocked(laneKey: laneKey, evictable: evictable, isReadReceipt: isReadReceipt, send: send)
-                self.processNext(laneKey)
+                let wasDropped = self.enqueueLocked(
+                    laneKey: laneKey,
+                    evictable: evictable,
+                    isReadReceipt: isReadReceipt,
+                    onPurged: onPurged,
+                    send: send
+                )
+                if wasDropped {
+                    onDropped?()
+                } else {
+                    self.processNext(laneKey)
+                }
             }
         }
 
         /// Must be called on `queue`. Mutates `lanes[laneKey]` in place via
         /// subscript `_modify` to avoid O(N) CoW cloning of `pending`.
-        private func enqueueLocked(laneKey: String, evictable: Bool, isReadReceipt: Bool, send: @escaping @Sendable () -> Void) {
+        /// Returns `true` when the new item was dropped due to queue capacity.
+        @discardableResult
+        private func enqueueLocked(
+            laneKey: String,
+            evictable: Bool,
+            isReadReceipt: Bool,
+            onPurged: (@Sendable () -> Void)?,
+            send: @escaping @Sendable () -> Void
+        ) -> Bool {
             var shouldLogEviction = false
             var shouldLogDrop = false
             Self.mutateLane(&lanes[laneKey, default: Lane()]) { lane in
@@ -329,7 +350,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
                         return
                     }
                 }
-                lane.pending.append(PendingAck(send: send, evictable: evictable, isReadReceipt: isReadReceipt))
+                lane.pending.append(PendingAck(send: send, onPurged: onPurged, evictable: evictable, isReadReceipt: isReadReceipt))
                 if evictable {
                     lane.evictableCount += 1
                 }
@@ -339,6 +360,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
             } else if shouldLogDrop {
                 SecureLogger.warning("NostrTransport: ack queue full; dropped a new ack", category: .nostr)
             }
+            return shouldLogDrop
         }
 
         private static func mutateLane<R>(_ lane: inout Lane, _ body: (inout Lane) -> R) -> R {
@@ -363,19 +385,31 @@ final class NostrTransport: Transport, @unchecked Sendable {
         }
 
         /// Synchronously purges all queued READ acks across every lane while
-        /// preserving queued DELIVERED acks, and bumps `readReceiptGeneration`
+        /// preserving queued DELIVERED acks, bumps `readReceiptGeneration`
         /// so any READ ack already hopped off the pacer or mid-encryption is
-        /// dropped before relay dispatch.
+        /// dropped before relay dispatch, and settles each purged READ via its
+        /// `onPurged` hook so pending-confirmation tracking never leaks.
         func purgeReadReceipts() {
-            queue.sync {
+            let purgedCallbacks: [@Sendable () -> Void] = queue.sync {
                 self.readReceiptGeneration &+= 1
                 let updatedReadGen = self.readReceiptGeneration
                 self.readReceiptGenerationLock.withLock { $0 = updatedReadGen }
+                var callbacks: [@Sendable () -> Void] = []
                 var emptyLanes: [String] = []
                 for key in Array(self.lanes.keys) {
                     Self.mutateLane(&self.lanes[key, default: Lane()]) { lane in
                         if lane.pendingHead < lane.pending.count {
-                            let kept = lane.pending[lane.pendingHead...].filter { !$0.isReadReceipt }
+                            var kept: [PendingAck] = []
+                            kept.reserveCapacity(lane.pending.count - lane.pendingHead)
+                            for item in lane.pending[lane.pendingHead...] {
+                                if item.isReadReceipt {
+                                    if let onPurged = item.onPurged {
+                                        callbacks.append(onPurged)
+                                    }
+                                } else {
+                                    kept.append(item)
+                                }
+                            }
                             lane.pending = kept
                             lane.pendingHead = 0
                             lane.evictableCount = kept.reduce(into: 0) { count, item in
@@ -394,6 +428,10 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 for key in emptyLanes {
                     self.lanes.removeValue(forKey: key)
                 }
+                return callbacks
+            }
+            for callback in purgedCallbacks {
+                callback()
             }
         }
 
@@ -790,18 +828,59 @@ final class NostrTransport: Transport, @unchecked Sendable {
     private func enqueueAck(_ ack: QueuedAck) {
         let generation = dependencies.ackPacer.fastGeneration()
         let readGeneration = dependencies.ackPacer.fastReadReceiptGeneration()
+        let onPurged: (@Sendable () -> Void)?
+        let onDropped: (@Sendable () -> Void)?
         switch ack {
         case .readDirect(let receipt, let peerID):
             notifyReadReceiptEnqueued(messageID: receipt.originalMessageID, peerID: peerID)
+            onPurged = { [self] in
+                self.notifyReadReceiptCompleted(
+                    messageID: receipt.originalMessageID,
+                    peerID: peerID,
+                    accepted: false,
+                    suppressedByPolicy: true,
+                    expectedGeneration: generation
+                )
+            }
+            onDropped = { [self] in
+                self.notifyReadReceiptCompleted(
+                    messageID: receipt.originalMessageID,
+                    peerID: peerID,
+                    accepted: false,
+                    suppressedByPolicy: false,
+                    expectedGeneration: generation
+                )
+            }
         case .readGeohash(let messageID, _, _, let threadPeerID):
             notifyReadReceiptEnqueued(messageID: messageID, peerID: threadPeerID)
+            onPurged = { [self] in
+                self.notifyReadReceiptCompleted(
+                    messageID: messageID,
+                    peerID: threadPeerID,
+                    accepted: false,
+                    suppressedByPolicy: true,
+                    expectedGeneration: generation
+                )
+            }
+            onDropped = { [self] in
+                self.notifyReadReceiptCompleted(
+                    messageID: messageID,
+                    peerID: threadPeerID,
+                    accepted: false,
+                    suppressedByPolicy: false,
+                    expectedGeneration: generation
+                )
+            }
         case .deliveredDirect, .deliveredGeohash:
-            break
+            onPurged = nil
+            onDropped = nil
         }
         dependencies.ackPacer.enqueue(
             lane: ack.paceLane,
             evictable: ack.isEvictable,
-            isReadReceipt: ack.isReadReceipt
+            isReadReceipt: ack.isReadReceipt,
+            onPurged: onPurged,
+            onDropped: onDropped
         ) {
             self.sendAckItem(ack, generation: generation, readReceiptGeneration: readGeneration)
         }
@@ -815,6 +894,26 @@ final class NostrTransport: Transport, @unchecked Sendable {
         } else {
             Task { @MainActor [weak self] in
                 self?.onReadReceiptEnqueued?(messageID, peerID)
+            }
+        }
+    }
+
+    private func notifyReadReceiptCompleted(
+        messageID: String,
+        peerID: PeerID?,
+        accepted: Bool,
+        suppressedByPolicy: Bool,
+        expectedGeneration: UInt64
+    ) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                guard self.dependencies.ackPacer.fastGeneration() == expectedGeneration else { return }
+                self.onReadReceiptCompleted?(messageID, peerID, accepted, suppressedByPolicy)
+            }
+        } else {
+            Task { @MainActor [self] in
+                guard self.dependencies.ackPacer.fastGeneration() == expectedGeneration else { return }
+                self.onReadReceiptCompleted?(messageID, peerID, accepted, suppressedByPolicy)
             }
         }
     }
