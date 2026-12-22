@@ -253,8 +253,10 @@ final class LocationNotesManager: ObservableObject {
         repliesByRootID[rootID.lowercased()] ?? []
     }
 
-    func replyCount(forRootID rootID: String) -> Int {
-        repliesByRootID[rootID.lowercased()]?.count ?? 0
+    func replyCount(forRootID rootID: String, excludingAuthors blocked: Set<String> = []) -> Int {
+        let replies = repliesByRootID[rootID.lowercased()] ?? []
+        guard !blocked.isEmpty else { return replies.count }
+        return replies.count { !blocked.contains($0.pubkey.lowercased()) }
     }
 
     func reactions(forNoteID noteID: String) -> [AggregatedReaction] {

@@ -149,6 +149,7 @@ struct HomeFeedManagerTests {
         let coffeeItem = try #require(manager.items.first { $0.id == expiringRoot.id })
         #expect(!manager.isOwn(coffeeItem))
         #expect(manager.replyCount(for: coffeeItem) == 1)
+        #expect(manager.replyCount(for: coffeeItem, excludingAuthors: [reply.pubkey.lowercased()]) == 0)
         #expect(manager.reactions(for: coffeeItem).isEmpty)
         #expect(manager.totalReactionCount(for: coffeeItem) == 0)
 

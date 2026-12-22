@@ -331,12 +331,14 @@ final class HomeFeedManager: ObservableObject {
         placeManagers[geohash.lowercased()]
     }
 
-    func replyCount(for item: HomeFeedItem) -> Int {
+    func replyCount(for item: HomeFeedItem, excludingAuthors blocked: Set<String> = []) -> Int {
         var ids = Set<String>()
         if let gh = item.savedPlaceGeohash, let manager = placeManagers[gh] {
-            for r in manager.replies(forRootID: item.id) { ids.insert(r.id) }
+            for r in manager.replies(forRootID: item.id) where !blocked.contains(r.pubkey.lowercased()) {
+                ids.insert(r.id)
+            }
         }
-        for r in followingRepliesByRootID[item.id] ?? [] {
+        for r in followingRepliesByRootID[item.id] ?? [] where !blocked.contains(r.pubkey.lowercased()) {
             ids.insert(r.id)
         }
         return ids.count
@@ -370,7 +372,8 @@ final class HomeFeedManager: ObservableObject {
         scope: HomeFeedScope,
         sort: PlaceFeedSort,
         filter: PlaceFeedFilter,
-        query: String = ""
+        query: String = "",
+        blockedPubkeys: Set<String> = []
     ) -> [HomeFeedItem] {
         let scoped = items.filter { item in
             switch scope {
@@ -390,7 +393,7 @@ final class HomeFeedManager: ObservableObject {
             query: query,
             replyCount: { id in
                 guard let item = lookup[id] else { return 0 }
-                return self.replyCount(for: item)
+                return self.replyCount(for: item, excludingAuthors: blockedPubkeys)
             },
             reactionCount: { id in
                 guard let item = lookup[id] else { return 0 }

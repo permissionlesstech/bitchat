@@ -452,7 +452,7 @@ private struct PlaceFeedContent: View {
             filter: filter,
             query: searchQuery,
             blockedPubkeys: blockedPubkeys,
-            replyCount: { manager.replyCount(forRootID: $0) },
+            replyCount: { manager.replyCount(forRootID: $0, excludingAuthors: blockedPubkeys) },
             reactionCount: { manager.totalReactionCount(forNoteID: $0) },
             isVouched: { item in
                 guard let note = item.nostrNote else { return false }
@@ -529,7 +529,7 @@ private struct PlaceFeedContent: View {
                             item: item,
                             geohash: geohash,
                             isOwn: own,
-                            replyCount: item.nostrNote.map { manager.replyCount(forRootID: $0.id) } ?? 0,
+                            replyCount: item.nostrNote.map { manager.replyCount(forRootID: $0.id, excludingAuthors: blockedPubkeys) } ?? 0,
                             reactions: item.nostrNote.map { manager.reactions(forNoteID: $0.id) } ?? [],
                             onSelectAuthorProfile: { selectedAuthorProfile = $0 },
                             onBlockPubkey: { blockedPubkeys.insert($0) },

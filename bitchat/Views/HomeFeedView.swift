@@ -64,7 +64,7 @@ struct HomeFeedView: View {
     }
 
     private var visibleItems: [HomeFeedItem] {
-        let items = feedManager.filteredItems(scope: scope, sort: sort, filter: filter)
+        let items = feedManager.filteredItems(scope: scope, sort: sort, filter: filter, blockedPubkeys: blockedPubkeys)
         guard !blockedPubkeys.isEmpty else { return items }
         return items.filter { !blockedPubkeys.contains($0.note.pubkey.lowercased()) }
     }
@@ -231,7 +231,7 @@ struct HomeFeedView: View {
                         HomeFeedPostRow(
                             item: item,
                             isOwn: isOwn,
-                            replyCount: feedManager.replyCount(for: item),
+                            replyCount: feedManager.replyCount(for: item, excludingAuthors: blockedPubkeys),
                             reactions: feedManager.reactions(for: item),
                             postGeohash: postGeohash,
                             placeLabel: placeLabel,
