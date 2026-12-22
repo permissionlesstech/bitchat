@@ -215,6 +215,38 @@ struct PrivateConversationModelTests {
         }
     }
 
+    /// The header and the Nostr transport's cache observe the relay state
+    /// separately, and the order of the two callbacks is not defined. One
+    /// change can pass by luck, so this test makes many.
+    @Test("An open DM's header follows every relay change")
+    func headerFollowsRelayChangesWhileDMIsOpen() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let relayManager = NostrRelayManager.shared
+            let wasConnected = relayManager.isDMRelayConnected
+            defer { relayManager.isDMRelayConnected = wasConnected }
+            relayManager.isDMRelayConnected = false
+
+            let (model, vm, _, _, _) = makeModel()
+            let identity = try NostrIdentity.generate()
+            let geoPeer = PeerID(nostr_: identity.publicKeyHex)
+            vm.registerNostrKeyMapping(identity.publicKeyHex, for: geoPeer)
+            vm.selectedPrivateChatPeer = geoPeer
+            try #require(await TestHelpers.waitUntil {
+                model.selectedHeaderState?.availability == .nostrQueued
+            })
+
+            for change in 1...20 {
+                let isConnected = !change.isMultiple(of: 2)
+                relayManager.isDMRelayConnected = isConnected
+                let expected: PrivateConversationAvailability = isConnected ? .nostrAvailable : .nostrQueued
+                try #require(
+                    await TestHelpers.waitUntil { model.selectedHeaderState?.availability == expected },
+                    "relay change \(change)"
+                )
+            }
+        }
+    }
+
     @Test("reloadIdentityAfterRestore clears pre-restore outboxes and session caches on identity replacement")
     func reloadIdentityAfterRestoreClearsOutboxesAndCachesOnIdentityReplacement() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
