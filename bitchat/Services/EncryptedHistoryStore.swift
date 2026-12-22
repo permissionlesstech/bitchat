@@ -16,9 +16,9 @@
 
 import BitFoundation
 import BitLogger
-import Combine
 import CryptoKit
 import Foundation
+import Observation
 #if os(iOS)
 import UIKit
 #endif
@@ -86,8 +86,9 @@ enum DisappearingTimer: String, Codable, CaseIterable, Identifiable, Equatable, 
     }
 }
 
+@Observable
 @MainActor
-final class EncryptedHistoryStore: ObservableObject {
+final class EncryptedHistoryStore {
     /// A deleted message of one `nostr_` thread. It blocks that thread only,
     /// so deleting one identity's chat never hides another identity's copy
     /// of the same message ID.
@@ -265,15 +266,15 @@ final class EncryptedHistoryStore: ObservableObject {
     nonisolated static let protectedDataDidBecomeAvailableNotification = Notification.Name("UIApplicationProtectedDataDidBecomeAvailable")
     #endif
 
-    @Published private(set) var timers: [PeerID: DisappearingTimer] = [:]
+    private(set) var timers: [PeerID: DisappearingTimer] = [:]
     /// Count of conversations currently configured with a positive disappearing
     /// duration (`.hours24` / `.days7`) so expiration scheduling short-circuits in O(1).
-    private(set) var activePositiveTimerCount: Int = 0
-    private var deletedMessageIDs: [String] = []
-    private var deletedMessageIDSet: Set<String> = []
-    private var deletedThreadMessages: [ThreadTombstone] = []
-    private var deletedThreadMessageSet: Set<ThreadTombstone> = []
-    private var deletedBeforeByKey: [String: Date] = [:]
+    @ObservationIgnored private(set) var activePositiveTimerCount: Int = 0
+    @ObservationIgnored private var deletedMessageIDs: [String] = []
+    @ObservationIgnored private var deletedMessageIDSet: Set<String> = []
+    @ObservationIgnored private var deletedThreadMessages: [ThreadTombstone] = []
+    @ObservationIgnored private var deletedThreadMessageSet: Set<ThreadTombstone> = []
+    @ObservationIgnored private var deletedBeforeByKey: [String: Date] = [:]
 
     /// Thread-safe generation token shared between `@MainActor` callers and
     /// `AppSupportFileStore.ioQueue` so a panic wipe provably invalidates any
@@ -303,30 +304,30 @@ final class EncryptedHistoryStore: ObservableObject {
         }
     }
 
-    private let keychain: KeychainManagerProtocol
-    private let fileStore: AppSupportFileStore
-    private let onTimerBecameEphemeral: () -> Void
-    private let persistenceEnabledProvider: () -> Bool
-    private nonisolated let notificationCenter: NotificationCenter
-    private nonisolated(unsafe) var protectedDataObserver: NSObjectProtocol?
-    private let readData: (@Sendable (URL) throws -> Data)?
-    private var cachedKey: SymmetricKey?
+    @ObservationIgnored private let keychain: KeychainManagerProtocol
+    @ObservationIgnored private let fileStore: AppSupportFileStore
+    @ObservationIgnored private let onTimerBecameEphemeral: () -> Void
+    @ObservationIgnored private let persistenceEnabledProvider: () -> Bool
+    @ObservationIgnored private nonisolated let notificationCenter: NotificationCenter
+    @ObservationIgnored private nonisolated(unsafe) var protectedDataObserver: NSObjectProtocol?
+    @ObservationIgnored private let readData: (@Sendable (URL) throws -> Data)?
+    @ObservationIgnored private var cachedKey: SymmetricKey?
     /// True when a transient Keychain or disk failure prevented reading durable
     /// data at launch (e.g. `.completeFileProtection` EPERM or locked Keychain).
     /// Refuses to overwrite durable history until protected data is available.
-    @Published private var loadUnavailable = false {
+    private var loadUnavailable = false {
         didSet { syncPendingTimerLoad() }
     }
     var isLoadUnavailable: Bool { loadUnavailable }
     /// True while a cold-launch or unlock-recovery `loadAsync` is in flight so
     /// early saves never overwrite unread durable history before restoration completes.
-    @Published private(set) var isLoadInFlight = false {
+    private(set) var isLoadInFlight = false {
         didSet { syncPendingTimerLoad() }
     }
     /// True while durable disappearing timers have not finished loading (cold-launch
     /// async read in flight or transient protected-data lock failure) so privacy
     /// checks can fail closed until persisted timers are known.
-    @Published private(set) var hasPendingTimerLoad = false
+    private(set) var hasPendingTimerLoad = false
 
     private func syncPendingTimerLoad() {
         let pending = isLoadInFlight || loadUnavailable
@@ -337,23 +338,23 @@ final class EncryptedHistoryStore: ObservableObject {
     /// Set when a `save(...)` arrives while `isLoadInFlight` is true so the
     /// caller can flush the merged/new state once `loadAsync` settles (even
     /// when the disk file did not exist yet).
-    private var deferredSaveDuringLoad = false
+    @ObservationIgnored private var deferredSaveDuringLoad = false
     /// Set when a `save(...)` arrives while `loadUnavailable` is true so unlock
     /// recovery flushes reconciled in-memory messages immediately.
-    private var deferredSaveWhileUnavailable = false
+    @ObservationIgnored private var deferredSaveWhileUnavailable = false
     /// Fallback snapshot captured when standalone callers invoke `save(...)`
     /// while `loadUnavailable` is true without a `ChatViewModel` recovery hook.
-    private var pendingUnavailableSnapshot: Snapshot?
+    @ObservationIgnored private var pendingUnavailableSnapshot: Snapshot?
     /// Invoked on `@MainActor` when protected data becomes available after a
     /// locked-screen load/save failure and `loadAsync` succeeds.
-    var onProtectedDataRecovery: (@MainActor (Snapshot?, Bool) -> Void)?
+    @ObservationIgnored var onProtectedDataRecovery: (@MainActor (Snapshot?, Bool) -> Void)?
     /// Lifecycle gate bumped on wipe/clear to cancel in-flight loads & writes.
-    private let generationGate = GenerationGate()
+    @ObservationIgnored private let generationGate = GenerationGate()
     /// Load-only gate bumped when a synchronous flush supersedes an in-flight `loadAsync`.
-    private let loadGate = GenerationGate()
+    @ObservationIgnored private let loadGate = GenerationGate()
     /// Write-only coalescing gate bumped on each save so newer off-main
     /// encodes supersede stale queued writes without cancelling an active load.
-    private let writeGate = GenerationGate()
+    @ObservationIgnored private let writeGate = GenerationGate()
 
     init(
         keychain: KeychainManagerProtocol,
