@@ -6,6 +6,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+#if DEBUG
 import BitFoundation
 import Foundation
 
@@ -51,6 +52,14 @@ final class PreviewKeychainManager: KeychainManagerProtocol, @unchecked Sendable
         lock.lock()
         defer { lock.unlock() }
         storage.removeValue(forKey: key)
+        return true
+    }
+
+    func deleteIdentityKeys(withPrefix prefix: String) -> Bool {
+        guard installAccessAllowed() else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        storage = storage.filter { !$0.key.hasPrefix(prefix) }
         return true
     }
 
@@ -130,3 +139,4 @@ final class PreviewKeychainManager: KeychainManagerProtocol, @unchecked Sendable
         serviceStorage.removeValue(forKey: service)
     }
 }
+#endif

@@ -43,6 +43,7 @@ struct CreateGroupSheet: View {
     }
 
     var body: some View {
+        let resolvedCandidates = candidates
         VStack(spacing: 0) {
             ThemedSheetHeader(
                 title: String(localized: "groups.create.title", defaultValue: "New Group", comment: "Title of the create group sheet"),
@@ -77,6 +78,7 @@ struct CreateGroupSheet: View {
                             .textFieldStyle(.plain)
                             .bitchatFont(size: 15)
                             .foregroundColor(palette.primary)
+                            .privacyAutocorrectionDisabled()
                             #if os(iOS)
                             .textInputAutocapitalization(.words)
                             #endif
@@ -94,7 +96,7 @@ struct CreateGroupSheet: View {
                     VStack(alignment: .leading, spacing: 8) {
                         ThemedSectionLabel(text: String(localized: "groups.create.members_header", defaultValue: "Add Members (Optional)", comment: "Section header for picking initial group members").uppercased())
 
-                        if candidates.isEmpty {
+                        if resolvedCandidates.isEmpty {
                             ThemedCard(spacing: 10) {
                                 Text(String(localized: "groups.create.no_contacts", defaultValue: "No nearby peers or invited friends yet. You can create the group now and invite friends anytime.", comment: "Empty contacts message when creating a group"))
                                     .bitchatFont(size: 13)
@@ -116,7 +118,7 @@ struct CreateGroupSheet: View {
                             }
                         } else {
                             ThemedCard(padding: 0, spacing: 0) {
-                                ForEach(Array(candidates.enumerated()), id: \.element.id) { index, candidate in
+                                ForEach(Array(resolvedCandidates.enumerated()), id: \.element.id) { index, candidate in
                                     let isSelected = selectedPeerIDs.contains(candidate.peerID)
                                     Button {
                                         toggleSelection(candidate.peerID)
@@ -124,7 +126,7 @@ struct CreateGroupSheet: View {
                                         HStack(spacing: 12) {
                                             Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                                                 .foregroundColor(isSelected ? palette.accent : palette.secondary)
-                                                .font(.system(size: 18))
+                                                .font(.bitchatSystem(size: 18))
 
                                             VStack(alignment: .leading, spacing: 2) {
                                                 Text(candidate.displayName)
@@ -157,7 +159,7 @@ struct CreateGroupSheet: View {
                                     }
                                     .buttonStyle(.plain)
 
-                                    if index < candidates.count - 1 {
+                                    if index < resolvedCandidates.count - 1 {
                                         Rectangle()
                                             .fill(palette.divider)
                                             .frame(height: 1)
@@ -249,7 +251,7 @@ struct GroupInfoSheet: View {
                         ThemedCard {
                             HStack(spacing: 12) {
                                 Image(systemName: "person.3.fill")
-                                    .font(.system(size: 22))
+                                    .font(.bitchatSystem(size: 22))
                                     .foregroundColor(palette.accent)
                                     .frame(width: 44, height: 44)
                                     .background(palette.accent.opacity(0.14))
@@ -300,7 +302,7 @@ struct GroupInfoSheet: View {
                                                 .bitchatFont(size: 13, weight: .semibold)
                                                 .foregroundColor(palette.accent)
                                             Image(systemName: "chevron.up.chevron.down")
-                                                .font(.system(size: 10))
+                                                .font(.bitchatSystem(size: 10))
                                                 .foregroundColor(palette.secondary)
                                         }
                                     }
@@ -376,10 +378,11 @@ struct GroupInfoSheet: View {
                         }
 
                         if isAdmin && group.members.count < BitchatGroup.maxMembers {
+                            let resolvedAddable = addableCandidates
                             VStack(alignment: .leading, spacing: 8) {
                                 ThemedSectionLabel(text: String(localized: "groups.info.add_header", defaultValue: "Add Members", comment: "Section header for inviting more contacts to a group").uppercased())
 
-                                if addableCandidates.isEmpty {
+                                if resolvedAddable.isEmpty {
                                     ThemedCard {
                                         Text(String(localized: "groups.info.no_addable", defaultValue: "No other nearby peers or friends available to add yet.", comment: "Empty state when no eligible contacts can be added to a group"))
                                             .bitchatFont(size: 13)
@@ -387,7 +390,7 @@ struct GroupInfoSheet: View {
                                     }
                                 } else {
                                     ThemedCard(padding: 0, spacing: 0) {
-                                        ForEach(Array(addableCandidates.enumerated()), id: \.element.id) { index, candidate in
+                                        ForEach(Array(resolvedAddable.enumerated()), id: \.element.id) { index, candidate in
                                             Button {
                                                 inviteCandidate(candidate)
                                             } label: {
@@ -406,7 +409,7 @@ struct GroupInfoSheet: View {
                                                     }
                                                     Spacer()
                                                     Image(systemName: "plus.circle.fill")
-                                                        .font(.system(size: 18))
+                                                        .font(.bitchatSystem(size: 18))
                                                         .foregroundColor(palette.accent)
                                                 }
                                                 .padding(.horizontal, 14)
@@ -415,7 +418,7 @@ struct GroupInfoSheet: View {
                                             }
                                             .buttonStyle(.plain)
 
-                                            if index < addableCandidates.count - 1 {
+                                            if index < resolvedAddable.count - 1 {
                                                 Rectangle()
                                                     .fill(palette.divider)
                                                     .frame(height: 1)

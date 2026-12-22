@@ -4,11 +4,10 @@ import Foundation
 
 /// The narrow surface `ChatTransportEventCoordinator` needs from its owner.
 ///
-/// Follows the `ChatDeliveryContext` exemplar: the coordinator depends on the
-/// minimal context it actually uses instead of holding an `unowned` back-ref
-/// to the whole `ChatViewModel`. This keeps the coordinator independently
-/// testable (see `ChatTransportEventCoordinatorContextTests`) and makes its
-/// true dependencies explicit.
+/// Follows the `ChatDeliveryContext` / `ChatMediaTransferContext` exemplar:
+/// the coordinator depends on the minimal context it actually uses instead of
+/// holding an `unowned` back-ref to the whole `ChatViewModel`. Held `weak` so
+/// owner teardown can never trap (see `ChatTransportEventCoordinatorContextTests`).
 ///
 /// Give no member a default body: a missing `ChatViewModel` member must
 /// fail the build, not become a silent no-op.
@@ -83,10 +82,6 @@ protocol ChatTransportEventContext: ChatAccountConversationMigrationContext {
     func clearNostrRouteExchangeSent(for peerNoiseKey: Data)
 }
 
-extension ChatTransportEventContext {
-    func clearNostrRouteExchangeSent(for peerNoiseKey: Data) {}
-}
-
 extension ChatViewModel: ChatTransportEventContext {
     // `isConnected`, `nickname`, `myPeerID`, `privateMessages(for:)`,
     // `unreadPrivateMessages`, `selectedPrivateChatPeer`,
@@ -129,7 +124,17 @@ extension ChatViewModel: ChatTransportEventContext {
     }
 
     func sendMeshDeliveryAck(for messageID: String, to peerID: PeerID) {
-        meshService.sendDeliveryAck(for: messageID, to: peerID)
+        if messageRouter.sendDeliveryAck(for: messageID, to: peerID) {
+            return
+        }
+        // Courier/bridge-opened private messages arriving while the sender is
+        // off-mesh and Nostr relays are disconnected cannot emit a DELIVERED
+        // ACK yet. Track the message ID so a subsequent live NIP-17 replay
+        // emits the owed DELIVERED ACK instead of treating it as already-ACKed.
+        if conversations.directPeerID(forMessageID: messageID) != nil,
+           !sentGeoDeliveryAcks.contains(where: { $0.messageID == messageID }) {
+            recordPendingPushHandoffAck(messageID)
+        }
     }
 
     @discardableResult
@@ -183,7 +188,7 @@ extension ChatViewModel: ChatTransportEventContext {
 }
 
 final class ChatTransportEventCoordinator {
-    private unowned let context: any ChatTransportEventContext
+    private weak var context: (any ChatTransportEventContext)?
 
     init(context: any ChatTransportEventContext) {
         self.context = context
@@ -195,7 +200,8 @@ final class ChatTransportEventCoordinator {
     @MainActor
     @discardableResult
     func didReceiveMessageSynchronously(_ message: BitchatMessage) -> Bool {
-        handleReceivedMessage(message, in: context)
+        guard let context else { return false }
+        return handleReceivedMessage(message, in: context)
     }
 
     @MainActor
@@ -206,6 +212,7 @@ final class ChatTransportEventCoordinator {
         timestamp: Date,
         messageID: String?
     ) {
+        guard let context else { return }
         handlePublicMessage(
             from: peerID,
             nickname: nickname,
@@ -223,6 +230,7 @@ final class ChatTransportEventCoordinator {
         payload: Data,
         timestamp: Date
     ) {
+        guard let context else { return }
         handleNoisePayload(
             from: peerID,
             type: type,
@@ -234,6 +242,7 @@ final class ChatTransportEventCoordinator {
 
     @MainActor
     func didConnectToPeerSynchronously(_ peerID: PeerID) {
+        guard let context else { return }
         SecureLogger.debug("🤝 Peer connected: \(peerID)", category: .session)
 
         var aliases = [peerID]
@@ -253,6 +262,7 @@ final class ChatTransportEventCoordinator {
 
     @MainActor
     func didDisconnectFromPeerSynchronously(_ peerID: PeerID) {
+        guard let context else { return }
         SecureLogger.debug("👋 Peer disconnected: \(peerID)", category: .session)
 
         var stablePeerID = context.cachedStablePeerID(for: peerID)
@@ -300,6 +310,7 @@ final class ChatTransportEventCoordinator {
         if let peerNoiseKey = stablePeerID?.noiseKey {
             context.clearNostrRouteExchangeSent(for: peerNoiseKey)
         }
+        TriBandRadioCoordinator.shared.handlePeerDisconnected(peerID)
         context.failOverRouterOutboxAfterMeshDisconnect(for: aliases)
         context.retryPendingReadReceiptsIfViewing(peerIDAliases: aliases)
     }
@@ -448,6 +459,15 @@ private extension ChatTransportEventCoordinator {
 
         case .nostrRouteExchange:
             context.handleNostrRouteExchangePayload(from: peerID, payload: payload)
+
+        case .uwbHandshake:
+            TriBandRadioCoordinator.shared.handleUWBHandshakePayload(payload, from: peerID)
+
+        case .wifiBulkOffer:
+            TriBandRadioCoordinator.shared.handleWiFiBulkOfferPayload(payload, from: peerID)
+
+        case .wifiBulkAccept:
+            TriBandRadioCoordinator.shared.handleWiFiBulkAcceptPayload(payload, from: peerID)
         }
     }
 
