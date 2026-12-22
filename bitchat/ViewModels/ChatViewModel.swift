@@ -588,6 +588,41 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     // The subset of `scopedReadReceipts` whose READ was withheld, never sent.
     private(set) var scopedWithheldReadReceipts: Set<ScopedReadReceipt> = []
 
+    // Nostr READ receipts currently queued/in-flight awaiting NIP-01 `OK`.
+    // Excluded from disk snapshots while read receipts remain enabled so a
+    // crash/termination before relay confirmation never permanently burns them.
+    private(set) var pendingConfirmedPlainReadReceipts: Set<String> = []
+    private(set) var pendingConfirmedScopedReadReceipts: Set<ScopedReadReceipt> = []
+
+    /// Authenticated DELIVERED/READ receipt that arrived before initial
+    /// encrypted history restore finished (cold launch or locked-screen wake).
+    struct PendingDeliveryReceipt {
+        let messageID: String
+        var status: DeliveryStatus
+        var peerIDAliases: Set<PeerID>
+        var senderPubkey: String?
+    }
+    private static let pendingDeliveryReceiptCap = 256
+    private(set) var pendingDeliveryReceipts: [PendingDeliveryReceipt] = []
+
+    var persistedSentReadReceipts: Set<String> {
+        guard sendReadReceiptsEnabled, !pendingConfirmedPlainReadReceipts.isEmpty else {
+            return sentReadReceipts
+        }
+        return sentReadReceipts.subtracting(pendingConfirmedPlainReadReceipts.subtracting(withheldReadReceipts))
+    }
+
+    var persistedScopedReadReceipts: Set<ScopedReadReceipt> {
+        guard sendReadReceiptsEnabled, !pendingConfirmedScopedReadReceipts.isEmpty else {
+            return scopedReadReceipts
+        }
+        return scopedReadReceipts.subtracting(pendingConfirmedScopedReadReceipts.subtracting(scopedWithheldReadReceipts))
+    }
+
+    var shouldBufferUnmatchedDeliveryReceipt: Bool {
+        isInitialPrivateHistoryRestorePending || encryptedHistoryStore.isLoadUnavailable
+    }
+
     /// Whether outbound read receipts are currently enabled for this app's privacy posture.
     var sendReadReceiptsEnabled: Bool {
         PrivacyModeSettings.shouldSendReadReceipts(in: readReceiptsDefaults)
@@ -719,6 +754,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     @MainActor
     func clearGeoDeliveryAcksForPanic() {
         sentGeoDeliveryAcks.removeAll(keepingCapacity: false)
+        pendingDeliveryReceipts.removeAll(keepingCapacity: false)
         let hadPending = !pendingPushHandoffAckIDs.isEmpty
         pendingPushHandoffAckIDs.removeAll(keepingCapacity: false)
         if hadPending {
@@ -829,6 +865,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         withheldReadReceipts.removeAll()
         scopedReadReceipts.removeAll()
         scopedWithheldReadReceipts.removeAll()
+        pendingConfirmedPlainReadReceipts.removeAll()
+        pendingConfirmedScopedReadReceipts.removeAll()
         if hadAny {
             notifyReadStateMutated()
         }
@@ -972,6 +1010,113 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         sentGeoDeliveryAcks.contains(NostrInboundDMKey(messageID: messageID, recipientPubkeyHex: identityPubkeyHex))
     }
 
+    /// Removes a recorded Nostr DELIVERED ack marker after a failed NIP-01 `OK`
+    /// so the ACK can be retried cleanly on reconnect/backoff.
+    @MainActor
+    func unmarkGeoDeliveryAckSent(_ messageID: String, fromIdentity identityPubkeyHex: String) {
+        sentGeoDeliveryAcks.remove(
+            NostrInboundDMKey(messageID: messageID, recipientPubkeyHex: identityPubkeyHex)
+        )
+    }
+
+    /// Buffers an authenticated DELIVERED/READ receipt that arrived before
+    /// initial encrypted history restore completed. Upgrades `.delivered` to
+    /// `.read` if both arrive while restore is pending.
+    @MainActor
+    func bufferPendingDeliveryReceipt(
+        messageID: String,
+        status: DeliveryStatus,
+        from peerIDAliases: Set<PeerID>
+    ) {
+        bufferPendingDeliveryReceipt(
+            messageID: messageID,
+            status: status,
+            from: peerIDAliases,
+            senderPubkey: nil
+        )
+    }
+
+    @MainActor
+    func bufferPendingDeliveryReceipt(
+        messageID: String,
+        status: DeliveryStatus,
+        from peerIDAliases: Set<PeerID>,
+        senderPubkey: String?
+    ) {
+        guard !peerIDAliases.isEmpty else { return }
+        if let index = pendingDeliveryReceipts.firstIndex(where: { $0.messageID == messageID }) {
+            pendingDeliveryReceipts[index].peerIDAliases.formUnion(peerIDAliases)
+            if let senderPubkey, pendingDeliveryReceipts[index].senderPubkey == nil {
+                pendingDeliveryReceipts[index].senderPubkey = senderPubkey
+            }
+            if case .read = status {
+                pendingDeliveryReceipts[index].status = status
+            }
+            return
+        }
+        if pendingDeliveryReceipts.count >= Self.pendingDeliveryReceiptCap {
+            pendingDeliveryReceipts.removeFirst()
+        }
+        pendingDeliveryReceipts.append(
+            PendingDeliveryReceipt(
+                messageID: messageID,
+                status: status,
+                peerIDAliases: peerIDAliases,
+                senderPubkey: senderPubkey
+            )
+        )
+    }
+
+    @MainActor
+    func clearPendingDeliveryReceipts() {
+        pendingDeliveryReceipts.removeAll(keepingCapacity: false)
+    }
+
+    /// Replays any authenticated DELIVERED/READ receipts buffered before
+    /// encrypted history finished loading. Returns `true` if at least one
+    /// restored outgoing message upgraded its delivery status.
+    @MainActor
+    @discardableResult
+    func replayPendingDeliveryReceiptsAfterHistoryRestore() -> Bool {
+        guard !pendingDeliveryReceipts.isEmpty else { return false }
+        let buffered = pendingDeliveryReceipts
+        pendingDeliveryReceipts.removeAll(keepingCapacity: true)
+        var appliedAny = false
+        for receipt in buffered {
+            var expanded = receipt.peerIDAliases
+            for alias in receipt.peerIDAliases {
+                if let noiseKey = alias.noiseKey ?? noisePublicKey(for: alias),
+                   noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+                    let stable = PeerID(hexData: noiseKey)
+                    expanded.insert(stable)
+                    expanded.insert(stable.toShort())
+                } else if alias.isShort, let stable = offlineStablePeerID(for: alias) {
+                    expanded.insert(stable)
+                }
+            }
+            if let pubkey = receipt.senderPubkey?.lowercased() {
+                expanded.insert(PeerID(nostr_: pubkey))
+                if let noiseKey = favoriteNoiseKey(forNostrPubkey: pubkey) {
+                    let stable = PeerID(hexData: noiseKey)
+                    expanded.insert(stable)
+                    expanded.insert(stable.toShort())
+                }
+                for mapped in mappedPeerIDs(forNostrPubkeyHexLowercased: pubkey)
+                where geoDMGeohashByPeerID[mapped] == nil {
+                    expanded.insert(mapped)
+                }
+            }
+            if deliveryCoordinator.updateAcknowledgedMessageDeliveryStatus(
+                receipt.messageID,
+                status: receipt.status,
+                from: expanded
+            ) {
+                appliedAny = true
+            }
+        }
+        return appliedAny
+    }
+
     /// Records that `messageID` was pre-inserted via NSE push handoff and still
     /// needs its initial Nostr `DELIVERED` ACK once relay replay arrives.
     @MainActor
@@ -1048,9 +1193,120 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             if sentReadReceipts.remove(id) != nil {
                 didRemove = true
             }
+            pendingConfirmedPlainReadReceipts.remove(id)
         }
         if didRemove {
             notifyReadStateMutated()
+        }
+    }
+
+    /// Forgets a single unconfirmed Nostr READ receipt in `peerID`'s thread
+    /// scope (plain or `nostr_`-scoped) so it retries on reconnect/chat-open.
+    /// Withheld reads are never unmarked.
+    @MainActor
+    func unmarkReadReceiptSent(_ messageID: String, in peerID: PeerID?) {
+        var didRemove = false
+        if let peerID, let threadID = ScopedReadReceipt.threadID(for: peerID) {
+            let record = ScopedReadReceipt(threadID: threadID, messageID: messageID)
+            pendingConfirmedScopedReadReceipts.remove(record)
+            if !scopedWithheldReadReceipts.contains(record),
+               scopedReadReceipts.remove(record) != nil {
+                didRemove = true
+            }
+        } else {
+            pendingConfirmedPlainReadReceipts.remove(messageID)
+            if !withheldReadReceipts.contains(messageID),
+               sentReadReceipts.remove(messageID) != nil {
+                didRemove = true
+            }
+            if let peerID, let nostrAlias = peerIdentityCoordinator.accountNostrPeerID(for: peerID),
+               let threadID = ScopedReadReceipt.threadID(for: nostrAlias) {
+                let record = ScopedReadReceipt(threadID: threadID, messageID: messageID)
+                pendingConfirmedScopedReadReceipts.remove(record)
+                if !scopedWithheldReadReceipts.contains(record),
+                   scopedReadReceipts.remove(record) != nil {
+                    didRemove = true
+                }
+            }
+        }
+        if didRemove {
+            notifyReadStateMutated()
+        }
+    }
+
+    /// Wires confirmed Nostr ACK tracking onto `transport` so failed READ
+    /// receipts unmark for retry, unconfirmed READs are never persisted as
+    /// sent across crashes, and failed DELIVERED ACKs re-queue cleanly.
+    @MainActor
+    func configureNostrAckCallbacks(on transport: NostrTransport) {
+        transport.onReadReceiptEnqueued = { [weak self] messageID, peerID in
+            guard let self else { return }
+            if let peerID, let threadID = ScopedReadReceipt.threadID(for: peerID) {
+                self.pendingConfirmedScopedReadReceipts.insert(
+                    ScopedReadReceipt(threadID: threadID, messageID: messageID)
+                )
+            } else {
+                self.pendingConfirmedPlainReadReceipts.insert(messageID)
+                if let peerID,
+                   let nostrAlias = self.peerIdentityCoordinator.accountNostrPeerID(for: peerID),
+                   let threadID = ScopedReadReceipt.threadID(for: nostrAlias) {
+                    self.pendingConfirmedScopedReadReceipts.insert(
+                        ScopedReadReceipt(threadID: threadID, messageID: messageID)
+                    )
+                }
+            }
+        }
+        transport.onReadReceiptCompleted = { [weak self] messageID, peerID, accepted, suppressedByPolicy in
+            guard let self else { return }
+            var clearedPending = false
+            if let peerID, let threadID = ScopedReadReceipt.threadID(for: peerID) {
+                let record = ScopedReadReceipt(threadID: threadID, messageID: messageID)
+                clearedPending = self.pendingConfirmedScopedReadReceipts.remove(record) != nil
+            } else {
+                if self.pendingConfirmedPlainReadReceipts.remove(messageID) != nil {
+                    clearedPending = true
+                }
+                if let peerID,
+                   let nostrAlias = self.peerIdentityCoordinator.accountNostrPeerID(for: peerID),
+                   let threadID = ScopedReadReceipt.threadID(for: nostrAlias) {
+                    let record = ScopedReadReceipt(threadID: threadID, messageID: messageID)
+                    if self.pendingConfirmedScopedReadReceipts.remove(record) != nil {
+                        clearedPending = true
+                    }
+                }
+            }
+            if accepted || suppressedByPolicy {
+                if clearedPending {
+                    self.notifyReadStateMutated()
+                }
+            } else {
+                self.unmarkReadReceiptSent(messageID, in: peerID)
+            }
+        }
+        transport.onDeliveryAckSendFailed = { [weak self] failure in
+            guard let self else { return }
+            switch failure {
+            case .geohash(let messageID, let recipientHex, let identity):
+                self.privateConversationCoordinator.handleDeliveryAckSendFailed(
+                    messageID: messageID,
+                    senderPubKey: recipientHex,
+                    from: identity
+                )
+            case .direct(let messageID, let peerID):
+                guard self.conversations.directPeerID(forMessageID: messageID) != nil else { return }
+                self.recordPendingPushHandoffAck(messageID)
+                if let npub = self.messageRouter.nostrTransport?.resolveRecipientNpub(for: peerID),
+                   let recipientHex = FavoritesPersistenceService.nostrPubkeyHex(from: npub),
+                   let identity = self.currentNostrIdentity() {
+                    self.privateConversationCoordinator.handleDeliveryAckSendFailed(
+                        messageID: messageID,
+                        senderPubKey: recipientHex,
+                        from: identity,
+                        in: peerID,
+                        consumesPushHandoffAck: true
+                    )
+                }
+            }
         }
     }
 
