@@ -52,7 +52,8 @@ extension BLEService {
     }
 
     // Handle REQUEST_SYNC: decode payload and respond with missing packets via sync manager
-    func handleRequestSync(_ packet: BitchatPacket, from peerID: PeerID) {
+    @discardableResult
+    func handleRequestSync(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
         // REQUEST_SYNC is link-local by design (always sent with ttl 0): a
         // nonzero TTL means a crafted or relayed request, and answering one
         // would let a single small packet fan a full store replay out of
@@ -61,7 +62,7 @@ extension BLEService {
             if logRateLimiter.shouldLog(key: "sync-ttl:\(peerID.id)") {
                 SecureLogger.warning("🚫 Dropping REQUEST_SYNC with nonzero TTL from \(peerID.id.prefix(8))…", category: .security)
             }
-            return
+            return false
         }
         // A response can replay the entire gossip store, so require proof the
         // requester owns the claimed sender ID: the request must verify
@@ -71,13 +72,14 @@ extension BLEService {
             if logRateLimiter.shouldLog(key: "sync-sig:\(peerID.id)") {
                 SecureLogger.warning("🚫 Dropping REQUEST_SYNC without verifiable signature from \(peerID.id.prefix(8))…", category: .security)
             }
-            return
+            return false
         }
         guard let req = RequestSyncPacket.decode(from: packet.payload) else {
             SecureLogger.warning("⚠️ Malformed REQUEST_SYNC from \(peerID.id.prefix(8))…", category: .ble)
-            return
+            return false
         }
         gossipSyncManager?.handleRequestSync(from: peerID, request: req)
+        return true
     }
     
     // Mention parsing moved to ChatViewModel
@@ -207,7 +209,8 @@ extension BLEService {
         return true
     }
 
-    func handleNoiseHandshake(_ packet: BitchatPacket, from peerID: PeerID) {
+    @discardableResult
+    func handleNoiseHandshake(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
         let result = noisePacketHandler.handleHandshakeWithResult(
             packet,
             from: peerID
@@ -221,9 +224,11 @@ extension BLEService {
         if result.didEstablishAuthenticatedSession {
             markNoiseAuthenticatedIngressLink(for: packet, peerID: peerID)
         }
+        return result.didEstablishAuthenticatedSession
     }
 
-    func handleNoiseEncrypted(_ packet: BitchatPacket, from peerID: PeerID) {
+    @discardableResult
+    func handleNoiseEncrypted(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
         noisePacketHandler.handleEncrypted(packet, from: peerID)
     }
 

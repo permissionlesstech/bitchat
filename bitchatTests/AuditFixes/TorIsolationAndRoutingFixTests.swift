@@ -358,6 +358,70 @@ struct TorIsolationAndRoutingFixTests {
         #expect(harness.manager.debugActivePoolContexts(for: sharedRelay).isEmpty)
     }
 
+    @Test("Home Feed follow notes and kind-0 profile lookups use .nostrFeed sockets on the default relays, apart from the .nostrDM inbox")
+    @MainActor
+    func authorKeyedReadsUseFeedPoolOnDefaultRelays() async throws {
+        let harness = ContextAwareRelayHarness(customRelays: [])
+        let relay = harness.manager
+        let relayURL = try #require(relay.defaultRelays.first)
+        let account = try NostrIdentity.generate()
+        let followed = try NostrIdentity.generate()
+
+        // No explicit context, as the DM inbox, Home Feed and the profile store subscribe.
+        let followNotes = OSAllocatedUnfairLock(initialState: [String]())
+        relay.subscribe(filter: .giftWrapsFor(pubkey: account.publicKeyHex), id: "chat-messages", handler: { _ in })
+        relay.subscribe(
+            filter: .authorNotes([followed.publicKeyHex]),
+            id: "homefeed-following",
+            handler: { event in followNotes.withLock { $0.append(event.id) } }
+        )
+        relay.subscribe(filter: .authorProfiles([followed.publicKeyHex]), id: "profiles", handler: { _ in })
+
+        let requestsSent = await TestHelpers.waitUntil(
+            {
+                guard let dm = harness.sessionRegistry.connection(context: .nostrDM, url: relayURL),
+                      let feed = harness.sessionRegistry.connection(context: .nostrFeed, url: relayURL) else {
+                    return false
+                }
+                return dm.sentSubscriptionIDs().count == 1 && feed.sentSubscriptionIDs().count == 2
+            },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(requestsSent)
+        let dmConn = try #require(harness.sessionRegistry.connection(context: .nostrDM, url: relayURL))
+        let feedConn = try #require(harness.sessionRegistry.connection(context: .nostrFeed, url: relayURL))
+
+        // Two sockets on the same relay URL. The followed key is named only on the feed socket.
+        #expect(dmConn !== feedConn)
+        #expect(dmConn.sentSubscriptionIDs() == ["chat-messages"])
+        #expect(Set(feedConn.sentSubscriptionIDs()) == ["homefeed-following", "profiles"])
+        #expect(Set(relay.debugActivePoolContexts(for: relayURL)) == [.nostrDM, .nostrFeed])
+
+        // Each pool reports its own connectivity.
+        let bothConnected = await TestHelpers.waitUntil(
+            { relay.isDMRelayConnected && relay.isFeedRelayConnected },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(bothConnected)
+
+        // A follow note arrives on the feed socket.
+        let note = try NostrProtocol.createPublicTextNote(
+            content: "followed post",
+            senderIdentity: followed,
+            nickname: "alice",
+            createdAt: Date()
+        )
+        try feedConn.emitEvent(subscriptionID: "homefeed-following", event: note)
+        let delivered = await TestHelpers.waitUntil(
+            { followNotes.withLock { $0 == [note.id] } },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(delivered)
+
+        relay.disconnect()
+        #expect(!relay.isFeedRelayConnected)
+    }
+
     @Test("NostrTransport isolates outbound permanent DMs (.nostrDM) from per-geohash DMs and ACKs (.nostrGeo)")
     @MainActor
     func nostrTransportIsolatesAccountDMsFromGeohashDMs() async throws {
@@ -1036,6 +1100,44 @@ struct TorIsolationAndRoutingFixTests {
         #expect(torSession.activeGeohashContextCount == 0)
         #expect(torSession.cachedGeohashSessionCount == 0)
     }
+
+    @Test("GeohashSubscriptionManager.resetForPanic clears desired sampling geohashes and in-flight DM relay list state")
+    @MainActor
+    func geohashSubscriptionManagerResetForPanicClearsSamplingAndRelayListState() throws {
+        let sharedRelay = "wss://relay.primal.net"
+        let harness = ContextAwareRelayHarness(customRelays: [])
+        let geoContext = MinimalGeohashContext(relayManager: harness.manager)
+        let sampledIdentity = try NostrIdentity.generate()
+        geoContext.identitiesByGeohash["u4pruy"] = sampledIdentity
+        let presence = GeoPresenceTracker(context: geoContext)
+        let inbound = NostrInboundPipeline(context: geoContext, presence: presence)
+        let subscriptionManager = GeohashSubscriptionManager(
+            context: geoContext,
+            inbound: inbound,
+            presence: presence,
+            dependencies: GeohashSubscriptionDependencies(
+                defaultRelayManager: { harness.manager },
+                closestRelays: { _, _ in [sharedRelay] },
+                isTorReady: { true },
+                isForeground: { true },
+                rebroadcastRelayEvent: { _, _, _ in },
+                uplinkViaMesh: { _, _ in false }
+            )
+        )
+
+        subscriptionManager.beginGeohashSampling(for: ["u4pruy"])
+        #expect(Set(geoContext.geoSamplingSubs.values) == ["u4pruy"])
+
+        // Simulate panic wipe clearing context sampling subs and resetting relay + subscription managers.
+        _ = geoContext.clearGeoSamplingSubs()
+        harness.manager.resetForPanicWipe()
+        subscriptionManager.resetForPanic()
+
+        // Post-wipe channel reconciliation must not resurrect pre-wipe sampled geohashes.
+        subscriptionManager.switchLocationChannel(to: .mesh)
+        #expect(geoContext.geoSamplingSubs.isEmpty)
+        #expect(!harness.manager.debugActivePoolContexts(for: sharedRelay).contains(.nostrGeo("u4pruy")))
+    }
 }
 
 // MARK: - Shared `.nostrGeo` Contexts
@@ -1420,6 +1522,19 @@ private final class IsolatedMockConnection: NostrRelayConnectionProtocol, @unche
         }
     }
 
+    func sentSubscriptionIDs() -> [String] {
+        let snapshot = lock.withLock { sentStrings }
+        return snapshot.compactMap { raw -> String? in
+            guard let data = raw.data(using: .utf8),
+                  let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+                  arr.count >= 2,
+                  (arr[0] as? String) == "REQ" else {
+                return nil
+            }
+            return arr[1] as? String
+        }
+    }
+
     func emitEvent(subscriptionID: String, event: NostrEvent) throws {
         let eventData = try JSONEncoder().encode(event)
         let eventObj = try JSONSerialization.jsonObject(with: eventData)
@@ -1523,8 +1638,6 @@ private final class MinimalGeohashContext: ChatNostrContext {
     func clearGeoNicknames() {}
     func visibleGeohashPeople() -> [GeoPerson] { [] }
     func isGeohashOutsideRegionalChannels(_ geohash: String) -> Bool { false }
-    func routeFavoriteNotification(to peerID: PeerID, isFavorite: Bool) {}
-    func favoriteRelationship(forNoiseKey noiseKey: Data) -> FavoritesPersistenceService.FavoriteRelationship? { nil }
     func favoriteNoiseKey(forNostrPubkey nostrPubkey: String) -> Data? { nil }
     func notifyGeohashActivity(geohash: String, bodyPreview: String) {}
 }
@@ -1592,7 +1705,7 @@ private final class IdentityBackedVouchContext: ChatVouchContext {
         identityManager.authenticatedSigningPublicKey(forFingerprint: fingerprint)
     }
     func bindVouchedSigningKey(_ signingKey: Data, forFingerprint fingerprint: String) {
-        identityManager.bindAuthenticatedSigningPublicKey(signingKey, fingerprint: fingerprint)
+        identityManager.bindVouchedSigningPublicKey(signingKey, fingerprint: fingerprint)
     }
     func recentlyVerifiedFingerprints(limit: Int, excluding fingerprint: String) -> [String] {
         identityManager.mostRecentlyVerifiedFingerprints(limit: limit, excluding: fingerprint)
