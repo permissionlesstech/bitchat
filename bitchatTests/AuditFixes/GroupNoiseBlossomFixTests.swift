@@ -309,6 +309,89 @@ struct GroupNoiseBlossomFixTests {
         #expect(victimVM.hybridAccountDMConversationKey(forNostrPubkey: eveNostr2.publicKeyHex) == nil)
     }
 
+    @Test("Media auto-load and Nostr start trust the sender of a group invite, not the creator it names")
+    @MainActor
+    func groupTrustComesFromTheInviteSenderNotTheNamedCreator() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let stranger = MemberFixture(nickname: "stranger")
+            let favorite = MemberFixture(nickname: "favorite")
+            let routed = MemberFixture(nickname: "routed")
+            let blocked = MemberFixture(nickname: "blocked")
+            FavoritesPersistenceService.shared.addFavorite(
+                peerNoisePublicKey: favorite.noisePublicKey,
+                peerNickname: favorite.nickname
+            )
+            defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: favorite.noisePublicKey) }
+            let routedNostr = try NostrIdentity.generate()
+
+            // Receives one invite on a new device. `creator == nil` names the
+            // receiver as the creator.
+            @MainActor func receiveInvite(
+                from sender: MemberFixture,
+                namingCreator creator: MemberFixture?
+            ) throws -> (loadsMedia: Bool, startsNostr: Bool) {
+                let (vm, identityManager, transport, defaults, suiteName) = makeIsolatedChatViewModel()
+                defer { defaults.removePersistentDomain(forName: suiteName) }
+                PrivacyModeSettings.setMode(.everyday, in: defaults)
+                transport.peerFingerprints[sender.shortPeerID] = sender.fingerprint
+                identityManager.setBlocked(blocked.fingerprint, isBlocked: true)
+                try #require(vm.nostrPeerRouteStore.upsert(
+                    noisePublicKey: routed.noisePublicKey,
+                    nostrPubkey: routedNostr.npub,
+                    nickname: routed.nickname
+                ))
+                let me = GroupMember(
+                    fingerprint: vm.myNoiseFingerprint(),
+                    signingKey: transport.noiseSigningPublicKeyData(),
+                    nickname: "me"
+                )
+                let creatorFingerprint = creator?.fingerprint ?? me.fingerprint
+                var members = [sender.makeGroupMember(), me]
+                if let creator, creator.fingerprint != sender.fingerprint {
+                    members.append(creator.makeGroupMember())
+                }
+                let group = BitchatGroup(
+                    groupID: Data(repeating: 0x5D, count: BitchatGroup.groupIDLength),
+                    name: "invite",
+                    epoch: 1,
+                    members: members,
+                    creatorFingerprint: creatorFingerprint,
+                    adminFingerprints: [creatorFingerprint, sender.fingerprint]
+                )
+                let payload = try #require(GroupStatePayload.makeSigned(
+                    group: group,
+                    key: Data(repeating: 0x11, count: BitchatGroup.keyLength),
+                    signerFingerprint: sender.fingerprint,
+                    sign: sender.sign
+                )?.encode())
+                vm.groupCoordinator.handleGroupInvitePayload(from: sender.shortPeerID, payload: payload)
+                let stored = try #require(vm.groupStore.group(withID: group.groupID))
+                #expect(stored.creatorFingerprint == creatorFingerprint)
+                return (vm.isTrustedRemoteMediaPeer(stored.peerID), vm.shouldActivateHybridNostr(forRoutes: [:]))
+            }
+
+            // A stranger gets no trust, whoever the invite names as creator.
+            for creator in [stranger, nil, favorite, routed] {
+                let result = try receiveInvite(from: stranger, namingCreator: creator)
+                #expect(!result.loadsMedia, "creator: \(creator?.nickname ?? "me")")
+                #expect(!result.startsNostr, "creator: \(creator?.nickname ?? "me")")
+            }
+
+            // A trusted sender gives trust, also as a co-admin of a stranger's group.
+            for creator in [favorite, stranger] {
+                let result = try receiveInvite(from: favorite, namingCreator: creator)
+                #expect(result.loadsMedia, "creator: \(creator.nickname)")
+                #expect(result.startsNostr, "creator: \(creator.nickname)")
+            }
+            let fromRouted = try receiveInvite(from: routed, namingCreator: routed)
+            #expect(!fromRouted.loadsMedia)
+            #expect(fromRouted.startsNostr)
+
+            // A blocked creator still stops the Nostr start.
+            #expect(try !receiveInvite(from: favorite, namingCreator: blocked).startsNostr)
+        }
+    }
+
     // MARK: - M4 (#27-C-M1): Stealth/Ephemeral Media & Encrypted GroupStore
 
     @Test("M4: BlossomMediaService never writes decrypted plaintext to disk in Stealth Mode or ephemeral chats")

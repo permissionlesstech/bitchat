@@ -247,11 +247,9 @@ extension ChatViewModel: ChatLiveVoiceContext {
             guard let group = groupStore.group(for: peerID) else {
                 return false
             }
-            if group.creatorFingerprint == myNoiseFingerprint()
-                || groupStore.isLocallyParticipated(groupID: group.groupID) {
-                return true
+            return groupStore.hasLocalConsent(groupID: group.groupID) { inviter in
+                FavoritesPersistenceService.shared.favorite(forFingerprint: inviter)?.relationship.isFavorite == true
             }
-            return FavoritesPersistenceService.shared.favorite(forFingerprint: group.creatorFingerprint)?.relationship.isFavorite == true
         }
         if let noiseKey = peerID.noiseKey,
            FavoritesPersistenceService.shared.isFavorite(noiseKey) {

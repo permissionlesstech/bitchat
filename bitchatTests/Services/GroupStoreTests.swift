@@ -779,6 +779,41 @@ struct GroupStoreTests {
         #expect(reloaded.upsert(group(0x12), key: key, isUnsolicitedInvite: true, inviterFingerprint: friend.fingerprint))
     }
 
+    @Test func localConsentNeedsLocalUseOrATrustedInviter() throws {
+        let store = GroupStore(keychain: MockKeychain(), persistsToDisk: false)
+        let me = makeMember(seed: 0x0E, nickname: "me")
+        let sender = makeMember(seed: 0xEE, nickname: "sender")
+        let key = Data(repeating: 0x77, count: BitchatGroup.keyLength)
+        func group(_ index: UInt8) -> BitchatGroup {
+            BitchatGroup(
+                groupID: Data(repeating: index, count: BitchatGroup.groupIDLength),
+                name: "group-\(index)",
+                epoch: 1,
+                members: [me, sender],
+                creatorFingerprint: me.fingerprint,
+                adminFingerprints: [me.fingerprint, sender.fingerprint]
+            )
+        }
+
+        let created = try #require(store.createGroup(named: "own", creator: me))
+        #expect(store.hasLocalConsent(groupID: created.groupID) { _ in false })
+
+        // The rule asks about the sender, also when the invite names me as creator.
+        let invited = group(0x21)
+        #expect(store.upsert(invited, key: key, isUnsolicitedInvite: true, inviterFingerprint: sender.fingerprint))
+        #expect(store.hasLocalConsent(groupID: invited.groupID) { $0 == sender.fingerprint })
+        #expect(!store.hasLocalConsent(groupID: invited.groupID) { $0 != sender.fingerprint })
+        store.markLocallyParticipated(groupID: invited.groupID)
+        #expect(store.hasLocalConsent(groupID: invited.groupID) { _ in false })
+
+        // A group without a recorded sender needs local use first.
+        let unknownSender = group(0x22)
+        #expect(store.upsert(unknownSender, key: key))
+        #expect(!store.hasLocalConsent(groupID: unknownSender.groupID) { _ in true })
+        store.markLocallyParticipated(groupID: unknownSender.groupID)
+        #expect(store.hasLocalConsent(groupID: unknownSender.groupID) { _ in false })
+    }
+
     @Test func retriesUnavailableLoadOnMutationAfterKeychainUnlocks() throws {
         let keychain = MockKeychain()
         let fileURL = tempFileURL()

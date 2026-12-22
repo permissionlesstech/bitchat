@@ -368,6 +368,16 @@ final class GroupStore {
         inviterFingerprintsByGroupID[groupID]
     }
 
+    /// True when this user agreed to the group: they created or used it, or
+    /// `isTrustedInviter` accepts the person who sent the invite.
+    /// `creatorFingerprint` gives no trust here, because the sender of a new
+    /// invite chooses it. A group without a recorded sender needs local use.
+    func hasLocalConsent(groupID: Data, isTrustedInviter: (String) -> Bool) -> Bool {
+        if isLocallyParticipated(groupID: groupID) { return true }
+        guard let inviter = inviterFingerprint(forGroupID: groupID) else { return false }
+        return isTrustedInviter(inviter)
+    }
+
     func markLocallyParticipated(groupID: Data) {
         guard groups.contains(where: { $0.groupID == groupID }) else { return }
         guard locallyParticipatedGroupIDs.insert(groupID).inserted else { return }
