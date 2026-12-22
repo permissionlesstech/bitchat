@@ -979,6 +979,150 @@ struct ChatViewModelDeliveryStatusTests {
         #expect(isRead(vm.conversations.deliveryStatus(forMessageID: messageID)))
     }
 
+    @Test("Buffered early receipts with colliding message IDs stay isolated per authenticated peer")
+    @MainActor
+    func bufferedEarlyReceiptsWithCollidingMessageIDsStayIsolatedPerPeer() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let peerAIdentity = try NostrIdentity.generate()
+        let peerBIdentity = try NostrIdentity.generate()
+        let peerA = PeerID(hexData: Data(repeating: 0xA1, count: 32))
+        let peerB = PeerID(hexData: Data(repeating: 0xB2, count: 32))
+        let vm = ChatViewModel(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: MockIdentityManager(keychain),
+            transport: MockTransport()
+        )
+        let collidingID = "colliding-early-receipt-id"
+
+        // Peer A sends READ, Peer B sends DELIVERED for the same message ID while history is restoring.
+        vm.isInitialPrivateHistoryRestorePending = true
+        vm.handleReadReceipt(
+            NoisePayload(type: .readReceipt, data: Data(collidingID.utf8)),
+            senderPubkey: peerAIdentity.publicKeyHex,
+            convKey: peerA
+        )
+        vm.handleDelivered(
+            NoisePayload(type: .delivered, data: Data(collidingID.utf8)),
+            senderPubkey: peerBIdentity.publicKeyHex,
+            convKey: peerB
+        )
+        #expect(vm.pendingDeliveryReceipts.count == 2)
+
+        vm.isInitialPrivateHistoryRestorePending = false
+        vm.seedPrivateChat([
+            BitchatMessage(
+                id: collidingID,
+                sender: vm.nickname,
+                content: "To A",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "PeerA",
+                senderPeerID: vm.myPeerID,
+                deliveryStatus: .sent
+            )
+        ], for: peerA)
+        vm.seedPrivateChat([
+            BitchatMessage(
+                id: collidingID,
+                sender: vm.nickname,
+                content: "To B",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "PeerB",
+                senderPeerID: vm.myPeerID,
+                deliveryStatus: .sent
+            )
+        ], for: peerB)
+
+        _ = vm.replayPendingDeliveryReceiptsAfterHistoryRestore()
+        #expect(isRead(vm.conversations.conversation(for: .directPeer(peerA)).message(withID: collidingID)?.deliveryStatus))
+        #expect(isDelivered(vm.conversations.conversation(for: .directPeer(peerB)).message(withID: collidingID)?.deliveryStatus))
+    }
+
+    @Test("Migrating a nostr_ account alias while a READ awaits confirmation carries pending state and unmarks both scopes on failure")
+    @MainActor
+    func migratingAccountNostrAliasDuringPendingReadReconcilesPendingPersistenceAndFailure() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let myIdentity = try NostrIdentity.generate()
+        let peerIdentity = try NostrIdentity.generate()
+        _ = try idBridge.importNostrIdentity(myIdentity)
+
+        let peerKey = Data(repeating: 0x7E, count: 32)
+        let stablePeerID = PeerID(hexData: peerKey)
+        let nostrAlias = PeerID(nostr_: peerIdentity.publicKeyHex)
+        var pendingConfirmations: [@MainActor (Bool) -> Void] = []
+
+        let geoTransport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { myIdentity },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { _, completion in
+                    pendingConfirmations.append(completion)
+                },
+                scheduleAfter: { _, action in action() },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() }
+            )
+        )
+
+        let vm = ChatViewModel(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: MockIdentityManager(keychain),
+            transport: MockTransport()
+        )
+        vm.configureNostrAckCallbacks(on: geoTransport)
+        vm.geohashNostrTransportStorage = geoTransport
+        #expect(await TestHelpers.waitUntil({ geoTransport.hasConnectedDMRelay }, timeout: TestConstants.settleTimeout))
+
+        let messageID = "migrate-pending-read-1"
+        vm.seedPrivateChat([
+            BitchatMessage(
+                id: messageID,
+                sender: "lulu",
+                content: "Hey",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: vm.nickname,
+                senderPeerID: nostrAlias
+            )
+        ], for: nostrAlias)
+
+        // 1. Send confirmed READ on the `nostr_` account alias thread (awaiting NIP-01 OK).
+        vm.privateConversationCoordinator.sendReadReceiptIfNeeded(
+            to: messageID,
+            senderPubKey: peerIdentity.publicKeyHex,
+            from: myIdentity,
+            in: nostrAlias
+        )
+        try #require(await TestHelpers.waitUntil({ pendingConfirmations.count == 1 }, timeout: TestConstants.settleTimeout))
+        #expect(vm.hasHandledRead(messageID, in: nostrAlias))
+
+        // 2. While in-flight, alias consolidates into the Noise-key thread via `carryReadRecords`.
+        //    The migrated plain marker must stay excluded from persistence while still awaiting OK.
+        vm.carryReadRecords(from: nostrAlias, to: stablePeerID)
+        #expect(vm.hasHandledRead(messageID, in: stablePeerID))
+        #expect(!vm.persistedSentReadReceipts.contains(messageID))
+
+        // 3. Relay rejects -> BOTH the original scoped alias AND the migrated plain scope unmark cleanly.
+        pendingConfirmations.removeFirst()(false)
+        #expect(!vm.hasHandledRead(messageID, in: nostrAlias))
+        #expect(!vm.hasHandledRead(messageID, in: stablePeerID))
+        #expect(!vm.pendingConfirmedPlainReadReceipts.contains(messageID))
+    }
+
     @Test("Courier private message routes DELIVERED ACK via live Nostr when off-mesh and records pending ACK when offline")
     @MainActor
     func courierPrivateMessageRoutesDeliveredAckViaNostrOrTracksPendingAck() async throws {

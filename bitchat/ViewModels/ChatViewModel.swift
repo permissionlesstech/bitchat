@@ -593,6 +593,10 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     // crash/termination before relay confirmation never permanently burns them.
     private(set) var pendingConfirmedPlainReadReceipts: Set<String> = []
     private(set) var pendingConfirmedScopedReadReceipts: Set<ScopedReadReceipt> = []
+    /// Tracks scoped pending READ records whose handled marker migrated into a
+    /// consolidated alias thread (e.g. `nostr_` → Noise-key) while still
+    /// awaiting NIP-01 `OK`, so settlement reconciles both scopes.
+    private var migratedPendingReadTargets: [ScopedReadReceipt: PeerID] = [:]
 
     /// Authenticated DELIVERED/READ receipt that arrived before initial
     /// encrypted history restore finished (cold launch or locked-screen wake).
@@ -867,6 +871,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         scopedWithheldReadReceipts.removeAll()
         pendingConfirmedPlainReadReceipts.removeAll()
         pendingConfirmedScopedReadReceipts.removeAll()
+        migratedPendingReadTargets.removeAll()
         if hadAny {
             notifyReadStateMutated()
         }
@@ -915,6 +920,12 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
                 threadID: destinationThreadID,
                 withheld: isReadWithheld(message.id, threadID: sourceThreadID)
             ) {
+                carryPendingReadState(
+                    messageID: message.id,
+                    sourceThreadID: sourceThreadID,
+                    destination: destination,
+                    destinationThreadID: destinationThreadID
+                )
                 didMutate = true
             }
         }
@@ -926,11 +937,42 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
                 threadID: destinationThreadID,
                 withheld: isReadWithheld(message.id, threadID: sourceThreadID)
             ) {
+                carryPendingReadState(
+                    messageID: message.id,
+                    sourceThreadID: sourceThreadID,
+                    destination: destination,
+                    destinationThreadID: destinationThreadID
+                )
                 didMutate = true
             }
         }
         if didMutate {
             notifyReadStateMutated()
+        }
+    }
+
+    @MainActor
+    private func carryPendingReadState(
+        messageID: String,
+        sourceThreadID: String?,
+        destination: PeerID,
+        destinationThreadID: String?
+    ) {
+        if let sourceThreadID {
+            let sourceRecord = ScopedReadReceipt(threadID: sourceThreadID, messageID: messageID)
+            guard pendingConfirmedScopedReadReceipts.contains(sourceRecord) else { return }
+            if let destinationThreadID {
+                pendingConfirmedScopedReadReceipts.insert(
+                    ScopedReadReceipt(threadID: destinationThreadID, messageID: messageID)
+                )
+            } else {
+                pendingConfirmedPlainReadReceipts.insert(messageID)
+            }
+            migratedPendingReadTargets[sourceRecord] = destination
+        } else if let destinationThreadID, pendingConfirmedPlainReadReceipts.contains(messageID) {
+            pendingConfirmedScopedReadReceipts.insert(
+                ScopedReadReceipt(threadID: destinationThreadID, messageID: messageID)
+            )
         }
     }
 
@@ -1044,10 +1086,25 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         senderPubkey: String?
     ) {
         guard !peerIDAliases.isEmpty else { return }
-        if let index = pendingDeliveryReceipts.firstIndex(where: { $0.messageID == messageID }) {
+        let normalizedPubkey = senderPubkey?.lowercased()
+        // Only coalesce buffered entries for the same message ID when they share
+        // an authenticated peer alias or Nostr pubkey; disjoint peers with a
+        // colliding message ID stay isolated so one peer's READ cannot apply to another.
+        if let index = pendingDeliveryReceipts.firstIndex(where: { existing in
+            guard existing.messageID == messageID else { return false }
+            if !existing.peerIDAliases.isDisjoint(with: peerIDAliases) {
+                return true
+            }
+            if let normalizedPubkey,
+               let existingPubkey = existing.senderPubkey?.lowercased(),
+               normalizedPubkey == existingPubkey {
+                return true
+            }
+            return false
+        }) {
             pendingDeliveryReceipts[index].peerIDAliases.formUnion(peerIDAliases)
-            if let senderPubkey, pendingDeliveryReceipts[index].senderPubkey == nil {
-                pendingDeliveryReceipts[index].senderPubkey = senderPubkey
+            if let normalizedPubkey, pendingDeliveryReceipts[index].senderPubkey == nil {
+                pendingDeliveryReceipts[index].senderPubkey = normalizedPubkey
             }
             if case .read = status {
                 pendingDeliveryReceipts[index].status = status
@@ -1062,7 +1119,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
                 messageID: messageID,
                 status: status,
                 peerIDAliases: peerIDAliases,
-                senderPubkey: senderPubkey
+                senderPubkey: normalizedPubkey
             )
         )
     }
@@ -1258,6 +1315,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         }
         transport.onReadReceiptCompleted = { [weak self] messageID, peerID, accepted, suppressedByPolicy in
             guard let self else { return }
+            var migratedDestination: PeerID?
             var clearedPending = false
             var markedWithheld = false
             if let peerID, let threadID = ScopedReadReceipt.threadID(for: peerID) {
@@ -1265,6 +1323,25 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
                 clearedPending = self.pendingConfirmedScopedReadReceipts.remove(record) != nil
                 if suppressedByPolicy, self.scopedReadReceipts.contains(record) {
                     markedWithheld = self.scopedWithheldReadReceipts.insert(record).inserted
+                }
+                if let migrated = self.migratedPendingReadTargets.removeValue(forKey: record) {
+                    migratedDestination = migrated
+                    if let migratedThreadID = ScopedReadReceipt.threadID(for: migrated) {
+                        let migratedRecord = ScopedReadReceipt(threadID: migratedThreadID, messageID: messageID)
+                        if self.pendingConfirmedScopedReadReceipts.remove(migratedRecord) != nil {
+                            clearedPending = true
+                        }
+                        if suppressedByPolicy, self.scopedReadReceipts.contains(migratedRecord) {
+                            markedWithheld = self.scopedWithheldReadReceipts.insert(migratedRecord).inserted || markedWithheld
+                        }
+                    } else {
+                        if self.pendingConfirmedPlainReadReceipts.remove(messageID) != nil {
+                            clearedPending = true
+                        }
+                        if suppressedByPolicy, self.sentReadReceipts.contains(messageID) {
+                            markedWithheld = self.withheldReadReceipts.insert(messageID).inserted || markedWithheld
+                        }
+                    }
                 }
             } else {
                 if self.pendingConfirmedPlainReadReceipts.remove(messageID) != nil {
@@ -1291,6 +1368,9 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
                 }
             } else {
                 self.unmarkReadReceiptSent(messageID, in: peerID)
+                if let migratedDestination {
+                    self.unmarkReadReceiptSent(messageID, in: migratedDestination)
+                }
             }
         }
         transport.onDeliveryAckSendFailed = { [weak self] failure in
