@@ -16,10 +16,12 @@ import BitLogger
 import Combine
 import CryptoKit
 import Foundation
+import Observation
 import Security
 
+@Observable
 @MainActor
-final class NostrPeerRouteStore: ObservableObject {
+final class NostrPeerRouteStore {
     struct Route: Codable, Equatable {
         let peerNoisePublicKey: Data
         let nostrPubkeyHex: String
@@ -30,35 +32,37 @@ final class NostrPeerRouteStore: ObservableObject {
     private nonisolated static let encryptionKeychainKey = "nostrPeerRoutesEncryptionKey"
     private static let maxRoutes = 256
 
-    @Published private(set) var routes: [Data: Route] = [:] {
+    private(set) var routes: [Data: Route] = [:] {
         didSet { rebuildReverseIndex() }
     }
 
-    private var noiseKeyByNostrHex: [String: Data] = [:]
-    private var routeByFingerprint: [String: Route] = [:]
-    private var routeByShortPeerID: [PeerID: Route] = [:]
-    private let keychain: KeychainManagerProtocol
-    private let fileStore: AppSupportFileStore
-    private var protectedDataChanges: AnyCancellable?
-    private var retryAfterLoad = false
-    private let persistenceEnabledProvider: () -> Bool
-    private var cachedKey: SymmetricKey?
+    @ObservationIgnored private var noiseKeyByNostrHex: [String: Data] = [:]
+    @ObservationIgnored private var routeByFingerprint: [String: Route] = [:]
+    @ObservationIgnored private var routeByShortPeerID: [PeerID: Route] = [:]
+    @ObservationIgnored private let keychain: KeychainManagerProtocol
+    @ObservationIgnored private let fileStore: AppSupportFileStore
+    @ObservationIgnored private var protectedDataChanges: AnyCancellable?
+    @ObservationIgnored private var retryAfterLoad = false
+    @ObservationIgnored private let persistenceEnabledProvider: () -> Bool
+    @ObservationIgnored private var cachedKey: SymmetricKey?
     /// True while a key that should be gone is still in the Keychain.
-    private var keyDeletionPending = false
-    @Published private var loadUnavailable = false
-    @Published private var isInitialLoadPending = false
-    private var needsPersistAfterLoad = false
-    private var removedFingerprintsDuringLoad: Set<String> = []
-    private var lifecycleGeneration: UInt64 = 0
+    @ObservationIgnored private var keyDeletionPending = false
+    private var loadUnavailable = false
+    private var isInitialLoadPending = false
+    @ObservationIgnored private var needsPersistAfterLoad = false
+    @ObservationIgnored private var removedFingerprintsDuringLoad: Set<String> = []
+    @ObservationIgnored private var lifecycleGeneration: UInt64 = 0
     typealias RouteReadCompletion = @Sendable (Result<Data?, Error>) -> Void
-    private let readRoutesAsync: (@escaping RouteReadCompletion) -> Void
-    private nonisolated(unsafe) var routeWaiters: [CheckedContinuation<Bool, Never>] = []
-    private var lastPersistenceEnabled: Bool
-    private var privacySettingsChanges: AnyCancellable?
+    @ObservationIgnored private let readRoutesAsync: (@escaping RouteReadCompletion) -> Void
+    @ObservationIgnored private nonisolated(unsafe) var routeWaiters: [CheckedContinuation<Bool, Never>] = []
+    @ObservationIgnored private var lastPersistenceEnabled: Bool
+    @ObservationIgnored private var privacySettingsChanges: AnyCancellable?
 
     /// True once the first disk load has ended and the stored routes are readable.
     var hasCompleteRouteState: Bool {
-        !isInitialLoadPending && !loadUnavailable
+        let pending = isInitialLoadPending
+        let unavailable = loadUnavailable
+        return !pending && !unavailable
     }
 
     var isInitialLoadSettled: Bool {
