@@ -61,6 +61,8 @@ private final class MockChatPeerListContext: ChatPeerListContext {
 
     // Notifications
     private(set) var networkAvailableNotifications: [Int] = []
+    var meshLastDisconnectedAt: Date?
+    var meshLastCompletedEmptyInterval: MeshEmptyInterval?
 
     func notifyNetworkAvailable(peerCount: Int) {
         networkAvailableNotifications.append(peerCount)
@@ -416,5 +418,92 @@ struct ChatPeerListCoordinatorContextTests {
         context.reachableMeshPeers = [peerB, peerC]
         coordinator.didUpdatePeerListSynchronously([peerB, peerC])
         #expect(context.networkAvailableNotifications == [1, 1])
+    }
+
+    @Test @MainActor
+    func didUpdatePeerList_suspendedBeforeMainActorDisconnectUsesTransportEmptyIntervalToRenotify() {
+        let context = MockChatPeerListContext()
+        var currentDate = Date(timeIntervalSince1970: 6_000)
+        let coordinator = ChatPeerListCoordinator(
+            context: context,
+            now: { currentDate }
+        )
+        let peerA = PeerID(str: "0011223344556677")
+        let peerB = PeerID(str: "8899aabbccddeeff")
+        context.connectedMeshPeers = [peerA]
+
+        // Initial sighting notifies once.
+        coordinator.didUpdatePeerListSynchronously([peerA])
+        #expect(context.networkAvailableNotifications == [1])
+
+        // Simulate iOS suspending right after the transport disconnected at t+10s
+        // BEFORE any empty `didUpdatePeerList` Task ran on MainActor.
+        let disconnectedAt = currentDate.addingTimeInterval(10)
+
+        // Brief 5s flap recorded by transport stays silent even if later updates occur.
+        let briefReconnect = disconnectedAt.addingTimeInterval(5)
+        currentDate = briefReconnect
+        context.meshLastCompletedEmptyInterval = MeshEmptyInterval(
+            disconnectedAt: disconnectedAt,
+            reconnectedAt: briefReconnect
+        )
+        coordinator.didUpdatePeerListSynchronously([peerA])
+        #expect(context.networkAvailableNotifications == [1])
+
+        // Hours later, after a real disconnect where MainActor never saw `[]`,
+        // the transport records the long completed empty interval on reconnect.
+        let longDisconnectedAt = currentDate.addingTimeInterval(20)
+        let longReconnectedAt = longDisconnectedAt.addingTimeInterval(3_600)
+        currentDate = longReconnectedAt
+        context.meshLastCompletedEmptyInterval = MeshEmptyInterval(
+            disconnectedAt: longDisconnectedAt,
+            reconnectedAt: longReconnectedAt
+        )
+        coordinator.didUpdatePeerListSynchronously([peerA])
+        #expect(context.networkAvailableNotifications == [1, 1])
+
+        // A second peer joining immediately after must not re-consume the same
+        // empty interval and double-notify.
+        currentDate = currentDate.addingTimeInterval(2)
+        context.connectedMeshPeers = [peerA, peerB]
+        coordinator.didUpdatePeerListSynchronously([peerA, peerB])
+        #expect(context.networkAvailableNotifications == [1, 1])
+    }
+
+    @Test @MainActor
+    func offMainDeallocation_invalidatesNetworkTimersSafelyOnMainThread() async {
+        final class ReleaseBox<Value>: @unchecked Sendable {
+            var value: Value?
+            init(_ value: Value) { self.value = value }
+        }
+
+        let context = MockChatPeerListContext()
+        let peerA = PeerID(str: "0011223344556677")
+        context.connectedMeshPeers = [peerA]
+
+        let (box, isDeallocated): (ReleaseBox<ChatPeerListCoordinator>, () -> Bool) = {
+            let coordinator = ChatPeerListCoordinator(context: context)
+            // Arm `networkResetTimer` and `networkEmptyTimer`.
+            coordinator.didUpdatePeerListSynchronously([peerA])
+            context.connectedMeshPeers = []
+            coordinator.didUpdatePeerListSynchronously([])
+            return (ReleaseBox(coordinator), { [weak coordinator] in coordinator == nil })
+        }()
+
+        let releasedOffMain = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let offMain = !Thread.isMainThread
+                box.value = nil
+                continuation.resume(returning: offMain)
+            }
+        }
+        #expect(releasedOffMain)
+        #expect(isDeallocated())
+
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                continuation.resume()
+            }
+        }
     }
 }

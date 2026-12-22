@@ -223,6 +223,9 @@ struct PublicConversationPane: View {
         .onChange(of: publicChatModel.timelineRevision) { _, _ in
             search.scheduleRefresh(in: publicChatModel, queryChanged: false)
         }
+        .onChange(of: publicChatModel.activeChannel) { _, _ in
+            search.scheduleRefresh(in: publicChatModel, queryChanged: false)
+        }
     }
 }
 

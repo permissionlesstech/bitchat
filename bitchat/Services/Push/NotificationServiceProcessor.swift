@@ -9,8 +9,8 @@
 // This is free and unencumbered software released into the public domain.
 //
 
+import BitNostrCore
 import BitSecp256k1
-import Compression
 import CryptoKit
 #if canImport(Darwin)
 import Darwin
@@ -53,17 +53,33 @@ enum NotificationServiceProcessor {
         var peerIDs: [String: String]
         var blockedPubkeys: [String]
         var mutedPubkeys: [String]
+        var ephemeralPubkeys: [String]
 
         init(
             peerNames: [String: String] = [:],
             peerIDs: [String: String] = [:],
             blockedPubkeys: [String] = [],
-            mutedPubkeys: [String] = []
+            mutedPubkeys: [String] = [],
+            ephemeralPubkeys: [String] = []
         ) {
             self.peerNames = peerNames
             self.peerIDs = peerIDs
             self.blockedPubkeys = blockedPubkeys
             self.mutedPubkeys = mutedPubkeys
+            self.ephemeralPubkeys = ephemeralPubkeys
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case peerNames, peerIDs, blockedPubkeys, mutedPubkeys, ephemeralPubkeys
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            peerNames = try c.decodeIfPresent([String: String].self, forKey: .peerNames) ?? [:]
+            peerIDs = try c.decodeIfPresent([String: String].self, forKey: .peerIDs) ?? [:]
+            blockedPubkeys = try c.decodeIfPresent([String].self, forKey: .blockedPubkeys) ?? []
+            mutedPubkeys = try c.decodeIfPresent([String].self, forKey: .mutedPubkeys) ?? []
+            ephemeralPubkeys = try c.decodeIfPresent([String].self, forKey: .ephemeralPubkeys) ?? []
         }
     }
 
@@ -75,6 +91,9 @@ enum NotificationServiceProcessor {
     static let maxPlaintextBytes = 16 * 1024
     static let maxRumorLookbackSeconds = 86_400
     static let maxRumorClockSkewSeconds = 900
+    static let maxEventTags = 64
+    static let maxEventTagValues = 16
+    static let maxEventTagValueBytes = 1024
 
     static let strippedUntrustedUserInfoKeys: [String] = [
         "senderNostrPubkey",
@@ -218,10 +237,26 @@ enum NotificationServiceProcessor {
 
     /// Returns whether the Notification Service Extension is entitled to
     /// `com.apple.developer.usernotifications.filtering`.
-    /// Without that restricted entitlement, passing an empty `UNNotificationContent()`
-    /// causes iOS to reject the modification and display the original loud APNs alert.
+    /// Accepts either a plist Boolean (`true`/`false`) or an expanded Xcode build-setting
+    /// string (`YES`/`NO`, `true`/`false`, `1`/`0`), failing closed on unexpanded `$(...)`
+    /// placeholders. Without that restricted entitlement, passing an empty
+    /// `UNNotificationContent()` causes iOS to reject the modification and display the
+    /// original loud APNs alert.
     static func supportsNotificationFiltering(infoValue: Any?) -> Bool {
-        (infoValue as? Bool) == true
+        if let boolValue = infoValue as? Bool {
+            return boolValue
+        }
+        guard let raw = (infoValue as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              !raw.contains("$(") else {
+            return false
+        }
+        switch raw.lowercased() {
+        case "true", "yes", "1":
+            return true
+        default:
+            return false
+        }
     }
 
     /// Resolves the main app bundle ID from an extension's bundle identifier
@@ -283,9 +318,40 @@ enum NotificationServiceProcessor {
             .appendingPathComponent(".pushExt.lock", isDirectory: false)
     }
 
+    private static func canonicalLockPath(for url: URL) -> String {
+        let standardized = url.standardized
+        guard standardized.isFileURL else { return standardized.path }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: standardized.path) {
+            return standardized.resolvingSymlinksInPath().standardized.path
+        }
+        var current = standardized
+        var trailingComponents: [String] = []
+        while current.path != "/" {
+            let component = current.lastPathComponent
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { break }
+            trailingComponents.append(component)
+            current = parent
+            if fm.fileExists(atPath: current.path) {
+                var resolved = current.resolvingSymlinksInPath()
+                let reversed = Array(trailingComponents.reversed())
+                for (index, trailing) in reversed.enumerated() {
+                    let isLast = index == reversed.count - 1
+                    resolved.appendPathComponent(
+                        trailing,
+                        isDirectory: isLast ? standardized.hasDirectoryPath : true
+                    )
+                }
+                return resolved.standardized.path
+            }
+        }
+        return standardized.resolvingSymlinksInPath().standardized.path
+    }
+
     private static func lockKey(defaults: UserDefaults?, lockFileURL: URL?) -> String {
         if let lockFileURL {
-            return "file:\(lockFileURL.standardizedFileURL.path)"
+            return "file:\(canonicalLockPath(for: lockFileURL))"
         }
         if let defaults {
             return "defaults:\(UInt(bitPattern: ObjectIdentifier(defaults)))"
@@ -307,7 +373,7 @@ enum NotificationServiceProcessor {
         lockFileURL: URL? = nil,
         _ body: (Int32) throws -> T
     ) rethrows -> SharedStateLockResult<T> {
-        try withSharedStateLockAllowingFailure(defaults: defaults, lockFileURL: lockFileURL) { lockFD in
+        try withSharedStateLockCore(defaults: defaults, lockFileURL: lockFileURL, maxWait: nil) { lockFD in
             guard let lockFD else {
                 return .lockFailed
             }
@@ -315,12 +381,40 @@ enum NotificationServiceProcessor {
         }
     }
 
-    /// Variant for panic-wipe cleanup (`clearAll`) that still runs under the
-    /// in-process `NSLock` with `nil` descriptor when a lock file cannot be
-    /// opened or locked, so `UserDefaults` and Keychain wipes never stall.
+    /// How long a caller that must not stall waits for another process to
+    /// release the lock file before it goes ahead without it.
+    static let boundedLockWait: TimeInterval = 0.25
+    private static let lockRetryMicroseconds: useconds_t = 5_000
+
+    /// Variant for work that must neither stall nor be skipped: panic-wipe
+    /// cleanup (`clearAll`) and privacy-tightening preference writes. It still
+    /// runs under the in-process `NSLock`, with a `nil` descriptor when the
+    /// lock file cannot be opened or locked, or when another process holds it
+    /// for longer than `maxWait`.
+    ///
+    /// A body that runs without the lock file must change its marker (the
+    /// panic generation or a preference) before it removes data. The
+    /// extension reads both again after its own writes and takes them back
+    /// when either changed, so a holder that was stalled inside its commit
+    /// cannot put removed data back.
     static func withSharedStateLockAllowingFailure<T>(
         defaults: UserDefaults? = nil,
         lockFileURL: URL? = nil,
+        maxWait: TimeInterval = boundedLockWait,
+        _ body: (Int32?) throws -> T
+    ) rethrows -> T {
+        try withSharedStateLockCore(
+            defaults: defaults,
+            lockFileURL: lockFileURL,
+            maxWait: maxWait,
+            body
+        )
+    }
+
+    private static func withSharedStateLockCore<T>(
+        defaults: UserDefaults?,
+        lockFileURL: URL?,
+        maxWait: TimeInterval?,
         _ body: (Int32?) throws -> T
     ) rethrows -> T {
         let lock = sharedLockRegistry.lock(
@@ -336,10 +430,7 @@ enum NotificationServiceProcessor {
         guard fd >= 0 else {
             return try body(nil)
         }
-        while flock(fd, LOCK_EX) != 0 {
-            if errno == EINTR {
-                continue
-            }
+        guard lockFile(fd, maxWait: maxWait) else {
             close(fd)
             return try body(nil)
         }
@@ -348,6 +439,34 @@ enum NotificationServiceProcessor {
             close(fd)
         }
         return try body(fd)
+    }
+
+    /// Takes the exclusive `flock`. With `maxWait == nil` it blocks until the
+    /// holder releases. Otherwise it polls without blocking and gives up once
+    /// `maxWait` has passed, so a stalled holder cannot hold the caller up.
+    private static func lockFile(_ fd: Int32, maxWait: TimeInterval?) -> Bool {
+        guard let maxWait else {
+            while flock(fd, LOCK_EX) != 0 {
+                if errno == EINTR {
+                    continue
+                }
+                return false
+            }
+            return true
+        }
+        let waitNanoseconds = UInt64(max(0, maxWait) * 1_000_000_000)
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ waitNanoseconds
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            let code = errno
+            if code == EINTR {
+                continue
+            }
+            guard code == EWOULDBLOCK, DispatchTime.now().uptimeNanoseconds < deadline else {
+                return false
+            }
+            usleep(lockRetryMicroseconds)
+        }
+        return true
     }
 
     private static func openSharedLockFile(at url: URL) -> Int32 {
@@ -526,6 +645,7 @@ enum NotificationServiceProcessor {
         currentRequestID: String,
         isCurrentSuppressed: Bool,
         in sharedDefaults: UserDefaults?,
+        expectedPanicGeneration: UInt64? = nil,
         lockFileURL: URL? = nil
     ) -> [String] {
         guard let sharedDefaults else { return [] }
@@ -533,8 +653,13 @@ enum NotificationServiceProcessor {
         let result = withSharedStateLock(
             defaults: sharedDefaults,
             lockFileURL: lockFileURL
-        ) { _ -> [String] in
+        ) { lockFD -> [String] in
             _ = sharedDefaults.synchronize()
+            // Do not re-write `suppressedRequestIDsKey` after a panic wipe fenced this run.
+            if let expectedPanicGeneration,
+               readPanicGenerationLocked(from: sharedDefaults, lockFileFD: lockFD) != expectedPanicGeneration {
+                return []
+            }
             let existing = sharedDefaults.stringArray(forKey: suppressedRequestIDsKey) ?? []
             let stale = existing.filter { !$0.isEmpty && $0 != trimmedID }
             if isCurrentSuppressed && !trimmedID.isEmpty {
@@ -587,9 +712,13 @@ enum NotificationServiceProcessor {
 
     private enum Phase1ReadOutcome {
         case fenced
+        /// The cross-process lock could not be taken. Nothing is known about
+        /// the panic generation, so no shared state may be written.
+        case lockUnavailable
         case ready(
             baselineGeneration: UInt64,
             metadata: SealedExtensionMetadata,
+            rawSealedMetadata: Data?,
             deliveredSet: Set<String>,
             seenSet: Set<String>
         )
@@ -597,6 +726,7 @@ enum NotificationServiceProcessor {
 
     private enum Phase3CommitOutcome {
         case fenced
+        case lockUnavailable
         case suppressed
         case committed(
             hidePreviews: Bool,
@@ -619,6 +749,16 @@ enum NotificationServiceProcessor {
         mutable.relevanceScore = 0
         updatedInfo["bitchat_silent_control"] = true
         mutable.userInfo = updatedInfo
+    }
+
+    /// When a notification cannot be authenticated inline (e.g. `gw_oversized`
+    /// exceeded APNs's 4 KB limit, missing `gw`, or extension timeout fallback),
+    /// downgrade to quiet passive delivery rather than ringing loud
+    /// Focus/DND-bypassing `.timeSensitive` alerts.
+    static func applyQuietUnverifiedDelivery(to mutable: UNMutableNotificationContent) {
+        mutable.sound = nil
+        mutable.interruptionLevel = .passive
+        mutable.relevanceScore = 0
     }
 
     private static func shouldSuppressDelivery(
@@ -648,12 +788,12 @@ enum NotificationServiceProcessor {
         now: Date = Date(),
         initialPanicGeneration: UInt64? = nil,
         lockFileURL: URL? = nil,
-        beforeCommit: (() -> Void)? = nil
+        beforeCommit: (() -> Void)? = nil,
+        beforeCommitWrite: (() -> Void)? = nil
     ) -> DecryptedPushDM? {
         let incomingUserInfo = mutable.userInfo as? [String: Any]
         let incomingEventID = incomingUserInfo?["event_id"] as? String
         let incomingGiftWrap = incomingUserInfo?["gw"] as? [String: Any]
-        let isOversizedGiftWrap = (incomingUserInfo?["gw_oversized"] as? Bool) == true
 
         // Unconditionally sanitize gateway-supplied userInfo, banner strings, and
         // thread grouping before decryption so missing `gw`, decrypt failure,
@@ -665,8 +805,12 @@ enum NotificationServiceProcessor {
         // cross-process lock before performing CPU decryption outside the lock.
         let baselineGeneration: UInt64
         let initialMetadata: SealedExtensionMetadata
+        let initialRawSealedMetadata: Data?
         let initialDeliveredSet: Set<String>
         let initialSeenSet: Set<String>
+        let cachedMetadataKey = recipientPrivateKey.flatMap {
+            $0.count == 32 ? metadataSealingKey(nostrPrivateKey: $0) : nil
+        }
         if let sharedDefaults {
             let phase1Result: SharedStateLockResult<Phase1ReadOutcome> = withSharedStateLock(
                 defaults: sharedDefaults,
@@ -678,14 +822,19 @@ enum NotificationServiceProcessor {
                     return .fenced
                 }
                 let baseline = initialPanicGeneration ?? currentGen
-                let metadata = recipientPrivateKey.map {
-                    loadMetadata(from: sharedDefaults, nostrPrivateKey: $0)
-                } ?? SealedExtensionMetadata()
+                let rawSealed = sharedDefaults.data(forKey: sealedMetadataKey)
+                let metadata: SealedExtensionMetadata
+                if let cachedMetadataKey {
+                    metadata = loadMetadata(from: sharedDefaults, preloadedRawSealed: rawSealed, metadataKey: cachedMetadataKey)
+                } else {
+                    metadata = SealedExtensionMetadata()
+                }
                 let delivered = Set(sharedDefaults.stringArray(forKey: deliveredEventIDsKey) ?? [])
                 let seen = Set(sharedDefaults.stringArray(forKey: seenEventIDsKey) ?? [])
                 return .ready(
                     baselineGeneration: baseline,
                     metadata: metadata,
+                    rawSealedMetadata: rawSealed,
                     deliveredSet: delivered,
                     seenSet: seen
                 )
@@ -695,44 +844,65 @@ enum NotificationServiceProcessor {
             case .acquired(let outcome):
                 phase1 = outcome
             case .lockFailed:
-                phase1 = .fenced
+                phase1 = .lockUnavailable
             }
             switch phase1 {
             case .fenced:
                 applySuppressedContent(to: mutable, baseInfo: sanitizedInfo)
                 return nil
-            case .ready(let baseline, let metadata, let deliveredSet, let seenSet):
+            case .lockUnavailable:
+                // A lock failure is not a wipe. The lock file is unreadable
+                // after a reboot until first unlock, for example. Write and
+                // attach nothing, keep the sanitized generic alert, and
+                // downgrade off `.timeSensitive` since sender/blocklist state
+                // cannot be verified.
+                applyQuietUnverifiedDelivery(to: mutable)
+                return nil
+            case .ready(let baseline, let metadata, let rawSealed, let deliveredSet, let seenSet):
                 baselineGeneration = baseline
                 initialMetadata = metadata
+                initialRawSealedMetadata = rawSealed
                 initialDeliveredSet = deliveredSet
                 initialSeenSet = seenSet
             }
         } else {
             baselineGeneration = initialPanicGeneration ?? 0
             initialMetadata = SealedExtensionMetadata()
+            initialRawSealedMetadata = nil
             initialDeliveredSet = []
             initialSeenSet = []
         }
 
         // Decrypt and verify NIP-17 / BitChat envelope without holding
         // the cross-process lock.
+        guard let recipientPrivateKey else {
+            // No active shared push key (after panic wipe, Stealth Mode activation, or
+            // disabling Push Wakeups): fail closed to quiet suppressed delivery rather
+            // than ringing a loud `.timeSensitive` alert on a wiped/Stealth lock screen.
+            applySuppressedContent(to: mutable, baseInfo: sanitizedInfo)
+            return nil
+        }
         guard let gw = incomingGiftWrap,
               let ephemeralPubHex = gw["p"] as? String,
               let ciphertext = gw["c"] as? String,
-              let recipientPrivateKey,
               let decrypted = decryptGiftWrap(
                   ephemeralPubkeyHex: ephemeralPubHex,
                   ciphertext: ciphertext,
                   recipientPrivateKey: recipientPrivateKey,
                   now: now
               ) else {
-            if incomingGiftWrap == nil && isOversizedGiftWrap {
-                // When a gift wrap genuinely exceeded APNs's 4 KB limit, sender block/mute
-                // status cannot be verified inline: downgrade to quiet passive delivery
-                // rather than ringing loud time-sensitive alerts.
-                mutable.sound = nil
-                mutable.interruptionLevel = .passive
-                mutable.relevanceScore = 0
+            if incomingGiftWrap != nil {
+                // An inline `gw` payload was delivered but failed cryptographic
+                // decryption/authentication (forged, malformed, wrong recipient,
+                // or garbage ciphertext). Suppress it completely so blocked,
+                // muted, or unknown senders cannot spam loud `.timeSensitive`
+                // alerts by publishing undecryptable kind-1059 events.
+                applySuppressedContent(to: mutable, baseInfo: sanitizedInfo)
+            } else {
+                // Oversized (`gw_oversized`) or non-`gw` wakeup without inline
+                // cryptographic sender verification: keep generic alert text
+                // while downgrading off `.timeSensitive` and removing sound.
+                applyQuietUnverifiedDelivery(to: mutable)
             }
             return nil
         }
@@ -772,7 +942,24 @@ enum NotificationServiceProcessor {
                 // Fail closed: default to hiding previews / non-persistent history whenever unsynced.
                 let liveHidePreviews = (sharedDefaults.object(forKey: hidePreviewsKey) as? Bool) ?? true
                 let livePersistHistory = (sharedDefaults.object(forKey: persistHistoryKey) as? Bool) ?? false
-                let liveMetadata = loadMetadata(from: sharedDefaults, nostrPrivateKey: recipientPrivateKey)
+                // Reuse the Phase-1 decoded metadata when the sealed ciphertext blob
+                // is byte-for-byte unchanged under the commit lock (same ChaChaPoly
+                // nonce + ciphertext + Poly1305 tag); re-open if updated or unsealed.
+                let commitRawSealed = sharedDefaults.data(forKey: sealedMetadataKey)
+                let liveMetadata: SealedExtensionMetadata
+                if let commitRawSealed,
+                   let initialRawSealedMetadata,
+                   commitRawSealed == initialRawSealedMetadata {
+                    liveMetadata = initialMetadata
+                } else if let cachedMetadataKey {
+                    liveMetadata = loadMetadata(
+                        from: sharedDefaults,
+                        preloadedRawSealed: commitRawSealed,
+                        metadataKey: cachedMetadataKey
+                    )
+                } else {
+                    liveMetadata = loadMetadata(from: sharedDefaults, nostrPrivateKey: recipientPrivateKey)
+                }
                 var delivered = sharedDefaults.stringArray(forKey: deliveredEventIDsKey) ?? []
                 let liveSeen = sharedDefaults.stringArray(forKey: seenEventIDsKey) ?? []
 
@@ -786,9 +973,12 @@ enum NotificationServiceProcessor {
                     return .suppressed
                 }
 
+                let isEphemeralSender = liveMetadata.ephemeralPubkeys.contains {
+                    $0.lowercased() == senderHex
+                }
+                beforeCommitWrite?()
                 let mappedPeerID = liveMetadata.peerIDs[senderHex].flatMap { $0.isEmpty ? nil : $0 }
                 let resolvedRumorID = decrypted.rumorID.flatMap { $0.isEmpty ? nil : $0 }
-                    ?? incomingEventID.flatMap { $0.isEmpty ? nil : $0 }
                 let handoffID = UUID().uuidString
                 let handoff = PendingAuthenticatedHandoff(
                     id: handoffID,
@@ -797,7 +987,7 @@ enum NotificationServiceProcessor {
                     peerID: mappedPeerID,
                     rumorID: resolvedRumorID,
                     rumorTimestamp: decrypted.createdAt,
-                    decryptedContent: livePersistHistory ? decrypted.fullContent : nil,
+                    decryptedContent: (livePersistHistory && !isEphemeralSender) ? decrypted.fullContent : nil,
                     storedAt: Int(now.timeIntervalSince1970),
                     embeddedMessageID: decrypted.embeddedMessageID,
                     isBitChatEmbedded: decrypted.isBitChatEmbedded ? true : nil,
@@ -819,10 +1009,32 @@ enum NotificationServiceProcessor {
                 sharedDefaults.set(delivered, forKey: deliveredEventIDsKey)
                 _ = sharedDefaults.synchronize()
 
+                // Read the markers once more after writing. A wipe or a
+                // privacy-tightening write goes ahead without the lock file when
+                // this process holds it for too long (see
+                // `withSharedStateLockAllowingFailure`). Each of them changes its
+                // marker first and removes data second, so a change seen here
+                // means the writes above may have landed after that removal.
+                let verifiedGen = readPanicGenerationLocked(from: sharedDefaults, lockFileFD: lockFD)
+                guard verifiedGen == baselineGeneration else {
+                    sharedDefaults.removeObject(forKey: pendingHandoffsKey)
+                    sharedDefaults.removeObject(forKey: deliveredEventIDsKey)
+                    _ = sharedDefaults.synchronize()
+                    return .fenced
+                }
+                var committedHandoffID = storedHandoff ? handoffID : nil
+                let persistAfterWrite = (sharedDefaults.object(forKey: persistHistoryKey) as? Bool) ?? false
+                if livePersistHistory && !persistAfterWrite {
+                    sharedDefaults.removeObject(forKey: pendingHandoffsKey)
+                    _ = sharedDefaults.synchronize()
+                    committedHandoffID = nil
+                }
+                let hideAfterWrite = (sharedDefaults.object(forKey: hidePreviewsKey) as? Bool) ?? true
+
                 return .committed(
-                    hidePreviews: liveHidePreviews,
+                    hidePreviews: liveHidePreviews || isEphemeralSender || hideAfterWrite,
                     metadata: liveMetadata,
-                    handoffID: storedHandoff ? handoffID : nil
+                    handoffID: committedHandoffID
                 )
             }
 
@@ -831,12 +1043,17 @@ enum NotificationServiceProcessor {
             case .acquired(let outcome):
                 phase3 = outcome
             case .lockFailed:
-                phase3 = .fenced
+                phase3 = .lockUnavailable
             }
 
             switch phase3 {
             case .fenced:
                 applySuppressedContent(to: mutable, baseInfo: sanitizedInfo)
+                return nil
+            case .lockUnavailable:
+                // Nothing was committed, so nothing decrypted may be shown or
+                // handed off. Keep the sanitized generic alert quietly.
+                applyQuietUnverifiedDelivery(to: mutable)
                 return nil
             case .suppressed:
                 applySuppressedContent(to: mutable, baseInfo: sanitizedInfo)
@@ -1128,20 +1345,7 @@ enum NotificationServiceProcessor {
     /// Lowercase hex without `String(format:)` per byte. Gift-wrap decrypt
     /// and event-id checks do this for every push.
     static func lowercaseHex(_ bytes: some Sequence<UInt8>) -> String {
-        let source = Array(bytes)
-        if source.isEmpty { return "" }
-        return String(unsafeUninitializedCapacity: source.count &* 2) { buffer in
-            guard let dst = buffer.baseAddress else { return 0 }
-            var out = 0
-            for byte in source {
-                let hi = byte &>> 4
-                let lo = byte & 0x0F
-                dst[out] = hi < 10 ? hi &+ 48 : hi &+ 87
-                dst[out &+ 1] = lo < 10 ? lo &+ 48 : lo &+ 87
-                out &+= 2
-            }
-            return out
-        }
+        NostrEventCrypto.lowercaseHex(bytes)
     }
 
     // MARK: - NIP-17 / NIP-44 v2 Decryption
@@ -1161,7 +1365,7 @@ enum NotificationServiceProcessor {
         let outerIsLegacy = ciphertext.hasPrefix("v2:")
 
         // Layer 1: Gift Wrap (kind 1059) -> Seal (kind 13)
-        guard let sealJSON = decryptLayer(
+        guard let sealJSON = NostrEventCrypto.decryptNIP17Layer(
             ciphertext: ciphertext,
             recipientPrivateKey: recipientPrivateKey,
             senderPubkeyData: ephemeralPubData
@@ -1174,13 +1378,17 @@ enum NotificationServiceProcessor {
               sealTags.isEmpty,
               let sealPubHex = sealDict["pubkey"] as? String,
               let sealCreatedAt = sealDict["created_at"] as? Int,
+              sealCreatedAt >= 0,
               let sealContent = sealDict["content"] as? String,
               sealContent.utf8.count <= maxCiphertextBytes,
               let sealID = sealDict["id"] as? String,
               let sealSigHex = sealDict["sig"] as? String,
+              NostrEventCrypto.isLowercaseHex(sealID, expectedUTF8Count: 64),
+              NostrEventCrypto.isLowercaseHex(sealPubHex, expectedUTF8Count: 64),
+              NostrEventCrypto.isLowercaseHex(sealSigHex, expectedUTF8Count: 128),
               let sealPubData = hexData(sealPubHex), sealPubData.count == 32,
               let sealSigData = hexData(sealSigHex), sealSigData.count == 64,
-              verifyNostrEventSignature(
+              NostrEventCrypto.verifyEventSignature(
                   idHex: sealID,
                   pubkeyHex: sealPubHex,
                   pubkeyData: sealPubData,
@@ -1195,7 +1403,7 @@ enum NotificationServiceProcessor {
         }
 
         // Layer 2: Seal (kind 13) -> Rumor (kind 14)
-        guard let rumorJSON = decryptLayer(
+        guard let rumorJSON = NostrEventCrypto.decryptNIP17Layer(
             ciphertext: sealContent,
             recipientPrivateKey: recipientPrivateKey,
             senderPubkeyData: sealPubData
@@ -1206,14 +1414,20 @@ enum NotificationServiceProcessor {
               (rumorDict["kind"] as? Int) == 14,
               (rumorDict["sig"] == nil || rumorDict["sig"] is NSNull),
               let rumorPubHex = rumorDict["pubkey"] as? String,
-              rumorPubHex.lowercased() == sealPubHex.lowercased(),
+              rumorPubHex == sealPubHex,
+              let rumorTags = rumorDict["tags"] as? [[String]],
+              NostrEventCrypto.isWithinInboundTagLimits(
+                  rumorTags,
+                  maxTags: maxEventTags,
+                  maxTagValues: maxEventTagValues,
+                  maxTagValueBytes: maxEventTagValueBytes
+              ),
               let rawContent = rumorDict["content"] as? String,
               let createdAt = rumorDict["created_at"] as? Int else {
             return nil
         }
 
-        let rumorTags = rumorDict["tags"] as? [[String]] ?? []
-        let senderHex = rumorPubHex.lowercased()
+        let senderHex = rumorPubHex
         guard validRumorTags(
             rumorTags,
             isLegacy: outerIsLegacy,
@@ -1223,28 +1437,29 @@ enum NotificationServiceProcessor {
             return nil
         }
 
-        let age = Int(now.timeIntervalSince1970) - createdAt
-        guard age >= -maxRumorClockSkewSeconds else {
+        guard createdAt >= 0 else {
+            return nil
+        }
+        let age = now.timeIntervalSince1970 - TimeInterval(createdAt)
+        guard age >= -TimeInterval(maxRumorClockSkewSeconds) else {
             return nil
         }
 
-        let claimedRumorID: String? = {
-            guard let raw = rumorDict["id"] as? String,
-                  let data = hexData(raw),
-                  data.count == 32 else {
-                return nil
-            }
-            return raw.lowercased()
-        }()
-        let rumorID = computeNostrEventID(
-            pubkeyHex: senderHex,
+        let rumorID = NostrEventCrypto.computeEventID(
+            pubkey: senderHex,
             createdAt: createdAt,
             kind: 14,
             tags: rumorTags,
             content: rawContent
-        )?.idHex ?? claimedRumorID
+        ).idHex
+        if let rawID = rumorDict["id"], !(rawID is NSNull) {
+            guard let claimedID = rawID as? String,
+                  claimedID.isEmpty || claimedID == rumorID else {
+                return nil
+            }
+        }
 
-        if age > maxRumorLookbackSeconds + maxRumorClockSkewSeconds {
+        if age > TimeInterval(maxRumorLookbackSeconds + maxRumorClockSkewSeconds) {
             return DecryptedPushDM(
                 recipientPubkeyHex: ownPubHex,
                 senderPubkeyHex: senderHex,
@@ -1326,54 +1541,9 @@ enum NotificationServiceProcessor {
             rumorID: rumorID,
             embeddedMessageID: nil,
             createdAt: createdAt,
-            fullContent: trimmed,
+            fullContent: rawContent,
             previewText: preview,
             isSilentControl: false
-        )
-    }
-
-    private static func computeNostrEventID(
-        pubkeyHex: String,
-        createdAt: Int,
-        kind: Int,
-        tags: [[String]],
-        content: String
-    ) -> (idHex: String, digest: Data)? {
-        let serialized: [Any] = [0, pubkeyHex, createdAt, kind, tags, content]
-        guard let jsonData = try? JSONSerialization.data(
-            withJSONObject: serialized,
-            options: [.withoutEscapingSlashes]
-        ) else {
-            return nil
-        }
-        let digest = Data(CryptoKit.SHA256.hash(data: jsonData))
-        return (Self.lowercaseHex(digest), digest)
-    }
-
-    private static func verifyNostrEventSignature(
-        idHex: String,
-        pubkeyHex: String,
-        pubkeyData: Data,
-        createdAt: Int,
-        kind: Int,
-        tags: [[String]],
-        content: String,
-        signatureData: Data
-    ) -> Bool {
-        guard let computed = computeNostrEventID(
-            pubkeyHex: pubkeyHex,
-            createdAt: createdAt,
-            kind: kind,
-            tags: tags,
-            content: content
-        ),
-              computed.idHex == idHex.lowercased() else {
-            return false
-        }
-        return BitSecp256k1.verifySchnorr(
-            signature: signatureData,
-            message: [UInt8](computed.digest),
-            xonlyPublicKey: pubkeyData
         )
     }
 
@@ -1388,7 +1558,7 @@ enum NotificationServiceProcessor {
             return tags.count == 1
                 && tags[0].count == 2
                 && tags[0][0] == "p"
-                && tags[0][1].lowercased() == recipientPubkeyHex
+                && tags[0][1] == recipientPubkeyHex
         }
         let pTags = tags.filter { $0.first == "p" }
         guard !pTags.isEmpty else { return false }
@@ -1419,14 +1589,121 @@ enum NotificationServiceProcessor {
         )
     }
 
+    private static let binaryMetadataMagic: [UInt8] = [0x42, 0x43, 0x4D, 0x31] // "BCM1"
+
+    private static func encodeBinaryMetadata(_ metadata: SealedExtensionMetadata) -> Data {
+        var out = Data()
+        let estimated = 32
+            + metadata.peerNames.count * 84
+            + metadata.peerIDs.count * 136
+            + (metadata.blockedPubkeys.count + metadata.mutedPubkeys.count + metadata.ephemeralPubkeys.count) * 68
+        out.reserveCapacity(estimated)
+        out.append(contentsOf: binaryMetadataMagic)
+
+        func appendUInt32(_ value: UInt32) {
+            var big = value.bigEndian
+            withUnsafeBytes(of: &big) { out.append(contentsOf: $0) }
+        }
+        func appendString(_ string: String) {
+            let utf8 = string.utf8
+            appendUInt32(UInt32(utf8.count))
+            out.append(contentsOf: utf8)
+        }
+        func appendMap(_ map: [String: String]) {
+            appendUInt32(UInt32(map.count))
+            for (k, v) in map {
+                appendString(k)
+                appendString(v)
+            }
+        }
+        func appendList(_ list: [String]) {
+            appendUInt32(UInt32(list.count))
+            for item in list {
+                appendString(item)
+            }
+        }
+
+        appendMap(metadata.peerNames)
+        appendMap(metadata.peerIDs)
+        appendList(metadata.blockedPubkeys)
+        appendList(metadata.mutedPubkeys)
+        appendList(metadata.ephemeralPubkeys)
+        return out
+    }
+
+    private static func decodeBinaryMetadata(_ data: Data) -> SealedExtensionMetadata? {
+        guard data.count >= 24 else { return nil }
+        return data.withUnsafeBytes { raw -> SealedExtensionMetadata? in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            guard bytes[0] == binaryMetadataMagic[0],
+                  bytes[1] == binaryMetadataMagic[1],
+                  bytes[2] == binaryMetadataMagic[2],
+                  bytes[3] == binaryMetadataMagic[3] else {
+                return nil
+            }
+            var offset = 4
+            let total = bytes.count
+
+            func readUInt32() -> Int? {
+                guard offset + 4 <= total else { return nil }
+                let value = (UInt32(bytes[offset]) << 24)
+                    | (UInt32(bytes[offset + 1]) << 16)
+                    | (UInt32(bytes[offset + 2]) << 8)
+                    | UInt32(bytes[offset + 3])
+                offset += 4
+                return Int(value)
+            }
+            func readString() -> String? {
+                guard let len = readUInt32(), len >= 0, offset + len <= total else { return nil }
+                let slice = UnsafeBufferPointer(rebasing: bytes[offset..<(offset + len)])
+                offset += len
+                return String(bytes: slice, encoding: .utf8)
+            }
+            func readMap() -> [String: String]? {
+                guard let count = readUInt32(), count <= 100_000 else { return nil }
+                var map: [String: String] = [:]
+                map.reserveCapacity(count)
+                for _ in 0..<count {
+                    guard let k = readString(), let v = readString() else { return nil }
+                    map[k] = v
+                }
+                return map
+            }
+            func readList() -> [String]? {
+                guard let count = readUInt32(), count <= 100_000 else { return nil }
+                var list: [String] = []
+                list.reserveCapacity(count)
+                for _ in 0..<count {
+                    guard let s = readString() else { return nil }
+                    list.append(s)
+                }
+                return list
+            }
+
+            guard let peerNames = readMap(),
+                  let peerIDs = readMap(),
+                  let blockedPubkeys = readList(),
+                  let mutedPubkeys = readList(),
+                  let ephemeralPubkeys = readList(),
+                  offset == total else {
+                return nil
+            }
+            return SealedExtensionMetadata(
+                peerNames: peerNames,
+                peerIDs: peerIDs,
+                blockedPubkeys: blockedPubkeys,
+                mutedPubkeys: mutedPubkeys,
+                ephemeralPubkeys: ephemeralPubkeys
+            )
+        }
+    }
+
     static func sealMetadata(
         _ metadata: SealedExtensionMetadata,
         nostrPrivateKey: Data
     ) -> Data? {
-        guard nostrPrivateKey.count == 32,
-              var encoded = try? JSONEncoder().encode(metadata) else {
-            return nil
-        }
+        guard nostrPrivateKey.count == 32 else { return nil }
+        var encoded = encodeBinaryMetadata(metadata)
         defer { zeroize(&encoded) }
         guard let sealed = try? ChaChaPoly.seal(
             encoded,
@@ -1441,15 +1718,25 @@ enum NotificationServiceProcessor {
         _ combined: Data,
         nostrPrivateKey: Data
     ) -> SealedExtensionMetadata? {
-        guard nostrPrivateKey.count == 32,
-              let box = try? ChaChaPoly.SealedBox(combined: combined),
+        guard nostrPrivateKey.count == 32 else { return nil }
+        return openMetadata(combined, metadataKey: metadataSealingKey(nostrPrivateKey: nostrPrivateKey))
+    }
+
+    private static func openMetadata(
+        _ combined: Data,
+        metadataKey: SymmetricKey
+    ) -> SealedExtensionMetadata? {
+        guard let box = try? ChaChaPoly.SealedBox(combined: combined),
               var plaintext = try? ChaChaPoly.open(
                   box,
-                  using: metadataSealingKey(nostrPrivateKey: nostrPrivateKey)
+                  using: metadataKey
               ) else {
             return nil
         }
         defer { zeroize(&plaintext) }
+        if let decoded = decodeBinaryMetadata(plaintext) {
+            return decoded
+        }
         return try? JSONDecoder().decode(SealedExtensionMetadata.self, from: plaintext)
     }
 
@@ -1457,9 +1744,22 @@ enum NotificationServiceProcessor {
         from sharedDefaults: UserDefaults?,
         nostrPrivateKey: Data
     ) -> SealedExtensionMetadata {
-        guard let sharedDefaults else { return SealedExtensionMetadata() }
-        if let raw = sharedDefaults.data(forKey: sealedMetadataKey) {
-            return openMetadata(raw, nostrPrivateKey: nostrPrivateKey) ?? SealedExtensionMetadata()
+        guard let sharedDefaults, nostrPrivateKey.count == 32 else { return SealedExtensionMetadata() }
+        let raw = sharedDefaults.data(forKey: sealedMetadataKey)
+        return loadMetadata(
+            from: sharedDefaults,
+            preloadedRawSealed: raw,
+            metadataKey: metadataSealingKey(nostrPrivateKey: nostrPrivateKey)
+        )
+    }
+
+    private static func loadMetadata(
+        from sharedDefaults: UserDefaults,
+        preloadedRawSealed: Data?,
+        metadataKey: SymmetricKey
+    ) -> SealedExtensionMetadata {
+        if let raw = preloadedRawSealed {
+            return openMetadata(raw, metadataKey: metadataKey) ?? SealedExtensionMetadata()
         }
         // Backwards-compatible fallback for pre-migration installs before the first
         // main-app sync seals and removes the legacy plaintext keys.
@@ -1561,7 +1861,7 @@ enum NotificationServiceProcessor {
         let payload = packet[(packet.startIndex + payloadOffset)..<(packet.startIndex + payloadOffset + payloadLength)]
 
         if msgType == 0x25 {
-            if !isCompressed, isSilentGroupTelemetryEnvelope(payload) {
+            if !isCompressed, EmbeddedBitChatCodec.isSilentGroupTelemetryEnvelope(payload) {
                 return (nil, nil, nil, true, true)
             }
             return (nil, localized("push.preview.new_group_message", fallback: "New group message"), nil, true, false)
@@ -1583,7 +1883,7 @@ enum NotificationServiceProcessor {
         switch noiseType {
         case 0x01:
             let tlvBytes = Data(decodedPayload.dropFirst())
-            let decoded = decodePrivateMessage(tlvBytes)
+            let decoded = EmbeddedBitChatCodec.decodePrivateMessageTLV(tlvBytes, maxPlaintextBytes: maxPlaintextBytes)
             if let text = decoded.content {
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty
@@ -1604,191 +1904,22 @@ enum NotificationServiceProcessor {
         }
     }
 
-    private static func isFavoriteControlContent(_ trimmed: String) -> Bool {
-        trimmed == "[FAVORITED]"
-            || trimmed.hasPrefix("[FAVORITED]:")
-            || trimmed == "[UNFAVORITED]"
-            || trimmed.hasPrefix("[UNFAVORITED]:")
+    /// Shared with the DM receiver: a marker followed by prose is chat text,
+    /// not a favorite update. Only a colon can introduce a control payload.
+    static func isFavoriteControlContent(_ trimmed: String) -> Bool {
+        EmbeddedBitChatCodec.isFavoriteControlContent(trimmed)
     }
 
     static func decompressEmbeddedPayload(_ payload: Data.SubSequence, version: UInt8) -> Data? {
-        let lengthFieldBytes: Int
-        switch version {
-        case 1: lengthFieldBytes = 2
-        case 2: lengthFieldBytes = 4
-        default: return nil
-        }
-        guard payload.count > lengthFieldBytes else { return nil }
-        let start = payload.startIndex
-        let originalSize: Int
-        if version == 2 {
-            originalSize = (Int(payload[start]) << 24)
-                | (Int(payload[payload.index(start, offsetBy: 1)]) << 16)
-                | (Int(payload[payload.index(start, offsetBy: 2)]) << 8)
-                | Int(payload[payload.index(start, offsetBy: 3)])
-        } else {
-            originalSize = (Int(payload[start]) << 8) | Int(payload[payload.index(after: start)])
-        }
-        let maxDecompressedBytes = maxPlaintextBytes + 512
-        let compressedData = Data(payload[payload.index(start, offsetBy: lengthFieldBytes)...])
-        let (maxAllowed, ratioOverflow) = compressedData.count.multipliedReportingOverflow(by: 32)
-        guard originalSize > 0,
-              originalSize <= maxDecompressedBytes,
-              !compressedData.isEmpty,
-              ratioOverflow || originalSize <= maxAllowed else {
-            return nil
-        }
-        // Allocate one extra sentinel byte so streams expanding past `originalSize`
-        // return `originalSize + 1` instead of silently truncating.
-        var output = Data(count: originalSize + 1)
-        let decodedSize = output.withUnsafeMutableBytes { dstRaw -> Int in
-            guard let dstPtr = dstRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-            return compressedData.withUnsafeBytes { srcRaw -> Int in
-                guard let srcPtr = srcRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                return compression_decode_buffer(
-                    dstPtr, originalSize + 1,
-                    srcPtr, compressedData.count,
-                    nil, COMPRESSION_ZLIB
-                )
-            }
-        }
-        guard decodedSize == originalSize else { return nil }
-        output.count = originalSize
-        return output
-    }
-
-    private static func decodePrivateMessage(_ data: Data) -> (messageID: String?, content: String?) {
-        var idx = data.startIndex
-        var messageID: String?
-        var content: String?
-        while idx < data.endIndex {
-            guard data.distance(from: idx, to: data.endIndex) >= 2 else { break }
-            let type = data[idx]
-            let len: Int
-            let valStart: Data.Index
-            switch type {
-            case 0x00, 0x01:
-                len = Int(data[data.index(after: idx)])
-                valStart = data.index(idx, offsetBy: 2)
-            case 0x02:
-                guard data.distance(from: idx, to: data.endIndex) >= 3 else { return (nil, nil) }
-                let hi = Int(data[data.index(after: idx)])
-                let lo = Int(data[data.index(idx, offsetBy: 2)])
-                len = (hi << 8) | lo
-                guard len <= maxPlaintextBytes else { return (nil, nil) }
-                valStart = data.index(idx, offsetBy: 3)
-            default:
-                return (nil, nil)
-            }
-            guard data.distance(from: valStart, to: data.endIndex) >= len else { return (nil, nil) }
-            let valEnd = data.index(valStart, offsetBy: len)
-            if type == 0x00 {
-                guard messageID == nil,
-                      let decoded = String(data: data[valStart..<valEnd], encoding: .utf8) else { return (nil, nil) }
-                messageID = decoded
-            } else if type == 0x01 || type == 0x02 {
-                guard content == nil,
-                      let decoded = String(data: data[valStart..<valEnd], encoding: .utf8) else { return (nil, nil) }
-                content = decoded
-            }
-            idx = valEnd
-        }
-        return (messageID, content)
-    }
-
-    private static func isSilentGroupTelemetryEnvelope(_ data: Data) -> Bool {
-        var idx = data.startIndex
-        while idx < data.endIndex {
-            guard data.distance(from: idx, to: data.endIndex) >= 3 else { return false }
-            let type = data[idx]
-            let len = (Int(data[data.index(idx, offsetBy: 1)]) << 8) | Int(data[data.index(idx, offsetBy: 2)])
-            let valStart = data.index(idx, offsetBy: 3)
-            guard data.distance(from: valStart, to: data.endIndex) >= len else { return false }
-            let valEnd = data.index(valStart, offsetBy: len)
-            if type == 0x05, len == 1, data[valStart] == 0x01 {
-                return true
-            }
-            idx = valEnd
-        }
-        return false
-    }
-
-    private static func decryptLayer(
-        ciphertext: String,
-        recipientPrivateKey: Data,
-        senderPubkeyData: Data
-    ) -> String? {
-        if ciphertext.hasPrefix("v2:") {
-            return decryptBitChatLegacyV2(
-                ciphertext: ciphertext,
-                recipientPrivateKey: recipientPrivateKey,
-                senderPubkeyData: senderPubkeyData
-            )
-        }
-        guard var convKey = try? NIP44v2.conversationKey(
-            privateKey: recipientPrivateKey,
-            peerXOnlyPublicKey: senderPubkeyData
-        ) else {
-            return nil
-        }
-        defer { zeroize(&convKey) }
-        return try? NIP44v2.decrypt(payload: ciphertext, conversationKey: convKey)
-    }
-
-    private static func decryptBitChatLegacyV2(
-        ciphertext: String,
-        recipientPrivateKey: Data,
-        senderPubkeyData: Data
-    ) -> String? {
-        let encoded = String(ciphertext.dropFirst(3))
-        var b64 = encoded.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-        let rem = b64.count % 4
-        if rem != 0 { b64 += String(repeating: "=", count: 4 - rem) }
-        guard let data = Data(base64Encoded: b64), data.count > (24 + 16) else { return nil }
-
-        let nonce24 = Data(data.prefix(24))
-        let rest = data.dropFirst(24)
-        let tag = Data(rest.suffix(16))
-        let ct = Data(rest.dropLast(16))
-
-        func attempt(prefixByte: UInt8) -> Data? {
-            let compressed = Data([prefixByte]) + senderPubkeyData
-            guard var shared = try? BitSecp256k1.ecdhCompressed(
-                privateKey: recipientPrivateKey,
-                compressedPublicKey: compressed
-            ) else {
-                return nil
-            }
-            defer { zeroize(&shared) }
-            let derived = HKDF<CryptoKit.SHA256>.deriveKey(
-                inputKeyMaterial: SymmetricKey(data: shared),
-                salt: Data(),
-                info: Data("nip44-v2".utf8),
-                outputByteCount: 32
-            )
-            var keyData = derived.withUnsafeBytes { Data($0) }
-            defer { zeroize(&keyData) }
-            return try? XChaCha20Poly1305Compat.open(
-                ciphertext: ct,
-                tag: tag,
-                key: keyData,
-                nonce24: nonce24
-            )
-        }
-
-        guard let plaintext = attempt(prefixByte: 0x02) ?? attempt(prefixByte: 0x03) else {
-            return nil
-        }
-        return String(data: plaintext, encoding: .utf8)
+        EmbeddedBitChatCodec.decompressEmbeddedPayload(
+            payload,
+            version: version,
+            maxDecompressedBytes: maxPlaintextBytes + 512
+        )
     }
 
     private static func zeroize(_ data: inout Data) {
-        let count = data.count
-        guard count > 0 else { return }
-        data.withUnsafeMutableBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            _ = memset_s(base, count, 0, count)
-        }
+        NostrEventCrypto.zeroize(&data)
     }
 
     static func shortNpub(forHex hex: String) -> String {
@@ -1800,31 +1931,7 @@ enum NotificationServiceProcessor {
         return String(hex.prefix(12))
     }
 
-    /// One ASCII hex digit. `nil` for anything that is not `0-9`, `a-f`, or `A-F`.
-    static func hexNibble(_ byte: UInt8) -> UInt8? {
-        switch byte {
-        case 48...57: return byte &- 48
-        case 97...102: return byte &- 87
-        case 65...70: return byte &- 55
-        default: return nil
-        }
-    }
-
     static func hexData(_ hex: String) -> Data? {
-        let utf8 = hex.utf8
-        guard utf8.count & 1 == 0 else { return nil }
-        var out = Data()
-        out.reserveCapacity(utf8.count / 2)
-        var pending: UInt8?
-        for byte in utf8 {
-            guard let nibble = hexNibble(byte) else { return nil }
-            if let high = pending {
-                out.append(high &<< 4 | nibble)
-                pending = nil
-            } else {
-                pending = nibble
-            }
-        }
-        return out
+        NostrEventCrypto.hexData(hex)
     }
 }

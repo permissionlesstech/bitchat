@@ -99,13 +99,42 @@ private final class BoundedRelayFrameQueue: @unchecked Sendable {
         }
     }
 
+    func nextBatch(maxCount: Int = 64) async -> [InboundFrame] {
+        let cap = max(1, maxCount)
+        if let immediate = popBatchLocked(maxCount: cap) {
+            return immediate
+        }
+        guard let first = await next() else { return [] }
+        var batch: [InboundFrame] = [first]
+        if cap > 1, let extra = popBatchLocked(maxCount: cap - 1) {
+            batch.append(contentsOf: extra)
+        }
+        return batch
+    }
+
+    private func popBatchLocked(maxCount: Int) -> [InboundFrame]? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard head < entries.count else { return nil }
+        let available = min(maxCount, entries.count - head)
+        var batch: [InboundFrame] = []
+        batch.reserveCapacity(available)
+        for _ in 0..<available {
+            if let frame = popNextEntryNoCompactLocked() {
+                batch.append(frame)
+            }
+        }
+        compactIfNeededLocked()
+        return batch.isEmpty ? nil : batch
+    }
+
     private func popBufferedLocked() -> InboundFrame? {
         lock.lock()
         defer { lock.unlock() }
         return popNextEntryLocked()
     }
 
-    private func popNextEntryLocked() -> InboundFrame? {
+    private func popNextEntryNoCompactLocked() -> InboundFrame? {
         guard head < entries.count else { return nil }
         let item = entries[head]
         entries[head] = nil
@@ -113,8 +142,15 @@ private final class BoundedRelayFrameQueue: @unchecked Sendable {
         if let item {
             bufferedBytes -= item.bytes
         }
-        compactIfNeededLocked()
         return item?.frame
+    }
+
+    private func popNextEntryLocked() -> InboundFrame? {
+        let frame = popNextEntryNoCompactLocked()
+        if frame != nil {
+            compactIfNeededLocked()
+        }
+        return frame
     }
 
     private func compactIfNeededLocked() {
@@ -222,6 +258,7 @@ final class InboundFrameRouter: @unchecked Sendable {
     enum PrecheckOutcome {
         case proceed(resetEpoch: UInt64, subscriptionGeneration: UInt64)
         case duplicate(totalDrops: Int, subscriptionDrops: Int)
+        case rejectedScopeMismatch
     }
 
     enum RecordOutcome {
@@ -245,13 +282,18 @@ final class InboundFrameRouter: @unchecked Sendable {
     private let recentInboundEventKeyLimit = TransportConfig.nostrInboundEventDedupCap
     private let recentInboundEventKeyTrimTarget = TransportConfig.nostrInboundEventDedupTrimTarget
     private var messagesReceivedByRelay: [String: Int] = [:]
-    private var recentInboundEventKeys = Set<InboundEventKey>()
-    private var recentInboundEventKeyOrder: [InboundEventKey] = []
+    private var recentInboundEventKeys: [InboundEventKey: UInt64] = [:]
+    private var recentInboundEventKeyOrder: [(key: InboundEventKey, sequence: UInt64)] = []
+    private var nextInboundEventSequence: UInt64 = 0
     private var recentInboundEventKeyHead = 0
     private var recentInboundEventKeysBySubscription: [String: Set<InboundEventKey>] = [:]
     private var subscriptionGenerations: [String: UInt64] = [:]
     private var subscriptionGenerationOrder: [String] = []
     private var subscriptionGenerationHead = 0
+    /// Off-main mirror of active subscriptions' isolation context and target
+    /// relay URLs so cross-pool or unsubscribed `EVENT` frames are rejected
+    /// BEFORE Schnorr verification and BEFORE entering `recentInboundEventKeys`.
+    private var activeSubscriptionScopes: [String: (contextKey: String, relayURLs: Set<String>)] = [:]
     /// Monotonic epoch bumped on every full reset (e.g. panic wipe) so
     /// in-flight verifications for active subscriptions that were never
     /// unsubscribed (and therefore absent from `subscriptionGenerations`)
@@ -284,6 +326,32 @@ final class InboundFrameRouter: @unchecked Sendable {
         )
         let stream = AsyncStream<InboundFrame> {
             await queue.next()
+        }
+        queues[relayUrl] = queue
+        tasks[relayUrl] = makeConsumer(stream)
+        return true
+    }
+
+    /// Batched variant of `startPipeline` that yields up to `maxBatchSize`
+    /// already-buffered socket frames per consumer iteration, amortizing
+    /// downstream `@MainActor` delivery hops during relay backfill bursts.
+    func startBatchedPipeline(
+        for relayUrl: String,
+        connectionID: ObjectIdentifier,
+        maxBatchSize: Int = 64,
+        makeConsumer: (AsyncStream<[InboundFrame]>) -> Task<Void, Never>
+    ) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        activeConnections[relayUrl] = connectionID
+        if queues[relayUrl] != nil { return false }
+        let queue = BoundedRelayFrameQueue(
+            maxFrames: TransportConfig.nostrInboundPerRelayBufferCap,
+            maxBytes: Self.maxBufferedBytesPerRelay
+        )
+        let stream = AsyncStream<[InboundFrame]> {
+            let batch = await queue.nextBatch(maxCount: maxBatchSize)
+            return batch.isEmpty ? nil : batch
         }
         queues[relayUrl] = queue
         tasks[relayUrl] = makeConsumer(stream)
@@ -354,15 +422,24 @@ final class InboundFrameRouter: @unchecked Sendable {
         }
     }
 
-    /// Finish a relay's stream. The consumer drains any already-buffered frames
-    /// before exiting, so in-flight verified events are still delivered.
-    func finishPipeline(for relayUrl: String) {
+    /// Finish a relay's stream. By default the consumer drains any already-buffered
+    /// frames before exiting so in-flight verified events are still delivered;
+    /// quarantined relays pass `dropBuffered: true, cancelTask: true` to stop
+    /// verifying queued forged frames immediately.
+    func finishPipeline(
+        for relayUrl: String,
+        dropBuffered: Bool = false,
+        cancelTask: Bool = false
+    ) {
         lock.lock()
         activeConnections.removeValue(forKey: relayUrl)
         let queue = queues.removeValue(forKey: relayUrl)
-        tasks.removeValue(forKey: relayUrl)
+        let task = tasks.removeValue(forKey: relayUrl)
         lock.unlock()
-        queue?.finish()
+        queue?.finish(dropBuffered: dropBuffered)
+        if cancelTask {
+            task?.cancel()
+        }
     }
 
     func finishAll(cancelTasks: Bool = false) {
@@ -385,25 +462,57 @@ final class InboundFrameRouter: @unchecked Sendable {
 
     // MARK: - Off-Main Inbound Event Accounting & Dedup
 
+    /// Registers or updates the expected isolation context and relay URLs for an
+    /// active subscription so off-main `precheckInboundEvent` and
+    /// `recordVerifiedInboundEvent` reject cross-pool and unsubscribed frames
+    /// before signature verification or dedup cache insertion.
+    func registerSubscriptionScope(
+        subscriptionID: String,
+        contextKey: String,
+        relayURLs: Set<String>
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        activeSubscriptionScopes[subscriptionID] = (contextKey: contextKey, relayURLs: relayURLs)
+    }
+
+    func unregisterSubscriptionScope(subscriptionID: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        activeSubscriptionScopes.removeValue(forKey: subscriptionID)
+    }
+
     /// Off-main first-pass accounting and duplicate lookup (no recording).
     /// Recording only happens after signature verification in
     /// `recordVerifiedInboundEvent`, so a forged-signature copy can never
     /// poison the cache and suppress the genuine event.
+    /// When `isolationContextKey` is supplied, validates that `subscriptionID`
+    /// is actively registered on that exact isolation pool (and relay URL when
+    /// supplied) before running signature verification or touching dedup state.
     func precheckInboundEvent(
         subscriptionID: String,
         eventID: String,
-        relayUrl: String
+        relayUrl: String,
+        isolationContextKey: String? = nil,
+        expectedRelayURL: String? = nil
     ) -> PrecheckOutcome {
         lock.lock()
         defer { lock.unlock() }
         messagesReceivedByRelay[relayUrl, default: 0] += 1
+        if let isolationContextKey {
+            guard let scope = activeSubscriptionScopes[subscriptionID],
+                  scope.contextKey == isolationContextKey,
+                  expectedRelayURL.map({ scope.relayURLs.contains($0) }) ?? true else {
+                return .rejectedScopeMismatch
+            }
+        }
         let epoch = resetEpoch
         let generation = subscriptionGenerations[subscriptionID] ?? 0
         guard !eventID.isEmpty else {
             return .proceed(resetEpoch: epoch, subscriptionGeneration: generation)
         }
         let key = InboundEventKey(subscriptionID: subscriptionID, eventID: eventID)
-        if recentInboundEventKeys.contains(key) {
+        if recentInboundEventKeys[key] != nil {
             let counts = incrementDuplicateCountsLocked(for: subscriptionID)
             return .duplicate(totalDrops: counts.total, subscriptionDrops: counts.subscription)
         }
@@ -419,7 +528,9 @@ final class InboundFrameRouter: @unchecked Sendable {
         subscriptionID: String,
         eventID: String,
         expectedResetEpoch: UInt64,
-        expectedGeneration: UInt64
+        expectedGeneration: UInt64,
+        isolationContextKey: String? = nil,
+        expectedRelayURL: String? = nil
     ) -> RecordOutcome {
         lock.lock()
         defer { lock.unlock() }
@@ -427,16 +538,26 @@ final class InboundFrameRouter: @unchecked Sendable {
               (subscriptionGenerations[subscriptionID] ?? 0) == expectedGeneration else {
             return .staleSubscription
         }
+        if let isolationContextKey {
+            guard let scope = activeSubscriptionScopes[subscriptionID],
+                  scope.contextKey == isolationContextKey,
+                  expectedRelayURL.map({ scope.relayURLs.contains($0) }) ?? true else {
+                return .staleSubscription
+            }
+        }
         guard !eventID.isEmpty else {
             return .recorded
         }
         let key = InboundEventKey(subscriptionID: subscriptionID, eventID: eventID)
-        guard recentInboundEventKeys.insert(key).inserted else {
+        if recentInboundEventKeys[key] != nil {
             let counts = incrementDuplicateCountsLocked(for: subscriptionID)
             return .duplicate(totalDrops: counts.total, subscriptionDrops: counts.subscription)
         }
+        nextInboundEventSequence &+= 1
+        let sequence = nextInboundEventSequence
+        recentInboundEventKeys[key] = sequence
         recentInboundEventKeysBySubscription[subscriptionID, default: []].insert(key)
-        recentInboundEventKeyOrder.append(key)
+        recentInboundEventKeyOrder.append((key: key, sequence: sequence))
         trimInboundEventCacheIfNeededLocked()
         return .recorded
     }
@@ -447,6 +568,7 @@ final class InboundFrameRouter: @unchecked Sendable {
     func removeRecentInboundEvents(forSubscriptionID subscriptionID: String) {
         lock.lock()
         defer { lock.unlock() }
+        activeSubscriptionScopes.removeValue(forKey: subscriptionID)
         if subscriptionGenerations[subscriptionID] == nil {
             subscriptionGenerationOrder.append(subscriptionID)
         }
@@ -473,13 +595,18 @@ final class InboundFrameRouter: @unchecked Sendable {
             return
         }
         for key in removedKeys {
-            recentInboundEventKeys.remove(key)
+            recentInboundEventKeys.removeValue(forKey: key)
         }
-        // If this ID records the same event again, a stale order entry would
-        // later trim the new key early.
-        recentInboundEventKeyOrder = recentInboundEventKeyOrder[recentInboundEventKeyHead...]
-            .filter { !removedKeys.contains($0) }
-        recentInboundEventKeyHead = 0
+        // Entries in `recentInboundEventKeyOrder` carry monotonic sequences, so
+        // removed keys become O(1) lazy tombstones without scanning the ring
+        // under lock; re-inserting the same key gets a newer sequence and can
+        // never be prematurely trimmed by a stale order entry.
+    }
+
+    func currentResetEpoch() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return resetEpoch
     }
 
     func resetInboundTracking(clearReceivedCounts: Bool) {
@@ -493,6 +620,7 @@ final class InboundFrameRouter: @unchecked Sendable {
         subscriptionGenerations.removeAll(keepingCapacity: false)
         subscriptionGenerationOrder.removeAll(keepingCapacity: false)
         subscriptionGenerationHead = 0
+        activeSubscriptionScopes.removeAll(keepingCapacity: false)
         duplicateInboundEventDropCount = 0
         duplicateInboundEventDropCountBySubscription.removeAll()
         duplicateInboundEventDropOrder.removeAll(keepingCapacity: false)
@@ -578,13 +706,15 @@ final class InboundFrameRouter: @unchecked Sendable {
                   recentInboundEventKeyHead < recentInboundEventKeyOrder.count {
                 let oldest = recentInboundEventKeyOrder[recentInboundEventKeyHead]
                 recentInboundEventKeyHead += 1
-                if recentInboundEventKeys.remove(oldest) != nil {
-                    recentInboundEventKeysBySubscription[oldest.subscriptionID]?.remove(oldest)
-                    if recentInboundEventKeysBySubscription[oldest.subscriptionID]?.isEmpty == true {
-                        recentInboundEventKeysBySubscription.removeValue(forKey: oldest.subscriptionID)
-                        if duplicateInboundEventDropCountBySubscription.count > Self.maxTrackedDuplicateSubscriptions / 2 {
-                            duplicateInboundEventDropCountBySubscription.removeValue(forKey: oldest.subscriptionID)
-                        }
+                guard recentInboundEventKeys[oldest.key] == oldest.sequence else {
+                    continue
+                }
+                recentInboundEventKeys.removeValue(forKey: oldest.key)
+                recentInboundEventKeysBySubscription[oldest.key.subscriptionID]?.remove(oldest.key)
+                if recentInboundEventKeysBySubscription[oldest.key.subscriptionID]?.isEmpty == true {
+                    recentInboundEventKeysBySubscription.removeValue(forKey: oldest.key.subscriptionID)
+                    if duplicateInboundEventDropCountBySubscription.count > Self.maxTrackedDuplicateSubscriptions / 2 {
+                        duplicateInboundEventDropCountBySubscription.removeValue(forKey: oldest.key.subscriptionID)
                     }
                 }
             }
@@ -596,11 +726,11 @@ final class InboundFrameRouter: @unchecked Sendable {
         let compactThreshold = max(recentInboundEventKeyTrimTarget, recentInboundEventKeyLimit)
         if recentInboundEventKeyHead >= compactThreshold
             || recentInboundEventKeyOrder.count > recentInboundEventKeyLimit * 2 {
-            var compacted: [InboundEventKey] = []
+            var compacted: [(key: InboundEventKey, sequence: UInt64)] = []
             compacted.reserveCapacity(recentInboundEventKeys.count)
             for idx in recentInboundEventKeyHead..<recentInboundEventKeyOrder.count {
                 let candidate = recentInboundEventKeyOrder[idx]
-                if recentInboundEventKeys.contains(candidate) {
+                if recentInboundEventKeys[candidate.key] == candidate.sequence {
                     compacted.append(candidate)
                 }
             }

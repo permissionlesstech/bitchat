@@ -20,6 +20,7 @@ private struct NotificationRoutingObserversModifier: ViewModifier {
     let appChromeModel: AppChromeModel
     @Binding var selectedTab: AppRootTab
     @Binding var showWalkieTalkieSheet: Bool
+    @Binding var isImagePreviewPresented: Bool
     let activePlaceChannel: GeohashChannel?
     @Binding var activePlaceMode: PlaceRoomMode
     let onSyncViewingState: () -> Void
@@ -33,6 +34,9 @@ private struct NotificationRoutingObserversModifier: ViewModifier {
             .onChange(of: appChromeModel.dismissWalkieTalkieToken) { _, _ in
                 if showWalkieTalkieSheet {
                     showWalkieTalkieSheet = false
+                }
+                if isImagePreviewPresented {
+                    isImagePreviewPresented = false
                 }
             }
             .onChange(of: appChromeModel.requestPlaceChatModeToken) { _, _ in
@@ -141,28 +145,55 @@ struct ContentView: View {
         adaptiveRootContainer
             .environment(\.composerDraftModel, draftModel)
             .onAppear { [appEnvironmentModels, voiceRecordingVM, draftModel] in
-                let uiModel = appEnvironmentModels.require("ContentView.onAppear")?.conversationUIModel
+                let requiredModels = appEnvironmentModels.require("ContentView.onAppear")
+                let uiModel = requiredModels?.conversationUIModel
+                let viewServices = requiredModels?.viewServices
                 uiModel?.setCurrentColorScheme(colorScheme)
                 uiModel?.setCurrentTheme(appTheme)
                 voiceRecordingVM.targetSessionProvider = { [weak uiModel] target in
                     uiModel?.makeVoiceCaptureSession(for: target) ?? VoiceNoteCaptureSession()
                 }
+                uiModel?.setVoiceCapturePanicHandler({ [weak voiceRecordingVM] in
+                    voiceRecordingVM?.panicWipe()
+                }, id: draftModel.id)
                 #if os(iOS)
                 appChromeModel.setSplitLayoutScreenshotProbe {
                     isSplitLayout ? (selectedTab == .places) : nil
                 }
-                SystemPTTChannelManager.shared.warmUpIfNeeded()
-                Self.bindSystemPTTCallbacks(
-                    voiceRecordingVM: voiceRecordingVM,
-                    uiModel: uiModel
-                )
+                if let systemPTT = viewServices?.systemPTTChannelManager {
+                    systemPTT.warmUpIfNeeded()
+                    Self.bindSystemPTTCallbacks(
+                        on: systemPTT,
+                        voiceRecordingVM: voiceRecordingVM,
+                        uiModel: uiModel
+                    )
+                }
                 #endif
-                appChromeModel.setPanicPreparation({ [weak voiceRecordingVM, weak draftModel] in
+                appChromeModel.setPanicPreparation({ [weak voiceRecordingVM, weak draftModel, viewServices] in
                     Self.prepareForPanic(
                         voiceRecordingVM: voiceRecordingVM,
                         draftModel: draftModel,
-                        clearImagePreview: { sheets.isImagePreviewPresented = false }
+                        leaveSystemPTTChannel: {
+                            #if os(iOS)
+                            viewServices?.systemPTTChannelManager.leaveCurrentChannel(abortActiveCapture: true)
+                            #endif
+                        },
+                        clearImagePreview: { sheets.isImagePreviewPresented = false },
+                        // `ContentPresentationModifier` drops its pending
+                        // contact-sheet conversation on `panicResetToken`.
+                        clearRootModals: {
+                            sheets.showSidebar = false
+                            sheets.showWalkieTalkie = false
+                            sheets.showPlacePeople = false
+                            sheets.showAddFriend = false
+                            sheets.showCreateGroup = false
+                            sheets.showCockpitVerification = false
+                            sheets.mediaPickerMode = nil
+                        }
                     )
+                }, id: draftModel.id)
+                appChromeModel.setLocalMediaWipePreparation({ [weak voiceRecordingVM] in
+                    Self.prepareForLocalMediaWipe(voiceRecordingVM: voiceRecordingVM)
                 }, id: draftModel.id)
                 #if os(macOS)
                 DispatchQueue.main.async {
@@ -196,6 +227,8 @@ struct ContentView: View {
             .onChange(of: selectedPrivatePeerID) { oldValue, newValue in
                 if newValue == nil && !sheets.showSidebar {
                     appChromeModel.clearFingerprint()
+                } else if newValue != nil && !isSplitLayout && sheets.isImagePreviewPresented {
+                    sheets.isImagePreviewPresented = false
                 }
                 syncNearbyViewingState()
                 sharedContentImportModel.updateDestination(sharedContentDestination)
@@ -263,6 +296,14 @@ struct ContentView: View {
             }
             .onChange(of: appChromeModel.isAppInfoPresented) { _, presented in
                 guard presented else { return }
+                if SplitTransitionPolicy.shouldClearPrivateConversationOnTabSwitch(
+                    isSplitLayout: isSplitLayout,
+                    from: selectedTab,
+                    to: .settings,
+                    selectedPrivatePeerID: selectedPrivatePeerID
+                ) {
+                    privateConversationModel.endConversation()
+                }
                 selectedTab = .settings
                 Task { @MainActor in
                     appChromeModel.isAppInfoPresented = false
@@ -272,6 +313,7 @@ struct ContentView: View {
                 appChromeModel: appChromeModel,
                 selectedTab: $selectedTab,
                 showWalkieTalkieSheet: $sheets.showWalkieTalkie,
+                isImagePreviewPresented: $sheets.isImagePreviewPresented,
                 activePlaceChannel: activePlaceChannel,
                 activePlaceMode: $activePlaceMode,
                 onSyncViewingState: syncNearbyViewingState
@@ -302,6 +344,8 @@ struct ContentView: View {
                 draftModel.cancelAutocompleteDebounce()
                 appEnvironmentModels?.composerAutocompleteModel.dismissAutocomplete(ownerID: draftModel.id)
                 appChromeModel.setPanicPreparation(nil, id: draftModel.id)
+                appChromeModel.setLocalMediaWipePreparation(nil, id: draftModel.id)
+                appEnvironmentModels?.conversationUIModel.setVoiceCapturePanicHandler(nil, id: draftModel.id)
             }
     }
 
@@ -316,7 +360,8 @@ struct ContentView: View {
                 title: String(localized: "tab.chats", defaultValue: "Chats", comment: "Navigation item for Chats inbox"),
                 systemImage: "bubble.left.and.bubble.right.fill",
                 badgeCount: unreadChatsCount,
-                showsAlertDot: unreadChatsCount > 0
+                showsAlertDot: unreadChatsCount > 0,
+                accessibilityID: "bitchat.nav.tab.chats"
             ),
             SectionNavItem(
                 tab: .nearby,
@@ -325,17 +370,20 @@ struct ContentView: View {
                 badgeCount: publicChatModel.unreadMeshMessageCount > 0
                     ? publicChatModel.unreadMeshMessageCount
                     : peerListModel.reachableMeshPeerCount,
-                showsAlertDot: publicChatModel.unreadMeshMessageCount > 0
+                showsAlertDot: publicChatModel.unreadMeshMessageCount > 0,
+                accessibilityID: "bitchat.nav.tab.nearby"
             ),
             SectionNavItem(
                 tab: .places,
                 title: String(localized: "tab.places", defaultValue: "Places", comment: "Navigation item for Places location channels"),
-                systemImage: "globe.americas.fill"
+                systemImage: "globe.americas.fill",
+                accessibilityID: "bitchat.nav.tab.places"
             ),
             SectionNavItem(
                 tab: .settings,
                 title: String(localized: "chats.accessibility.settings", defaultValue: "Settings", comment: "Navigation item for Settings"),
-                systemImage: "gearshape.fill"
+                systemImage: "gearshape.fill",
+                accessibilityID: "bitchat.nav.tab.settings"
             )
         ]
     }
@@ -386,6 +434,8 @@ struct ContentView: View {
             if selectedTab == .nearby {
                 nearbyCockpitMode = .walkieTalkie
             }
+        } else if !newSplit && sheets.isImagePreviewPresented && (sheets.showSidebar || selectedPrivatePeerID != nil) {
+            sheets.isImagePreviewPresented = false
         }
         syncNearbyViewingState()
     }
@@ -682,6 +732,7 @@ struct ContentView: View {
 
             case .settings:
                 AppInfoView(
+                    services: appEnvironmentModels?.viewServices,
                     topologyProvider: { appChromeModel.meshTopologyDisplayModel() },
                     onPanicWipe: { appChromeModel.panicClearAllData() },
                     onClearPersistedHistory: { appChromeModel.clearPersistedPrivateHistory() },
@@ -699,6 +750,8 @@ struct ContentView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("bitchat.root.container")
     }
 
     private func publicConversation(
@@ -780,6 +833,9 @@ struct ContentView: View {
                 completion: uiModel.sendVoiceNote(at:target:)
             )
         }
+        manager.onSystemTransmitCanceled = { [weak voiceRecordingVM] in
+            voiceRecordingVM?.panicWipe()
+        }
     }
     #endif
 
@@ -816,18 +872,30 @@ struct ContentView: View {
     static func prepareForPanic(
         voiceRecordingVM: VoiceRecordingViewModel?,
         draftModel: ComposerDraftModel?,
-        leaveSystemPTTChannel: () -> Void = { SystemPTTChannelManager.shared.leaveCurrentChannel() },
-        clearImagePreview: () -> Void = {}
+        leaveSystemPTTChannel: () -> Void = { SystemPTTChannelManager.shared.leaveCurrentChannel(abortActiveCapture: true) },
+        clearImagePreview: () -> Void = {},
+        clearRootModals: () -> Void = {}
     ) {
         // Abort active/finalizing PTT capture synchronously before
         // leaveCurrentChannel() can invoke onSystemTransmitEnded -> finish().
         voiceRecordingVM?.panicWipe()
         leaveSystemPTTChannel()
         clearImagePreview()
+        clearRootModals()
         // Drop in-memory composer text before ChatViewModel resets
         // persisted drafts — otherwise the next inactive/background
         // transition would write the pre-wipe draft back.
         draftModel?.resetForPanic()
+    }
+
+    @MainActor
+    static func prepareForLocalMediaWipe(
+        voiceRecordingVM: VoiceRecordingViewModel?
+    ) {
+        // Cancel active, suspended-acquire, or finalizing outgoing voice
+        // capture synchronously before local media deletion proceeds, without
+        // wiping composer drafts or leaving Everyday Mode System PTT channels.
+        voiceRecordingVM?.panicWipe()
     }
 }
 
