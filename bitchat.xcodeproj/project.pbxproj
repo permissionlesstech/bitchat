@@ -123,7 +123,6 @@
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
 				Info.plist,
-				Localization/PrimaryLocalizationKeys.json,
 				README.md,
 			);
 			target = 47FF23248747DD7CB666CB91 /* bitchatTests_macOS */;
@@ -132,7 +131,6 @@
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
 				Info.plist,
-				Localization/PrimaryLocalizationKeys.json,
 				README.md,
 			);
 			target = 6CB97DF2EA57234CB3E563B8 /* bitchatTests_iOS */;
