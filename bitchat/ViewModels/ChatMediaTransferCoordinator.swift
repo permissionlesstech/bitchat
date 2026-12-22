@@ -1184,6 +1184,7 @@ final class ChatMediaTransferCoordinator {
                 purgeImageCache(target)
                 try FileManager.default.removeItem(at: target)
                 purgeImageCache(target)
+                WaveformCache.shared.purge(url: target)
             } catch CocoaError.fileNoSuchFile {
                 continue
             } catch {

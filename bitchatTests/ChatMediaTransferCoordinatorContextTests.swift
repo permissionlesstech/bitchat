@@ -1863,6 +1863,44 @@ struct ChatMediaTransferCoordinatorContextTests {
     }
 
     @Test @MainActor
+    func cleanupLocalFile_purgesTheDecodedWaveformOfAVoiceNote() async throws {
+        let context = MockChatMediaTransferContext()
+        let coordinator = ChatMediaTransferCoordinator(context: context)
+        let directory = try FileManager.default.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        ).appendingPathComponent("files/voicenotes/outgoing", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let name = "cleanup-voice-\(UUID().uuidString).wav"
+        let url = directory.appendingPathComponent(name)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try TestAudioFixtures.makeWAV(sampleCount: 800).write(to: url)
+        let message = BitchatMessage(
+            id: UUID().uuidString,
+            sender: "Me",
+            content: "\(MimeType.Category.audio.messagePrefix)\(name)",
+            timestamp: Date(),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: "Peer"
+        )
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let loaded = await withCheckedContinuation { continuation in
+                WaveformCache.shared.waveformAndDuration(for: url, bins: 16) { samples, _ in
+                    continuation.resume(returning: !samples.isEmpty)
+                }
+            }
+            #expect(loaded)
+            #expect(WaveformCache.shared.cachedWaveform(for: url) != nil)
+            coordinator.cleanupLocalFile(forMessage: message)
+            #expect(!FileManager.default.fileExists(atPath: url.path))
+            #expect(WaveformCache.shared.cachedWaveform(for: url) == nil)
+        }
+    }
+
+    @Test @MainActor
     func sendImage_invokesCustomPreparerWithoutDuplicateSourceValidation() async throws {
         let context = MockChatMediaTransferContext()
         let peerID = PeerID(str: "1122334455667788")

@@ -1052,6 +1052,28 @@ struct BLEFileTransferHandlerTests {
     }
 
     @Test
+    func legacyIncomingDeletePurgesTheDecodedWaveform() async throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("legacy-waveform-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let store = BLEIncomingFileStore(baseDirectory: base)
+        let url = try store.incomingDirectory(subdirectory: "voicenotes/incoming")
+            .appendingPathComponent("legacy.wav")
+        try TestAudioFixtures.makeWAV(sampleCount: 800).write(to: url)
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let loaded = await withCheckedContinuation { continuation in
+                WaveformCache.shared.waveformAndDuration(for: url, bins: 16) { samples, _ in
+                    continuation.resume(returning: !samples.isEmpty)
+                }
+            }
+            #expect(loaded)
+            #expect(WaveformCache.shared.cachedWaveform(for: url) != nil)
+            #expect(store.removeLegacyIncomingFile(relativePath: "voicenotes/incoming/legacy.wav"))
+            #expect(WaveformCache.shared.cachedWaveform(for: url) == nil)
+        }
+    }
+
+    @Test
     func legacyIncomingDeleteUnlinksUnreferencedPayload() throws {
         let base = FileManager.default.temporaryDirectory
             .appendingPathComponent(

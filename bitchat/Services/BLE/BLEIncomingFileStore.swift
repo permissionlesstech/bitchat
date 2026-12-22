@@ -650,6 +650,8 @@ struct BLEIncomingFileStore: @unchecked Sendable {
             }
             do {
                 try fileManager.removeItem(at: payload)
+                ImageDownsampler.purge(url: payload)
+                WaveformCache.shared.purge(url: payload)
                 return !fileManager.fileExists(atPath: payload.path)
             } catch {
                 SecureLogger.warning(
