@@ -460,6 +460,108 @@ struct BLEServiceCoreTests {
         #expect(retired)
     }
 
+    // MARK: Rotation with several links to one peer
+
+    private let authenticatedLink = BLEIngressLinkID.central("central-authenticated")
+    private let siblingLink = BLEIngressLinkID.central("central-sibling")
+
+    private func signedAnnounce(
+        by signer: NoiseEncryptionService,
+        ttl: UInt8 = 7,
+        age: TimeInterval = 0
+    ) throws -> (peerID: PeerID, packet: BitchatPacket) {
+        let announcement = AnnouncementPacket(
+            nickname: "alice",
+            noisePublicKey: signer.getStaticPublicKeyData(),
+            signingPublicKey: signer.getSigningPublicKeyData(),
+            directNeighbors: nil
+        )
+        let peerID = PeerID(publicKey: announcement.noisePublicKey)
+        let unsigned = BitchatPacket(
+            type: MessageType.announce.rawValue,
+            senderID: Data(hexString: peerID.id) ?? Data(),
+            recipientID: nil,
+            timestamp: UInt64((Date().timeIntervalSince1970 - age) * 1000),
+            payload: try #require(announcement.encode()),
+            signature: nil,
+            ttl: ttl
+        )
+        return (peerID, try #require(signer.signPacket(unsigned)))
+    }
+
+    /// One peer on two links, of which only the first completed a Noise handshake.
+    private func makeServiceWithSiblingLinks() throws -> (ble: BLEService, oldPeerID: PeerID, oldAnnounce: BitchatPacket) {
+        let ble = makeService()
+        let old = try signedAnnounce(by: makeNoiseService(), age: 2)
+        ble._test_ingestFrame(old.packet, link: authenticatedLink)
+        ble._test_ingestFrame(old.packet, link: siblingLink)
+        ble._test_markNoiseAuthenticatedCentral("central-authenticated", to: old.peerID)
+        #expect(ble._test_linkBinding(authenticatedLink) == old.peerID)
+        #expect(ble._test_linkBinding(siblingLink) == old.peerID)
+        #expect(ble._test_isNoiseAuthenticatedCentral("central-authenticated", for: old.peerID))
+        return (ble, old.peerID, old.packet)
+    }
+
+    @Test
+    func unauthenticatedSiblingLinkCannotRotateAwayAnAuthenticatedPeer() throws {
+        let (ble, oldPeerID, _) = try makeServiceWithSiblingLinks()
+
+        ble._test_ingestFrame(try signedAnnounce(by: makeNoiseService()).packet, link: siblingLink)
+
+        #expect(ble._test_linkBinding(authenticatedLink) == oldPeerID)
+        // Still bound, so fanout collapse and sync attribution keep working.
+        #expect(ble._test_linkBinding(siblingLink) == oldPeerID)
+        #expect(ble._test_isNoiseAuthenticatedCentral("central-authenticated", for: oldPeerID))
+        #expect(ble._test_knownPeerIDs().contains(oldPeerID))
+    }
+
+    @Test
+    func rotationCompletesOnTheAuthenticatedLinkWhenTheSiblingHearsItFirst() throws {
+        let (ble, oldPeerID, _) = try makeServiceWithSiblingLinks()
+        let rotated = try signedAnnounce(by: makeNoiseService())
+
+        ble._test_ingestFrame(rotated.packet, link: siblingLink)
+        // A relayed copy from another neighbor lands between the two direct ones.
+        var relayed = rotated.packet
+        relayed.ttl = 5
+        ble._test_ingestFrame(relayed, link: .central("central-relay"))
+        ble._test_ingestFrame(rotated.packet, link: authenticatedLink)
+
+        #expect(ble._test_linkBinding(authenticatedLink) == rotated.peerID)
+        #expect(ble._test_linkBinding(siblingLink) != oldPeerID)
+        #expect(!ble._test_knownPeerIDs().contains(oldPeerID))
+        #expect(ble.currentPeerSnapshots().first { $0.peerID == rotated.peerID }?.isConnected == true)
+    }
+
+    @Test
+    func delayedAnnounceOfTheOldIdentityCannotReverseARotation() throws {
+        let (ble, oldPeerID, oldAnnounce) = try makeServiceWithSiblingLinks()
+        let rotated = try signedAnnounce(by: makeNoiseService())
+        ble._test_ingestFrame(rotated.packet, link: authenticatedLink)
+        ble._test_markNoiseAuthenticatedCentral("central-authenticated", to: rotated.peerID)
+        #expect(ble._test_linkBinding(siblingLink) == nil)
+
+        ble._test_ingestFrame(oldAnnounce, link: authenticatedLink)
+        ble._test_ingestFrame(oldAnnounce, link: siblingLink)
+
+        #expect(ble._test_linkBinding(authenticatedLink) == rotated.peerID)
+        #expect(ble._test_linkBinding(siblingLink) == nil)
+        #expect(!ble._test_knownPeerIDs().contains(oldPeerID))
+    }
+
+    @Test
+    func refusedSiblingRotationLeavesTheRebindAllowanceUnused() throws {
+        let (ble, oldPeerID, _) = try makeServiceWithSiblingLinks()
+        ble._test_ingestFrame(try signedAnnounce(by: makeNoiseService()).packet, link: siblingLink)
+        #expect(ble._test_linkBinding(siblingLink) == oldPeerID)
+
+        // The authenticated link goes away, so the sibling may rotate at once.
+        ble.onEngine { ble.linkAuth.retireLink(authenticatedLink) }
+        let rotated = try signedAnnounce(by: makeNoiseService())
+        ble._test_ingestFrame(rotated.packet, link: siblingLink)
+        #expect(ble._test_linkBinding(siblingLink) == rotated.peerID)
+    }
+
     @Test
     func replayedDirectAnnounceCannotStealBoundIdentity() async throws {
         let ble = makeService()
