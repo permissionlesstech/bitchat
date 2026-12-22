@@ -94,7 +94,8 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
         messageID: String,
         status: DeliveryStatus,
         from peerIDAliases: Set<PeerID>,
-        senderPubkey: String?
+        senderPubkey: String?,
+        isAccountScoped: Bool
     )
     /// Records that `messageID` was pre-inserted via NSE push handoff and still
     /// owes its initial Nostr `DELIVERED` ACK once live relay replay arrives.
@@ -240,7 +241,8 @@ extension ChatPrivateConversationContext {
         messageID: String,
         status: DeliveryStatus,
         from peerIDAliases: Set<PeerID>,
-        senderPubkey: String?
+        senderPubkey: String?,
+        isAccountScoped: Bool
     ) {}
     func sendGeohashReadReceipt(
         _ messageID: String,

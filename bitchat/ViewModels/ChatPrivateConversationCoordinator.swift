@@ -1103,7 +1103,8 @@ final class ChatPrivateConversationCoordinator {
                     messageID: messageID,
                     status: status,
                     from: Set(aliases),
-                    senderPubkey: senderPubkey
+                    senderPubkey: isAccountDM ? senderPubkey : nil,
+                    isAccountScoped: isAccountDM
                 )
                 SecureLogger.debug(
                     "GeoDM: buffered early \(label) mid=\(messageID.prefix(8))… awaiting history restore",

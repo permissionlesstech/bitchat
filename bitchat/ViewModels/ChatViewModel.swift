@@ -605,6 +605,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         var status: DeliveryStatus
         var peerIDAliases: Set<PeerID>
         var senderPubkey: String?
+        let isAccountScoped: Bool
     }
     private static let pendingDeliveryReceiptCap = 256
     private(set) var pendingDeliveryReceipts: [PendingDeliveryReceipt] = []
@@ -1074,7 +1075,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             messageID: messageID,
             status: status,
             from: peerIDAliases,
-            senderPubkey: nil
+            senderPubkey: nil,
+            isAccountScoped: true
         )
     }
 
@@ -1083,19 +1085,23 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         messageID: String,
         status: DeliveryStatus,
         from peerIDAliases: Set<PeerID>,
-        senderPubkey: String?
+        senderPubkey: String?,
+        isAccountScoped: Bool
     ) {
         guard !peerIDAliases.isEmpty else { return }
-        let normalizedPubkey = senderPubkey?.lowercased()
+        let normalizedPubkey = isAccountScoped ? senderPubkey?.lowercased() : nil
         // Only coalesce buffered entries for the same message ID when they share
-        // an authenticated peer alias or Nostr pubkey; disjoint peers with a
-        // colliding message ID stay isolated so one peer's READ cannot apply to another.
+        // the same scope (account vs location GeoDM) AND an authenticated peer
+        // alias or account Nostr pubkey; disjoint peers or distinct location vs
+        // account threads stay isolated.
         if let index = pendingDeliveryReceipts.firstIndex(where: { existing in
-            guard existing.messageID == messageID else { return false }
+            guard existing.messageID == messageID,
+                  existing.isAccountScoped == isAccountScoped else { return false }
             if !existing.peerIDAliases.isDisjoint(with: peerIDAliases) {
                 return true
             }
-            if let normalizedPubkey,
+            if isAccountScoped,
+               let normalizedPubkey,
                let existingPubkey = existing.senderPubkey?.lowercased(),
                normalizedPubkey == existingPubkey {
                 return true
@@ -1119,7 +1125,8 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
                 messageID: messageID,
                 status: status,
                 peerIDAliases: peerIDAliases,
-                senderPubkey: normalizedPubkey
+                senderPubkey: normalizedPubkey,
+                isAccountScoped: isAccountScoped
             )
         )
     }
@@ -1140,6 +1147,21 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         pendingDeliveryReceipts.removeAll(keepingCapacity: true)
         var appliedAny = false
         for receipt in buffered {
+            guard receipt.isAccountScoped else {
+                // Location-scoped GeoDM receipt: preserve the exact geohash-qualified
+                // thread scope and never expand into account aliases or clear account outboxes.
+                let scopedAliases = receipt.peerIDAliases
+                if isOutgoingPrivateMessage(receipt.messageID, toAny: scopedAliases),
+                   conversations.setDeliveryStatus(
+                       receipt.status,
+                       forMessageID: receipt.messageID,
+                       inDirectPeerAliases: scopedAliases
+                   ) {
+                    confirmPrivateMediaDelivery(receipt.messageID)
+                    appliedAny = true
+                }
+                continue
+            }
             var expanded = receipt.peerIDAliases
             for alias in receipt.peerIDAliases {
                 if let noiseKey = alias.noiseKey ?? noisePublicKey(for: alias),

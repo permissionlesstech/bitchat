@@ -1043,6 +1043,87 @@ struct ChatViewModelDeliveryStatusTests {
         #expect(isDelivered(vm.conversations.conversation(for: .directPeer(peerB)).message(withID: collidingID)?.deliveryStatus))
     }
 
+    @Test("Buffered location GeoDM receipt preserves location scope and does not bleed into account DM or clear account outbox")
+    @MainActor
+    func bufferedLocationGeoDMReceiptPreservesLocationScope() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let peerIdentity = try NostrIdentity.generate()
+        let peerNoiseKey = Data(repeating: 0xC4, count: 32)
+        let accountPeerID = PeerID(hexData: peerNoiseKey)
+        let locationPeerID = PeerID(nostr_: peerIdentity.publicKeyHex, geohash: "u4pru")
+        let transport = MockTransport()
+        let vm = ChatViewModel(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: MockIdentityManager(keychain),
+            transport: transport
+        )
+        _ = vm.nostrPeerRouteStore.upsert(
+            noisePublicKey: peerNoiseKey,
+            nostrPubkey: peerIdentity.npub,
+            nickname: "lulu",
+            authenticatedOverNoise: true
+        )
+        vm.syncDirectNostrRoutes()
+        vm.registerGeoDMGeohash("u4pru", for: locationPeerID)
+        vm.registerNostrKeyMapping(peerIdentity.publicKeyHex, for: locationPeerID)
+
+        let sharedMessageID = "location-vs-account-shared-id"
+        // Queue an outgoing account DM in the router outbox under the same message ID.
+        vm.messageRouter.sendPrivate("account body", to: accountPeerID, recipientNickname: "lulu", messageID: sharedMessageID)
+
+        // Location-DM READ arrives before history finishes restoring.
+        vm.isInitialPrivateHistoryRestorePending = true
+        vm.handleReadReceipt(
+            NoisePayload(type: .readReceipt, data: Data(sharedMessageID.utf8)),
+            senderPubkey: peerIdentity.publicKeyHex,
+            convKey: locationPeerID
+        )
+        #expect(vm.pendingDeliveryReceipts.count == 1)
+
+        // History finishes restoring both the location GeoDM and the account DM at `.sent`.
+        vm.isInitialPrivateHistoryRestorePending = false
+        vm.seedPrivateChat([
+            BitchatMessage(
+                id: sharedMessageID,
+                sender: vm.nickname,
+                content: "location body",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "lulu",
+                senderPeerID: vm.myPeerID,
+                deliveryStatus: .sent
+            )
+        ], for: locationPeerID)
+        vm.seedPrivateChat([
+            BitchatMessage(
+                id: sharedMessageID,
+                sender: vm.nickname,
+                content: "account body",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "lulu",
+                senderPeerID: vm.myPeerID,
+                deliveryStatus: .sent
+            )
+        ], for: accountPeerID)
+
+        _ = vm.replayPendingDeliveryReceiptsAfterHistoryRestore()
+
+        // Location thread upgrades to `.read`; account thread stays `.sent`.
+        #expect(isRead(vm.conversations.conversation(for: .directPeer(locationPeerID)).message(withID: sharedMessageID)?.deliveryStatus))
+        #expect(isSent(vm.conversations.conversation(for: .directPeer(accountPeerID)).message(withID: sharedMessageID)?.deliveryStatus))
+
+        // Account router outbox entry must NOT have been cleared by the location receipt.
+        transport.connectedPeers = [accountPeerID]
+        transport.securePeers = [accountPeerID]
+        vm.messageRouter.flushOutbox(for: accountPeerID)
+        #expect(transport.sentPrivateMessages.contains { $0.messageID == sharedMessageID && $0.peerID == accountPeerID })
+    }
+
     @Test("Migrating a nostr_ account alias while a READ awaits confirmation carries pending state and unmarks both scopes on failure")
     @MainActor
     func migratingAccountNostrAliasDuringPendingReadReconcilesPendingPersistenceAndFailure() async throws {
