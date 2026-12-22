@@ -169,6 +169,7 @@ enum CashuWalletError: Error, Equatable, LocalizedError {
     case storageUnavailable
     case mintSwapFailed(String)
     case transactionNotReclaimable
+    case untrustedMint(String)
 
     var errorDescription: String? {
         switch self {
@@ -187,6 +188,8 @@ enum CashuWalletError: Error, Equatable, LocalizedError {
             return "Mint swap failed: \(reason)"
         case .transactionNotReclaimable:
             return "This transfer cannot be reclaimed."
+        case .untrustedMint(let mintURL):
+            return "Untrusted mint (\(mintURL)). Confirm before contacting this mint."
         }
     }
 }
