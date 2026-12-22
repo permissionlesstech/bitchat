@@ -12,7 +12,6 @@
 
 import BitFoundation
 import BitLogger
-import Combine
 import Foundation
 import Observation
 #if os(iOS)
@@ -106,7 +105,6 @@ final class NostrFollowsStore {
 
     static let shared = NostrFollowsStore()
     static let maxExplicitFollows = 250
-    static let didChangeNotification = Notification.Name("bitchat.nostrFollowsDidChange")
 
     private static let keychainService = "chat.bitchat.nostr.follows"
     private static let storageKey = "followed-authors"
@@ -121,8 +119,8 @@ final class NostrFollowsStore {
     @ObservationIgnored private let keychain: KeychainManagerProtocol
     @ObservationIgnored private let favoritesProvider: () -> [FavoritesPersistenceService.FavoriteRelationship]
     @ObservationIgnored private var contactRoutesProvider: () -> [NostrPeerRouteStore.Route] = { [] }
-    @ObservationIgnored private var favoritesCancellable: AnyCancellable?
-    @ObservationIgnored private var contactRoutesCancellable: AnyCancellable?
+    @ObservationIgnored private var favoritesObservation: ObservationToken?
+    @ObservationIgnored private var contactRoutesObservation: ObservationToken?
     #if os(iOS)
     @ObservationIgnored private nonisolated(unsafe) var unlockObserver: NSObjectProtocol?
     #endif
@@ -151,11 +149,11 @@ final class NostrFollowsStore {
         } else {
             let service = favoritesService ?? .shared
             self.favoritesProvider = { Array(service.favorites.values) }
-            self.favoritesCancellable = service.$favorites
-                .receive(on: DispatchQueue.main)
-                .sink { [weak self] _ in
-                    self?.refreshMergedFollows()
-                }
+            self.favoritesObservation = ObservationToken.observe { [weak service] in
+                _ = service?.favorites
+            } onChange: { [weak self] in
+                self?.refreshMergedFollows()
+            }
         }
         loadExplicitFollows()
         refreshMergedFollows()
@@ -339,15 +337,15 @@ final class NostrFollowsStore {
     }
 
     func configureContactRoutesStore(_ store: NostrPeerRouteStore) {
-        contactRoutesCancellable?.cancel()
+        contactRoutesObservation?.cancel()
         contactRoutesProvider = { [weak store] in
             Array(store?.routes.values ?? [:].values)
         }
-        contactRoutesCancellable = store.$routes
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refreshMergedFollows()
-            }
+        contactRoutesObservation = ObservationToken.observe { [weak store] in
+            _ = store?.routes
+        } onChange: { [weak self] in
+            self?.refreshMergedFollows()
+        }
         refreshMergedFollows()
     }
 
@@ -435,7 +433,6 @@ final class NostrFollowsStore {
         }
         if aliasesChanged || explicitChanged || favsChanged || mergedChanged || geoChanged {
             lookupRevision &+= 1
-            NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
         }
     }
 
@@ -455,7 +452,6 @@ final class NostrFollowsStore {
         allFollowedPubkeys.removeAll(keepingCapacity: false)
         followedPubkeysByGeohash.removeAll(keepingCapacity: false)
         lookupRevision &+= 1
-        NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
     }
 
     private func resetExplicitStorage() {
