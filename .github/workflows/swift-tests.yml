@@ -242,7 +242,7 @@ jobs:
         # Validate linking against the shipping ios-arm64 vendored Arti slice.
         run: |
           set -o pipefail
-          args=(-project bitchat.xcodeproj \
+          xcodebuild -project bitchat.xcodeproj \
             -scheme "bitchat (iOS)" \
             -configuration Release \
             -sdk iphoneos \
@@ -250,10 +250,8 @@ jobs:
             ARCHS='arm64' \
             ONLY_ACTIVE_ARCH=NO \
             CODE_SIGNING_ALLOWED=NO \
-            -onlyUsePackageVersionsFromResolvedFile)
-          xcodebuild "${args[@]}" -showBuildSettings -json |
-            python3 scripts/check_release_reflection.py bitchat_iOS
-          xcodebuild "${args[@]}" build
+            -onlyUsePackageVersionsFromResolvedFile \
+            build
 
       - name: Build iOS (simulator, no signing)
         if: matrix.target == 'ios-simulator'
@@ -292,17 +290,15 @@ jobs:
             archs="arm64"
             only_active="YES"
           fi
-          args=(-project bitchat.xcodeproj \
+          xcodebuild -project bitchat.xcodeproj \
             -scheme "bitchat (macOS)" \
             -configuration Release \
             -destination 'generic/platform=macOS' \
             ARCHS="$archs" \
             ONLY_ACTIVE_ARCH="$only_active" \
             CODE_SIGNING_ALLOWED=NO \
-            -onlyUsePackageVersionsFromResolvedFile)
-          xcodebuild "${args[@]}" -showBuildSettings -json |
-            python3 scripts/check_release_reflection.py bitchat_macOS
-          xcodebuild "${args[@]}" build
+            -onlyUsePackageVersionsFromResolvedFile \
+            build
 
       - name: Build macOS test target (bitchatTests_macOS, no signing)
         if: matrix.target == 'macos'

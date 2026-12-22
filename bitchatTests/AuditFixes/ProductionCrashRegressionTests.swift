@@ -2,7 +2,11 @@
 // ProductionCrashRegressionTests.swift
 // bitchatTests
 //
-// Regression coverage for invalidated URLSession crashes during Tor lifecycle changes.
+// Regression coverage for production Organizer crashes:
+// 1. Invalidated URLSession NSGenericException ("Task created in a session
+//    that has been invalidated") when TorURLSession.rebuild() / rotateSession()
+//    races BoundedHTTPDataReader / NostrRelayConnection task creation.
+// 2. Release builds that crash at launch without Swift field metadata.
 //
 // This is free and unencumbered software released into the public domain.
 // For more information, see <https://unlicense.org>
@@ -118,5 +122,29 @@ struct ProductionCrashRegressionTests {
             offenders.isEmpty,
             "Use TorURLSession.dataTask(for:with:delegate:), torOnlyDataTask(for:with:delegate:), or webSocketTask(for:with:) instead of .session(for:) to avoid racing rebuild(): \(offenders)"
         )
+    }
+
+    /// No CI job starts the Release app, so this test reads its settings.
+    /// SwiftUI needs the field metadata of every view: at level `none`, the app
+    /// crashed at launch (#1923, fixed in #1925). At level `without-names`, it
+    /// crashed on iOS 17.0-17.3 (#2798).
+    @Test("Release build keeps the Swift field metadata that its minimum iOS version needs")
+    func releaseBuildKeepsSwiftFieldMetadata() throws {
+        let release = try String(
+            contentsOf: Self.repoRoot.appendingPathComponent("Configs/Release.xcconfig"),
+            encoding: .utf8
+        )
+        let project = try String(
+            contentsOf: Self.repoRoot.appendingPathComponent("bitchat.xcodeproj/project.pbxproj"),
+            encoding: .utf8
+        )
+        let minimum = try #require(release.firstMatch(of: #/IPHONEOS_DEPLOYMENT_TARGET = ([0-9.]+)/#)?.1)
+        let needsNames = minimum.compare("17.4", options: .numeric) == .orderedAscending
+
+        for line in (release + project).components(separatedBy: .newlines)
+        where line.contains("SWIFT_REFLECTION_METADATA_LEVEL") {
+            #expect(!line.contains("none"), "Without field metadata, the Release app crashes at launch")
+            #expect(!needsNames || !line.contains("without-names"), "Without field names, iOS \(minimum) crashes")
+        }
     }
 }
