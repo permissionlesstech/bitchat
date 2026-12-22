@@ -1110,7 +1110,6 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             ),
             to: convID
         )
-        runtime.conversations.clearSessionUnreadAnchor(for: convID)
         runtime.conversations.markUnread(convID, firstUnreadMessageID: "dm-4")
 
         runtime.handleNotificationResponse(

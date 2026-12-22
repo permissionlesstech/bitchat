@@ -812,6 +812,7 @@ final class AppRuntime {
                 BLEIncomingFileStore.activeForLifecycle?.flushPersistedReceiptsIfNeeded()
             }
             chatViewModel.setAppActive(false)
+            conversations.clearSessionUnreadAnchor()
             dependencies.setTorAppForeground(false)
             dependencies.torGoDormantOnBackground()
             chatViewModel.handleTorDidStop()

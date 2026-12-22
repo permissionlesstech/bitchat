@@ -353,7 +353,7 @@ final class AppRouteCoordinator {
             )
             return (resolvedPeerID, messageID)
         } else {
-            chatViewModel.ingestPushDecryptedStandardNIP17Message(
+            let resolvedPeerID = chatViewModel.ingestPushDecryptedStandardNIP17Message(
                 messageID: messageID,
                 content: content,
                 senderPubkeyHex: senderHex,
@@ -362,7 +362,7 @@ final class AppRouteCoordinator {
                 timestamp: createdAt,
                 markAsRead: markAsRead
             )
-            return (targetPeerID, messageID)
+            return (resolvedPeerID, messageID)
         }
     }
 
