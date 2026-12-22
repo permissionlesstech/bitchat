@@ -361,7 +361,7 @@ final class BLEService: NSObject, @unchecked Sendable {
     // fresh authenticated session per peer so a direct copy arriving right
     // after a faster relayed copy in a multi-link mesh still marks the peer's
     // bound direct link authenticated. Engine-confined.
-    var authenticatedHandshakePacketOwners = BoundedCache<PeerID, String>(capacity: 128, ttl: 15)
+    var authenticatedHandshakePacketOwners = BoundedCache<PeerID, String>(capacity: 128, ttl: 60)
     // Store-and-forward for directed messages when we have no links
     var pendingDirectedRelays = BLEDirectedRelaySpool()
     // Debounce for 'reconnected' logs

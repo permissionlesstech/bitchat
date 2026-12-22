@@ -531,10 +531,6 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     /// test's freshly constructed view model (surfaced as an order-dependent
     /// CI flake on a duplicated message ID), and tests never pollute
     /// `.standard`.
-    static func defaultReadReceiptsDefaults() -> UserDefaults {
-        makeDefaultReadReceiptsDefaults().defaults
-    }
-
     private static func makeDefaultReadReceiptsDefaults() -> (defaults: UserDefaults, suiteName: String?) {
         guard TestEnvironment.isRunningTests else { return (.standard, nil) }
         let suiteName = "chat.bitchat.tests.readReceipts.\(UUID().uuidString)"

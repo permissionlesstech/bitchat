@@ -1654,6 +1654,7 @@ struct BLEServiceCoreTests {
         let relayPeerID = PeerID(str: "1122334455667788")
         let relayLink = "central-relay"
         let directLink = "central-direct-peer"
+        let lateDirectLink = "central-direct-peer-late"
 
         let remoteNoise = makeNoiseService()
         let announcement = AnnouncementPacket(
@@ -1668,6 +1669,7 @@ struct BLEServiceCoreTests {
         ble._test_bindCentral(relayLink, to: relayPeerID)
         ble._test_seedConnectedPeer(remotePeerID, nickname: "peer")
         ble._test_bindCentral(directLink, to: remotePeerID)
+        ble._test_bindCentral(lateDirectLink, to: remotePeerID)
 
         // Start Noise XX from `ble` toward `remotePeerID`; `remoteNoise` replies with msg 2.
         let message1 = try ble._test_noiseInitiateHandshake(with: remotePeerID)
@@ -1706,9 +1708,11 @@ struct BLEServiceCoreTests {
             timeout: TestConstants.settleTimeout
         )
         try #require(established)
+        ble._test_fenceEngine()
         // Relay link must never be marked Noise-authenticated for remotePeerID.
         #expect(!ble._test_isNoiseAuthenticatedCentral(relayLink, for: remotePeerID))
         #expect(!ble._test_isNoiseAuthenticatedCentral(directLink, for: remotePeerID))
+        #expect(!ble._test_isNoiseAuthenticatedCentral(lateDirectLink, for: remotePeerID))
 
         // Direct duplicate of the exact completing handshake packet lands on
         // remotePeerID's bound direct link and promotes it.
@@ -1716,6 +1720,14 @@ struct BLEServiceCoreTests {
         ble._test_fenceEngine()
         #expect(!ble._test_isNoiseAuthenticatedCentral(relayLink, for: remotePeerID))
         #expect(ble._test_isNoiseAuthenticatedCentral(directLink, for: remotePeerID))
+
+        // Even after the short 3s ingress dedup window expires, a late direct
+        // duplicate of the exact completing handshake packet still promotes a
+        // bound direct link before `messageDeduplicator` drops it.
+        ble.onEngine { ble.ingressLinks.removeAll() }
+        ble._test_ingestFrame(directMsg2, link: .central(lateDirectLink))
+        ble._test_fenceEngine()
+        #expect(ble._test_isNoiseAuthenticatedCentral(lateDirectLink, for: remotePeerID))
 
         // A follow-up verified direct announce on `directLink` must NOT tear down
         // the freshly established session.

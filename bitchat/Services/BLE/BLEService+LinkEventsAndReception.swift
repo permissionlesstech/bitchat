@@ -904,6 +904,20 @@ extension BLEService {
         }
 
         let messageID = BLEIngressLinkRegistry.messageID(for: packet)
+        // A direct copy of the exact Noise handshake packet that just
+        // established `claimedSenderID`'s current session may arrive on
+        // their bound link right after a faster relayed copy already
+        // completed the handshake (either within `bleIngressRecordLifetimeSeconds`
+        // or after the short ingress record expires while `messageDeduplicator`
+        // still deduplicates the packet). Promote that direct link so a
+        // follow-up announce does not tear down the fresh session.
+        if packet.type == MessageType.noiseHandshake.rawValue,
+           packet.ttl == messageTTL,
+           linkBindings.boundPeer(for: link) == claimedSenderID,
+           noiseService.hasEstablishedSession(with: claimedSenderID),
+           authenticatedHandshakePacketOwners.value(for: claimedSenderID.toShort(), now: Date()) == messageID {
+            linkAuth.markAuthenticated(link, owner: claimedSenderID)
+        }
         let priorIngressPeers = ingressLinks.allPeerIDs(forMessageID: messageID)
         guard recordIngressIfNew(messageID: messageID, link: link, peerID: context.receivedFromPeerID) else {
             // A duplicate copy of an already signature-verified direct announce
@@ -915,18 +929,6 @@ extension BLEService {
                linkBindings.boundPeer(for: link) == nil,
                verifiedDirectAnnounceOwners.value(for: messageID, now: Date()) == claimedSenderID {
                 bindUnboundLinkAfterVerifiedDirectAnnounce(link, to: claimedSenderID)
-            }
-            // A direct copy of the exact Noise handshake packet that just
-            // established `claimedSenderID`'s current session may arrive on
-            // their bound link right after a faster relayed copy already
-            // completed the handshake. Promote that direct link so a follow-up
-            // announce does not tear down the fresh session.
-            if packet.type == MessageType.noiseHandshake.rawValue,
-               packet.ttl == messageTTL,
-               linkBindings.boundPeer(for: link) == claimedSenderID,
-               noiseService.hasEstablishedSession(with: claimedSenderID),
-               authenticatedHandshakePacketOwners.value(for: claimedSenderID.toShort(), now: Date()) == messageID {
-                linkAuth.markAuthenticated(link, owner: claimedSenderID)
             }
             // Broadcast duplicate suppression: if a distinct neighbor already
             // relayed this broadcast while our own relay is waiting in its
