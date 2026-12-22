@@ -162,7 +162,7 @@ struct MeshTopologyView: View {
                 }
                 context.draw(
                     Text(node.label)
-                        .font(.system(size: 10, design: fontDesign))
+                        .font(.bitchatSystem(size: 10, design: fontDesign))
                         .foregroundColor(node.isSelf ? palette.accent : palette.secondary),
                     at: CGPoint(x: center.x, y: center.y + radius + 4),
                     anchor: .top
