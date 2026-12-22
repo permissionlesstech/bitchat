@@ -4,11 +4,10 @@ import Foundation
 
 /// The narrow surface `ChatLifecycleCoordinator` needs from its owner.
 ///
-/// Follows the `ChatDeliveryContext` exemplar: the coordinator depends on the
-/// minimal context it actually uses instead of holding an `unowned` back-ref
-/// to the whole `ChatViewModel`. This keeps the coordinator independently
-/// testable (see `ChatLifecycleCoordinatorContextTests`) and makes its true
-/// dependencies explicit.
+/// Follows the `ChatDeliveryContext` / `ChatMediaTransferContext` exemplar:
+/// the coordinator depends on the minimal context it actually uses instead of
+/// holding an `unowned` back-ref to the whole `ChatViewModel`. Held `weak` so
+/// owner teardown can never trap (see `ChatLifecycleCoordinatorContextTests`).
 @MainActor
 protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContext {
     // MARK: Chat & receipt state
@@ -59,6 +58,7 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     @discardableResult
     func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool
     func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity)
+    func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, in peerID: PeerID)
 
     // MARK: Nostr & geohash
     func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity
@@ -69,6 +69,17 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     /// Confirms the Noise identity key is still present in the keychain.
     @discardableResult
     func verifyIdentityKeyExists() -> Bool
+}
+
+extension ChatLifecycleContext {
+    func sendGeohashReadReceipt(
+        _ messageID: String,
+        toRecipientHex recipientHex: String,
+        from identity: NostrIdentity,
+        in _: PeerID
+    ) {
+        sendGeohashReadReceipt(messageID, toRecipientHex: recipientHex, from: identity)
+    }
 }
 
 extension ChatViewModel: ChatLifecycleContext {
@@ -111,6 +122,17 @@ extension ChatViewModel: ChatLifecycleContext {
     }
 
     func stopMeshServices() {
+        #if os(iOS)
+        // On iOS, `applicationWillTerminate` fires during OS background
+        // termination as well as user force-quit (where iOS tears down BLE on
+        // its own). Calling `stopScan`/`stopAdvertising`/`cancelPeripheralConnection`
+        // here clears CoreBluetooth State Restoration and stops iOS from
+        // relaunching bitchat when a nearby peer appears.
+        if let backgroundLifecycle = meshService as? MeshBackgroundLifecycleControlling {
+            backgroundLifecycle.prepareForSystemTerminationPreservingRestoration()
+            return
+        }
+        #endif
         meshService.stopServices()
     }
 
@@ -133,7 +155,7 @@ extension ChatViewModel: ChatLifecycleContext {
 @MainActor
 final class ChatLifecycleCoordinator {
     static let screenshotDebounceSeconds: TimeInterval = 1.5
-    private unowned let context: any ChatLifecycleContext
+    private weak var context: (any ChatLifecycleContext)?
     private let now: () -> Date
     private var lastScreenshotNotificationAtByPeer: [PeerID: Date] = [:]
     private var activeReadPassGeneration: UInt64 = 0
@@ -148,6 +170,7 @@ final class ChatLifecycleCoordinator {
     }
 
     func handleDidBecomeActive() {
+        guard let context else { return }
         context.refreshBluetoothState()
         activeReadPassGeneration &+= 1
         pendingActiveReadPeer = nil
@@ -161,13 +184,12 @@ final class ChatLifecycleCoordinator {
 
         pendingActiveReadPeer = peerID
         let generation = activeReadPassGeneration
-        let context = self.context
-        context.scheduleOnMainAfter(TransportConfig.uiAnimationMediumSeconds) { [weak self, weak context] in
+        context.scheduleOnMainAfter(TransportConfig.uiAnimationMediumSeconds) { [weak self] in
             guard let self,
                   self.activeReadPassGeneration == generation,
                   let scheduledPeerID = self.pendingActiveReadPeer else { return }
             self.pendingActiveReadPeer = nil
-            guard let context,
+            guard let context = self.context,
                   context.isAppActive,
                   context.selectedPrivateChatPeer == scheduledPeerID else { return }
             context.markPrivateMessagesAsRead(from: scheduledPeerID)
@@ -181,6 +203,7 @@ final class ChatLifecycleCoordinator {
     }
 
     func handleScreenshotCaptured() {
+        guard let context else { return }
         let currentTime = now()
         pruneExpiredScreenshotNotifications(at: currentTime)
 
@@ -228,16 +251,19 @@ final class ChatLifecycleCoordinator {
     }
 
     func saveIdentityState() {
+        guard let context else { return }
         context.forceSaveIdentity()
         context.verifyIdentityKeyExists()
     }
 
     func applicationWillTerminate() {
+        guard let context else { return }
         context.stopMeshServices()
         saveIdentityState()
     }
 
     func markPrivateMessagesAsRead(from peerID: PeerID) {
+        guard let context else { return }
         context.markChatAsRead(from: peerID)
 
         // Group chats are keyed under a virtual group_ peerID; no member IS the
@@ -277,13 +303,8 @@ final class ChatLifecycleCoordinator {
                   NostrPeerInteropStore.shared.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true else {
                 return
             }
-            let geohash: String? = context.geohashForGeoDM(peerID) ?? {
-                if case .location(let channel) = context.activeChannel {
-                    return channel.geohash
-                }
-                return nil
-            }()
-            guard let geohash,
+            // Only the thread's own geohash signs, never the active channel's.
+            guard let geohash = context.geohashForGeoDM(peerID),
                   let identity = try? context.deriveNostrIdentity(forGeohash: geohash) else {
                 return
             }
@@ -299,7 +320,8 @@ final class ChatLifecycleCoordinator {
                 context.sendGeohashReadReceipt(
                     message.id,
                     toRecipientHex: recipientHex,
-                    from: identity
+                    from: identity,
+                    in: peerID
                 )
                 context.markReadReceiptSent(message.id, in: peerID)
             }
@@ -361,15 +383,31 @@ final class ChatLifecycleCoordinator {
     }
 
     func getPrivateChatMessages(for peerID: PeerID) -> [BitchatMessage] {
-        var combined: [BitchatMessage] = []
+        guard let context else { return [] }
+        let primary = context.privateMessages(for: peerID)
         var visited: Set<PeerID> = [peerID]
-        combined.append(contentsOf: context.privateMessages(for: peerID))
+        var extraMessages: [[BitchatMessage]] = []
 
         for alias in resolvedReadAliases(for: peerID).allUnreadAliases where visited.insert(alias).inserted {
-            combined.append(contentsOf: context.privateMessages(for: alias))
+            let aliasMessages = context.privateMessages(for: alias)
+            if !aliasMessages.isEmpty {
+                extraMessages.append(aliasMessages)
+            }
+        }
+
+        // Fast zero-copy path: when no alias thread holds messages, the primary
+        // conversation's messages are already deduplicated and timestamp-ordered.
+        guard !extraMessages.isEmpty else {
+            return primary
+        }
+
+        var combined = primary
+        for chunk in extraMessages {
+            combined.append(contentsOf: chunk)
         }
 
         var bestByID: [String: BitchatMessage] = [:]
+        bestByID.reserveCapacity(combined.count)
         for message in combined {
             if let existing = bestByID[message.id] {
                 let existingRank = deliveryStatusRank(existing.deliveryStatus)
@@ -398,6 +436,9 @@ private extension ChatLifecycleCoordinator {
     }
 
     func resolvedReadAliases(for peerID: PeerID) -> ResolvedReadAliases {
+        guard let context else {
+            return ResolvedReadAliases(noiseKeyPeerID: nil, shortAlias: nil, nostrAlias: nil)
+        }
         let contextAliases = context.peerUnreadAliases(for: peerID)
         let noiseKeyPeerID: PeerID? = contextAliases.noiseKeyPeerID ?? {
             if (peerID.prefix == .empty || peerID.prefix == .noise),
@@ -423,7 +464,7 @@ private extension ChatLifecycleCoordinator {
     /// Returns whether the notice actually went out, so the caller can keep
     /// the local echo honest.
     func sendPrivateScreenshotNotificationIfPossible(_ message: String, to peerID: PeerID) -> Bool {
-        guard let peerNickname = context.peerNickname(for: peerID) else { return false }
+        guard let context, let peerNickname = context.peerNickname(for: peerID) else { return false }
 
         let sessionState = context.noiseSessionState(for: peerID)
         switch sessionState {
@@ -446,6 +487,7 @@ private extension ChatLifecycleCoordinator {
     }
 
     func appendPrivateScreenshotNotice(for peerID: PeerID) {
+        guard let context else { return }
         let notice = BitchatMessage(
             sender: "system",
             content: String(localized: "system.screenshot.you", defaultValue: "you took a screenshot", comment: "Local system line after your screenshot notice was sent to the DM peer"),

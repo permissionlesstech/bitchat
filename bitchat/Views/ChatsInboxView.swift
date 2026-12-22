@@ -15,7 +15,6 @@ import SwiftUI
 
 struct ChatsInboxView: View {
     @Environment(AppChromeModel.self) private var appChromeModel
-    @Environment(PublicChatModel.self) private var publicChatModel
     @Environment(PeerListModel.self) private var peerListModel
     @Environment(PrivateConversationModel.self) private var privateConversationModel
     @Environment(\.colorScheme) private var colorScheme
@@ -34,9 +33,7 @@ struct ChatsInboxView: View {
     let onSwitchToNearby: () -> Void
     let onSwitchToPlaces: () -> Void
 
-    @State private var searchQuery = ""
     @State private var debouncedSearchQuery = ""
-    @State private var searchDebounceTask: Task<Void, Never>?
     @State private var pendingDeleteRow: InboxChatRow?
 
     private static let relativeFormatter: RelativeDateTimeFormatter = {
@@ -50,9 +47,10 @@ struct ChatsInboxView: View {
             if peerListModel.inboxRows.isEmpty {
                 VStack(spacing: 0) {
                     banners
-                    if peerListModel.reachableMeshPeerCount > 0 || publicChatModel.unreadMeshMessageCount > 0 {
-                        nearbyBanner
-                    }
+                    InboxNearbyBanner(
+                        reachableMeshPeerCount: peerListModel.reachableMeshPeerCount,
+                        onSwitchToNearby: onSwitchToNearby
+                    )
                     emptyInboxState
                 }
                 .padding(.top, (!usesVerticalChromeRail && theme.usesGlassChrome) ? floatingTopInset : 0)
@@ -153,142 +151,18 @@ struct ChatsInboxView: View {
                 accessibilityLabel: String(localized: "chats.accessibility.add_friend", defaultValue: "Invite or add friend", comment: "Accessibility label for add friend toolbar button"),
                 action: onOpenAddFriend
             )
+            .accessibilityIdentifier("bitchat.inbox.add_friend")
 
             TopBarIconButton(
                 systemImage: "person.3.fill",
                 accessibilityLabel: String(localized: "chats.accessibility.new_group", defaultValue: "New group", comment: "Accessibility label for new group toolbar button"),
                 action: onOpenCreateGroup
             )
+            .accessibilityIdentifier("bitchat.inbox.new_group")
         }
         .stealthTripleTapPanicWipe {
             appChromeModel.requestPanicWipe()
         }
-    }
-
-    private var nearbyBanner: some View {
-        let unreadCount = publicChatModel.unreadMeshMessageCount
-        let hasUnread = unreadCount > 0
-        return Button(action: onSwitchToNearby) {
-            HStack(spacing: 10) {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: "antenna.radiowaves.left.and.right")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(palette.accentBlue)
-                    if hasUnread {
-                        Circle()
-                            .fill(palette.alertRed)
-                            .frame(width: 7, height: 7)
-                            .offset(x: 3, y: -2)
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(
-                        hasUnread
-                            ? (unreadCount == 1
-                                ? String(localized: "chats.nearby_banner.unread_one", defaultValue: "New message in Nearby", comment: "Banner headline in Chats tab when 1 unread message arrived in Nearby mesh")
-                                : String(
-                                    format: String(localized: "chats.nearby_banner.unread_many", defaultValue: "%lld new messages in Nearby", comment: "Banner headline in Chats tab when multiple unread messages arrived in Nearby mesh"),
-                                    locale: .current,
-                                    unreadCount
-                                ))
-                            : (peerListModel.reachableMeshPeerCount == 1
-                                ? String(localized: "chats.nearby_banner.one", defaultValue: "1 person nearby on Bluetooth mesh", comment: "Banner in Chats tab when 1 BLE peer is reachable")
-                                : String(
-                                    format: String(localized: "chats.nearby_banner.many", defaultValue: "%lld people nearby on Bluetooth mesh", comment: "Banner in Chats tab when multiple BLE peers are reachable"),
-                                    locale: .current,
-                                    peerListModel.reachableMeshPeerCount
-                                ))
-                    )
-                    .bitchatFont(size: 13, weight: hasUnread ? .semibold : .medium)
-                    .foregroundColor(palette.primary)
-                    .lineLimit(1)
-
-                    if let preview = publicChatModel.latestUnreadMeshPreview, hasUnread {
-                        Text(verbatim: "@\(preview.sender): \(preview.text)")
-                            .bitchatFont(size: 12)
-                            .foregroundColor(palette.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                }
-
-                Spacer(minLength: 4)
-
-                if hasUnread {
-                    Text(verbatim: "\(unreadCount)")
-                        .bitchatFont(size: 11, weight: .bold)
-                        .foregroundColor(palette.accentForeground)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(palette.accentBlue)
-                        .clipShape(Capsule())
-                }
-
-                Image(systemName: "chevron.right")
-                    .font(.system(size: ChromeMetrics.rowChevronSize, weight: .semibold))
-                    .flipsForRightToLeftLayoutDirection(true)
-                    .foregroundColor(palette.secondary)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(palette.accentBlue.opacity(hasUnread ? 0.16 : 0.12))
-            .overlay(
-                RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous)
-                    .stroke(palette.accentBlue.opacity(hasUnread ? 0.35 : 0.22), lineWidth: 1)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous))
-            .padding(.horizontal, 14)
-            .padding(.top, 10)
-            .padding(.bottom, 4)
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var searchBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundColor(palette.secondary)
-
-            TextField(
-                String(localized: "chats.search.placeholder", defaultValue: "Search chats and messages", comment: "Search bar placeholder in Chats inbox"),
-                text: $searchQuery
-            )
-            .textFieldStyle(.plain)
-            .bitchatFont(size: 14)
-            .foregroundColor(palette.primary)
-            .autocorrectionDisabled(true)
-            #if os(iOS)
-            .textInputAutocapitalization(.never)
-            .submitLabel(.search)
-            #endif
-
-            if !searchQuery.isEmpty {
-                Button {
-                    searchDebounceTask?.cancel()
-                    searchQuery = ""
-                    debouncedSearchQuery = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 14))
-                        .foregroundColor(palette.secondary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(String(localized: "common.clear", defaultValue: "Clear", comment: "Clear search query button"))
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(palette.cardBackground)
-        .overlay(
-            RoundedRectangle(cornerRadius: palette.buttonRadius, style: .continuous)
-                .stroke(palette.cardBorder, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: palette.buttonRadius, style: .continuous))
-        .padding(.horizontal, 14)
-        .padding(.top, 8)
-        .padding(.bottom, 6)
     }
 
     @ViewBuilder
@@ -305,26 +179,15 @@ struct ChatsInboxView: View {
                     .listRowBackground(Color.clear)
             }
 
-            if peerListModel.reachableMeshPeerCount > 0 || publicChatModel.unreadMeshMessageCount > 0 {
-                nearbyBanner
-                    .listRowInsets(EdgeInsets())
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
-            }
+            InboxNearbyBanner(
+                reachableMeshPeerCount: peerListModel.reachableMeshPeerCount,
+                onSwitchToNearby: onSwitchToNearby
+            )
+            .listRowInsets(EdgeInsets())
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
 
-            searchBar
-                .onChange(of: searchQuery) { _, newValue in
-                    searchDebounceTask?.cancel()
-                    if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        debouncedSearchQuery = ""
-                        return
-                    }
-                    searchDebounceTask = Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 80_000_000)
-                        guard !Task.isCancelled else { return }
-                        debouncedSearchQuery = newValue
-                    }
-                }
+            InboxSearchBar(debouncedQuery: $debouncedSearchQuery)
                 .listRowInsets(EdgeInsets())
                 .listRowSeparator(.hidden)
                 .listRowBackground(Color.clear)
@@ -332,7 +195,7 @@ struct ChatsInboxView: View {
             if displayedRows.isEmpty && !debouncedSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
-                        .font(.system(size: 24))
+                        .font(.bitchatSystem(size: 24))
                         .foregroundColor(palette.secondary.opacity(0.6))
                     Text(String(localized: "chats.search.no_results", defaultValue: "No matching chats", comment: "Empty state shown when inbox search finds no matches"))
                         .bitchatFont(size: 14, weight: .medium)
@@ -570,7 +433,7 @@ struct ChatsInboxView: View {
 
                     if row.disappearingTimer != .off {
                         Image(systemName: row.disappearingTimer.iconName)
-                            .font(.system(size: 11))
+                            .font(.bitchatSystem(size: 11))
                             .foregroundColor(palette.secondary)
                     }
 
@@ -592,12 +455,12 @@ struct ChatsInboxView: View {
                     Spacer(minLength: 4)
                     if row.isMuted {
                         Image(systemName: "bell.slash.fill")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.bitchatSystem(size: 11, weight: .medium))
                             .foregroundColor(palette.secondary)
                     }
                     if row.isPinned {
                         Image(systemName: "pin.fill")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.bitchatSystem(size: 11, weight: .medium))
                             .foregroundColor(Color.orange)
                     }
                     if row.hasUnread {
@@ -623,7 +486,7 @@ struct ChatsInboxView: View {
                 .frame(width: 44, height: 44)
             if row.isGroup {
                 Image(systemName: "person.3.fill")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.bitchatSystem(size: 16, weight: .semibold))
                     .foregroundColor(tint)
             } else {
                 Text(String(row.displayName.prefix(1)).uppercased())
@@ -638,19 +501,19 @@ struct ChatsInboxView: View {
         switch reachability {
         case .meshConnected:
             Image(systemName: "antenna.radiowaves.left.and.right")
-                .font(.system(size: 11))
+                .font(.bitchatSystem(size: 11))
                 .foregroundColor(palette.accentBlue)
         case .meshReachable:
             Image(systemName: "point.3.filled.connected.trianglepath.dotted")
-                .font(.system(size: 11))
+                .font(.bitchatSystem(size: 11))
                 .foregroundColor(palette.accentBlue)
         case .nostr:
             Image(systemName: "globe")
-                .font(.system(size: 11))
+                .font(.bitchatSystem(size: 11))
                 .foregroundColor(.purple)
         case .group:
             Image(systemName: "lock.fill")
-                .font(.system(size: 10))
+                .font(.bitchatSystem(size: 10))
                 .foregroundColor(palette.secondary)
         case .offline:
             EmptyView()
@@ -663,7 +526,7 @@ struct ChatsInboxView: View {
                 Spacer(minLength: 36)
 
                 Image(systemName: "bubble.left.and.bubble.right.fill")
-                    .font(.system(size: 42))
+                    .font(.bitchatSystem(size: 42))
                     .foregroundColor(palette.accent)
                     .padding(18)
                     .background(palette.accent.opacity(0.14))
@@ -760,6 +623,169 @@ struct ChatsInboxView: View {
                 Spacer(minLength: 24)
             }
             .frame(maxWidth: .infinity)
+        }
+    }
+}
+
+/// Isolated nearby-mesh banner observing `PublicChatModel` locally so BLE mesh
+/// chatter never invalidates `ChatsInboxView.body` or re-diffs the inbox list.
+private struct InboxNearbyBanner: View {
+    @Environment(PublicChatModel.self) private var publicChatModel
+    @ThemedPalette private var palette
+
+    let reachableMeshPeerCount: Int
+    let onSwitchToNearby: () -> Void
+
+    var body: some View {
+        let unreadCount = publicChatModel.unreadMeshMessageCount
+        let hasUnread = unreadCount > 0
+        if reachableMeshPeerCount > 0 || hasUnread {
+            Button(action: onSwitchToNearby) {
+                HStack(spacing: 10) {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "antenna.radiowaves.left.and.right")
+                            .font(.bitchatSystem(size: 14, weight: .semibold))
+                            .foregroundColor(palette.accentBlue)
+                        if hasUnread {
+                            Circle()
+                                .fill(palette.alertRed)
+                                .frame(width: 7, height: 7)
+                                .offset(x: 3, y: -2)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(
+                            hasUnread
+                                ? (unreadCount == 1
+                                    ? String(localized: "chats.nearby_banner.unread_one", defaultValue: "New message in Nearby", comment: "Banner headline in Chats tab when 1 unread message arrived in Nearby mesh")
+                                    : String(
+                                        format: String(localized: "chats.nearby_banner.unread_many", defaultValue: "%lld new messages in Nearby", comment: "Banner headline in Chats tab when multiple unread messages arrived in Nearby mesh"),
+                                        locale: .current,
+                                        unreadCount
+                                    ))
+                                : (reachableMeshPeerCount == 1
+                                    ? String(localized: "chats.nearby_banner.one", defaultValue: "1 person nearby on Bluetooth mesh", comment: "Banner in Chats tab when 1 BLE peer is reachable")
+                                    : String(
+                                        format: String(localized: "chats.nearby_banner.many", defaultValue: "%lld people nearby on Bluetooth mesh", comment: "Banner in Chats tab when multiple BLE peers are reachable"),
+                                        locale: .current,
+                                        reachableMeshPeerCount
+                                    ))
+                        )
+                        .bitchatFont(size: 13, weight: hasUnread ? .semibold : .medium)
+                        .foregroundColor(palette.primary)
+                        .lineLimit(1)
+
+                        if let preview = publicChatModel.latestUnreadMeshPreview, hasUnread {
+                            Text(verbatim: "@\(preview.sender): \(preview.text)")
+                                .bitchatFont(size: 12)
+                                .foregroundColor(palette.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if hasUnread {
+                        Text(verbatim: "\(unreadCount)")
+                            .bitchatFont(size: 11, weight: .bold)
+                            .foregroundColor(palette.accentForeground)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(palette.accentBlue)
+                            .clipShape(Capsule())
+                    }
+
+                    Image(systemName: "chevron.right")
+                        .font(.bitchatSystem(size: ChromeMetrics.rowChevronSize, weight: .semibold))
+                        .flipsForRightToLeftLayoutDirection(true)
+                        .foregroundColor(palette.secondary)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(palette.accentBlue.opacity(hasUnread ? 0.16 : 0.12))
+                .overlay(
+                    RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous)
+                        .stroke(palette.accentBlue.opacity(hasUnread ? 0.35 : 0.22), lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: palette.cardRadius, style: .continuous))
+                .padding(.horizontal, 14)
+                .padding(.top, 10)
+                .padding(.bottom, 4)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+}
+
+/// Isolated search bar owning draft text and debounce state so per-keystroke
+/// updates do not re-evaluate `ChatsInboxView.body` or re-diff the inbox list.
+private struct InboxSearchBar: View {
+    @ThemedPalette private var palette
+    @Binding var debouncedQuery: String
+
+    @State private var draftQuery = ""
+    @State private var debounceTask: Task<Void, Never>?
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.bitchatSystem(size: 13, weight: .medium))
+                .foregroundColor(palette.secondary)
+
+            TextField(
+                String(localized: "chats.search.placeholder", defaultValue: "Search chats and messages", comment: "Search bar placeholder in Chats inbox"),
+                text: $draftQuery
+            )
+            .textFieldStyle(.plain)
+            .bitchatFont(size: 14)
+            .foregroundColor(palette.primary)
+            .autocorrectionDisabled(true)
+            #if os(iOS)
+            .textInputAutocapitalization(.never)
+            .submitLabel(.search)
+            #endif
+
+            if !draftQuery.isEmpty {
+                Button {
+                    debounceTask?.cancel()
+                    draftQuery = ""
+                    debouncedQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.bitchatSystem(size: 14))
+                        .foregroundColor(palette.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(String(localized: "common.clear", defaultValue: "Clear", comment: "Clear search query button"))
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(palette.cardBackground)
+        .overlay(
+            RoundedRectangle(cornerRadius: palette.buttonRadius, style: .continuous)
+                .stroke(palette.cardBorder, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: palette.buttonRadius, style: .continuous))
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+        .padding(.bottom, 6)
+        .onChange(of: draftQuery) { _, newValue in
+            debounceTask?.cancel()
+            if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                debouncedQuery = ""
+                return
+            }
+            debounceTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                guard !Task.isCancelled else { return }
+                debouncedQuery = newValue
+            }
+        }
+        .onDisappear {
+            debounceTask?.cancel()
         }
     }
 }
