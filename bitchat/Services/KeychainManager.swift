@@ -298,21 +298,34 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
 
     static func shareKeychainAccessGroup(
         primaryService: String,
-        bundle: Bundle = .main
+        appIdentifierPrefix: String?,
+        developmentTeamID: String? = nil,
+        shareKeychainGroup: String? = nil
     ) -> String? {
         guard let prefix = resolvedAppIdentifierPrefix(
-            appIdentifierPrefix: bundle.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String,
-            developmentTeamID: bundle.object(forInfoDictionaryKey: "DevelopmentTeamID") as? String
+            appIdentifierPrefix: appIdentifierPrefix,
+            developmentTeamID: developmentTeamID
         ) else {
             return nil
         }
-        if let rawGroup = (bundle.object(forInfoDictionaryKey: "ShareKeychainGroup") as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
+        if let rawGroup = shareKeychainGroup?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawGroup.isEmpty,
            !rawGroup.contains("$(") {
             return "\(prefix)\(rawGroup)"
         }
         return "\(prefix)\(primaryService).share"
+    }
+
+    static func shareKeychainAccessGroup(
+        primaryService: String,
+        bundle: Bundle = .main
+    ) -> String? {
+        shareKeychainAccessGroup(
+            primaryService: primaryService,
+            appIdentifierPrefix: bundle.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String,
+            developmentTeamID: bundle.object(forInfoDictionaryKey: "DevelopmentTeamID") as? String,
+            shareKeychainGroup: bundle.object(forInfoDictionaryKey: "ShareKeychainGroup") as? String
+        )
     }
 
     static func pushKeychainAccessGroup(
@@ -405,6 +418,29 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
         status == errSecSuccess
             || status == errSecItemNotFound
             || status == -34018
+    }
+
+    /// Bulk-deletes every declared keychain access group (historical app group,
+    /// shared Push Notification Service Extension group, and shared Share
+    /// Extension group) even after one failure so extension-shared secrets
+    /// cannot survive uninstall/reinstall or panic wipe if enumeration misses them.
+    static func deleteApplicationOwnedAccessGroups(
+        appGroup: String,
+        pushAccessGroup: String?,
+        shareAccessGroup: String?,
+        deleteAccessGroup: (String) -> OSStatus
+    ) -> Bool {
+        var seen = Set<String>()
+        let accessGroups = ([appGroup] + [pushAccessGroup, shareAccessGroup].compactMap { $0 })
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        var completed = true
+        for accessGroup in accessGroups {
+            let status = deleteAccessGroup(accessGroup)
+            if !completedApplicationGroupDelete(status: status) {
+                completed = false
+            }
+        }
+        return completed
     }
 
     #if os(iOS)
@@ -992,45 +1028,29 @@ final class KeychainManager: KeychainManagerProtocol, @unchecked Sendable {
                 return status
             }
 
-        // Historical builds attempted this application-group identifier as a
-        // keychain access group. It is not currently entitled, so -34018
-        // means the scope is inapplicable rather than partially deleted.
-        let groupQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrAccessGroup as String: appGroup
-        ]
-        let groupStatus = SecItemDelete(groupQuery as CFDictionary)
-        var groupCompleted = Self.completedApplicationGroupDelete(
-            status: groupStatus
-        )
-        if !groupCompleted {
-            SecureLogger.error(
-                NSError(domain: "Keychain", code: Int(groupStatus)),
-                context: "Unable to delete historical application-group keychain items",
-                category: .keychain
-            )
-        }
-
-        // Delete the shared Notification Service Extension keychain access group
-        // (`$(AppIdentifierPrefix)chat.bitchat.push`) so a mirrored Nostr private
-        // key can never survive uninstall/reinstall or panic wipe.
-        if let pushAccessGroup {
-            let pushGroupQuery: [String: Any] = [
+        // Bulk-delete the historical app-group scope plus the shared Push
+        // Notification Service Extension (`*.push`) and Share Extension
+        // (`*.share`) keychain access groups so mirrored/staged extension keys
+        // can never survive uninstall/reinstall or panic wipe even if
+        // enumeration misses them.
+        let groupCompleted = Self.deleteApplicationOwnedAccessGroups(
+            appGroup: appGroup,
+            pushAccessGroup: pushAccessGroup,
+            shareAccessGroup: shareAccessGroup
+        ) { accessGroup in
+            let query: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
-                kSecAttrAccessGroup as String: pushAccessGroup
+                kSecAttrAccessGroup as String: accessGroup
             ]
-            let pushGroupStatus = SecItemDelete(pushGroupQuery as CFDictionary)
-            let pushGroupCompleted = Self.completedApplicationGroupDelete(
-                status: pushGroupStatus
-            )
-            if !pushGroupCompleted {
-                groupCompleted = false
+            let status = SecItemDelete(query as CFDictionary)
+            if !Self.completedApplicationGroupDelete(status: status) {
                 SecureLogger.error(
-                    NSError(domain: "Keychain", code: Int(pushGroupStatus)),
-                    context: "Unable to delete shared push keychain access-group items",
+                    NSError(domain: "Keychain", code: Int(status)),
+                    context: "Unable to delete keychain access-group items for \(accessGroup)",
                     category: .keychain
                 )
             }
+            return status
         }
 
         var markerCompleted = true
