@@ -214,6 +214,28 @@ struct ChatViewModelEncryptedHistoryTests {
         #expect(InboxMutedChats.mutedKeys(in: defaults).contains(canonical))
     }
 
+    @Test("Marking a chat read from the inbox clears its delivered notifications, marking it unread does not")
+    func inboxMarkReadClearsDeliveredNotifications() {
+        var cleared: [Set<String>] = []
+        var dependencies = NotificationService.Dependencies.noop
+        dependencies.removeDeliveredForThreads = { cleared.append($0) }
+        let (vm, _, url, defaults, suiteName) = makeViewModel(
+            notificationService: NotificationService(isRunningTestsProvider: { false }, dependencies: dependencies)
+        )
+        defer {
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        let peer = PeerID(str: "aabbccddeeff0011")
+
+        vm.setInboxConversationUnread(true, for: peer, pinKey: peer.id)
+        #expect(cleared.isEmpty)
+
+        vm.setInboxConversationUnread(false, for: peer, pinKey: peer.id)
+        #expect(cleared.count == 1)
+        #expect(cleared.first?.contains(NotificationService.directThreadID(for: peer.id)) == true)
+    }
+
     @Test("setInboxConversationUnread and deleteInboxConversation update unread state, timers, and tombstones")
     func inboxUnreadToggleAndDeleteConversation() {
         let (vm, _, url, defaults, suiteName) = makeViewModel()

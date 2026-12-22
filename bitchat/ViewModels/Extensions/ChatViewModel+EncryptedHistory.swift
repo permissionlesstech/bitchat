@@ -505,6 +505,18 @@ extension ChatViewModel {
                 markPrivateChatRead(target)
             }
         }
+        if !unread {
+            var threads: Set<String> = []
+            for target in targetPeerIDs {
+                if target.isGroup {
+                    threads.insert(NotificationService.groupThreadID(for: target))
+                } else {
+                    threads.insert(NotificationService.directThreadID(for: target.id))
+                    threads.insert(NotificationService.directThreadID(for: canonicalMuteKey(for: target)))
+                }
+            }
+            notificationService.removeDeliveredNotifications(forThreadIdentifiers: threads)
+        }
         flushPersistedPrivateHistorySynchronously()
     }
 
