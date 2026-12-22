@@ -186,7 +186,7 @@ final class LocationChannelsModel {
     }
 
     private func mirror<Value: Equatable>(
-        _ read: @escaping @MainActor () -> Value?,
+        _ read: @escaping @MainActor @Sendable () -> Value?,
         to keyPath: ReferenceWritableKeyPath<LocationChannelsModel, Value>
     ) {
         ObservationToken.observe(read) { [weak self] value in

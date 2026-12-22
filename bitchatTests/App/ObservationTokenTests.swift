@@ -81,8 +81,9 @@ struct ObservationTokenTests {
         await TestHelpers.waitForMainQueueTurn()
         #expect(received.isEmpty)
 
-        // Writing the same value still triggers @Observable willSet,
-        // but the Equatable overload suppresses duplicate delivery.
+        // `@Observable` reports nothing for an equal write. A value that changes
+        // and returns in one turn is reported, so it reaches the Equatable check.
+        model.label = "temporary"
         model.label = "initial"
         await TestHelpers.waitForMainQueueTurn()
         #expect(received.isEmpty)

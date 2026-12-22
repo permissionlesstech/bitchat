@@ -17,10 +17,14 @@ import Observation
 /// Cancellable handle for a continuous main-actor `withObservationTracking` loop.
 ///
 /// Mirrors Combine's `AnyCancellable` lifecycle:
-/// - Automatically stops tracking when deallocated (weak capture in callbacks).
+/// - Automatically stops tracking when deallocated (weak capture in callbacks),
+///   so the caller must keep the token.
 /// - Can be explicitly stopped with `cancel()`.
-/// - Re-arms tracking before invoking `onChange` so consecutive mutations are
-///   never missed, delivering changes on the next main-actor turn after `didSet`.
+/// - Re-arms tracking before invoking `onChange`, on the next main-actor turn
+///   after `didSet`. Changes made before that turn arrive as one call.
+///
+/// `@Observable` does not report a write of an equal value, so a store must not
+/// use one to signal a change.
 @MainActor
 final class ObservationToken: Hashable {
     private var isCancelled = false
@@ -47,11 +51,10 @@ final class ObservationToken: Hashable {
     /// `onChange` on the next main-actor turn whenever any tracked property changes.
     /// When `emitInitial` is `true`, also invokes `onChange` once on the next
     /// main-actor turn unless the token is cancelled or deallocated first.
-    @discardableResult
     static func observe(
-        _ track: @escaping @MainActor () -> Void,
+        _ track: @escaping @MainActor @Sendable () -> Void,
         emitInitial: Bool = false,
-        onChange: @escaping @MainActor () -> Void
+        onChange: @escaping @MainActor @Sendable () -> Void
     ) -> ObservationToken {
         let token = ObservationToken()
         token.arm(track: track, onChange: onChange)
@@ -72,11 +75,10 @@ final class ObservationToken: Hashable {
     /// When `emitInitial` is `true`, also delivers the initial value captured at
     /// registration on the next main-actor turn unless the token is cancelled or
     /// deallocated first (matching `@Published.removeDuplicates().receive(on: DispatchQueue.main)`).
-    @discardableResult
     static func observe<Value: Equatable>(
-        _ read: @escaping @MainActor () -> Value,
+        _ read: @escaping @MainActor @Sendable () -> Value,
         emitInitial: Bool = false,
-        onChange: @escaping @MainActor (Value) -> Void
+        onChange: @escaping @MainActor @Sendable (Value) -> Void
     ) -> ObservationToken {
         let token = ObservationToken()
         let box = ValueBox<Value>()
@@ -98,7 +100,7 @@ final class ObservationToken: Hashable {
     /// that replays the current value on subscription (matching `@Published`)
     /// and emits subsequent changes until the subscriber cancels.
     static func publisher<Value>(
-        _ read: @escaping @MainActor () -> Value
+        _ read: @escaping @MainActor @Sendable () -> Value
     ) -> AnyPublisher<Value, Never> {
         Deferred {
             MainActor.assumeIsolated {
@@ -119,8 +121,8 @@ final class ObservationToken: Hashable {
     }
 
     private func arm(
-        track: @escaping @MainActor () -> Void,
-        onChange: @escaping @MainActor () -> Void
+        track: @escaping @MainActor @Sendable () -> Void,
+        onChange: @escaping @MainActor @Sendable () -> Void
     ) {
         guard !isCancelled else { return }
         withObservationTracking {
@@ -138,8 +140,8 @@ final class ObservationToken: Hashable {
 
     private func armValue<Value: Equatable>(
         box: ValueBox<Value>,
-        read: @escaping @MainActor () -> Value,
-        onChange: @escaping @MainActor (Value) -> Void
+        read: @escaping @MainActor @Sendable () -> Value,
+        onChange: @escaping @MainActor @Sendable (Value) -> Void
     ) {
         guard !isCancelled else { return }
         var current: Value?
