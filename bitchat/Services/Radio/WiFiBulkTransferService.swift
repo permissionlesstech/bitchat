@@ -454,7 +454,7 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
         return probes.filter { $0 !== connection }
     }
 
-    private func streamBytes(
+    func streamBytes(
         _ data: Data,
         over connection: NWConnection,
         onProgress: @escaping @Sendable (Double) -> Void,
@@ -478,9 +478,11 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
             let end = min(offset + sliceSize, total)
             let chunk = data.subdata(in: offset..<end)
             let isLast = end >= total
+            // Use one context for all slices. Network.framework holds back a slice
+            // in a new context until the message in the old context is complete.
             connection.send(
                 content: chunk,
-                contentContext: isLast ? .finalMessage : .defaultMessage,
+                contentContext: .finalMessage,
                 isComplete: isLast,
                 completion: .contentProcessed { error in
                     if let error {
