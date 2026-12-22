@@ -95,6 +95,29 @@ struct MediaRetentionTests {
     }
 
     @Test
+    func retentionSweepLeavesDirectoriesAndSymlinks() throws {
+        let root = makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = BLEIncomingFileStore(baseDirectory: root)
+        let incoming = try store.incomingDirectory(subdirectory: "images/incoming")
+        let old = Date(timeIntervalSinceNow: -30 * 24 * 60 * 60)
+
+        let nested = incoming.appendingPathComponent("nested", isDirectory: true)
+        let inner = try write("inner.jpg", in: nested, modified: old)
+        try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: nested.path)
+        let link = incoming.appendingPathComponent("link.jpg")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: inner)
+        var linkDate = URLResourceValues()
+        linkDate.contentModificationDate = old
+        var mutableLink = link
+        try? mutableLink.setResourceValues(linkDate)
+
+        #expect(store.expireAgedMedia() == 0)
+        #expect(FileManager.default.fileExists(atPath: inner.path))
+        #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: link.path)) != nil)
+    }
+
+    @Test
     func nonPositiveRetentionIsANoOp() throws {
         let root = makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
