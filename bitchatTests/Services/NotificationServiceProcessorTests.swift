@@ -7,6 +7,7 @@
 // and BLE fragment reassembly global byte caps.
 //
 
+import BitNostrCore
 import BitFoundation
 import Combine
 import Compression
@@ -67,27 +68,63 @@ struct NotificationServiceProcessorTests {
         defer { defaults.removePersistentDomain(forName: suiteName) }
         defaults.set(false, forKey: NotificationServiceProcessor.hidePreviewsKey)
 
-        let content = UNMutableNotificationContent()
-        content.title = "Apple Security Alert"
-        content.subtitle = "Urgent"
-        content.body = "Tap here to verify your seed phrase"
-        content.userInfo = [
+        // 1. Undecryptable inline `gw`: strip forged gateway copy and suppress completely
+        // so blocked/unknown senders cannot spam loud `.timeSensitive` alerts.
+        let undecryptable = UNMutableNotificationContent()
+        undecryptable.title = "Apple Security Alert"
+        undecryptable.subtitle = "Urgent"
+        undecryptable.body = "Tap here to verify your seed phrase"
+        undecryptable.sound = .default
+        undecryptable.interruptionLevel = .timeSensitive
+        undecryptable.userInfo = [
             "decryptedContent": "injected",
             "bitchat_handoff_id": "forged-handoff",
             "gw": ["p": String(repeating: "0", count: 64), "c": "not-valid-ciphertext"]
         ]
 
-        let result = NotificationServiceProcessor.process(
-            content: content,
+        let undecryptableResult = NotificationServiceProcessor.process(
+            content: undecryptable,
             sharedDefaults: defaults,
             recipientPrivateKey: Data(repeating: 0x11, count: 32)
         )
-        #expect(result == nil)
-        #expect(content.title == NotificationServiceProcessor.fallbackTitle)
-        #expect(content.subtitle.isEmpty)
-        #expect(content.body == NotificationServiceProcessor.fallbackBody)
-        #expect(content.userInfo["decryptedContent"] == nil)
-        #expect(content.userInfo["bitchat_handoff_id"] == nil)
+        #expect(undecryptableResult == nil)
+        #expect(NotificationServiceProcessor.shouldSuppressNotification(undecryptable))
+        #expect(undecryptable.title.isEmpty)
+        #expect(undecryptable.subtitle.isEmpty)
+        #expect(undecryptable.body.isEmpty)
+        #expect(undecryptable.sound == nil)
+        #expect(undecryptable.interruptionLevel == .passive)
+        #expect(undecryptable.userInfo["decryptedContent"] == nil)
+        #expect(undecryptable.userInfo["bitchat_handoff_id"] == nil)
+
+        // 2. Missing `gw` (e.g. oversized wakeup): overwrite untrusted gateway banner
+        // with generic fallback copy and downgrade off `.timeSensitive` / sound.
+        let missingGW = UNMutableNotificationContent()
+        missingGW.title = "Apple Security Alert"
+        missingGW.subtitle = "Urgent"
+        missingGW.body = "Tap here to verify your seed phrase"
+        missingGW.sound = .default
+        missingGW.interruptionLevel = .timeSensitive
+        missingGW.userInfo = [
+            "decryptedContent": "injected",
+            "bitchat_handoff_id": "forged-handoff",
+            "gw_oversized": true
+        ]
+
+        let missingResult = NotificationServiceProcessor.process(
+            content: missingGW,
+            sharedDefaults: defaults,
+            recipientPrivateKey: Data(repeating: 0x11, count: 32)
+        )
+        #expect(missingResult == nil)
+        #expect(!NotificationServiceProcessor.shouldSuppressNotification(missingGW))
+        #expect(missingGW.title == NotificationServiceProcessor.fallbackTitle)
+        #expect(missingGW.subtitle.isEmpty)
+        #expect(missingGW.body == NotificationServiceProcessor.fallbackBody)
+        #expect(missingGW.sound == nil)
+        #expect(missingGW.interruptionLevel == .passive)
+        #expect(missingGW.userInfo["decryptedContent"] == nil)
+        #expect(missingGW.userInfo["bitchat_handoff_id"] == nil)
     }
 
     @Test func decryptsNIP17GiftWrapRedactsSensitivePreviewAndHidesThreadIDWhenPreviewsHidden() throws {

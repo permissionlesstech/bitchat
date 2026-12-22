@@ -186,7 +186,6 @@ extension BLEService {
 
             self.sourceRouteFailures.prune()
             self.pendingNoiseSessionQueues.pruneExpiredPrivateMessages(now: now)
-            self.scheduledRelays.removeAllIfOverCapacity(512)
 
             if !self.ingressLinks.isEmpty {
                 let ingressCutoff = now.addingTimeInterval(-TransportConfig.bleIngressRecordLifetimeSeconds)
