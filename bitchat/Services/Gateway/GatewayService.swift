@@ -8,8 +8,8 @@
 
 import BitFoundation
 import BitLogger
-import Combine
 import Foundation
+import Observation
 
 /// Policy engine for gateway mode: an opt-in "share my internet with the
 /// mesh" bridge. While the toggle is on, this device advertises the
@@ -56,8 +56,9 @@ import Foundation
 ///
 /// All dependencies are closure-injected (repo convention) so the policy
 /// layer is unit-testable without relays or radios.
+@Observable
 @MainActor
-final class GatewayService: ObservableObject {
+final class GatewayService {
     enum Limits {
         /// Uplink deposits held while relays are unreachable (CourierStore-style
         /// bounded mailbag: bounded total, bounded per depositor).
@@ -85,45 +86,45 @@ final class GatewayService: ObservableObject {
 
     /// The user toggle. While true this device advertises `.gateway` and
     /// bridges mesh <-> Nostr for geohash channels.
-    @Published private(set) var isEnabled: Bool
+    private(set) var isEnabled: Bool
 
     // MARK: Wiring (set once by the bootstrapper; fakes in tests)
 
     /// Publishes a verified event to the geo relays for a geohash.
-    var publishToRelays: (@MainActor (NostrEvent, String) -> Void)?
+    @ObservationIgnored var publishToRelays: (@MainActor (NostrEvent, String) -> Void)?
     /// Publishes a held own event to the default relays as well.
-    var publishToDefaultRelays: (@MainActor (NostrEvent) -> Void)?
+    @ObservationIgnored var publishToDefaultRelays: (@MainActor (NostrEvent) -> Void)?
     /// Broadcasts an encoded `fromGateway` carrier payload on the mesh.
-    var broadcastToMesh: (@MainActor (Data) -> Void)?
+    @ObservationIgnored var broadcastToMesh: (@MainActor (Data) -> Void)?
     /// Sends an encoded `toGateway` carrier payload directed to a gateway
     /// peer. Returns false when the transport could not accept it.
-    var sendToGatewayPeer: (@MainActor (Data, PeerID) -> Bool)?
+    @ObservationIgnored var sendToGatewayPeer: (@MainActor (Data, PeerID) -> Bool)?
     /// Reachable mesh peers currently advertising the `.gateway` capability.
-    var availableGatewayPeers: (@MainActor () -> [PeerID])?
+    @ObservationIgnored var availableGatewayPeers: (@MainActor () -> [PeerID])?
     /// Whether any Nostr relay connection is currently working.
-    var relaysConnected: (@MainActor () -> Bool)?
+    @ObservationIgnored var relaysConnected: (@MainActor () -> Bool)?
     /// Whether the global network gate currently allows relay sends. While
     /// it is closed, `NostrRelayManager.sendEvent` drops events unqueued.
-    var networkActivationAllowed: (@MainActor () -> Bool)?
+    @ObservationIgnored var networkActivationAllowed: (@MainActor () -> Bool)?
     /// The geohash channel the local user is viewing, if any.
-    var currentGeohash: (@MainActor () -> String?)?
+    @ObservationIgnored var currentGeohash: (@MainActor () -> String?)?
     /// Injects a verified carried ephemeral chat event into the same inbound
     /// pipeline as relay-received events (blocking, rate limits, dedup, rendering).
-    var injectInbound: (@MainActor (NostrEvent) -> Void)?
+    @ObservationIgnored var injectInbound: (@MainActor (NostrEvent) -> Void)?
     /// Injects a verified carried feed event (kind-1 post/reply or kind-7
     /// reaction) into active Place Feed managers (`LocationNotesPool`).
-    var injectFeedInbound: (@MainActor (NostrEvent, String) -> Void)?
+    @ObservationIgnored var injectFeedInbound: (@MainActor (NostrEvent, String) -> Void)?
     /// Fired on toggle changes (advertise/withdraw the capability bit and
     /// force a re-announce).
-    var onEnabledChanged: (@MainActor (Bool) -> Void)?
+    @ObservationIgnored var onEnabledChanged: (@MainActor (Bool) -> Void)?
     /// Schedules a downlink-drain closure to run after a delay. Injected so
     /// the drain timer is deterministic in tests; nil arms a real `Task`.
-    var scheduleDrainTimer: (@MainActor (TimeInterval, @escaping @MainActor () -> Void) -> Void)?
+    @ObservationIgnored var scheduleDrainTimer: (@MainActor (TimeInterval, @escaping @MainActor () -> Void) -> Void)?
 
     // MARK: State
 
-    private let relayEngine: CarrierRelayEngine
-    private let defaults: UserDefaults
+    @ObservationIgnored private let relayEngine: CarrierRelayEngine
+    @ObservationIgnored private let defaults: UserDefaults
     private static let enabledKey = "gateway.userEnabled"
 
     var queuedUplinks: [CarrierRelayEngine.QueuedUplink] {
@@ -132,11 +133,11 @@ final class GatewayService: ObservableObject {
 
     /// This device's own feed events that only a mesh gateway took, held
     /// until the network gate opens (see `uplinkViaMesh`). Memory only.
-    private(set) var heldOwnUplinks: [(event: NostrEvent, geohash: String, mirrorToDefaultRelays: Bool)] = []
+    @ObservationIgnored private(set) var heldOwnUplinks: [(event: NostrEvent, geohash: String, mirrorToDefaultRelays: Bool)] = []
     /// Verified third-party mesh peer uplink event IDs handed to the relay
     /// layer, tracked so seed-only device rotation preserves neighbor uplinks
     /// queued behind disconnected `.nostrGeo` sockets.
-    private var peerCarriedUplinkEventIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
+    @ObservationIgnored private var peerCarriedUplinkEventIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
 
     init(defaults: UserDefaults = .standard, now: @escaping () -> Date = Date.init) {
         self.defaults = defaults

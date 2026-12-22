@@ -1013,6 +1013,7 @@ struct PushGatewayTests {
         )
         let lines = flyToml.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
         #expect(lines.contains(#"INTERNAL_PORT = "8788""#))
+        #expect(lines.contains(#"REQUIRE_EXPLICIT_CLUSTER_SECRET = "1""#))
     }
 
     @Test func apnsCollapseIDHeaderIsSetForNostrEventsAndBoundedTo64Bytes() async throws {
