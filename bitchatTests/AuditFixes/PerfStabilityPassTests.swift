@@ -4,9 +4,9 @@
 //
 
 import BitFoundation
-import Combine
 import CryptoKit
 import Foundation
+import Observation
 import os
 import Testing
 @testable import bitchat
@@ -278,32 +278,35 @@ struct PerfStabilityPassTests {
         let store = ConversationStore()
         let peerID = PeerID(str: "0102030405060708")
         let convID = ConversationID.directPeer(peerID)
-        _ = store.conversation(for: convID)
+        let conversation = store.conversation(for: convID)
         store.setSelectedPrivatePeer(peerID)
         #expect(store.selectedPrivatePeerID == peerID)
         #expect(store.selectedConversationID == convID)
 
-        var objectChanges = 0
-        let cancellable = store.objectWillChange.sink { _ in objectChanges += 1 }
-        defer { cancellable.cancel() }
+        func observeUnreadChange(_ body: () -> Void) -> Int {
+            let counter = ObservationCounter()
+            withObservationTracking {
+                _ = store.unreadConversations
+                _ = store.activeSessionUnreadAnchor
+                _ = conversation.isUnread
+                _ = conversation.firstUnreadMessageID
+            } onChange: {
+                counter.increment()
+            }
+            body()
+            return counter.value
+        }
 
-        // Already read -> no-op markRead must not emit objectWillChange.
-        store.markRead(convID)
-        #expect(objectChanges == 0)
+        // Already read -> no-op markRead must not trigger observation.
+        #expect(observeUnreadChange { store.markRead(convID) } == 0)
 
-        // Marking unread once emits; redundant markUnread is a no-op on store.unreadConversations.
-        store.markUnread(convID)
-        let afterFirstUnread = objectChanges
-        #expect(afterFirstUnread > 0)
-        store.markUnread(convID)
-        #expect(objectChanges == afterFirstUnread)
+        // Marking unread once notifies; redundant markUnread is a no-op.
+        #expect(observeUnreadChange { store.markUnread(convID) } == 1)
+        #expect(observeUnreadChange { store.markUnread(convID) } == 0)
 
-        // Clearing unread emits once; repeated markRead stays a no-op.
-        store.markRead(convID)
-        let afterRead = objectChanges
-        #expect(afterRead > afterFirstUnread)
-        store.markRead(convID)
-        #expect(objectChanges == afterRead)
+        // Clearing unread notifies once; repeated markRead stays a no-op.
+        #expect(observeUnreadChange { store.markRead(convID) } == 1)
+        #expect(observeUnreadChange { store.markRead(convID) } == 0)
     }
 
     @Test("PublicChatModel clears in-memory lastViewedMeshTimestamp on mesh removal/clear and throttles UserDefaults writes")

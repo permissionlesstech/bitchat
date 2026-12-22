@@ -8,6 +8,7 @@
 //
 
 import Testing
+import CryptoKit
 import Foundation
 import BitFoundation
 @testable import bitchat
@@ -77,6 +78,12 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
         )
     }
 
+    func unmarkGeoDeliveryAckSent(_ messageID: String, fromIdentity identityPubkeyHex: String) {
+        sentGeoDeliveryAcks.remove(
+            NostrInboundDMKey(messageID: messageID, recipientPubkeyHex: identityPubkeyHex)
+        )
+    }
+
     func recordPendingPushHandoffAck(_ messageID: String) {
         pendingPushHandoffAckIDs.insert(messageID)
     }
@@ -128,7 +135,7 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
 
     @discardableResult
     func setPrivateDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String, peerID: PeerID) -> Bool {
-        guard let chat = privateChats[peerID],
+        guard var chat = privateChats[peerID],
               let index = chat.firstIndex(where: { $0.id == messageID }) else {
             return false
         }
@@ -202,7 +209,8 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     var nostrRelayConnected = true
     var nostrOutboundAllowed = true
     var myNostrIdentityOverride: NostrIdentity?
-    var mySigningKeyOverride = Data(repeating: 0x55, count: 32)
+    let mySigningPrivateKey = Curve25519.Signing.PrivateKey()
+    lazy var mySigningKeyOverride: Data = mySigningPrivateKey.publicKey.rawRepresentation
     private(set) var sentNostrRouteExchanges: [(payload: Data, peerID: PeerID)] = []
     private(set) var storedNostrPeerRoutes: [(noiseKey: Data, nostrPubkey: String, nickname: String)] = []
 
@@ -222,6 +230,9 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
         }
     }
     func mySigningPublicKey() -> Data { mySigningKeyOverride }
+    func noiseSignData(_ data: Data) -> Data? {
+        try? mySigningPrivateKey.signature(for: data)
+    }
     func sendNostrRouteExchangePayload(_ payload: Data, to peerID: PeerID) {
         sentNostrRouteExchanges.append((payload, peerID))
     }
@@ -1000,14 +1011,14 @@ struct ChatPrivateConversationCoordinatorContextTests {
         let stablePeerID = PeerID(hexData: noiseKey)
         let shortPeerID = stablePeerID.toShort()
         let senderPubkey = "feedface00112233"
-        let olderSource = makeIncomingMessage(
+        var olderSource = makeIncomingMessage(
             id: "duplicate-history",
             sender: "bob",
             content: "older source copy",
             senderPeerID: shortPeerID
         )
         olderSource.deliveryStatus = .delivered(to: "me", at: Date(timeIntervalSince1970: 10))
-        let newerDestination = makeIncomingMessage(
+        var newerDestination = makeIncomingMessage(
             id: "duplicate-history",
             sender: "bob",
             content: "newer destination copy",
@@ -1105,7 +1116,7 @@ struct ChatPrivateConversationCoordinatorContextTests {
         let context = MockChatPrivateConversationContext()
         let coordinator = ChatPrivateConversationCoordinator(context: context)
         let stablePeerID = PeerID(hexData: Data(repeating: 0xE2, count: 32))
-        let message = makeIncomingMessage(id: "already-read", sender: "me")
+        var message = makeIncomingMessage(id: "already-read", sender: "me")
         message.deliveryStatus = .read(by: "bob", at: Date())
         context.privateChats[stablePeerID] = [message]
         context.queuedMessageIDsByPeerID[stablePeerID] = ["already-read"]
@@ -2999,5 +3010,64 @@ struct ChatPrivateConversationCoordinatorContextTests {
         context.blockedNostrPubkeys.remove(carolHex)
         coordinator.flushPendingGeohashDMs()
         #expect(context.geoPrivateMessages.count == 2)
+    }
+
+    @Test("sendDeliveryAckIfNeeded and sendReadReceiptIfNeeded defer while DM relays are disconnected and retry failed DELIVERED ACKs")
+    @MainActor
+    func deliveryAckAndReadReceiptRespectRelayConnectivityAndRetryFailure() throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let myIdentity = try NostrIdentity.generate()
+        let senderHex = String(repeating: "a", count: 64)
+        let peerID = PeerID(nostr_: senderHex, geohash: "u4pru")
+        context.myNostrIdentityOverride = myIdentity
+        context.nostrRelayConnected = false
+
+        // 1. Disconnected DM relays: DELIVERED defers, READ stays unmarked.
+        coordinator.sendDeliveryAckIfNeeded(
+            to: "ack-offline-1",
+            senderPubKey: senderHex,
+            from: myIdentity,
+            in: peerID,
+            isGeohashDM: true
+        )
+        coordinator.sendReadReceiptIfNeeded(
+            to: "ack-offline-1",
+            senderPubKey: senderHex,
+            from: myIdentity,
+            in: peerID
+        )
+        #expect(context.geoDeliveryAcks.isEmpty)
+        #expect(context.geoReadReceipts.isEmpty)
+        #expect(!context.hasSentGeoDeliveryAck("ack-offline-1", fromIdentity: myIdentity.publicKeyHex))
+        #expect(!context.hasHandledRead("ack-offline-1", in: peerID))
+
+        // 2. Relays reconnect: deferred DELIVERED flushes, READ now marks & sends.
+        context.nostrRelayConnected = true
+        coordinator.flushPendingGeohashDMs()
+        coordinator.sendReadReceiptIfNeeded(
+            to: "ack-offline-1",
+            senderPubKey: senderHex,
+            from: myIdentity,
+            in: peerID
+        )
+        #expect(context.geoDeliveryAcks.map(\.messageID) == ["ack-offline-1"])
+        #expect(context.geoReadReceipts.map(\.messageID) == ["ack-offline-1"])
+        #expect(context.hasSentGeoDeliveryAck("ack-offline-1", fromIdentity: myIdentity.publicKeyHex))
+        #expect(context.hasHandledRead("ack-offline-1", in: peerID))
+
+        // 3. Confirmed DELIVERED ACK failure unmarks and re-queues for reconnect retry.
+        context.nostrRelayConnected = false
+        coordinator.handleDeliveryAckSendFailed(
+            messageID: "ack-offline-1",
+            senderPubKey: senderHex,
+            from: myIdentity
+        )
+        #expect(!context.hasSentGeoDeliveryAck("ack-offline-1", fromIdentity: myIdentity.publicKeyHex))
+
+        context.nostrRelayConnected = true
+        coordinator.flushPendingGeohashDMs()
+        #expect(context.geoDeliveryAcks.map(\.messageID) == ["ack-offline-1", "ack-offline-1"])
+        #expect(context.hasSentGeoDeliveryAck("ack-offline-1", fromIdentity: myIdentity.publicKeyHex))
     }
 }
