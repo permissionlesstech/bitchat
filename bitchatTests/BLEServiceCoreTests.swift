@@ -461,6 +461,52 @@ struct BLEServiceCoreTests {
     }
 
     @Test
+    func duplicateAnnounceOnASecondLinkConnectsAPeerTheCooldownHeldBack() throws {
+        let ble = makeService()
+        let firstLink = BLEIngressLinkID.central("central-first")
+        let secondLink = BLEIngressLinkID.central("central-second")
+        let oldPeerID = PeerID(str: "1122334455667788")
+        ble._test_seedConnectedPeer(oldPeerID, nickname: "alice")
+        ble._test_bindCentral("central-first", to: oldPeerID)
+
+        func announce(_ nickname: String) throws -> (peerID: PeerID, packet: BitchatPacket) {
+            let signer = makeNoiseService()
+            let announcement = AnnouncementPacket(
+                nickname: nickname,
+                noisePublicKey: signer.getStaticPublicKeyData(),
+                signingPublicKey: signer.getSigningPublicKeyData(),
+                directNeighbors: nil
+            )
+            let peerID = PeerID(publicKey: announcement.noisePublicKey)
+            let unsigned = BitchatPacket(
+                type: MessageType.announce.rawValue,
+                senderID: Data(hexString: peerID.id) ?? Data(),
+                recipientID: nil,
+                timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+                payload: try #require(announcement.encode()),
+                signature: nil,
+                ttl: 7
+            )
+            return (peerID, try #require(signer.signPacket(unsigned)))
+        }
+
+        // The first rotation uses up the rebind allowance of the first link.
+        let rotated = try announce("alice")
+        ble._test_ingestFrame(rotated.packet, link: firstLink)
+        #expect(ble._test_linkBinding(firstLink) == rotated.peerID)
+
+        // The second rotation is refused there, so the peer has no link yet.
+        let blocked = try announce("alice")
+        ble._test_ingestFrame(blocked.packet, link: firstLink)
+        #expect(ble._test_linkBinding(firstLink) == rotated.peerID)
+        #expect(ble.currentPeerSnapshots().first { $0.peerID == blocked.peerID }?.isConnected != true)
+
+        ble._test_ingestFrame(blocked.packet, link: secondLink)
+        #expect(ble._test_linkBinding(secondLink) == blocked.peerID)
+        #expect(ble.currentPeerSnapshots().first { $0.peerID == blocked.peerID }?.isConnected == true)
+    }
+
+    @Test
     func replayedDirectAnnounceCannotStealBoundIdentity() async throws {
         let ble = makeService()
         let attackerPeerID = PeerID(str: "1122334455667788")

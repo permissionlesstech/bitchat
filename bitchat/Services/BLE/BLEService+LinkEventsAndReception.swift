@@ -929,6 +929,11 @@ extension BLEService {
                linkBindings.boundPeer(for: link) == nil,
                verifiedDirectAnnounceOwners.value(for: messageID, now: Date()) == claimedSenderID {
                 bindUnboundLinkAfterVerifiedDirectAnnounce(link, to: claimedSenderID)
+                // The first copy may have hit the rebind cooldown, which left
+                // the peer registered without a link.
+                if linkBindings.boundPeer(for: link) == claimedSenderID {
+                    promoteReboundPeerToConnected(claimedSenderID)
+                }
             }
             // Broadcast duplicate suppression: if a distinct neighbor already
             // relayed this broadcast while our own relay is waiting in its
