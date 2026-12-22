@@ -19,6 +19,7 @@ import Observation
 import SwiftUI
 
 struct EncryptedRemoteMediaMessageView: View {
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
     @Environment(\.openImagePreview) private var openImagePreview
@@ -123,16 +124,16 @@ struct EncryptedRemoteMediaMessageView: View {
                 || model.groupStore.isLocallyParticipated(groupID: group.groupID) {
                 return true
             }
-            if FavoritesPersistenceService.shared.favorite(forFingerprint: group.creatorFingerprint)?.relationship.isFavorite == true {
+            if viewServices.favoritesPersistenceService.favorite(forFingerprint: group.creatorFingerprint)?.relationship.isFavorite == true {
                 return true
             }
             return false
         }
         if let noiseKey = peer.noiseKey,
-           FavoritesPersistenceService.shared.isFavorite(noiseKey) {
+           viewServices.favoritesPersistenceService.isFavorite(noiseKey) {
             return true
         }
-        if FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: peer.toShort())?.isFavorite == true {
+        if viewServices.favoritesPersistenceService.getFavoriteStatus(forPeerID: peer.toShort())?.isFavorite == true {
             return true
         }
         if let header = privateConversationModel?.selectedHeaderState,
@@ -481,7 +482,7 @@ struct EncryptedRemoteMediaMessageView: View {
             }
         }
         do {
-            let (plaintext, cachedURL) = try await BlossomMediaService.shared.downloadAndDecryptData(
+            let (plaintext, cachedURL) = try await viewServices.blossomMediaService.downloadAndDecryptData(
                 descriptor,
                 allowDiskCache: !ramOnly,
                 mayWriteDisk: { !isRAMOnlyConversation }

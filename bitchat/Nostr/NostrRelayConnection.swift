@@ -197,26 +197,13 @@ extension NostrRelayManagerDependencies {
                 !NostrFollowsStore.shared.allFollowedPubkeys.isEmpty
                     || NostrProfileStore.shared.isPublicHandleEnabled
             },
-            hasFollowedAuthorsPublisher: Publishers.Merge(
-                NotificationCenter.default.publisher(for: NostrFollowsStore.didChangeNotification)
-                    .receive(on: DispatchQueue.main)
-                    .compactMap { note -> Bool? in
-                        MainActor.assumeIsolated {
-                            guard note.object as AnyObject? === NostrFollowsStore.shared else { return nil }
-                            return !NostrFollowsStore.shared.allFollowedPubkeys.isEmpty
-                                || NostrProfileStore.shared.isPublicHandleEnabled
-                        }
-                    },
-                NotificationCenter.default.publisher(for: NostrProfileStore.didChangeNotification)
-                    .receive(on: DispatchQueue.main)
-                    .compactMap { note -> Bool? in
-                        MainActor.assumeIsolated {
-                            guard note.object as AnyObject? === NostrProfileStore.shared else { return nil }
-                            return !NostrFollowsStore.shared.allFollowedPubkeys.isEmpty
-                                || NostrProfileStore.shared.isPublicHandleEnabled
-                        }
-                    }
-            ).eraseToAnyPublisher(),
+            hasFollowedAuthorsPublisher: ObservationToken.publisher {
+                !NostrFollowsStore.shared.allFollowedPubkeys.isEmpty
+                    || NostrProfileStore.shared.isPublicHandleEnabled
+            }
+            .dropFirst()
+            .removeDuplicates()
+            .eraseToAnyPublisher(),
             makeSessionForContext: { context in
                 TorURLSessionAdapter(torURLSession: .shared, context: context)
             },

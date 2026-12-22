@@ -154,7 +154,10 @@ final class AppRuntime {
                 chatVMForPublicModel?.meshService.myPeerID
             }
         )
-        let resolvedViewServices = viewServices ?? AppViewServices(locationStateManager: locationManager)
+        let resolvedViewServices = viewServices ?? AppViewServices(
+            locationStateManager: locationManager,
+            nostrIdentityBridge: idBridge
+        )
         self.privateInboxModel = PrivateInboxModel(conversations: conversations)
         self.locationChannelsModel = LocationChannelsModel(
             manager: locationManager,

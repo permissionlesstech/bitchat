@@ -220,6 +220,7 @@ private struct LightningPaymentChipBody: View {
 }
 
 private struct CashuPaymentChipBody: View {
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.colorScheme) private var colorScheme
     @ThemedPalette private var palette
 
@@ -233,7 +234,7 @@ private struct CashuPaymentChipBody: View {
         case untrustedMint([String])
     }
 
-    private let wallet = CashuWalletStore.shared
+    private var wallet: CashuWalletStore { viewServices.cashuWalletStore }
     @State private var activeAlert: ActiveAlert?
     @State private var isClaiming = false
     @State private var claimStatusText: String?
