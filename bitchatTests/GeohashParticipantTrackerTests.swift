@@ -6,10 +6,37 @@
 // This is free and unencumbered software released into the public domain.
 //
 
-import Combine
-import Testing
 import Foundation
+import Observation
+import Testing
 @testable import bitchat
+
+@MainActor
+private final class SyncObservationCounter {
+    private var cancelled = false
+    private(set) var count = 0
+
+    init(_ track: @escaping @MainActor () -> Void) {
+        arm(track)
+    }
+
+    func cancel() {
+        cancelled = true
+    }
+
+    private func arm(_ track: @escaping @MainActor () -> Void) {
+        guard !cancelled else { return }
+        withObservationTracking {
+            track()
+        } onChange: { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.cancelled else { return }
+                self.count += 1
+                self.arm(track)
+            }
+        }
+    }
+}
 
 /// Mock context for testing
 @MainActor
@@ -80,13 +107,13 @@ struct GeohashParticipantTrackerTests {
         tracker.configure(context: context)
         tracker.setActiveGeohash("abc123")
 
-        tracker.recordParticipant(pubkeyHex: "pubkey1")
-        // Small delay and record again
-        try? await Task.sleep(nanoseconds: 10_000_000) // 10ms
-        tracker.recordParticipant(pubkeyHex: "pubkey1")
+        let now = Date()
+        tracker.recordParticipant(pubkeyHex: "pubkey1", seenAt: now.addingTimeInterval(-60))
+        tracker.recordParticipant(pubkeyHex: "pubkey1", seenAt: now)
+        await tracker.pendingRefreshTask?.value
 
-        // Should still count as 1 participant (updated, not duplicated)
         #expect(tracker.participantCount(for: "abc123") == 1)
+        #expect(tracker.visiblePeople.first?.lastSeen == now)
     }
 
     @Test func recordParticipant_lowercasesPubkey() async {
@@ -152,9 +179,9 @@ struct GeohashParticipantTrackerTests {
         tracker.configure(context: context)
         tracker.setActiveGeohash("abc123")
 
-        tracker.recordParticipant(pubkeyHex: "older")
-        try? await Task.sleep(nanoseconds: 10_000_000) // 10ms
-        tracker.recordParticipant(pubkeyHex: "newer")
+        let now = Date()
+        tracker.recordParticipant(pubkeyHex: "older", seenAt: now.addingTimeInterval(-60))
+        tracker.recordParticipant(pubkeyHex: "newer", seenAt: now)
 
         let people = tracker.getVisiblePeople()
         #expect(people.count == 2)
@@ -176,22 +203,11 @@ struct GeohashParticipantTrackerTests {
     // MARK: - Activity Cutoff Tests
 
     @Test func participantCount_excludesExpiredEntries() async {
-        // Use a very short cutoff for testing
-        let tracker = GeohashParticipantTracker(activityCutoff: -0.05) // 50ms cutoff
-        let context = MockParticipantContext()
-        tracker.configure(context: context)
-        tracker.setActiveGeohash("abc123")
-
-        tracker.recordParticipant(pubkeyHex: "pubkey1")
-
-        // Should be counted immediately
-        #expect(tracker.participantCount(for: "abc123") == 1)
-
-        // Wait for expiry
-        try? await Task.sleep(nanoseconds: 100_000_000) // 100ms
-
-        // Should be expired now
-        #expect(tracker.participantCount(for: "abc123") == 0)
+        let tracker = GeohashParticipantTracker(activityCutoff: -300)
+        let now = Date()
+        tracker.recordParticipant(pubkeyHex: "pubkey1", geohash: "abc123", seenAt: now)
+        #expect(tracker.participantCount(for: "abc123", now: now.addingTimeInterval(300)) == 1)
+        #expect(tracker.participantCount(for: "abc123", now: now.addingTimeInterval(301)) == 0)
     }
 
     // MARK: - Remove Participant Tests
@@ -268,6 +284,7 @@ struct GeohashParticipantTrackerTests {
         tracker.configure(context: context)
         tracker.setActiveGeohash("abc123")
         tracker.recordParticipant(pubkeyHex: "pubkey1")
+        await tracker.pendingRefreshTask?.value
 
         #expect(!tracker.visiblePeople.isEmpty)
 
@@ -300,6 +317,7 @@ struct GeohashParticipantTrackerTests {
         let before = tracker.visibleMembershipRevision
 
         tracker.recordParticipant(pubkeyHex: "pubkey1")
+        await tracker.pendingRefreshTask?.value
 
         #expect(tracker.visibleMembershipRevision != before)
     }
@@ -311,11 +329,13 @@ struct GeohashParticipantTrackerTests {
         tracker.setActiveGeohash("abc123")
         tracker.recordParticipant(pubkeyHex: "pubkey1")
         tracker.recordParticipant(pubkeyHex: "pubkey2")
+        await tracker.pendingRefreshTask?.value
         let before = tracker.visibleMembershipRevision
 
         // Heartbeats from people already present only move timestamps.
         tracker.recordParticipant(pubkeyHex: "pubkey1")
         tracker.recordParticipant(pubkeyHex: "pubkey2")
+        await tracker.pendingRefreshTask?.value
         tracker.refresh()
 
         #expect(tracker.visibleMembershipRevision == before)
@@ -328,6 +348,7 @@ struct GeohashParticipantTrackerTests {
         tracker.setActiveGeohash("abc123")
         tracker.recordParticipant(pubkeyHex: "pubkey1")
         tracker.recordParticipant(pubkeyHex: "pubkey2")
+        await tracker.pendingRefreshTask?.value
         let afterJoins = tracker.visibleMembershipRevision
 
         tracker.removeParticipant(pubkeyHex: "pubkey1")
@@ -346,16 +367,16 @@ struct GeohashParticipantTrackerTests {
         tracker.configure(context: context)
         tracker.setActiveGeohash("abc123")
 
-        var changes = 0
-        let cancellable = tracker.objectWillChange.sink { _ in changes += 1 }
+        let counter = SyncObservationCounter { _ = tracker.participantCountsRevision }
+        defer { counter.cancel() }
         // Replayed history from ten minutes ago doesn't make its author present
         // (nor announce a count change or rebuild the roster).
         tracker.recordParticipant(pubkeyHex: "pubkey1", seenAt: Date().addingTimeInterval(-600))
+        await tracker.pendingRefreshTask?.value
 
         #expect(tracker.participantCount(for: "abc123") == 0)
         #expect(tracker.visiblePeople.isEmpty)
-        #expect(changes == 0)
-        _ = cancellable
+        #expect(counter.count == 0)
     }
 
     /// The inbound pipeline marks a teleport tag only when the activity
@@ -415,16 +436,17 @@ struct GeohashParticipantTrackerTests {
         tracker.setActiveGeohash("abc123")
         tracker.recordParticipant(pubkeyHex: "pubkey1")
         tracker.recordParticipant(pubkeyHex: "pubkey2")
+        await tracker.pendingRefreshTask?.value
 
-        var publishes = 0
-        let cancellable = tracker.$visiblePeople.dropFirst().sink { _ in publishes += 1 }
+        let counter = SyncObservationCounter { _ = tracker.visiblePeople }
+        defer { counter.cancel() }
         // Heartbeats and messages from people already present.
         tracker.recordParticipant(pubkeyHex: "pubkey1")
         tracker.recordParticipant(pubkeyHex: "pubkey2")
+        await tracker.pendingRefreshTask?.value
         tracker.refresh()
 
-        #expect(publishes == 0)
-        _ = cancellable
+        #expect(counter.count == 0)
     }
 
     @Test func displayNameChange_republishesTheRoster() async {
@@ -433,6 +455,7 @@ struct GeohashParticipantTrackerTests {
         tracker.configure(context: context)
         tracker.setActiveGeohash("abc123")
         tracker.recordParticipant(pubkeyHex: "pubkey1")
+        await tracker.pendingRefreshTask?.value
         #expect(tracker.visiblePeople.first?.displayName.hasPrefix("anon#") == true)
 
         context.nicknameMap["pubkey1"] = "alice"
@@ -457,34 +480,143 @@ struct GeohashParticipantTrackerTests {
         #expect(tracker.participantCount(for: "geo2") == 0)
     }
 
-    @Test func objectWillChange_firesOnlyWhenSomeoneNewlyCounts() async {
+    @Test func participantCountsRevision_firesOnlyWhenSomeoneNewlyCounts() async {
         let tracker = GeohashParticipantTracker()
         let context = MockParticipantContext()
         tracker.configure(context: context)
 
-        var changes = 0
-        let cancellable = tracker.objectWillChange.sink { _ in changes += 1 }
+        let counter = SyncObservationCounter { _ = tracker.participantCountsRevision }
+        defer { counter.cancel() }
         tracker.recordParticipant(pubkeyHex: "pubkey1", geohash: "geo1")
-        let afterJoin = changes
+        await tracker.pendingRefreshTask?.value
+        let afterJoin = counter.count
         tracker.recordParticipant(pubkeyHex: "pubkey1", geohash: "geo1")
+        await tracker.pendingRefreshTask?.value
 
-        #expect(afterJoin >= 1)
-        #expect(changes == afterJoin)
-        _ = cancellable
+        #expect(afterJoin == 1)
+        #expect(counter.count == afterJoin)
     }
 
-    @Test func objectWillChange_firesOncePerNewActiveParticipant() async {
+    @Test func participantCountsRevision_firesOnceForSingleJoin() async {
         let tracker = GeohashParticipantTracker()
         let context = MockParticipantContext()
         tracker.configure(context: context)
         tracker.setActiveGeohash("abc123")
 
-        var changes = 0
-        let cancellable = tracker.objectWillChange.sink { _ in changes += 1 }
+        let counter = SyncObservationCounter { _ = tracker.participantCountsRevision }
+        defer { counter.cancel() }
         tracker.recordParticipant(pubkeyHex: "pubkey1")
+        await tracker.pendingRefreshTask?.value
 
-        #expect(changes == 1)
-        _ = cancellable
+        #expect(counter.count == 1)
+    }
+
+    // MARK: - Coalesced Refresh
+
+    @Test func mixedJoinBurstPublishesOneCompleteRoster() async throws {
+        let tracker = GeohashParticipantTracker()
+        let context = MockParticipantContext()
+        tracker.configure(context: context)
+        tracker.setActiveGeohash("room")
+        var rosters: [[String]] = []
+        let notice = SyncObservationCounter { _ = tracker.participantCountsRevision }
+        tracker.onVisiblePeopleChanged = { rosters.append($0.map(\.id)) }
+        defer {
+            notice.cancel()
+            tracker.onVisiblePeopleChanged = nil
+        }
+
+        tracker.recordParticipant(pubkeyHex: "sample", geohash: "nearby")
+        let batch = try #require(tracker.pendingRefreshTask)
+        let now = Date()
+        for index in 0..<100 {
+            tracker.recordParticipant(pubkeyHex: "user-\(index)", seenAt: now.addingTimeInterval(Double(index - 100)))
+        }
+        tracker.recordParticipant(pubkeyHex: "user-0", seenAt: now)
+        tracker.recordParticipant(pubkeyHex: "second", geohash: "nearby")
+        #expect(tracker.participantCount(for: "room") == 100)
+        #expect(tracker.participantCount(for: "nearby") == 2)
+        #expect(notice.count == 0)
+        #expect(rosters.isEmpty)
+
+        await batch.value
+        let expected = ["user-0"] + (1..<100).reversed().map { "user-\($0)" }
+        #expect(rosters == [expected])
+        #expect(notice.count == 1)
+        #expect(tracker.visibleMembershipRevision == 1)
+        #expect(tracker.visibleDisplayNameRevision == 1)
+        #expect(tracker.pendingRefreshTask == nil)
+    }
+
+    @Test func switchCancelsOldBatchAndPreservesNewJoins() async throws {
+        let tracker = GeohashParticipantTracker()
+        let context = MockParticipantContext()
+        tracker.configure(context: context)
+        tracker.setActiveGeohash("first")
+        var rosters: [Set<String>] = []
+        tracker.onVisiblePeopleChanged = { rosters.append(Set($0.map(\.id))) }
+        defer { tracker.onVisiblePeopleChanged = nil }
+
+        tracker.recordParticipant(pubkeyHex: "old")
+        tracker.recordParticipant(pubkeyHex: "sampled", geohash: "next")
+        let old = try #require(tracker.pendingRefreshTask)
+        tracker.setActiveGeohash("NEXT")
+        #expect(old.isCancelled)
+        #expect(rosters == [["sampled"]])
+        tracker.recordParticipant(pubkeyHex: "new")
+        let next = try #require(tracker.pendingRefreshTask)
+        await old.value
+        await next.value
+
+        #expect(rosters == [["sampled"], ["sampled", "new"]])
+        #expect(tracker.participantCount(for: "first") == 1)
+        #expect(tracker.pendingRefreshTask == nil)
+    }
+
+    @Test func switchingBetweenEmptyRostersStillPublishesSampledCount() async throws {
+        let tracker = GeohashParticipantTracker()
+        tracker.setActiveGeohash("first")
+        let counter = SyncObservationCounter { _ = tracker.participantCountsRevision }
+        defer { counter.cancel() }
+        tracker.recordParticipant(pubkeyHex: "visitor", geohash: "nearby")
+        let pending = try #require(tracker.pendingRefreshTask)
+        tracker.setActiveGeohash("second")
+        await pending.value
+
+        #expect(pending.isCancelled)
+        #expect(counter.count == 1)
+        #expect(tracker.participantCount(for: "nearby") == 1)
+        #expect(tracker.visiblePeople.isEmpty)
+    }
+
+    @Test(arguments: [true, false])
+    func clearCancelsQueuedRosterAndAllowsFreshJoins(clearAll: Bool) async throws {
+        let tracker = GeohashParticipantTracker()
+        let context = MockParticipantContext()
+        tracker.configure(context: context)
+        tracker.setActiveGeohash("room")
+        let counter = SyncObservationCounter { _ = tracker.participantCountsRevision }
+        defer { counter.cancel() }
+
+        tracker.recordParticipant(pubkeyHex: "old")
+        tracker.recordParticipant(pubkeyHex: "visitor", geohash: "nearby")
+        let pending = try #require(tracker.pendingRefreshTask)
+        if clearAll {
+            tracker.clear()
+        } else {
+            tracker.clear(geohash: "ROOM")
+        }
+        await pending.value
+        #expect(pending.isCancelled)
+        #expect(counter.count == 1)
+        #expect(tracker.visiblePeople.isEmpty)
+        #expect(tracker.participantCount(for: "room") == 0)
+        #expect(tracker.participantCount(for: "nearby") == (clearAll ? 0 : 1))
+
+        tracker.recordParticipant(pubkeyHex: "new")
+        await tracker.pendingRefreshTask?.value
+        #expect(counter.count == 2)
+        #expect(tracker.visiblePeople.map(\.id) == ["new"])
     }
 
     // MARK: - GeoPerson Tests
