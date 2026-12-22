@@ -16,7 +16,7 @@ struct PlaceThreadSheet: View {
     let geohash: String
     let senderNickname: String
     let isTeleported: Bool
-    @ObservedObject var manager: LocationNotesManager
+    let manager: LocationNotesManager
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -73,7 +73,7 @@ struct PlaceThreadSheet: View {
                                 HStack(spacing: 6) {
                                     Image(systemName: "exclamationmark.triangle.fill")
                                         .foregroundColor(palette.alertRed)
-                                        .font(.system(size: 12))
+                                        .font(.bitchatSystem(size: 12))
                                     Text(error)
                                         .bitchatFont(size: 12)
                                         .foregroundColor(palette.primary)
@@ -284,11 +284,11 @@ struct PlaceThreadSheet: View {
 
                             if case .verified = authorTrust {
                                 Image(systemName: "checkmark.seal.fill")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.bitchatSystem(size: 10, weight: .semibold))
                                     .foregroundColor(.green)
                             } else if case .vouched = authorTrust {
                                 Image(systemName: "person.badge.shield.checkmark.fill")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.bitchatSystem(size: 10, weight: .semibold))
                                     .foregroundColor(palette.locationAccent)
                             }
                         }
@@ -305,12 +305,12 @@ struct PlaceThreadSheet: View {
                         .lineLimit(1)
                     if reply.isTeleported {
                         Image(systemName: "globe")
-                            .font(.system(size: 10))
+                            .font(.bitchatSystem(size: 10))
                             .foregroundColor(palette.accentBlue)
                     }
                     if reply.hasVerifiedPoW {
                         Image(systemName: "bolt.shield.fill")
-                            .font(.system(size: 10))
+                            .font(.bitchatSystem(size: 10))
                             .foregroundColor(palette.secondary)
                     }
                     Spacer(minLength: 4)
@@ -319,7 +319,7 @@ struct PlaceThreadSheet: View {
                             manager.delete(note: reply)
                         } label: {
                             Image(systemName: "trash")
-                                .font(.system(size: 12, weight: .medium))
+                                .font(.bitchatSystem(size: 12, weight: .medium))
                                 .foregroundColor(palette.secondary)
                                 .frame(width: 26, height: 26)
                                 .contentShape(Rectangle())
@@ -365,7 +365,7 @@ struct PlaceThreadSheet: View {
                             }
                         } label: {
                             Image(systemName: "ellipsis")
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(.bitchatSystem(size: 12, weight: .semibold))
                                 .foregroundColor(palette.secondary)
                                 .frame(width: 26, height: 26)
                                 .contentShape(Rectangle())
@@ -407,7 +407,7 @@ struct PlaceThreadSheet: View {
                     } label: {
                         HStack(spacing: 3) {
                             Image(systemName: "arrowshape.turn.up.left")
-                                .font(.system(size: 11, weight: .medium))
+                                .font(.bitchatSystem(size: 11, weight: .medium))
                             Text(String(localized: "place_feed.action.reply", defaultValue: "Reply", comment: "Reply to a comment in a thread"))
                                 .bitchatFont(size: 11, weight: .medium)
                         }
@@ -425,7 +425,7 @@ struct PlaceThreadSheet: View {
                         } label: {
                             HStack(spacing: 3) {
                                 Text(verbatim: reaction.emoji)
-                                    .font(.system(size: 11))
+                                    .font(.bitchatSystem(size: 11))
                                 Text(verbatim: "\(reaction.count)")
                                     .bitchatFont(size: 11, weight: .semibold)
                             }
@@ -452,7 +452,7 @@ struct PlaceThreadSheet: View {
                         }
                     } label: {
                         Image(systemName: "face.smiling")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.bitchatSystem(size: 12, weight: .medium))
                             .foregroundColor(palette.secondary)
                             .frame(width: 24, height: 22)
                             .background(palette.secondary.opacity(0.08))
@@ -538,7 +538,7 @@ private struct PlaceThreadComposerBar: View {
                         replyTarget = nil
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 14))
+                            .font(.bitchatSystem(size: 14))
                             .foregroundColor(palette.secondary)
                     }
                     .buttonStyle(.plain)
@@ -556,7 +556,7 @@ private struct PlaceThreadComposerBar: View {
                 .textFieldStyle(.plain)
                 .bitchatFont(size: 15)
                 .foregroundColor(palette.primary)
-                .autocorrectionDisabled(false)
+                .privacyAutocorrectionDisabled()
                 #if os(iOS)
                 .textInputAutocapitalization(.sentences)
                 #endif
@@ -577,7 +577,7 @@ private struct PlaceThreadComposerBar: View {
                             .frame(width: 32, height: 32)
                     } else {
                         Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 26, weight: .medium))
+                            .font(.bitchatSystem(size: 26, weight: .medium))
                             .foregroundColor(sendEnabled ? palette.accent : palette.secondary.opacity(0.4))
                             .frame(width: 32, height: 32)
                     }

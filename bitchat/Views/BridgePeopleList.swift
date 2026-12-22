@@ -12,7 +12,7 @@ import SwiftUI
 /// same place, beyond radio range. Display-only in v1 — bridged identities
 /// are per-cell rendezvous keys with no DM route yet.
 struct BridgePeopleList: View {
-    @ObservedObject private var bridgeService = BridgeService.shared
+    private let bridgeService = BridgeService.shared
     @ThemedPalette private var palette
     var searchQuery: String = ""
 
@@ -46,7 +46,7 @@ struct BridgePeopleList: View {
                     count: participants.count
                 )
 
-                ThemedCard(padding: 0, spacing: 0) {
+                ThemedLazyCard {
                     ForEach(participants) { person in
                         let (base, suffix) = person.displayName.splitSuffix()
                         HStack(spacing: PeopleRowMetrics.rowSpacing) {
@@ -73,7 +73,7 @@ struct BridgePeopleList: View {
 
                                 HStack(spacing: 4) {
                                     Image(systemName: "network")
-                                        .font(.system(size: 11, weight: .medium))
+                                        .font(.bitchatSystem(size: 11, weight: .medium))
                                         .foregroundColor(Color.cyan.opacity(0.9))
                                     Text(verbatim: Strings.sectionTitle)
                                         .bitchatFont(size: 12)

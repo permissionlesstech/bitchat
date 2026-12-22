@@ -31,6 +31,14 @@ protocol ChatComposerContext: ChatIdentityContext, ChatGeohashIdentityContext {
     func isMeshNicknameBlocked(_ nickname: String) -> Bool
     /// Single-pass filtered mesh peer nicknames excluding `ownNickname` and blocked peers.
     func unblockedMeshNicknames(excluding ownNickname: String) -> [String]
+    /// Monotonic revision of `geoNicknames` for O(1) mention-index / autocomplete cache validation.
+    var geoNicknamesRevision: UInt64? { get }
+    /// O(1) bare-nickname lookup when backed by `LocationPresenceStore`.
+    func containsGeoBaseNickname(_ normalizedLower: String) -> Bool?
+    /// O(1) `name#suffix` lookup when backed by `LocationPresenceStore`.
+    func containsGeoMentionToken(_ normalizedTokenLower: String) -> Bool?
+    /// One-shot blocked Nostr pubkey snapshot to avoid per-participant lock acquisition.
+    func blockedNostrPubkeysSnapshot() -> Set<String>?
 }
 
 extension ChatComposerContext {
@@ -39,6 +47,10 @@ extension ChatComposerContext {
             nick != ownNickname && !isMeshNicknameBlocked(nick)
         })
     }
+    var geoNicknamesRevision: UInt64? { nil }
+    func containsGeoBaseNickname(_ normalizedLower: String) -> Bool? { nil }
+    func containsGeoMentionToken(_ normalizedTokenLower: String) -> Bool? { nil }
+    func blockedNostrPubkeysSnapshot() -> Set<String>? { nil }
 }
 
 extension ChatViewModel: ChatComposerContext {
@@ -88,6 +100,22 @@ extension ChatViewModel: ChatComposerContext {
         }
         return result
     }
+
+    var geoNicknamesRevision: UInt64? {
+        locationPresenceStore.geoNicknamesRevision
+    }
+
+    func containsGeoBaseNickname(_ normalizedLower: String) -> Bool? {
+        locationPresenceStore.containsNormalizedGeoNickname(normalizedLower)
+    }
+
+    func containsGeoMentionToken(_ normalizedTokenLower: String) -> Bool? {
+        locationPresenceStore.containsNormalizedGeoMentionToken(normalizedTokenLower)
+    }
+
+    func blockedNostrPubkeysSnapshot() -> Set<String>? {
+        identityManager.getBlockedNostrPubkeys()
+    }
 }
 
 @MainActor
@@ -108,6 +136,14 @@ final class ChatComposerCoordinator {
     private static let maxCumulativeNonASCIIMentionUTF8Bytes = 4096
 
     private weak var context: (any ChatComposerContext)?
+    private struct GeoAutocompleteEntry {
+        let normalizedLower: String
+        let token: String
+        let pubkey: String
+    }
+    private var cachedGeoAutocompleteRevision: UInt64?
+    private var cachedGeoEntriesByNormalized: [GeoAutocompleteEntry] = []
+    private var cachedGeoEntriesByToken: [GeoAutocompleteEntry] = []
 
     init(context: any ChatComposerContext) {
         self.context = context
@@ -235,25 +271,43 @@ final class ChatComposerCoordinator {
             }
 
             if !needed.isEmpty {
-                let needsBase = !neededBaseNames.isEmpty && !needed.isDisjoint(with: neededBaseNames)
-                for (pubkey, nick) in context.geoNicknames {
-                    let suffix = String(pubkey.suffix(4)).lowercased()
-                    let suffixRelevant = neededSuffixes.contains(suffix)
-                    if !needsBase && !suffixRelevant {
-                        continue
-                    }
-                    let normalized = nick.normalizedNickname.lowercased()
-                    guard !normalized.isEmpty else { continue }
-                    if needsBase, needed.remove(normalized) != nil {
-                        matched.insert(normalized)
-                    }
-                    if suffixRelevant {
-                        let suffixed = normalized + "#" + suffix
-                        if needed.remove(suffixed) != nil {
-                            matched.insert(suffixed)
+                // O(1) per-token lookup when backed by `LocationPresenceStore`'s
+                // incrementally maintained mention index.
+                if context.geoNicknamesRevision != nil {
+                    for candidate in Array(needed) {
+                        if candidate.contains("#") {
+                            if context.containsGeoMentionToken(candidate) == true {
+                                matched.insert(candidate)
+                                needed.remove(candidate)
+                            }
+                        } else {
+                            if context.containsGeoBaseNickname(candidate) == true {
+                                matched.insert(candidate)
+                                needed.remove(candidate)
+                            }
                         }
                     }
-                    if needed.isEmpty { break }
+                } else {
+                    let needsBase = !neededBaseNames.isEmpty && !needed.isDisjoint(with: neededBaseNames)
+                    for (pubkey, nick) in context.geoNicknames {
+                        let suffix = String(pubkey.suffix(4)).lowercased()
+                        let suffixRelevant = neededSuffixes.contains(suffix)
+                        if !needsBase && !suffixRelevant {
+                            continue
+                        }
+                        let normalized = nick.normalizedNickname.lowercased()
+                        guard !normalized.isEmpty else { continue }
+                        if needsBase, needed.remove(normalized) != nil {
+                            matched.insert(normalized)
+                        }
+                        if suffixRelevant {
+                            let suffixed = normalized + "#" + suffix
+                            if needed.remove(suffixed) != nil {
+                                matched.insert(suffixed)
+                            }
+                        }
+                        if needed.isEmpty { break }
+                    }
                 }
             }
         }
@@ -291,19 +345,115 @@ private extension ChatComposerCoordinator {
             return context.unblockedMeshNicknames(excluding: context.meshNickname)
 
         case .location(let channel):
-            var tokens = Set<String>()
+            let myToken: String? = (try? context.deriveNostrIdentity(forGeohash: channel.geohash))
+                .map { context.nickname + "#" + String($0.publicKeyHex.suffix(4)) }
+            let blockedSnapshot = context.blockedNostrPubkeysSnapshot()
+            let isBlocked: (String) -> Bool = { pubkey in
+                if let blockedSnapshot {
+                    return blockedSnapshot.contains(pubkey)
+                }
+                return context.isNostrBlocked(pubkeyHexLowercased: pubkey)
+            }
+
+            if let revision = context.geoNicknamesRevision {
+                refreshGeoAutocompleteCacheIfNeeded(revision: revision, geoNicknames: context.geoNicknames)
+                if prefix.isEmpty {
+                    // `cachedGeoEntriesByToken` is sorted by `token`: stop after
+                    // collecting the first 5 unique unblocked tokens.
+                    var top: [String] = []
+                    top.reserveCapacity(5)
+                    for entry in cachedGeoEntriesByToken {
+                        guard entry.token != myToken, !isBlocked(entry.pubkey) else { continue }
+                        if top.last == entry.token { continue }
+                        top.append(entry.token)
+                        if top.count == 5 { break }
+                    }
+                    return top
+                }
+                // Binary-search lower bound on `normalizedLower` for O(log N + K) prefix lookup.
+                let prefixHasHash = prefix.contains("#")
+                let searchPrefix: String
+                if prefixHasHash, let hashIdx = prefix.firstIndex(of: "#") {
+                    searchPrefix = String(prefix[..<hashIdx])
+                } else {
+                    searchPrefix = prefix
+                }
+                var lo = 0
+                var hi = cachedGeoEntriesByNormalized.count
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2
+                    if cachedGeoEntriesByNormalized[mid].normalizedLower < searchPrefix {
+                        lo = mid + 1
+                    } else {
+                        hi = mid
+                    }
+                }
+                var top: [String] = []
+                top.reserveCapacity(6)
+                var seenTokens = Set<String>()
+                for idx in lo..<cachedGeoEntriesByNormalized.count {
+                    let entry = cachedGeoEntriesByNormalized[idx]
+                    if !entry.normalizedLower.hasPrefix(searchPrefix) {
+                        break
+                    }
+                    if prefixHasHash && !entry.token.lowercased().hasPrefix(prefix) {
+                        continue
+                    }
+                    guard entry.token != myToken else { continue }
+                    if top.count == 5, let last = top.last, entry.token >= last {
+                        continue
+                    }
+                    guard !isBlocked(entry.pubkey), seenTokens.insert(entry.token).inserted else {
+                        continue
+                    }
+                    let insertIdx = top.firstIndex { entry.token < $0 } ?? top.endIndex
+                    top.insert(entry.token, at: insertIdx)
+                    if top.count > 5 {
+                        top.removeLast()
+                    }
+                }
+                return top
+            }
+
+            var top: [String] = []
+            top.reserveCapacity(6)
+            var seenTokens = Set<String>()
             for (pubkey, nick) in context.geoNicknames {
                 if !prefix.isEmpty && !nick.normalizedNickname.lowercased().hasPrefix(prefix) {
                     continue
                 }
-                guard !context.isNostrBlocked(pubkeyHexLowercased: pubkey) else { continue }
-                tokens.insert("\(nick)#\(pubkey.suffix(4))")
+                let token = "\(nick)#\(pubkey.suffix(4))"
+                guard token != myToken else { continue }
+                if top.count == 5, let last = top.last, token >= last {
+                    continue
+                }
+                guard !isBlocked(pubkey), seenTokens.insert(token).inserted else { continue }
+                let insertIdx = top.firstIndex { token < $0 } ?? top.endIndex
+                top.insert(token, at: insertIdx)
+                if top.count > 5 {
+                    top.removeLast()
+                }
             }
-            if let identity = try? context.deriveNostrIdentity(forGeohash: channel.geohash) {
-                let myToken = context.nickname + "#" + String(identity.publicKeyHex.suffix(4))
-                tokens.remove(myToken)
-            }
-            return Array(tokens)
+            return top
         }
+    }
+
+    func refreshGeoAutocompleteCacheIfNeeded(revision: UInt64, geoNicknames: [String: String]) {
+        guard cachedGeoAutocompleteRevision != revision else { return }
+        var entries: [GeoAutocompleteEntry] = []
+        entries.reserveCapacity(geoNicknames.count)
+        for (pubkey, nick) in geoNicknames {
+            let normalizedLower = nick.normalizedNickname.lowercased()
+            let token = "\(nick)#\(pubkey.suffix(4))"
+            entries.append(GeoAutocompleteEntry(normalizedLower: normalizedLower, token: token, pubkey: pubkey))
+        }
+        cachedGeoEntriesByNormalized = entries.sorted { lhs, rhs in
+            if lhs.normalizedLower != rhs.normalizedLower {
+                return lhs.normalizedLower < rhs.normalizedLower
+            }
+            return lhs.token < rhs.token
+        }
+        cachedGeoEntriesByToken = entries.sorted { $0.token < $1.token }
+        cachedGeoAutocompleteRevision = revision
     }
 }

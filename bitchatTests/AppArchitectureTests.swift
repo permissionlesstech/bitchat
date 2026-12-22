@@ -1,5 +1,6 @@
 import BitFoundation
 import Combine
+import CryptoKit
 import Foundation
 import Observation
 #if os(iOS)
@@ -554,12 +555,40 @@ struct AppArchitectureTests {
             chromeModel.presentAppInfo()
             chromeModel.presentNotices()
             chromeModel.showFingerprint(for: PeerID(str: "peer-3"))
+            let tokenBeforePanic = chromeModel.panicResetToken
+            var didClearRootImagePreview = false
+            var didClearRootModals = false
+            // Confirmations in two windows are independent. Ending the first
+            // must not unblock the Bluetooth alert in the second.
+            chromeModel.requestFriendInviteConfirmation("bitchat://invite?first")
+            let first = chromeModel.beginPendingFriendInviteConfirmation()
+            chromeModel.requestFriendInviteConfirmation("bitchat://invite?second")
+            let second = chromeModel.beginPendingFriendInviteConfirmation()
+            #expect(chromeModel.activeFriendInviteConfirmations.count == 2)
+            if let first { chromeModel.endFriendInviteConfirmation(first.id) }
+            #expect(chromeModel.isFriendInviteHoldingAlerts)
+            #expect(second.map { chromeModel.activeFriendInviteConfirmations.contains($0.id) } == true)
+            // An invite link can wait behind a modal; a wipe must drop it too.
+            chromeModel.requestFriendInviteConfirmation("bitchat://invite?pending")
 
+            ContentView.prepareForPanic(
+                voiceRecordingVM: nil,
+                draftModel: nil,
+                leaveSystemPTTChannel: {},
+                clearImagePreview: { didClearRootImagePreview = true },
+                clearRootModals: { didClearRootModals = true }
+            )
             chromeModel.panicClearAllData()
 
             #expect(!chromeModel.isAppInfoPresented)
             #expect(!chromeModel.isNoticesSheetPresented)
             #expect(chromeModel.showingFingerprintFor == nil)
+            #expect(chromeModel.panicResetToken == tokenBeforePanic &+ 1)
+            #expect(didClearRootImagePreview)
+            #expect(didClearRootModals)
+            #expect(chromeModel.pendingFriendInvite == nil)
+            #expect(chromeModel.activeFriendInviteConfirmations.isEmpty)
+            #expect(!chromeModel.isFriendInviteHoldingAlerts)
         }
     }
 
@@ -600,7 +629,8 @@ struct AppArchitectureTests {
 
         let peerListModel = PeerListModel(
             chatViewModel: viewModel,
-            conversations: viewModel.conversations
+            conversations: viewModel.conversations,
+            locationChannelsModel: LocationChannelsModel(manager: viewModel.locationManager)
         )
 
         await waitUntil {
@@ -614,8 +644,9 @@ struct AppArchitectureTests {
 
         // A geoDM thread resolves through the Nostr mapping (bare-key
         // fallback here), never resolveNickname's mesh-only anon fallback.
+        // Its key comes from the geohash and the sender's pubkey.
         let pubkeyHex = String(repeating: "ab", count: 32)
-        let geoDMPeer = PeerID(nostr_: pubkeyHex)
+        let geoDMPeer = PeerID(nostr_: pubkeyHex, geohash: "u4pruy")
         viewModel.seedPrivateChat([
             BitchatMessage(
                 id: "geo-1",
@@ -635,9 +666,11 @@ struct AppArchitectureTests {
         let geoRow = peerListModel.recentChatRows.first { $0.peerID == geoDMPeer }
         #expect(geoRow?.displayName == geoDMPeer.bare)
 
-        // While that person is visible in the geohash roster, the chat row
-        // collapses — same absent-from-rosters contract as mesh.
-        //
+        // While that person is visible in the roster of the selected
+        // channel, the chat row collapses — same absent-from-rosters
+        // contract as mesh.
+        viewModel.locationManager.select(.location(GeohashChannel(level: .city, geohash: "u4pruy")))
+
         // Re-assert the tracker state on every poll: the view model's own
         // channel binding delivers its initial .mesh selection asynchronously
         // and resets the active participant geohash when it lands
@@ -993,7 +1026,7 @@ struct AppArchitectureTests {
         #expect(publishCount.value == 0)
     }
 
-    @Test("PeerIdentityStore skips redundant publishes for unchanged encryption and verification state")
+    @Test("PeerIdentityStore skips redundant observation notifications for unchanged encryption and verification state")
     @MainActor
     func peerIdentityStoreSkipsNoOpPublishes() {
         let store = PeerIdentityStore()
@@ -1002,18 +1035,23 @@ struct AppArchitectureTests {
         store.setEncryptionStatus(.noiseSecured, for: peerID)
         store.setVerified("fp-1", verified: true)
 
-        var publishCount = 0
-        let cancellable = store.objectWillChange.sink { publishCount += 1 }
-        defer { cancellable.cancel() }
+        let invalidations = ObservationCounter()
+        withObservationTracking {
+            _ = store.encryptionStatuses
+            _ = store.verifiedFingerprints
+            _ = store.verifiedFingerprintsRevision
+        } onChange: {
+            invalidations.increment()
+        }
 
         store.setEncryptionStatus(.noiseSecured, for: peerID)
         store.setVerified("fp-1", verified: true)
         store.setVerifiedFingerprints(["fp-1"])
 
-        #expect(publishCount == 0)
+        #expect(invalidations.value == 0)
 
         store.setEncryptionStatus(.noiseVerified, for: peerID)
-        #expect(publishCount == 1)
+        #expect(invalidations.value == 1)
     }
 
     @Test("ComposerDraftModel manages mentions, sends, and panic reset")
@@ -1178,10 +1216,8 @@ struct AppArchitectureTests {
         let completedInA = autocompleteModel.completeSelectedSuggestion(in: draftA)
         #expect(completedInA)
         #expect(draftA.messageText == "👋 hi @alice and bob")
-        if #available(iOS 18.0, macOS 15.0, *) {
-            let insertionPoint = draftA.messageText.index(draftA.messageText.startIndex, offsetBy: "👋 hi @alice".count)
-            #expect(draftA.textSelection == .init(insertionPoint: insertionPoint))
-        }
+        let insertionPoint = draftA.messageText.index(draftA.messageText.startIndex, offsetBy: "👋 hi @alice".count)
+        #expect(draftA.textSelection == .init(insertionPoint: insertionPoint))
         #expect(autocompleteModel.activeOwnerID == nil)
     }
 
@@ -1286,6 +1322,42 @@ struct AppArchitectureTests {
         let first = runtime.environmentModels
         let second = runtime.environmentModels
         #expect(first == second)
+    }
+
+    @Test("AppRuntime shows an opened friend invite link in Add Friend instead of accepting it")
+    @MainActor
+    func appRuntimeOpenedFriendInviteWaitsForAddTap() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let runtime = AppRuntime(
+                keychain: MockKeychain(),
+                idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                sharedContentStore: nil
+            )
+            let noiseKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let invite = try #require(FriendInvite.makeSigned(
+                nickname: "alice",
+                noisePublicKey: noiseKey,
+                signingPublicKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
+                nostrIdentity: try NostrIdentity.generate()
+            ))
+            defer { FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: noiseKey) }
+            let deepLink = try #require(invite.deepLinkURL)
+
+            for url in [deepLink, try #require(invite.universalURL)] {
+                let receivingScene = UUID()
+                runtime.handleOpenURL(url, inviteSceneID: receivingScene)
+                #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: noiseKey) == nil)
+                #expect(runtime.chatViewModel.selectedPrivateChatPeer == nil)
+                #expect(runtime.appChromeModel.beginPendingFriendInviteConfirmation(sceneID: UUID(), isKeyWindow: true) == nil)
+                let confirmation = try #require(runtime.appChromeModel.beginPendingFriendInviteConfirmation(sceneID: receivingScene, isKeyWindow: false))
+                #expect(confirmation.link == url.absoluteString)
+                runtime.appChromeModel.endFriendInviteConfirmation(confirmation.id)
+            }
+
+            // The Add button in the sheet is the step that accepts.
+            #expect(runtime.appChromeModel.acceptFriendInvite(from: deepLink.absoluteString) == .success(invite.stablePeerID))
+            #expect(FavoritesPersistenceService.shared.isMutualFavorite(noiseKey))
+        }
     }
 
     @Test("VerificationModel bridges selected conversation and fingerprint actions")
@@ -1513,6 +1585,7 @@ struct AppArchitectureTests {
     }
 
     @Test("Message contentScan and hasNonWhitespaceContent fast paths match full parsing")
+    @MainActor
     func contentScanAndWhitespaceFastPathsPreserveSemantics() {
         #expect(!"".hasNonWhitespaceContent)
         #expect(!"   \t\n  ".hasNonWhitespaceContent)
@@ -2475,11 +2548,18 @@ struct AppArchitectureTests {
         #expect(requestAuthCount == 1)
     }
 
-    @Test("NotificationDelegate completes didReceive and willPresent handlers on the main thread")
+    @Test("NotificationDelegate completes didReceive and willPresent handlers on the main thread and awaits cold-launch handoff stores")
     @MainActor
-    func notificationDelegateCompletesHandlersOnMainThread() async {
-        let locationManager = makeArchitectureLocationManager()
-        let deps = AppRuntimeDependencies(
+    func notificationDelegateCompletesHandlersOnMainThread() async throws {
+        let suiteName = "AppArchitectureTests.notifDelegate.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let locationManager = LocationChannelManager(storage: defaults)
+        let senderIdentity = try NostrIdentity.generate()
+        let senderNoisePeer = PeerID(hexData: Data(repeating: 0x44, count: 32))
+        var consumedHandoffCount = 0
+        var deps = AppRuntimeDependencies(
             locationManager: { locationManager },
             boardArrivals: { Empty().eraseToAnyPublisher() },
             boardWipes: { Empty().eraseToAnyPublisher() },
@@ -2499,20 +2579,47 @@ struct AppArchitectureTests {
             shouldRequestNotificationsAtStart: { false },
             clearDeliveredNotifications: { _ in }
         )
+        var handoffWaitTimeout: TimeInterval = 0
+        deps.pushHandoffStoreWaitTimeout = { handoffWaitTimeout }
+        deps.drainPushAuthenticatedHandoffs = { _, _ in [] }
+        deps.consumePushAuthenticatedHandoff = { id, expectedRecipient, _ in
+            guard id == "cold-handoff-1" else { return nil }
+            consumedHandoffCount += 1
+            let nowSec = Int(Date().timeIntervalSince1970)
+            return PushAuthenticatedHandoff(
+                id: id,
+                recipientPubkeyHex: expectedRecipient,
+                senderPubkeyHex: senderIdentity.publicKeyHex,
+                peerID: PeerID(nostr_: senderIdentity.publicKeyHex).id,
+                rumorID: "cold-rumor-1",
+                rumorTimestamp: nowSec,
+                decryptedContent: "cold-launch NIP-17",
+                storedAt: nowSec
+            )
+        }
 
+        let keychain = MockKeychain()
+        let keychainHelper = MockKeychainHelper()
+        let idBridge = NostrIdentityBridge(keychain: keychainHelper)
+        _ = try idBridge.getCurrentNostrIdentity()
         let runtime = AppRuntime(
-            keychain: MockKeychain(),
-            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
-            dependencies: deps
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: deps,
+            transport: MockTransport(),
+            userDefaults: defaults
         )
         runtime.start()
-        let delegate = NotificationDelegate()
+        let delegate = NotificationDelegate(waveFlushDelay: .milliseconds(1))
         delegate.runtime = runtime
 
         #expect(delegate.responds(to: #selector(UNUserNotificationCenterDelegate.userNotificationCenter(_:didReceive:withCompletionHandler:))))
         #expect(delegate.responds(to: #selector(UNUserNotificationCenterDelegate.userNotificationCenter(_:willPresent:withCompletionHandler:))))
+        #expect(NotificationDelegate.shared.waveFlushDelay == .milliseconds(350))
 
         let dmPeer = PeerID(hexData: Data(repeating: 0x33, count: 32))
+        let dmPayload = NotificationPayload(userInfo: ["peerID": dmPeer.id])
+        #expect(dmPayload == NotificationPayload(peerID: dmPeer.id))
 
         // Invoke from a detached background task to mimic an arbitrary-thread
         // caller and prove completionHandler still executes on the main thread.
@@ -2521,7 +2628,7 @@ struct AppArchitectureTests {
                 delegate.handleReceivedNotification(
                     identifier: "private-main-thread-check",
                     actionIdentifier: UNNotificationDefaultActionIdentifier,
-                    userInfo: ["peerID": dmPeer.id]
+                    payload: dmPayload
                 ) {
                     continuation.resume(returning: Thread.isMainThread)
                 }
@@ -2530,13 +2637,13 @@ struct AppArchitectureTests {
         #expect(didReceiveOnMain)
         #expect(runtime.conversations.selectedPrivatePeerID == dmPeer)
 
-        // Wave action awaits before finishing and must still call completionHandler on main.
+        // Wave action awaits waveFlushDelay before finishing and still completes on main.
         let waveCompletedOnMain = await withCheckedContinuation { continuation in
             Task.detached {
                 delegate.handleReceivedNotification(
                     identifier: "wave-main-thread-check",
                     actionIdentifier: NotificationService.waveActionID,
-                    userInfo: ["peerID": dmPeer.id]
+                    payload: dmPayload
                 ) {
                     continuation.resume(returning: Thread.isMainThread)
                 }
@@ -2544,12 +2651,55 @@ struct AppArchitectureTests {
         }
         #expect(waveCompletedOnMain)
 
+        // Cold-launch push handoff waits for unsettled history/route stores so a
+        // learned Noise binding opens the canonical 64-hex DM thread instead of `nostr_`.
+        runtime.chatViewModel.isInitialPrivateHistoryRestorePending = true
+        let coldHandoffPayload = NotificationPayload(userInfo: [
+            "bitchat_wakeup": true,
+            "bitchat_handoff_id": "cold-handoff-1"
+        ])
+        await runtime.handleNotificationResponse(
+            identifier: "timed-out-handoff",
+            payload: coldHandoffPayload,
+            isRemote: true
+        )
+        #expect(consumedHandoffCount == 0)
+        #expect(runtime.conversations.selectedPrivatePeerID == dmPeer)
+        handoffWaitTimeout = 1.5
+
+        var handoffFinishedOnMain: Bool?
+        delegate.handleReceivedNotification(
+            identifier: "cold-handoff-check",
+            actionIdentifier: UNNotificationDefaultActionIdentifier,
+            payload: coldHandoffPayload,
+            isRemote: true
+        ) {
+            handoffFinishedOnMain = Thread.isMainThread
+        }
+        await Task { @MainActor in }.value
+        #expect(consumedHandoffCount == 0)
+        #expect(handoffFinishedOnMain == nil)
+
+        _ = runtime.chatViewModel.nostrPeerRouteStore.upsert(
+            noisePublicKey: Data(repeating: 0x44, count: 32),
+            nostrPubkey: senderIdentity.publicKeyHex,
+            nickname: "alice"
+        )
+        runtime.chatViewModel.isInitialPrivateHistoryRestorePending = false
+        await waitUntil { handoffFinishedOnMain != nil }
+        #expect(handoffFinishedOnMain == true)
+        #expect(consumedHandoffCount == 1)
+        #expect(runtime.conversations.selectedPrivatePeerID == senderNoisePeer)
+        let landedMessages = runtime.conversations.conversationsByID[.directPeer(senderNoisePeer)]?.messages ?? []
+        #expect(landedMessages.contains { $0.id == "cold-rumor-1" && $0.content == "cold-launch NIP-17" })
+        #expect(runtime.conversations.conversationsByID[.directPeer(PeerID(nostr_: senderIdentity.publicKeyHex))] == nil)
+
         // willPresent awaits presentationOptions and must still deliver options on main.
         let willPresentResult: (Bool, UNNotificationPresentationOptions) = await withCheckedContinuation { continuation in
             Task.detached {
                 delegate.handleWillPresentNotification(
                     identifier: "network-available-main-thread-check",
-                    userInfo: ["target": NotificationService.nearbyTargetValue]
+                    payload: NotificationPayload(userInfo: ["target": NotificationService.nearbyTargetValue])
                 ) { options in
                     continuation.resume(returning: (Thread.isMainThread, options))
                 }

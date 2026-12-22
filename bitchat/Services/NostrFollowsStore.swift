@@ -12,7 +12,6 @@
 
 import BitFoundation
 import BitLogger
-import Combine
 import Foundation
 import Observation
 #if os(iOS)
@@ -33,6 +32,18 @@ final class NostrFollowsStore {
         /// geo relays under `.nostrGeo(geohash)` isolation for per-place posts
         /// that are not mirrored to default relays.
         var sourceGeohashes: [String]?
+        /// Cached Bech32 `npub1…` encoding computed once at init/decode so SwiftUI
+        /// follow-list rows never re-encode hex -> Bech32 during render/scroll.
+        let npub: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case pubkeyHex, alias, followedAt, sourceGeohashes
+        }
+
+        private static func encodeNpub(for pubkeyHex: String) -> String? {
+            guard let data = Data(hexString: pubkeyHex), data.count == 32 else { return nil }
+            return try? Bech32.encode(hrp: "npub", data: data)
+        }
 
         init(
             pubkeyHex: String,
@@ -45,14 +56,20 @@ final class NostrFollowsStore {
             self.followedAt = followedAt
             let normalized = Self.normalizedGeohashes(sourceGeohashes)
             self.sourceGeohashes = normalized.isEmpty ? nil : normalized
+            self.npub = Self.encodeNpub(for: pubkeyHex)
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            let pubkeyHex = try container.decode(String.self, forKey: .pubkeyHex)
+            self.pubkeyHex = pubkeyHex
+            self.alias = try container.decodeIfPresent(String.self, forKey: .alias)
+            self.followedAt = try container.decode(Date.self, forKey: .followedAt)
+            self.sourceGeohashes = try container.decodeIfPresent([String].self, forKey: .sourceGeohashes)
+            self.npub = Self.encodeNpub(for: pubkeyHex)
         }
 
         var id: String { pubkeyHex }
-
-        var npub: String? {
-            guard let data = Data(hexString: pubkeyHex), data.count == 32 else { return nil }
-            return try? Bech32.encode(hrp: "npub", data: data)
-        }
 
         static func normalizedGeohashes(_ raw: [String]?) -> [String] {
             guard let raw else { return [] }
@@ -103,8 +120,8 @@ final class NostrFollowsStore {
     @ObservationIgnored private let keychain: KeychainManagerProtocol
     @ObservationIgnored private let favoritesProvider: () -> [FavoritesPersistenceService.FavoriteRelationship]
     @ObservationIgnored private var contactRoutesProvider: () -> [NostrPeerRouteStore.Route] = { [] }
-    @ObservationIgnored private var favoritesCancellable: AnyCancellable?
-    @ObservationIgnored private var contactRoutesCancellable: AnyCancellable?
+    @ObservationIgnored private var favoritesObservation: ObservationToken?
+    @ObservationIgnored private var contactRoutesObservation: ObservationToken?
     #if os(iOS)
     @ObservationIgnored private nonisolated(unsafe) var unlockObserver: NSObjectProtocol?
     #endif
@@ -133,11 +150,11 @@ final class NostrFollowsStore {
         } else {
             let service = favoritesService ?? .shared
             self.favoritesProvider = { Array(service.favorites.values) }
-            self.favoritesCancellable = service.$favorites
-                .receive(on: DispatchQueue.main)
-                .sink { [weak self] _ in
-                    self?.refreshMergedFollows()
-                }
+            self.favoritesObservation = ObservationToken.observe { [weak service] in
+                _ = service?.favorites
+            } onChange: { [weak self] in
+                self?.refreshMergedFollows()
+            }
         }
         loadExplicitFollows()
         refreshMergedFollows()
@@ -321,15 +338,15 @@ final class NostrFollowsStore {
     }
 
     func configureContactRoutesStore(_ store: NostrPeerRouteStore) {
-        contactRoutesCancellable?.cancel()
+        contactRoutesObservation?.cancel()
         contactRoutesProvider = { [weak store] in
             Array(store?.routes.values ?? [:].values)
         }
-        contactRoutesCancellable = store.$routes
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refreshMergedFollows()
-            }
+        contactRoutesObservation = ObservationToken.observe { [weak store] in
+            _ = store?.routes
+        } onChange: { [weak self] in
+            self?.refreshMergedFollows()
+        }
         refreshMergedFollows()
     }
 
@@ -421,20 +438,31 @@ final class NostrFollowsStore {
         }
     }
 
+    /// Clears explicitly followed authors on identity replacement while keeping
+    /// merged follows synchronized with the restored identity's favorites.
+    func clearExplicitFollows() {
+        resetExplicitStorage()
+        refreshMergedFollows()
+    }
+
     /// Panic-wipe hook: erase all explicitly followed pubkeys from memory and Keychain.
     func resetForPanic() {
-        loadUnavailable = false
-        pendingFollows.removeAll(keepingCapacity: false)
-        pendingUnfollows.removeAll(keepingCapacity: false)
-        explicitFollows.removeAll(keepingCapacity: false)
+        resetExplicitStorage()
         explicitFollowByHex.removeAll(keepingCapacity: false)
         cachedLocalAliasByHex.removeAll(keepingCapacity: false)
         favoriteFollowPubkeys.removeAll(keepingCapacity: false)
         allFollowedPubkeys.removeAll(keepingCapacity: false)
         followedPubkeysByGeohash.removeAll(keepingCapacity: false)
         lookupRevision &+= 1
-        keychain.delete(key: Self.storageKey, service: Self.keychainService)
         NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+    }
+
+    private func resetExplicitStorage() {
+        loadUnavailable = false
+        pendingFollows.removeAll(keepingCapacity: false)
+        pendingUnfollows.removeAll(keepingCapacity: false)
+        explicitFollows.removeAll(keepingCapacity: false)
+        keychain.delete(key: Self.storageKey, service: Self.keychainService)
     }
 
     // MARK: - Persistence
