@@ -6,6 +6,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import AVFoundation
 import Testing
 import Combine
 import Foundation
@@ -214,6 +215,43 @@ struct ChatLiveVoiceCoordinatorTests {
         let republished = try #require(context.upsertedMessages.last { $0.message.id == bubble.id })
         #expect(republished.message.content == "[voice] \(fallbackName(burstID: burstID, peerID: peer))")
         #expect(context.removedMessageIDs.isEmpty)
+    }
+
+    private final class SilentPlaybackEngine: PTTPlaybackEngine {
+        var configChangeObject: AnyObject? { nil }
+        func start() throws {}
+        func play() {}
+        func stop() {}
+        func schedule(
+            _ buffer: AVAudioPCMBuffer,
+            completionType: PTTPlaybackCompletionType,
+            completionHandler: @escaping @Sendable (PTTPlaybackCompletionEvent) -> Void
+        ) {}
+    }
+
+    @Test func leavingTheChatStopsPlaybackAndKeepsRecording() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let wasMuted = PTTSettings.isAutoListenMuted
+            defer { PTTSettings.isAutoListenMuted = wasMuted }
+            PTTSettings.isAutoListenMuted = false
+            let context = MockChatLiveVoiceContext()
+            context.selectedPrivateChatPeer = peer
+            let coordinator = ChatLiveVoiceCoordinator(context: context, sweepsOnInit: false)
+            coordinator.liveVoiceEnabled = { true }
+            coordinator.isForegroundAppActive = { true }
+            let player = try #require(PTTBurstPlayer(makeEngine: { SilentPlaybackEngine() }))
+            coordinator.makeBurstPlayer = { player }
+            send(try #require(VoiceBurstPacket(burstID: makeBurstID(0xD7), seq: 0, kind: .start(codec: .aacLC16kMono))), to: coordinator, from: peer)
+            let bubble = try #require(context.handledPrivateMessages.first)
+
+            coordinator.stopPlaybackOutsideVisibleConversation()
+            #expect(!player.stopped)
+
+            context.selectedPrivateChatPeer = nil
+            coordinator.stopPlaybackOutsideVisibleConversation()
+            #expect(player.stopped)
+            #expect(coordinator.isLiveVoiceMessage(bubble))
+        }
     }
 
     @Test func absorbsFinalizedNoteIntoLiveBubble() throws {

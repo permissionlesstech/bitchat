@@ -293,6 +293,7 @@ final class ChatLiveVoiceCoordinator {
     /// Builds the speaker player for an auto-played burst. Tests return nil so
     /// no real AVAudioEngine starts in the test host.
     var makeBurstPlayer: () -> PTTBurstPlayer? = { PTTBurstPlayer() }
+    var isForegroundAppActive: () -> Bool = { PTTSettings.isAppActive }
 
     /// Burst IDs are sender-chosen, so they only identify a burst *within*
     /// an authenticated (peer, scope) pair: keying assemblies by the full
@@ -621,6 +622,28 @@ final class ChatLiveVoiceCoordinator {
             player.stop()
         }
         drainingPlayers.removeAll(keepingCapacity: false)
+    }
+
+    /// Playback starts only for the conversation on screen, so it also ends when
+    /// the user leaves it. The burst keeps recording into its replayable bubble.
+    func stopPlaybackOutsideVisibleConversation() {
+        for assembly in assemblies.values where assembly.player != nil {
+            guard !isViewing(assembly.scope, peerID: assembly.peerID) else { continue }
+            assembly.player?.stop()
+            assembly.player = nil
+        }
+    }
+
+    private func isViewing(_ scope: VoiceBurstScope, peerID: PeerID) -> Bool {
+        guard let context else { return false }
+        switch scope {
+        case .directMessage:
+            return context.selectedPrivateChatPeer?.toShort() == peerID.toShort()
+        case .group(let groupPeerID):
+            return context.selectedPrivateChatPeer == groupPeerID
+        case .publicMesh:
+            return context.isViewingPublicMeshTimeline
+        }
     }
 
     /// Cancels active live-voice bursts, closes capture file handles, and
@@ -979,11 +1002,9 @@ final class ChatLiveVoiceCoordinator {
         // Live playback only when the user is looking at this conversation
         // with the app frontmost, live voice enabled, speaker unmuted, and the
         // conversation's auto-listen policy allows automatic playback.
-        let isViewing: Bool
         let policyAllowsAutoPlay: Bool
         switch scope {
         case .directMessage:
-            isViewing = context.selectedPrivateChatPeer?.toShort() == peerID.toShort()
             policyAllowsAutoPlay = PTTSettings.shouldAutoPlayInbound(
                 isPublicMesh: false,
                 chatKey: context.autoListenPolicyKey(for: peerID),
@@ -993,7 +1014,6 @@ final class ChatLiveVoiceCoordinator {
                 isSpeakerMuted: PTTSettings.isAutoListenMuted
             )
         case .group(let groupPeerID):
-            isViewing = context.selectedPrivateChatPeer == groupPeerID
             policyAllowsAutoPlay = PTTSettings.shouldAutoPlayInbound(
                 isPublicMesh: false,
                 chatKey: context.autoListenPolicyKey(for: groupPeerID),
@@ -1002,7 +1022,6 @@ final class ChatLiveVoiceCoordinator {
                 isSpeakerMuted: PTTSettings.isAutoListenMuted
             )
         case .publicMesh:
-            isViewing = context.isViewingPublicMeshTimeline
             policyAllowsAutoPlay = PTTSettings.shouldAutoPlayInbound(
                 isPublicMesh: true,
                 chatKey: nil,
@@ -1011,7 +1030,7 @@ final class ChatLiveVoiceCoordinator {
                 isSpeakerMuted: PTTSettings.isAutoListenMuted
             )
         }
-        if policyAllowsAutoPlay, PTTSettings.isAppActive, isViewing {
+        if policyAllowsAutoPlay, isForegroundAppActive(), isViewing(scope, peerID: peerID) {
             assembly.player = makeBurstPlayer()
             if assembly.player != nil {
                 WalkieFeedback.incomingBurstStarted()
