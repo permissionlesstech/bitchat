@@ -273,7 +273,7 @@ struct PTTPreferencesReactivityAndIsolationTests {
             isolatedDefaults.removePersistentDomain(forName: suiteName)
             defer { isolatedDefaults.removePersistentDomain(forName: suiteName) }
 
-            let isolatedPrefs = PTTPreferences(defaults: isolatedDefaults)
+            let isolatedPrefs = PTTPreferences(userDefaults: isolatedDefaults)
             let keychain = MockKeychain()
             let conversations = ConversationStore()
             let peerIdentityStore = PeerIdentityStore()

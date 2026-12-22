@@ -1,23 +1,28 @@
-import Foundation
 import CryptoKit
+import Foundation
 
 /// Minimal XChaCha20-Poly1305 compatibility wrapper using CryptoKit's ChaChaPoly.
 /// Implements HChaCha20 to derive a subkey and reduces the 24-byte nonce to a 12-byte nonce
 /// as per XChaCha20 construction.
-enum XChaCha20Poly1305Compat {
+public enum XChaCha20Poly1305Compat {
 
     /// Errors that can occur during XChaCha20-Poly1305 operations
-    enum Error: Swift.Error {
+    public enum Error: Swift.Error, Sendable {
         case invalidKeyLength(expected: Int, got: Int)
         case invalidNonceLength(expected: Int, got: Int)
     }
 
-    struct SealBox {
-        let ciphertext: Data
-        let tag: Data
+    public struct SealBox: Sendable {
+        public let ciphertext: Data
+        public let tag: Data
+
+        public init(ciphertext: Data, tag: Data) {
+            self.ciphertext = ciphertext
+            self.tag = tag
+        }
     }
 
-    static func seal(plaintext: Data, key: Data, nonce24: Data, aad: Data? = nil) throws -> SealBox {
+    public static func seal(plaintext: Data, key: Data, nonce24: Data, aad: Data? = nil) throws -> SealBox {
         guard key.count == 32 else {
             throw Error.invalidKeyLength(expected: 32, got: key.count)
         }
@@ -31,7 +36,7 @@ enum XChaCha20Poly1305Compat {
         return SealBox(ciphertext: sealed.ciphertext, tag: sealed.tag)
     }
 
-    static func open(ciphertext: Data, tag: Data, key: Data, nonce24: Data, aad: Data? = nil) throws -> Data {
+    public static func open(ciphertext: Data, tag: Data, key: Data, nonce24: Data, aad: Data? = nil) throws -> Data {
         guard key.count == 32 else {
             throw Error.invalidKeyLength(expected: 32, got: key.count)
         }
