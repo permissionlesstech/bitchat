@@ -419,15 +419,8 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @u
     }
 }
 
-private struct FriendInviteSceneIDKey: EnvironmentKey {
-    static let defaultValue: UUID? = nil
-}
-
 extension EnvironmentValues {
-    var friendInviteSceneID: UUID? {
-        get { self[FriendInviteSceneIDKey.self] }
-        set { self[FriendInviteSceneIDKey.self] = newValue }
-    }
+    @Entry var friendInviteSceneID: UUID?
 }
 
 private struct AppWindowContent: View {

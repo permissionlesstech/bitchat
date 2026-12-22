@@ -16,19 +16,11 @@ struct ScrollChromeInsetsModifier: ViewModifier {
     }
 }
 
-/// Anchors scrollable chat timelines to the bottom on initial layout (iOS 18+ /
-/// macOS 15+) without changing short-timeline top alignment under the header.
+/// Anchors scrollable chat timelines to the bottom on initial layout without
+/// changing short-timeline top alignment under the header.
 struct ChatDefaultScrollAnchorModifier: ViewModifier {
     func body(content: Content) -> some View {
-        #if compiler(>=6.0)
-        if #available(iOS 18.0, macOS 15.0, *) {
-            content.defaultScrollAnchor(.bottom, for: .initialOffset)
-        } else {
-            content
-        }
-        #else
-        content
-        #endif
+        content.defaultScrollAnchor(.bottom, for: .initialOffset)
     }
 }
 
