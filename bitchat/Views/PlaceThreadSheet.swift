@@ -130,6 +130,7 @@ struct PlaceThreadSheet: View {
                                 dismiss()
                             },
                             onOpenThread: { replyTarget = nil },
+                            opensThreadOnCardTap: false,
                             onToggleReaction: { emoji in
                                 manager.toggleReaction(emoji: emoji, on: rootNote)
                             },
