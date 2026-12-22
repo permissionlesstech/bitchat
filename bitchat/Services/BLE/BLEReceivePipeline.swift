@@ -23,7 +23,7 @@ struct BLEReceivePipeline {
         // packet after the first would be silently dropped.
         let messageID = precomputedMessageID ?? BLEIngressLinkRegistry.messageID(for: packet)
         let messageType = MessageType(rawValue: packet.type)
-        let allowSelfSyncReplay = packet.ttl == 0 && senderID == localPeerID
+        let allowSelfSyncReplay = packet.isRSR && packet.ttl == 0 && senderID == localPeerID
         let shouldDeduplicate = messageType != .fragment && !allowSelfSyncReplay
 
         return BLEReceivedPacketContext(
@@ -78,6 +78,26 @@ struct BLEReceivePipeline {
             degree: degree,
             highDegreeThreshold: highDegreeThreshold
         )
+    }
+
+    static func relayPriority(for packet: BitchatPacket) -> BLEScheduledRelayPriority {
+        let hasDirectedRecipient = !BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID)
+        guard hasDirectedRecipient else {
+            return .low
+        }
+        switch packet.type {
+        case MessageType.noiseHandshake.rawValue:
+            return .high
+        case MessageType.noiseEncrypted.rawValue,
+             MessageType.fragment.rawValue,
+             MessageType.courierEnvelope.rawValue,
+             MessageType.ping.rawValue,
+             MessageType.pong.rawValue,
+             MessageType.nostrCarrier.rawValue:
+            return .normal
+        default:
+            return .low
+        }
     }
 }
 

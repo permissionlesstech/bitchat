@@ -83,6 +83,7 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
         var snapshot: LedgerSnapshot?
         var pendingUnlinkMessageIDs: Set<String> = []
         var cachedFilesRoot: URL?
+        var cachedCanonicalFilesRootPath: String?
         var cachedIncomingDirectoryPaths: Set<String> = []
     }
 
@@ -94,6 +95,7 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
     private let dataReader: DataReader?
     private let dataWriter: DataWriter
     private let payloadRemover: PayloadRemover
+    private let persistenceEnabledProvider: @Sendable () -> Bool
     private let runtime = Runtime()
 
     init(
@@ -104,7 +106,8 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
         now: @escaping () -> Date = Date.init,
         dataReader: DataReader? = nil,
         dataWriter: @escaping DataWriter = { try $0.write(to: $1, options: $2) },
-        payloadRemover: PayloadRemover? = nil
+        payloadRemover: PayloadRemover? = nil,
+        persistenceEnabledProvider: (@Sendable () -> Bool)? = nil
     ) {
         self.fileManager = fileManager
         self.baseDirectory = baseDirectory
@@ -114,17 +117,41 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
         self.dataReader = dataReader
         self.dataWriter = dataWriter
         self.payloadRemover = payloadRemover ?? { try fileManager.removeItem(at: $0) }
+        // Bind only the default store path to global settings; injected directories stay isolated.
+        if let persistenceEnabledProvider {
+            self.persistenceEnabledProvider = persistenceEnabledProvider
+        } else if baseDirectory == nil {
+            self.persistenceEnabledProvider = { PrivacyModeSettings.shouldPersistPrivateHistory() }
+        } else {
+            self.persistenceEnabledProvider = { true }
+        }
     }
 
     /// Drops cached decisions after the enclosing media directory has been
-    /// panic-wiped so subsequent lookups rebuild from disk.
-    func resetForPanic() {
+    /// wiped or reset so subsequent lookups rebuild from disk.
+    func reset() {
         runtime.lock.lock()
         runtime.snapshot = nil
         runtime.pendingUnlinkMessageIDs.removeAll(keepingCapacity: false)
         runtime.cachedFilesRoot = nil
+        runtime.cachedCanonicalFilesRootPath = nil
         runtime.cachedIncomingDirectoryPaths.removeAll(keepingCapacity: false)
         runtime.lock.unlock()
+    }
+
+    /// Writes any in-memory ledger state accumulated during an ephemeral
+    /// session once disk persistence is re-enabled before exit.
+    func flushPersistedSnapshotIfNeeded() {
+        runtime.lock.lock()
+        defer { runtime.lock.unlock() }
+        guard persistenceEnabledProvider(),
+              let snapshot = runtime.snapshot,
+              !snapshot.records.isEmpty || !snapshot.quarantined.isEmpty,
+              let ledgerURL = resolvedLedgerURL(),
+              !fileManager.fileExists(atPath: ledgerURL.path) else {
+            return
+        }
+        _ = writeLedger(snapshot, to: ledgerURL)
     }
 
     func state(for messageID: String) -> BLEPrivateMediaReceiptState {
@@ -388,6 +415,15 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
 
     private func loadSnapshotIfNeeded(ledgerURL: URL, at date: Date) -> Bool {
         if runtime.snapshot != nil { return true }
+        guard persistenceEnabledProvider() else {
+            removePersistedLedgerIfPresent(at: ledgerURL)
+            if let legacyDirectory = resolvedLegacyReceiptDirectory(),
+               fileManager.fileExists(atPath: legacyDirectory.path) {
+                try? fileManager.removeItem(at: legacyDirectory)
+            }
+            runtime.snapshot = LedgerSnapshot()
+            return true
+        }
 
         var snapshot: LedgerSnapshot
         var needsPersist = false
@@ -718,6 +754,14 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
     }
 
     private func persist(_ snapshot: LedgerSnapshot, to ledgerURL: URL) -> Bool {
+        guard persistenceEnabledProvider() else {
+            removePersistedLedgerIfPresent(at: ledgerURL)
+            return true
+        }
+        return writeLedger(snapshot, to: ledgerURL)
+    }
+
+    private func writeLedger(_ snapshot: LedgerSnapshot, to ledgerURL: URL) -> Bool {
         do {
             let parentDir = ledgerURL.deletingLastPathComponent()
             try BLEIncomingFileStore.createProtectedDirectory(
@@ -731,6 +775,15 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
         } catch {
             SecureLogger.error("❌ Failed to persist private-media receipt ledger: \(error)", category: .media)
             return false
+        }
+    }
+
+    private func removePersistedLedgerIfPresent(at ledgerURL: URL) {
+        guard fileManager.fileExists(atPath: ledgerURL.path) else { return }
+        do {
+            try fileManager.removeItem(at: ledgerURL)
+        } catch {
+            SecureLogger.warning("⚠️ Failed to remove unpersisted private-media receipt ledger: \(error)", category: .media)
         }
     }
 
@@ -766,7 +819,7 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
     }
 
     private func validExistingPayload(_ url: URL) -> URL? {
-        let standardized = url.standardizedFileURL
+        let standardized = url.standardized
         guard isInsideIncomingMediaDirectory(standardized) else {
             return nil
         }
@@ -779,13 +832,17 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
     }
 
     private func relativePath(for url: URL) -> String? {
-        guard let filesRoot = try? filesDirectory().standardizedFileURL else {
+        guard (try? filesDirectory()) != nil,
+              let canonicalRoot = runtime.cachedCanonicalFilesRootPath else {
             return nil
         }
-        let prefix = filesRoot.path + "/"
-        let standardized = url.standardizedFileURL
-        guard standardized.path.hasPrefix(prefix) else { return nil }
-        let relativePath = String(standardized.path.dropFirst(prefix.count))
+        let prefix = canonicalRoot + "/"
+        let canonicalPath = BLEIncomingFileStore.canonicalFileURL(
+            for: url,
+            fileManager: fileManager
+        ).path
+        guard canonicalPath.hasPrefix(prefix) else { return nil }
+        let relativePath = String(canonicalPath.dropFirst(prefix.count))
         return relativePath.isEmpty ? nil : relativePath
     }
 
@@ -798,12 +855,12 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
 
     private func candidatePayload(relativePath: String) -> URL? {
         guard !relativePath.isEmpty,
-              let filesRoot = try? filesDirectory().standardizedFileURL else {
+              let filesRoot = try? filesDirectory() else {
             return nil
         }
         let candidate = filesRoot
             .appendingPathComponent(relativePath, isDirectory: false)
-            .standardizedFileURL
+            .standardized
         guard isInsideIncomingMediaDirectory(candidate) else { return nil }
         return candidate
     }
@@ -812,7 +869,10 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
         guard (try? filesDirectory()) != nil else {
             return false
         }
-        let parentPath = url.standardizedFileURL.deletingLastPathComponent().path
+        let parentPath = BLEIncomingFileStore.canonicalFileURL(
+            for: url.standardized.deletingLastPathComponent(),
+            fileManager: fileManager
+        ).path
         return runtime.cachedIncomingDirectoryPaths.contains(parentPath)
     }
 
@@ -832,14 +892,22 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
             in: baseDirectory,
             fileManager: fileManager
         )
-        let standardizedFiles = files.standardizedFileURL
+        let standardizedFiles = files.standardized
+        let canonicalRoot = BLEIncomingFileStore.canonicalFileURL(
+            for: standardizedFiles,
+            fileManager: fileManager
+        )
         runtime.cachedFilesRoot = standardizedFiles
+        runtime.cachedCanonicalFilesRootPath = canonicalRoot.path
         runtime.cachedIncomingDirectoryPaths = Set([
             "voicenotes/incoming",
             "images/incoming",
             "files/incoming"
         ].map {
-            standardizedFiles.appendingPathComponent($0, isDirectory: true).standardizedFileURL.path
+            BLEIncomingFileStore.canonicalFileURL(
+                for: standardizedFiles.appendingPathComponent($0, isDirectory: true),
+                fileManager: fileManager
+            ).path
         })
         return standardizedFiles
     }
