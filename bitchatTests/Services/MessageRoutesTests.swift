@@ -1,4 +1,5 @@
 import BitFoundation
+import Combine
 import Foundation
 import Testing
 @testable import bitchat
@@ -38,5 +39,49 @@ struct MessageRoutesTests {
         #expect(routes.receiptTransport(for: peer) === alternate)
         alternate.promptDelivery = false
         #expect(routes.receiptTransport(for: peer) == nil)
+    }
+
+    @Test("receiptTransport prefers live Nostr over stale disconnected BLE reachability retention window")
+    func receiptTransportPrefersLiveNostrOverStaleBLERetentionWindow() async throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let relaySubject = CurrentValueSubject<Bool, Never>(true)
+        let nostr = NostrTransport(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychain()),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { _, completion in completion(true) },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { relaySubject.eraseToAnyPublisher() }
+            )
+        )
+        nostr.updateAdditionalNostrRoutes([peer: recipient.publicKeyHex])
+        #expect(await TestHelpers.waitUntil({ nostr.hasConnectedDMRelay }, timeout: TestConstants.settleTimeout))
+
+        let ble = MockTransport()
+        let routes = MessageRoutes(transports: [ble, nostr])
+
+        // 1. Directly connected & secure BLE wins over live Nostr.
+        ble.connectedPeers = [peer]
+        ble.reachablePeers = [peer]
+        ble.securePeers = [peer]
+        #expect(routes.receiptTransport(for: peer) === ble)
+
+        // 2. Peer walks out of BLE range (60s reachability retention + lingering Noise session):
+        //    live Nostr MUST beat stale disconnected BLE.
+        ble.connectedPeers = []
+        #expect(routes.receiptTransport(for: peer) === nostr)
+
+        // 3. If Nostr relays disconnect, multi-hop BLE mesh remains available.
+        relaySubject.send(false)
+        #expect(await TestHelpers.waitUntil({ !nostr.hasConnectedDMRelay }, timeout: TestConstants.settleTimeout))
+        #expect(routes.receiptTransport(for: peer) === ble)
     }
 }

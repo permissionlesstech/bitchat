@@ -19,7 +19,22 @@ struct PanicRecoveryOperations {
     let isPending: () throws -> Bool
     let begin: () -> PanicRecoveryIntent
     let wipeMedia: (PanicRecoveryIntent) throws -> Void
+    let wipeTransientContainers: () -> Bool
     let complete: () throws -> Void
+
+    init(
+        isPending: @escaping () throws -> Bool,
+        begin: @escaping () -> PanicRecoveryIntent,
+        wipeMedia: @escaping (PanicRecoveryIntent) throws -> Void,
+        wipeTransientContainers: @escaping () -> Bool = { true },
+        complete: @escaping () throws -> Void
+    ) {
+        self.isPending = isPending
+        self.begin = begin
+        self.wipeMedia = wipeMedia
+        self.wipeTransientContainers = wipeTransientContainers
+        self.complete = complete
+    }
 
     static func ephemeral(
         wipeMedia: @escaping () throws -> Void = {}
@@ -76,6 +91,10 @@ struct PanicRecoveryOperations {
                 try fileStore.panicWipe(
                     hasDurablePendingMarker: intent.hasDurableMarker
                 )
+            },
+            wipeTransientContainers: {
+                guard !TestEnvironment.isRunningTests else { return true }
+                return ChatViewModel.clearTransientContainersForPanic()
             },
             complete: {
                 // Keep the independent defaults latch until the file marker
@@ -520,15 +539,60 @@ struct BLEIncomingFileStore: @unchecked Sendable {
         }
     }
 
+    /// Canonicalizes a file URL by resolving symlinks on the URL itself (if it
+    /// exists) or its deepest existing ancestor (if not yet created or already
+    /// unlinked), using lexical `.standardized` instead of `.standardizedFileURL`.
+    ///
+    /// On physical iOS devices `/var` is a symlink to `/private/var`, and
+    /// `URL.standardizedFileURL` strips `/private` *only* when the path already
+    /// exists on disk. Avoiding `.standardizedFileURL` ensures an existing
+    /// directory and a not-yet-created or unlinked child file share the same prefix.
+    nonisolated static func canonicalFileURL(
+        for url: URL,
+        fileManager: FileManager = .default
+    ) -> URL {
+        let standardized = url.standardized
+        guard standardized.isFileURL else { return standardized }
+        if fileManager.fileExists(atPath: standardized.path) {
+            return standardized.resolvingSymlinksInPath().standardized
+        }
+        var current = standardized
+        var trailingComponents: [String] = []
+        while current.path != "/" {
+            let component = current.lastPathComponent
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { break }
+            trailingComponents.append(component)
+            current = parent
+            if fileManager.fileExists(atPath: current.path) {
+                var resolved = current.resolvingSymlinksInPath()
+                let reversed = Array(trailingComponents.reversed())
+                for (index, trailing) in reversed.enumerated() {
+                    let isLast = index == reversed.count - 1
+                    resolved.appendPathComponent(
+                        trailing,
+                        isDirectory: isLast ? standardized.hasDirectoryPath : true
+                    )
+                }
+                return resolved.standardized
+            }
+        }
+        return standardized.resolvingSymlinksInPath().standardized
+    }
+
     /// Marks an incoming file as awaiting asynchronous UI delivery so quota
     /// eviction and age-based retention cannot unlink it before the UI receives
-    /// the message. Ref-counted per standardized path.
+    /// the message. Ref-counted per canonical path.
     func beginPendingDelivery(at url: URL) {
-        pendingDeliveryTracker.beginPendingDelivery(path: url.standardizedFileURL.path)
+        pendingDeliveryTracker.beginPendingDelivery(
+            path: Self.canonicalFileURL(for: url, fileManager: fileManager).path
+        )
     }
 
     func finishPendingDelivery(at url: URL) {
-        pendingDeliveryTracker.finishPendingDelivery(path: url.standardizedFileURL.path)
+        pendingDeliveryTracker.finishPendingDelivery(
+            path: Self.canonicalFileURL(for: url, fileManager: fileManager).path
+        )
     }
 
     var currentWipeGeneration: UInt64 {
@@ -787,7 +851,7 @@ struct BLEIncomingFileStore: @unchecked Sendable {
                 for file in candidates {
                     guard freedSpace < needToFree else { break }
                     guard !file.url.lastPathComponent.hasPrefix(Self.liveCapturePrefix),
-                          !protectedPaths.contains(file.url.standardizedFileURL.path) else { continue }
+                          !protectedPaths.contains(Self.canonicalFileURL(for: file.url, fileManager: fileManager).path) else { continue }
                     do {
                         try fileManager.removeItem(at: file.url)
                         let (nextFreed, freedOverflow) = freedSpace.addingReportingOverflow(file.size)
@@ -834,7 +898,7 @@ struct BLEIncomingFileStore: @unchecked Sendable {
                         ).contentModificationDate,
                               modified < cutoff,
                               !fileURL.lastPathComponent.hasPrefix(Self.liveCapturePrefix),
-                              !protectedPaths.contains(fileURL.standardizedFileURL.path) else {
+                              !protectedPaths.contains(Self.canonicalFileURL(for: fileURL, fileManager: fileManager).path) else {
                             continue
                         }
 
@@ -883,7 +947,7 @@ struct BLEIncomingFileStore: @unchecked Sendable {
                           ) else { continue }
                     for fileURL in contents {
                         guard !fileURL.lastPathComponent.hasPrefix(Self.liveCapturePrefix),
-                              !protectedPaths.contains(fileURL.standardizedFileURL.path) else {
+                              !protectedPaths.contains(Self.canonicalFileURL(for: fileURL, fileManager: fileManager).path) else {
                             continue
                         }
                         if (try? fileManager.removeItem(at: fileURL)) != nil {
@@ -968,18 +1032,21 @@ struct BLEIncomingFileStore: @unchecked Sendable {
 
     private func incomingPayloadURL(relativePath: String) -> URL? {
         guard !relativePath.isEmpty,
-              let base = try? filesDirectory().standardizedFileURL else {
+              let base = try? filesDirectory().standardized else {
             return nil
         }
         let candidate = base
             .appendingPathComponent(relativePath, isDirectory: false)
-            .standardizedFileURL
-        let parentPath = candidate.deletingLastPathComponent().path
+            .standardized
+        let parentPath = Self.canonicalFileURL(
+            for: candidate.deletingLastPathComponent(),
+            fileManager: fileManager
+        ).path
         guard Self.incomingSubdirectories.contains(where: { relativeDirectory in
-            base.appendingPathComponent(
-                relativeDirectory,
-                isDirectory: true
-            ).standardizedFileURL.path == parentPath
+            Self.canonicalFileURL(
+                for: base.appendingPathComponent(relativeDirectory, isDirectory: true),
+                fileManager: fileManager
+            ).path == parentPath
         }) else {
             return nil
         }
@@ -1015,10 +1082,17 @@ struct BLEIncomingFileStore: @unchecked Sendable {
     }
 
     private func isURLInsideFilesDirectory(_ url: URL) -> Bool {
-        guard let filesDirectory = try? filesDirectory().standardizedFileURL else {
+        guard let filesDirectory = try? filesDirectory() else {
             return false
         }
-        return url.standardizedFileURL.path.hasPrefix(filesDirectory.path + "/")
+        let canonicalFilesPath = Self.canonicalFileURL(
+            for: filesDirectory,
+            fileManager: fileManager
+        ).path
+        return Self.canonicalFileURL(
+            for: url,
+            fileManager: fileManager
+        ).path.hasPrefix(canonicalFilesPath + "/")
     }
 
     private func sanitizedFileName(_ name: String?, defaultName: String, fallbackExtension: String?) -> String {
@@ -1050,14 +1124,15 @@ struct BLEIncomingFileStore: @unchecked Sendable {
     }
 
     private func uniqueFileURL(in directory: URL, sanitizedName: String) -> URL {
-        let directoryPath = directory.standardizedFileURL.path
+        let directoryPath = Self.canonicalFileURL(for: directory, fileManager: fileManager).path
         let uniqueName = "\(UUID().uuidString)_\(sanitizedName)"
         let candidate = directory.appendingPathComponent(uniqueName, isDirectory: false)
-        guard candidate.standardizedFileURL.path.hasPrefix(directoryPath + "/") else {
+        let candidatePath = Self.canonicalFileURL(for: candidate, fileManager: fileManager).path
+        guard candidatePath.hasPrefix(directoryPath + "/") else {
             SecureLogger.warning("⚠️ Path traversal blocked: \(sanitizedName)", category: .security)
             return directory.appendingPathComponent("blocked_\(UUID().uuidString)", isDirectory: false)
         }
-        return candidate
+        return candidate.standardized
     }
 
     private static func timestampString(from date: Date) -> String {
