@@ -9,7 +9,7 @@
 	<key>PushKeychainGroup</key>
 	<string>$(PUSH_KEYCHAIN_GROUP)</string>
 	<key>NotificationFilteringEntitled</key>
-	<false/>
+	<string>$(NSE_NOTIFICATION_FILTERING_ENTITLED)</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
