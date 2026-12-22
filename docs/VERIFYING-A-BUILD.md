@@ -68,15 +68,22 @@ Starting with releases after `v2.2.3`, official release tags are signed with the
 - **Key ID:** `DA12248D2C1D5C1A`
 - **Fingerprint:** `6B9D FE27 FC3F 03A9 F0A5 3345 DA12 248D 2C1D 5C1A`
 
-Import the public key, confirm the fingerprint matches an independent source, and verify the tag before building:
+Import the public key, compare the fingerprint with a source outside GitHub (this document names none yet, see [Known gaps](#known-gaps)), and verify the tag before building:
 
 ```sh
 gpg --import docs/keys/bitchat-release-signing.asc
 gpg --fingerprint DA12248D2C1D5C1A
-git verify-tag vX.Y.Z
+git verify-tag -v vX.Y.Z
+git status --porcelain --ignored      # must print nothing
 ```
 
-Confirm that `git verify-tag` reports a good signature from `6B9DFE27FC3F03A9F0A53345DA12248D2C1D5C1A` and that `git rev-parse 'refs/tags/vX.Y.Z^{commit}'` matches `git rev-parse HEAD`. Historical tags through `v2.2.3` predate this key and remain unsigned lightweight tags (verify those with `SOURCE-MANIFEST.txt` and `gh attestation verify` above).
+Confirm all of these:
+
+- `git verify-tag` reports a good signature from `6B9DFE27FC3F03A9F0A53345DA12248D2C1D5C1A`.
+- The `tag` line that `-v` prints says `vX.Y.Z`. Git does not compare that name with the ref name, so a mirror could offer an old signed tag as a new release.
+- `git rev-parse 'refs/tags/vX.Y.Z^{commit}'` matches `git rev-parse HEAD`.
+
+Tags through `v2.2.3` predate this key and are unsigned. Verify those with `SOURCE-MANIFEST.txt` and `gh attestation verify` above. Manifests start at `v1.7.1`, and some later releases have none attached. For a tag without a manifest, see [If the manifest is unavailable](#if-the-manifest-is-unavailable).
 
 ### If the manifest is unavailable
 
@@ -88,7 +95,7 @@ git rev-parse HEAD
 git status --porcelain --ignored
 ```
 
-Compare **both** commit IDs with the expected ID. The status command should print nothing. If the tag is signed and you know the maintainer's signing fingerprint independently, also run `git verify-tag v1.2.3` and confirm the signer.
+Compare **both** commit IDs with the expected ID. The status command should print nothing. If the tag is signed and you know the maintainer's signing fingerprint independently, also run `git verify-tag -v v1.2.3` and confirm the signer and the version on the `tag` line.
 
 ## Builds from other sources
 
@@ -107,6 +114,7 @@ Do not rely on the app looking right. A modified build has no reason to look dif
 
 ## Known gaps
 
-- **Historical tags through `v2.2.3` are unsigned.** The maintainer signing key (`6B9DFE27FC3F03A9F0A53345DA12248D2C1D5C1A`) was introduced after `v2.2.3`. Against a compromised mirror, cross-check the fingerprint through an independent channel outside GitHub rather than trusting the copy inside the mirror alone.
+- **No source for the signing key fingerprint outside GitHub.** A hostile mirror can replace the key, the fingerprint and this document together, and then the tag checks above pass. Publishing the fingerprint through a channel independent of GitHub, and naming that channel here, is the missing piece.
+- **Historical tags through `v2.2.3` are unsigned.** The maintainer signing key (`6B9DFE27FC3F03A9F0A53345DA12248D2C1D5C1A`) was introduced after `v2.2.3`.
 - **No verifiable compiled builds outside the App Store.** Closing this needs either a signed-and-notarized release pipeline or a reproducible build, and until one exists the guidance above stands.
 - **No non-GitHub source mirror.** Every remote for this project is on the platform the takedown demands were served to. A mirror on independent infrastructure, published before it is needed, would mean a takedown does not remove the ability to verify.
