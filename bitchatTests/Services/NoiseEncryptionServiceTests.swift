@@ -1514,6 +1514,117 @@ struct NoiseEncryptionServiceTests {
         #expect(decrypted.plaintext == plaintext)
     }
 
+    @Test("64-hex Noise key alias reuses established 16-hex session without duplicate initiation")
+    func full64HexAliasReusesEstablished16HexSession() throws {
+        let alice = makeNoiseService()
+        let bob = makeNoiseService()
+        let aliceShortID = PeerID(publicKey: alice.getStaticPublicKeyData())
+        let bobShortID = PeerID(publicKey: bob.getStaticPublicKeyData())
+        let aliceFull64Hex = PeerID(hexData: alice.getStaticPublicKeyData())
+        let bobFull64Hex = PeerID(hexData: bob.getStaticPublicKeyData())
+
+        try establishSessions(alice: alice, bob: bob)
+
+        #expect(alice.hasEstablishedSession(with: bobShortID))
+        #expect(alice.hasEstablishedSession(with: bobFull64Hex))
+        #expect(alice.hasSession(with: bobFull64Hex))
+        #expect(bob.hasEstablishedSession(with: aliceShortID))
+        #expect(bob.hasEstablishedSession(with: aliceFull64Hex))
+        #expect(alice.getPeerPublicKeyData(bobFull64Hex) == bob.getStaticPublicKeyData())
+        #expect(alice.getPeerFingerprint(bobFull64Hex) == alice.getPeerFingerprint(bobShortID))
+        #expect(alice.sessionGeneration(for: bobFull64Hex) == alice.sessionGeneration(for: bobShortID))
+
+        // Querying/initiating with 64-hex must reuse the existing 16-hex session.
+        #expect(try alice.initiateHandshakeIfNeeded(with: bobFull64Hex) == nil)
+        #expect(throws: NoiseSessionError.alreadyEstablished) {
+            try alice.initiateHandshake(with: bobFull64Hex)
+        }
+
+        // Encryption/decryption across 64-hex and 16-hex aliases uses the same transport session.
+        let plaintext = Data("alias-normalized".utf8)
+        let ciphertext = try alice.encrypt(plaintext, for: bobFull64Hex)
+        #expect(try bob.decrypt(ciphertext, from: aliceFull64Hex) == plaintext)
+
+        // Clearing via 64-hex clears the 16-hex session and fingerprint cleanly.
+        alice.clearSession(for: bobFull64Hex)
+        #expect(!alice.hasSession(with: bobShortID))
+        #expect(alice.getPeerFingerprint(bobShortID) == nil)
+
+        // A forged 64-hex peer ID that does not match the remote static key still fails closed.
+        let mallory = makeNoiseService()
+        let forgedMsg1 = try mallory.initiateHandshake(with: bobShortID)
+        let forgedMsg2 = try #require(
+            try bob.processHandshakeMessage(from: aliceFull64Hex, message: forgedMsg1)
+        )
+        let forgedMsg3 = try #require(
+            try mallory.processHandshakeMessage(from: bobShortID, message: forgedMsg2)
+        )
+        #expect(throws: NoiseSessionError.peerIdentityMismatch) {
+            _ = try bob.processHandshakeMessage(from: aliceFull64Hex, message: forgedMsg3)
+        }
+    }
+
+    @Test("Concurrent callback registration and invocation are thread-safe")
+    func concurrentCallbackRegistrationAndInvocation() throws {
+        let alice = makeNoiseService()
+        let bob = makeNoiseService()
+        let bobPeerID = PeerID(publicKey: bob.getStaticPublicKeyData())
+        let unestablishedPeerID = PeerID(str: "0123456789abcdef")
+
+        try establishSessions(alice: alice, bob: bob)
+
+        final class InvocationCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var handshakeRequests = 0
+            private var rekeyReadyCount = 0
+            func recordHandshake() { lock.withLock { handshakeRequests += 1 } }
+            func recordRekey() { lock.withLock { rekeyReadyCount += 1 } }
+            var total: Int { lock.withLock { handshakeRequests + rekeyReadyCount } }
+        }
+        let counter = InvocationCounter()
+
+        DispatchQueue.concurrentPerform(iterations: 80) { index in
+            switch index % 4 {
+            case 0:
+                alice.onHandshakeRequired = { _ in
+                    counter.recordHandshake()
+                }
+                alice.onRekeyHandshakeReady = { _, _ in
+                    counter.recordRekey()
+                }
+                alice.onHandshakeRecoveryRequired = { _ in }
+                alice.onSessionRestoredWithGeneration = { _, _, _ in }
+            case 1:
+                alice.onHandshakeRequired = nil
+                alice.onRekeyHandshakeReady = nil
+                alice.onHandshakeRecoveryRequired = nil
+                alice.onSessionRestoredWithGeneration = nil
+            case 2:
+                _ = try? alice.encrypt(Data("probe".utf8), for: unestablishedPeerID)
+            default:
+                _ = alice.onHandshakeRequired
+                _ = alice.onRekeyHandshakeReady
+                _ = alice.onHandshakeRecoveryRequired
+                _ = alice.onSessionRestoredWithGeneration
+            }
+        }
+
+        // After concurrent churn settles, registering a callback works deterministically.
+        var finalHandshakePeer: PeerID?
+        var finalRekeyPeer: PeerID?
+        alice.onHandshakeRequired = { finalHandshakePeer = $0 }
+        alice.onRekeyHandshakeReady = { peerID, _ in finalRekeyPeer = peerID }
+
+        #expect(throws: NoiseEncryptionError.handshakeRequired) {
+            _ = try alice.encrypt(Data("final".utf8), for: unestablishedPeerID)
+        }
+        #expect(finalHandshakePeer == unestablishedPeerID)
+
+        try alice._test_initiateAutomaticRekey(for: bobPeerID)
+        #expect(finalRekeyPeer == bobPeerID)
+        _ = counter.total
+    }
+
     private func establishSessions(
         alice: NoiseEncryptionService,
         bob: NoiseEncryptionService
