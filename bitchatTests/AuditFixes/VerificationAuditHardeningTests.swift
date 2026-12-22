@@ -6,6 +6,7 @@
 // privacy, and BFU persistence hardening fixes from the full-stack audit.
 //
 
+import BitNostrCore
 import BitFoundation
 import Combine
 import CryptoKit
@@ -94,52 +95,53 @@ struct VerificationAuditHardeningTests {
         let groupKey = Data(repeating: 0x33, count: 32)
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
 
-        // 1. Construct an encrypted inner TLV carrying only legacy v1 signature (0x08) without signatureV2 (0x0D).
+        // 1. Seal like a v1-only sender: the real inner tags and AAD, the v1
+        // signature, no signatureV2. The same message with 0x0D must open, so
+        // the refusal comes only from the missing 0x0D.
         let msgID = "downgrade-test-1"
         let content = "forged"
-        var tsBE = nowMs.bigEndian
-        let tsData = Data(bytes: &tsBE, count: 8)
-        let v1Signed = GroupCrypto.messageSigningContent(
+        let v1Sig = try alice.signingKey.signature(for: GroupCrypto.messageSigningContent(
             groupID: groupID,
             epoch: 1,
             messageID: msgID,
             timestampMs: nowMs,
             content: content
-        )
-        let v1Sig = try alice.signingKey.signature(for: v1Signed)
-
-        func tlv(_ tag: UInt8, _ value: Data) -> Data {
-            var out = Data([tag])
-            var lenBE = UInt16(value.count).bigEndian
-            out.append(Data(bytes: &lenBE, count: 2))
-            out.append(value)
-            return out
-        }
-
-        var inner = Data()
-        inner.append(tlv(0x01, Data(msgID.utf8)))
-        inner.append(tlv(0x02, Data("Alice".utf8)))
-        inner.append(tlv(0x03, Data(content.utf8)))
-        inner.append(tlv(0x04, tsData))
-        inner.append(tlv(0x07, alice.member.signingKey))
-        inner.append(tlv(0x08, v1Sig)) // legacy v1 only; no 0x0D signatureV2
-
-        let nonce = ChaChaPoly.Nonce()
-        var aad = Data("bitchat-group-v1".utf8)
-        aad.append(groupID)
-        var epochBE = UInt32(1).bigEndian
-        aad.append(Data(bytes: &epochBE, count: 4))
-        let sealedBox = try ChaChaPoly.seal(inner, using: SymmetricKey(data: groupKey), nonce: nonce, authenticating: aad)
-
-        let envelope = GroupMessageEnvelope(
+        ))
+        let v2Sig = try alice.signingKey.signature(for: GroupCrypto.messageSigningContentV2(
             groupID: groupID,
             epoch: 1,
-            nonce: Data(nonce),
-            ciphertext: sealedBox.ciphertext + sealedBox.tag,
-            isSilentTelemetry: false
-        )
-        #expect(throws: Error.self) {
-            _ = try GroupCrypto.openMessage(envelope, key: groupKey)
+            messageID: msgID,
+            senderNickname: "Alice",
+            timestampMs: nowMs,
+            content: content
+        ))
+
+        func envelope(withSignatureV2: Bool) throws -> GroupMessageEnvelope {
+            var inner = Data()
+            try GroupTLV.put(0x01, Data(msgID.utf8), into: &inner)            // messageID
+            try GroupTLV.put(0x02, alice.member.signingKey, into: &inner)      // senderSigningKey
+            try GroupTLV.put(0x03, Data("Alice".utf8), into: &inner)           // senderNickname
+            try GroupTLV.put(0x04, GroupTLV.timestampData(nowMs), into: &inner) // timestamp
+            try GroupTLV.put(0x05, Data(content.utf8), into: &inner)           // content
+            try GroupTLV.put(0x06, v1Sig, into: &inner)                        // v1 signature
+            if withSignatureV2 {
+                try GroupTLV.put(0x0D, v2Sig, into: &inner)                    // signatureV2
+            }
+            var aad = groupID
+            aad.append(GroupTLV.epochData(1))
+            let sealed = try ChaChaPoly.seal(inner, using: SymmetricKey(data: groupKey), authenticating: aad)
+            return GroupMessageEnvelope(
+                groupID: groupID,
+                epoch: 1,
+                nonce: Data(sealed.nonce),
+                ciphertext: sealed.ciphertext + sealed.tag,
+                isSilentTelemetry: false
+            )
+        }
+
+        #expect(try GroupCrypto.openMessage(envelope(withSignatureV2: true), key: groupKey).content == content)
+        #expect(throws: GroupCryptoError.malformedPayload) {
+            _ = try GroupCrypto.openMessage(envelope(withSignatureV2: false), key: groupKey)
         }
 
         // 2. Sealing with a newline/control char in messageID must fail closed.
