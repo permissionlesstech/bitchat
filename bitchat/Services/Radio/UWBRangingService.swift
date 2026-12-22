@@ -545,7 +545,8 @@ final class UWBRangingService: ObservableObject {
             if let cancelledNonce = sessions[peerID]?.localNonce {
                 recordRetiredNonce(cancelledNonce, for: peerID)
             }
-            stopSession(for: peerID, notifyPeer: true)
+            let notify = PrivacyModeSettings.currentMode(in: userDefaults) != .stealth
+            stopSession(for: peerID, notifyPeer: notify)
         }
         verificationProgress = nil
         verificationState = .idle
