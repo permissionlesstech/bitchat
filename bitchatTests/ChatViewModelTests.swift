@@ -1108,6 +1108,51 @@ struct ChatViewModelPeerTests {
 
         #expect(viewModel.unreadPrivateMessages.contains(stablePeer))
     }
+
+    @Test @MainActor
+    func activeMeshPeerCount_leavesOutMutedAndBlockedPeers() throws {
+        let suiteName = "ChatViewModelTests.nearby.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let (viewModel, transport) = makeTestableViewModel(userDefaults: defaults)
+
+        func makePeer() -> (id: PeerID, fingerprint: String) {
+            let key = TestHelpers.generateRandomData(length: 32)
+            let id = PeerID(publicKey: key)
+            transport.peerFingerprints[id] = key.sha256Fingerprint()
+            return (id, key.sha256Fingerprint())
+        }
+        let connected = makePeer()
+        let reachable = makePeer()
+        let gone = makePeer()
+        let mutedConnected = makePeer()
+        let mutedReachable = makePeer()
+        let blocked = makePeer()
+
+        transport.connectedPeers = [connected.id, mutedConnected.id, blocked.id]
+        transport.reachablePeers = [reachable.id, mutedReachable.id]
+        let everyone = [connected, reachable, gone, mutedConnected, mutedReachable, blocked]
+        transport.updatePeerSnapshots(everyone.map { peer in
+            TransportPeerSnapshot(
+                peerID: peer.id,
+                nickname: "peer",
+                isConnected: transport.connectedPeers.contains(peer.id),
+                noisePublicKey: nil,
+                lastSeen: Date()
+            )
+        })
+        #expect(viewModel.activeMeshPeerCount() == 5)
+
+        viewModel.toggleConversationMute(for: mutedConnected.id, in: defaults)
+        viewModel.toggleConversationMute(for: mutedReachable.id, in: defaults)
+        viewModel.identityManager.setBlocked(blocked.fingerprint, isBlocked: true)
+        #expect(everyone.map { viewModel.isNearbyAlertSuppressed(for: $0.id) }
+            == [false, false, false, true, true, true])
+        #expect(viewModel.activeMeshPeerCount() == 2)
+
+        viewModel.toggleConversationMute(for: mutedConnected.id, in: defaults)
+        #expect(viewModel.activeMeshPeerCount() == 3)
+    }
 }
 
 // MARK: - Deduplication Integration Tests

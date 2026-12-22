@@ -26,8 +26,11 @@ protocol ChatPeerListContext: AnyObject {
     func isPeerConnected(_ peerID: PeerID) -> Bool
     func isPeerReachable(_ peerID: PeerID) -> Bool
     /// Number of mesh peers currently connected or reachable, from the
-    /// transport's live peer snapshots.
+    /// transport's live peer snapshots. Leaves out suppressed peers.
     func activeMeshPeerCount() -> Int
+    /// Whether the user muted or blocked this peer. The nearby alert treats
+    /// such a peer as absent.
+    func isNearbyAlertSuppressed(for peerID: PeerID) -> Bool
     func updateEncryptionStatusForPeers()
 
     // MARK: Notifications
@@ -62,9 +65,14 @@ extension ChatViewModel: ChatPeerListContext {
         meshService
             .currentPeerSnapshots()
             .filter { snapshot in
-                snapshot.isConnected || meshService.isPeerReachable(snapshot.peerID)
+                (snapshot.isConnected || meshService.isPeerReachable(snapshot.peerID))
+                    && !isNearbyAlertSuppressed(for: snapshot.peerID)
             }
             .count
+    }
+
+    func isNearbyAlertSuppressed(for peerID: PeerID) -> Bool {
+        isPeerBlocked(peerID) || isConversationMuted(for: peerID, in: userDefaults)
     }
 
     func notifyNetworkAvailable(peerCount: Int) {
@@ -139,7 +147,8 @@ private extension ChatPeerListCoordinator {
         cleanupStaleUnreadPeerIDs()
 
         let meshPeers = peers.filter { peerID in
-            context.isPeerConnected(peerID) || context.isPeerReachable(peerID)
+            (context.isPeerConnected(peerID) || context.isPeerReachable(peerID))
+                && !context.isNearbyAlertSuppressed(for: peerID)
         }
 
         handleNetworkAvailability(meshPeers)
