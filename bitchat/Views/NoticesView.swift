@@ -12,7 +12,7 @@ import SwiftUI
 /// short bulletin-board notices synced phone-to-phone over BLE (`#mesh`).
 struct NoticesView: View {
     let senderNickname: String
-    @ObservedObject var board: BoardManager
+    let board: BoardManager
 
     @ThemedPalette private var palette
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -141,7 +141,7 @@ private struct NoticesComposerBar: View {
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: urgent ? "exclamationmark.triangle.fill" : "exclamationmark.triangle")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.bitchatSystem(size: 11, weight: .semibold))
                         Text(NoticesView.Strings.urgentToggle)
                             .bitchatFont(size: 11, weight: .semibold)
                     }
@@ -169,7 +169,7 @@ private struct NoticesComposerBar: View {
                     .textFieldStyle(.plain)
                     .bitchatFont(size: 15)
                     .foregroundColor(palette.primary)
-                    .autocorrectionDisabled(false)
+                    .privacyAutocorrectionDisabled()
                     #if os(iOS)
                     .textInputAutocapitalization(.sentences)
                     #endif
@@ -186,7 +186,7 @@ private struct NoticesComposerBar: View {
                     }
                 } label: {
                     Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 26, weight: .medium))
+                        .font(.bitchatSystem(size: 26, weight: .medium))
                         .foregroundColor(sendEnabled ? palette.accent : palette.secondary.opacity(0.4))
                         .frame(width: 32, height: 32)
                 }
@@ -218,7 +218,7 @@ private struct NoticesList: View {
                 if items.isEmpty {
                     VStack(spacing: 10) {
                         Image(systemName: "pin")
-                            .font(.system(size: 24, weight: .medium))
+                            .font(.bitchatSystem(size: 24, weight: .medium))
                             .foregroundColor(palette.secondary)
                             .frame(width: 52, height: 52)
                             .background(palette.cardBackground)
@@ -264,7 +264,7 @@ private struct NoticesList: View {
                 if item.isUrgent {
                     HStack(spacing: 3) {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.bitchatSystem(size: 10, weight: .semibold))
                         Text(Strings.urgentBadge)
                             .bitchatFont(size: 10, weight: .semibold)
                     }
@@ -293,7 +293,7 @@ private struct NoticesList: View {
                         delete(item)
                     } label: {
                         Image(systemName: "trash")
-                            .font(.system(size: 13, weight: .medium))
+                            .font(.bitchatSystem(size: 13, weight: .medium))
                             .foregroundColor(palette.secondary)
                             .frame(width: 28, height: 28)
                             .contentShape(Rectangle())
