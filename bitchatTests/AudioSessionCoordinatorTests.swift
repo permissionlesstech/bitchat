@@ -528,6 +528,27 @@ struct AudioSessionCoordinatorTests {
         await coordinator.drain()
     }
 
+    @Test func transmissionTakesTheCategoryBackFromAPlayingVoiceNote() async throws {
+        let session = MockAudioSession()
+        let coordinator = AudioSessionCoordinator(session: session)
+        coordinator.prepareForExternalActivation(.capture)
+        var escalations = 0
+        let playback = try await coordinator.acquire(.playback, onInterrupted: {}, onCategoryEscalated: { escalations += 1 })
+
+        // Talk is pressed while the voice note plays.
+        coordinator.prepareForExternalActivation(.capture)
+        #expect(session.categoryCalls == [.playAndRecord, .playback, .playAndRecord])
+        let restarted = await TestHelpers.waitUntil({ escalations == 1 }, timeout: TestConstants.settleTimeout)
+        #expect(restarted)
+
+        coordinator.handleExternalActivation()
+        let capture = try await coordinator.acquire(.capture) {}
+        #expect(session.categoryCalls.count == 3)
+        coordinator.release(capture)
+        coordinator.release(playback)
+        await coordinator.drain()
+    }
+
     @Test func externalActivationSkipsSetActiveOnAcquireAndRelease() async throws {
         let session = MockAudioSession()
         let coordinator = AudioSessionCoordinator(session: session)
