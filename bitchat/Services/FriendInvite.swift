@@ -10,6 +10,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import BitNostrCore
 import BitFoundation
 import BitSecp256k1
 import CryptoKit
@@ -235,11 +236,10 @@ struct FriendInvite: Equatable, Sendable {
     }
 
     /// Universal Link (`https://bitchat.free/invite#...`) accepted by `parse`
-    /// and `onContinueUserActivity`. Emits client-only `#` URL fragments so
-    /// Noise/Ed25519/Nostr public keys and cross-protocol identity bindings
-    /// stay off the wire (never sent in HTTP requests to `bitchat.free`, CDNs,
-    /// proxies, or link previewers); `parse(url:)` remains backward-compatible
-    /// with legacy `?` query links.
+    /// and `onContinueUserActivity`. The keys are in the `#` fragment, so an
+    /// HTTP request to `bitchat.free` does not carry them. The service that
+    /// delivers the message still sees the whole link. `parse(url:)` also reads
+    /// `?` links, but v2.1.x and older cannot read `#` links.
     var universalURL: URL? {
         universalURL(useFragment: true)
     }

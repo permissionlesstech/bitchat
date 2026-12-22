@@ -64,7 +64,7 @@ struct PlaceFeedMediaUploadState {
 struct PlaceFeedView: View {
     let channel: GeohashChannel
     let senderNickname: String
-    @ObservedObject var board: BoardManager
+    let board: BoardManager
     let isTeleported: Bool
     let searchQuery: String
     let topContentInset: CGFloat
@@ -74,6 +74,7 @@ struct PlaceFeedView: View {
 
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var liveManager: LocationNotesManager?
@@ -249,9 +250,11 @@ struct PlaceFeedView: View {
 
     private func startMediaUpload(prepareData: @escaping @Sendable () async -> Data?) {
         let targetIdentityMode = identityMode
-        let usePublicHandle = targetIdentityMode == .publicHandle && NostrProfileStore.shared.isPublicHandleEnabled
+        let usePublicHandle = targetIdentityMode == .publicHandle && viewServices.nostrProfileStore.isPublicHandleEnabled
         let targetGeohash = geohash
         let uploadGeneration = mediaUpload.begin()
+        let identityBridge = viewServices.nostrIdentityBridge
+        let blossomService = viewServices.blossomMediaService
 
         let task = Task {
             let prepared = await prepareData()
@@ -269,12 +272,12 @@ struct PlaceFeedView: View {
             }
             do {
                 let identity: NostrIdentity
-                if usePublicHandle, let persistent = try NostrIdentityBridge.shared.getCurrentNostrIdentity() {
+                if usePublicHandle, let persistent = try identityBridge.getCurrentNostrIdentity() {
                     identity = persistent
                 } else {
-                    identity = try NostrIdentityBridge.shared.deriveIdentity(forGeohash: targetGeohash)
+                    identity = try identityBridge.deriveIdentity(forGeohash: targetGeohash)
                 }
-                let attachment = try await BlossomMediaService.shared.uploadImage(
+                let attachment = try await blossomService.uploadImage(
                     rawData: rawData,
                     senderIdentity: identity
                 )
@@ -321,15 +324,15 @@ struct PlaceFeedView: View {
                 }
                 return
             }
-            LocationNotesPool.shared.release(existing)
+            viewServices.locationNotesPool.release(existing)
             liveManager = nil
         }
-        liveManager = LocationNotesPool.shared.acquire(geohash)
+        liveManager = viewServices.locationNotesPool.acquire(geohash)
     }
 
     private func releaseLiveManager() {
         guard injectedNotesManager == nil, let existing = liveManager else { return }
-        LocationNotesPool.shared.release(existing)
+        viewServices.locationNotesPool.release(existing)
         liveManager = nil
     }
 }
@@ -347,13 +350,15 @@ private struct PlaceFeedPostRow: View {
     let replyCount: Int
     let reactions: [AggregatedReaction]
     let onSelectAuthorProfile: (FeedAuthorProfileTarget) -> Void
-    let onBlockPubkey: (String) -> Void
     let onOpenThread: () -> Void
     let onToggleReaction: (String) -> Void
     let onDelete: () -> Void
 
-    private let profileStore = NostrProfileStore.shared
-    private let followsStore = NostrFollowsStore.shared
+    @Environment(\.appViewServices) private var viewServices
+
+    private var profileStore: NostrProfileStore { viewServices.nostrProfileStore }
+    private var followsStore: NostrFollowsStore { viewServices.nostrFollowsStore }
+    private var webOfTrust: LocalWebOfTrustService { viewServices.localWebOfTrustService }
 
     var body: some View {
         let authorHex = item.nostrNote?.pubkey
@@ -362,7 +367,7 @@ private struct PlaceFeedPostRow: View {
             profileStore.displayName(for: $0.pubkey, fallbackNickname: $0.nickname)
         } ?? item.author
         let resolvedNip05 = authorHex.flatMap { profileStore.profile(for: $0)?.nip05 }
-        let resolvedTrust = authorHex.map { LocalWebOfTrustService.shared.trust(forNostrPubkey: $0) } ?? .none
+        let resolvedTrust = authorHex.map { webOfTrust.trust(forNostrPubkey: $0) } ?? .none
         PlaceFeedPostCard(
             item: item,
             isOwn: isOwn,
@@ -396,9 +401,8 @@ private struct PlaceFeedPostRow: View {
             } : nil,
             onBlockAuthor: (!isOwn && authorHex != nil) ? {
                 guard let hex = authorHex else { return }
-                LocalWebOfTrustService.shared.blockNostrAuthor(hex)
+                webOfTrust.blockNostrAuthor(hex)
                 followsStore.unfollow(hex)
-                onBlockPubkey(hex.lowercased())
             } : nil,
             onOpenThread: onOpenThread,
             onToggleReaction: onToggleReaction,
@@ -410,8 +414,8 @@ private struct PlaceFeedPostRow: View {
 private struct PlaceFeedContent: View {
     let channel: GeohashChannel
     let senderNickname: String
-    @ObservedObject var board: BoardManager
-    @ObservedObject var manager: LocationNotesManager
+    let board: BoardManager
+    let manager: LocationNotesManager
     let isTeleported: Bool
     let userTorEnabled: Bool
     let searchQuery: String
@@ -431,10 +435,12 @@ private struct PlaceFeedContent: View {
     let draft: ComposerTextDraft
     let maxDraftLines: Int
 
-    private let profileStore = NostrProfileStore.shared
+    @Environment(\.appViewServices) private var viewServices
     @ThemedPalette private var palette
-    @State private var blockedPubkeys: Set<String> = LocalWebOfTrustService.shared.blockedNostrPubkeys()
     @State private var selectedAuthorProfile: FeedAuthorProfileTarget?
+
+    private var profileStore: NostrProfileStore { viewServices.nostrProfileStore }
+    private var webOfTrust: LocalWebOfTrustService { viewServices.localWebOfTrustService }
 
     private var geohash: String { channel.geohash.lowercased() }
 
@@ -451,12 +457,12 @@ private struct PlaceFeedContent: View {
             sort: sort,
             filter: filter,
             query: searchQuery,
-            blockedPubkeys: blockedPubkeys,
+            blockedPubkeys: webOfTrust.blockedNostrPubkeys(),
             replyCount: { manager.replyCount(forRootID: $0) },
             reactionCount: { manager.totalReactionCount(forNoteID: $0) },
             isVouched: { item in
                 guard let note = item.nostrNote else { return false }
-                return LocalWebOfTrustService.shared.isTrustedAuthor(note.pubkey)
+                return webOfTrust.isTrustedAuthor(note.pubkey)
             }
         )
     }
@@ -532,7 +538,6 @@ private struct PlaceFeedContent: View {
                             replyCount: item.nostrNote.map { manager.replyCount(forRootID: $0.id) } ?? 0,
                             reactions: item.nostrNote.map { manager.reactions(forNoteID: $0.id) } ?? [],
                             onSelectAuthorProfile: { selectedAuthorProfile = $0 },
-                            onBlockPubkey: { blockedPubkeys.insert($0) },
                             onOpenThread: {
                                 if let note = item.nostrNote {
                                     selectedThreadRoot = note
@@ -557,16 +562,8 @@ private struct PlaceFeedContent: View {
         .refreshable {
             manager.refresh()
         }
-        .onAppear {
-            blockedPubkeys = LocalWebOfTrustService.shared.blockedNostrPubkeys()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)) { _ in
-            blockedPubkeys = LocalWebOfTrustService.shared.blockedNostrPubkeys()
-        }
         .sheet(item: $selectedAuthorProfile) { target in
-            FeedAuthorProfileSheet(target: target) {
-                blockedPubkeys.insert(target.pubkeyHex.lowercased())
-            }
+            FeedAuthorProfileSheet(target: target)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(ThemedRootBackground())
