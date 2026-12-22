@@ -238,13 +238,16 @@ private extension ChatViewModelBootstrapper {
         // flush queued GeoDMs, ensure the gift-wrap inbox subscription is
         // registered, and emit any deferred read receipts for the currently
         // viewed chat the moment a DM-capable Nostr relay connects.
-        viewModel.messageRouter.nostrTransport?.onRelayConnectivityChanged = { [weak viewModel] connected in
-            guard let viewModel else { return }
-            guard connected else {
-                viewModel.groupCoordinator.didDisconnectNostrRelay()
-                return
+        if let nostrTransport = viewModel.messageRouter.nostrTransport {
+            viewModel.configureNostrAckCallbacks(on: nostrTransport)
+            nostrTransport.onRelayConnectivityChanged = { [weak viewModel] connected in
+                guard let viewModel else { return }
+                guard connected else {
+                    viewModel.groupCoordinator.didDisconnectNostrRelay()
+                    return
+                }
+                Self.flushNostrConnectivityRecovery(for: viewModel, includeRouterOutbox: true)
             }
-            Self.flushNostrConnectivityRecovery(for: viewModel, includeRouterOutbox: true)
         }
         viewModel.commandProcessor.contextProvider = viewModel
         viewModel.commandProcessor.meshService = viewModel.meshService
@@ -892,13 +895,18 @@ private extension ChatViewModelBootstrapper {
             .store(in: &viewModel.cancellables)
 
         // Retry deferred GeoDM/Nostr read receipts and queued hybrid group /
-        // GeoDM Nostr deliveries when network activation returns.
+        // GeoDM Nostr deliveries when network activation returns, and allow
+        // physical BLE courier fallback immediately when the device goes offline.
         NetworkActivationService.shared.$activationAllowed
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak viewModel] allowed in
-                guard allowed, let viewModel else { return }
-                Self.flushNostrConnectivityRecovery(for: viewModel, includeRouterOutbox: false)
+                guard let viewModel else { return }
+                if allowed {
+                    Self.flushNostrConnectivityRecovery(for: viewModel, includeRouterOutbox: false)
+                } else {
+                    viewModel.messageRouter.retryBridgeCourierDeposits()
+                }
             }
             .store(in: &viewModel.cancellables)
         // Toggle changes re-evaluate the watch set.

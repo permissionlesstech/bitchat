@@ -818,6 +818,9 @@ final class AppRuntime {
             dependencies.endLocationLiveRefresh()
             chatViewModel.endGeohashSampling()
             dependencies.disconnectNostrRelays()
+            if chatViewModel.hasUnsavedPrivateHistoryChanges {
+                chatViewModel.flushPersistedPrivateHistorySynchronously()
+            }
             scheduleBackgroundRefreshIfNeeded()
             didEnterBackground = true
 
