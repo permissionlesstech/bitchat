@@ -948,9 +948,9 @@ struct MessageRouterTests {
         #expect(bridgeDeposits == 1)
     }
 
-    @Test("Nostr-queued DM during relay wakeup defers physical BLE couriers, skips redundant bridge drops, and sends cleanly on reconnect")
+    @Test("Nostr-queued DM during relay wakeup gives couriers a copy at once, stays \"sending\", skips redundant bridge drops, and sends cleanly on reconnect")
     @MainActor
-    func nostrQueuedSendDefersPhysicalCourierAndSkipsRedundantBridgeDrop() async throws {
+    func nostrQueuedSendCopiesToCourierWithoutCarriedLabelOrBridgeDrop() async throws {
         let sender = try NostrIdentity.generate()
         let recipient = try NostrIdentity.generate()
         let recipientKey = Data(repeating: 0xD3, count: 32)
@@ -989,10 +989,11 @@ struct MessageRouterTests {
         ble.connectedPeers.insert(courierID)
         ble.updatePeerSnapshots([Self.snapshot(courierID, key: courierKey, verified: true)])
 
+        var clock = Date(timeIntervalSince1970: 1_000)
         let router = MessageRouter(
             transports: [ble, nostr],
-            courierDirectory: Self.directory(recipient: recipientID, recipientKey: recipientKey),
-            nostrCourierFallbackDelaySeconds: 0.2
+            now: { clock },
+            courierDirectory: Self.directory(recipient: recipientID, recipientKey: recipientKey)
         )
         var bridgeDeposits = 0
         router.bridgeCourierDeposit = { _, _, _, completion in
@@ -1006,31 +1007,45 @@ struct MessageRouterTests {
 
         // 1. Send while Nostr relays are waking up ("Queued for Nostr relay") with a BLE peer nearby.
         router.sendPrivate("Like bad man", to: recipientID, recipientNickname: "lulu", messageID: "queued-nostr-1")
-        router.courierBecameAvailable(courierID)
+        #expect(ble.sentCourierMessages.map(\.messageID) == ["queued-nostr-1"])
+
+        // A second courier inside the minute gets a copy too, still without the label.
+        let secondKey = Data(repeating: 0xD9, count: 32)
+        let secondID = PeerID(publicKey: secondKey)
+        clock.addTimeInterval(30)
+        ble.connectedPeers.insert(secondID)
+        ble.updatePeerSnapshots([
+            Self.snapshot(courierID, key: courierKey, verified: true),
+            Self.snapshot(secondID, key: secondKey, verified: true)
+        ])
+        router.courierBecameAvailable(secondID)
+        clock.addTimeInterval(29)
         router.retryBridgeCourierDeposits()
 
-        #expect(ble.sentCourierMessages.isEmpty)
+        #expect(ble.sentCourierMessages.map(\.couriers) == [[courierID], [secondID]])
         #expect(bridgeDeposits == 0)
         #expect(carried.isEmpty)
         #expect(sent.isEmpty)
 
-        // 2. Relays finish connecting before the grace window expires -> direct NIP-17 OK marks `.sent`,
-        //    cancels the deferred courier fallback, and never flashes `.carried`.
+        // 2. Relays finish connecting inside the minute -> direct NIP-17 OK marks `.sent`
+        //    and `.carried` never shows, also not in later sweeps.
         relaySubject.send(true)
         #expect(await TestHelpers.waitUntil({ nostr.hasConnectedDMRelay }, timeout: TestConstants.settleTimeout))
         router.retryUnconfirmedNostrMessages(onRelayReconnect: true)
         #expect(await TestHelpers.waitUntil({ nostrSends == 1 && sent == ["queued-nostr-1"] }, timeout: TestConstants.settleTimeout))
 
-        // Wait past the original grace delay to prove the deferred courier timer was cancelled.
-        try await Task.sleep(nanoseconds: 250_000_000)
-        #expect(ble.sentCourierMessages.isEmpty)
+        relaySubject.send(false)
+        #expect(await TestHelpers.waitUntil({ !nostr.hasConnectedDMRelay }, timeout: TestConstants.settleTimeout))
+        clock.addTimeInterval(120)
+        router.retryBridgeCourierDeposits()
+        #expect(ble.sentCourierMessages.count == 2)
         #expect(bridgeDeposits == 0)
         #expect(carried.isEmpty)
     }
 
-    @Test("Nostr-queued DM falls back to physical BLE couriers after grace window or immediately when Nostr goes offline")
+    @Test("Nostr-queued DM shows \"carried\" after a minute without relays, or at once when Nostr goes offline")
     @MainActor
-    func nostrQueuedSendFallsBackAfterGraceWindowOrWhenOffline() async throws {
+    func nostrQueuedSendShowsCarriedAfterDelayOrWhenOffline() async throws {
         let sender = try NostrIdentity.generate()
         let recipient = try NostrIdentity.generate()
         let recipientKey = Data(repeating: 0xD5, count: 32)
@@ -1061,32 +1076,38 @@ struct MessageRouterTests {
         ble.connectedPeers.insert(courierID)
         ble.updatePeerSnapshots([Self.snapshot(courierID, key: courierKey, verified: true)])
 
-        // Part A: prolonged relay outage falls back to physical BLE courier after grace window,
-        // still skipping redundant kind-1401 bridge drops.
-        let shortGraceRouter = MessageRouter(
+        // Part A: in a long relay outage the courier leaves with the copy after
+        // a few seconds. The label follows after a minute, still without
+        // redundant kind-1401 bridge drops.
+        var clock = Date(timeIntervalSince1970: 1_000)
+        let outageRouter = MessageRouter(
             transports: [ble, nostr],
-            courierDirectory: Self.directory(recipient: recipientID, recipientKey: recipientKey),
-            nostrCourierFallbackDelaySeconds: 0.05
+            now: { clock },
+            courierDirectory: Self.directory(recipient: recipientID, recipientKey: recipientKey)
         )
         var bridgeDeposits = 0
-        shortGraceRouter.bridgeCourierDeposit = { _, _, _, completion in
+        outageRouter.bridgeCourierDeposit = { _, _, _, completion in
             bridgeDeposits += 1
             completion(true)
         }
         var carried: [String] = []
-        shortGraceRouter.onMessageCarried = { id, _ in carried.append(id) }
+        outageRouter.onMessageCarried = { id, _ in carried.append(id) }
 
-        shortGraceRouter.sendPrivate("prolonged outage", to: recipientID, recipientNickname: "lulu", messageID: "outage-1")
-        #expect(ble.sentCourierMessages.isEmpty)
+        outageRouter.sendPrivate("prolonged outage", to: recipientID, recipientNickname: "lulu", messageID: "outage-1")
+        #expect(ble.sentCourierMessages.map(\.messageID) == ["outage-1"])
+        ble.connectedPeers.removeAll()
+        ble.updatePeerSnapshots([])
+
+        clock.addTimeInterval(59)
+        outageRouter.retryBridgeCourierDeposits()
         #expect(carried.isEmpty)
-
-        let didFallback = await TestHelpers.waitUntil({
-            ble.sentCourierMessages.count == 1 && carried == ["outage-1"]
-        }, timeout: TestConstants.settleTimeout)
-        #expect(didFallback)
+        clock.addTimeInterval(1)
+        outageRouter.retryBridgeCourierDeposits()
+        #expect(carried == ["outage-1"])
+        #expect(ble.sentCourierMessages.count == 1)
         #expect(bridgeDeposits == 0)
 
-        // Part B: truly offline (`isNostrDeliveryAllowed == false`) deposits immediately with zero delay.
+        // Part B: truly offline (`isNostrDeliveryAllowed == false`) shows the label at once.
         let offlineBLE = MockTransport()
         offlineBLE.connectedPeers.insert(courierID)
         offlineBLE.updatePeerSnapshots([Self.snapshot(courierID, key: courierKey, verified: true)])
@@ -1094,8 +1115,7 @@ struct MessageRouterTests {
         var allowNostr = false
         let offlineRouter = MessageRouter(
             transports: [offlineBLE, nostr],
-            courierDirectory: Self.directory(recipient: recipientID, recipientKey: recipientKey),
-            nostrCourierFallbackDelaySeconds: 60.0
+            courierDirectory: Self.directory(recipient: recipientID, recipientKey: recipientKey)
         )
         offlineRouter.isNostrDeliveryAllowed = { allowNostr }
         offlineRouter.onMessageCarried = { id, _ in carried.append(id) }
@@ -1104,15 +1124,16 @@ struct MessageRouterTests {
         #expect(offlineBLE.sentCourierMessages.map(\.messageID) == ["offline-1"])
         #expect(carried == ["offline-1"])
 
-        // Part C: transitioning from online-queued to offline lets retryBridgeCourierDeposits immediately hand off.
+        // Part C: losing the network mid-queue shows the label for a copy that is already with a courier.
         carried.removeAll()
         allowNostr = true
         offlineRouter.sendPrivate("lost signal mid-queue", to: recipientID, recipientNickname: "lulu", messageID: "offline-2")
-        #expect(offlineBLE.sentCourierMessages.map(\.messageID) == ["offline-1"])
+        #expect(offlineBLE.sentCourierMessages.map(\.messageID) == ["offline-1", "offline-2"])
+        #expect(carried.isEmpty)
         allowNostr = false
         offlineRouter.retryBridgeCourierDeposits()
         #expect(offlineBLE.sentCourierMessages.map(\.messageID) == ["offline-1", "offline-2"])
-        #expect(carried == ["offline-2"])
+        #expect(Set(carried) == ["offline-1", "offline-2"])
     }
 
     @Test("sendDeliveryAck prefers connected BLE, falls back to live Nostr when off-mesh, and returns false when offline")

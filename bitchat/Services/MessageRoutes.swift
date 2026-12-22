@@ -63,8 +63,7 @@ final class MessageRoutes {
     /// True when `peerID` has an allowed direct Nostr route that can carry
     /// `content` (regardless of whether DM relays have finished reconnecting).
     /// Used to skip redundant kind-1401 bridge courier drops on the same DM
-    /// relays and give Nostr relays a wakeup grace window before falling back
-    /// to physical BLE couriers.
+    /// relays and to delay the "carried" label while relays wake up.
     func hasAllowedNostrRoute(for peerID: PeerID, content: String? = nil) -> Bool {
         guard let nostr = nostrTransport,
               isTransportAllowed(nostr),

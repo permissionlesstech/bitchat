@@ -211,11 +211,12 @@ private extension ChatViewModelBootstrapper {
         // A message with no reachable transport that was handed to a physical
         // BLE courier shows a distinct "carried" state instead of sitting in
         // "sending" forever. Never downgrade a live send or confirmed receipt:
-        // a courier copy can race direct/Nostr delivery.
+        // a courier copy can race direct/Nostr delivery. The router repeats the
+        // call on each sweep, so an already carried message is left alone.
         viewModel.messageRouter.onMessageCarried = { [weak viewModel] messageID, peerID in
             guard let viewModel else { return }
             switch viewModel.conversations.deliveryStatus(forMessageID: messageID) {
-            case .sent, .delivered, .read:
+            case .carried, .sent, .delivered, .read:
                 break
             default:
                 SecureLogger.debug(
