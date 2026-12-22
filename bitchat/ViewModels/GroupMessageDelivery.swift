@@ -15,6 +15,7 @@ final class GroupMessageDelivery {
 
     private weak var context: (any ChatGroupContext)?
     private let scheduleRetry: ChatGroupCoordinator.RetryScheduler
+    private let crewRadarStore: CrewRadarStore
     private let requestFlush: @MainActor (Date) -> Void
     private var inFlightDeliveries: Set<DeliveryID> = []
     private var retryTask: Task<Void, Never>?
@@ -26,10 +27,12 @@ final class GroupMessageDelivery {
     init(
         context: (any ChatGroupContext)?,
         scheduleRetry: @escaping ChatGroupCoordinator.RetryScheduler,
+        crewRadarStore: CrewRadarStore = .shared,
         requestFlush: @escaping @MainActor (Date) -> Void
     ) {
         self.context = context
         self.scheduleRetry = scheduleRetry
+        self.crewRadarStore = crewRadarStore
         self.requestFlush = requestFlush
     }
 
@@ -174,7 +177,7 @@ final class GroupMessageDelivery {
         let myFingerprint = context.myNoiseFingerprint()
 
         context.groupStore.markLocallyParticipated(groupID: group.groupID)
-        CrewRadarStore.shared.recordTelemetry(
+        crewRadarStore.recordTelemetry(
             groupID: group.groupID,
             memberFingerprint: myFingerprint,
             nickname: context.nickname,
@@ -250,7 +253,7 @@ final class GroupMessageDelivery {
             )
         }
 
-        CrewRadarStore.shared.recordTelemetry(
+        crewRadarStore.recordTelemetry(
             groupID: group.groupID,
             memberFingerprint: myFingerprint,
             nickname: context.nickname,

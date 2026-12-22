@@ -45,14 +45,39 @@ private final class StubPTTCapture: PTTCapturing {
 
 private final class CaptureLeaseSession: SessionApplying, @unchecked Sendable {
     private let lock = NSLock()
+    private let activationGate = DispatchSemaphore(value: 0)
+    private let activationBegan = SessionTestAsyncEvent()
+    private let shouldGateFirstActivation: Bool
+    private var gatedFirstActivation = false
     private var _activationCalls: [Bool] = []
+
+    init(gateFirstActivation: Bool = false) {
+        self.shouldGateFirstActivation = gateFirstActivation
+    }
 
     var activationCalls: [Bool] { lock.withLock { _activationCalls } }
 
     func setCategory(_ category: AudioSessionCoordinator.Category) throws {}
 
     func setActive(_ active: Bool, notifyOthersOnDeactivation: Bool) throws {
-        lock.withLock { _activationCalls.append(active) }
+        let shouldWait = lock.withLock { () -> Bool in
+            _activationCalls.append(active)
+            guard active, shouldGateFirstActivation, !gatedFirstActivation else { return false }
+            gatedFirstActivation = true
+            return true
+        }
+        if shouldWait {
+            activationBegan.signal()
+            activationGate.wait()
+        }
+    }
+
+    func waitUntilActivationBegan() async {
+        await activationBegan.wait()
+    }
+
+    func resumeActivation() {
+        activationGate.signal()
     }
 }
 
@@ -1423,5 +1448,233 @@ struct VoiceCaptureSessionTests {
         await waitUntil { padVM.state == .idle }
         #expect(!padVM.isLockedRecording)
         #expect(padVM.holdOwner == nil)
+    }
+
+    @Test("clearPersistedPrivateHistory cancels locked and finalizing voice recordings without clearing drafts or System PTT channels")
+    func clearPersistedPrivateHistoryAbortsLockedAndFinalizingVoiceRecordings() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let mediaRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("voice-local-wipe-active-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: mediaRoot) }
+
+            let fileStore = BLEIncomingFileStore(
+                baseDirectory: mediaRoot,
+                persistenceEnabledProvider: { true }
+            )
+            let outgoingVoiceDir = try BLEIncomingFileStore.createMediaDirectoryTree(
+                in: mediaRoot,
+                subdirectory: "voicenotes/outgoing"
+            )
+            let harness = makeIsolatedPanicVoiceHarness()
+            defer { harness.cleanup() }
+
+            let draftModel = ComposerDraftModel()
+            draftModel.replaceText("keep my draft")
+
+            let vm = VoiceRecordingViewModel()
+            harness.appChromeModel.setLocalMediaWipePreparation({ [weak vm] in
+                ContentView.prepareForLocalMediaWipe(voiceRecordingVM: vm)
+            }, id: draftModel.id)
+            defer { harness.appChromeModel.setLocalMediaWipePreparation(nil, id: draftModel.id) }
+
+            // Unregistering a second window must leave the first window's hook intact.
+            let secondWindowID = UUID()
+            harness.appChromeModel.setLocalMediaWipePreparation({}, id: secondWindowID)
+            harness.appChromeModel.setLocalMediaWipePreparation(nil, id: secondWindowID)
+
+            try await LocalBLEMediaTestScope.$storeOverride.withValue(fileStore) {
+                // 1. Locked walkie recording stays active until local media wipe cancels it.
+                let lockedSession = CaptureLeaseSession()
+                let lockedCoordinator = AudioSessionCoordinator(session: lockedSession)
+                let lockedFactory = CaptureTestAudioRecorderFactory()
+                let lockedRecorder = Self.makeTestVoiceRecorder(
+                    coordinator: lockedCoordinator,
+                    factory: lockedFactory,
+                    outputDirectory: outgoingVoiceDir
+                )
+                let lockedCapture = VoiceNoteCaptureSession(recorder: lockedRecorder)
+                vm.sessionProvider = { PermissionGrantedVoiceCaptureSession(wrapping: lockedCapture) }
+
+                vm.start(shouldShow: true, target: .publicMesh, owner: WalkieTalkieOwner.pad)
+                #expect(await TestHelpers.waitUntil({
+                    self.isRecording(vm.state) && lockedFactory.recorders.count == 1
+                }))
+                vm.lockRecording(owner: WalkieTalkieOwner.pad)
+                #expect(vm.isLockedRecording)
+                let activeRecorder = try #require(lockedFactory.recorders.first)
+                let lockedURL = try #require(lockedFactory.urls.first)
+                #expect(FileManager.default.fileExists(atPath: lockedURL.path))
+
+                #if os(iOS)
+                let everydayPTTChannel = SystemPTTChannelInfo(
+                    channelKey: "mesh.public",
+                    displayName: "Nearby (#mesh)",
+                    target: .publicMesh
+                )
+                SystemPTTChannelManager.shared.joinChannel(everydayPTTChannel)
+                defer { SystemPTTChannelManager.shared.leaveCurrentChannel() }
+                #expect(SystemPTTChannelManager.shared.isActive)
+                #expect(SystemPTTChannelManager.shared.activeChannel == everydayPTTChannel)
+                #endif
+
+                harness.appChromeModel.clearPersistedPrivateHistory()
+                #if os(iOS)
+                #expect(SystemPTTChannelManager.shared.isActive)
+                #expect(SystemPTTChannelManager.shared.activeChannel == everydayPTTChannel)
+                SystemPTTChannelManager.shared.leaveCurrentChannel()
+                #endif
+                await lockedCoordinator.drain()
+
+                #expect(activeRecorder.stopCallCount == 1)
+                #expect(!activeRecorder.isRecording)
+                #expect(!FileManager.default.fileExists(atPath: lockedURL.path))
+                #expect(vm.state == .idle)
+                #expect(!vm.isLockedRecording)
+                #expect(vm.holdOwner == nil)
+                #expect(lockedSession.activationCalls == [true, false])
+                #expect(draftModel.messageText == "keep my draft")
+
+                // 2. Finalizing session in pendingShutdownSessions is also aborted before wipe.
+                let paddingGate = SessionTestPaddingGate()
+                defer { paddingGate.open() }
+                let finalizeSession = CaptureLeaseSession()
+                let finalizeCoordinator = AudioSessionCoordinator(session: finalizeSession)
+                let finalizeFactory = CaptureTestAudioRecorderFactory()
+                let finalizeRecorder = Self.makeTestVoiceRecorder(
+                    coordinator: finalizeCoordinator,
+                    factory: finalizeFactory,
+                    outputDirectory: outgoingVoiceDir,
+                    waitForStopPadding: { _ in await paddingGate.wait() }
+                )
+                let finalizeCapture = VoiceNoteCaptureSession(recorder: finalizeRecorder)
+                vm.sessionProvider = { PermissionGrantedVoiceCaptureSession(wrapping: finalizeCapture) }
+
+                var now = Date()
+                vm.now = { now }
+                vm.start(shouldShow: true, target: .publicMesh, owner: WalkieTalkieOwner.pad)
+                #expect(await TestHelpers.waitUntil({
+                    self.isRecording(vm.state) && finalizeFactory.recorders.count == 1
+                }))
+                let finalizingRecorder = try #require(finalizeFactory.recorders.first)
+                let finalizingURL = try #require(finalizeFactory.urls.first)
+                now = now.addingTimeInterval(2)
+
+                var delivered = false
+                vm.finish(owner: WalkieTalkieOwner.pad) { _, _ in delivered = true }
+                await paddingGate.waitUntilEntered()
+
+                harness.viewModel.clearPersistedPrivateHistory()
+                paddingGate.open()
+                await finalizeCoordinator.drain()
+
+                #expect(finalizingRecorder.stopCallCount == 1)
+                #expect(!finalizingRecorder.isRecording)
+                #expect(!FileManager.default.fileExists(atPath: finalizingURL.path))
+                #expect(!delivered)
+                #expect(finalizeSession.activationCalls == [true, false])
+                let remaining = (try? FileManager.default.contentsOfDirectory(
+                    at: outgoingVoiceDir,
+                    includingPropertiesForKeys: nil,
+                    options: [.skipsHiddenFiles]
+                )) ?? []
+                #expect(remaining.isEmpty)
+            }
+        }
+    }
+
+    @Test("clearPersistedPrivateHistory cancels suspended capture acquires in VoiceRecorder and PTTCaptureEngine")
+    func clearPersistedPrivateHistoryCancelsSuspendedAcquireCaptures() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let mediaRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("voice-local-wipe-suspended-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: mediaRoot) }
+
+            let fileStore = BLEIncomingFileStore(
+                baseDirectory: mediaRoot,
+                persistenceEnabledProvider: { true }
+            )
+            let outgoingVoiceDir = try BLEIncomingFileStore.createMediaDirectoryTree(
+                in: mediaRoot,
+                subdirectory: "voicenotes/outgoing"
+            )
+            let harness = makeIsolatedPanicVoiceHarness()
+            defer { harness.cleanup() }
+
+            let vm = VoiceRecordingViewModel()
+            let windowID = UUID()
+            harness.appChromeModel.setLocalMediaWipePreparation({ [weak vm] in
+                ContentView.prepareForLocalMediaWipe(voiceRecordingVM: vm)
+            }, id: windowID)
+            defer { harness.appChromeModel.setLocalMediaWipePreparation(nil, id: windowID) }
+
+            await LocalBLEMediaTestScope.$storeOverride.withValue(fileStore) {
+                // 1. VoiceRecorder.startRecording suspended in AudioSessionCoordinator.acquire(.capture).
+                let voiceSession = CaptureLeaseSession(gateFirstActivation: true)
+                defer { voiceSession.resumeActivation() }
+                let voiceCoordinator = AudioSessionCoordinator(session: voiceSession)
+                let voiceFactory = CaptureTestAudioRecorderFactory()
+                let voiceRecorder = Self.makeTestVoiceRecorder(
+                    coordinator: voiceCoordinator,
+                    factory: voiceFactory,
+                    outputDirectory: outgoingVoiceDir
+                )
+                let voiceCapture = VoiceNoteCaptureSession(recorder: voiceRecorder)
+                vm.sessionProvider = { PermissionGrantedVoiceCaptureSession(wrapping: voiceCapture) }
+
+                vm.start(shouldShow: true, target: .publicMesh, owner: ContentView.SystemPTTOwner.channel)
+                await voiceSession.waitUntilActivationBegan()
+                #expect(vm.state == .preparing)
+
+                harness.appChromeModel.clearPersistedPrivateHistory()
+                #expect(vm.state == .idle)
+                #expect(vm.holdOwner == nil)
+
+                voiceSession.resumeActivation()
+                await voiceCoordinator.drain()
+                #expect(await TestHelpers.waitUntil({
+                    voiceSession.activationCalls == [true, false]
+                }))
+                #expect(voiceFactory.recorders.isEmpty)
+                let filesAfterVoice = (try? FileManager.default.contentsOfDirectory(
+                    at: outgoingVoiceDir,
+                    includingPropertiesForKeys: nil,
+                    options: [.skipsHiddenFiles]
+                )) ?? []
+                #expect(filesAfterVoice.isEmpty)
+
+                // 2. PTTCaptureEngine.start suspended in AudioSessionCoordinator.acquire(.capture).
+                let pttSession = CaptureLeaseSession(gateFirstActivation: true)
+                defer { pttSession.resumeActivation() }
+                let pttCoordinator = AudioSessionCoordinator(session: pttSession)
+                let pttEngine = PTTCaptureEngine(coordinator: pttCoordinator)
+                let pttCapture = PTTLiveVoiceSession(
+                    sendPacket: { _ in },
+                    capture: pttEngine,
+                    burstID: Data(repeating: 0x4E, count: VoiceBurstPacket.burstIDSize),
+                    outputDirectory: outgoingVoiceDir
+                )
+                vm.sessionProvider = { PermissionGrantedVoiceCaptureSession(wrapping: pttCapture) }
+
+                vm.start(shouldShow: true, target: .publicMesh, owner: WalkieTalkieOwner.pad)
+                await pttSession.waitUntilActivationBegan()
+                #expect(vm.state == .preparing)
+
+                harness.appChromeModel.clearPersistedPrivateHistory()
+                #expect(vm.state == .idle)
+                #expect(vm.holdOwner == nil)
+
+                pttSession.resumeActivation()
+                await pttCoordinator.drain()
+                #expect(await TestHelpers.waitUntil({
+                    pttSession.activationCalls == [true, false]
+                }))
+                let filesAfterPTT = (try? FileManager.default.contentsOfDirectory(
+                    at: outgoingVoiceDir,
+                    includingPropertiesForKeys: nil,
+                    options: [.skipsHiddenFiles]
+                )) ?? []
+                #expect(filesAfterPTT.isEmpty)
+            }
+        }
     }
 }
