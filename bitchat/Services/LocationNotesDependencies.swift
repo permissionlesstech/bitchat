@@ -46,16 +46,16 @@ struct LocationNotesDependencies: @unchecked Sendable {
     private static let idBridge = NostrIdentityBridge.shared
 
     /// Panic-wipe hook: drop cached per-geohash secp256k1 keys held by the
-    /// live dependencies bridge so post-panic notes/drops cannot sign with
+    /// live dependencies bridge so post-panic feed posts cannot sign with
     /// pre-panic identities.
     static func clearCachedIdentitiesForPanic() {
         idBridge.clearInMemoryCaches()
     }
 
     /// Emits each time relay connectivity or network activation turns on.
-    /// Both inputs are `@Published` values, which send their current value on
-    /// subscribe. That first value is skipped: a manager opened while online
-    /// already subscribed in `init`, and the replay made it refresh twice more.
+    /// Both inputs replay their current value on subscribe. That first value is
+    /// skipped: a manager opened while online already subscribed in `init`, and
+    /// the replay made it refresh twice more.
     static func onlineTransitions(
         isConnected: AnyPublisher<Bool, Never>,
         activationAllowed: AnyPublisher<Bool, Never>
@@ -104,8 +104,8 @@ struct LocationNotesDependencies: @unchecked Sendable {
             .eraseToAnyPublisher(),
         networkBecameAvailable: {
             onlineTransitions(
-                isConnected: NostrRelayManager.shared.$isConnected.eraseToAnyPublisher(),
-                activationAllowed: NetworkActivationService.shared.$activationAllowed.eraseToAnyPublisher()
+                isConnected: ObservationToken.publisher { NostrRelayManager.shared.isConnected },
+                activationAllowed: ObservationToken.publisher { NetworkActivationService.shared.activationAllowed }
             )
         },
         anyRelayConnected: { relayUrls in

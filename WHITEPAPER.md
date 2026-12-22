@@ -1,7 +1,5 @@
 # bitchat Protocol Whitepaper
 
-**Version 2.2.1**
-
 **Date: December 2026**
 
 ---
@@ -111,7 +109,7 @@ Public broadcast messages are cached (1000 packets) and reconciled between peers
 
 ### 6.4 Nostr Mailboxes
 
-BitChat private envelopes rest on Nostr relays; clients re-subscribe with a 24-hour lookback on reconnect, covering the both-devices-offline case for mutual favorites whenever either side touches the internet.
+BitChat private envelopes rest on Nostr relays; clients re-subscribe to `kind 1059` gift wraps with a **72.5-hour** NIP-59 inbox lookback on reconnect (`24 h` accepted rumor window + `48 h` NIP-59 outer gift-wrap back-dating + `2 × 15 m` clock skew, `TransportConfig.nostrNIP59SubscribeLookbackSeconds`), covering the both-devices-offline case for mutual favorites and linked devices whenever either side touches the internet.
 
 ## 7. Application Layer
 
@@ -122,7 +120,7 @@ BitChat private envelopes rest on Nostr relays; clients re-subscribe with a 24-h
 * **Media** — files and images fragment over the mesh (1 MiB cap, automatic validation before anything touches disk); couriers carry text only.
 * **Panic wipe** — clears identity keys, favorites, carried courier mail, the sealed outbox, and archived public history.
 
-> **2.1 & 2.2 Application and Radio Features:** Beyond the core BLE mesh and Nostr transport protocol above, BitChat 2.1 shipped encrypted Private Groups (`GroupProtocol`), opt-in Offline Crew Mode (RAM-only encrypted GPS pins, check-ins, and copy/paste Crew invite links), Blossom end-to-end encrypted remote media (per-file AES-256-GCM for photos and voice notes in remote 1:1 DMs and voice notes in private groups), Push-to-Talk audio, an optional Cashu ecash wallet over Tor, passphrase-encrypted identity backups (`IdentityRecoveryKit`, 600,000 PBKDF2-HMAC-SHA256 iterations) and short-lived copy/paste encrypted device-linking codes with a 6-digit PIN (`DeviceLinkingService`), and opt-in zero-knowledge Background Notifications (Everyday Mode only). BitChat 2.2 adds the **Tri-Band Radio Fabric** layered around BLE (`TriBandRadioCoordinator`): Band 1 opt-in Ultra Wideband (`NearbyInteraction`) indoor Crew Radar ranging and Noise-bound 6-digit SAS Point-to-Verify, Band 2 opportunistic AEAD direct P2P Wi-Fi (`WiFiAware`/AWDL) local media bursts with automatic BLE fallback, and Band 3 an opt-in BLE-attached LoRa bridge (Meshtastic PhoneAPI and RNode KISS) with duty-cycle admission control. For full protocol, operational, and privacy details, see [docs/TRI-BAND-RADIO.md](docs/TRI-BAND-RADIO.md), [PRIVACY_POLICY.md](PRIVACY_POLICY.md), and [docs/privacy-assessment.md](docs/privacy-assessment.md).
+> **2.1 & 2.2 Application and Radio Features:** Beyond the core BLE mesh and Nostr transport protocol above, BitChat 2.1 shipped encrypted Private Groups (`GroupProtocol`), opt-in Offline Crew Mode (RAM-only encrypted GPS pins, check-ins, and copy/paste Crew invite links), Blossom end-to-end encrypted remote media (per-file AES-256-GCM for photos and voice notes in remote 1:1 DMs and voice notes in private groups), Push-to-Talk audio, an optional Cashu ecash wallet over Tor, passphrase-encrypted identity backups (`IdentityRecoveryKit`, 600,000 PBKDF2-HMAC-SHA256 iterations) and short-lived copy/paste encrypted device-linking codes protected by a 24-character pairing code (`DeviceLinkingService`), and opt-in zero-knowledge Background Notifications (Everyday Mode only). BitChat 2.2 adds the **Tri-Band Radio Fabric** layered around BLE (`TriBandRadioCoordinator`): Band 1 opt-in Ultra Wideband (`NearbyInteraction`) indoor Crew Radar ranging and Noise-bound 6-digit SAS Point-to-Verify, Band 2 opportunistic AEAD direct P2P Wi-Fi (AWDL/Bonjour) local media bursts with automatic BLE fallback, and Band 3 an opt-in BLE-attached LoRa bridge (Meshtastic PhoneAPI and RNode KISS) with duty-cycle admission control. For full protocol, operational, and privacy details, see [docs/TRI-BAND-RADIO.md](docs/TRI-BAND-RADIO.md), [PRIVACY_POLICY.md](PRIVACY_POLICY.md), and [docs/privacy-assessment.md](docs/privacy-assessment.md).
 
 ## 8. Security Considerations
 
