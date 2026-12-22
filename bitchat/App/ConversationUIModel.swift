@@ -1,5 +1,4 @@
 import BitFoundation
-import Combine
 import Observation
 import SwiftUI
 #if os(iOS)
@@ -31,7 +30,7 @@ final class ConversationUIModel {
     @ObservationIgnored private let chatViewModel: ChatViewModel
     @ObservationIgnored private let privateConversationModel: PrivateConversationModel
     @ObservationIgnored private let conversations: ConversationStore
-    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private var observations = Set<ObservationToken>()
     /// My geochat sender ID for the location channel on screen, kept with the
     /// public key it was built from. `publicKeyHex` hex-encodes on every
     /// access, too slow to repeat per row render; keying on the key itself
@@ -351,55 +350,50 @@ final class ConversationUIModel {
     private func bind() {
         // Every message row observes this model, so each republish re-renders
         // all of them: forward only real changes, never a re-sent equal value.
-        chatViewModel.nicknamePublisher
-            .removeDuplicates(by: { $0.utf8.elementsEqual($1.utf8) })
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] value in
-                guard let self, !self.currentNickname.utf8.elementsEqual(value.utf8) else { return }
-                self.currentNickname = value
-            }
-            .store(in: &cancellables)
+        ObservationToken.observe { [weak self] in
+            guard let self else { return }
+            _ = self.chatViewModel.nickname
+            _ = self.chatViewModel.nicknameRevision
+        } onChange: { [weak self] in
+            guard let self else { return }
+            let value = self.chatViewModel.nickname
+            guard !self.currentNickname.utf8.elementsEqual(value.utf8) else { return }
+            self.currentNickname = value
+        }
+        .store(in: &observations)
 
-        chatViewModel.$activePublicVoiceTalker
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] value in
-                guard let self, self.activeLiveVoiceTalker != value else { return }
-                self.activeLiveVoiceTalker = value
-            }
-            .store(in: &cancellables)
+        ObservationToken.observe({ [weak self] in
+            self?.chatViewModel.activePublicVoiceTalker
+        }) { [weak self] value in
+            guard let self, self.activeLiveVoiceTalker != value else { return }
+            self.activeLiveVoiceTalker = value
+        }
+        .store(in: &observations)
 
-        chatViewModel.$activeDirectVoiceTalker
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] value in
-                guard let self, self.activeDirectLiveVoiceTalker != value else { return }
-                self.activeDirectLiveVoiceTalker = value
-            }
-            .store(in: &cancellables)
+        ObservationToken.observe({ [weak self] in
+            self?.chatViewModel.activeDirectVoiceTalker
+        }) { [weak self] value in
+            guard let self, self.activeDirectLiveVoiceTalker != value else { return }
+            self.activeDirectLiveVoiceTalker = value
+        }
+        .store(in: &observations)
 
-        chatViewModel.$legacyPrivateMediaConsentRequest
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] value in
-                guard let self, self.legacyPrivateMediaConsentRequest != value else { return }
-                self.legacyPrivateMediaConsentRequest = value
-            }
-            .store(in: &cancellables)
+        ObservationToken.observe({ [weak self] in
+            self?.chatViewModel.legacyPrivateMediaConsentRequest
+        }) { [weak self] value in
+            guard let self, self.legacyPrivateMediaConsentRequest != value else { return }
+            self.legacyPrivateMediaConsentRequest = value
+        }
+        .store(in: &observations)
 
         observeConversationContext()
 
-        chatViewModel.groupStore.$groups
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refreshComputedState()
-            }
-            .store(in: &cancellables)
+        ObservationToken.observe { [weak self] in
+            _ = self?.chatViewModel.groupStore.groups
+        } onChange: { [weak self] in
+            self?.refreshComputedState()
+        }
+        .store(in: &observations)
     }
 
     private static func sendCapabilities(
@@ -425,15 +419,18 @@ final class ConversationUIModel {
     }
 
     private func observeConversationContext() {
-        observeChanges(for: self) { model in
-            _ = model.conversations.activeChannel
-            _ = model.conversations.selectedPrivatePeerID
-        } onChange: { model in
-            if model.conversations.activeChannel == .mesh {
-                model.ownGeoChatSender = nil
+        ObservationToken.observe { [weak self] in
+            guard let self else { return }
+            _ = self.conversations.activeChannel
+            _ = self.conversations.selectedPrivatePeerID
+        } onChange: { [weak self] in
+            guard let self else { return }
+            if self.conversations.activeChannel == .mesh {
+                self.ownGeoChatSender = nil
             }
-            model.refreshComputedState()
+            self.refreshComputedState()
         }
+        .store(in: &observations)
     }
 
     private func refreshComputedState() {

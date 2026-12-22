@@ -318,9 +318,40 @@ enum NotificationServiceProcessor {
             .appendingPathComponent(".pushExt.lock", isDirectory: false)
     }
 
+    private static func canonicalLockPath(for url: URL) -> String {
+        let standardized = url.standardized
+        guard standardized.isFileURL else { return standardized.path }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: standardized.path) {
+            return standardized.resolvingSymlinksInPath().standardized.path
+        }
+        var current = standardized
+        var trailingComponents: [String] = []
+        while current.path != "/" {
+            let component = current.lastPathComponent
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { break }
+            trailingComponents.append(component)
+            current = parent
+            if fm.fileExists(atPath: current.path) {
+                var resolved = current.resolvingSymlinksInPath()
+                let reversed = Array(trailingComponents.reversed())
+                for (index, trailing) in reversed.enumerated() {
+                    let isLast = index == reversed.count - 1
+                    resolved.appendPathComponent(
+                        trailing,
+                        isDirectory: isLast ? standardized.hasDirectoryPath : true
+                    )
+                }
+                return resolved.standardized.path
+            }
+        }
+        return standardized.resolvingSymlinksInPath().standardized.path
+    }
+
     private static func lockKey(defaults: UserDefaults?, lockFileURL: URL?) -> String {
         if let lockFileURL {
-            return "file:\(lockFileURL.standardizedFileURL.path)"
+            return "file:\(canonicalLockPath(for: lockFileURL))"
         }
         if let defaults {
             return "defaults:\(UInt(bitPattern: ObjectIdentifier(defaults)))"

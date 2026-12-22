@@ -20,7 +20,7 @@ struct HomeFeedView: View {
     let onExplorePlaces: () -> Void
     let onOpenProfileSheet: () -> Void
     /// Optional injected manager for tests and previews.
-    @ObservedObject var feedManager: HomeFeedManager
+    let feedManager: HomeFeedManager
 
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
     private let followsStore = NostrFollowsStore.shared

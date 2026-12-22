@@ -1,4 +1,4 @@
-// swift-tools-version: 5.9
+// swift-tools-version: 6.0
 
 import PackageDescription
 
@@ -6,8 +6,8 @@ let package = Package(
     name: "bitchat",
     defaultLocalization: "en",
     platforms: [
-        .iOS(.v17),
-        .macOS(.v14)
+        .iOS(.v18),
+        .macOS(.v15)
     ],
     products: [
         .executable(
@@ -84,5 +84,6 @@ let package = Package(
                 .unsafeFlags(["-strict-concurrency=complete"])
             ]
         )
-    ]
+    ],
+    swiftLanguageModes: [.v5]
 )

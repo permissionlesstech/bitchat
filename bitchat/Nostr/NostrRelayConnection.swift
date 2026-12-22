@@ -169,8 +169,8 @@ extension NostrRelayManagerDependencies {
             userTorEnabled: { NetworkActivationService.shared.userTorEnabled },
             hasMutualFavorites: { !FavoritesPersistenceService.shared.mutualFavorites.isEmpty },
             hasLocationPermission: { LocationChannelManager.shared.permissionState == .authorized },
-            mutualFavoritesPublisher: FavoritesPersistenceService.shared.$mutualFavorites.eraseToAnyPublisher(),
-            locationPermissionPublisher: LocationChannelManager.shared.$permissionState.eraseToAnyPublisher(),
+            mutualFavoritesPublisher: ObservationToken.publisher { FavoritesPersistenceService.shared.mutualFavorites },
+            locationPermissionPublisher: ObservationToken.publisher { LocationChannelManager.shared.permissionState },
             torEnforced: { TorManager.shared.torEnforced },
             torIsReady: { TorManager.shared.isReady },
             torIsForeground: { TorManager.shared.isForeground() },
@@ -190,9 +190,9 @@ extension NostrRelayManagerDependencies {
                 if case .location = LocationChannelManager.shared.selectedChannel { return true }
                 return false
             },
-            selectedChannelPublisher: LocationChannelManager.shared.$selectedChannel.eraseToAnyPublisher(),
+            selectedChannelPublisher: ObservationToken.publisher { LocationChannelManager.shared.selectedChannel },
             hasNostrGroups: { NetworkActivationService.shared.hasNostrGroups },
-            hasNostrGroupsPublisher: NetworkActivationService.shared.$hasNostrGroups.eraseToAnyPublisher(),
+            hasNostrGroupsPublisher: ObservationToken.publisher { NetworkActivationService.shared.hasNostrGroups },
             hasFollowedAuthors: {
                 !NostrFollowsStore.shared.allFollowedPubkeys.isEmpty
                     || NostrProfileStore.shared.isPublicHandleEnabled

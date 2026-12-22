@@ -263,7 +263,7 @@ struct ContentPeopleListView: View {
     @Environment(PeerListModel.self) private var peerListModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.dismiss) private var dismiss
-    @ObservedObject private var bridgeService = BridgeService.shared
+    private let bridgeService = BridgeService.shared
     @ThemedPalette private var palette
 
     @Binding var showSidebar: Bool
