@@ -24,7 +24,7 @@
 /// ## Architecture
 /// The ViewModel acts as:
 /// - **Transport Event Delegate**: Receives typed transport events from BLEService
-/// - **State Manager**: Maintains all UI-relevant state with @Published properties
+/// - **State Manager**: Maintains all UI-relevant state with `@Observable` properties
 /// - **Command Processor**: Handles IRC-style commands (/msg, /who, etc.)
 /// - **Message Router**: Directs messages to appropriate chats (public/private)
 ///
@@ -64,7 +64,7 @@
 /// - Efficient peer list management
 ///
 /// ## Thread Safety
-/// - All @Published properties trigger UI updates on main thread
+/// - All `@Observable` state updates happen on the main actor
 /// - Background operations use proper queue management
 /// - Atomic operations for critical state updates
 ///
@@ -80,6 +80,7 @@
 import BitLogger
 import BitFoundation
 import Foundation
+import Observation
 import SwiftUI
 import Combine
 import CommonCrypto
@@ -130,8 +131,9 @@ struct PanicNotificationOperations: Sendable {
 /// Manages the application state and business logic for BitChat.
 /// Acts as the primary coordinator between UI components and backend services,
 /// implementing `SynchronousMessageTransportEventDelegate` to handle network events.
+@Observable
 @MainActor
-final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDelegate, CommandContextProvider, GeohashParticipantContext, NostrInboundPipelineContext {
+final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandContextProvider, GeohashParticipantContext, NostrInboundPipelineContext {
     // Use MessageFormattingEngine.Patterns for regex matching (shared, precompiled)
     typealias Patterns = MessageFormattingEngine.Patterns
 
@@ -156,7 +158,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         }
     }
 
-    var publicRateLimiter = MessageRateLimiter(
+    @ObservationIgnored var publicRateLimiter = MessageRateLimiter(
         senderCapacity: TransportConfig.uiSenderRateBucketCapacity,
         senderRefillPerSec: TransportConfig.uiSenderRateBucketRefillPerSec,
         contentCapacity: TransportConfig.uiContentRateBucketCapacity,
@@ -165,9 +167,9 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
 
     /// Hides public spam on the mesh and geohash timelines. Under test each
     /// view model gets its own, so parallel tests don't share sender history.
-    let spamFilter: SpamFilter = TestEnvironment.isRunningTests ? SpamFilter() : .shared
+    @ObservationIgnored let spamFilter: SpamFilter = TestEnvironment.isRunningTests ? SpamFilter() : .shared
 
-    // MARK: - Published Properties
+    // MARK: - Observable Properties
 
     /// Read-only derived view of the ACTIVE public channel's conversation in
     /// the single-writer `ConversationStore`. SwiftUI renders through
@@ -181,33 +183,36 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         if let cached = visibleMessagesCache { return cached }
         // Read-only lookup (never creates the conversation): this getter
         // runs during SwiftUI renders, where mutating the store's
-        // `@Published` collections would publish mid-view-update.
+        // observed collections would invalidate mid-view-update.
         let current = conversations.conversationsByID[ConversationID(channelID: activeChannel)]?.messages ?? []
         visibleMessagesCache = current
         return current
     }
-    var visibleMessagesCache: [BitchatMessage]?
-    var currentColorScheme: ColorScheme = .light
-    var currentTheme: AppTheme = .matrix
-    @Published private(set) var panicRecoveryBlocked = false
+    @ObservationIgnored var visibleMessagesCache: [BitchatMessage]?
+    @ObservationIgnored var currentColorScheme: ColorScheme = .light
+    @ObservationIgnored var currentTheme: AppTheme = .matrix
+    private(set) var panicRecoveryBlocked = false
     var networkActivationAllowed: Bool { !panicRecoveryBlocked }
-    @Published private var canonicalNicknameStorage: String = ""
-    var nicknamePublisher: Published<String>.Publisher { $canonicalNicknameStorage }
+    private var canonicalNicknameStorage: String = ""
+    /// Monotonic counter bumped whenever `canonicalNicknameStorage` changes its
+    /// UTF-8 byte sequence, so downstream mirrors still observe NFC/NFD updates
+    /// that compare equal under `String.==`.
+    private(set) var nicknameRevision: UInt64 = 0
     var nickname: String {
         get { canonicalNicknameStorage }
         set {
             // Canonicalize before publishing: trim whitespace (whitespace-only
             // becomes ""), apply Unicode NFC so accented names match regardless
             // of how they were typed, and cap to AnnouncementPacket's 255-byte
-            // UTF-8 TLV limit. Normalizing before writing `@Published` storage
-            // ensures `objectWillChange` and `nicknamePublisher` never emit raw
-            // un-normalized NFD or overlong values to downstream models.
+            // UTF-8 TLV limit. Normalizing before writing tracked storage
+            // ensures observers never receive raw un-normalized NFD or overlong values.
             let cleaned = (newValue.trimmedOrNilIfEmpty ?? "")
                 .normalizedNickname
                 .truncatedToUTF8Bytes(String.maxNicknameUTF8Bytes)
                 .trimmedOrNilIfEmpty ?? ""
             if !cleaned.utf8.elementsEqual(canonicalNicknameStorage.utf8) {
                 canonicalNicknameStorage = cleaned
+                nicknameRevision &+= 1
             }
             // Update mesh service nickname if it's initialized
             if !isPanicResetting, !meshService.myPeerID.isEmpty {
@@ -218,33 +223,33 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
 
     // MARK: - Service Delegates
 
-    let commandProcessor: CommandProcessor
-    let messageRouter: MessageRouter
-    let privateChatManager: PrivateChatManager
-    let unifiedPeerService: UnifiedPeerService
-    let autocompleteService: AutocompleteService
-    let deduplicationService: MessageDeduplicationService  // internal for test access
-    lazy var outgoingCoordinator = ChatOutgoingCoordinator(context: self)
-    lazy var lifecycleCoordinator = ChatLifecycleCoordinator(context: self)
-    lazy var transportEventCoordinator = ChatTransportEventCoordinator(context: self)
-    lazy var peerListCoordinator = ChatPeerListCoordinator(context: self)
-    lazy var messageFormatter = ChatMessageFormatter(viewModel: self)
-    lazy var peerIdentityCoordinator = ChatPeerIdentityCoordinator(context: self)
-    lazy var deliveryCoordinator = ChatDeliveryCoordinator(context: self)
-    lazy var composerCoordinator = ChatComposerCoordinator(context: self)
-    lazy var publicConversationCoordinator = ChatPublicConversationCoordinator(context: self)
-    lazy var privateConversationCoordinator = ChatPrivateConversationCoordinator(context: self)
-    lazy var nostrCoordinator = ChatNostrCoordinator(context: self, peerInteropStore: .shared)
-    lazy var mediaTransferCoordinator = ChatMediaTransferCoordinator(context: self)
-    var systemPTTChannelManager: SystemPTTChannelManager = .shared
-    lazy var liveVoiceCoordinator = ChatLiveVoiceCoordinator(
+    @ObservationIgnored let commandProcessor: CommandProcessor
+    @ObservationIgnored let messageRouter: MessageRouter
+    @ObservationIgnored let privateChatManager: PrivateChatManager
+    @ObservationIgnored let unifiedPeerService: UnifiedPeerService
+    @ObservationIgnored let autocompleteService: AutocompleteService
+    @ObservationIgnored let deduplicationService: MessageDeduplicationService  // internal for test access
+    @ObservationIgnored lazy var outgoingCoordinator = ChatOutgoingCoordinator(context: self)
+    @ObservationIgnored lazy var lifecycleCoordinator = ChatLifecycleCoordinator(context: self)
+    @ObservationIgnored lazy var transportEventCoordinator = ChatTransportEventCoordinator(context: self)
+    @ObservationIgnored lazy var peerListCoordinator = ChatPeerListCoordinator(context: self)
+    @ObservationIgnored lazy var messageFormatter = ChatMessageFormatter(viewModel: self)
+    @ObservationIgnored lazy var peerIdentityCoordinator = ChatPeerIdentityCoordinator(context: self)
+    @ObservationIgnored lazy var deliveryCoordinator = ChatDeliveryCoordinator(context: self)
+    @ObservationIgnored lazy var composerCoordinator = ChatComposerCoordinator(context: self)
+    @ObservationIgnored lazy var publicConversationCoordinator = ChatPublicConversationCoordinator(context: self)
+    @ObservationIgnored lazy var privateConversationCoordinator = ChatPrivateConversationCoordinator(context: self)
+    @ObservationIgnored lazy var nostrCoordinator = ChatNostrCoordinator(context: self, peerInteropStore: .shared)
+    @ObservationIgnored lazy var mediaTransferCoordinator = ChatMediaTransferCoordinator(context: self)
+    @ObservationIgnored var systemPTTChannelManager: SystemPTTChannelManager = .shared
+    @ObservationIgnored lazy var liveVoiceCoordinator = ChatLiveVoiceCoordinator(
         context: self,
         sweepsOnInit: !TestEnvironment.isRunningTests,
         asyncStartupSweep: true
     )
-    lazy var verificationCoordinator = ChatVerificationCoordinator(context: self)
-    lazy var groupCoordinator = ChatGroupCoordinator(context: self)
-    lazy var vouchCoordinator = ChatVouchCoordinator(context: self)
+    @ObservationIgnored lazy var verificationCoordinator = ChatVerificationCoordinator(context: self)
+    @ObservationIgnored lazy var groupCoordinator = ChatGroupCoordinator(context: self)
+    @ObservationIgnored lazy var vouchCoordinator = ChatVouchCoordinator(context: self)
 
     // Computed properties for compatibility
     @MainActor
@@ -252,12 +257,17 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     /// Monotonic counter incremented only when `allPeers`'s peer-ID membership
     /// changes, allowing `ChatMessageFormatter` to skip O(N) mesh palette
     /// seed rebuilds on every row lookup.
-    private(set) var meshPeerMembershipRevision: UInt64 = 0
+    @ObservationIgnored private(set) var meshPeerMembershipRevision: UInt64 = 0
     /// Monotonic counter incremented when either peer-ID membership OR any
     /// peer's display nickname changes, so sender-name lookup indexes stay fresh.
-    private(set) var meshPeerDisplayNameRevision: UInt64 = 0
-    @Published var allPeers: [BitchatPeer] = [] {
+    @ObservationIgnored private(set) var meshPeerDisplayNameRevision: UInt64 = 0
+    /// Monotonic counter incremented on every `allPeers` write so observers
+    /// still refresh when peer metadata (nickname, connectivity, favorite,
+    /// petname) changes while `BitchatPeer.==` (peerID-only) compares equal.
+    private(set) var allPeersRevision: UInt64 = 0
+    var allPeers: [BitchatPeer] = [] {
         didSet {
+            allPeersRevision &+= 1
             let membershipChanged = oldValue.count != allPeers.count
                 || zip(oldValue, allPeers).contains(where: { $0.peerID != $1.peerID })
             if membershipChanged {
@@ -270,9 +280,9 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     }
     /// Nickname of whoever is talking live in the public mesh channel right
     /// now (floor-courtesy indicator on the composer mic), nil when nobody.
-    @Published var activePublicVoiceTalker: String?
+    var activePublicVoiceTalker: String?
     /// Peer currently talking live in a direct message, nil when nobody.
-    @Published var activeDirectVoiceTalker: LiveVoiceTalker?
+    var activeDirectVoiceTalker: LiveVoiceTalker?
 
     /// Read-only derived view of all direct conversations in the
     /// `ConversationStore`, keyed by routing peer ID. Serves the coordinator
@@ -351,7 +361,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         selectedPrivateChatFingerprint != nil
     }
 
-    @MainActor
+    @ObservationIgnored @MainActor
     private var voiceCapturePanicHandlers: [UUID: @MainActor () -> Void] = [:]
 
     @MainActor
@@ -370,53 +380,53 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         }
     }
 
-    var peerIndex: [PeerID: BitchatPeer] = [:]
+    @ObservationIgnored var peerIndex: [PeerID: BitchatPeer] = [:]
 
     // MARK: - Autocomplete Properties
 
-    @Published var autocompleteSuggestions: [String] = []
-    @Published var showAutocomplete: Bool = false
-    var autocompleteRange: NSRange? = nil
-    @Published var selectedAutocompleteIndex: Int = 0
+    var autocompleteSuggestions: [String] = []
+    var showAutocomplete: Bool = false
+    @ObservationIgnored var autocompleteRange: NSRange? = nil
+    var selectedAutocompleteIndex: Int = 0
 
     // MARK: - Services and Storage
 
-    let meshService: Transport
-    let idBridge: NostrIdentityBridge
-    let identityManager: SecureIdentityStateManagerProtocol
+    @ObservationIgnored let meshService: Transport
+    @ObservationIgnored let idBridge: NostrIdentityBridge
+    @ObservationIgnored let identityManager: SecureIdentityStateManagerProtocol
     /// Single source of truth for conversation message state and selection
     /// (docs/CONVERSATION-STORE-DESIGN.md). Owned by `AppRuntime` and passed
     /// through.
-    let conversations: ConversationStore
-    let peerIdentityStore: PeerIdentityStore
-    let locationPresenceStore: LocationPresenceStore
-    let locationManager: LocationChannelManager
+    @ObservationIgnored let conversations: ConversationStore
+    @ObservationIgnored let peerIdentityStore: PeerIdentityStore
+    @ObservationIgnored let locationPresenceStore: LocationPresenceStore
+    @ObservationIgnored let locationManager: LocationChannelManager
 
-    var nostrRelayManager: NostrRelayManager?
-    var geohashNostrTransportStorage: NostrTransport?
-    let userDefaults: UserDefaults
-    let keychain: KeychainManagerProtocol
-    let panicRecoveryOperations: PanicRecoveryOperations
-    let panicNetworkLifecycle: PanicNetworkLifecycle
-    let panicNotificationOperations: PanicNotificationOperations
-    let isNostrActivationAllowed: @MainActor () -> Bool
-    var isPanicResetting = false
+    @ObservationIgnored var nostrRelayManager: NostrRelayManager?
+    @ObservationIgnored var geohashNostrTransportStorage: NostrTransport?
+    @ObservationIgnored let userDefaults: UserDefaults
+    @ObservationIgnored let keychain: KeychainManagerProtocol
+    @ObservationIgnored let panicRecoveryOperations: PanicRecoveryOperations
+    @ObservationIgnored let panicNetworkLifecycle: PanicNetworkLifecycle
+    @ObservationIgnored let panicNotificationOperations: PanicNotificationOperations
+    @ObservationIgnored let isNostrActivationAllowed: @MainActor () -> Bool
+    @ObservationIgnored var isPanicResetting = false
     /// Per-window hooks that synchronously cancel active outgoing voice capture
     /// before local media wipes (`clearPersistedPrivateHistory` and ephemeral
     /// `applicationWillTerminate`), keyed by window ID so closing one window
     /// never clears another window's hook.
-    var localMediaWipePreparations: [UUID: @MainActor () -> Void] = [:]
+    @ObservationIgnored var localMediaWipePreparations: [UUID: @MainActor () -> Void] = [:]
     /// Private group membership: keys in the keychain, metadata on disk.
-    let groupStore: GroupStore
-    let groupOutboxStore: GroupOutboxStore?
-    let nostrPeerRouteStore: NostrPeerRouteStore
+    @ObservationIgnored let groupStore: GroupStore
+    @ObservationIgnored let groupOutboxStore: GroupOutboxStore?
+    @ObservationIgnored let nostrPeerRouteStore: NostrPeerRouteStore
     /// Encrypted local persistence for private DMs and group chats, plus
     /// per-chat disappearing message timers.
-    let encryptedHistoryStore: EncryptedHistoryStore
-    let notificationService: NotificationService
-    var historyPersistTask: Task<Void, Never>?
-    var expirationSweepTask: Task<Void, Never>?
-    let nicknameKey = "bitchat.nickname"
+    @ObservationIgnored let encryptedHistoryStore: EncryptedHistoryStore
+    @ObservationIgnored let notificationService: NotificationService
+    @ObservationIgnored var historyPersistTask: Task<Void, Never>?
+    @ObservationIgnored var expirationSweepTask: Task<Void, Never>?
+    @ObservationIgnored let nicknameKey = "bitchat.nickname"
     // Location channel state (macOS supports manual geohash selection)
     var activeChannel: ChannelID {
         get { conversations.activeChannel }
@@ -427,13 +437,13 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         }
     }
     // Single-writer: mutate only via `setGeoChatSubscriptionID(_:)` / `setGeoDmSubscriptionID(_:)` below.
-    private(set) var geoSubscriptionID: String? = nil
-    private(set) var geoDmSubscriptionID: String? = nil
+    @ObservationIgnored private(set) var geoSubscriptionID: String? = nil
+    @ObservationIgnored private(set) var geoDmSubscriptionID: String? = nil
     var currentGeohash: String? {
         get { locationPresenceStore.currentGeohash }
         set { locationPresenceStore.setCurrentGeohash(newValue) }
     }
-    var cachedGeohashIdentity: (geohash: String, identity: NostrIdentity)? = nil // Cache current geohash identity
+    @ObservationIgnored var cachedGeohashIdentity: (geohash: String, identity: NostrIdentity)? = nil // Cache current geohash identity
 
     func invalidateCachedGeohashIdentity() {
         cachedGeohashIdentity = nil
@@ -444,18 +454,18 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     } // pubkeyHex(lowercased) -> nickname
     // Live "tor is blocked" state for the connectivity banner. Stays up until
     // Tor starts a fresh attempt or gets through.
-    @Published var torBlocked: Bool = false
+    var torBlocked: Bool = false
     // Debounced transient Tor starting/restarting state surfaced as a subtle,
     // self-dismissing banner on internet-dependent views (never written into
     // chat history).
-    @Published var torTransientStatus: TorTransientStatus? = nil
+    var torTransientStatus: TorTransientStatus? = nil
     // Un-debounced Tor activity so `.TorWillStart` emitted mid-restart does
     // not downgrade `.restarting` to `.starting` or stretch the debounce.
-    var torPendingActivity: TorTransientStatus? = nil
-    var torTransientBannerDebounce: TimeInterval = TransportConfig.uiTorTransientBannerDebounceSeconds
-    var torTransientDebounceTask: Task<Void, Never>? = nil
-    var torTransientGeneration: UInt64 = 0
-    var geoChannelCoordinator: GeoChannelCoordinator?
+    @ObservationIgnored var torPendingActivity: TorTransientStatus? = nil
+    @ObservationIgnored var torTransientBannerDebounce: TimeInterval = TransportConfig.uiTorTransientBannerDebounceSeconds
+    @ObservationIgnored var torTransientDebounceTask: Task<Void, Never>? = nil
+    @ObservationIgnored var torTransientGeneration: UInt64 = 0
+    @ObservationIgnored var geoChannelCoordinator: GeoChannelCoordinator?
 
     // MARK: - Caches
 
@@ -472,29 +482,35 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     }  // Set of verified fingerprints
 
     // Bluetooth state management
-    @Published var showBluetoothAlert = false
-    @Published var bluetoothAlertMessage = ""
-    @Published var bluetoothState: CBManagerState = .unknown
-    @Published var legacyPrivateMediaConsentRequest: LegacyPrivateMediaConsentRequest?
-    @MainActor var queuedPrivateChatClears: [
+    /// Monotonic counter bumped on every `showBluetoothAlert` write so
+    /// consecutive alertable radio states (e.g. `.poweredOff` -> `.unauthorized`)
+    /// re-present even after `AppChromeModel` dismisses the alert locally.
+    private(set) var bluetoothAlertRevision: UInt64 = 0
+    var showBluetoothAlert = false {
+        didSet { bluetoothAlertRevision &+= 1 }
+    }
+    var bluetoothAlertMessage = ""
+    var bluetoothState: CBManagerState = .unknown
+    var legacyPrivateMediaConsentRequest: LegacyPrivateMediaConsentRequest?
+    @ObservationIgnored @MainActor var queuedPrivateChatClears: [
         PendingPrivateChatClear
     ] = []
-    @MainActor var privateChatClearInFlight = false
-    @MainActor var privateChatClearGeneration: UInt64 = 0
-    @MainActor var cachedMyFriendInvite: (
+    @ObservationIgnored @MainActor var privateChatClearInFlight = false
+    @ObservationIgnored @MainActor var privateChatClearGeneration: UInt64 = 0
+    @ObservationIgnored @MainActor var cachedMyFriendInvite: (
         nickname: String,
         noisePublicKey: Data,
         signingPublicKey: Data,
         nostrPubkeyHex: String,
         invite: FriendInvite
     )?
-    var pendingLegacyPrivateMediaConsents: [PendingLegacyPrivateMediaConsent] = []
+    @ObservationIgnored var pendingLegacyPrivateMediaConsents: [PendingLegacyPrivateMediaConsent] = []
 
     func performDeliveryUpdate(_ update: @escaping @MainActor (ChatDeliveryCoordinator) -> Void) {
         update(deliveryCoordinator)
     }
     // Geohash participant tracker
-    let participantTracker = GeohashParticipantTracker(activityCutoff: -TransportConfig.uiRecentCutoffFiveMinutesSeconds)
+    @ObservationIgnored let participantTracker = GeohashParticipantTracker(activityCutoff: -TransportConfig.uiRecentCutoffFiveMinutesSeconds)
     // Participants who indicated they teleported (by tag in their events)
     var teleportedGeo: Set<String> {
         get { locationPresenceStore.teleportedGeo }
@@ -502,12 +518,13 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     }  // lowercased pubkey hex
     // Sampling subscriptions for multiple geohashes (when channel sheet is open)
     // Single-writer: mutate only via `addGeoSamplingSub` / `removeGeoSamplingSub` / `clearGeoSamplingSubs` below.
-    private(set) var geoSamplingSubs: [String: String] = [:] // subID -> geohash
-    var lastGeoNotificationAt: [String: Date] = [:] // geohash -> last notify time
+    @ObservationIgnored private(set) var geoSamplingSubs: [String: String] = [:] // subID -> geohash
+    @ObservationIgnored var lastGeoNotificationAt: [String: Date] = [:] // geohash -> last notify time
 
     // MARK: - Message Delivery Tracking
 
-    var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored var observations = Set<ObservationToken>()
 
     var transferIdToMessageIDs: [String: [String]] {
         mediaTransferCoordinator.transferIdToMessageIDs
@@ -518,12 +535,13 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     }
 
     // MARK: - Public message batching (UI perf)
-    let publicMessagePipeline: PublicMessagePipeline
+    @ObservationIgnored let publicMessagePipeline: PublicMessagePipeline
 
     // Backing store for `sentReadReceipts` persistence. `.standard` in
     // production; injectable so tests can use a scratch suite that does not
     // leak state between runs.
-    let readReceiptsDefaults: UserDefaults
+    @ObservationIgnored let readReceiptsDefaults: UserDefaults
+    @ObservationIgnored private let ephemeralReadReceiptsSuiteName: String?
 
     /// Default read-receipt persistence store. Production uses `.standard`.
     /// Under test, every instance gets its own scratch suite: a per-process
@@ -531,25 +549,25 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     /// test's freshly constructed view model (surfaced as an order-dependent
     /// CI flake on a duplicated message ID), and tests never pollute
     /// `.standard`.
-    static func defaultReadReceiptsDefaults() -> UserDefaults {
-        guard TestEnvironment.isRunningTests else { return .standard }
+    private static func makeDefaultReadReceiptsDefaults() -> (defaults: UserDefaults, suiteName: String?) {
+        guard TestEnvironment.isRunningTests else { return (.standard, nil) }
         let suiteName = "chat.bitchat.tests.readReceipts.\(UUID().uuidString)"
-        guard let scratch = UserDefaults(suiteName: suiteName) else { return .standard }
+        guard let scratch = UserDefaults(suiteName: suiteName) else { return (.standard, nil) }
         scratch.removePersistentDomain(forName: suiteName)
-        return scratch
+        return (scratch, suiteName)
     }
 
     // Track sent read receipts to avoid duplicates. Persisted exclusively inside
     // `EncryptedHistoryStore` (sealed with the Keychain history key and gated on
     // `PrivacyModeSettings.persistPrivateHistory`) so Stealth / RAM-only mode and
     // ephemeral chats never write message IDs to plaintext `UserDefaults`.
-    var isRestoringPersistedHistory = false
-    var isInitialPrivateHistoryRestorePending = false
+    @ObservationIgnored var isRestoringPersistedHistory = false
+    @ObservationIgnored var isInitialPrivateHistoryRestorePending = false
     /// Generation counter bumped whenever private history or its companion state
     /// (read receipts, timers, push-handoff ACKs) mutates, so silent background
     /// wakes with zero changes skip re-sealing the history archive.
-    private(set) var privateHistoryDirtyGeneration: UInt64 = 0
-    private(set) var lastPersistedHistoryGeneration: UInt64 = 0
+    @ObservationIgnored private(set) var privateHistoryDirtyGeneration: UInt64 = 0
+    @ObservationIgnored private(set) var lastPersistedHistoryGeneration: UInt64 = 0
 
     var hasUnsavedPrivateHistoryChanges: Bool {
         privateHistoryDirtyGeneration != lastPersistedHistoryGeneration
@@ -567,13 +585,13 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     // was withheld because receipts were off (see `withheldReadReceipts`).
     // Mutators explicitly call `notifyReadStateMutated()` instead of a `didSet`
     // comparing `oldValue`, avoiding O(N) CoW Set clones on every insert.
-    var sentReadReceipts: Set<String> = []  // messageID set
+    @ObservationIgnored var sentReadReceipts: Set<String> = []  // messageID set
 
     // The subset of `sentReadReceipts` whose READ was withheld, never sent.
     // The retry unmarks (BLE disconnect, read-receipt queue eviction) skip
     // these IDs, so a READ the user chose not to send never goes out later.
     // Persisted next to `sentReadReceipts` in the sealed history snapshot.
-    private(set) var withheldReadReceipts: Set<String> = []
+    @ObservationIgnored private(set) var withheldReadReceipts: Set<String> = []
 
     /// Whether Stealth Mode is currently active for this app's privacy posture.
     var isStealthMode: Bool {
@@ -583,10 +601,50 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     // Handled reads in `nostr_` threads, kept per thread (see
     // `ScopedReadReceipt`). Persisted next to `sentReadReceipts` in the
     // sealed history snapshot.
-    private(set) var scopedReadReceipts: Set<ScopedReadReceipt> = []
+    @ObservationIgnored private(set) var scopedReadReceipts: Set<ScopedReadReceipt> = []
 
     // The subset of `scopedReadReceipts` whose READ was withheld, never sent.
-    private(set) var scopedWithheldReadReceipts: Set<ScopedReadReceipt> = []
+    @ObservationIgnored private(set) var scopedWithheldReadReceipts: Set<ScopedReadReceipt> = []
+
+    // Nostr READ receipts currently queued/in-flight awaiting NIP-01 `OK`.
+    // Excluded from disk snapshots while read receipts remain enabled so a
+    // crash/termination before relay confirmation never permanently burns them.
+    @ObservationIgnored private(set) var pendingConfirmedPlainReadReceipts: Set<String> = []
+    @ObservationIgnored private(set) var pendingConfirmedScopedReadReceipts: Set<ScopedReadReceipt> = []
+    /// Tracks scoped pending READ records whose handled marker migrated into a
+    /// consolidated alias thread (e.g. `nostr_` → Noise-key) while still
+    /// awaiting NIP-01 `OK`, so settlement reconciles both scopes.
+    @ObservationIgnored private var migratedPendingReadTargets: [ScopedReadReceipt: PeerID] = [:]
+
+    /// Authenticated DELIVERED/READ receipt that arrived before initial
+    /// encrypted history restore finished (cold launch or locked-screen wake).
+    struct PendingDeliveryReceipt {
+        let messageID: String
+        var status: DeliveryStatus
+        var peerIDAliases: Set<PeerID>
+        var senderPubkey: String?
+        let isAccountScoped: Bool
+    }
+    private static let pendingDeliveryReceiptCap = 256
+    @ObservationIgnored private(set) var pendingDeliveryReceipts: [PendingDeliveryReceipt] = []
+
+    var persistedSentReadReceipts: Set<String> {
+        guard sendReadReceiptsEnabled, !pendingConfirmedPlainReadReceipts.isEmpty else {
+            return sentReadReceipts
+        }
+        return sentReadReceipts.subtracting(pendingConfirmedPlainReadReceipts.subtracting(withheldReadReceipts))
+    }
+
+    var persistedScopedReadReceipts: Set<ScopedReadReceipt> {
+        guard sendReadReceiptsEnabled, !pendingConfirmedScopedReadReceipts.isEmpty else {
+            return scopedReadReceipts
+        }
+        return scopedReadReceipts.subtracting(pendingConfirmedScopedReadReceipts.subtracting(scopedWithheldReadReceipts))
+    }
+
+    var shouldBufferUnmatchedDeliveryReceipt: Bool {
+        isInitialPrivateHistoryRestorePending || encryptedHistoryStore.isLoadUnavailable
+    }
 
     /// Whether outbound read receipts are currently enabled for this app's privacy posture.
     var sendReadReceiptsEnabled: Bool {
@@ -605,36 +663,36 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
 
     // Nostr DMs we already sent a DELIVERED ack for, per receiving identity.
     // Single-writer: mutate only via `markGeoDeliveryAckSent(_:fromIdentity:)` below.
-    private(set) var sentGeoDeliveryAcks: Set<NostrInboundDMKey> = []
+    @ObservationIgnored private(set) var sentGeoDeliveryAcks: Set<NostrInboundDMKey> = []
 
     // BitChat message IDs pre-inserted via NSE push handoff that still owe
     // their initial Nostr `DELIVERED` ACK once live relay replay arrives.
     // Persisted in `EncryptedHistoryStore` so an app restart before relay
     // replay still sends the ACK without re-acking older restored history.
-    private(set) var pendingPushHandoffAckIDs: Set<String> = []
+    @ObservationIgnored private(set) var pendingPushHandoffAckIDs: Set<String> = []
 
     // Track app startup phase to prevent marking old messages as unread
-    var isStartupPhase = true
+    @ObservationIgnored var isStartupPhase = true
 
     // ConversationStore field audit bookkeeping (see auditConversationStore()):
     // runs on the read-receipt cleanup cadence, heartbeat sampled first +
     // every `TransportConfig.conversationStoreAuditLogInterval`th audit.
-    var storeAuditCount = 0
-    var storeAuditLastAppendCount = 0
-    var storeAuditLastTotalMessageCount = -1
-    var storeAuditLastConversationCount = -1
+    @ObservationIgnored var storeAuditCount = 0
+    @ObservationIgnored var storeAuditLastAppendCount = 0
+    @ObservationIgnored var storeAuditLastTotalMessageCount = -1
+    @ObservationIgnored var storeAuditLastConversationCount = -1
 
     // Track Nostr pubkey mappings for unknown senders
     // Single-writer: mutate only via `registerNostrKeyMapping` / `removeNostrKeyMappings` below.
-    private(set) var nostrKeyMapping: [PeerID: String] = [:]  // senderPeerID -> nostrPubkey
+    @ObservationIgnored private(set) var nostrKeyMapping: [PeerID: String] = [:]  // senderPeerID -> nostrPubkey
     /// Reverse index (`lowercasedPubkeyHex -> peerIDs`) kept in sync with
     /// `nostrKeyMapping` for O(1) lookup and removal without scanning geohash speakers.
-    private var nostrPeerIDsByLowercasedPubkey: [String: Set<PeerID>] = [:]
+    @ObservationIgnored private var nostrPeerIDsByLowercasedPubkey: [String: Set<PeerID>] = [:]
 
     // Track originating geohash per GeoDM conversation so replies and read
     // receipts sign with the thread's own per-geohash identity even if the user
     // has switched to `.mesh` or a different location channel.
-    private(set) var geoDMGeohashByPeerID: [PeerID: String] = [:]
+    @ObservationIgnored private(set) var geoDMGeohashByPeerID: [PeerID: String] = [:]
 
     // MARK: - Single-Writer Intent Operations
     // Owner-side mutation paths for state the coordinator contexts may read
@@ -719,6 +777,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     @MainActor
     func clearGeoDeliveryAcksForPanic() {
         sentGeoDeliveryAcks.removeAll(keepingCapacity: false)
+        pendingDeliveryReceipts.removeAll(keepingCapacity: false)
         let hadPending = !pendingPushHandoffAckIDs.isEmpty
         pendingPushHandoffAckIDs.removeAll(keepingCapacity: false)
         if hadPending {
@@ -829,6 +888,9 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         withheldReadReceipts.removeAll()
         scopedReadReceipts.removeAll()
         scopedWithheldReadReceipts.removeAll()
+        pendingConfirmedPlainReadReceipts.removeAll()
+        pendingConfirmedScopedReadReceipts.removeAll()
+        migratedPendingReadTargets.removeAll()
         if hadAny {
             notifyReadStateMutated()
         }
@@ -877,6 +939,12 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
                 threadID: destinationThreadID,
                 withheld: isReadWithheld(message.id, threadID: sourceThreadID)
             ) {
+                carryPendingReadState(
+                    messageID: message.id,
+                    sourceThreadID: sourceThreadID,
+                    destination: destination,
+                    destinationThreadID: destinationThreadID
+                )
                 didMutate = true
             }
         }
@@ -888,11 +956,42 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
                 threadID: destinationThreadID,
                 withheld: isReadWithheld(message.id, threadID: sourceThreadID)
             ) {
+                carryPendingReadState(
+                    messageID: message.id,
+                    sourceThreadID: sourceThreadID,
+                    destination: destination,
+                    destinationThreadID: destinationThreadID
+                )
                 didMutate = true
             }
         }
         if didMutate {
             notifyReadStateMutated()
+        }
+    }
+
+    @MainActor
+    private func carryPendingReadState(
+        messageID: String,
+        sourceThreadID: String?,
+        destination: PeerID,
+        destinationThreadID: String?
+    ) {
+        if let sourceThreadID {
+            let sourceRecord = ScopedReadReceipt(threadID: sourceThreadID, messageID: messageID)
+            guard pendingConfirmedScopedReadReceipts.contains(sourceRecord) else { return }
+            if let destinationThreadID {
+                pendingConfirmedScopedReadReceipts.insert(
+                    ScopedReadReceipt(threadID: destinationThreadID, messageID: messageID)
+                )
+            } else {
+                pendingConfirmedPlainReadReceipts.insert(messageID)
+            }
+            migratedPendingReadTargets[sourceRecord] = destination
+        } else if let destinationThreadID, pendingConfirmedPlainReadReceipts.contains(messageID) {
+            pendingConfirmedScopedReadReceipts.insert(
+                ScopedReadReceipt(threadID: destinationThreadID, messageID: messageID)
+            )
         }
     }
 
@@ -972,6 +1071,149 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         sentGeoDeliveryAcks.contains(NostrInboundDMKey(messageID: messageID, recipientPubkeyHex: identityPubkeyHex))
     }
 
+    /// Removes a recorded Nostr DELIVERED ack marker after a failed NIP-01 `OK`
+    /// so the ACK can be retried cleanly on reconnect/backoff.
+    @MainActor
+    func unmarkGeoDeliveryAckSent(_ messageID: String, fromIdentity identityPubkeyHex: String) {
+        sentGeoDeliveryAcks.remove(
+            NostrInboundDMKey(messageID: messageID, recipientPubkeyHex: identityPubkeyHex)
+        )
+    }
+
+    /// Buffers an authenticated DELIVERED/READ receipt that arrived before
+    /// initial encrypted history restore completed. Upgrades `.delivered` to
+    /// `.read` if both arrive while restore is pending.
+    @MainActor
+    func bufferPendingDeliveryReceipt(
+        messageID: String,
+        status: DeliveryStatus,
+        from peerIDAliases: Set<PeerID>
+    ) {
+        bufferPendingDeliveryReceipt(
+            messageID: messageID,
+            status: status,
+            from: peerIDAliases,
+            senderPubkey: nil,
+            isAccountScoped: true
+        )
+    }
+
+    @MainActor
+    func bufferPendingDeliveryReceipt(
+        messageID: String,
+        status: DeliveryStatus,
+        from peerIDAliases: Set<PeerID>,
+        senderPubkey: String?,
+        isAccountScoped: Bool
+    ) {
+        guard !peerIDAliases.isEmpty else { return }
+        let normalizedPubkey = isAccountScoped ? senderPubkey?.lowercased() : nil
+        // Only coalesce buffered entries for the same message ID when they share
+        // the same scope (account vs location GeoDM) AND an authenticated peer
+        // alias or account Nostr pubkey; disjoint peers or distinct location vs
+        // account threads stay isolated.
+        if let index = pendingDeliveryReceipts.firstIndex(where: { existing in
+            guard existing.messageID == messageID,
+                  existing.isAccountScoped == isAccountScoped else { return false }
+            if !existing.peerIDAliases.isDisjoint(with: peerIDAliases) {
+                return true
+            }
+            if isAccountScoped,
+               let normalizedPubkey,
+               let existingPubkey = existing.senderPubkey?.lowercased(),
+               normalizedPubkey == existingPubkey {
+                return true
+            }
+            return false
+        }) {
+            pendingDeliveryReceipts[index].peerIDAliases.formUnion(peerIDAliases)
+            if let normalizedPubkey, pendingDeliveryReceipts[index].senderPubkey == nil {
+                pendingDeliveryReceipts[index].senderPubkey = normalizedPubkey
+            }
+            if case .read = status {
+                pendingDeliveryReceipts[index].status = status
+            }
+            return
+        }
+        if pendingDeliveryReceipts.count >= Self.pendingDeliveryReceiptCap {
+            pendingDeliveryReceipts.removeFirst()
+        }
+        pendingDeliveryReceipts.append(
+            PendingDeliveryReceipt(
+                messageID: messageID,
+                status: status,
+                peerIDAliases: peerIDAliases,
+                senderPubkey: normalizedPubkey,
+                isAccountScoped: isAccountScoped
+            )
+        )
+    }
+
+    @MainActor
+    func clearPendingDeliveryReceipts() {
+        pendingDeliveryReceipts.removeAll(keepingCapacity: false)
+    }
+
+    /// Replays any authenticated DELIVERED/READ receipts buffered before
+    /// encrypted history finished loading. Returns `true` if at least one
+    /// restored outgoing message upgraded its delivery status.
+    @MainActor
+    @discardableResult
+    func replayPendingDeliveryReceiptsAfterHistoryRestore() -> Bool {
+        guard !pendingDeliveryReceipts.isEmpty else { return false }
+        let buffered = pendingDeliveryReceipts
+        pendingDeliveryReceipts.removeAll(keepingCapacity: true)
+        var appliedAny = false
+        for receipt in buffered {
+            guard receipt.isAccountScoped else {
+                // Location-scoped GeoDM receipt: preserve the exact geohash-qualified
+                // thread scope and never expand into account aliases or clear account outboxes.
+                let scopedAliases = receipt.peerIDAliases
+                if isOutgoingPrivateMessage(receipt.messageID, toAny: scopedAliases),
+                   conversations.setDeliveryStatus(
+                       receipt.status,
+                       forMessageID: receipt.messageID,
+                       inDirectPeerAliases: scopedAliases
+                   ) {
+                    confirmPrivateMediaDelivery(receipt.messageID)
+                    appliedAny = true
+                }
+                continue
+            }
+            var expanded = receipt.peerIDAliases
+            for alias in receipt.peerIDAliases {
+                if let noiseKey = alias.noiseKey ?? noisePublicKey(for: alias),
+                   noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+                    let stable = PeerID(hexData: noiseKey)
+                    expanded.insert(stable)
+                    expanded.insert(stable.toShort())
+                } else if alias.isShort, let stable = offlineStablePeerID(for: alias) {
+                    expanded.insert(stable)
+                }
+            }
+            if let pubkey = receipt.senderPubkey?.lowercased() {
+                expanded.insert(PeerID(nostr_: pubkey))
+                if let noiseKey = favoriteNoiseKey(forNostrPubkey: pubkey) {
+                    let stable = PeerID(hexData: noiseKey)
+                    expanded.insert(stable)
+                    expanded.insert(stable.toShort())
+                }
+                for mapped in mappedPeerIDs(forNostrPubkeyHexLowercased: pubkey)
+                where geoDMGeohashByPeerID[mapped] == nil {
+                    expanded.insert(mapped)
+                }
+            }
+            if deliveryCoordinator.updateAcknowledgedMessageDeliveryStatus(
+                receipt.messageID,
+                status: receipt.status,
+                from: expanded
+            ) {
+                appliedAny = true
+            }
+        }
+        return appliedAny
+    }
+
     /// Records that `messageID` was pre-inserted via NSE push handoff and still
     /// needs its initial Nostr `DELIVERED` ACK once relay replay arrives.
     @MainActor
@@ -1048,9 +1290,153 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             if sentReadReceipts.remove(id) != nil {
                 didRemove = true
             }
+            pendingConfirmedPlainReadReceipts.remove(id)
         }
         if didRemove {
             notifyReadStateMutated()
+        }
+    }
+
+    /// Forgets a single unconfirmed Nostr READ receipt in `peerID`'s thread
+    /// scope (plain or `nostr_`-scoped) so it retries on reconnect/chat-open.
+    /// Withheld reads are never unmarked.
+    @MainActor
+    func unmarkReadReceiptSent(_ messageID: String, in peerID: PeerID?) {
+        var didRemove = false
+        if let peerID, let threadID = ScopedReadReceipt.threadID(for: peerID) {
+            let record = ScopedReadReceipt(threadID: threadID, messageID: messageID)
+            pendingConfirmedScopedReadReceipts.remove(record)
+            if !scopedWithheldReadReceipts.contains(record),
+               scopedReadReceipts.remove(record) != nil {
+                didRemove = true
+            }
+        } else {
+            pendingConfirmedPlainReadReceipts.remove(messageID)
+            if !withheldReadReceipts.contains(messageID),
+               sentReadReceipts.remove(messageID) != nil {
+                didRemove = true
+            }
+            if let peerID, let nostrAlias = peerIdentityCoordinator.accountNostrPeerID(for: peerID),
+               let threadID = ScopedReadReceipt.threadID(for: nostrAlias) {
+                let record = ScopedReadReceipt(threadID: threadID, messageID: messageID)
+                pendingConfirmedScopedReadReceipts.remove(record)
+                if !scopedWithheldReadReceipts.contains(record),
+                   scopedReadReceipts.remove(record) != nil {
+                    didRemove = true
+                }
+            }
+        }
+        if didRemove {
+            notifyReadStateMutated()
+        }
+    }
+
+    /// Wires confirmed Nostr ACK tracking onto `transport` so failed READ
+    /// receipts unmark for retry, unconfirmed READs are never persisted as
+    /// sent across crashes, and failed DELIVERED ACKs re-queue cleanly.
+    @MainActor
+    func configureNostrAckCallbacks(on transport: NostrTransport) {
+        transport.onReadReceiptEnqueued = { [weak self] messageID, peerID in
+            guard let self else { return }
+            if let peerID, let threadID = ScopedReadReceipt.threadID(for: peerID) {
+                self.pendingConfirmedScopedReadReceipts.insert(
+                    ScopedReadReceipt(threadID: threadID, messageID: messageID)
+                )
+            } else {
+                self.pendingConfirmedPlainReadReceipts.insert(messageID)
+                if let peerID,
+                   let nostrAlias = self.peerIdentityCoordinator.accountNostrPeerID(for: peerID),
+                   let threadID = ScopedReadReceipt.threadID(for: nostrAlias) {
+                    self.pendingConfirmedScopedReadReceipts.insert(
+                        ScopedReadReceipt(threadID: threadID, messageID: messageID)
+                    )
+                }
+            }
+        }
+        transport.onReadReceiptCompleted = { [weak self] messageID, peerID, accepted, suppressedByPolicy in
+            guard let self else { return }
+            var migratedDestination: PeerID?
+            var clearedPending = false
+            var markedWithheld = false
+            if let peerID, let threadID = ScopedReadReceipt.threadID(for: peerID) {
+                let record = ScopedReadReceipt(threadID: threadID, messageID: messageID)
+                clearedPending = self.pendingConfirmedScopedReadReceipts.remove(record) != nil
+                if suppressedByPolicy, self.scopedReadReceipts.contains(record) {
+                    markedWithheld = self.scopedWithheldReadReceipts.insert(record).inserted
+                }
+                if let migrated = self.migratedPendingReadTargets.removeValue(forKey: record) {
+                    migratedDestination = migrated
+                    if let migratedThreadID = ScopedReadReceipt.threadID(for: migrated) {
+                        let migratedRecord = ScopedReadReceipt(threadID: migratedThreadID, messageID: messageID)
+                        if self.pendingConfirmedScopedReadReceipts.remove(migratedRecord) != nil {
+                            clearedPending = true
+                        }
+                        if suppressedByPolicy, self.scopedReadReceipts.contains(migratedRecord) {
+                            markedWithheld = self.scopedWithheldReadReceipts.insert(migratedRecord).inserted || markedWithheld
+                        }
+                    } else {
+                        if self.pendingConfirmedPlainReadReceipts.remove(messageID) != nil {
+                            clearedPending = true
+                        }
+                        if suppressedByPolicy, self.sentReadReceipts.contains(messageID) {
+                            markedWithheld = self.withheldReadReceipts.insert(messageID).inserted || markedWithheld
+                        }
+                    }
+                }
+            } else {
+                if self.pendingConfirmedPlainReadReceipts.remove(messageID) != nil {
+                    clearedPending = true
+                }
+                if suppressedByPolicy, self.sentReadReceipts.contains(messageID) {
+                    markedWithheld = self.withheldReadReceipts.insert(messageID).inserted || markedWithheld
+                }
+                if let peerID,
+                   let nostrAlias = self.peerIdentityCoordinator.accountNostrPeerID(for: peerID),
+                   let threadID = ScopedReadReceipt.threadID(for: nostrAlias) {
+                    let record = ScopedReadReceipt(threadID: threadID, messageID: messageID)
+                    if self.pendingConfirmedScopedReadReceipts.remove(record) != nil {
+                        clearedPending = true
+                    }
+                    if suppressedByPolicy, self.scopedReadReceipts.contains(record) {
+                        markedWithheld = self.scopedWithheldReadReceipts.insert(record).inserted || markedWithheld
+                    }
+                }
+            }
+            if accepted || suppressedByPolicy {
+                if clearedPending || markedWithheld {
+                    self.notifyReadStateMutated()
+                }
+            } else {
+                self.unmarkReadReceiptSent(messageID, in: peerID)
+                if let migratedDestination {
+                    self.unmarkReadReceiptSent(messageID, in: migratedDestination)
+                }
+            }
+        }
+        transport.onDeliveryAckSendFailed = { [weak self] failure in
+            guard let self else { return }
+            switch failure {
+            case .geohash(let messageID, let recipientHex, let identity):
+                self.privateConversationCoordinator.handleDeliveryAckSendFailed(
+                    messageID: messageID,
+                    senderPubKey: recipientHex,
+                    from: identity
+                )
+            case .direct(let messageID, let peerID):
+                guard self.conversations.directPeerID(forMessageID: messageID) != nil else { return }
+                self.recordPendingPushHandoffAck(messageID)
+                if let npub = self.messageRouter.nostrTransport?.resolveRecipientNpub(for: peerID),
+                   let recipientHex = FavoritesPersistenceService.nostrPubkeyHex(from: npub),
+                   let identity = self.currentNostrIdentity() {
+                    self.privateConversationCoordinator.handleDeliveryAckSendFailed(
+                        messageID: messageID,
+                        senderPubKey: recipientHex,
+                        from: identity,
+                        in: peerID,
+                        consumesPushHandoffAck: true
+                    )
+                }
+            }
         }
     }
 
@@ -1163,25 +1549,59 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         nostrActivationAllowed: @escaping @MainActor () -> Bool = { NetworkActivationService.shared.activationAllowed }
     ) {
         let livePanicRecoveryOperations = PanicRecoveryOperations.live()
-        let startSuspendedForRecovery: Bool
+        enum PanicPreflightStatus {
+            case clear
+            case pending
+            case indeterminate(Error)
+        }
+        let preflightStatus: PanicPreflightStatus
         do {
-            startSuspendedForRecovery =
-                try livePanicRecoveryOperations.isPending()
+            preflightStatus = try livePanicRecoveryOperations.isPending() ? .pending : .clear
         } catch {
+            preflightStatus = .indeterminate(error)
+        }
+        let startSuspendedForRecovery: Bool
+        switch preflightStatus {
+        case .clear:
+            startSuspendedForRecovery = false
+        case .pending, .indeterminate:
             startSuspendedForRecovery = true
         }
-        // Preserve the preflight decision used to defer CoreBluetooth. A
-        // transiently successful second read must not skip recovery and leave
-        // the service permanently suspended without running the wipe.
+        // Preserve the preflight decision used to defer CoreBluetooth on the
+        // initial check:
+        // - `.pending` affirms a user-initiated wipe so startup completes it.
+        // - `.indeterminate` rethrows the lookup failure so startup suspends
+        //   sensitive services WITHOUT initiating an unsolicited destructive
+        //   wipe, while subsequent retries can re-query live storage.
+        final class PreflightLatch: @unchecked Sendable {
+            private let lock = NSLock()
+            private var consumed = false
+            func take(_ status: PanicPreflightStatus) -> PanicPreflightStatus? {
+                lock.lock()
+                defer { lock.unlock() }
+                guard !consumed else { return nil }
+                consumed = true
+                return status
+            }
+        }
+        let preflightLatch = PreflightLatch()
         let panicRecoveryOperations = PanicRecoveryOperations(
             isPending: {
-                if startSuspendedForRecovery {
-                    return true
+                if let initial = preflightLatch.take(preflightStatus) {
+                    switch initial {
+                    case .pending:
+                        return true
+                    case .indeterminate(let error):
+                        throw error
+                    case .clear:
+                        return false
+                    }
                 }
                 return try livePanicRecoveryOperations.isPending()
             },
             begin: livePanicRecoveryOperations.begin,
             wipeMedia: livePanicRecoveryOperations.wipeMedia,
+            wipeTransientContainers: livePanicRecoveryOperations.wipeTransientContainers,
             complete: livePanicRecoveryOperations.complete
         )
         let meshService = BLEService(
@@ -1221,6 +1641,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         peerIdentityStore: PeerIdentityStore? = nil,
         locationPresenceStore: LocationPresenceStore? = nil,
         locationManager: LocationChannelManager = .shared,
+        favoritesService: FavoritesPersistenceService = .shared,
         userDefaults: UserDefaults = .standard,
         readReceiptsDefaults: UserDefaults? = nil,
         outboxStore: MessageOutboxStore? = nil,
@@ -1244,6 +1665,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             idBridge: idBridge,
             identityManager: identityManager,
             meshService: transport,
+            favoritesService: favoritesService,
             outboxStore: outboxStore,
             nostrTransport: nostrTransport
         )
@@ -1300,9 +1722,15 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         self.autocompleteService = services.autocompleteService
         self.deduplicationService = services.deduplicationService
         self.publicMessagePipeline = services.publicMessagePipeline
-        let readReceiptsDefaults = readReceiptsDefaults ?? Self.defaultReadReceiptsDefaults()
-        self.readReceiptsDefaults = readReceiptsDefaults
-        self.sentReadReceipts = ChatViewModelBootstrapper.loadPersistedReadReceipts(userDefaults: readReceiptsDefaults)
+        let resolvedReadReceipts: (defaults: UserDefaults, suiteName: String?)
+        if let readReceiptsDefaults {
+            resolvedReadReceipts = (readReceiptsDefaults, nil)
+        } else {
+            resolvedReadReceipts = Self.makeDefaultReadReceiptsDefaults()
+        }
+        self.readReceiptsDefaults = resolvedReadReceipts.defaults
+        self.ephemeralReadReceiptsSuiteName = resolvedReadReceipts.suiteName
+        self.sentReadReceipts = ChatViewModelBootstrapper.loadPersistedReadReceipts(userDefaults: resolvedReadReceipts.defaults)
 
         self.messageRouter.isNostrDeliveryAllowed = { [weak self] in
             guard let self else { return false }
@@ -1344,26 +1772,37 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
             }
             .store(in: &cancellables)
 
-        let recoveryRequired: Bool
+        enum StartupRecoveryDisposition {
+            case clear
+            case pending
+            case indeterminate
+        }
+        let recoveryDisposition: StartupRecoveryDisposition
         do {
-            recoveryRequired = try self.panicRecoveryOperations.isPending()
+            recoveryDisposition = try self.panicRecoveryOperations.isPending() ? .pending : .clear
         } catch {
-            // Failure to read the latch cannot fail open. Re-run the complete
-            // transaction; a persistent storage failure leaves services
-            // blocked below.
-            recoveryRequired = true
+            // A storage lookup failure is NOT affirmative evidence that the
+            // user requested a panic wipe. Fail safe by suspending sensitive
+            // transports/network until storage becomes readable rather than
+            // destroying identity, history, groups, and wallet state.
+            recoveryDisposition = .indeterminate
             SecureLogger.error(
-                "Could not read panic-recovery state; retrying the full wipe before startup: \(error)",
+                "Could not determine panic-recovery state; suspending services without wiping until storage is readable: \(error)",
                 category: .security
             )
         }
 
-        if recoveryRequired {
+        switch recoveryDisposition {
+        case .pending:
             SecureLogger.warning(
                 "Pending panic recovery detected; wiping before runtime services start",
                 category: .security
             )
             _ = panicClearAllData(restartServices: false)
+        case .indeterminate:
+            setPanicRecoveryBlocked(true)
+        case .clear:
+            break
         }
 
         // Eagerly initialize coordinators before transports attach so an
@@ -1377,9 +1816,15 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         }
     }
 
+    deinit {
+        if let suiteName = ephemeralReadReceiptsSuiteName {
+            UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
+        }
+    }
+
     /// Tracks whether the app is currently active in the foreground so an open
     /// DM does not emit read receipts or suppress alerts while backgrounded or
     /// locked. Defaults to `true` for headless tests and foreground launch.
-    var isAppActive: Bool = true
+    @ObservationIgnored var isAppActive: Bool = true
 
 }

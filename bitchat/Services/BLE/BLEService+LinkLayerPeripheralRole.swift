@@ -42,8 +42,7 @@ extension BLEService: CBPeripheralManagerDelegate {
                 // the GATT database and firing redundant Service Changed
                 // indications to already-connected peers.
                 if shouldStartAdvertising {
-                    peripheralRestoredNeedsAdvertisingRestart = false
-                    peripheral.startAdvertising(BLERadioController.advertisementData())
+                    restartPeripheralAdvertising(on: peripheral)
                 }
                 SecureLogger.debug(
                     "♻️ Reusing published BLE service (startedAdvertising=\(shouldStartAdvertising), subscribedCentrals=\(linkStateStore.subscribedCentralCount), ID: \(myPeerID.id.prefix(8))…)",
@@ -127,8 +126,12 @@ extension BLEService: CBPeripheralManagerDelegate {
     #if os(iOS)
     func peripheralManager(_ peripheral: CBPeripheralManager, willRestoreState dict: [String: Any]) {
         guard !isPanicSuspended else {
-            peripheral.stopAdvertising()
-            peripheral.removeAllServices()
+            if peripheral.state == .poweredOn {
+                if peripheral.isAdvertising {
+                    peripheral.stopAdvertising()
+                }
+                peripheral.removeAllServices()
+            }
             characteristic = nil
             return
         }
@@ -136,8 +139,7 @@ extension BLEService: CBPeripheralManagerDelegate {
         let restoredAdvertisement = (dict[CBPeripheralManagerRestoredStateAdvertisementDataKey] as? [String: Any]) ?? [:]
         extendBackgroundWakeIfNeeded(reason: "peripheral-restore")
 
-        let restoredServiceUUIDs = restoredAdvertisement[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]
-        peripheralRestoredNeedsAdvertisingRestart = !(restoredServiceUUIDs?.contains(BLEService.serviceUUID) ?? false)
+        peripheralRestoredNeedsAdvertisingRestart = !BLEService.restoredAdvertisementMatchesBitChat(restoredAdvertisement)
 
         SecureLogger.info(
             "♻️ Peripheral restore: services=\(restoredServices.count) advertisingDataKeys=\(Array(restoredAdvertisement.keys)) needsAdRestart=\(peripheralRestoredNeedsAdvertisingRestart)",
@@ -161,15 +163,16 @@ extension BLEService: CBPeripheralManagerDelegate {
         logBluetoothStatus("peripheral-restore")
 
         if characteristic != nil && peripheral.state == .poweredOn && (!peripheral.isAdvertising || peripheralRestoredNeedsAdvertisingRestart) {
-            peripheralRestoredNeedsAdvertisingRestart = false
-            peripheral.startAdvertising(BLERadioController.advertisementData())
+            restartPeripheralAdvertising(on: peripheral)
         }
     }
     #endif
     
     func peripheralManager(_ peripheral: CBPeripheralManager, didAdd service: CBService, error: Error?) {
         guard !isPanicSuspended else {
-            peripheral.stopAdvertising()
+            if peripheral.state == .poweredOn && peripheral.isAdvertising {
+                peripheral.stopAdvertising()
+            }
             return
         }
         if let error = error {
@@ -181,16 +184,17 @@ extension BLEService: CBPeripheralManagerDelegate {
         SecureLogger.debug("✅ Service added successfully, starting advertising", category: .ble)
         
         // Start advertising after service is confirmed added
-        peripheralRestoredNeedsAdvertisingRestart = false
         let adData = BLERadioController.advertisementData()
-        peripheral.startAdvertising(adData)
+        restartPeripheralAdvertising(on: peripheral)
         
         SecureLogger.debug("📡 Started advertising (LocalName: \((adData[CBAdvertisementDataLocalNameKey] as? String) != nil ? "on" : "off"), ID: \(myPeerID.id.prefix(8))…)", category: .ble)
     }
 
     func peripheralManagerDidStartAdvertising(_ peripheral: CBPeripheralManager, error: Error?) {
         guard !isPanicSuspended else {
-            peripheral.stopAdvertising()
+            if peripheral.state == .poweredOn && peripheral.isAdvertising {
+                peripheral.stopAdvertising()
+            }
             return
         }
         if let error {
@@ -478,6 +482,47 @@ extension BLEService {
             return nil
         }
         return restored
+    }
+
+    /// Returns whether CoreBluetooth's restored peripheral advertisement data
+    /// already matches BitChat's privacy-preserving service-only advert.
+    /// Handles `CBUUID`, `String`, `UUID`, and `Data` representations that iOS
+    /// may surface inside `CBPeripheralManagerRestoredStateAdvertisementDataKey`.
+    static func restoredAdvertisementMatchesBitChat(
+        _ restoredAdvertisement: [String: Any]
+    ) -> Bool {
+        guard restoredAdvertisement[CBAdvertisementDataLocalNameKey] == nil,
+              let rawUUIDs = restoredAdvertisement[CBAdvertisementDataServiceUUIDsKey] as? [Any],
+              !rawUUIDs.isEmpty else {
+            return false
+        }
+        let parsed: [CBUUID] = rawUUIDs.compactMap { element in
+            if let uuid = element as? CBUUID {
+                return uuid
+            }
+            if let uuid = element as? UUID {
+                return CBUUID(nsuuid: uuid)
+            }
+            if let str = element as? String {
+                if let uuid = UUID(uuidString: str) {
+                    return CBUUID(nsuuid: uuid)
+                }
+                let cleaned = str.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                if cleaned == BLEService.serviceUUID.uuidString.uppercased() {
+                    return BLEService.serviceUUID
+                }
+                return nil
+            }
+            if let data = element as? Data,
+               data.count == 2 || data.count == 4 || data.count == 16 {
+                return CBUUID(data: data)
+            }
+            return nil
+        }
+        guard parsed.count == rawUUIDs.count else {
+            return false
+        }
+        return parsed.count == 1 && parsed[0] == BLEService.serviceUUID
     }
 
     static func peripheralPoweredOnAction(
