@@ -64,7 +64,7 @@ struct PlaceFeedMediaUploadState {
 struct PlaceFeedView: View {
     let channel: GeohashChannel
     let senderNickname: String
-    @ObservedObject var board: BoardManager
+    let board: BoardManager
     let isTeleported: Bool
     let searchQuery: String
     let topContentInset: CGFloat
@@ -410,8 +410,8 @@ private struct PlaceFeedPostRow: View {
 private struct PlaceFeedContent: View {
     let channel: GeohashChannel
     let senderNickname: String
-    @ObservedObject var board: BoardManager
-    @ObservedObject var manager: LocationNotesManager
+    let board: BoardManager
+    let manager: LocationNotesManager
     let isTeleported: Bool
     let userTorEnabled: Bool
     let searchQuery: String

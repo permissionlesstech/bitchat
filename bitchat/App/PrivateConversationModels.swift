@@ -176,6 +176,7 @@ final class PrivateConversationModel {
     @ObservationIgnored private let nostrProfileStore: NostrProfileStore
     @ObservationIgnored private let prekeyBundleStore: PrekeyBundleStore
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private var observations = Set<ObservationToken>()
 
     init(
         chatViewModel: ChatViewModel,
@@ -810,31 +811,23 @@ final class PrivateConversationModel {
     }
 
     private func observePeerIdentityStore() {
-        withObservationTracking {
-            _ = peerIdentityStore.encryptionStatuses
-            _ = peerIdentityStore.verifiedFingerprintsRevision
+        ObservationToken.observe { [weak self] in
+            guard let self else { return }
+            _ = self.peerIdentityStore.encryptionStatuses
+            _ = self.peerIdentityStore.verifiedFingerprintsRevision
         } onChange: { [weak self] in
-            guard self != nil else { return }
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.observePeerIdentityStore()
-                    self.refreshSelectedConversation()
-                }
-            }
+            self?.refreshSelectedConversation()
         }
+        .store(in: &observations)
     }
 
     private func observeSelectedPrivatePeer() {
-        withObservationTracking {
-            _ = conversations.selectedPrivatePeerID
+        ObservationToken.observe { [weak self] in
+            _ = self?.conversations.selectedPrivatePeerID
         } onChange: { [weak self] in
-            Task { @MainActor in
-                guard let self else { return }
-                self.observeSelectedPrivatePeer()
-                self.refreshSelectedConversation()
-            }
+            self?.refreshSelectedConversation()
         }
+        .store(in: &observations)
     }
 
     private func refreshSelectedConversation() {

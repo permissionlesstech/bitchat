@@ -16,7 +16,7 @@ struct PlaceThreadSheet: View {
     let geohash: String
     let senderNickname: String
     let isTeleported: Bool
-    @ObservedObject var manager: LocationNotesManager
+    let manager: LocationNotesManager
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme

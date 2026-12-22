@@ -54,6 +54,7 @@ final class PeerListModel {
     /// reads it directly.
     @ObservationIgnored private var allPeers: [BitchatPeer] = []
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private var observations = Set<ObservationToken>()
     @ObservationIgnored private var refreshScheduled = false
     @ObservationIgnored private var dirtySections: RefreshSections = []
     @ObservationIgnored private var lastVisibleDisplayNameRevision: UInt64 = 0
@@ -558,18 +559,14 @@ final class PeerListModel {
     }
 
     private func observeLocationPresenceStore() {
-        withObservationTracking {
-            _ = locationPresenceStore.teleportedGeoRevision
-            _ = locationPresenceStore.geoNicknamesRevision
+        ObservationToken.observe { [weak self] in
+            guard let self else { return }
+            _ = self.locationPresenceStore.teleportedGeoRevision
+            _ = self.locationPresenceStore.geoNicknamesRevision
         } onChange: { [weak self] in
-            guard self != nil else { return }
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.handleLocationPresenceChange()
-                }
-            }
+            self?.handleLocationPresenceChange()
         }
+        .store(in: &observations)
     }
 
     private func handleLocationPresenceChange() {
@@ -584,26 +581,20 @@ final class PeerListModel {
             lastObservedGeoNicknamesRevision = nicknamesRevision
             sections.formUnion([.geohash, .recent, .inbox])
         }
-        observeLocationPresenceStore()
         if !sections.isEmpty {
             setNeedsRefresh(sections)
         }
     }
 
     private func observePeerIdentityStore() {
-        withObservationTracking {
-            _ = peerIdentityStore.encryptionStatuses
-            _ = peerIdentityStore.verifiedFingerprintsRevision
+        ObservationToken.observe { [weak self] in
+            guard let self else { return }
+            _ = self.peerIdentityStore.encryptionStatuses
+            _ = self.peerIdentityStore.verifiedFingerprintsRevision
         } onChange: { [weak self] in
-            guard self != nil else { return }
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.observePeerIdentityStore()
-                    self.setNeedsRefresh(.mesh)
-                }
-            }
+            self?.setNeedsRefresh(.mesh)
         }
+        .store(in: &observations)
     }
 
     /// Rebuilds the rows now. The geohash roster republishes only when

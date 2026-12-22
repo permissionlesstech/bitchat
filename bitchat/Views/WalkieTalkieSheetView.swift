@@ -93,7 +93,7 @@ struct WalkieTalkieSheetView: View {
     var voiceRecordingVM: VoiceRecordingViewModel
     private let pttPreferences: PTTPreferences
     #if os(iOS)
-    @ObservedObject private var systemPTT: SystemPTTChannelManager
+    private let systemPTT: SystemPTTChannelManager
     #endif
     @Environment(\.dismiss) private var dismiss
     @Environment(\.contentFlexLayout) private var flexLayout
@@ -158,7 +158,7 @@ struct WalkieTalkieSheetView: View {
         self.isEmbedded = isEmbedded
         self.pttPreferences = resolvedServices.pttPreferences
         #if os(iOS)
-        _systemPTT = ObservedObject(wrappedValue: resolvedServices.systemPTTChannelManager)
+        self.systemPTT = resolvedServices.systemPTTChannelManager
         #endif
     }
 
