@@ -62,5 +62,5 @@ nuke: clean
 
 info:
     @echo "BitChat - decentralized mesh messaging"
-    @echo "macOS 14+ and iOS 17+"
+    @echo "macOS 15+ and iOS 18+"
     @echo "Bluetooth mesh behavior requires physical Bluetooth-capable devices"
