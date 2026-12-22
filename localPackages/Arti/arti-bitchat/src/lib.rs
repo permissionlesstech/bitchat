@@ -5,26 +5,29 @@
 
 use std::ffi::{c_char, c_int, CStr};
 use std::net::SocketAddr;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use arti_client::{HasKind, TorClient};
 use once_cell::sync::OnceCell;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tor_rtcompat::PreferredRuntime;
 
 mod socks;
 
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
-const SOCKS_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 const LOCAL_RESOURCE_TIMEOUT: Duration = Duration::from_secs(5);
 const BOOTSTRAP_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+const MAX_CONCURRENT_SOCKS_TASKS: usize = 128;
+const STOPPING_SUMMARY: &str = "Stopping (awaiting runtime teardown)...";
 
 /// Synchronization barrier signaling that a spawned Arti run has fully unwound
 /// (dropping its `TorClient` and `TcpListener`) before `arti_stop()` returns.
@@ -101,8 +104,10 @@ static ARTI_STATE: OnceCell<Mutex<ArtiState>> = OnceCell::new();
 /// reaper threads, and status queries never acquire `LIFECYCLE_LOCK`.
 static LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
 static BOOTSTRAP_PROGRESS: AtomicI32 = AtomicI32::new(0);
+static BOUND_SOCKS_PORT: AtomicU16 = AtomicU16::new(0);
 static IS_RUNNING: AtomicBool = AtomicBool::new(false);
 static IS_REAPING: AtomicBool = AtomicBool::new(false);
+static DESIRED_DORMANT: AtomicBool = AtomicBool::new(false);
 static RUN_GENERATION: AtomicU64 = AtomicU64::new(0);
 static BOOTSTRAP_SUMMARY: Mutex<String> = Mutex::new(String::new());
 
@@ -134,17 +139,21 @@ impl Drop for ReaperGuard {
                 IS_REAPING.store(false, Ordering::SeqCst);
             }
         }
+        if !IS_RUNNING.load(Ordering::SeqCst) {
+            BOUND_SOCKS_PORT.store(0, Ordering::SeqCst);
+            clear_stopping_summary();
+        }
         self.0.mark_done();
     }
 }
 
 /// Drops a per-run Tokio runtime on a dedicated reaper thread so it is never
 /// leaked via `Runtime::shutdown_timeout`, while bounding the caller's wait
-/// to `wait_timeout`. While the drop is still in flight, `IS_REAPING` stays
-/// true so `arti_is_running()` reports 1 and `arti_start()` rejects restarts
-/// until every worker/blocking thread has actually exited and released locks
-/// and file descriptors.
-fn reap_runtime(runtime: Runtime, wait_timeout: Duration) -> bool {
+/// to `RUNTIME_SHUTDOWN_TIMEOUT`. While the drop is still in flight,
+/// `IS_REAPING` stays true so `arti_is_running()` reports `2` (stopping) and
+/// `arti_start()` rejects restarts until every worker/blocking thread has
+/// actually exited and released locks and file descriptors.
+fn reap_runtime(runtime: Runtime) -> bool {
     let reap_done = RunCompletion::new();
     let state = get_state();
     {
@@ -153,19 +162,27 @@ fn reap_runtime(runtime: Runtime, wait_timeout: Duration) -> bool {
         IS_REAPING.store(true, Ordering::SeqCst);
     }
 
+    let rt_slot = Arc::new(Mutex::new(Some(runtime)));
+    let rt_for_thread = rt_slot.clone();
     let reap_done_for_thread = reap_done.clone();
     match std::thread::Builder::new()
         .name("arti-reaper".to_string())
         .spawn(move || {
             let _guard = ReaperGuard(reap_done_for_thread);
-            drop(runtime);
+            let rt = rt_for_thread
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            drop(rt);
         }) {
-        Ok(_) => reap_done.wait_timeout(wait_timeout),
+        Ok(_) => reap_done.wait_timeout(RUNTIME_SHUTDOWN_TIMEOUT),
         Err(_) => {
-            // Spawning the reaper failed, so `spawn` already dropped the
-            // closure (and `runtime`) synchronously on this thread. Clear the
-            // reaping fence before returning.
-            drop(ReaperGuard(reap_done));
+            // Arm `ReaperGuard` before dropping `runtime` synchronously on this
+            // thread so `pending_reap` and `IS_REAPING` always clear even if
+            // `drop(rt)` unwinds in test builds.
+            let _guard = ReaperGuard(reap_done);
+            let rt = rt_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            drop(rt);
             true
         }
     }
@@ -175,7 +192,7 @@ fn reap_runtime(runtime: Runtime, wait_timeout: Duration) -> bool {
 ///
 /// # Arguments
 /// * `data_dir` - Path to data directory for Tor state (C string)
-/// * `socks_port` - Port for SOCKS5 proxy (e.g., 39050)
+/// * `socks_port` - Port for SOCKS5 proxy (e.g., 39050, or 0 for an ephemeral loopback port)
 ///
 /// # Returns
 /// * 0 on success
@@ -185,16 +202,79 @@ fn reap_runtime(runtime: Runtime, wait_timeout: Duration) -> bool {
 /// * -4 if bootstrap failed
 #[no_mangle]
 pub extern "C" fn arti_start(data_dir: *const c_char, socks_port: u16) -> c_int {
-    // Parse data directory before claiming IS_RUNNING so invalid calls never
-    // perturb lifecycle state.
-    if data_dir.is_null() {
-        return -2;
-    }
-    let data_path = match unsafe { CStr::from_ptr(data_dir) }.to_str() {
-        Ok(s) if !s.is_empty() => PathBuf::from(s),
-        _ => return -2,
-    };
+    catch_unwind(AssertUnwindSafe(|| {
+        let data_path = match parse_data_dir(data_dir) {
+            Some(path) => path,
+            None => return -2,
+        };
+        start_arti_impl(data_path, socks_port, None)
+    }))
+    .unwrap_or(-1)
+}
 
+/// Start Arti with an authenticated SOCKS5 proxy.
+///
+/// Requires RFC 1929 username/password authentication on every SOCKS5
+/// connection and rejects unauthenticated (`AUTH_NONE`) clients. Callers
+/// pass passwords of the form `<auth_secret>` or `<auth_secret>:<nonce>` to
+/// combine per-process authentication with per-context circuit isolation.
+///
+/// # Arguments
+/// * `data_dir` - Path to data directory for Tor state (C string)
+/// * `socks_port` - Requested port for SOCKS5 proxy (0 for an ephemeral loopback port)
+/// * `auth_secret` - Non-empty per-run SOCKS5 authentication secret (1..=255 bytes, C string)
+///
+/// # Returns
+/// * 0 on success
+/// * -1 if already running
+/// * -2 if data_dir or auth_secret is invalid
+/// * -3 if runtime initialization failed
+#[no_mangle]
+pub extern "C" fn arti_start_authenticated(
+    data_dir: *const c_char,
+    socks_port: u16,
+    auth_secret: *const c_char,
+) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| {
+        let data_path = match parse_data_dir(data_dir) {
+            Some(path) => path,
+            None => return -2,
+        };
+        let secret = match parse_auth_secret(auth_secret) {
+            Some(secret) => secret,
+            None => return -2,
+        };
+        start_arti_impl(data_path, socks_port, Some(Arc::new(secret)))
+    }))
+    .unwrap_or(-1)
+}
+
+fn parse_data_dir(data_dir: *const c_char) -> Option<PathBuf> {
+    if data_dir.is_null() {
+        return None;
+    }
+    match unsafe { CStr::from_ptr(data_dir) }.to_str() {
+        Ok(s) if !s.is_empty() => Some(PathBuf::from(s)),
+        _ => None,
+    }
+}
+
+fn parse_auth_secret(auth_secret: *const c_char) -> Option<socks::AuthSecret> {
+    if auth_secret.is_null() {
+        return None;
+    }
+    let bytes = unsafe { CStr::from_ptr(auth_secret) }.to_bytes();
+    if bytes.is_empty() || bytes.len() > 255 {
+        return None;
+    }
+    Some(socks::AuthSecret::new(bytes.to_vec()))
+}
+
+fn start_arti_impl(
+    data_path: PathBuf,
+    socks_port: u16,
+    expected_auth_secret: Option<Arc<socks::AuthSecret>>,
+) -> c_int {
     // Serialize start/stop transitions so concurrent callers cannot race
     // startup setup, active teardown, or stale-runtime reaping.
     let _lifecycle = LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -231,10 +311,11 @@ pub extern "C" fn arti_start(data_dir: *const c_char, socks_port: u16) -> c_int 
         guard.runtime.take()
     };
     if let Some(old_rt) = stale_runtime {
-        if !reap_runtime(old_rt, RUNTIME_SHUTDOWN_TIMEOUT) {
+        if !reap_runtime(old_rt) {
             // Leave IS_REAPING true so callers observe the runtime as still
-            // stopping until the reaper thread finishes dropping `old_rt`.
+            // stopping (2) until the reaper thread finishes dropping `old_rt`.
             IS_RUNNING.store(false, Ordering::SeqCst);
+            set_stopping_summary_if_reaping();
             return -1;
         }
     }
@@ -267,21 +348,26 @@ pub extern "C" fn arti_start(data_dir: *const c_char, socks_port: u16) -> c_int 
     guard.completion = Some(completion.clone());
     guard.client = None;
 
-    let socks_addr: SocketAddr = format!("127.0.0.1:{}", socks_port)
-        .parse()
-        .expect("valid addr");
-
     BOOTSTRAP_PROGRESS.store(0, Ordering::SeqCst);
+    BOUND_SOCKS_PORT.store(0, Ordering::SeqCst);
+    DESIRED_DORMANT.store(false, Ordering::SeqCst);
     update_summary("Starting...");
 
     // Spawn the main Arti task on this run's dedicated runtime.
-    let data_path_clone = data_path;
     runtime.spawn(async move {
         // Declared first so Drop fires last, after `run_arti` unwinds, active
-        // SOCKS tasks drain, and `TorClient` / `TcpListener` are dropped.
+        // SOCKS tasks abort/drain, and `TorClient` / `TcpListener` are dropped.
         let _completion_guard = RunCompletionGuard(completion);
 
-        match run_arti(data_path_clone, socks_addr, shutdown_rx, generation).await {
+        match run_arti(
+            data_path,
+            socks_port,
+            expected_auth_secret,
+            shutdown_rx,
+            generation,
+        )
+        .await
+        {
             Ok(_) => {
                 tracing::info!("Arti shutdown cleanly");
             }
@@ -301,11 +387,15 @@ pub extern "C" fn arti_start(data_dir: *const c_char, socks_port: u16) -> c_int 
                         guard.shutdown_tx = None;
                         guard.completion = None;
                         BOOTSTRAP_PROGRESS.store(0, Ordering::SeqCst);
+                        BOUND_SOCKS_PORT.store(0, Ordering::SeqCst);
+                        DESIRED_DORMANT.store(false, Ordering::SeqCst);
                         IS_RUNNING.store(false, Ordering::SeqCst);
                     }
                 }
             } else {
                 BOOTSTRAP_PROGRESS.store(0, Ordering::SeqCst);
+                BOUND_SOCKS_PORT.store(0, Ordering::SeqCst);
+                DESIRED_DORMANT.store(false, Ordering::SeqCst);
                 IS_RUNNING.store(false, Ordering::SeqCst);
             }
         }
@@ -318,27 +408,30 @@ pub extern "C" fn arti_start(data_dir: *const c_char, socks_port: u16) -> c_int 
 /// Stop Arti gracefully.
 ///
 /// Signals the active Arti task to shut down, waits (bounded by
-/// `STOP_WAIT_TIMEOUT`) for it to cancel/drain active SOCKS tasks and unwind,
-/// and shuts down the per-run Tokio runtime so all `arti-client` background
-/// tasks release `state/state/state.lock`, `cache/dir.lock`, and open FDs
-/// before `IS_RUNNING` clears.
+/// `STOP_WAIT_TIMEOUT`) for it to abort active SOCKS tasks and unwind, and
+/// shuts down the per-run Tokio runtime (bounded by `RUNTIME_SHUTDOWN_TIMEOUT`)
+/// so `arti-client` background tasks release `state/state/state.lock`,
+/// `cache/dir.lock`, and open FDs.
 ///
 /// # Returns
-/// * 0 on success
-/// * -1 if not running
+/// * 0 when fully stopped and all runtime threads/locks/FDs have exited
+/// * 1 when shutdown was initiated (or is already in progress) and background
+///     runtime reaping is still unwinding (`arti_is_running() == 2`)
+/// * -1 if not running and no runtime reap is in flight
 #[no_mangle]
 pub extern "C" fn arti_stop() -> c_int {
+    catch_unwind(AssertUnwindSafe(arti_stop_impl)).unwrap_or(-1)
+}
+
+fn arti_stop_impl() -> c_int {
     let _lifecycle = LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let state = match ARTI_STATE.get() {
         Some(s) => s,
         None => return -1,
     };
 
-    let (was_running, shutdown_tx, completion, runtime, pending_reap) = {
-        let mut guard = match state.lock() {
-            Ok(g) => g,
-            Err(_) => return -1,
-        };
+    let (active_stop, stale_runtime, pending_reap) = {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
 
         if let Some(tx) = guard.shutdown_tx.take() {
             let completion = guard.completion.take();
@@ -347,48 +440,65 @@ pub extern "C" fn arti_stop() -> c_int {
             // Advance generation before signaling shutdown so the exiting task
             // cannot race with a subsequent restart.
             RUN_GENERATION.fetch_add(1, Ordering::SeqCst);
+            DESIRED_DORMANT.store(false, Ordering::SeqCst);
 
             // Drop our Arc<TorClient> handle before waiting for the task to unwind.
             guard.client = None;
 
-            (true, Some(tx), completion, runtime, None)
+            (Some((tx, completion, runtime)), None, None)
         } else {
             // Task already exited early (or was already stopped). Reap any
             // leftover per-run Tokio runtime or wait on an active reaper while
             // holding LIFECYCLE_LOCK so callers such as panic wipe never
-            // observe lingering state/cache locks or open FDs.
+            // observe `-1` while state/cache locks or open FDs remain live.
             let stale_runtime = guard.runtime.take();
             let pending_reap = guard.pending_reap.clone();
-            (false, None, None, stale_runtime, pending_reap)
+            (None, stale_runtime, pending_reap)
         }
     };
 
-    if !was_running {
+    let Some((shutdown_tx, completion, runtime)) = active_stop else {
+        let mut reaped = true;
         if let Some(pending) = pending_reap {
-            let _ = pending.wait_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+            if !pending.wait_timeout(RUNTIME_SHUTDOWN_TIMEOUT) {
+                reaped = false;
+            }
         }
-        if let Some(old_rt) = runtime {
-            let _ = reap_runtime(old_rt, RUNTIME_SHUTDOWN_TIMEOUT);
+        if let Some(old_rt) = stale_runtime {
+            if !reap_runtime(old_rt) {
+                reaped = false;
+            }
+        }
+        BOUND_SOCKS_PORT.store(0, Ordering::SeqCst);
+        DESIRED_DORMANT.store(false, Ordering::SeqCst);
+        if !reaped && IS_REAPING.load(Ordering::SeqCst) {
+            set_stopping_summary_if_reaping();
+            return 1;
         }
         return -1;
-    }
+    };
 
-    if let Some(tx) = shutdown_tx {
-        let _ = tx.send(());
-    }
+    let _ = shutdown_tx.send(());
 
     if let Some(completion) = completion {
         let _ = completion.wait_timeout(STOP_WAIT_TIMEOUT);
     }
 
     BOOTSTRAP_PROGRESS.store(0, Ordering::SeqCst);
+    BOUND_SOCKS_PORT.store(0, Ordering::SeqCst);
+    DESIRED_DORMANT.store(false, Ordering::SeqCst);
     update_summary("");
 
-    if let Some(runtime) = runtime {
-        let _ = reap_runtime(runtime, RUNTIME_SHUTDOWN_TIMEOUT);
-    }
+    let reaped = match runtime {
+        Some(rt) => reap_runtime(rt),
+        None => true,
+    };
 
     IS_RUNNING.store(false, Ordering::SeqCst);
+    if !reaped && IS_REAPING.load(Ordering::SeqCst) {
+        set_stopping_summary_if_reaping();
+        return 1;
+    }
 
     0
 }
@@ -396,21 +506,48 @@ pub extern "C" fn arti_stop() -> c_int {
 /// Check if Arti is currently running or still reaping a prior runtime.
 ///
 /// # Returns
-/// * 1 if running or stopping
+/// * 1 if actively running
+/// * 2 if stopping (background runtime reaper still unwinding)
 /// * 0 if stopped
 #[no_mangle]
 pub extern "C" fn arti_is_running() -> c_int {
-    if IS_RUNNING.load(Ordering::SeqCst) || IS_REAPING.load(Ordering::SeqCst) {
-        1
-    } else {
-        0
-    }
+    catch_unwind(|| {
+        if IS_RUNNING.load(Ordering::SeqCst) {
+            1
+        } else if IS_REAPING.load(Ordering::SeqCst) {
+            2
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
 }
 
 /// Get the current bootstrap progress (0-100).
 #[no_mangle]
 pub extern "C" fn arti_bootstrap_progress() -> c_int {
-    BOOTSTRAP_PROGRESS.load(Ordering::SeqCst)
+    catch_unwind(|| BOOTSTRAP_PROGRESS.load(Ordering::SeqCst)).unwrap_or(0)
+}
+
+/// Get the currently bound loopback SOCKS5 port.
+///
+/// # Returns
+/// * Bound port in `1..=65535` once the SOCKS5 listener is bound
+/// * 0 if not yet bound or stopped
+#[no_mangle]
+pub extern "C" fn arti_bound_port() -> c_int {
+    catch_unwind(|| BOUND_SOCKS_PORT.load(Ordering::SeqCst) as c_int).unwrap_or(0)
+}
+
+fn truncate_utf8_len(s: &str, max_bytes: usize) -> usize {
+    if s.len() <= max_bytes {
+        return s.len();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
 }
 
 /// Get the current bootstrap summary string.
@@ -424,45 +561,59 @@ pub extern "C" fn arti_bootstrap_progress() -> c_int {
 /// * -1 if buffer is null or too small
 #[no_mangle]
 pub extern "C" fn arti_bootstrap_summary(buf: *mut c_char, len: c_int) -> c_int {
-    if buf.is_null() || len <= 0 {
-        return -1;
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if buf.is_null() || len <= 0 {
+            return -1;
+        }
 
-    let summary = match BOOTSTRAP_SUMMARY.lock() {
-        Ok(s) => s.clone(),
-        Err(_) => return -1,
-    };
+        let summary = match BOOTSTRAP_SUMMARY.lock() {
+            Ok(s) => s.clone(),
+            Err(_) => return -1,
+        };
 
-    let bytes = summary.as_bytes();
-    let copy_len = std::cmp::min(bytes.len(), (len - 1) as usize);
+        let copy_len = truncate_utf8_len(&summary, (len - 1) as usize);
+        let bytes = summary.as_bytes();
 
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, copy_len);
-        *buf.add(copy_len) = 0; // null terminator
-    }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, copy_len);
+            *buf.add(copy_len) = 0; // null terminator
+        }
 
-    copy_len as c_int
+        copy_len as c_int
+    }))
+    .unwrap_or(-1)
 }
 
 /// Signal Arti to go dormant (reduce resource usage).
+///
+/// Records dormancy intent even if called before `TorClient` finishes
+/// initialization/bootstrap so dormancy is applied as soon as the client is
+/// ready.
 ///
 /// # Returns
 /// * 0 on success
 /// * -1 if not running
 #[no_mangle]
 pub extern "C" fn arti_go_dormant() -> c_int {
-    if !IS_RUNNING.load(Ordering::SeqCst) {
-        return -1;
-    }
-    if let Some(state) = ARTI_STATE.get() {
-        if let Ok(guard) = state.lock() {
-            if let Some(client) = &guard.client {
-                client.set_dormant(arti_client::DormantMode::Soft);
+    catch_unwind(AssertUnwindSafe(|| {
+        if !IS_RUNNING.load(Ordering::SeqCst) {
+            return -1;
+        }
+        if let Some(state) = ARTI_STATE.get() {
+            if let Ok(guard) = state.lock() {
+                if !IS_RUNNING.load(Ordering::SeqCst) {
+                    return -1;
+                }
+                DESIRED_DORMANT.store(true, Ordering::SeqCst);
+                if let Some(client) = &guard.client {
+                    client.set_dormant(arti_client::DormantMode::Soft);
+                }
             }
         }
-    }
-    update_summary("Dormant");
-    0
+        update_summary("Dormant");
+        0
+    }))
+    .unwrap_or(-1)
 }
 
 /// Signal Arti to wake from dormant mode.
@@ -472,24 +623,56 @@ pub extern "C" fn arti_go_dormant() -> c_int {
 /// * -1 if not running
 #[no_mangle]
 pub extern "C" fn arti_wake() -> c_int {
-    if !IS_RUNNING.load(Ordering::SeqCst) {
-        return -1;
-    }
-    if let Some(state) = ARTI_STATE.get() {
-        if let Ok(guard) = state.lock() {
-            if let Some(client) = &guard.client {
-                client.set_dormant(arti_client::DormantMode::Normal);
+    catch_unwind(AssertUnwindSafe(|| {
+        if !IS_RUNNING.load(Ordering::SeqCst) {
+            return -1;
+        }
+        if let Some(state) = ARTI_STATE.get() {
+            if let Ok(guard) = state.lock() {
+                if !IS_RUNNING.load(Ordering::SeqCst) {
+                    return -1;
+                }
+                DESIRED_DORMANT.store(false, Ordering::SeqCst);
+                if let Some(client) = &guard.client {
+                    client.set_dormant(arti_client::DormantMode::Normal);
+                }
             }
         }
-    }
-    update_summary("Active");
-    0
+        update_summary("Active");
+        0
+    }))
+    .unwrap_or(-1)
 }
 
 fn update_summary(s: &str) {
     if let Ok(mut guard) = BOOTSTRAP_SUMMARY.lock() {
         guard.clear();
         guard.push_str(s);
+    }
+}
+
+fn update_summary_unless_dormant(s: &str) {
+    if let Ok(mut guard) = BOOTSTRAP_SUMMARY.lock() {
+        if !DESIRED_DORMANT.load(Ordering::SeqCst) {
+            guard.clear();
+            guard.push_str(s);
+        }
+    }
+}
+
+fn set_stopping_summary_if_reaping() {
+    let state = get_state();
+    let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.pending_reap.is_some() && !IS_RUNNING.load(Ordering::SeqCst) {
+        update_summary(STOPPING_SUMMARY);
+    }
+}
+
+fn clear_stopping_summary() {
+    if let Ok(mut guard) = BOOTSTRAP_SUMMARY.lock() {
+        if guard.as_str() == STOPPING_SUMMARY {
+            guard.clear();
+        }
     }
 }
 
@@ -513,10 +696,31 @@ fn format_arti_error(err: &arti_client::Error) -> String {
     format!("Error [{:?}]: {}", err.kind(), err)
 }
 
+/// Bind the loopback SOCKS5 listener. When `requested_port == 0`, or when
+/// binding `127.0.0.1:<requested_port>` fails with `AddrInUse` (e.g. a local
+/// port squatter), bind an OS-assigned ephemeral loopback port (`127.0.0.1:0`).
+async fn bind_socks_listener(requested_port: u16) -> std::io::Result<(TcpListener, SocketAddr)> {
+    let requested_addr = SocketAddr::from(([127, 0, 0, 1], requested_port));
+    let listener = match TcpListener::bind(requested_addr).await {
+        Ok(listener) => listener,
+        Err(err) if requested_port != 0 && err.kind() == std::io::ErrorKind::AddrInUse => {
+            tracing::warn!(
+                "SOCKS5 port {} already in use; falling back to ephemeral loopback port",
+                requested_port
+            );
+            TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?
+        }
+        Err(err) => return Err(err),
+    };
+    let bound_addr = listener.local_addr()?;
+    Ok((listener, bound_addr))
+}
+
 /// Main async entry point for Arti
 async fn run_arti(
     data_dir: PathBuf,
-    socks_addr: SocketAddr,
+    requested_socks_port: u16,
+    expected_auth_secret: Option<Arc<socks::AuthSecret>>,
     mut shutdown_rx: oneshot::Receiver<()>,
     generation: u64,
 ) -> Result<(), String> {
@@ -526,7 +730,7 @@ async fn run_arti(
     if RUN_GENERATION.load(Ordering::SeqCst) != generation {
         return Ok(());
     }
-    update_summary("Configuring...");
+    update_summary_unless_dormant("Configuring...");
 
     // Build Arti configuration with custom directories and onion-service routing enabled
     let config = build_tor_config(&data_dir).map_err(|e| format!("Error [Config]: {}", e))?;
@@ -534,7 +738,7 @@ async fn run_arti(
     if RUN_GENERATION.load(Ordering::SeqCst) != generation {
         return Ok(());
     }
-    update_summary("Initializing...");
+    update_summary_unless_dormant("Initializing...");
 
     // Create the unbootstrapped client with a bounded local-resource timeout so
     // stale state lockfiles cannot hang startup indefinitely, while still
@@ -551,20 +755,25 @@ async fn run_arti(
     };
     let client = Arc::new(client);
 
-    // Store client reference for status queries only if this run is still active
+    // Store client reference for status queries only if this run is still active.
+    // If `arti_go_dormant()` was invoked while client init was in flight, apply
+    // soft dormancy immediately under the same state lock so there is no TOCTOU gap.
     if let Some(state) = ARTI_STATE.get() {
         if let Ok(mut guard) = state.lock() {
             if RUN_GENERATION.load(Ordering::SeqCst) != generation {
                 return Ok(());
             }
             guard.client = Some(client.clone());
+            if DESIRED_DORMANT.load(Ordering::SeqCst) {
+                client.set_dormant(arti_client::DormantMode::Soft);
+            }
         }
     }
 
     if RUN_GENERATION.load(Ordering::SeqCst) != generation {
         return Ok(());
     }
-    update_summary("Bootstrapping...");
+    update_summary_unless_dormant("Bootstrapping...");
 
     // Bootstrap while streaming real incremental progress/status and honoring
     // arti_stop() immediately. Scope `bootstrap_fut` so its borrow of `client`
@@ -587,7 +796,7 @@ async fn run_arti(
                     }
                     let status = client.bootstrap_status();
                     BOOTSTRAP_PROGRESS.store(bootstrap_percent(status.as_frac()), Ordering::SeqCst);
-                    update_summary(&format_bootstrap_status(&status));
+                    update_summary_unless_dormant(&format_bootstrap_status(&status));
                 }
                 _ = &mut shutdown_rx => {
                     tracing::info!("Shutdown signal received during bootstrap");
@@ -597,9 +806,23 @@ async fn run_arti(
         }
     }
 
+    // Re-apply pending dormancy if requested before or during bootstrap.
+    if let Some(state) = ARTI_STATE.get() {
+        if let Ok(_guard) = state.lock() {
+            if RUN_GENERATION.load(Ordering::SeqCst) != generation {
+                return Ok(());
+            }
+            if DESIRED_DORMANT.load(Ordering::SeqCst) {
+                client.set_dormant(arti_client::DormantMode::Soft);
+            }
+        }
+    }
+
     // Bind SOCKS listener while still observing shutdown
-    let listener = tokio::select! {
-        res = TcpListener::bind(socks_addr) => res.map_err(|e| format!("Error [SocksBind]: {}", e))?,
+    let (listener, bound_addr) = tokio::select! {
+        res = bind_socks_listener(requested_socks_port) => {
+            res.map_err(|e| format!("Error [SocksBind]: {}", e))?
+        }
         _ = &mut shutdown_rx => {
             tracing::info!("Shutdown signal received before SOCKS bind");
             return Ok(());
@@ -610,105 +833,89 @@ async fn run_arti(
         return Ok(());
     }
 
-    // Mark bootstrap complete after SOCKS listener is bound
+    // Publish the bound port BEFORE marking progress 100% so any observer that
+    // sees readiness also observes the live non-zero `arti_bound_port()`.
+    BOUND_SOCKS_PORT.store(bound_addr.port(), Ordering::SeqCst);
     BOOTSTRAP_PROGRESS.store(100, Ordering::SeqCst);
-    update_summary("Ready");
+    update_summary_unless_dormant("Ready");
     let isolation = Arc::new(socks::IsolationRegistry::new());
-    tracing::info!("SOCKS5 proxy listening on {}", socks_addr);
+    tracing::info!("SOCKS5 proxy listening on {}", bound_addr);
 
-    // Accept connections until shutdown, then cancel and drain active SOCKS
+    // Accept connections until shutdown, then abort and drain active SOCKS
     // tasks before `RunCompletionGuard` releases `arti_stop()`.
-    serve_socks_loop(listener, shutdown_rx, move |stream, peer_addr, task_shutdown| {
-        let client = client.clone();
-        let isolation = isolation.clone();
-        async move {
-            if let Err(e) =
-                socks::handle_socks_connection(stream, peer_addr, client, isolation, task_shutdown)
-                    .await
-            {
-                tracing::debug!("SOCKS connection error from {}: {}", peer_addr, e);
-            }
-        }
-    })
+    serve_socks_connections(
+        listener,
+        client,
+        isolation,
+        expected_auth_secret,
+        shutdown_rx,
+    )
     .await;
 
     if RUN_GENERATION.load(Ordering::SeqCst) == generation {
+        BOUND_SOCKS_PORT.store(0, Ordering::SeqCst);
         update_summary("Shutting down...");
     }
     Ok(())
 }
 
-async fn serve_socks_loop<F, Fut>(
+async fn serve_socks_connections(
     listener: TcpListener,
+    client: Arc<TorClient<PreferredRuntime>>,
+    isolation: Arc<socks::IsolationRegistry>,
+    expected_auth_secret: Option<Arc<socks::AuthSecret>>,
     mut shutdown_rx: oneshot::Receiver<()>,
-    mut spawn_handler: F,
-) where
-    F: FnMut(TcpStream, SocketAddr, watch::Receiver<bool>) -> Fut,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
-{
-    let (socks_shutdown_tx, socks_shutdown_rx) = watch::channel(false);
+) {
     let mut socks_tasks = JoinSet::new();
 
     loop {
         tokio::select! {
-            accept_result = listener.accept() => {
+            accept_result = listener.accept(), if socks_tasks.len() < MAX_CONCURRENT_SOCKS_TASKS => {
                 match accept_result {
                     Ok((stream, peer_addr)) => {
-                        let task_shutdown = socks_shutdown_rx.clone();
-                        socks_tasks.spawn(spawn_handler(stream, peer_addr, task_shutdown));
+                        let task_client = client.clone();
+                        let task_isolation = isolation.clone();
+                        let task_auth = expected_auth_secret.clone();
+                        socks_tasks.spawn(async move {
+                            if let Err(e) = socks::handle_socks_connection(
+                                stream,
+                                peer_addr,
+                                task_client,
+                                task_isolation,
+                                task_auth,
+                            )
+                            .await
+                            {
+                                tracing::debug!("SOCKS connection error from {}: {}", peer_addr, e);
+                            }
+                        });
                     }
-                    Err(e) => {
-                        tracing::warn!("Accept error: {}", e);
+                    Err(_) => {
+                        // Back off briefly on transient accept errors (such as
+                        // EMFILE/ENFILE) so the loop cannot spin CPU while still
+                        // honoring shutdown immediately.
+                        tokio::select! {
+                            _ = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
+                            _ = &mut shutdown_rx => break,
+                        }
                     }
                 }
             }
-            Some(join_res) = socks_tasks.join_next(), if !socks_tasks.is_empty() => {
-                if let Err(e) = join_res {
-                    if e.is_panic() {
-                        tracing::error!("SOCKS task panicked: {}", e);
-                    }
-                }
-            }
+            Some(_) = socks_tasks.join_next(), if !socks_tasks.is_empty() => {}
             _ = &mut shutdown_rx => {
-                tracing::info!("Shutdown signal received");
                 break;
             }
         }
     }
 
-    // Stop accepting immediately and drop the spawner closure (releasing
-    // `run_arti`'s `Arc<TorClient>`) before cancelling & draining SOCKS tasks.
+    // Stop accepting immediately, drop our own `Arc<TorClient>`, and abort all
+    // active SOCKS tasks at their current `.await` point.
     drop(listener);
-    drop(spawn_handler);
-    let _ = socks_shutdown_tx.send(true);
-    drain_socks_tasks(&mut socks_tasks, SOCKS_DRAIN_TIMEOUT).await;
-}
-
-async fn drain_socks_tasks(socks_tasks: &mut JoinSet<()>, timeout: Duration) {
-    if socks_tasks.is_empty() {
-        return;
-    }
-    let deadline = tokio::time::sleep(timeout);
-    tokio::pin!(deadline);
-
-    while !socks_tasks.is_empty() {
-        tokio::select! {
-            res = socks_tasks.join_next() => {
-                if res.is_none() {
-                    break;
-                }
-            }
-            _ = &mut deadline => {
-                tracing::warn!(
-                    "Timed out waiting for {} SOCKS task(s) to drain; aborting",
-                    socks_tasks.len()
-                );
-                socks_tasks.abort_all();
-                while socks_tasks.join_next().await.is_some() {}
-                break;
-            }
-        }
-    }
+    drop(client);
+    drop(isolation);
+    drop(expected_auth_secret);
+    socks_tasks.abort_all();
+    while socks_tasks.join_next().await.is_some() {}
 }
 
 fn build_tor_config(
@@ -729,6 +936,43 @@ mod tests {
     use super::*;
     use arti_client::IntoTorAddr;
     use std::ffi::CString;
+    #[cfg(unix)]
+    use tokio::net::TcpStream;
+
+    fn make_temp_arti_dir(label: &str) -> (PathBuf, CString, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "arti-bitchat-{}-{}-{}",
+            label,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let c_path = CString::new(dir.to_str().unwrap()).unwrap();
+        let state_lock = dir.join("state").join("state").join("state.lock");
+        let cache_lock = dir.join("cache").join("dir.lock");
+        (dir, c_path, state_lock, cache_lock)
+    }
+
+    #[cfg(unix)]
+    fn wait_for_client_initialized() -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let initialized = ARTI_STATE
+                .get()
+                .and_then(|s| s.lock().ok())
+                .map(|g| g.client.is_some())
+                .unwrap_or(false);
+            if initialized {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
 
     #[test]
     fn tor_config_enables_onion_addresses() {
@@ -829,20 +1073,10 @@ mod tests {
         assert_eq!(bootstrap_percent(1.5), 99);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn serve_socks_loop_cancels_active_connection_and_releases_tor_client_lock_before_completion() {
-        let dir = std::env::temp_dir().join(format!(
-            "arti-bitchat-socks-drain-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let state_lock = dir.join("state").join("state").join("state.lock");
-        let cache_lock = dir.join("cache").join("dir.lock");
+    fn serve_socks_connections_aborts_active_connection_and_releases_locks_on_runtime_drop() {
+        let (dir, _c_path, state_lock, cache_lock) = make_temp_arti_dir("socks-abort");
 
         let runtime = Runtime::new().unwrap();
         let (weak_client, tcp_client) = runtime.block_on(async {
@@ -862,38 +1096,26 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             let (shutdown_tx, shutdown_rx) = oneshot::channel();
             let completion = RunCompletion::new();
-            let task_entered = Arc::new(tokio::sync::Notify::new());
 
             let completion_task = completion.clone();
-            let task_entered_clone = task_entered.clone();
             tokio::spawn(async move {
                 let _guard = RunCompletionGuard(completion_task);
-                serve_socks_loop(listener, shutdown_rx, move |stream, peer_addr, task_shutdown| {
-                    let client = client.clone();
-                    let isolation = isolation.clone();
-                    let entered = task_entered_clone.clone();
-                    async move {
-                        entered.notify_one();
-                        let _ = socks::handle_socks_connection(
-                            stream,
-                            peer_addr,
-                            client,
-                            isolation,
-                            task_shutdown,
-                        )
-                        .await;
-                    }
-                })
-                .await;
+                serve_socks_connections(listener, client, isolation, None, shutdown_rx).await;
             });
 
-            // Open a SOCKS5 TCP connection that stalls mid-handshake, keeping
-            // `handle_socks_connection` parked with an `Arc<TorClient>` clone.
+            // Open a SOCKS5 TCP connection that sends a complete greeting and
+            // waits for the server's 2-byte method selection reply, proving
+            // `handle_socks_connection` has been spawned with an `Arc<TorClient>`
+            // clone and is parked mid-request handshake.
             let mut tcp_client = TcpStream::connect(addr).await.unwrap();
-            tokio::io::AsyncWriteExt::write_all(&mut tcp_client, &[0x05])
+            tokio::io::AsyncWriteExt::write_all(&mut tcp_client, &[0x05, 0x01, 0x00])
                 .await
                 .unwrap();
-            task_entered.notified().await;
+            let mut method_reply = [0u8; 2];
+            tokio::io::AsyncReadExt::read_exact(&mut tcp_client, &mut method_reply)
+                .await
+                .unwrap();
+            assert_eq!(method_reply, [0x05, 0x00]);
 
             assert!(weak_client.upgrade().is_some());
             assert!(
@@ -906,7 +1128,7 @@ mod tests {
             );
 
             // Shut down the SOCKS loop: `RunCompletion` must not resolve until the
-            // active SOCKS task is cancelled, drained, and drops its `Arc<TorClient>`.
+            // active SOCKS task is aborted and drops its `Arc<TorClient>`.
             shutdown_tx.send(()).unwrap();
             let completed = tokio::task::spawn_blocking(move || {
                 completion.wait_timeout(Duration::from_secs(2))
@@ -921,22 +1143,21 @@ mod tests {
             (weak_client, tcp_client)
         });
 
-        // Shutting down the per-run runtime tears down Arti's background tasks
-        // and immediately releases both exclusive lock files.
-        runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+        // Dropping the per-run runtime tears down Arti's background tasks and
+        // immediately releases both exclusive lock files.
+        drop(runtime);
         assert!(weak_client.upgrade().is_none());
         assert!(
             try_exclusive_flock(&state_lock),
-            "FsStateMgr state.lock must be released after runtime shutdown"
+            "FsStateMgr state.lock must be released after runtime drop"
         );
         assert!(
             try_exclusive_flock(&cache_lock),
-            "DirMgr dir.lock must be released after runtime shutdown"
+            "DirMgr dir.lock must be released after runtime drop"
         );
 
         // Immediate restart on a fresh per-run runtime must succeed AND acquire
-        // read-write ownership of both locks (rather than falling back to
-        // read-only DirMgr/FsStateMgr mode).
+        // read-write ownership of both locks.
         let restart_rt = Runtime::new().unwrap();
         restart_rt.block_on(async {
             let restart_config = build_tor_config(&dir).unwrap();
@@ -960,7 +1181,7 @@ mod tests {
             );
             drop(restarted);
         });
-        restart_rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+        drop(restart_rt);
 
         drop(tcp_client);
         let _ = std::fs::remove_dir_all(&dir);
@@ -970,34 +1191,7 @@ mod tests {
     #[test]
     fn arti_stop_releases_state_and_cache_locks_for_immediate_restart() {
         let _guard = FFI_TEST_LOCK.lock().unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "arti-bitchat-ffi-lock-release-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let c_path = CString::new(dir.to_str().unwrap()).unwrap();
-        let state_lock = dir.join("state").join("state").join("state.lock");
-        let cache_lock = dir.join("cache").join("dir.lock");
-
-        let wait_for_client_initialized = || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while std::time::Instant::now() < deadline {
-                let initialized = ARTI_STATE
-                    .get()
-                    .and_then(|s| s.lock().ok())
-                    .map(|g| g.client.is_some())
-                    .unwrap_or(false);
-                if initialized {
-                    return true;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            false
-        };
+        let (dir, c_path, state_lock, cache_lock) = make_temp_arti_dir("ffi-lock-release");
 
         assert_eq!(arti_start(c_path.as_ptr(), 0), 0);
         assert!(
@@ -1045,32 +1239,13 @@ mod tests {
     #[test]
     fn concurrent_arti_stop_blocks_until_active_stop_releases_locks() {
         let _guard = FFI_TEST_LOCK.lock().unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "arti-bitchat-concurrent-stop-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let c_path = CString::new(dir.to_str().unwrap()).unwrap();
-        let state_lock = dir.join("state").join("state").join("state.lock");
-        let cache_lock = dir.join("cache").join("dir.lock");
+        let (dir, c_path, state_lock, cache_lock) = make_temp_arti_dir("concurrent-stop");
 
         assert_eq!(arti_start(c_path.as_ptr(), 0), 0);
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while std::time::Instant::now() < deadline {
-            let initialized = ARTI_STATE
-                .get()
-                .and_then(|s| s.lock().ok())
-                .map(|g| g.client.is_some())
-                .unwrap_or(false);
-            if initialized {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        assert!(
+            wait_for_client_initialized(),
+            "arti_start must initialize TorClient before concurrent stop"
+        );
         assert!(
             !try_exclusive_flock(&state_lock) && !try_exclusive_flock(&cache_lock),
             "arti_start must hold both exclusive locks before concurrent stop"
@@ -1139,41 +1314,10 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn drain_socks_tasks_aborts_unresponsive_tasks_within_deadline() {
-        let mut set = JoinSet::new();
-        let resource = Arc::new(());
-        let weak_resource = Arc::downgrade(&resource);
-        let started = Arc::new(tokio::sync::Notify::new());
-        let started_task = started.clone();
-
-        set.spawn(async move {
-            let _held = resource;
-            started_task.notify_one();
-            std::future::pending::<()>().await;
-        });
-
-        started.notified().await;
-        assert!(weak_resource.upgrade().is_some());
-
-        drain_socks_tasks(&mut set, Duration::from_millis(50)).await;
-        assert!(set.is_empty());
-        assert!(weak_resource.upgrade().is_none());
-    }
-
     #[test]
-    fn arti_stop_keeps_timed_out_runtime_fenced_until_reaper_finishes() {
+    fn arti_stop_reports_stopping_code_and_summary_until_reaper_finishes() {
         let _guard = FFI_TEST_LOCK.lock().unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "arti-bitchat-reaper-fence-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let c_path = CString::new(dir.to_str().unwrap()).unwrap();
+        let (dir, c_path, _state_lock, _cache_lock) = make_temp_arti_dir("reaper-fence");
 
         assert_eq!(arti_start(c_path.as_ptr(), 0), 0);
 
@@ -1214,11 +1358,24 @@ mod tests {
             }
         }
 
-        // `arti_stop()` returns after the bounded wait, but must keep the
-        // runtime fenced (`arti_is_running() == 1` and `arti_start() == -1`)
-        // until the blocking task exits and the reaper finishes dropping it.
-        assert_eq!(arti_stop(), 0);
-        assert_eq!(arti_is_running(), 1);
+        // `arti_stop()` returns `1` (still stopping, not `0`) after the bounded
+        // wait, `arti_is_running()` reports `2` (stopping, distinct from `1`
+        // running), `arti_bootstrap_summary` exposes `STOPPING_SUMMARY`, a
+        // repeat `arti_stop()` also reports `1` (not `-1`), and `arti_start()`
+        // rejects restarts with `-1` until the reaper finishes.
+        assert_eq!(arti_stop(), 1);
+        assert_eq!(arti_is_running(), 2);
+        let mut summary_buf = vec![0u8; 128];
+        let written = arti_bootstrap_summary(
+            summary_buf.as_mut_ptr() as *mut c_char,
+            summary_buf.len() as c_int,
+        );
+        assert!(written > 0);
+        assert_eq!(
+            std::str::from_utf8(&summary_buf[..written as usize]).unwrap(),
+            STOPPING_SUMMARY
+        );
+        assert_eq!(arti_stop(), 1);
         assert_eq!(arti_start(c_path.as_ptr(), 0), -1);
         assert!(weak_resource.upgrade().is_some());
 
@@ -1234,6 +1391,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(arti_is_running(), 0);
+        let cleared = arti_bootstrap_summary(
+            summary_buf.as_mut_ptr() as *mut c_char,
+            summary_buf.len() as c_int,
+        );
+        assert_eq!(cleared, 0);
         assert!(
             weak_resource.upgrade().is_none(),
             "reaper must drop all runtime blocking tasks before clearing fence"
@@ -1243,7 +1405,249 @@ mod tests {
         assert_eq!(arti_start(c_path.as_ptr(), 0), 0);
         assert_eq!(arti_stop(), 0);
         assert_eq!(arti_is_running(), 0);
+        assert_eq!(arti_bound_port(), 0);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arti_bootstrap_summary_truncates_on_utf8_char_boundaries() {
+        let _guard = FFI_TEST_LOCK.lock().unwrap();
+        // 'a' (1B) + 'é' (2B, bytes 1..3) + '…' (3B, bytes 3..6) + '😀' (4B, bytes 6..10)
+        update_summary("aé…😀");
+
+        // len=1 -> only null terminator fits (0 bytes copied).
+        let mut buf1 = [0x55u8; 1];
+        assert_eq!(arti_bootstrap_summary(buf1.as_mut_ptr() as *mut c_char, 1), 0);
+        assert_eq!(buf1[0], 0);
+
+        // len=3 -> max_bytes=2, cuts inside 2-byte 'é' -> backs off to "a" (1 byte).
+        let mut buf3 = [0x55u8; 3];
+        let w3 = arti_bootstrap_summary(buf3.as_mut_ptr() as *mut c_char, 3);
+        assert_eq!(w3, 1);
+        assert_eq!(buf3[1], 0);
+        assert_eq!(std::str::from_utf8(&buf3[..w3 as usize]).unwrap(), "a");
+
+        // len=6 -> max_bytes=5, cuts inside 3-byte '…' -> backs off to "aé" (3 bytes).
+        let mut buf6 = [0x55u8; 6];
+        let w6 = arti_bootstrap_summary(buf6.as_mut_ptr() as *mut c_char, 6);
+        assert_eq!(w6, 3);
+        assert_eq!(buf6[3], 0);
+        assert_eq!(std::str::from_utf8(&buf6[..w6 as usize]).unwrap(), "aé");
+
+        // len=10 -> max_bytes=9, cuts inside 4-byte '😀' -> backs off to "aé…" (6 bytes).
+        let mut buf10 = [0x55u8; 10];
+        let w10 = arti_bootstrap_summary(buf10.as_mut_ptr() as *mut c_char, 10);
+        assert_eq!(w10, 6);
+        assert_eq!(buf10[6], 0);
+        assert_eq!(std::str::from_utf8(&buf10[..w10 as usize]).unwrap(), "aé…");
+
+        // len=11 -> full string fits (10 bytes + null terminator).
+        let mut buf11 = [0x55u8; 11];
+        let w11 = arti_bootstrap_summary(buf11.as_mut_ptr() as *mut c_char, 11);
+        assert_eq!(w11, 10);
+        assert_eq!(buf11[10], 0);
+        assert_eq!(std::str::from_utf8(&buf11[..w11 as usize]).unwrap(), "aé…😀");
+
+        // Null pointer or non-positive len returns -1.
+        assert_eq!(arti_bootstrap_summary(std::ptr::null_mut(), 16), -1);
+        assert_eq!(arti_bootstrap_summary(buf11.as_mut_ptr() as *mut c_char, 0), -1);
+        assert_eq!(arti_bootstrap_summary(buf11.as_mut_ptr() as *mut c_char, -4), -1);
+
+        update_summary("");
+    }
+
+    #[test]
+    fn arti_start_authenticated_validates_secret_and_supports_clean_lifecycle() {
+        let _guard = FFI_TEST_LOCK.lock().unwrap();
+        let (dir, c_path, _state_lock, _cache_lock) = make_temp_arti_dir("auth-start");
+
+        // Null, empty, and >255-byte secrets are rejected with -2 without setting IS_RUNNING.
+        assert_eq!(arti_start_authenticated(c_path.as_ptr(), 0, std::ptr::null()), -2);
+        let empty = CString::new("").unwrap();
+        assert_eq!(arti_start_authenticated(c_path.as_ptr(), 0, empty.as_ptr()), -2);
+        let too_long = CString::new(vec![b'a'; 256]).unwrap();
+        assert_eq!(arti_start_authenticated(c_path.as_ptr(), 0, too_long.as_ptr()), -2);
+        assert_eq!(arti_is_running(), 0);
+        assert_eq!(arti_bound_port(), 0);
+
+        let valid_secret = CString::new("0123456789abcdef0123456789abcdef").unwrap();
+        assert_eq!(
+            arti_start_authenticated(c_path.as_ptr(), 0, valid_secret.as_ptr()),
+            0
+        );
+        assert_eq!(arti_is_running(), 1);
+        assert_eq!(arti_stop(), 0);
+        assert_eq!(arti_is_running(), 0);
+        assert_eq!(arti_bound_port(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mid_bootstrap_go_dormant_persists_until_client_init_and_clears_on_wake_and_stop() {
+        let _guard = FFI_TEST_LOCK.lock().unwrap();
+        let (dir, c_path, _state_lock, _cache_lock) = make_temp_arti_dir("mid-boot-dormant");
+
+        assert_eq!(arti_go_dormant(), -1);
+        assert_eq!(arti_wake(), -1);
+        assert!(!DESIRED_DORMANT.load(Ordering::SeqCst));
+
+        assert_eq!(arti_start(c_path.as_ptr(), 0), 0);
+        // Call `arti_go_dormant()` immediately before `guard.client` is populated.
+        assert_eq!(arti_go_dormant(), 0);
+        assert!(DESIRED_DORMANT.load(Ordering::SeqCst));
+
+        #[cfg(unix)]
+        assert!(
+            wait_for_client_initialized(),
+            "TorClient should initialize while dormant intent is tracked"
+        );
+        // Desired dormancy remains true after client initialization and summary stays Dormant.
+        assert!(DESIRED_DORMANT.load(Ordering::SeqCst));
+        let mut buf = [0u8; 64];
+        let written = arti_bootstrap_summary(buf.as_mut_ptr() as *mut c_char, buf.len() as c_int);
+        assert!(written > 0);
+        assert_eq!(std::str::from_utf8(&buf[..written as usize]).unwrap(), "Dormant");
+
+        assert_eq!(arti_wake(), 0);
+        assert!(!DESIRED_DORMANT.load(Ordering::SeqCst));
+
+        assert_eq!(arti_go_dormant(), 0);
+        assert!(DESIRED_DORMANT.load(Ordering::SeqCst));
+
+        assert_eq!(arti_stop(), 0);
+        assert!(!DESIRED_DORMANT.load(Ordering::SeqCst));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bind_socks_listener_supports_ephemeral_zero_and_addr_in_use_fallback() {
+        let _guard = FFI_TEST_LOCK.lock().unwrap();
+        let rt = Runtime::new().unwrap();
+        rt.block_on(async {
+            // 1. Requested port 0 binds a non-zero ephemeral loopback port.
+            let (ephemeral_listener, ephemeral_addr) = bind_socks_listener(0).await.unwrap();
+            assert_eq!(ephemeral_addr.ip(), std::net::Ipv4Addr::LOCALHOST);
+            assert!(ephemeral_addr.port() > 0);
+            BOUND_SOCKS_PORT.store(ephemeral_addr.port(), Ordering::SeqCst);
+            assert_eq!(arti_bound_port(), ephemeral_addr.port() as c_int);
+
+            // 2. Requesting an occupied port falls back to a different ephemeral port instead of failing.
+            let occupied_port = ephemeral_addr.port();
+            let (fallback_listener, fallback_addr) =
+                bind_socks_listener(occupied_port).await.unwrap();
+            assert_eq!(fallback_addr.ip(), std::net::Ipv4Addr::LOCALHOST);
+            assert!(fallback_addr.port() > 0);
+            assert_ne!(fallback_addr.port(), occupied_port);
+            BOUND_SOCKS_PORT.store(fallback_addr.port(), Ordering::SeqCst);
+            assert_eq!(arti_bound_port(), fallback_addr.port() as c_int);
+
+            drop(fallback_listener);
+            drop(ephemeral_listener);
+            BOUND_SOCKS_PORT.store(0, Ordering::SeqCst);
+            assert_eq!(arti_bound_port(), 0);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serve_socks_connections_enforces_auth_secret_over_loopback_tcp() {
+        let (dir, _c_path, _state_lock, _cache_lock) = make_temp_arti_dir("socks-auth-tcp");
+        let rt = Runtime::new().unwrap();
+        rt.block_on(async {
+            let config = build_tor_config(&dir).unwrap();
+            let client = Arc::new(
+                TorClient::builder()
+                    .config(config)
+                    .local_resource_timeout(Duration::from_millis(200))
+                    .create_unbootstrapped_async()
+                    .await
+                    .unwrap(),
+            );
+            let isolation = Arc::new(socks::IsolationRegistry::new());
+            let secret = Arc::new(socks::AuthSecret::new(
+                b"0123456789abcdef0123456789abcdef".to_vec(),
+            ));
+            let (listener, addr) = bind_socks_listener(0).await.unwrap();
+            let (shutdown_tx, shutdown_rx) = oneshot::channel();
+            let server = tokio::spawn(async move {
+                serve_socks_connections(listener, client, isolation, Some(secret), shutdown_rx)
+                    .await;
+            });
+
+            // 1. Unauthenticated client offering only AUTH_NONE gets [0x05, 0xFF].
+            {
+                let mut conn = TcpStream::connect(addr).await.unwrap();
+                tokio::io::AsyncWriteExt::write_all(&mut conn, &[0x05, 0x01, 0x00])
+                    .await
+                    .unwrap();
+                let mut reply = [0u8; 2];
+                tokio::io::AsyncReadExt::read_exact(&mut conn, &mut reply)
+                    .await
+                    .unwrap();
+                assert_eq!(reply, [0x05, 0xFF]);
+            }
+
+            // 2. Wrong password gets [0x01, 0x01].
+            {
+                let mut conn = TcpStream::connect(addr).await.unwrap();
+                tokio::io::AsyncWriteExt::write_all(&mut conn, &[0x05, 0x01, 0x02])
+                    .await
+                    .unwrap();
+                let mut method = [0u8; 2];
+                tokio::io::AsyncReadExt::read_exact(&mut conn, &mut method)
+                    .await
+                    .unwrap();
+                assert_eq!(method, [0x05, 0x02]);
+
+                let mut auth = vec![0x01, 2];
+                auth.extend_from_slice(b"dm");
+                auth.push(5);
+                auth.extend_from_slice(b"wrong");
+                tokio::io::AsyncWriteExt::write_all(&mut conn, &auth)
+                    .await
+                    .unwrap();
+                let mut auth_reply = [0u8; 2];
+                tokio::io::AsyncReadExt::read_exact(&mut conn, &mut auth_reply)
+                    .await
+                    .unwrap();
+                assert_eq!(auth_reply, [0x01, 0x01]);
+            }
+
+            // 3. Valid `<secret>:<nonce>` gets [0x01, 0x00].
+            {
+                let mut conn = TcpStream::connect(addr).await.unwrap();
+                tokio::io::AsyncWriteExt::write_all(&mut conn, &[0x05, 0x01, 0x02])
+                    .await
+                    .unwrap();
+                let mut method = [0u8; 2];
+                tokio::io::AsyncReadExt::read_exact(&mut conn, &mut method)
+                    .await
+                    .unwrap();
+                assert_eq!(method, [0x05, 0x02]);
+
+                let pass = b"0123456789abcdef0123456789abcdef:epoch-42";
+                let mut auth = vec![0x01, 8];
+                auth.extend_from_slice(b"nostr-dm");
+                auth.push(pass.len() as u8);
+                auth.extend_from_slice(pass);
+                tokio::io::AsyncWriteExt::write_all(&mut conn, &auth)
+                    .await
+                    .unwrap();
+                let mut auth_reply = [0u8; 2];
+                tokio::io::AsyncReadExt::read_exact(&mut conn, &mut auth_reply)
+                    .await
+                    .unwrap();
+                assert_eq!(auth_reply, [0x01, 0x00]);
+            }
+
+            let _ = shutdown_tx.send(());
+            server.await.unwrap();
+        });
+        drop(rt);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

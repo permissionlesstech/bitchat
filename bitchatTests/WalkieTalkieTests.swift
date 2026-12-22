@@ -107,6 +107,8 @@ private final class StubWalkieLiveContext: ChatLiveVoiceContext {
     func appendGroupLiveVoiceMessage(_ message: BitchatMessage, to groupPeerID: PeerID) {
         appendedGroupMessages.append((message, groupPeerID))
     }
+    func autoListenPolicyKey(for peerID: PeerID) -> String { peerID.id }
+    func autoListenPolicyFallbackKeys(for peerID: PeerID) -> [String] { [] }
 }
 
 @Suite("Walkie-Talkie Ergonomics", .serialized)
@@ -181,6 +183,8 @@ struct WalkieTalkieTests {
             sweepsOnInit: false
         )
         coordinator.liveVoiceEnabled = { true }
+        // No real AVAudioEngine in the iOS test host: it can hang CoreAudio.
+        coordinator.makeBurstPlayer = { nil }
 
         let burstID = Data(repeating: 0x42, count: VoiceBurstPacket.burstIDSize)
         guard let startPacket = VoiceBurstPacket(burstID: burstID, seq: 0, kind: .start(codec: .aacLC16kMono)),
@@ -251,6 +255,8 @@ struct WalkieTalkieTests {
             sweepsOnInit: false
         )
         coordinator.liveVoiceEnabled = { true }
+        // No real AVAudioEngine in the iOS test host: it can hang CoreAudio.
+        coordinator.makeBurstPlayer = { nil }
 
         let burstID = Data(repeating: 0x33, count: VoiceBurstPacket.burstIDSize)
         let startPacket = VoiceBurstPacket(burstID: burstID, seq: 0, kind: .start(codec: .aacLC16kMono), groupID: groupID)!
@@ -366,26 +372,147 @@ struct WalkieTalkieTests {
 
     @Test("SystemPTTChannelManager degrades cleanly when PushToTalk runtime is unavailable")
     func test_systemPTTDegradesCleanlyWhenRuntimeUnavailable() {
+        let suiteName = "bitchat.tests.walkie.unavailable.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        #expect(SystemPTTChannelManager.defaultRuntimeAvailability())
+
         let info = SystemPTTChannelInfo(channelKey: "mesh.public", displayName: "Nearby (#mesh)", target: .publicMesh)
         let manager = SystemPTTChannelManager(isRuntimeAvailable: { false })
+        #expect(!manager.isRuntimeSupported)
+        #expect(!WalkieTalkieSheetView.shouldShowSystemPTTControl(for: manager))
+        #expect(WalkieTalkieSheetView.shouldShowSystemPTTControl(for: .shared))
 
-        manager.warmUpIfNeeded()
-        #expect(manager.status == .idle)
-        #expect(manager.activeChannel == nil)
-
-        manager.joinChannel(info)
+        WalkieTalkieSheetView.toggleSystemPTT(
+            info: info,
+            systemPTT: manager,
+            defaults: defaults
+        )
         #expect(!manager.isActive)
         #expect(manager.activeChannel == nil)
-        if case .unavailable(let reason) = manager.status {
-            #expect(!reason.isEmpty)
-        } else {
-            Issue.record("Expected unavailable status when PushToTalk runtime is absent, got \(manager.status)")
+        #expect(manager.status == .unavailable(reason: SystemPTTChannelManager.iosOnlyUnavailableReason))
+        #expect(!PTTSettings.liveVoiceEnabled(in: defaults))
+    }
+
+    @Test("Walkie-Talkie Lock-Screen PTT enables Live Voice only after join activates and preserves mid-join edits")
+    func test_walkieTalkieSystemPTTEnablesLiveVoiceOnlyAfterJoinActivates() {
+        let suiteName = "bitchat.tests.walkie.pin-live.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        struct FakePTTError: LocalizedError {
+            var errorDescription: String? { "Invalid platform" }
         }
 
-        manager.reportRemoteSpeaker("alice")
-        manager.leaveCurrentChannel()
-        #expect(manager.status == .idle)
-        #expect(manager.activeChannel == nil)
+        let info = SystemPTTChannelInfo(channelKey: "mesh.public", displayName: "Nearby (#mesh)", target: .publicMesh)
+
+        // 1. Synchronous/capability failure (e.g. Simulator or missing entitlement) must not enable Live Voice.
+        let throwingManager = SystemPTTChannelManager(
+            isRuntimeAvailable: { true },
+            isStealthModeProvider: { false },
+            joinSystemChannelHandler: { _, _ in throw FakePTTError() }
+        )
+        WalkieTalkieSheetView.toggleSystemPTT(
+            info: info,
+            systemPTT: throwingManager,
+            defaults: defaults
+        )
+        #expect(throwingManager.status == .unavailable(reason: SystemPTTChannelManager.capabilityRequiredReason))
+        #expect(!PTTSettings.liveVoiceEnabled(in: defaults))
+
+        // 2. Delegate join failure, duplicate taps while `.connecting`, and mid-connect leave must not enable Live Voice.
+        var joinRequests: [(UUID, String)] = []
+        var leftUUIDs: [UUID] = []
+        let asyncManager = SystemPTTChannelManager(
+            isRuntimeAvailable: { true },
+            isStealthModeProvider: { false },
+            leaveSystemChannelHandler: { leftUUIDs.append($0) },
+            joinSystemChannelHandler: { uuid, name in joinRequests.append((uuid, name)) }
+        )
+
+        WalkieTalkieSheetView.toggleSystemPTT(
+            info: info,
+            systemPTT: asyncManager,
+            defaults: defaults
+        )
+        #expect(asyncManager.status == .connecting)
+        #expect(joinRequests.count == 1)
+        #expect(!PTTSettings.liveVoiceEnabled(in: defaults))
+
+        // Duplicate tap while `.connecting` is ignored.
+        WalkieTalkieSheetView.toggleSystemPTT(
+            info: info,
+            systemPTT: asyncManager,
+            defaults: defaults
+        )
+        #expect(joinRequests.count == 1)
+
+        asyncManager.handleFailedToJoin(channelUUID: info.channelUUID, error: FakePTTError())
+        #expect(asyncManager.status == .unavailable(reason: "Invalid platform"))
+        #expect(!PTTSettings.liveVoiceEnabled(in: defaults))
+
+        // Cancelling mid-connect clears the pending activation even if a late didJoin arrives.
+        WalkieTalkieSheetView.toggleSystemPTT(
+            info: info,
+            systemPTT: asyncManager,
+            defaults: defaults
+        )
+        asyncManager.leaveCurrentChannel()
+        asyncManager.handleDidJoin(channelUUID: info.channelUUID)
+        #expect(!asyncManager.isActive)
+        #expect(!PTTSettings.liveVoiceEnabled(in: defaults))
+        asyncManager.handleDidLeave(channelUUID: info.channelUUID)
+
+        // 3. Unrelated PTT setting edits (cue tones / public autoplay) while `.connecting` do NOT cancel opt-in.
+        WalkieTalkieSheetView.toggleSystemPTT(
+            info: info,
+            systemPTT: asyncManager,
+            defaults: defaults
+        )
+        PTTSettings.setToneCuesEnabled(false, in: defaults)
+        PTTSettings.setPublicAutoPlayEnabled(true, in: defaults)
+        asyncManager.handleDidJoin(channelUUID: info.channelUUID)
+        #expect(asyncManager.isActive)
+        #expect(asyncManager.status == .active(channelName: info.displayName))
+        #expect(PTTSettings.liveVoiceEnabled(in: defaults))
+
+        WalkieTalkieSheetView.toggleSystemPTT(
+            info: info,
+            systemPTT: asyncManager,
+            defaults: defaults
+        )
+        #expect(!asyncManager.isActive)
+        asyncManager.handleDidLeave(channelUUID: info.channelUUID)
+
+        // 4. Starting with Live Voice already on and turning it OFF while `.connecting` preserves `false`.
+        #expect(PTTSettings.liveVoiceEnabled(in: defaults))
+        WalkieTalkieSheetView.toggleSystemPTT(
+            info: info,
+            systemPTT: asyncManager,
+            defaults: defaults
+        )
+        #expect(asyncManager.status == .connecting)
+        PTTSettings.setLiveVoiceEnabled(false, in: defaults)
+        asyncManager.handleDidJoin(channelUUID: info.channelUUID)
+        #expect(asyncManager.isActive)
+        #expect(!PTTSettings.liveVoiceEnabled(in: defaults))
+
+        asyncManager.leaveCurrentChannel()
+        asyncManager.handleDidLeave(channelUUID: info.channelUUID)
+
+        // 5. Starting with Live Voice off and toggling `true -> false` while `.connecting` also preserves `false`.
+        #expect(!PTTSettings.liveVoiceEnabled(in: defaults))
+        WalkieTalkieSheetView.toggleSystemPTT(
+            info: info,
+            systemPTT: asyncManager,
+            defaults: defaults
+        )
+        PTTSettings.setLiveVoiceEnabled(true, in: defaults)
+        PTTSettings.setLiveVoiceEnabled(false, in: defaults)
+        asyncManager.handleDidJoin(channelUUID: info.channelUUID)
+        #expect(asyncManager.isActive)
+        #expect(!PTTSettings.liveVoiceEnabled(in: defaults))
     }
 
     @Test("SystemPTTChannelManager redacts Lock-Screen channel and speaker labels in Stealth Mode")
@@ -613,6 +740,43 @@ struct WalkieTalkieTests {
             proxyController: NoopProxy(),
             notificationCenter: NotificationCenter()
         )
+    }
+
+    @Test("SystemPTTChannelManager coalesces warmup calls and retries cleanly after failure")
+    func test_systemPTTWarmupCoalescesAndRetriesAfterFailure() async {
+        struct FakeLoadError: Error {}
+        var loadCount = 0
+        var pendingCompletions: [@Sendable (Result<SystemPTTChannelManager.ChannelManagerBox, Error>) -> Void] = []
+
+        let manager = SystemPTTChannelManager(
+            isRuntimeAvailable: { true },
+            channelManagerLoader: { completion in
+                loadCount += 1
+                pendingCompletions.append(completion)
+            }
+        )
+
+        // Overlapping warmUpIfNeeded() calls must share one underlying creation.
+        manager.warmUpIfNeeded()
+        manager.warmUpIfNeeded()
+        #expect(loadCount == 1)
+        #expect(pendingCompletions.count == 1)
+
+        // A failed initialization clears in-flight state so later warmups can retry.
+        pendingCompletions.removeFirst()(.failure(FakeLoadError()))
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        manager.warmUpIfNeeded()
+        #expect(loadCount == 2)
+        #expect(pendingCompletions.count == 1)
+
+        // Once initialized, subsequent warmUpIfNeeded() calls are no-ops.
+        let fakeManager = NSObject()
+        pendingCompletions.removeFirst()(.success(SystemPTTChannelManager.ChannelManagerBox(value: fakeManager)))
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        manager.warmUpIfNeeded()
+        #expect(loadCount == 2)
     }
 
     @Test("Walkie-Talkie modal sheet uses a tall detent and grabber clearance so chrome does not clip")

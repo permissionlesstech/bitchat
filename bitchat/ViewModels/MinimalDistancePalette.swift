@@ -101,43 +101,87 @@ final class MinimalDistancePalette {
         }
 
         let peerIDs = currentSeeds.keys.sorted()
-        let preferredIndex: [String: Int] = Dictionary(uniqueKeysWithValues: peerIDs.map { id in
+        let slotsCount = slots.count
+        var preferredIndex: [String: Int] = [:]
+        preferredIndex.reserveCapacity(peerIDs.count)
+        for id in peerIDs {
             let seed = currentSeeds[id] ?? id
             let hash = seed.djb2()
-            let index = Int(hash % UInt64(slots.count))
-            return (id, index)
-        })
+            preferredIndex[id] = Int(hash % UInt64(slotsCount))
+        }
 
         var mapping: [String: Entry] = [:]
-        var usedSlots = Set<Int>()
+        mapping.reserveCapacity(peerIDs.count)
+
+        let useBitmask = slotsCount <= 64
+        var usedMask: UInt64 = 0
+        var usedSlotsFallback = Set<Int>()
+        var usedSlotCount = 0
         var usedHues: [Double] = []
+        usedHues.reserveCapacity(slotsCount)
+
+        @inline(__always)
+        func isSlotUsed(_ slot: Int) -> Bool {
+            if useBitmask {
+                return (usedMask & (UInt64(1) << UInt64(slot))) != 0
+            }
+            return usedSlotsFallback.contains(slot)
+        }
+
+        @inline(__always)
+        func markSlotUsed(_ slot: Int, hue: Double) {
+            if useBitmask {
+                let bit = UInt64(1) << UInt64(slot)
+                if (usedMask & bit) == 0 {
+                    usedMask |= bit
+                    usedSlotCount += 1
+                    usedHues.append(hue)
+                }
+            } else if usedSlotsFallback.insert(slot).inserted {
+                usedSlotCount += 1
+                usedHues.append(hue)
+            }
+        }
 
         let prior = entries.isEmpty ? previousEntries : entries
         for (id, entry) in prior {
-            guard currentSeeds.keys.contains(id), entry.slot < slots.count else { continue }
+            guard currentSeeds[id] != nil, entry.slot < slotsCount else { continue }
             let hue = slots[entry.slot]
             mapping[id] = Entry(slot: entry.slot, ring: entry.ring, hue: hue)
-            usedSlots.insert(entry.slot)
-            usedHues.append(hue)
+            markSlotUsed(entry.slot, hue: hue)
         }
 
-        let unassigned = peerIDs.filter { mapping[$0] == nil }
-        for id in unassigned {
+        let invSlotCount = 1.0 / Double(slotsCount)
+        var ring1Peers: [String] = []
+
+        for id in peerIDs where mapping[id] == nil {
+            if usedSlotCount >= slotsCount {
+                ring1Peers.append(id)
+                continue
+            }
+
             let preferred = preferredIndex[id] ?? 0
-            if !usedSlots.contains(preferred), preferred < slots.count {
+            if preferred < slotsCount, !isSlotUsed(preferred) {
                 let hue = slots[preferred]
                 mapping[id] = Entry(slot: preferred, ring: 0, hue: hue)
-                usedSlots.insert(preferred)
-                usedHues.append(hue)
+                markSlotUsed(preferred, hue: hue)
                 continue
             }
 
             var bestSlot: Int?
             var bestScore = -Double.infinity
-            for slot in 0..<slots.count where !usedSlots.contains(slot) {
+            for slot in 0..<slotsCount where !isSlotUsed(slot) {
                 let hue = slots[slot]
-                let minDistance = usedHues.isEmpty ? 1.0 : usedHues.map { circularDistance(hue, $0) }.min() ?? 1.0
-                let bias = 1.0 - (Double((abs(slot - (preferredIndex[id] ?? 0)) % slots.count)) / Double(slots.count))
+                var minDistance = 1.0
+                if !usedHues.isEmpty {
+                    for usedHue in usedHues {
+                        let d = circularDistance(hue, usedHue)
+                        if d < minDistance {
+                            minDistance = d
+                        }
+                    }
+                }
+                let bias = 1.0 - (Double(abs(slot - preferred) % slotsCount) * invSlotCount)
                 let score = minDistance + config.preferredBiasWeight * bias
                 if score > bestScore {
                     bestScore = score
@@ -148,16 +192,16 @@ final class MinimalDistancePalette {
             if let slot = bestSlot {
                 let hue = slots[slot]
                 mapping[id] = Entry(slot: slot, ring: 0, hue: hue)
-                usedSlots.insert(slot)
-                usedHues.append(hue)
+                markSlotUsed(slot, hue: hue)
+            } else {
+                ring1Peers.append(id)
             }
         }
 
-        let remaining = peerIDs.filter { mapping[$0] == nil }
-        if !remaining.isEmpty {
-            for (index, id) in remaining.enumerated() {
+        if !ring1Peers.isEmpty {
+            for (index, id) in ring1Peers.enumerated() {
                 let preferred = preferredIndex[id] ?? 0
-                let slot = (preferred + index * config.goldenStep) % slots.count
+                let slot = (preferred + index * config.goldenStep) % slotsCount
                 let hue = slots[slot]
                 mapping[id] = Entry(slot: slot, ring: 1, hue: hue)
             }

@@ -62,6 +62,16 @@ struct BLEFileTransferHandlerEnvironment: @unchecked Sendable {
         _ completion: @escaping @Sendable () -> Void,
         _ finalization: @escaping @Sendable (TransportEventDeliveryOutcome) -> Void
     ) -> Void
+    /// Current wall-clock time used for broadcast file-transfer freshness enforcement.
+    var now: () -> Date = { Date() }
+    /// Monotonic generation bumped on local media wipes so in-flight async
+    /// deliveries reject stale payloads cleanly.
+    var mediaWipeGeneration: () -> UInt64 = { 0 }
+    /// Generation-checked private receipt commit used when `mediaWipeGeneration`
+    /// is wired; `nil` delegates to `commitPrivateMediaFile`.
+    var commitPrivateMediaFileForGeneration: (
+        (_ messageID: String, _ storedURL: URL, _ expectedWipeGeneration: UInt64) -> Bool
+    )? = nil
 }
 
 /// Process-lifetime reservation cache for stable private-media IDs.
@@ -133,6 +143,27 @@ final class BLEFileTransferHandler {
     func handle(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
         let env = environment
         let localPeerID = env.localPeerID()
+        let isBroadcast = BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID)
+
+        if !isBroadcast && packet.isRSR {
+            SecureLogger.warning("🚫 Dropping RSR-flagged directed raw file transfer from \(peerID.id.prefix(8))…", category: .security)
+            return false
+        }
+
+        if isBroadcast,
+           BLEPacketFreshnessPolicy.isStale(
+               timestampMilliseconds: packet.timestamp,
+               now: env.now(),
+               maxAgeSeconds: TransportConfig.syncMaxMessageAgeSeconds
+           ) {
+            let ageSeconds = BLEPacketFreshnessPolicy.ageSeconds(
+                timestampMilliseconds: packet.timestamp,
+                now: env.now()
+            )
+            SecureLogger.debug("⏰ Ignoring stale broadcast file transfer from \(peerID.id.prefix(8))… (age: \(ageSeconds)s)", category: .ble)
+            return false
+        }
+
         let peersSnapshot = env.peersSnapshot()
 
         guard let senderNickname = authenticatedRawSenderNickname(
@@ -257,6 +288,7 @@ final class BLEFileTransferHandler {
             return true
         }
 
+        let wipeGeneration = env.mediaWipeGeneration()
         let messageID = usesDurableReceipts
             ? PrivateMediaMessageIdentity.stableID(
                 for: filePacket,
@@ -305,6 +337,7 @@ final class BLEFileTransferHandler {
                     messageID: messageID,
                     peerID: peerID,
                     expectedURL: existingFile,
+                    expectedWipeGeneration: wipeGeneration,
                     env: env
                 )
                 return true
@@ -352,13 +385,20 @@ final class BLEFileTransferHandler {
         // delivery finalizes (or commit rollback removes it).
         env.beginPendingDelivery(destination)
 
-        if let messageID,
-           !env.commitPrivateMediaFile(messageID, destination) {
-            // A payload without its durable ID mapping cannot safely suppress
-            // a retry after relaunch. Roll it back and withhold UI/ACK.
-            env.finishPendingDelivery(destination)
-            env.removeIncomingFile(destination)
-            return false
+        if let messageID {
+            let committed = env.commitPrivateMediaFileForGeneration?(
+                messageID,
+                destination,
+                wipeGeneration
+            ) ?? env.commitPrivateMediaFile(messageID, destination)
+            if !committed {
+                // A payload without a matching generation or durable ID mapping
+                // cannot safely suppress a retry after relaunch or wipe.
+                // Roll it back and withhold UI/ACK.
+                env.finishPendingDelivery(destination)
+                env.removeIncomingFile(destination)
+                return false
+            }
         }
 
         if isPrivate {
@@ -384,12 +424,13 @@ final class BLEFileTransferHandler {
                 messageID: messageID,
                 peerID: peerID,
                 expectedURL: destination,
+                expectedWipeGeneration: wipeGeneration,
                 env: env
             )
         } else {
             env.deliverMessage(
                 message,
-                { true },
+                { env.mediaWipeGeneration() == wipeGeneration },
                 {},
                 { outcome in
                     env.finishPendingDelivery(destination)
@@ -409,17 +450,19 @@ final class BLEFileTransferHandler {
         messageID: String,
         peerID: PeerID,
         expectedURL: URL,
+        expectedWipeGeneration: UInt64,
         env: BLEFileTransferHandlerEnvironment
     ) {
         env.deliverMessage(
             message,
             {
-                guard case .accepted(let resolvedURL) =
+                guard env.mediaWipeGeneration() == expectedWipeGeneration,
+                      case .accepted(let resolvedURL) =
                         env.privateMediaReceiptState(messageID) else {
                     return false
                 }
-                return resolvedURL.standardizedFileURL
-                    == expectedURL.standardizedFileURL
+                return BLEIncomingFileStore.canonicalFileURL(for: resolvedURL)
+                    == BLEIncomingFileStore.canonicalFileURL(for: expectedURL)
             },
             {
                 env.acknowledgePrivateMedia(messageID, peerID)

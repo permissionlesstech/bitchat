@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import Observation
 
 /// Represents a participant in a geohash channel
 struct GeoPerson: Identifiable, Equatable, Sendable {
@@ -31,42 +32,67 @@ protocol GeohashParticipantContext: AnyObject {
 }
 
 /// Tracks participants across multiple geohash channels
+@Observable
 @MainActor
-final class GeohashParticipantTracker: ObservableObject {
+final class GeohashParticipantTracker {
+
+    /// Maximum tracked participants per geohash to bound memory and roster
+    /// rebuild cost under spoofed ephemeral pubkey floods.
+    static let maxParticipantsPerGeohash = TransportConfig.geoNicknameParticipantsCap
 
     /// Activity cutoff duration (defaults to 5 minutes)
-    let activityCutoff: TimeInterval
+    @ObservationIgnored let activityCutoff: TimeInterval
 
     /// Per-geohash participant map: [geohash: [pubkeyHex: lastSeen]]
-    private var participants: [String: [String: Date]] = [:]
+    @ObservationIgnored private var participants: [String: [String: Date]] = [:]
 
     /// Currently visible people for the active geohash
-    @Published private(set) var visiblePeople: [GeoPerson] = []
+    private(set) var visiblePeople: [GeoPerson] = []
+
+    /// Bumps once per coalesced batch whenever either the active roster or
+    /// sampled geohash participant counts change, so SwiftUI views and
+    /// `PeerListModel` reading `participantCount(for:)` update without
+    /// re-running on every timestamp-only heartbeat.
+    private(set) var participantCountsRevision: UInt64 = 0
+
+    /// Synchronous hook invoked right after `visiblePeople` updates so
+    /// callers like `ChatViewModelBootstrapper` can prune teleported markers
+    /// before subsequent channel-switch events arrive.
+    @ObservationIgnored var onVisiblePeopleChanged: (@MainActor ([GeoPerson]) -> Void)?
 
     /// Bumps whenever the set of ids in `visiblePeople` changes, so derived
     /// per-roster state (the sender color palette) is rebuilt only when
     /// membership changes — not on every activity timestamp update.
-    private(set) var visibleMembershipRevision: UInt64 = 0
+    @ObservationIgnored private(set) var visibleMembershipRevision: UInt64 = 0
     /// Bumps whenever `visiblePeople` membership OR any participant's display
     /// name changes, so sender-name lookup indexes never retain stale nicknames.
-    private(set) var visibleDisplayNameRevision: UInt64 = 0
-    private var visibleMemberIDs: Set<String> = []
-    private var visibleDisplayNameByID: [String: String] = [:]
+    @ObservationIgnored private(set) var visibleDisplayNameRevision: UInt64 = 0
+    @ObservationIgnored private var visibleMemberIDs: Set<String> = []
+    @ObservationIgnored private var visibleDisplayNameByID: [String: String] = [:]
 
     /// The currently active geohash (if any)
-    private var activeGeohash: String?
+    @ObservationIgnored private var activeGeohash: String?
 
     /// Context for display name resolution and block checking
-    private weak var context: GeohashParticipantContext?
+    @ObservationIgnored private weak var context: GeohashParticipantContext?
 
     /// Timer for periodic refresh (armed automatically whenever at least one
     /// participant is tracked, including while on `.mesh` so sampled geohashes
     /// stay bounded and expire promptly).
-    private var refreshTimer: Timer?
-    private var configuredRefreshInterval: TimeInterval? = 30.0
+    @ObservationIgnored private nonisolated(unsafe) var refreshTimer: Timer?
+    @ObservationIgnored private var configuredRefreshInterval: TimeInterval? = 30.0
+
+    /// Snapshot this task and await its value to observe a completed batch,
+    /// even if a channel switch or clear cancels it before it runs.
+    @ObservationIgnored private(set) var pendingRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingRefreshIncludesActive = false
 
     init(activityCutoff: TimeInterval = -300) { // default 5 minutes
         self.activityCutoff = activityCutoff
+    }
+
+    deinit {
+        refreshTimer?.invalidate()
     }
 
     /// Configure with a context provider
@@ -76,11 +102,15 @@ final class GeohashParticipantTracker: ObservableObject {
 
     /// Set the currently active geohash
     func setActiveGeohash(_ geohash: String?) {
+        let hadPendingChanges = pendingRefreshTask != nil
+        cancelPendingRefresh()
         activeGeohash = geohash?.lowercased()
         if activeGeohash == nil {
             publishVisiblePeople([])
-        } else {
-            refresh()
+        } else if !refresh(), hadPendingChanges {
+            // A switch can leave the roster unchanged while sampled counts
+            // still need the notification from the cancelled batch.
+            participantCountsRevision &+= 1
         }
     }
 
@@ -117,22 +147,56 @@ final class GeohashParticipantTracker: ObservableObject {
         let previous = participants[gh]?[key]
         if let previous, previous >= stamp { return true }
         participants[gh, default: [:]][key] = stamp
+        if let count = participants[gh]?.count, count > Self.maxParticipantsPerGeohash {
+            enforceParticipantCap(for: gh, cutoff: cutoff, preserving: key)
+        }
         armRefreshTimerIfNeeded()
 
         let wasActive = previous.map { $0 >= cutoff } ?? false
         guard !wasActive else { return true }
-        // Someone newly counts as present here: participant counts for
-        // this geohash changed (sampled channels included). When this is the
-        // active geohash, `refresh()` publishes `visiblePeople` (which already
-        // emits `objectWillChange`), avoiding a double invalidation per join.
-        if activeGeohash == gh {
-            if !refresh() {
-                objectWillChange.send()
-            }
-        } else {
-            objectWillChange.send()
-        }
+        // Counts change immediately. Publish a burst of joins together
+        // so each batch needs at most one roster sort.
+        scheduleCoalescedRefresh(includesActive: activeGeohash == gh)
         return true
+    }
+
+    private func enforceParticipantCap(for geohash: String, cutoff: Date, preserving newestKey: String) {
+        guard var map = participants[geohash], map.count > Self.maxParticipantsPerGeohash else { return }
+        map = map.filter { $0.value >= cutoff || $0.key == newestKey }
+        if map.count > Self.maxParticipantsPerGeohash {
+            let excess = map.count - Self.maxParticipantsPerGeohash
+            let victims = map
+                .filter { $0.key != newestKey }
+                .sorted { $0.value < $1.value }
+                .prefix(excess)
+            for (victimKey, _) in victims {
+                map.removeValue(forKey: victimKey)
+            }
+        }
+        participants[geohash] = map
+    }
+
+    private func scheduleCoalescedRefresh(includesActive: Bool) {
+        pendingRefreshIncludesActive = pendingRefreshIncludesActive || includesActive
+        guard pendingRefreshTask == nil else { return }
+        pendingRefreshTask = Task { @MainActor [weak self] in
+            await Task.yield()
+            guard let self, !Task.isCancelled else { return }
+            self.pendingRefreshTask = nil
+            let shouldRefreshActive = self.pendingRefreshIncludesActive
+            self.pendingRefreshIncludesActive = false
+            // A roster publication already bumps participantCountsRevision,
+            // including when the same batch contains updates for sampled channels.
+            if !shouldRefreshActive || !self.refresh() {
+                self.participantCountsRevision &+= 1
+            }
+        }
+    }
+
+    private func cancelPendingRefresh() {
+        pendingRefreshTask?.cancel()
+        pendingRefreshTask = nil
+        pendingRefreshIncludesActive = false
     }
 
     /// A participant's display name may have changed (a nickname was learned
@@ -154,14 +218,16 @@ final class GeohashParticipantTracker: ObservableObject {
                 }
             }
         }
+        if removedAny { cancelPendingRefresh() }
         if !refresh(), removedAny {
-            objectWillChange.send()
+            participantCountsRevision &+= 1
         }
     }
 
     /// Get participant count for a specific geohash
-    func participantCount(for geohash: String) -> Int {
-        let cutoff = Date().addingTimeInterval(activityCutoff)
+    func participantCount(for geohash: String, now: Date = Date()) -> Int {
+        _ = participantCountsRevision
+        let cutoff = now.addingTimeInterval(activityCutoff)
         let map = participants[geohash.lowercased()] ?? [:]
         return map.reduce(0) { count, entry in
             guard entry.value >= cutoff else { return count }
@@ -240,6 +306,8 @@ final class GeohashParticipantTracker: ObservableObject {
             visibleDisplayNameRevision &+= 1
         }
         visiblePeople = people
+        participantCountsRevision &+= 1
+        onVisiblePeopleChanged?(people)
     }
 
     /// Start the periodic refresh timer: expires people who went quiet.
@@ -261,7 +329,7 @@ final class GeohashParticipantTracker: ObservableObject {
                 let pruned = self.pruneExpired()
                 let refreshed = self.refresh()
                 if pruned && !refreshed {
-                    self.objectWillChange.send()
+                    self.participantCountsRevision &+= 1
                 }
                 if self.participants.isEmpty {
                     self.invalidateTimerOnly()
@@ -288,6 +356,7 @@ final class GeohashParticipantTracker: ObservableObject {
 
     /// Clear all participant data
     func clear() {
+        cancelPendingRefresh()
         participants.removeAll()
         invalidateTimerOnly()
         publishVisiblePeople([])
@@ -296,9 +365,13 @@ final class GeohashParticipantTracker: ObservableObject {
     /// Clear participant data for a specific geohash
     func clear(geohash: String) {
         let gh = geohash.lowercased()
-        participants.removeValue(forKey: gh)
+        let removed = participants.removeValue(forKey: gh) != nil
+        if participants.isEmpty { invalidateTimerOnly() }
         if activeGeohash == gh {
+            cancelPendingRefresh()
             publishVisiblePeople([])
+        } else if removed {
+            scheduleCoalescedRefresh(includesActive: false)
         }
     }
 }
