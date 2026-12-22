@@ -83,6 +83,20 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     @discardableResult
     func markGeoDeliveryAckSent(_ messageID: String, fromIdentity identityPubkeyHex: String) -> Bool
     func hasSentGeoDeliveryAck(_ messageID: String, fromIdentity identityPubkeyHex: String) -> Bool
+    /// Removes a previously recorded DELIVERED ACK marker when NIP-01 `OK`
+    /// fails so the ACK can be retried cleanly on reconnect/backoff.
+    func unmarkGeoDeliveryAckSent(_ messageID: String, fromIdentity identityPubkeyHex: String)
+    /// True while persisted private history has not finished restoring yet
+    /// (cold launch or locked-screen wake), so authenticated receipts for
+    /// unknown message IDs are buffered and replayed once history loads.
+    var shouldBufferUnmatchedDeliveryReceipt: Bool { get }
+    func bufferPendingDeliveryReceipt(
+        messageID: String,
+        status: DeliveryStatus,
+        from peerIDAliases: Set<PeerID>,
+        senderPubkey: String?,
+        isAccountScoped: Bool
+    )
     /// Records that `messageID` was pre-inserted via NSE push handoff and still
     /// owes its initial Nostr `DELIVERED` ACK once live relay replay arrives.
     func recordPendingPushHandoffAck(_ messageID: String)
@@ -146,6 +160,7 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
     )
     func sendGeohashDeliveryAck(for messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity)
     func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity)
+    func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, in peerID: PeerID)
     func sendNostrDeliveryAck(
         for messageID: String,
         toRecipientHex recipientHex: String,
@@ -156,6 +171,7 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
         _ messageID: String,
         toRecipientHex recipientHex: String,
         from identity: NostrIdentity,
+        in peerID: PeerID,
         isGeohashDM: Bool
     )
     /// Sends a signed Nostr route binding payload over the Noise session.
@@ -232,6 +248,23 @@ extension ChatPrivateConversationContext {
         markPrivateChatUnread(peerID)
     }
     func hasSentGeoDeliveryAck(_ messageID: String, fromIdentity identityPubkeyHex: String) -> Bool { false }
+    func unmarkGeoDeliveryAckSent(_ messageID: String, fromIdentity identityPubkeyHex: String) {}
+    var shouldBufferUnmatchedDeliveryReceipt: Bool { false }
+    func bufferPendingDeliveryReceipt(
+        messageID: String,
+        status: DeliveryStatus,
+        from peerIDAliases: Set<PeerID>,
+        senderPubkey: String?,
+        isAccountScoped: Bool
+    ) {}
+    func sendGeohashReadReceipt(
+        _ messageID: String,
+        toRecipientHex recipientHex: String,
+        from identity: NostrIdentity,
+        in _: PeerID
+    ) {
+        sendGeohashReadReceipt(messageID, toRecipientHex: recipientHex, from: identity)
+    }
     func recordPendingPushHandoffAck(_ messageID: String) {}
     func hasPendingPushHandoffAck(_ messageID: String) -> Bool { false }
     @discardableResult
@@ -307,9 +340,10 @@ extension ChatPrivateConversationContext {
         _ messageID: String,
         toRecipientHex recipientHex: String,
         from identity: NostrIdentity,
+        in peerID: PeerID,
         isGeohashDM: Bool
     ) {
-        sendGeohashReadReceipt(messageID, toRecipientHex: recipientHex, from: identity)
+        sendGeohashReadReceipt(messageID, toRecipientHex: recipientHex, from: identity, in: peerID)
     }
 }
 
@@ -390,6 +424,9 @@ extension ChatViewModel: ChatPrivateConversationContext {
 
     var isNostrRelayConnected: Bool {
         isNostrDMRelayConnected()
+            || (networkActivationAllowed
+                && isNostrActivationAllowed()
+                && geohashNostrTransportStorage?.hasConnectedDMRelay == true)
     }
 
     var isNostrOutboundAllowed: Bool {
@@ -515,6 +552,15 @@ extension ChatViewModel: ChatPrivateConversationContext {
         makeGeohashNostrTransport().sendReadReceiptGeohash(messageID, toRecipientHex: recipientHex, from: identity)
     }
 
+    func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, in peerID: PeerID) {
+        makeGeohashNostrTransport().sendReadReceiptGeohash(
+            messageID,
+            toRecipientHex: recipientHex,
+            from: identity,
+            threadPeerID: peerID
+        )
+    }
+
     func sendNostrDeliveryAck(
         for messageID: String,
         toRecipientHex recipientHex: String,
@@ -532,12 +578,18 @@ extension ChatViewModel: ChatPrivateConversationContext {
         _ messageID: String,
         toRecipientHex recipientHex: String,
         from identity: NostrIdentity,
+        in peerID: PeerID,
         isGeohashDM: Bool
     ) {
         if isGeohashDM {
-            sendGeohashReadReceipt(messageID, toRecipientHex: recipientHex, from: identity)
+            sendGeohashReadReceipt(messageID, toRecipientHex: recipientHex, from: identity, in: peerID)
         } else {
-            makeGeohashNostrTransport().sendAccountReadReceipt(messageID, toRecipientHex: recipientHex, from: identity)
+            makeGeohashNostrTransport().sendAccountReadReceipt(
+                messageID,
+                toRecipientHex: recipientHex,
+                from: identity,
+                threadPeerID: peerID
+            )
         }
     }
 
@@ -601,6 +653,7 @@ extension ChatViewModel: ChatPrivateConversationContext {
             return existing
         }
         let transport = NostrTransport(keychain: keychain, idBridge: idBridge)
+        configureNostrAckCallbacks(on: transport)
         geohashNostrTransportStorage = transport
         return transport
     }

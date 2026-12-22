@@ -60,8 +60,9 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     @discardableResult
     func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool
     func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity)
+    func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, in peerID: PeerID)
     @discardableResult
-    func sendAccountReadReceipt(_ messageID: String, toRecipientHex recipientHex: String) -> Bool
+    func sendAccountReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, in peerID: PeerID) -> Bool
 
     // MARK: Nostr & geohash
     func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity
@@ -72,6 +73,17 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     /// Confirms the Noise identity key is still present in the keychain.
     @discardableResult
     func verifyIdentityKeyExists() -> Bool
+}
+
+extension ChatLifecycleContext {
+    func sendGeohashReadReceipt(
+        _ messageID: String,
+        toRecipientHex recipientHex: String,
+        from identity: NostrIdentity,
+        in _: PeerID
+    ) {
+        sendGeohashReadReceipt(messageID, toRecipientHex: recipientHex, from: identity)
+    }
 }
 
 extension ChatViewModel: ChatLifecycleContext {
@@ -106,7 +118,7 @@ extension ChatViewModel: ChatLifecycleContext {
     }
 
     @discardableResult
-    func sendAccountReadReceipt(_ messageID: String, toRecipientHex recipientHex: String) -> Bool {
+    func sendAccountReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, in peerID: PeerID) -> Bool {
         let normalizedHex = FavoritesPersistenceService.nostrPubkeyHex(from: recipientHex)
             ?? recipientHex.lowercased()
         guard canSendGeohashReadReceipt,
@@ -123,7 +135,7 @@ extension ChatViewModel: ChatLifecycleContext {
            isPeerBlocked(PeerID(hexData: mappedNoiseKey)) {
             return false
         }
-        sendNostrReadReceipt(messageID, toRecipientHex: normalizedHex, from: identity, isGeohashDM: false)
+        sendNostrReadReceipt(messageID, toRecipientHex: normalizedHex, from: identity, in: peerID, isGeohashDM: false)
         return true
     }
 
@@ -338,7 +350,8 @@ final class ChatLifecycleCoordinator {
                 context.sendGeohashReadReceipt(
                     message.id,
                     toRecipientHex: recipientHex,
-                    from: identity
+                    from: identity,
+                    in: peerID
                 )
                 context.markReadReceiptSent(message.id, in: peerID)
             }
@@ -411,7 +424,7 @@ final class ChatLifecycleCoordinator {
                           in: context
                       ),
                       NostrPeerInteropStore.shared.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true,
-                      context.sendAccountReadReceipt(message.id, toRecipientHex: recipientHex) {
+                      context.sendAccountReadReceipt(message.id, toRecipientHex: recipientHex, in: readThread) {
                 context.markReadReceiptSent(message.id, in: readThread)
             }
         }

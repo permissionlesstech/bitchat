@@ -163,7 +163,7 @@ private final class MockChatLifecycleContext: ChatLifecycleContext {
         geoReadReceipts.append((messageID, recipientHex))
     }
 
-    func sendAccountReadReceipt(_ messageID: String, toRecipientHex recipientHex: String) -> Bool {
+    func sendAccountReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, in peerID: PeerID) -> Bool {
         guard canSendGeohashReadReceipt, sendAccountReadReceiptResult else { return false }
         accountReadReceipts.append((messageID, recipientHex))
         return true
