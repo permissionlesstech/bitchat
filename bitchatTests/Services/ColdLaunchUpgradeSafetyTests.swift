@@ -80,6 +80,31 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
         XCTAssertEqual(onDisk?.messagesByPeerID[peerID.id]?.first?.content, "persisted before upgrade")
     }
 
+    func test_nostrPeerRouteStore_distinguishesEmptyAndUnavailableSnapshots() async {
+        let keychain = MockKeychain()
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("peer_routes.sealed")
+        let empty = NostrPeerRouteStore(keychain: keychain, fileURL: url, loadSynchronously: true, persistenceEnabledProvider: { true })
+        XCTAssertTrue(empty.hasCompleteRouteState)
+
+        let key = Data(repeating: 0x11, count: 32)
+        let pubkey = String(repeating: "a", count: 64)
+        XCTAssertTrue(empty.upsert(noisePublicKey: key, nostrPubkey: pubkey, nickname: "alice"))
+        AppSupportFileStore.drainPendingWrites()
+        keychain.simulatedReadError = .deviceLocked
+        let loading = NostrPeerRouteStore(keychain: keychain, fileURL: url, loadSynchronously: false, persistenceEnabledProvider: { true })
+        XCTAssertFalse(loading.hasCompleteRouteState)
+        let settled = await TestHelpers.waitUntil { loading.isInitialLoadSettled }
+        XCTAssertTrue(settled)
+        XCTAssertFalse(loading.hasCompleteRouteState)
+
+        keychain.simulatedReadError = nil
+        let loaded = NostrPeerRouteStore(keychain: keychain, fileURL: url, loadSynchronously: true, persistenceEnabledProvider: { true })
+        XCTAssertTrue(loaded.hasCompleteRouteState)
+        XCTAssertEqual(loaded.nostrPubkeyHex(forNoiseKey: key), pubkey)
+    }
+
     func test_nostrPeerRouteStore_asyncLoadPreservesDiskRoutesAndBlocksWipeResurrection() async {
         let keychain = MockKeychain()
         let dir = makeTempDir()
@@ -95,7 +120,8 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
             keychain: keychain,
             persistsToDisk: true,
             fileURL: fileURL,
-            loadSynchronously: true
+            loadSynchronously: true,
+            persistenceEnabledProvider: { true }
         )
         XCTAssertTrue(seeder.upsert(noisePublicKey: key1, nostrPubkey: nostr1, nickname: "alice"))
         AppSupportFileStore.drainPendingWrites()
@@ -105,7 +131,8 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
             keychain: keychain,
             persistsToDisk: true,
             fileURL: fileURL,
-            loadSynchronously: false
+            loadSynchronously: false,
+            persistenceEnabledProvider: { true }
         )
         XCTAssertTrue(upgraded.upsert(noisePublicKey: key2, nostrPubkey: nostr2, nickname: "bob"))
         AppSupportFileStore.drainPendingWrites()
@@ -120,7 +147,8 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
             keychain: keychain,
             persistsToDisk: true,
             fileURL: fileURL,
-            loadSynchronously: true
+            loadSynchronously: true,
+            persistenceEnabledProvider: { true }
         )
         XCTAssertEqual(reloaded.nostrPubkeyHex(forNoiseKey: key1), nostr1)
         XCTAssertEqual(reloaded.nostrPubkeyHex(forNoiseKey: key2), nostr2)
@@ -130,17 +158,126 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
             keychain: keychain,
             persistsToDisk: true,
             fileURL: fileURL,
-            loadSynchronously: false
+            loadSynchronously: false,
+            persistenceEnabledProvider: { true }
         )
         wiped.wipe()
         try? await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertTrue(wiped.routes.isEmpty)
     }
 
+    func test_nostrPeerRouteStore_unlockDuringReadKeepsWaitersUntilRetry() async {
+        let center = NotificationCenter()
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var reads: [NostrPeerRouteStore.RouteReadCompletion] = []
+        let store = NostrPeerRouteStore(
+            keychain: MockKeychain(), notificationCenter: center,
+            fileURL: dir.appendingPathComponent("peer_routes.sealed"),
+            loadSynchronously: false, readRoutesAsync: { reads.append($0) }, persistenceEnabledProvider: { true }
+        )
+        defer { store.wipe() }
+        guard reads.count == 1 else { return XCTFail("Expected the initial read") }
+        let waiting = expectation(description: "binding lookup started")
+        var result: Bool?
+        Task { @MainActor in
+            waiting.fulfill()
+            result = await store.waitForCompleteRouteState()
+        }
+        await fulfillment(of: [waiting], timeout: TestConstants.settleTimeout)
+
+        // Queue the unlock ahead of the first read's completion on the main queue.
+        center.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        reads[0](.failure(CocoaError(.fileReadNoPermission)))
+        let retried = await TestHelpers.waitUntil { reads.count == 2 }
+        guard retried else { return XCTFail("Expected the queued retry") }
+        XCTAssertNil(result)
+        reads[1](.success(nil))
+        let finished = await TestHelpers.waitUntil { result != nil }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(result, true)
+        XCTAssertTrue(store.hasCompleteRouteState)
+    }
+
+    func test_nostrPeerRouteStore_retriesOnUnlockAndHonorsRemovalsWhileLocked() async {
+        let keychain = MockKeychain()
+        let center = NotificationCenter()
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("peer_routes.sealed")
+        let kept = Data(repeating: 0x11, count: 32)
+        let removed = Data(repeating: 0x22, count: 32)
+        let pubkey = String(repeating: "a", count: 64)
+        let seed = NostrPeerRouteStore(keychain: keychain, fileURL: url, persistenceEnabledProvider: { true })
+        XCTAssertTrue(seed.upsert(noisePublicKey: kept, nostrPubkey: pubkey, nickname: "alice"))
+        XCTAssertTrue(seed.upsert(noisePublicKey: removed, nostrPubkey: String(repeating: "b", count: 64), nickname: "bob"))
+        AppSupportFileStore.drainPendingWrites()
+
+        keychain.simulatedReadError = .deviceLocked
+        let store = NostrPeerRouteStore(keychain: keychain, notificationCenter: center, fileURL: url, loadSynchronously: false, persistenceEnabledProvider: { true })
+        let settled = await TestHelpers.waitUntil { store.isInitialLoadSettled }
+        XCTAssertTrue(settled)
+        XCTAssertTrue(store.routes.isEmpty)
+        store.removeRoute(forFingerprint: removed.sha256Fingerprint())
+
+        // An early notification must not flush the empty store or lose the removal.
+        let reads = keychain.getIdentityKeyCallCount
+        let notification = EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification
+        center.post(name: notification, object: nil)
+        let retried = await TestHelpers.waitUntil {
+            store.isInitialLoadSettled && keychain.getIdentityKeyCallCount > reads
+        }
+        guard retried else { return XCTFail("Expected a retry while the key was still locked") }
+        XCTAssertTrue(store.routes.isEmpty)
+
+        keychain.simulatedReadError = nil
+        center.post(name: notification, object: nil)
+        let recovered = await TestHelpers.waitUntil { store.noisePublicKey(forNostrPubkey: pubkey) == kept }
+        XCTAssertTrue(recovered)
+        XCTAssertNil(store.nostrPubkeyHex(forNoiseKey: removed))
+        AppSupportFileStore.drainPendingWrites()
+        let reloaded = NostrPeerRouteStore(keychain: keychain, fileURL: url, persistenceEnabledProvider: { true })
+        XCTAssertEqual(reloaded.noisePublicKey(forNostrPubkey: pubkey), kept)
+        XCTAssertNil(reloaded.nostrPubkeyHex(forNoiseKey: removed))
+    }
+
+    func test_nostrPeerRouteStore_unlockFlushesFirstRouteWhenKeyCreationWasLocked() async {
+        let keychain = MockKeychain()
+        let center = NotificationCenter()
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("peer_routes.sealed")
+        let store = NostrPeerRouteStore(keychain: keychain, notificationCenter: center, fileURL: url, persistenceEnabledProvider: { true })
+        let noise = Data(repeating: 0x33, count: 32)
+        let pubkey = String(repeating: "c", count: 64)
+
+        keychain.simulatedReadError = .deviceLocked
+        XCTAssertTrue(store.upsert(noisePublicKey: noise, nostrPubkey: pubkey, nickname: "alice"))
+        AppSupportFileStore.drainPendingWrites()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+
+        keychain.simulatedReadError = nil
+        center.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
+        let saved = await TestHelpers.waitUntil { FileManager.default.fileExists(atPath: url.path) }
+        XCTAssertTrue(saved)
+        let reloaded = NostrPeerRouteStore(keychain: keychain, fileURL: url, persistenceEnabledProvider: { true })
+        XCTAssertEqual(reloaded.noisePublicKey(forNostrPubkey: pubkey), noise)
+    }
+
     func test_groupOutboxStore_asyncLoadPreservesDiskEntriesAndBlocksWipeResurrection() async {
         let keychain = MockKeychain()
         let dir = makeTempDir()
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let suiteName = "cold-launch-outbox-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        let notificationCenter = NotificationCenter()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: dir)
+        }
         let fileURL = dir.appendingPathComponent("group_outbox.sealed")
 
         let groupID = Data(repeating: 0x33, count: 16)
@@ -166,6 +303,8 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
             keychain: keychain,
             persistsToDisk: true,
             fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
             loadSynchronously: true
         )
         _ = seeder.enqueue(entry1)
@@ -175,6 +314,8 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
             keychain: keychain,
             persistsToDisk: true,
             fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
             loadSynchronously: false
         )
         _ = upgraded.enqueue(entry2)
@@ -188,6 +329,8 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
             keychain: keychain,
             persistsToDisk: true,
             fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
             loadSynchronously: true
         )
         XCTAssertEqual(Set(reloaded.entries.map(\.messageID)), ["m1", "m2"])
@@ -196,6 +339,8 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
             keychain: keychain,
             persistsToDisk: true,
             fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
             loadSynchronously: false
         )
         wiped.wipe()
@@ -206,7 +351,14 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
     func test_groupOutboxStore_asyncLoadInvokesRestorationCallbackForDeliveryRecovery() async {
         let keychain = MockKeychain()
         let dir = makeTempDir()
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let suiteName = "cold-launch-outbox-recovery-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        let notificationCenter = NotificationCenter()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: dir)
+        }
         let fileURL = dir.appendingPathComponent("group_outbox_recovery.sealed")
 
         let groupID = Data(repeating: 0x44, count: 16)
@@ -214,6 +366,8 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
             keychain: keychain,
             persistsToDisk: true,
             fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
             loadSynchronously: true
         )
         _ = seeder.enqueue(GroupOutboxStore.Entry(
@@ -232,6 +386,8 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
             keychain: keychain,
             persistsToDisk: true,
             fileURL: fileURL,
+            defaults: defaults,
+            notificationCenter: notificationCenter,
             loadSynchronously: false
         )
         let exp = expectation(description: "onEntriesRestored fires after async outbox load")
