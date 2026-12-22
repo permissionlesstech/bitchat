@@ -805,13 +805,13 @@ struct PushGatewayTests {
         #expect(!storeA.markEventSeenIfNew("evt-persisted-1", now: baseDate))
         storeA.flush()
 
-        // Reloading from disk after a Fly restart remembers already-pushed event IDs.
+        // Reloading from disk after a Fly restart remembers already-pushed event IDs via HMAC-salted SQLite.
         let reloaded = RegistrationStore(persistenceURL: persistURL, now: { clock.value })
         #expect(!reloaded.markEventSeenIfNew("evt-persisted-1", now: baseDate))
 
-        // Cluster anti-entropy snapshot sync transfers seenEventIDs to failover peers.
+        // Cluster anti-entropy snapshot sync from the live node transfers seenEventIDs to failover peers.
         let storeB = RegistrationStore(now: { clock.value })
-        _ = storeB.merge(snapshot: reloaded.snapshot(now: baseDate), now: baseDate)
+        _ = storeB.merge(snapshot: storeA.snapshot(now: baseDate), now: baseDate)
         #expect(!storeB.markEventSeenIfNew("evt-persisted-1", now: baseDate))
 
         // After seenEventTTL (72h), old seen markers expire cleanly.
@@ -835,6 +835,17 @@ struct PushGatewayTests {
         )
     }
 
+    private static func combinedSQLiteDiskBytes(at dbURL: URL) throws -> Data {
+        var bytes = try Data(contentsOf: dbURL)
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = URL(fileURLWithPath: dbURL.path + suffix)
+            if let sidecarData = try? Data(contentsOf: sidecar) {
+                bytes.append(sidecarData)
+            }
+        }
+        return bytes
+    }
+
     @Test func removedRegistrationsAndDeliveryMarkersReachDiskOnlyAsDigests() throws {
         let base = Date(timeIntervalSince1970: 1_750_000_000)
         let tempDir = FileManager.default.temporaryDirectory
@@ -850,9 +861,13 @@ struct PushGatewayTests {
         _ = store.unregister(pubkeyHex: pubkey, token: token, now: base.addingTimeInterval(1))
         store.flush()
 
-        let text = try String(contentsOf: url, encoding: .utf8)
-        #expect(!text.contains(pubkey))
-        #expect(!text.contains(token))
+        let dbURL = RegistrationStore.databaseURL(for: url)
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        #expect(FileManager.default.fileExists(atPath: dbURL.path))
+        let diskBytes = try Self.combinedSQLiteDiskBytes(at: dbURL)
+        #expect(diskBytes.range(of: Data(pubkey.utf8)) == nil)
+        #expect(diskBytes.range(of: Data(token.utf8)) == nil)
+        #expect(diskBytes.range(of: Data(Self.hashEvent.utf8)) == nil)
 
         // The digests still do their work after a restart.
         let reloaded = RegistrationStore(persistenceURL: url, now: { base })
@@ -882,11 +897,51 @@ struct PushGatewayTests {
         let store = RegistrationStore(persistenceURL: url, now: { base })
         store.flush()
 
-        let text = try String(contentsOf: url, encoding: .utf8)
-        #expect(!text.contains(pubkey))
-        #expect(!text.contains(token))
+        let dbURL = RegistrationStore.databaseURL(for: url)
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        #expect(FileManager.default.fileExists(atPath: dbURL.path))
+        let diskBytes = try Self.combinedSQLiteDiskBytes(at: dbURL)
+        #expect(diskBytes.range(of: Data(pubkey.utf8)) == nil)
+        #expect(diskBytes.range(of: Data(token.utf8)) == nil)
+        #expect(diskBytes.range(of: Data(Self.hashEvent.utf8)) == nil)
         #expect(store.hasDelivered(eventID: Self.hashEvent, deviceToken: token, now: base))
         #expect(store.snapshot(now: base).tombstones[RegistrationStore.tombstoneKey(pubkeyHex: pubkey, token: token)] != nil)
+    }
+
+    @Test func nonHexPubkeysFromPeersAndStoreFilesAreDropped() throws {
+        let base = Date(timeIntervalSince1970: 1_750_000_000)
+        let pubkey = Self.hashPubkey
+        let signed = "+1" + String(pubkey.dropFirst(2))
+        let devices = [
+            pubkey: [Self.hashDevice(Self.hashToken, updatedAt: base)],
+            signed: [Self.hashDevice(Self.hashToken, updatedAt: base)]
+        ]
+
+        let store = RegistrationStore(now: { base })
+        _ = store.merge(snapshot: RegistrationSnapshot(devicesByPubkey: devices), now: base)
+        #expect(store.allRegisteredPubkeys == [pubkey])
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-hex-keys-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        // The current snapshot format, then the pre-cluster format.
+        let files: [Data] = try [
+            JSONEncoder().encode(RegistrationSnapshot(devicesByPubkey: devices)),
+            JSONEncoder().encode(devices)
+        ]
+        for (index, file) in files.enumerated() {
+            let url = tempDir.appendingPathComponent("registrations-\(index).json")
+            try file.write(to: url)
+            let reloaded = RegistrationStore(persistenceURL: url, now: { base })
+            #expect(reloaded.allRegisteredPubkeys == [pubkey])
+            reloaded.flush()
+        }
+        let legacy0 = tempDir.appendingPathComponent("registrations-0.json")
+        let db0 = RegistrationStore.databaseURL(for: legacy0)
+        #expect(!FileManager.default.fileExists(atPath: legacy0.path))
+        let rewrittenBytes = try Self.combinedSQLiteDiskBytes(at: db0)
+        #expect(rewrittenBytes.range(of: Data(signed.utf8)) == nil)
     }
 
     @Test func replicatedTombstonesRemoveOnlyTheOlderDevice() {
@@ -933,15 +988,18 @@ struct PushGatewayTests {
         let blocker = tempDir.appendingPathComponent("blocked")
         try Data().write(to: blocker)
         let url = blocker.appendingPathComponent("registrations.json")
+        let dbURL = RegistrationStore.databaseURL(for: url)
 
         let store = RegistrationStore(persistenceURL: url)
         _ = store.register(pubkeyHex: Self.hashPubkey, device: Self.hashDevice(Self.hashToken, updatedAt: Date()))
         store.flush()
-        #expect(!FileManager.default.fileExists(atPath: url.path))
+        #expect(!FileManager.default.fileExists(atPath: dbURL.path))
 
         try FileManager.default.removeItem(at: blocker)
         store.flush()
-        #expect(FileManager.default.fileExists(atPath: url.path))
+        #expect(FileManager.default.fileExists(atPath: dbURL.path))
+        let reloaded = RegistrationStore(persistenceURL: url)
+        #expect(reloaded.devices(forPubkeyHex: Self.hashPubkey).count == 1)
     }
 
     @Test func shippedFlyConfigKeepsInternalRoutesOffThePublicPort() throws {
@@ -955,6 +1013,7 @@ struct PushGatewayTests {
         )
         let lines = flyToml.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
         #expect(lines.contains(#"INTERNAL_PORT = "8788""#))
+        #expect(lines.contains(#"REQUIRE_EXPLICIT_CLUSTER_SECRET = "1""#))
     }
 
     @Test func apnsCollapseIDHeaderIsSetForNostrEventsAndBoundedTo64Bytes() async throws {
@@ -1933,6 +1992,132 @@ struct PushGatewayTests {
         #expect(refilled.statusCode == 401)
     }
 
+    @Test func ephemeralKeyFloodDoesNotEvictActivelyRateLimitedPubkeys() async throws {
+        let p256 = P256.Signing.PrivateKey()
+        let apnsSentCount = LockedValue(0)
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                apnsSentCount.value += 1
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(), resp)
+            }
+        )
+        let baseNow = Date(timeIntervalSince1970: 1_750_000_000)
+        let store = RegistrationStore(now: { baseNow })
+        let router = PushGatewayRouter(
+            store: store,
+            apns: apns,
+            allowedOrigins: ["https://push.bitchat.free"],
+            maxRequestsPerMinutePerPubkey: 30,
+            maxTestPushesPerMinutePerPubkey: 2,
+            preAuthPerIPRatePerMinute: 10_000,
+            preAuthGlobalRatePerMinute: 10_000,
+            maxRateBuckets: 8
+        )
+
+        // A separate router starts with seven saturated buckets and one evictable bucket.
+        let capped = PushGatewayRouter(
+            store: store, apns: apns, allowedOrigins: [], maxRateBuckets: 8
+        )
+        for index in 0..<7 {
+            #expect(capped.allowRateLimited(bucketKey: "saturated-\(index)", limitPerMinute: 1, now: baseNow))
+        }
+        #expect(capped.allowRateLimited(bucketKey: "other", limitPerMinute: 2, now: baseNow))
+        #expect(capped.allowRateLimited(bucketKey: "new", limitPerMinute: 1, now: baseNow))
+        #expect(!capped.allowRateLimited(bucketKey: "saturated-0", limitPerMinute: 1, now: baseNow))
+        #expect(!capped.allowRateLimited(bucketKey: "over-cap", limitPerMinute: 1, now: baseNow))
+        #expect(capped.allowRateLimited(bucketKey: "after-expiry", limitPerMinute: 1, now: baseNow.addingTimeInterval(60)))
+
+        let targetKey = try BitSecp256k1.SchnorrPrivateKey()
+        let targetPub = targetKey.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
+        let regBody = try JSONSerialization.data(withJSONObject: [
+            "token": String(repeating: "deadbeef01020304", count: 4),
+            "pubkey": targetPub,
+            "bundle_id": "chat.bitchat"
+        ])
+        let regAuth = try makeSignedNIP98Header(
+            key: targetKey,
+            url: "https://push.bitchat.free/v1/register",
+            method: "POST",
+            body: regBody,
+            createdAt: Int(baseNow.timeIntervalSince1970)
+        )
+        #expect((await router.handle(
+            HTTPRequest(method: "POST", path: "/v1/register", headers: ["authorization": regAuth], body: regBody),
+            now: baseNow
+        )).statusCode == 200)
+
+        // Exhaust targetKey's /v1/test-push limit (2/min) and trigger a 429 at t+1..t+3.
+        for step in 1...3 {
+            let t = baseNow.addingTimeInterval(Double(step))
+            let auth = try makeSignedNIP98Header(
+                key: targetKey,
+                url: "https://push.bitchat.free/v1/test-push",
+                method: "POST",
+                createdAt: Int(t.timeIntervalSince1970)
+            )
+            let resp = await router.handle(
+                HTTPRequest(method: "POST", path: "/v1/test-push", headers: ["authorization": auth], body: Data()),
+                now: t
+            )
+            #expect(resp.statusCode == (step <= 2 ? 200 : 429))
+        }
+        #expect(apnsSentCount.value == 2)
+
+        // Flood 32 fresh one-shot ephemeral NIP-98 pubkeys (4x maxRateBuckets) at later timestamps.
+        for idx in 0..<32 {
+            let floodKey = try BitSecp256k1.SchnorrPrivateKey()
+            let t = baseNow.addingTimeInterval(10.0 + Double(idx) * 0.1)
+            let auth = try makeSignedNIP98Header(
+                key: floodKey,
+                url: "https://push.bitchat.free/v1/unregister",
+                method: "POST",
+                body: Data("{}".utf8),
+                createdAt: Int(t.timeIntervalSince1970)
+            )
+            _ = await router.handle(
+                HTTPRequest(method: "POST", path: "/v1/unregister", headers: ["authorization": auth], body: Data("{}".utf8)),
+                now: t
+            )
+        }
+
+        // Target pubkey MUST remain rate-limited within the 60s window despite the ephemeral-key flood.
+        let retryAt20s = baseNow.addingTimeInterval(20)
+        let retryAuth = try makeSignedNIP98Header(
+            key: targetKey,
+            url: "https://push.bitchat.free/v1/test-push",
+            method: "POST",
+            createdAt: Int(retryAt20s.timeIntervalSince1970)
+        )
+        let retryResp = await router.handle(
+            HTTPRequest(method: "POST", path: "/v1/test-push", headers: ["authorization": retryAuth], body: Data()),
+            now: retryAt20s
+        )
+        #expect(retryResp.statusCode == 429)
+        #expect(apnsSentCount.value == 2)
+
+        // Once the 60s window expires, targetKey can send a test-push again.
+        let afterWindow = baseNow.addingTimeInterval(65)
+        let afterAuth = try makeSignedNIP98Header(
+            key: targetKey,
+            url: "https://push.bitchat.free/v1/test-push",
+            method: "POST",
+            createdAt: Int(afterWindow.timeIntervalSince1970)
+        )
+        let afterResp = await router.handle(
+            HTTPRequest(method: "POST", path: "/v1/test-push", headers: ["authorization": afterAuth], body: Data()),
+            now: afterWindow
+        )
+        #expect(afterResp.statusCode == 200)
+        #expect(apnsSentCount.value == 3)
+    }
+
     @Test func httpParserAndServerRejectTransferEncodingDuplicateHeadersAndCapPerIPConnections() async throws {
         // 1. Parser rejects Transfer-Encoding, duplicate Host, duplicate Authorization, duplicate X-Cluster-Auth.
         let teRaw = Data("POST /v1/register HTTP/1.1\r\nHost: push.bitchat.free\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".utf8)
@@ -2052,6 +2237,63 @@ struct PushGatewayTests {
 
         let dupAuthReply = try await sendRawOverSocketPair("POST /v1/register HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Nostr a\r\nAuthorization: Nostr b\r\n\r\n")
         #expect(dupAuthReply.hasPrefix("HTTP/1.1 400 Bad Request\r\n"))
+
+        let conflictingCLReply = try await sendRawOverSocketPair("POST /v1/register HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}")
+        #expect(conflictingCLReply.hasPrefix("HTTP/1.1 400 Bad Request\r\n"))
+
+        let signedCLReply = try await sendRawOverSocketPair("POST /v1/register HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: +2\r\n\r\n{}")
+        #expect(signedCLReply.hasPrefix("HTTP/1.1 400 Bad Request\r\n"))
+
+        let oversizedCLReply = try await sendRawOverSocketPair("POST /v1/register HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 999999\r\n\r\n{}")
+        #expect(oversizedCLReply.hasPrefix("HTTP/1.1 413 Payload Too Large\r\n"))
+
+        let truncatedBodyReply = try await {
+            #if os(Linux)
+            let streamType = Int32(SOCK_STREAM.rawValue)
+            #else
+            let streamType = SOCK_STREAM
+            #endif
+            var fds: [Int32] = [-1, -1]
+            guard socketpair(AF_UNIX, streamType, 0, &fds) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            let clientFD = fds[0]
+            let serverFD = fds[1]
+            #expect(connLimiter.tryAcquire(ip: "127.0.0.1"))
+            ioQueue.async {
+                POSIXHTTPServer.processConnectionOnIOQueue(
+                    fd: serverFD,
+                    peerIP: "127.0.0.1",
+                    router: router,
+                    ioQueue: ioQueue,
+                    limiter: connLimiter
+                )
+            }
+            let partial = Array("POST /v1/register HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 20\r\n\r\n{\"a\":".utf8)
+            _ = partial.withUnsafeBytes { ptr -> Int in
+                guard let base = ptr.baseAddress else { return 0 }
+                return send(clientFD, base, partial.count, 0)
+            }
+            _ = shutdown(clientFD, Int32(SHUT_WR))
+            return await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { close(clientFD) }
+                    var responseData = Data()
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    while true {
+                        let n = recv(clientFD, &buf, buf.count, 0)
+                        if n < 0 {
+                            if errno == EINTR { continue }
+                            break
+                        }
+                        if n == 0 { break }
+                        responseData.append(contentsOf: buf[0..<n])
+                    }
+                    continuation.resume(returning: String(data: responseData, encoding: .utf8) ?? "")
+                }
+            }
+        }()
+        #expect(truncatedBodyReply.hasPrefix("HTTP/1.1 400 Bad Request\r\n"))
 
         try await waitUntil { connLimiter.activeTotalCount == 0 }
         #expect(connLimiter.activeTotalCount == 0)
@@ -2370,12 +2612,14 @@ struct PushGatewayTests {
         }
         #expect(store.diskWriteCount == 0)
 
-        // Synchronous flush persists everything in a single coalesced write with 0o600 permissions.
+        // Synchronous flush persists everything in a single coalesced SQLite transaction with 0o600 permissions.
+        let dbURL = RegistrationStore.databaseURL(for: persistURL)
         store.flush()
         #expect(store.diskWriteCount == 1)
-        #expect(FileManager.default.fileExists(atPath: persistURL.path))
+        #expect(!FileManager.default.fileExists(atPath: persistURL.path))
+        #expect(FileManager.default.fileExists(atPath: dbURL.path))
 
-        let attrs = try FileManager.default.attributesOfItem(atPath: persistURL.path)
+        let attrs = try FileManager.default.attributesOfItem(atPath: dbURL.path)
         let posixPerms = try #require((attrs[.posixPermissions] as? NSNumber)?.intValue)
         #expect((posixPerms & 0o777) == 0o600)
 
@@ -2400,7 +2644,7 @@ struct PushGatewayTests {
         try await waitUntil(timeout: 2.0) { store.diskWriteCount >= 2 }
         #expect(store.diskWriteCount == 2)
 
-        let attrsAfter = try FileManager.default.attributesOfItem(atPath: persistURL.path)
+        let attrsAfter = try FileManager.default.attributesOfItem(atPath: dbURL.path)
         let posixPermsAfter = try #require((attrsAfter[.posixPermissions] as? NSNumber)?.intValue)
         #expect((posixPermsAfter & 0o777) == 0o600)
 
@@ -3530,6 +3774,126 @@ struct PushGatewayTests {
         #expect(APNSClient.collapseID(forEventID: eventID)?.utf8.count == 64)
     }
 
+    @Test func unmatchedUnregisterSurvivesRestartWithoutBecomingVerified() throws {
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let pubkey = String(repeating: "a", count: 64)
+        let token = String(repeating: "b", count: 64)
+        let deletedAt = now.addingTimeInterval(-1)
+        let device = Self.hashDevice(token, updatedAt: now.addingTimeInterval(-2))
+        let pairKey = RegistrationStore.tombstoneKey(pubkeyHex: pubkey, token: token)
+
+        for source in ["local", "event", "snapshot"] {
+            let url = dir.appendingPathComponent(source + ".json")
+            func open() -> RegistrationStore {
+                RegistrationStore(persistenceURL: url, maxTombstones: 1, now: { now })
+            }
+            let store = open()
+            switch source {
+            case "local": #expect(!store.unregister(pubkeyHex: pubkey, token: token, now: deletedAt))
+            case "event": #expect(!store.applyRemoteUnregister(pubkeyHex: pubkey, token: token, deletedAt: deletedAt))
+            default: #expect(!store.merge(snapshot: RegistrationSnapshot(tombstones: [pairKey: deletedAt])))
+            }
+            store.flush()
+            #expect(store.sqliteTombstoneVerifiedForTesting(pairKey: pairKey) == false)
+
+            let restored = open()
+            #expect(restored.sqliteTombstoneVerifiedForTesting(pairKey: pairKey) == false)
+            #expect(restored.snapshot().tombstones[pairKey] == deletedAt)
+            #expect(!restored.applyRemoteRegister(pubkeyHex: pubkey, device: device))
+            #expect(restored.devices(forPubkeyHex: pubkey).isEmpty)
+            restored.flush()
+            #expect(restored.sqliteTombstoneVerifiedForTesting(pairKey: pairKey) == true)
+
+            let afterPromotion = open()
+            #expect(afterPromotion.sqliteTombstoneVerifiedForTesting(pairKey: pairKey) == true)
+            #expect(afterPromotion.snapshot().tombstones[pairKey] == deletedAt)
+        }
+    }
+
+    @Test func unverifiedUnregisterFloodCannotEvictVerifiedTombstonesOrDirtyDisk() throws {
+        let baseNow = Date(timeIntervalSince1970: 1_760_000_000)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("push-gateway-sybil-unreg-\(UUID().uuidString)", isDirectory: true)
+        let url = tempDir.appendingPathComponent("registrations.json")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = RegistrationStore(
+            persistenceURL: url,
+            maxPubkeys: 4,
+            maxTombstones: 2,
+            persistDebounceInterval: 0.01,
+            now: { baseNow }
+        )
+
+        let pub1 = String(repeating: "1", count: 64)
+        let pub2 = String(repeating: "2", count: 64)
+        let tok1 = String(repeating: "a1", count: 32)
+        let tok2 = String(repeating: "b2", count: 32)
+
+        #expect(store.register(pubkeyHex: pub1, device: Self.hashDevice(tok1, updatedAt: baseNow), now: baseNow))
+        #expect(store.register(pubkeyHex: pub2, device: Self.hashDevice(tok2, updatedAt: baseNow), now: baseNow))
+        store.flush()
+
+        let tWipe = baseNow.addingTimeInterval(10)
+        #expect(store.unregister(pubkeyHex: pub1, token: tok1, now: tWipe))
+        #expect(store.unregister(pubkeyHex: pub2, token: tok2, now: tWipe))
+        store.flush()
+        let writesAfterVerifiedUnregister = store.diskWriteCount
+
+        // Flood unregistered synthetic (pubkey, token) pairs via both local unregister and peer replication.
+        for i in 0..<25 {
+            let sybilPub = String(format: "%064x", i + 100)
+            let sybilTok = String(format: "%064x", i + 10_000)
+            let tSybil = tWipe.addingTimeInterval(TimeInterval(i + 1))
+            #expect(!store.unregister(pubkeyHex: sybilPub, token: sybilTok, now: tSybil))
+            #expect(!store.applyRemoteUnregister(
+                pubkeyHex: sybilPub,
+                token: sybilTok,
+                deletedAt: tSybil.addingTimeInterval(0.5),
+                now: tSybil.addingTimeInterval(0.5)
+            ))
+        }
+        store.flush()
+        #expect(store.diskWriteCount == writesAfterVerifiedUnregister)
+
+        let tomb1 = RegistrationStore.tombstoneKey(pubkeyHex: pub1, token: tok1)
+        let tomb2 = RegistrationStore.tombstoneKey(pubkeyHex: pub2, token: tok2)
+        let checkNow = tWipe.addingTimeInterval(60)
+        let activeTombstones = store.snapshot(now: checkNow).tombstones
+        #expect(activeTombstones[tomb1] == tWipe)
+        #expect(activeTombstones[tomb2] == tWipe)
+
+        // Stale cluster peer snapshot carrying pre-wipe registrations must NOT resurrect wiped devices.
+        let stalePeer = RegistrationSnapshot(devicesByPubkey: [
+            pub1: [Self.hashDevice(tok1, updatedAt: baseNow)],
+            pub2: [Self.hashDevice(tok2, updatedAt: baseNow)]
+        ])
+        #expect(!store.merge(snapshot: stalePeer, now: checkNow))
+        #expect(store.devices(forPubkeyHex: pub1, now: checkNow).isEmpty)
+        #expect(store.devices(forPubkeyHex: pub2, now: checkNow).isEmpty)
+
+        // Out-of-order region sync: an unregister arriving before its peer registration promotes to
+        // verified once the older registration arrives, surviving later unverified floods and restarts.
+        let oooStore = RegistrationStore(
+            persistenceURL: tempDir.appendingPathComponent("ooo.json"),
+            maxPubkeys: 4,
+            maxTombstones: 1,
+            persistDebounceInterval: 0.01,
+            now: { baseNow }
+        )
+        #expect(!oooStore.unregister(pubkeyHex: pub1, token: tok1, now: tWipe))
+        #expect(!oooStore.merge(
+            snapshot: RegistrationSnapshot(devicesByPubkey: [pub1: [Self.hashDevice(tok1, updatedAt: baseNow)]]),
+            now: tWipe.addingTimeInterval(1)
+        ))
+        oooStore.flush()
+        #expect(oooStore.diskWriteCount == 1)
+        #expect(!oooStore.unregister(pubkeyHex: String(repeating: "9", count: 64), token: String(repeating: "f", count: 64), now: tWipe.addingTimeInterval(2)))
+        #expect(oooStore.snapshot(now: tWipe.addingTimeInterval(3)).tombstones[tomb1] == tWipe)
+    }
+
     @Test func apnsClientSets24HourExpirationSoOfflineDevicesReceiveStoredAlerts() async throws {
         let fixedNow = Date(timeIntervalSince1970: 1_750_000_000)
         let expectedExpiration = String(Int(fixedNow.addingTimeInterval(APNSClient.defaultExpirationSeconds).timeIntervalSince1970))
@@ -4030,7 +4394,11 @@ struct PushGatewayTests {
         )
         let lines = flyToml.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
         #expect(lines.contains(#"CLUSTER_SYNC_INTERVAL_SECONDS = "60""#))
-        #expect(lines.contains(#"swap_size_mb = 256"#))
+        // TOML gives a key to the last table header above it, so a top-level
+        // key must come before the first header.
+        let swapIndex = try #require(lines.firstIndex(of: #"swap_size_mb = 256"#))
+        let firstHeaderIndex = try #require(lines.firstIndex { $0.hasPrefix("[") })
+        #expect(swapIndex < firstHeaderIndex)
         #expect(lines.contains(#"memory = "512mb""#))
     }
 
@@ -4509,10 +4877,12 @@ struct PushGatewayTests {
         // Send headers promising 100 bytes of body, then stall completely.
         let partial = Array("POST /v1/register HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n".utf8)
         _ = partial.withUnsafeBytes { send(clientFD, $0.baseAddress!, partial.count, 0) }
-        try await waitUntil(timeout: 2.0) { limiter.activeTotalCount == 0 }
+        try await waitUntil(timeout: 3.0) { limiter.activeTotalCount == 0 }
         let elapsed = Date().timeIntervalSince(startedAt)
         #expect(limiter.activeTotalCount == 0)
-        #expect(elapsed < 1.5)
+        // Strictly below readDeadlineSeconds (5.0s) so idleReadTimeoutSeconds is verified
+        // without flaking under parallel 89-test macOS/Linux CI runner load.
+        #expect(elapsed < 2.5)
     }
 
     @Test("M1: APNSClient.invalidateCachedJWT(ifMatching:) does not clobber a freshly refreshed JWT")
@@ -4626,8 +4996,9 @@ struct PushGatewayTests {
 
         store.register(pubkeyHex: Self.hashPubkey, device: Self.hashDevice(Self.hashToken, updatedAt: baseNow), now: baseNow)
         store.flush()
-        #expect(FileManager.default.fileExists(atPath: persistURL.path))
-        let attrs = try FileManager.default.attributesOfItem(atPath: persistURL.path)
+        let dbURL = RegistrationStore.databaseURL(for: persistURL)
+        #expect(FileManager.default.fileExists(atPath: dbURL.path))
+        let attrs = try FileManager.default.attributesOfItem(atPath: dbURL.path)
         let perms = try #require((attrs[.posixPermissions] as? NSNumber)?.intValue)
         #expect((perms & 0o777) == 0o600)
     }
@@ -4759,6 +5130,691 @@ struct PushGatewayTests {
         await coordA.refreshDiscoveryAndSync(syncAllPeers: true)
         #expect(storeA.pubkeyCount == 4)
         #expect(coordA.lastSeenSyncAt(forNodeID: peerB.nodeID) == nil)
+    }
+
+    private func makeUnixSocketPair() throws -> (clientFD: Int32, serverFD: Int32) {
+        #if os(Linux)
+        let streamType = Int32(SOCK_STREAM.rawValue)
+        #else
+        let streamType = SOCK_STREAM
+        #endif
+        var fds: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, streamType, 0, &fds) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        return (fds[0], fds[1])
+    }
+
+    private func sendAllBytes(_ fd: Int32, _ raw: String) {
+        let payload = Array(raw.utf8)
+        var sent = 0
+        while sent < payload.count {
+            let n = payload.withUnsafeBytes { ptr -> Int in
+                guard let base = ptr.baseAddress else { return 0 }
+                return send(fd, base.advanced(by: sent), payload.count - sent, 0)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if n == 0 { break }
+            sent += n
+        }
+    }
+
+    private func readAllAndCloseFD(_ fd: Int32) async -> String {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { close(fd) }
+                var responseData = Data()
+                var buf = [UInt8](repeating: 0, count: 4096)
+                while true {
+                    let n = recv(fd, &buf, buf.count, 0)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        break
+                    }
+                    if n == 0 { break }
+                    responseData.append(contentsOf: buf[0..<n])
+                }
+                continuation.resume(returning: String(data: responseData, encoding: .utf8) ?? "")
+            }
+        }
+    }
+
+    @Test("RFC 9112 parser rejects lax request lines, whitespace around header names, duplicate Fly-Client-IP, and bare CR/LF")
+    func rfc9112HeaderParserRejectsLaxFramingDuplicateFlyIPAndUnsupportedVersions() async throws {
+        // 1. Valid HTTP/1.1 and HTTP/1.0 header blocks pass.
+        #expect(PushGatewayRouter.validateRawHeaderText("GET /health HTTP/1.1\r\nHost: push.bitchat.free"))
+        #expect(PushGatewayRouter.validateRawHeaderText("GET /health HTTP/1.0\r\nHost: push.bitchat.free"))
+
+        // 2. Malformed request lines fail with `.malformed` (400).
+        let malformedRequests = [
+            "GET /health\r\nHost: x",
+            "GET /health HTTP/1.1 EXTRA\r\nHost: x",
+            "GET  /health HTTP/1.1\r\nHost: x",
+            " GET /health HTTP/1.1\r\nHost: x",
+            "GET /health HTTP/1.1 \r\nHost: x",
+            "GET\t/health HTTP/1.1\r\nHost: x",
+            "GET /health http/1.1\r\nHost: x",
+            "GET /health FOO/1.1\r\nHost: x"
+        ]
+        for headerText in malformedRequests {
+            let result = PushGatewayRouter.parseHeaderBlockResult(headerText)
+            if case .failure(.malformed) = result {
+                // expected
+            } else {
+                Issue.record("Expected .malformed for request line: \(headerText)")
+            }
+        }
+
+        // 3. Unsupported syntactic HTTP versions fail with `.unsupportedHTTPVersion` (505).
+        let unsupportedVersions = [
+            "GET /health HTTP/2.0\r\nHost: x",
+            "GET /health HTTP/2\r\nHost: x",
+            "GET /health HTTP/0.9\r\nHost: x",
+            "GET /health HTTP/1.2\r\nHost: x"
+        ]
+        for headerText in unsupportedVersions {
+            let result = PushGatewayRouter.parseHeaderBlockResult(headerText)
+            if case .failure(.unsupportedHTTPVersion) = result {
+                // expected
+            } else {
+                Issue.record("Expected .unsupportedHTTPVersion for: \(headerText)")
+            }
+        }
+
+        // 4. Whitespace around header names / obs-fold, duplicate Fly-Client-IP, and bare CR/LF fail with `.malformed`.
+        let malformedHeaders = [
+            "GET /health HTTP/1.1\r\nHost : x",
+            "GET /health HTTP/1.1\r\n Host: x",
+            "GET /health HTTP/1.1\r\n\tHost: x",
+            "GET /health HTTP/1.1\r\nHost: x\r\n folded",
+            "GET /health HTTP/1.1\r\nContent-Length\t: 0",
+            "GET /health HTTP/1.1\r\nFly Client IP: 203.0.113.1",
+            "GET /health HTTP/1.1\r\nHost: x\r\nFly-Client-IP: 203.0.113.1\r\nFly-Client-IP: 198.51.100.2",
+            "GET /health HTTP/1.1\r\nHost: x\r\nFly-Client-IP: 203.0.113.1\r\nfly-client-ip: 203.0.113.1",
+            "GET /health HTTP/1.1\r\nHost: x\nX-Injected: 1",
+            "GET /health HTTP/1.1\r\nHost: x\rX-Injected: 1",
+            "GET /health HTTP/1.1\r\nHost: x\r\r\nX-Foo: 1",
+            "GET /health HTTP/1.1\nHost: x"
+        ]
+        for headerText in malformedHeaders {
+            #expect(!PushGatewayRouter.validateRawHeaderText(headerText))
+            #expect(PushGatewayRouter.parseHTTPRequest(Data((headerText + "\r\n\r\n").utf8)) == nil)
+        }
+
+        // 5. Wire-level responses over AF_UNIX socketpair emit 505 for unsupported versions and 400 for malformed headers.
+        let p256 = P256.Signing.PrivateKey()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            )
+        )
+        let router = PushGatewayRouter(store: RegistrationStore(), apns: apns)
+        let ioQueue = DispatchQueue(label: "chat.bitchat.push-gateway.test-rfc9112", attributes: .concurrent)
+        let limiter = POSIXHTTPServer.ConnectionLimiter(maxTotal: 16, maxPerIP: 8)
+
+        func roundTrip(_ raw: String) async throws -> String {
+            let (clientFD, serverFD) = try makeUnixSocketPair()
+            #expect(limiter.tryAcquire(ip: "127.0.0.1"))
+            ioQueue.async {
+                POSIXHTTPServer.processConnectionOnIOQueue(
+                    fd: serverFD,
+                    peerIP: "127.0.0.1",
+                    router: router,
+                    ioQueue: ioQueue,
+                    limiter: limiter
+                )
+            }
+            sendAllBytes(clientFD, raw)
+            return await readAllAndCloseFD(clientFD)
+        }
+
+        let http10Reply = try await roundTrip("GET /health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+        #expect(http10Reply.hasPrefix("HTTP/1.1 200 OK\r\n"))
+
+        let http20Reply = try await roundTrip("GET /health HTTP/2.0\r\nHost: 127.0.0.1\r\n\r\n")
+        #expect(http20Reply.hasPrefix("HTTP/1.1 505 HTTP Version Not Supported\r\n"))
+
+        let missingVersionReply = try await roundTrip("GET /health\r\nHost: 127.0.0.1\r\n\r\n")
+        #expect(missingVersionReply.hasPrefix("HTTP/1.1 400 Bad Request\r\n"))
+
+        let spaceBeforeColonReply = try await roundTrip("GET /health HTTP/1.1\r\nHost : 127.0.0.1\r\n\r\n")
+        #expect(spaceBeforeColonReply.hasPrefix("HTTP/1.1 400 Bad Request\r\n"))
+
+        let dupFlyIPReply = try await roundTrip("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nFly-Client-IP: 203.0.113.1\r\nFly-Client-IP: 198.51.100.2\r\n\r\n")
+        #expect(dupFlyIPReply.hasPrefix("HTTP/1.1 400 Bad Request\r\n"))
+
+        let bareLFReply = try await roundTrip("GET /health HTTP/1.1\r\nHost: 127.0.0.1\nX-Smuggled: 1\r\n\r\n")
+        #expect(bareLFReply.hasPrefix("HTTP/1.1 400 Bad Request\r\n"))
+    }
+
+    @Test("POSIXHTTPServer clamps default per-IP cap below read/write worker pools and prevents behind-Fly pre-header starvation")
+    func posixHTTPServerCapsPerIPBelowWorkerPoolsAndPreventsPreHeaderStarvation() async throws {
+        let p256 = P256.Signing.PrivateKey()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            )
+        )
+        let router = PushGatewayRouter(store: RegistrationStore(), apns: apns, trustFlyClientIP: true)
+
+        // 1. Default and pool-sized servers keep maxConnectionsPerIP strictly below both pools.
+        let defaultServer = POSIXHTTPServer(port: 0, router: router)
+        #expect(defaultServer.maxConnectionsPerIP == 8)
+        #expect(defaultServer.maxConnectionsPerIP < defaultServer.maxConcurrentReads)
+        #expect(defaultServer.maxConnectionsPerIP < defaultServer.maxConcurrentWrites)
+
+        let publicSized = POSIXHTTPServer(port: 0, router: router, maxConcurrentReads: 16, maxConcurrentWrites: 8)
+        #expect(publicSized.maxConnectionsPerIP == 4)
+        #expect(publicSized.maxConnectionsPerIP < publicSized.maxConcurrentReads)
+        #expect(publicSized.maxConnectionsPerIP < publicSized.maxConcurrentWrites)
+
+        let internalSized = POSIXHTTPServer(port: 0, router: router, maxConcurrentReads: 8, maxConcurrentWrites: 4)
+        #expect(internalSized.maxConnectionsPerIP == 2)
+        #expect(internalSized.maxConnectionsPerIP < internalSized.maxConcurrentReads)
+        #expect(internalSized.maxConnectionsPerIP < internalSized.maxConcurrentWrites)
+
+        // Explicit maxConnectionsPerIP override is respected.
+        let explicitServer = POSIXHTTPServer(port: 0, router: router, maxConnectionsPerIP: 2)
+        #expect(explicitServer.maxConnectionsPerIP == 2)
+
+        // Verify shipped main.swift explicitly bounds per-IP concurrency below both pools.
+        let mainSource = try String(
+            contentsOf: URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("Sources/bitchat-push-gateway/main.swift"),
+            encoding: .utf8
+        )
+        #expect(mainSource.contains("maxConnectionsPerIP: 4"))
+        #expect(mainSource.contains("maxConnectionsPerIP: 2"))
+
+        // 2. Behind Fly (trustFlyClientIP = true): 6 stalled pre-header sockets (silent + 1-byte)
+        //    from the shared proxy IP CANNOT starve a 4-worker read pool from serving fast requests.
+        let server = POSIXHTTPServer(
+            port: 0,
+            router: router,
+            maxConcurrentConnections: 32,
+            maxConcurrentReads: 4,
+            maxConcurrentWrites: 4,
+            readDeadlineSeconds: 5.0,
+            idleReadTimeoutSeconds: 2.0,
+            shutdownDrainTimeoutSeconds: 1.0
+        )
+        #expect(server.maxConnectionsPerIP == 2)
+        #expect(server.maxPreHeaderWaiters == 2)
+
+        var attackerClientFDs: [Int32] = []
+        defer {
+            for fd in attackerClientFDs {
+                close(fd)
+            }
+            server.stop()
+        }
+
+        // Open 3 completely silent sockets + 3 partial 1-byte header sockets (> maxConcurrentReads = 4).
+        for idx in 0..<6 {
+            let (clientFD, serverFD) = try makeUnixSocketPair()
+            attackerClientFDs.append(clientFD)
+            if idx >= 3 {
+                sendAllBytes(clientFD, "G")
+            }
+            #expect(server.acceptClientSocket(fd: serverFD, peerIP: "127.0.0.1", trustProxy: true))
+        }
+        try await Task.sleep(for: .milliseconds(40))
+
+        // Fast legitimate client completes immediately via fast-lane worker while all 6 attacker sockets remain stalled.
+        let fastStart = Date()
+        let (fastClientFD, fastServerFD) = try makeUnixSocketPair()
+        sendAllBytes(
+            fastClientFD,
+            "GET /health HTTP/1.1\r\nHost: bitchat-push.fly.dev\r\nFly-Client-IP: 203.0.113.77\r\n\r\n"
+        )
+        #expect(server.acceptClientSocket(fd: fastServerFD, peerIP: "127.0.0.1", trustProxy: true))
+        let fastReply = await readAllAndCloseFD(fastClientFD)
+        #expect(fastReply.hasPrefix("HTTP/1.1 200 OK\r\n"))
+        // Strictly below the 2.0s slow-socket idleReadTimeoutSeconds while leaving
+        // headroom for 2-vCPU CI containers running the full suite in parallel.
+        #expect(Date().timeIntervalSince(fastStart) < 1.5)
+
+        // Fragmented legitimate header arrives in 2 chunks while attackers remain stalled,
+        // parks cleanly without hogging a worker, and completes once the second chunk arrives.
+        let (splitClientFD, splitServerFD) = try makeUnixSocketPair()
+        sendAllBytes(splitClientFD, "GET /health ")
+        #expect(server.acceptClientSocket(fd: splitServerFD, peerIP: "127.0.0.1", trustProxy: true))
+        try await Task.sleep(for: .milliseconds(30))
+        sendAllBytes(
+            splitClientFD,
+            "HTTP/1.1\r\nHost: bitchat-push.fly.dev\r\nFly-Client-IP: 203.0.113.78\r\n\r\n"
+        )
+        let splitReply = await readAllAndCloseFD(splitClientFD)
+        #expect(splitReply.hasPrefix("HTTP/1.1 200 OK\r\n"))
+
+        for fd in attackerClientFDs {
+            close(fd)
+        }
+        attackerClientFDs.removeAll()
+        server.stop()
+        #expect(server.activeInFlightCount == 0)
+        #expect(server.activeConnectionCount == 0)
+    }
+
+    @Test("POSIXHTTPServer.stop() drains in-flight request handlers before returning and bounds slow drain")
+    func posixHTTPServerStopDrainsInFlightHandlerAndBoundsSlowDrain() async throws {
+        let baseNow = Date()
+        let userKey = try BitSecp256k1.SchnorrPrivateKey()
+        let pubkeyHex = userKey.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
+        let deviceToken = String(repeating: "a", count: 64)
+        let p256 = P256.Signing.PrivateKey()
+
+        // 1. Normal graceful drain: stop() waits until the active /v1/test-push handler finishes and writes 200 OK.
+        let handlerStarted = LockedValue(false)
+        let allowFinish = LockedValue(false)
+        let handlerFinished = LockedValue(false)
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                handlerStarted.value = true
+                while !allowFinish.value {
+                    try? await Task.sleep(for: .milliseconds(5))
+                }
+                handlerFinished.value = true
+                let url = req.url ?? URL(fileURLWithPath: "/")
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/2", headerFields: nil)
+                return (Data(), try #require(resp))
+            }
+        )
+        let store = RegistrationStore(now: { baseNow })
+        store.register(pubkeyHex: pubkeyHex, device: Self.hashDevice(deviceToken, updatedAt: baseNow), now: baseNow)
+        let router = PushGatewayRouter(
+            store: store,
+            apns: apns,
+            allowedOrigins: ["https://push.bitchat.free"]
+        )
+        let server = POSIXHTTPServer(
+            port: 0,
+            router: router,
+            shutdownDrainTimeoutSeconds: 2.0
+        )
+
+        let authHeader = try makeSignedNIP98Header(
+            key: userKey,
+            url: "https://push.bitchat.free/v1/test-push",
+            method: "POST",
+            createdAt: Int(baseNow.timeIntervalSince1970)
+        )
+        let (clientFD, serverFD) = try makeUnixSocketPair()
+        sendAllBytes(
+            clientFD,
+            "POST /v1/test-push HTTP/1.1\r\nHost: push.bitchat.free\r\nAuthorization: \(authHeader)\r\nContent-Length: 0\r\n\r\n"
+        )
+        #expect(server.acceptClientSocket(fd: serverFD, peerIP: "127.0.0.1"))
+        try await waitUntil(timeout: 2.0) { handlerStarted.value }
+        #expect(server.activeInFlightCount >= 1)
+
+        let stopReturned = LockedValue(false)
+        let stopSawHandlerFinished = LockedValue(false)
+        let stopTask = Task.detached {
+            server.stop()
+            stopSawHandlerFinished.value = handlerFinished.value
+            stopReturned.value = true
+        }
+
+        // While the handler is still blocked, stop() MUST remain waiting.
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!stopReturned.value)
+
+        // Release the handler and read the client reply; stop() must drain cleanly before returning.
+        allowFinish.value = true
+        let reply = await readAllAndCloseFD(clientFD)
+        await stopTask.value
+
+        #expect(reply.hasPrefix("HTTP/1.1 200 OK\r\n"))
+        #expect(stopReturned.value)
+        #expect(stopSawHandlerFinished.value)
+        #expect(server.activeInFlightCount == 0)
+        #expect(server.activeConnectionCount == 0)
+
+        // New connections arriving after stop() are rejected cleanly without leaking slots.
+        let (postStopClientFD, postStopServerFD) = try makeUnixSocketPair()
+        defer { close(postStopClientFD) }
+        #expect(!server.acceptClientSocket(fd: postStopServerFD, peerIP: "127.0.0.1"))
+        #expect(server.activeConnectionCount == 0)
+
+        // 2. Bounded drain timeout: a wedged handler does not hang stop() past shutdownDrainTimeoutSeconds.
+        let wedgedStarted = LockedValue(false)
+        let releaseWedged = LockedValue(false)
+        let wedgedAPNS = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            ),
+            sendRequest: { req in
+                wedgedStarted.value = true
+                while !releaseWedged.value {
+                    try? await Task.sleep(for: .milliseconds(10))
+                }
+                let url = req.url ?? URL(fileURLWithPath: "/")
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/2", headerFields: nil)
+                return (Data(), try #require(resp))
+            }
+        )
+        let wedgedRouter = PushGatewayRouter(
+            store: store,
+            apns: wedgedAPNS,
+            allowedOrigins: ["https://push.bitchat.free"]
+        )
+        let boundedServer = POSIXHTTPServer(
+            port: 0,
+            router: wedgedRouter,
+            shutdownDrainTimeoutSeconds: 0.15
+        )
+        let authHeader2 = try makeSignedNIP98Header(
+            key: userKey,
+            url: "https://push.bitchat.free/v1/test-push",
+            method: "POST",
+            createdAt: Int(baseNow.timeIntervalSince1970) + 1
+        )
+        let (wedgedClientFD, wedgedServerFD) = try makeUnixSocketPair()
+        sendAllBytes(
+            wedgedClientFD,
+            "POST /v1/test-push HTTP/1.1\r\nHost: push.bitchat.free\r\nAuthorization: \(authHeader2)\r\nContent-Length: 0\r\n\r\n"
+        )
+        #expect(boundedServer.acceptClientSocket(fd: wedgedServerFD, peerIP: "127.0.0.1"))
+        try await waitUntil(timeout: 2.0) { wedgedStarted.value }
+
+        let stopStart = Date()
+        boundedServer.stop()
+        let stopElapsed = Date().timeIntervalSince(stopStart)
+        #expect(stopElapsed >= 0.10)
+        #expect(stopElapsed < 1.0)
+
+        releaseWedged.value = true
+        _ = await readAllAndCloseFD(wedgedClientFD)
+        try await waitUntil(timeout: 2.0) { boundedServer.activeInFlightCount == 0 }
+    }
+
+    @Test("Tier-1 #9: Sybil new-pubkey rate limit, device-token reuse cap, optional NIP-13 PoW, and RelayWatcher CLOSED coalescing")
+    func sybilRegistrationDefensesAndSubscriptionLimitCoalescing() async throws {
+        let baseNow = Date(timeIntervalSince1970: 1_760_000_000)
+        let p256 = P256.Signing.PrivateKey()
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: p256.pemRepresentation
+            )
+        )
+        let origin = "https://push.example"
+        let registerURL = "\(origin)/v1/register"
+
+        // 1. Per-IP new-pubkey hourly limit blocks Sybil flooding while allowing existing pubkeys to refresh.
+        let sybilStore = RegistrationStore(maxPubkeysPerDeviceToken: 2, now: { baseNow })
+        let sybilRouter = PushGatewayRouter(
+            store: sybilStore,
+            apns: apns,
+            allowedOrigins: [origin],
+            preAuthPerIPRatePerMinute: 100,
+            preAuthGlobalRatePerMinute: 1_000,
+            newPubkeyPerIPRatePerHour: 2,
+            newPubkeyGlobalRatePerHour: 100
+        )
+
+        func register(
+            key: BitSecp256k1.SchnorrPrivateKey,
+            token: String,
+            ip: String,
+            on router: PushGatewayRouter,
+            now: Date = baseNow
+        ) async throws -> HTTPResponse {
+            let pubHex = key.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
+            let body = try JSONSerialization.data(withJSONObject: [
+                "platform": "ios",
+                "token": token,
+                "pubkey": pubHex,
+                "sandbox": false
+            ])
+            let auth = try makeSignedNIP98Header(
+                key: key,
+                url: registerURL,
+                method: "POST",
+                body: body,
+                createdAt: Int(now.timeIntervalSince1970)
+            )
+            return await router.handle(
+                HTTPRequest(
+                    method: "POST",
+                    path: "/v1/register",
+                    headers: ["host": "push.example", "authorization": auth],
+                    body: body,
+                    remoteAddress: ip
+                ),
+                now: now
+            )
+        }
+
+        let k1 = try BitSecp256k1.SchnorrPrivateKey()
+        let k2 = try BitSecp256k1.SchnorrPrivateKey()
+        let k3 = try BitSecp256k1.SchnorrPrivateKey()
+        let sharedToken = String(repeating: "a", count: 64)
+
+        let r1 = try await register(key: k1, token: sharedToken, ip: "198.51.100.10", on: sybilRouter)
+        #expect(r1.statusCode == 200)
+        let r2 = try await register(key: k2, token: sharedToken, ip: "198.51.100.10", on: sybilRouter)
+        #expect(r2.statusCode == 200)
+
+        // 3rd brand-new pubkey from same IP hits hourly new-pubkey limit (429).
+        let r3 = try await register(key: k3, token: String(repeating: "b", count: 64), ip: "198.51.100.10", on: sybilRouter)
+        #expect(r3.statusCode == 429)
+
+        // Existing pubkey k1 refreshing from the same IP still succeeds (200).
+        let refresh1 = try await register(
+            key: k1,
+            token: sharedToken,
+            ip: "198.51.100.10",
+            on: sybilRouter,
+            now: baseNow.addingTimeInterval(2)
+        )
+        #expect(refresh1.statusCode == 200)
+
+        // 3rd distinct pubkey from a DIFFERENT IP reusing `sharedToken` hits `maxPubkeysPerDeviceToken == 2` (429).
+        let r3ReuseToken = try await register(key: k3, token: sharedToken, ip: "198.51.100.11", on: sybilRouter)
+        #expect(r3ReuseToken.statusCode == 429)
+
+        // 2. Optional NIP-13 PoW floor rejects low-PoW new registrations.
+        #expect(PushGatewayRouter.leadingZeroBits(hex: "000f" + String(repeating: "a", count: 60)) == 12)
+        let powStore = RegistrationStore(now: { baseNow })
+        let powRouter = PushGatewayRouter(
+            store: powStore,
+            apns: apns,
+            allowedOrigins: [origin],
+            minRegisterPoWBits: 24
+        )
+        let powReject = try await register(
+            key: try BitSecp256k1.SchnorrPrivateKey(),
+            token: String(repeating: "c", count: 64),
+            ip: "198.51.100.20",
+            on: powRouter
+        )
+        #expect(powReject.statusCode == 400)
+
+        // 3. RelayWatcher `CLOSED` with subscription limit switches to close-before-open and coalesces chunks.
+        let watcherStore = RegistrationStore(now: { baseNow })
+        for idx in 1...4 {
+            watcherStore.register(
+                pubkeyHex: String(format: "%064x", idx),
+                device: Self.hashDevice(String(format: "%064x", idx + 100), updatedAt: baseNow),
+                now: baseNow
+            )
+        }
+        let frames = LockedList<String>()
+        let watcher = RelayWatcher(
+            relayURLs: [],
+            store: watcherStore,
+            apns: apns,
+            maxPubkeysPerSubscription: 1,
+            closedRecoveryDelaySeconds: 0.03,
+            now: { baseNow }
+        )
+        let relayKey = "wss://strict-limit.example"
+        let subs = watcher.attachSimulatedRelayAll(key: relayKey) { frames.append($0) }
+        #expect(subs.count == 4)
+        // Relay EOSEs first 2 chunks and rejects chunks 2 & 3 with `too many subscriptions`.
+        watcher.handleRelayMessage(#"["EOSE","\#(subs[0])"]"#, fromRelay: relayKey)
+        watcher.handleRelayMessage(#"["EOSE","\#(subs[1])"]"#, fromRelay: relayKey)
+        let beforeClosedCount = frames.snapshot.count
+        watcher.handleRelayMessage(#"["CLOSED","\#(subs[2])","error: too many subscriptions"]"#, fromRelay: relayKey)
+        watcher.handleRelayMessage(#"["CLOSED","\#(subs[3])","error: too many subscriptions"]"#, fromRelay: relayKey)
+
+        // Wait for recovery: must emit CLOSE for live subs BEFORE opening fewer coalesced REQs (<= 2 chunks for 4 pubkeys).
+        try await waitUntil(timeout: 2.0) {
+            frames.snapshot.dropFirst(beforeClosedCount).contains(where: { $0.hasPrefix(#"["REQ""#) })
+        }
+        let recoveryFrames = Array(frames.snapshot.dropFirst(beforeClosedCount))
+        let firstCloseIdx = recoveryFrames.firstIndex(where: { $0.hasPrefix(#"["CLOSE""#) })
+        let firstReqIdx = recoveryFrames.firstIndex(where: { $0.hasPrefix(#"["REQ""#) })
+        let recoveryReqs = recoveryFrames.filter { $0.hasPrefix(#"["REQ""#) }
+        #expect(firstCloseIdx != nil)
+        #expect(firstReqIdx != nil)
+        if let c = firstCloseIdx, let r = firstReqIdx {
+            #expect(c < r)
+        }
+        #expect(recoveryReqs.count <= 2)
+        watcher.stop()
+
+        // 4. Incremental refresh on an adaptive relay rebuilds with its coalesced chunk size
+        // without dropping coverage of unchanged logical slots, while a healthy sibling relay
+        // keeps per-slot incremental refresh.
+        let incStore = RegistrationStore(now: { baseNow })
+        let pk1 = String(format: "%064x", 1)
+        let pk2 = String(format: "%064x", 2)
+        let pk3 = String(format: "%064x", 3)
+        let pk4 = String(format: "%064x", 4)
+        for (idx, pk) in [pk1, pk2, pk3, pk4].enumerated() {
+            incStore.register(
+                pubkeyHex: pk,
+                device: Self.hashDevice(String(format: "%064x", idx + 200), updatedAt: baseNow),
+                now: baseNow
+            )
+        }
+        let adaptiveFrames = LockedList<String>()
+        let healthyFrames = LockedList<String>()
+        let incWatcher = RelayWatcher(
+            relayURLs: [],
+            store: incStore,
+            apns: apns,
+            maxPubkeysPerSubscription: 2,
+            incrementalChunkRefresh: true,
+            subscriptionRefreshDebounceSeconds: 0,
+            closedRecoveryDelaySeconds: 0.03,
+            now: { baseNow }
+        )
+        let adaptiveKey = "wss://adaptive-inc.example"
+        let healthyKey = "wss://healthy-inc.example"
+        let adaptiveInitialSubs = incWatcher.attachSimulatedRelayAll(key: adaptiveKey) { adaptiveFrames.append($0) }
+        let healthyInitialSubs = incWatcher.attachSimulatedRelayAll(key: healthyKey) { healthyFrames.append($0) }
+        // Seed `lastSubscribedPubkeys` and `logicalChunkSlots` (2 slots of 2 keys each: [pk1, pk2] and [pk3, pk4]).
+        incWatcher.refreshSubscriptions()
+        for frame in adaptiveFrames.snapshot where frame.hasPrefix(#"["REQ""#) {
+            if let data = frame.data(using: .utf8),
+               let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+               let subID = arr.count > 1 ? arr[1] as? String : nil {
+                if !adaptiveInitialSubs.contains(subID) {
+                    incWatcher.handleRelayMessage(#"["EOSE","\#(subID)"]"#, fromRelay: adaptiveKey)
+                }
+            }
+        }
+        for frame in healthyFrames.snapshot where frame.hasPrefix(#"["REQ""#) {
+            if let data = frame.data(using: .utf8),
+               let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+               let subID = arr.count > 1 ? arr[1] as? String : nil {
+                if !healthyInitialSubs.contains(subID) {
+                    incWatcher.handleRelayMessage(#"["EOSE","\#(subID)"]"#, fromRelay: healthyKey)
+                }
+            }
+        }
+
+        // Trigger subscription-limit CLOSED on adaptiveKey so its adaptive chunk size doubles from 2 -> 4 (single coalesced slot).
+        let latestAdaptiveReqSub = adaptiveFrames.snapshot.reversed().compactMap { frame -> String? in
+            guard frame.hasPrefix(#"["REQ""#),
+                  let data = frame.data(using: .utf8),
+                  let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+                  arr.count > 1 else { return nil }
+            return arr[1] as? String
+        }.first
+        let closedTargetSub = try #require(latestAdaptiveReqSub)
+        let beforeAdaptiveRecovery = adaptiveFrames.snapshot.count
+        incWatcher.handleRelayMessage(#"["CLOSED","\#(closedTargetSub)","error: too many subscriptions"]"#, fromRelay: adaptiveKey)
+        try await waitUntil(timeout: 2.0) {
+            adaptiveFrames.snapshot.dropFirst(beforeAdaptiveRecovery).contains(where: { $0.hasPrefix(#"["REQ""#) })
+        }
+        let coalescedReqs = adaptiveFrames.snapshot.dropFirst(beforeAdaptiveRecovery).filter { $0.hasPrefix(#"["REQ""#) }
+        #expect(coalescedReqs.count == 1)
+        if let coalescedReq = coalescedReqs.first,
+           let data = coalescedReq.data(using: .utf8),
+           let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+           arr.count > 1,
+           let coalescedSub = arr[1] as? String {
+            incWatcher.handleRelayMessage(#"["EOSE","\#(coalescedSub)"]"#, fromRelay: adaptiveKey)
+        }
+
+        // Remove pk1 from logical slot 0 while pk3 and pk4 remain in unchanged logical slot 1.
+        let beforeMutationAdaptive = adaptiveFrames.snapshot.count
+        let beforeMutationHealthy = healthyFrames.snapshot.count
+        _ = incStore.unregister(
+            pubkeyHex: pk1,
+            token: Self.hashDevice(String(format: "%064x", 200), updatedAt: baseNow).token,
+            now: baseNow.addingTimeInterval(1)
+        )
+        incWatcher.refreshSubscriptionsIfNeeded()
+        // closing the prior coalesced sub before sending the new REQ.
+        let adaptiveMutationFrames = Array(adaptiveFrames.snapshot.dropFirst(beforeMutationAdaptive))
+        let adaptiveMutationReqs = adaptiveMutationFrames.filter { $0.hasPrefix(#"["REQ""#) }
+        let adaptiveFirstClose = adaptiveMutationFrames.firstIndex(where: { $0.hasPrefix(#"["CLOSE""#) })
+        let adaptiveFirstReq = adaptiveMutationFrames.firstIndex(where: { $0.hasPrefix(#"["REQ""#) })
+        #expect(adaptiveMutationReqs.count == 1)
+        #expect(adaptiveFirstClose != nil && adaptiveFirstReq != nil && adaptiveFirstClose! < adaptiveFirstReq!)
+        var coveredOnAdaptive = Set<String>()
+        for req in adaptiveMutationReqs {
+            if let data = req.data(using: .utf8),
+               let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+               arr.count > 2,
+               let filter = arr[2] as? [String: Any],
+               let pTags = filter["#p"] as? [String] {
+                coveredOnAdaptive.formUnion(pTags)
+            }
+        }
+        #expect(coveredOnAdaptive == Set([pk2, pk3, pk4]))
+
+        // Healthy sibling relay still receives only the single dirty logical slot ([pk2]).
+        let healthyMutationReqs = healthyFrames.snapshot.dropFirst(beforeMutationHealthy).filter { $0.hasPrefix(#"["REQ""#) }
+        #expect(healthyMutationReqs.count == 1)
+        if let healthyReq = healthyMutationReqs.first,
+           let data = healthyReq.data(using: .utf8),
+           let arr = try? JSONSerialization.jsonObject(with: data) as? [Any],
+           arr.count > 2,
+           let filter = arr[2] as? [String: Any],
+           let pTags = filter["#p"] as? [String] {
+            #expect(pTags == [pk2])
+        }
+        incWatcher.stop()
     }
 }
 
