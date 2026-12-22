@@ -223,10 +223,16 @@ extension BLEService {
             maintenanceTimer = nil
             radio.stopDutyCycle()
             radio.cancelFragmentScanPauses()
-            centralManager?.stopScan()
-            peripheralManager?.stopAdvertising()
-            for state in linkStateStore.peripheralStates {
-                centralManager?.cancelPeripheralConnection(state.peripheral)
+            if let central = centralManager, central.state == .poweredOn {
+                if central.isScanning {
+                    central.stopScan()
+                }
+                for state in linkStateStore.peripheralStates {
+                    _ = radio.cancelPeripheralConnection(state.peripheral, using: central, expected: true)
+                }
+            }
+            if let peripheral = peripheralManager, peripheral.state == .poweredOn, peripheral.isAdvertising {
+                peripheral.stopAdvertising()
             }
         }
     }
