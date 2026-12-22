@@ -234,12 +234,24 @@ struct PrivateMessagePacket {
         content.utf8.count <= maxContentUTF8Bytes
     }
 
-    /// Returns `true` when `content` is a standalone `[bitchat-media:v1:...]`
-    /// encrypted remote media marker eligible for `0x02` encoding over Nostr
-    /// (`bitchat1:`). Plain text DMs stay on legacy `0x01` (255 bytes) so older
-    /// clients never silently drop long text messages.
+    /// Returns `true` when `content` is a structured Nostr-only payload eligible
+    /// for `0x02` extended TLV encoding over Nostr (`bitchat1:`):
+    /// - standalone `[bitchat-media:v1:...]` encrypted remote media markers, or
+    /// - cryptographically verified Ed25519-co-signed `[FAVORITED]:...:ed25519=...`
+    ///   invite acceptance payloads (which exceed 255 bytes by ~90 bytes).
+    /// Plain text DMs stay on legacy `0x01` (255 bytes) so older clients never
+    /// silently drop long text messages.
     static func allowsExtendedEncodingOverNostr(_ content: String) -> Bool {
-        EncryptedRemoteMedia.parseMarker(from: content) != nil
+        if EncryptedRemoteMedia.parseMarker(from: content) != nil {
+            return true
+        }
+        return content.hasPrefix("[FAVORITED]:")
+            && content.contains(":ed25519=")
+            && FriendInvite.parseFavoriteAcceptancePayload(
+                content,
+                expectedSenderPubkeyHex: nil,
+                nickname: ""
+            ) != nil
     }
 
     /// Returns `true` when `content` can be encoded for Nostr (`bitchat1:`):
@@ -265,7 +277,8 @@ struct PrivateMessagePacket {
 
     func encode(allowExtendedContent: Bool = false) -> Data? {
         let contentLimit = allowExtendedContent ? Self.maxExtendedContentUTF8Bytes : Self.maxContentUTF8Bytes
-        guard let messageIDData = messageID.data(using: .utf8),
+        guard !messageID.isEmpty,
+              let messageIDData = messageID.data(using: .utf8),
               messageIDData.count <= Self.maxContentUTF8Bytes,
               let contentData = content.data(using: .utf8),
               contentData.count <= contentLimit else {
@@ -326,7 +339,8 @@ struct PrivateMessagePacket {
             switch type {
             case .messageID:
                 guard messageID == nil,
-                      let decoded = String(data: value, encoding: .utf8) else { return nil }
+                      let decoded = String(data: value, encoding: .utf8),
+                      !decoded.isEmpty else { return nil }
                 messageID = decoded
             case .content, .extendedContent:
                 guard content == nil,

@@ -214,13 +214,6 @@ extension TopCornerClearance {
     }
 }
 
-private struct TopCornerClearanceEnvironmentKey: EnvironmentKey {
-    static let defaultValue: TopCornerClearance = .zero
-}
-
 extension EnvironmentValues {
-    var topCornerClearance: TopCornerClearance {
-        get { self[TopCornerClearanceEnvironmentKey.self] }
-        set { self[TopCornerClearanceEnvironmentKey.self] = newValue }
-    }
+    @Entry var topCornerClearance: TopCornerClearance = .zero
 }

@@ -14,8 +14,9 @@
 // For more information, see <https://unlicense.org>
 //
 
-import Combine
+import BitFoundation
 import Foundation
+import Observation
 
 struct CrewMemberPin: Equatable, Identifiable, Sendable {
     var id: String { memberFingerprint }
@@ -79,23 +80,29 @@ struct CrewRelativeVector: Equatable, Sendable {
     }
 }
 
+@Observable
 @MainActor
-final class CrewRadarStore: ObservableObject {
-    static let shared = CrewRadarStore()
+final class CrewRadarStore {
+    static let shared = CrewRadarStore(
+        onCoordinateCaptureChanged: { enabled in
+            LocationStateManager.shared.setCrewCoordinateCaptureEnabled(enabled)
+        }
+    )
 
     /// Group ID -> (Member Fingerprint -> Latest Pin)
-    @Published private(set) var pinsByGroupID: [Data: [String: CrewMemberPin]] = [:]
+    private(set) var pinsByGroupID: [Data: [String: CrewMemberPin]] = [:]
     /// Groups for which THIS device is actively sharing opt-in encrypted location pins.
-    @Published private(set) var sharingGroupIDs: Set<Data> = []
+    private(set) var sharingGroupIDs: Set<Data> = []
     /// Live RAM-only Ultra Wideband centimeter fixes keyed by member Noise fingerprint.
     /// Auto-expires after `UWBProximityVerificationPolicy.sampleTTLSeconds` and clears
     /// on Stealth Mode or panic wipe.
-    @Published private(set) var uwbSamplesByFingerprint: [String: UWBRangingSample] = [:]
+    private(set) var uwbSamplesByFingerprint: [String: UWBRangingSample] = [:]
 
-    private let now: () -> Date
-    private let sleepForInterval: @Sendable (TimeInterval) async -> Void
-    private nonisolated(unsafe) var expiryTask: Task<Void, Never>?
-    private var scheduledDeadline: Date?
+    @ObservationIgnored private let now: () -> Date
+    @ObservationIgnored private let sleepForInterval: @Sendable (TimeInterval) async -> Void
+    @ObservationIgnored private let onCoordinateCaptureChanged: (@MainActor (Bool) -> Void)?
+    @ObservationIgnored private nonisolated(unsafe) var expiryTask: Task<Void, Never>?
+    @ObservationIgnored private var scheduledDeadline: Date?
 
     init(
         now: @escaping () -> Date = Date.init,
@@ -103,10 +110,12 @@ final class CrewRadarStore: ObservableObject {
             guard interval > 0 else { return }
             let clamped = min(interval + 0.01, 3600.0)
             try? await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
-        }
+        },
+        onCoordinateCaptureChanged: (@MainActor (Bool) -> Void)? = nil
     ) {
         self.now = now
         self.sleepForInterval = sleepForInterval
+        self.onCoordinateCaptureChanged = onCoordinateCaptureChanged
     }
 
     deinit {
@@ -151,6 +160,23 @@ final class CrewRadarStore: ObservableObject {
             uwbSamplesByFingerprint.removeAll(keepingCapacity: false)
         }
         rescheduleExpiryTimerIfNeeded()
+    }
+
+    func removeUWBSample(forFingerprint fingerprint: String? = nil, peerID: PeerID? = nil) {
+        let shortPeer = peerID?.toShort()
+        let filtered = uwbSamplesByFingerprint.filter { key, sample in
+            if let fingerprint, !fingerprint.isEmpty, key == fingerprint {
+                return false
+            }
+            if let shortPeer, sample.peerID.toShort() == shortPeer {
+                return false
+            }
+            return true
+        }
+        if filtered != uwbSamplesByFingerprint {
+            uwbSamplesByFingerprint = filtered
+            rescheduleExpiryTimerIfNeeded()
+        }
     }
 
     func recordTelemetry(
@@ -327,7 +353,12 @@ final class CrewRadarStore: ObservableObject {
             cancelExpiryTimer()
             return
         }
-        if scheduledDeadline == earliest, expiryTask != nil {
+        // Only cancel and respawn when no timer is active or the new earliest
+        // deadline is strictly earlier than what is already scheduled. When an
+        // incoming sample extends expiry later, the running task will wake at
+        // `scheduledDeadline`, prune anything expired, and loop to pick up the
+        // updated `nextOverallExpiryDate()` automatically.
+        if let scheduledDeadline, expiryTask != nil, earliest >= scheduledDeadline {
             return
         }
         cancelExpiryTimer()
@@ -362,6 +393,10 @@ final class CrewRadarStore: ObservableObject {
         }
     }
 
+    private func syncCoordinateCapture() {
+        onCoordinateCaptureChanged?(!sharingGroupIDs.isEmpty)
+    }
+
     func setLocationSharing(_ enabled: Bool, for groupID: Data) {
         if enabled {
             guard PrivacyModeSettings.mode != .stealth else { return }
@@ -369,6 +404,7 @@ final class CrewRadarStore: ObservableObject {
         } else {
             sharingGroupIDs.remove(groupID)
         }
+        syncCoordinateCapture()
     }
 
     func isSharingLocation(for groupID: Data) -> Bool {
@@ -377,8 +413,11 @@ final class CrewRadarStore: ObservableObject {
 
     func removeGroup(_ groupID: Data) {
         pinsByGroupID.removeValue(forKey: groupID)
-        sharingGroupIDs.remove(groupID)
+        let removedSharing = sharingGroupIDs.remove(groupID) != nil
         rescheduleExpiryTimerIfNeeded()
+        if removedSharing {
+            syncCoordinateCapture()
+        }
     }
 
     func wipe() {
@@ -386,6 +425,7 @@ final class CrewRadarStore: ObservableObject {
         pinsByGroupID.removeAll(keepingCapacity: false)
         sharingGroupIDs.removeAll(keepingCapacity: false)
         uwbSamplesByFingerprint.removeAll(keepingCapacity: false)
+        syncCoordinateCapture()
     }
 
     func resetForPanic() {
