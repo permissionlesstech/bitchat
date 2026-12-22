@@ -1,5 +1,4 @@
 import BitFoundation
-import Combine
 import Foundation
 import Observation
 import SwiftUI
@@ -16,15 +15,13 @@ final class ComposerDraftModel {
     var messageText = ""
     var replyTarget: MessageReplyTarget?
 
-    // TextSelection is newer than the app's minimum deployment targets.
-    private var selectionStorage: Any?
+    private var textSelectionStorage: TextSelection?
 
-    @available(iOS 18.0, macOS 15.0, *)
     var textSelection: TextSelection? {
-        get { selectionStorage as? TextSelection }
+        get { textSelectionStorage }
         set {
-            if newValue != textSelection {
-                selectionStorage = newValue
+            if newValue != textSelectionStorage {
+                textSelectionStorage = newValue
             }
         }
     }
@@ -95,12 +92,10 @@ final class ComposerDraftModel {
     func replaceText(_ text: String, caretOffset: Int? = nil) {
         cancelAutocompleteDebounce()
         messageText = text
-        if #available(iOS 18.0, macOS 15.0, *) {
-            let insertionPoint = caretOffset.flatMap {
-                text.index(text.startIndex, offsetBy: max(0, $0), limitedBy: text.endIndex)
-            } ?? text.endIndex
-            textSelection = text.isEmpty ? nil : TextSelection(insertionPoint: insertionPoint)
-        }
+        let insertionPoint = caretOffset.flatMap {
+            text.index(text.startIndex, offsetBy: max(0, $0), limitedBy: text.endIndex)
+        } ?? text.endIndex
+        textSelection = text.isEmpty ? nil : TextSelection(insertionPoint: insertionPoint)
     }
 
     /// Appends an @mention to the composer draft without overwriting existing text.
@@ -180,7 +175,7 @@ final class ComposerAutocompleteModel {
     private(set) var activeOwnerID: UUID?
 
     @ObservationIgnored private let chatViewModel: ChatViewModel
-    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private var observations = Set<ObservationToken>()
 
     init(chatViewModel: ChatViewModel) {
         self.chatViewModel = chatViewModel
@@ -265,36 +260,35 @@ final class ComposerAutocompleteModel {
     }
 
     private func bind() {
-        chatViewModel.$showAutocomplete
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] show in
-                guard let self else { return }
-                if self.showAutocomplete != show {
-                    self.showAutocomplete = show
-                }
-                if !show, self.activeOwnerID != nil {
-                    self.activeOwnerID = nil
-                }
+        let source = chatViewModel
+        ObservationToken.observe({ [weak source] in
+            source?.showAutocomplete
+        }) { [weak self] show in
+            guard let self, let show else { return }
+            if self.showAutocomplete != show {
+                self.showAutocomplete = show
             }
-            .store(in: &cancellables)
-        mirror(chatViewModel.$autocompleteSuggestions, to: \.autocompleteSuggestions)
-        mirror(chatViewModel.$selectedAutocompleteIndex, to: \.selectedAutocompleteIndex)
+            if !show, self.activeOwnerID != nil {
+                self.activeOwnerID = nil
+            }
+        }
+        .store(in: &observations)
+
+        mirror({ $0.autocompleteSuggestions }, to: \.autocompleteSuggestions)
+        mirror({ $0.selectedAutocompleteIndex }, to: \.selectedAutocompleteIndex)
     }
 
     private func mirror<Value: Equatable>(
-        _ publisher: Published<Value>.Publisher,
+        _ read: @escaping @MainActor (ChatViewModel) -> Value,
         to keyPath: ReferenceWritableKeyPath<ComposerAutocompleteModel, Value>
     ) {
-        publisher
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] value in
-                guard let self, self[keyPath: keyPath] != value else { return }
-                self[keyPath: keyPath] = value
-            }
-            .store(in: &cancellables)
+        let source = chatViewModel
+        ObservationToken.observe({ [weak source] in
+            source.map(read)
+        }) { [weak self] wrapped in
+            guard let self, let value = wrapped, self[keyPath: keyPath] != value else { return }
+            self[keyPath: keyPath] = value
+        }
+        .store(in: &observations)
     }
 }
