@@ -16,9 +16,9 @@
 //
 
 import BitFoundation
-import Combine
 import CryptoKit
 import Foundation
+import Observation
 import Security
 
 struct LinkedDeviceRecord: Codable, Equatable, Identifiable, Sendable {
@@ -71,8 +71,9 @@ enum DeviceLinkError: Error, Equatable, LocalizedError {
     }
 }
 
+@Observable
 @MainActor
-final class DeviceLinkingService: ObservableObject {
+final class DeviceLinkingService {
     static let shared = DeviceLinkingService()
     nonisolated static let didChangeNotification = Notification.Name("bitchat.deviceLinkingDidChange")
 
@@ -88,11 +89,11 @@ final class DeviceLinkingService: ObservableObject {
     /// that still holds the keys does not silently link it again.
     static let implicitRelinkBlockedKey = "linkedDevicesImplicitRelinkBlockedV1"
 
-    @Published private(set) var linkedDevices: [LinkedDeviceRecord] = []
-    @Published private(set) var pendingOffers: [PendingLinkOffer] = []
+    private(set) var linkedDevices: [LinkedDeviceRecord] = []
+    private(set) var pendingOffers: [PendingLinkOffer] = []
     /// The unlink block for this process, so it holds even when the Keychain
     /// write of `implicitRelinkBlockedKey` fails.
-    private var implicitRelinkBlockedInProcess = false
+    @ObservationIgnored private var implicitRelinkBlockedInProcess = false
 
     /// True only when at least one secondary/primary device has completed pairing
     /// (pending offers never activate permanent NIP-17 self-copy fanout).
