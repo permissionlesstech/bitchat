@@ -720,12 +720,14 @@ final class PrivateConversationModel {
     private func bind() {
         observeSelectedPrivatePeer()
 
-        chatViewModel.$allPeers
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refreshSelectedConversation()
-            }
-            .store(in: &cancellables)
+        ObservationToken.observe { [weak self] in
+            guard let self else { return }
+            _ = self.chatViewModel.allPeers
+            _ = self.chatViewModel.allPeersRevision
+        } onChange: { [weak self] in
+            self?.refreshSelectedConversation()
+        }
+        .store(in: &observations)
 
         observePeerIdentityStore()
 
@@ -769,21 +771,19 @@ final class PrivateConversationModel {
         }
         .store(in: &observations)
 
-        nostrRelayManager.$isDMRelayConnected
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refreshSelectedConversation()
-            }
-            .store(in: &cancellables)
+        ObservationToken.observe({ [weak self] in
+            self?.nostrRelayManager.isDMRelayConnected
+        }) { [weak self] _ in
+            self?.refreshSelectedConversation()
+        }
+        .store(in: &observations)
 
-        networkActivationService.$activationAllowed
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.refreshSelectedConversation()
-            }
-            .store(in: &cancellables)
+        ObservationToken.observe({ [weak self] in
+            self?.networkActivationService.activationAllowed
+        }) { [weak self] _ in
+            self?.refreshSelectedConversation()
+        }
+        .store(in: &observations)
 
         notificationCenter.publisher(for: DeviceLinkingService.didChangeNotification, object: linkingService)
             .sink { [weak self] _ in

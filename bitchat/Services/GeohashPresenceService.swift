@@ -89,7 +89,7 @@ final class GeohashPresenceService {
         self.locationChanges = ObservationToken.publisher { LocationStateManager.shared.availableChannels }
         self.torReadyPublisher = Publishers.Merge(
             NotificationCenter.default.publisher(for: .TorDidBecomeReady).map { _ in () },
-            NetworkActivationService.shared.$activationAllowed
+            ObservationToken.publisher { NetworkActivationService.shared.activationAllowed }
                 .removeDuplicates()
                 .filter { $0 }
                 .map { _ in () }

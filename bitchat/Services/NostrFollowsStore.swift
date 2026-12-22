@@ -12,7 +12,6 @@
 
 import BitFoundation
 import BitLogger
-import Combine
 import Foundation
 import Observation
 #if os(iOS)
@@ -121,7 +120,7 @@ final class NostrFollowsStore {
     @ObservationIgnored private let keychain: KeychainManagerProtocol
     @ObservationIgnored private let favoritesProvider: () -> [FavoritesPersistenceService.FavoriteRelationship]
     @ObservationIgnored private var contactRoutesProvider: () -> [NostrPeerRouteStore.Route] = { [] }
-    @ObservationIgnored private var favoritesCancellable: AnyCancellable?
+    @ObservationIgnored private var favoritesObservation: ObservationToken?
     @ObservationIgnored private var contactRoutesObservation: ObservationToken?
     #if os(iOS)
     @ObservationIgnored private nonisolated(unsafe) var unlockObserver: NSObjectProtocol?
@@ -151,11 +150,11 @@ final class NostrFollowsStore {
         } else {
             let service = favoritesService ?? .shared
             self.favoritesProvider = { Array(service.favorites.values) }
-            self.favoritesCancellable = service.$favorites
-                .receive(on: DispatchQueue.main)
-                .sink { [weak self] _ in
-                    self?.refreshMergedFollows()
-                }
+            self.favoritesObservation = ObservationToken.observe { [weak service] in
+                _ = service?.favorites
+            } onChange: { [weak self] in
+                self?.refreshMergedFollows()
+            }
         }
         loadExplicitFollows()
         refreshMergedFollows()

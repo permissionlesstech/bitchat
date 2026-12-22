@@ -1,4 +1,3 @@
-import Combine
 import Foundation
 import Observation
 
@@ -18,7 +17,6 @@ final class LocationChannelsModel {
     @ObservationIgnored private let manager: LocationChannelManager
     @ObservationIgnored private let network: NetworkActivationService
     @ObservationIgnored private let gateway: GatewayService
-    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
     @ObservationIgnored private var observations = Set<ObservationToken>()
 
     init(
@@ -183,7 +181,7 @@ final class LocationChannelsModel {
         mirror({ [weak manager] in manager?.bookmarks }, to: \.bookmarks)
         mirror({ [weak manager] in manager?.bookmarkNames }, to: \.bookmarkNames)
         mirror({ [weak manager] in manager?.locationNames }, to: \.locationNames)
-        mirror(network.$userTorEnabled, to: \.userTorEnabled)
+        mirror({ [weak network] in network?.userTorEnabled }, to: \.userTorEnabled)
         mirror({ [weak gateway] in gateway?.isEnabled }, to: \.gatewayEnabled)
     }
 
@@ -196,20 +194,5 @@ final class LocationChannelsModel {
             self[keyPath: keyPath] = value
         }
         .store(in: &observations)
-    }
-
-    private func mirror<Value: Equatable>(
-        _ publisher: Published<Value>.Publisher,
-        to keyPath: ReferenceWritableKeyPath<LocationChannelsModel, Value>
-    ) {
-        publisher
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] value in
-                guard let self, self[keyPath: keyPath] != value else { return }
-                self[keyPath: keyPath] = value
-            }
-            .store(in: &cancellables)
     }
 }

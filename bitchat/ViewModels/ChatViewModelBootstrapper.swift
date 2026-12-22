@@ -440,33 +440,39 @@ private extension ChatViewModelBootstrapper {
 
     func bindPeerService() {
         guard let viewModel else { return }
-        viewModel.unifiedPeerService.$peers
-            .receive(on: DispatchQueue.main)
-            .sink { [weak viewModel] peers in
-                Task { @MainActor [weak viewModel] in
-                    guard let viewModel else { return }
+        let syncPeers: @MainActor () -> Void = { [weak viewModel] in
+            Task { @MainActor [weak viewModel] in
+                guard let viewModel else { return }
+                let peers = viewModel.unifiedPeerService.peers
 
-                    viewModel.allPeers = peers
+                viewModel.allPeers = peers
 
-                    var uniquePeers: [PeerID: BitchatPeer] = [:]
-                    for peer in peers {
-                        if uniquePeers[peer.peerID] == nil {
-                            uniquePeers[peer.peerID] = peer
-                        } else {
-                            SecureLogger.warning(
-                                "⚠️ Duplicate peer ID detected: \(peer.peerID) (\(peer.displayName))",
-                                category: .session
-                            )
-                        }
-                    }
-                    viewModel.peerIndex = uniquePeers
-
-                    if viewModel.hasTrackedPrivateChatSelection {
-                        viewModel.updatePrivateChatPeerIfNeeded()
+                var uniquePeers: [PeerID: BitchatPeer] = [:]
+                for peer in peers {
+                    if uniquePeers[peer.peerID] == nil {
+                        uniquePeers[peer.peerID] = peer
+                    } else {
+                        SecureLogger.warning(
+                            "⚠️ Duplicate peer ID detected: \(peer.peerID) (\(peer.displayName))",
+                            category: .session
+                        )
                     }
                 }
+                viewModel.peerIndex = uniquePeers
+
+                if viewModel.hasTrackedPrivateChatSelection {
+                    viewModel.updatePrivateChatPeerIfNeeded()
+                }
             }
-            .store(in: &viewModel.cancellables)
+        }
+        ObservationToken.observe({ [weak viewModel] in
+            guard let viewModel else { return }
+            _ = viewModel.unifiedPeerService.peers
+            _ = viewModel.unifiedPeerService.peersRevision
+        }, emitInitial: true) {
+            syncPeers()
+        }
+        .store(in: &viewModel.observations)
     }
 
     func configureNoiseCallbacks() {
@@ -583,20 +589,18 @@ private extension ChatViewModelBootstrapper {
         }
 
         // Uplinks deposited while relays were unreachable flush on reconnect.
-        // The publisher re-emits `true` on every relay state recompute, so
-        // dedupe: field logs showed presence published 5x in one second.
-        NostrRelayManager.shared.$isConnected
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { connected in
-                if connected {
-                    GatewayService.shared.flushQueuedUplinks()
-                    BridgeService.shared.ensureSubscriptionOpen()
-                    BridgeService.shared.flushQueuedUplinks()
-                    BridgeService.shared.publishPresence()
-                }
+        // Deduplicated: only act on transitions into connected state.
+        ObservationToken.observe({
+            NostrRelayManager.shared.isConnected
+        }, emitInitial: true) { connected in
+            if connected {
+                GatewayService.shared.flushQueuedUplinks()
+                BridgeService.shared.ensureSubscriptionOpen()
+                BridgeService.shared.flushQueuedUplinks()
+                BridgeService.shared.publishPresence()
             }
-            .store(in: &viewModel.cancellables)
+        }
+        .store(in: &viewModel.observations)
 
         NotificationCenter.default.publisher(for: .geoRelayDirectoryDidRefresh)
             .receive(on: DispatchQueue.main)
@@ -610,16 +614,14 @@ private extension ChatViewModelBootstrapper {
 
         // Own feed events that only a mesh gateway took while the network
         // gate was closed go to the relay queue as soon as the gate opens.
-        // `@Published` emits before the value changes, so the main-queue hop
-        // is needed: without it the gate would still read as closed.
-        NetworkActivationService.shared.$activationAllowed
-            .removeDuplicates()
-            .filter { $0 }
-            .receive(on: DispatchQueue.main)
-            .sink { _ in
+        ObservationToken.observe({
+            NetworkActivationService.shared.activationAllowed
+        }, emitInitial: true) { allowed in
+            if allowed {
                 GatewayService.shared.publishHeldOwnUplinks()
             }
-            .store(in: &viewModel.cancellables)
+        }
+        .store(in: &viewModel.observations)
 
         // Apply the persisted toggle at launch.
         if gateway.isEnabled {
@@ -775,7 +777,7 @@ extension ChatViewModelBootstrapper {
         // Retry bridge rendezvous once the geo relay directory loads or refreshes
         // or when the network activation gate opens.
         let directoryUpdates = notificationCenter.publisher(for: .geoRelayDirectoryDidRefresh).map { _ in () }
-        let activationOpened = (activationAllowedPublisher ?? NetworkActivationService.shared.$activationAllowed.eraseToAnyPublisher())
+        let activationOpened = (activationAllowedPublisher ?? ObservationToken.publisher { NetworkActivationService.shared.activationAllowed })
             .removeDuplicates()
             .filter { $0 }
             .map { _ in () }
@@ -885,41 +887,38 @@ private extension ChatViewModelBootstrapper {
                 BridgeCourierService.shared.refreshAfterVerifiedAnnounce()
             }
         }
-        NetworkActivationService.shared.$activationAllowed
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { _ in BridgeCourierService.shared.refresh() }
-            .store(in: &viewModel.cancellables)
+        ObservationToken.observe({
+            NetworkActivationService.shared.activationAllowed
+        }) { _ in
+            BridgeCourierService.shared.refresh()
+        }
+        .store(in: &viewModel.observations)
 
         // Relay connectivity gates everything; refresh (re)opens or closes.
-        // Deduped: refresh() resubscribes, and the raw publisher re-emits on
-        // every relay state recompute (6x in 300ms in field logs).
-        NostrRelayManager.shared.$isDMRelayConnected
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak viewModel] connected in
-                BridgeCourierService.shared.refresh()
-                guard connected, let viewModel else { return }
-                Self.flushNostrConnectivityRecovery(for: viewModel, includeRouterOutbox: false)
-            }
-            .store(in: &viewModel.cancellables)
+        // Deduped: refresh() resubscribes on state transitions only.
+        ObservationToken.observe({
+            NostrRelayManager.shared.isDMRelayConnected
+        }, emitInitial: true) { [weak viewModel] connected in
+            BridgeCourierService.shared.refresh()
+            guard connected, let viewModel else { return }
+            Self.flushNostrConnectivityRecovery(for: viewModel, includeRouterOutbox: false)
+        }
+        .store(in: &viewModel.observations)
 
         // Retry deferred GeoDM/Nostr read receipts and queued hybrid group /
         // GeoDM Nostr deliveries when network activation returns, and allow
         // physical BLE courier fallback immediately when the device goes offline.
-        NetworkActivationService.shared.$activationAllowed
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak viewModel] allowed in
-                guard let viewModel else { return }
-                if allowed {
-                    Self.flushNostrConnectivityRecovery(for: viewModel, includeRouterOutbox: false)
-                } else {
-                    viewModel.messageRouter.retryBridgeCourierDeposits()
-                }
+        ObservationToken.observe({
+            NetworkActivationService.shared.activationAllowed
+        }, emitInitial: true) { [weak viewModel] allowed in
+            guard let viewModel else { return }
+            if allowed {
+                Self.flushNostrConnectivityRecovery(for: viewModel, includeRouterOutbox: false)
+            } else {
+                viewModel.messageRouter.retryBridgeCourierDeposits()
             }
-            .store(in: &viewModel.cancellables)
+        }
+        .store(in: &viewModel.observations)
         // Toggle changes re-evaluate the watch set.
         ObservationToken.observe({
             BridgeService.shared.isEnabled
