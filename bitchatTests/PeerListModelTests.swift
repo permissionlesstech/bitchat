@@ -54,6 +54,49 @@ struct PeerListModelTests {
         }
     }
 
+    /// The model remembers a fingerprint for each contact. A panic wipe must
+    /// clear that in every open window, and not only delete the stores.
+    @Test func panicWipeDropsTheFingerprintsOfContacts() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let noiseKey = Data(repeating: 0xD7, count: 32)
+            var favorites = [noiseKey: FavoritesPersistenceService.FavoriteRelationship(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: try NostrIdentity.generate().npub,
+                peerNickname: "alice",
+                isFavorite: true,
+                theyFavoritedUs: true,
+                favoritedAt: Date(),
+                lastUpdated: Date()
+            )]
+            func remembered(_ model: PeerListModel) throws -> [Data: String] {
+                try #require(Mirror(reflecting: model).descendant("fingerprintByNoiseKey") as? [Data: String])
+            }
+            let registry = PanicWipeRegistry()
+            let models = (0..<2).map { _ in
+                let viewModel = makeViewModel()
+                return PeerListModel(
+                    chatViewModel: viewModel,
+                    conversations: viewModel.conversations,
+                    locationChannelsModel: LocationChannelsModel(manager: makeLocationManager()),
+                    favoritesProvider: { favorites },
+                    panicWipeRegistry: registry
+                )
+            }
+            await drainMainQueue()
+            for model in models {
+                _ = model.groupInviteCandidates()
+                #expect(try remembered(model)[noiseKey] == noiseKey.sha256Fingerprint())
+            }
+
+            favorites = [:]
+            #expect(registry.wipeAll())
+            await drainMainQueue()
+            for model in models {
+                #expect(try remembered(model).isEmpty)
+            }
+        }
+    }
+
     /// Under `@Observable`, updating direct-message inbox rows must NOT
     /// invalidate views that only observe mesh peer counts or mesh rows.
     @Test func inboxUpdateDoesNotInvalidateMeshObservation() async {

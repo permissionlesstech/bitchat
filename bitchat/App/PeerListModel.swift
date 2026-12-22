@@ -72,7 +72,8 @@ final class PeerListModel {
         locationPresenceStore: LocationPresenceStore? = nil,
         favoritesProvider: @escaping @MainActor () -> [Data: FavoritesPersistenceService.FavoriteRelationship] = {
             FavoritesPersistenceService.shared.favorites
-        }
+        },
+        panicWipeRegistry: PanicWipeRegistry = .shared
     ) {
         self.chatViewModel = chatViewModel
         self.conversations = conversations
@@ -87,6 +88,7 @@ final class PeerListModel {
 
         bind()
         refresh(sections: .all)
+        panicWipeRegistry.register(self)
     }
 
     func colorForMeshPeer(id peerID: PeerID, isDark: Bool) -> Color {
@@ -1419,5 +1421,27 @@ private struct ContactBlockLookup {
             return key
         }
         return nil
+    }
+}
+
+// MARK: - Panic wipe
+
+extension PeerListModel: PanicWipeable {
+    /// One ID per instance: the registry ignores a second participant with an
+    /// ID that is already registered.
+    nonisolated var panicWipeID: String { "PeerListModel-\(ObjectIdentifier(self))" }
+    /// After the stores, so a refresh cannot fill the caches again from
+    /// contacts that are about to be deleted.
+    nonisolated var panicWipePhase: PanicWipePhase { .runtimeState }
+
+    /// Drops everything this model keeps about contacts beyond the published
+    /// rows, which the refresh that follows the wipe rebuilds.
+    func wipeForPanic() {
+        fingerprintByNoiseKey.removeAll(keepingCapacity: false)
+        cachedGroupInviteCandidates = nil
+        groupInviteCandidateRevision &+= 1
+        cachedInboxSearch = nil
+        inboxSearchCacheVersion &+= 1
+        setNeedsRefresh(.all)
     }
 }
