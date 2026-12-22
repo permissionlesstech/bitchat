@@ -439,6 +439,9 @@ final class PushWakeupService: ObservableObject {
         if !previousRegistered.isEmpty,
            Self.normalizedGatewayURL(previousRegistered).lowercased() != normalizedNew.lowercased() {
             wipeGeneration &+= 1
+            // Store the new gateway before suspending, so a token update during
+            // the unregister call registers there and not at the old one.
+            PushWakeupSettings.setGatewayURL(resolvedURL, in: defaults)
             await unregisterFromGateway(gatewayURL: previousRegistered)
             PushWakeupSettings.setRegisteredGatewayURL("", in: defaults)
             PushWakeupSettings.setLastSyncedAt(nil, in: defaults)
