@@ -310,7 +310,10 @@ extension NostrRelayManager {
                 self.flushPendingSubscriptions(for: poolKey)
                 self.scheduleKeepalivePing(for: poolKey, connection: task, generation: connectGeneration)
             case .pong(let error?):
-                SecureLogger.error("❌ Failed to connect to Nostr relay \(poolKey.pipelineKey): \(error.localizedDescription)", category: .nostr)
+                SecureLogger.error(
+                    "❌ Failed to connect to Nostr relay \(poolKey.pipelineKey): \(Self.diagnosticDescription(for: error, viaTor: self.shouldUseTor))",
+                    category: .nostr
+                )
                 self.handleDisconnection(
                     poolKey: poolKey,
                     error: error,
@@ -318,6 +321,16 @@ extension NostrRelayManager {
                 )
             }
         }
+    }
+
+    nonisolated static func diagnosticDescription(for error: Error, viaTor: Bool) -> String {
+        let ns = error as NSError
+        if viaTor && ns.domain == NSURLErrorDomain && ns.code == NSURLErrorBadURL {
+            // CFNetwork maps Tor SOCKS5 connect failures (e.g. RFC 1928 status 5:
+            // connection refused / exit blocked) to NSURLErrorBadURL (-1000).
+            return "Tor SOCKS5 connection refused or blocked (CFNetwork NSURLErrorBadURL -1000)"
+        }
+        return error.localizedDescription
     }
 
     nonisolated static let defaultConnectPingTimeoutSeconds: TimeInterval = 20.0
@@ -508,7 +521,10 @@ extension NostrRelayManager {
                     connection: connection
                 )
             case .pong(let error?):
-                SecureLogger.debug("💔 Relay keepalive ping failed for \(poolKey.pipelineKey): \(error.localizedDescription)", category: .nostr)
+                SecureLogger.debug(
+                    "💔 Relay keepalive ping failed for \(poolKey.pipelineKey): \(Self.diagnosticDescription(for: error, viaTor: self.shouldUseTor))",
+                    category: .nostr
+                )
                 self.handleDisconnection(
                     poolKey: poolKey,
                     error: error,

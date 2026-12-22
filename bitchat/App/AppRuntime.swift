@@ -154,7 +154,10 @@ final class AppRuntime {
                 chatVMForPublicModel?.meshService.myPeerID
             }
         )
-        let resolvedViewServices = viewServices ?? AppViewServices(locationStateManager: locationManager)
+        let resolvedViewServices = viewServices ?? AppViewServices(
+            locationStateManager: locationManager,
+            nostrIdentityBridge: idBridge
+        )
         let chatVMForInbox = self.chatViewModel
         self.privateInboxModel = PrivateInboxModel(
             conversations: conversations,
@@ -162,9 +165,15 @@ final class AppRuntime {
                 chatVMForInbox?.filterVisibleDirectPeerIDs(peerIDs) ?? peerIDs
             },
             invalidationPublishers: [
-                self.chatViewModel.nostrPeerRouteStore.$routes.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-                self.chatViewModel.groupStore.$groups.dropFirst().map { _ in () }.eraseToAnyPublisher(),
-                NotificationCenter.default.publisher(for: Notification.Name("peerStatusUpdated")).map { _ in () }.eraseToAnyPublisher()
+                ObservationToken.publisher { [weak chatVMForInbox] in
+                    _ = chatVMForInbox?.nostrPeerRouteStore.routes
+                }.dropFirst().eraseToAnyPublisher(),
+                ObservationToken.publisher { [weak chatVMForInbox] in
+                    _ = chatVMForInbox?.groupStore.groups
+                    _ = chatVMForInbox?.groupStore.locallyParticipatedGroupIDs
+                    _ = chatVMForInbox?.groupStore.verifiedMemberBindingsByGroupID
+                }.dropFirst().eraseToAnyPublisher(),
+                NotificationCenter.default.publisher(for: .peerStatusUpdated).map { _ in () }.eraseToAnyPublisher()
             ]
         )
         self.locationChannelsModel = LocationChannelsModel(
@@ -829,6 +838,9 @@ final class AppRuntime {
             dependencies.endLocationLiveRefresh()
             chatViewModel.endGeohashSampling()
             dependencies.disconnectNostrRelays()
+            if chatViewModel.hasUnsavedPrivateHistoryChanges {
+                chatViewModel.flushPersistedPrivateHistorySynchronously()
+            }
             scheduleBackgroundRefreshIfNeeded()
             didEnterBackground = true
 
