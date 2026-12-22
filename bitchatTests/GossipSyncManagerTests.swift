@@ -1781,6 +1781,82 @@ struct GossipSyncManagerTests {
         #expect(!FileManager.default.fileExists(atPath: corruptURL.path))
     }
 
+    @Test func deferredArchiveOverflowedLeavePurgesNeverResurrectDepartedSender() async throws {
+        let (dir, fileURL) = try makeArchiveDir()
+        defer { cleanupArchiveDir(dir, fileURL) }
+
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let lateLeaver = try #require(Data(hexString: "8888888888888888"))
+        let liveSender = try #require(Data(hexString: "9999999999999999"))
+        let archive = GossipMessageArchive(fileURL: fileURL)
+        archive.save([
+            try #require(makePublicMessagePacket(sender: lateLeaver, timestamp: nowMs - 2_000, byte: 0x88).toBinaryData(padding: false))
+        ])
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: fileURL.path)
+
+        var config = GossipSyncManager.Config()
+        config.seenCapacity = 4
+        let notificationCenter = NotificationCenter()
+        let manager = GossipSyncManager(
+            myPeerID: myPeerID,
+            config: config,
+            requestSyncManager: RequestSyncManager(),
+            archive: archive,
+            notificationCenter: notificationCenter
+        )
+        manager.onPublicPacketSeen(makePublicMessagePacket(sender: liveSender, timestamp: nowMs - 1_000, byte: 0x99))
+        manager._performMaintenanceSynchronously(now: Date())
+
+        // Saturate the deferred leave-purge cap with unrelated senders, then leave as lateLeaver.
+        for index in 0..<64 {
+            let peerHex = String(format: "%016x", index + 1)
+            manager.removeAnnouncementForPeer(PeerID(str: peerHex))
+        }
+        manager.removeAnnouncementForPeer(PeerID(hexData: lateLeaver))
+        manager._performMaintenanceSynchronously(now: Date())
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        notificationCenter.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
+        let settled = await TestHelpers.waitUntil(
+            { GossipMessageArchive(fileURL: fileURL).load().compactMap { BitchatPacket.from($0)?.senderID } == [liveSender] },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(settled)
+        #expect(manager._messageCount(for: PeerID(hexData: lateLeaver)) == 0)
+        #expect(manager._messageCount(for: PeerID(hexData: liveSender)) == 1)
+
+        // Also verify persistNow() flushes a deferred overflow purge when no live
+        // messages arrived (archiveDirty == false) without waiting for maintenance.
+        let (dir2, fileURL2) = try makeArchiveDir()
+        defer { cleanupArchiveDir(dir2, fileURL2) }
+        let archive2 = GossipMessageArchive(fileURL: fileURL2)
+        archive2.save([
+            try #require(makePublicMessagePacket(sender: lateLeaver, timestamp: nowMs - 2_000, byte: 0x88).toBinaryData(padding: false))
+        ])
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: fileURL2.path)
+        let quietManager = GossipSyncManager(
+            myPeerID: myPeerID,
+            config: config,
+            requestSyncManager: RequestSyncManager(),
+            archive: archive2,
+            notificationCenter: NotificationCenter()
+        )
+        quietManager._performMaintenanceSynchronously(now: Date())
+        for index in 0..<64 {
+            quietManager.removeAnnouncementForPeer(PeerID(str: String(format: "%016x", index + 1)))
+        }
+        quietManager.removeAnnouncementForPeer(PeerID(hexData: lateLeaver))
+        quietManager._performMaintenanceSynchronously(now: Date())
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL2.path)
+        quietManager.persistNow()
+        let wipedByPersistNow = await TestHelpers.waitUntil(
+            { !FileManager.default.fileExists(atPath: fileURL2.path) },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(wipedByPersistNow)
+        #expect(quietManager._messageCount(for: PeerID(hexData: lateLeaver)) == 0)
+    }
+
 }
 
 private final class RecordingDelegate: GossipSyncManager.Delegate {

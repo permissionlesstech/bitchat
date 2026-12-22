@@ -190,6 +190,7 @@ final class GossipSyncManager: @unchecked Sendable {
     /// writes never clobber unread history.
     private var diskLoadDeferred = false
     private var purgedSendersWhileDeferred: Set<PeerID> = []
+    private var deferredLeavePurgesOverflowed = false
     private var isStopped = false
 
     // Timer
@@ -246,7 +247,7 @@ final class GossipSyncManager: @unchecked Sendable {
                 queue: nil
             ) { [weak self] _ in
                 self?.queue.async { [weak self] in
-                    self?.handleProtectedDataAvailableLocked()
+                    self?.flushArchiveLocked()
                 }
             }
             queue.async { [weak self] in
@@ -312,8 +313,7 @@ final class GossipSyncManager: @unchecked Sendable {
             groupMessages.remove { _ in true }
             latestAnnouncementByPeer.removeAll()
             latestPrekeyBundleByPeer.removeAll()
-            diskLoadDeferred = false
-            purgedSendersWhileDeferred.removeAll()
+            clearDeferredArchiveState()
             archiveDirty = false
             archive?.wipe()
         }
@@ -875,7 +875,7 @@ final class GossipSyncManager: @unchecked Sendable {
     @discardableResult
     private func restoreArchivedMessages() -> Bool {
         guard !isStopped, let archive else {
-            diskLoadDeferred = false
+            clearDeferredArchiveState()
             return true
         }
         let archivedData: [Data]
@@ -885,12 +885,17 @@ final class GossipSyncManager: @unchecked Sendable {
             archivedData = packets
             shouldRewrite = needsRewrite
         case .missing:
-            diskLoadDeferred = false
-            purgedSendersWhileDeferred.removeAll()
+            clearDeferredArchiveState()
             return true
         case .unavailable:
             diskLoadDeferred = true
             return false
+        }
+
+        if deferredLeavePurgesOverflowed {
+            clearDeferredArchiveState()
+            archiveDirty = true
+            return true
         }
 
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
@@ -934,8 +939,7 @@ final class GossipSyncManager: @unchecked Sendable {
             keptDurable.append((idHex, entry))
         }
 
-        diskLoadDeferred = false
-        purgedSendersWhileDeferred.removeAll()
+        clearDeferredArchiveState()
 
         if !keptDurable.isEmpty {
             if !messages.packets.isEmpty {
@@ -967,7 +971,13 @@ final class GossipSyncManager: @unchecked Sendable {
         return true
     }
 
-    private func handleProtectedDataAvailableLocked() {
+    private func clearDeferredArchiveState() {
+        diskLoadDeferred = false
+        purgedSendersWhileDeferred.removeAll()
+        deferredLeavePurgesOverflowed = false
+    }
+
+    private func flushArchiveLocked() {
         guard !isStopped else { return }
         if diskLoadDeferred && !restoreArchivedMessages() {
             return
@@ -977,9 +987,6 @@ final class GossipSyncManager: @unchecked Sendable {
 
     private func persistArchiveIfDirty() {
         guard !isStopped, archiveDirty, let archive else { return }
-        if diskLoadDeferred && !restoreArchivedMessages() {
-            return
-        }
         let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
         let packets = messages.allPackets { isPacketFresh($0, nowMs: nowMs) }
             .compactMap { $0.toBinaryData(padding: false) }
@@ -991,7 +998,7 @@ final class GossipSyncManager: @unchecked Sendable {
     /// Flush the archive outside the maintenance cadence (app backgrounding).
     func persistNow() {
         queue.async { [weak self] in
-            self?.persistArchiveIfDirty()
+            self?.flushArchiveLocked()
         }
     }
 
@@ -1116,7 +1123,9 @@ final class GossipSyncManager: @unchecked Sendable {
                 self.archiveDirty = true
             }
             if self.diskLoadDeferred {
-                self.purgedSendersWhileDeferred.insert(senderPeerID)
+                if !self.deferredLeavePurgesOverflowed {
+                    self.purgedSendersWhileDeferred.insert(senderPeerID)
+                }
                 guard self.restoreArchivedMessages() else { return }
             }
             // Persist now rather than waiting for maintenance: a relaunch in
@@ -1137,8 +1146,7 @@ final class GossipSyncManager: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             self.messages.remove { _ in true }
-            self.diskLoadDeferred = false
-            self.purgedSendersWhileDeferred.removeAll()
+            self.clearDeferredArchiveState()
             // Wipe the file now rather than waiting for maintenance: a
             // relaunch in the gap would restore the purged messages from disk.
             let wiped = self.archive?.wipe() ?? true
@@ -1170,8 +1178,13 @@ final class GossipSyncManager: @unchecked Sendable {
         let messageCountBefore = messages.packets.count
         messages.remove { PeerID(hexData: $0.senderID) == senderPeerID }
         if diskLoadDeferred {
-            if purgedSendersWhileDeferred.count < max(config.seenCapacity * 2, 64) {
-                purgedSendersWhileDeferred.insert(senderPeerID)
+            if !deferredLeavePurgesOverflowed, !purgedSendersWhileDeferred.contains(senderPeerID) {
+                if purgedSendersWhileDeferred.count >= max(config.seenCapacity * 2, 64) {
+                    deferredLeavePurgesOverflowed = true
+                    purgedSendersWhileDeferred.removeAll()
+                } else {
+                    purgedSendersWhileDeferred.insert(senderPeerID)
+                }
             }
         } else if messages.packets.count != messageCountBefore {
             archiveDirty = true
