@@ -226,16 +226,7 @@ final class NostrPeerRouteStore: ObservableObject {
             return false
         }
         routes[noisePublicKey] = next
-        if routes.count > Self.maxRoutes {
-            let overflow = routes.count - Self.maxRoutes
-            let oldestKeys = routes.values
-                .sorted { $0.updatedAt < $1.updatedAt }
-                .prefix(overflow)
-                .map(\.peerNoisePublicKey)
-            for key in oldestKeys {
-                routes.removeValue(forKey: key)
-            }
-        }
+        Self.dropOldestOverCap(&routes)
         persist()
         return true
     }
@@ -335,7 +326,17 @@ final class NostrPeerRouteStore: ObservableObject {
                removedFingerprintsDuringLoad.contains(key.sha256Fingerprint()) { continue }
             loaded[key] = route
         }
+        Self.dropOldestOverCap(&loaded)
         routes = loaded
+    }
+
+    private static func dropOldestOverCap(_ routes: inout [Data: Route]) {
+        let overflow = routes.count - maxRoutes
+        guard overflow > 0 else { return }
+        let oldest = routes.values.sorted { $0.updatedAt < $1.updatedAt }.prefix(overflow)
+        for route in oldest {
+            routes.removeValue(forKey: route.peerNoisePublicKey)
+        }
     }
 
     private func finishLoad() {

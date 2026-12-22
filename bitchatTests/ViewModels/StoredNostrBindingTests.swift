@@ -80,6 +80,31 @@ struct StoredNostrBindingTests {
         )
     }
 
+    @Test func storedRoutesMergedAfterAnUpsertStayWithinTheCap() async throws {
+        let freshPubkey = String(repeating: "f", count: 64)
+        let seeds = (0..<256).map { index in
+            let noiseKey = Data(repeating: 0, count: 31) + [UInt8(index)]
+            return (noiseKey: noiseKey, nostrPubkey: noiseKey.hexEncodedString())
+        }
+        let loading = try makeLoadingRouteStore(seeds: seeds)
+        defer { try? FileManager.default.removeItem(at: loading.directory) }
+
+        // A route learned over Noise before the disk load ends.
+        let fresh = makeNoiseKey()
+        #expect(loading.store.upsert(
+            noisePublicKey: fresh, nostrPubkey: freshPubkey, nickname: "fresh", authenticatedOverNoise: true
+        ))
+        loading.finishLoad()
+        let merged = await TestHelpers.waitUntil(
+            { loading.store.routes.count > 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(merged)
+
+        #expect(loading.store.routes.count == 256)
+        #expect(loading.store.nostrPubkeyHex(forNoiseKey: fresh) == freshPubkey)
+    }
+
     private func makeNoiseKey() -> Data {
         Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
     }
