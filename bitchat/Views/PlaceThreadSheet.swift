@@ -16,20 +16,15 @@ struct PlaceThreadSheet: View {
     let geohash: String
     let senderNickname: String
     let isTeleported: Bool
-    @ObservedObject var manager: LocationNotesManager
+    let manager: LocationNotesManager
 
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ThemedPalette private var palette
 
-    private let followsStore = NostrFollowsStore.shared
-    private let profileStore = NostrProfileStore.shared
-
-    @State private var replyDraft = ""
     /// Optional nested reply target inside the thread (nil replies directly to rootNote).
     @State private var replyTarget: LocationNotesManager.Note?
-    @State private var blockedPubkeys: Set<String> = LocalWebOfTrustService.shared.blockedNostrPubkeys()
     /// Reply whose author waits for the Block confirmation.
     @State private var replyPendingBlock: LocationNotesManager.Note?
     @State private var showReplyBlockConfirm = false
@@ -38,31 +33,27 @@ struct PlaceThreadSheet: View {
     /// Bumped when the user submits a reply so the thread scrolls down to show it.
     @State private var scrollToSubmittedReplyToken: UInt = 0
 
+    private var followsStore: NostrFollowsStore { viewServices.nostrFollowsStore }
+    private var profileStore: NostrProfileStore { viewServices.nostrProfileStore }
+    private var webOfTrust: LocalWebOfTrustService { viewServices.localWebOfTrustService }
+
     private static let threadBottomAnchorID = "place-thread-bottom"
 
     private var replies: [LocationNotesManager.Note] {
         let all = manager.replies(forRootID: rootNote.id)
+        let blockedPubkeys = webOfTrust.blockedNostrPubkeys()
         guard !blockedPubkeys.isEmpty else { return all }
         return all.filter { !blockedPubkeys.contains($0.pubkey.lowercased()) }
     }
 
-    private var maxDraftLines: Int {
-        dynamicTypeSize.isAccessibilitySize ? 5 : 3
-    }
-
-    private var sendEnabled: Bool {
-        let trimmed = replyDraft.trimmed
-        return !trimmed.isEmpty && trimmed.utf8.count <= BoardWireConstants.contentMaxBytes && !manager.isSending
-    }
-
-    private var replyCountHeader: String {
-        if replies.count == 1 {
+    private func replyCountHeader(count: Int) -> String {
+        if count == 1 {
             return String(localized: "place_feed.thread.replies_one", defaultValue: "1 reply", comment: "Header count when a Place Feed thread has 1 reply")
         }
         return String(
             format: String(localized: "place_feed.thread.replies_many", defaultValue: "%lld replies", comment: "Header count when a Place Feed thread has multiple replies"),
             locale: .current,
-            replies.count
+            count
         )
     }
 
@@ -75,6 +66,7 @@ struct PlaceThreadSheet: View {
             )
 
             let currentReplies = replies
+            let repliesByID = Dictionary(currentReplies.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 12) {
@@ -83,7 +75,7 @@ struct PlaceThreadSheet: View {
                                 HStack(spacing: 6) {
                                     Image(systemName: "exclamationmark.triangle.fill")
                                         .foregroundColor(palette.alertRed)
-                                        .font(.system(size: 12))
+                                        .font(.bitchatSystem(size: 12))
                                     Text(error)
                                         .bitchatFont(size: 12)
                                         .foregroundColor(palette.primary)
@@ -112,7 +104,7 @@ struct PlaceThreadSheet: View {
                             reactions: manager.reactions(forNoteID: rootNote.id),
                             authorDisplayName: rootDisplayName,
                             authorNip05: profileStore.profile(for: rootNote.pubkey)?.nip05,
-                            authorTrust: LocalWebOfTrustService.shared.trust(forNostrPubkey: rootNote.pubkey),
+                            authorTrust: webOfTrust.trust(forNostrPubkey: rootNote.pubkey),
                             isFollowingAuthor: followsStore.isFollowing(rootNote.pubkey),
                             onTapAuthor: {
                                 selectedAuthorProfile = FeedAuthorProfileTarget(
@@ -134,9 +126,8 @@ struct PlaceThreadSheet: View {
                             },
                             onBlockAuthor: rootIsOwn ? nil : {
                                 let hex = rootNote.pubkey
-                                LocalWebOfTrustService.shared.blockNostrAuthor(hex)
+                                webOfTrust.blockNostrAuthor(hex)
                                 followsStore.unfollow(hex)
-                                blockedPubkeys.insert(hex.lowercased())
                                 dismiss()
                             },
                             onOpenThread: { replyTarget = nil },
@@ -152,12 +143,12 @@ struct PlaceThreadSheet: View {
 
                         // Section divider / reply count
                         if !currentReplies.isEmpty {
-                            ThemedSectionLabel(text: replyCountHeader.uppercased())
+                            ThemedSectionLabel(text: replyCountHeader(count: currentReplies.count).uppercased())
                                 .padding(.horizontal, 4)
                                 .padding(.top, 2)
 
                             ForEach(currentReplies) { reply in
-                                replyRow(reply)
+                                replyRow(reply, parentReply: reply.replyToEventID.flatMap { repliesByID[$0] })
                             }
                         } else {
                             Text(String(localized: "place_feed.thread.no_replies", defaultValue: "No replies yet — start the conversation.", comment: "Empty state inside a Place Feed thread with zero replies"))
@@ -185,15 +176,13 @@ struct PlaceThreadSheet: View {
                 }
             }
 
-            composer
+            PlaceThreadComposerBar(
+                isSending: manager.isSending,
+                replyTarget: $replyTarget,
+                onSubmit: submitReply
+            )
         }
         .themedSurface()
-        .onAppear {
-            blockedPubkeys = LocalWebOfTrustService.shared.blockedNostrPubkeys()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)) { _ in
-            blockedPubkeys = LocalWebOfTrustService.shared.blockedNostrPubkeys()
-        }
         .alert(
             replyBlockConfirmTitle,
             isPresented: $showReplyBlockConfirm,
@@ -204,15 +193,13 @@ struct PlaceThreadSheet: View {
                 role: .destructive
             ) {
                 let hex = reply.pubkey
-                LocalWebOfTrustService.shared.blockNostrAuthor(hex)
-                NostrFollowsStore.shared.unfollow(hex)
-                blockedPubkeys.insert(hex.lowercased())
+                webOfTrust.blockNostrAuthor(hex)
+                followsStore.unfollow(hex)
             }
             Button(String(localized: "common.cancel"), role: .cancel) {}
         }
         .sheet(item: $selectedAuthorProfile) { target in
             FeedAuthorProfileSheet(target: target) {
-                blockedPubkeys.insert(target.pubkeyHex.lowercased())
                 if target.pubkeyHex.lowercased() == rootNote.pubkey.lowercased() {
                     dismiss()
                 }
@@ -226,7 +213,7 @@ struct PlaceThreadSheet: View {
 
     private var replyBlockConfirmTitle: String {
         let name = replyPendingBlock.map {
-            NostrProfileStore.shared.displayName(for: $0.pubkey, fallbackNickname: $0.nickname)
+            profileStore.displayName(for: $0.pubkey, fallbackNickname: $0.nickname)
         } ?? ""
         return String(
             format: String(localized: "contact.detail.block_confirm_title", defaultValue: "Block %@?", comment: "Confirmation dialog title before blocking a contact"),
@@ -235,7 +222,10 @@ struct PlaceThreadSheet: View {
         )
     }
 
-    private func replyRow(_ reply: LocationNotesManager.Note) -> some View {
+    private func replyRow(
+        _ reply: LocationNotesManager.Note,
+        parentReply: LocationNotesManager.Note?
+    ) -> some View {
         let isOwn = manager.isOwnNote(reply)
         let authorColor = isOwn
             ? PeerColorContrast.selfColor(isDark: colorScheme == .dark)
@@ -248,10 +238,7 @@ struct PlaceThreadSheet: View {
         let replySourceGeohash = reply.geohash.trimmedOrNilIfEmpty ?? geohash
         let isFollowingReplyAuthor = followsStore.isFollowing(reply.pubkey)
         let isExplicitlyFollowingReplyAuthor = followsStore.isExplicitlyFollowing(reply.pubkey)
-        let authorTrust = LocalWebOfTrustService.shared.trust(forNostrPubkey: reply.pubkey)
-        let parentReply = reply.replyToEventID.flatMap { parentID in
-            replies.first(where: { $0.id == parentID })
-        }
+        let authorTrust = webOfTrust.trust(forNostrPubkey: reply.pubkey)
         let openReplyAuthorProfile = {
             selectedAuthorProfile = FeedAuthorProfileTarget(
                 pubkeyHex: reply.pubkey,
@@ -290,11 +277,11 @@ struct PlaceThreadSheet: View {
 
                             if case .verified = authorTrust {
                                 Image(systemName: "checkmark.seal.fill")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.bitchatSystem(size: 10, weight: .semibold))
                                     .foregroundColor(.green)
                             } else if case .vouched = authorTrust {
                                 Image(systemName: "person.badge.shield.checkmark.fill")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.bitchatSystem(size: 10, weight: .semibold))
                                     .foregroundColor(palette.locationAccent)
                             }
                         }
@@ -311,12 +298,12 @@ struct PlaceThreadSheet: View {
                         .lineLimit(1)
                     if reply.isTeleported {
                         Image(systemName: "globe")
-                            .font(.system(size: 10))
+                            .font(.bitchatSystem(size: 10))
                             .foregroundColor(palette.accentBlue)
                     }
                     if reply.hasVerifiedPoW {
                         Image(systemName: "bolt.shield.fill")
-                            .font(.system(size: 10))
+                            .font(.bitchatSystem(size: 10))
                             .foregroundColor(palette.secondary)
                     }
                     Spacer(minLength: 4)
@@ -325,7 +312,7 @@ struct PlaceThreadSheet: View {
                             manager.delete(note: reply)
                         } label: {
                             Image(systemName: "trash")
-                                .font(.system(size: 12, weight: .medium))
+                                .font(.bitchatSystem(size: 12, weight: .medium))
                                 .foregroundColor(palette.secondary)
                                 .frame(width: 26, height: 26)
                                 .contentShape(Rectangle())
@@ -371,7 +358,7 @@ struct PlaceThreadSheet: View {
                             }
                         } label: {
                             Image(systemName: "ellipsis")
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(.bitchatSystem(size: 12, weight: .semibold))
                                 .foregroundColor(palette.secondary)
                                 .frame(width: 26, height: 26)
                                 .contentShape(Rectangle())
@@ -413,7 +400,7 @@ struct PlaceThreadSheet: View {
                     } label: {
                         HStack(spacing: 3) {
                             Image(systemName: "arrowshape.turn.up.left")
-                                .font(.system(size: 11, weight: .medium))
+                                .font(.bitchatSystem(size: 11, weight: .medium))
                             Text(String(localized: "place_feed.action.reply", defaultValue: "Reply", comment: "Reply to a comment in a thread"))
                                 .bitchatFont(size: 11, weight: .medium)
                         }
@@ -431,7 +418,7 @@ struct PlaceThreadSheet: View {
                         } label: {
                             HStack(spacing: 3) {
                                 Text(verbatim: reaction.emoji)
-                                    .font(.system(size: 11))
+                                    .font(.bitchatSystem(size: 11))
                                 Text(verbatim: "\(reaction.count)")
                                     .bitchatFont(size: 11, weight: .semibold)
                             }
@@ -458,7 +445,7 @@ struct PlaceThreadSheet: View {
                         }
                     } label: {
                         Image(systemName: "face.smiling")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.bitchatSystem(size: 12, weight: .medium))
                             .foregroundColor(palette.secondary)
                             .frame(width: 24, height: 22)
                             .background(palette.secondary.opacity(0.08))
@@ -483,7 +470,50 @@ struct PlaceThreadSheet: View {
         }
     }
 
-    private var composer: some View {
+    private func submitReply(_ content: String) -> Bool {
+        let target = replyTarget ?? rootNote
+        let reference = NostrProtocol.ThreadReference(
+            rootEventID: rootNote.id,
+            replyEventID: target.id == rootNote.id ? nil : target.id,
+            replyAuthorPubkey: target.pubkey
+        )
+        if manager.sendFeedPost(
+            content: content,
+            nickname: senderNickname,
+            expiresAt: nil,
+            urgent: false,
+            teleported: isTeleported,
+            replyTo: reference
+        ) {
+            replyTarget = nil
+            scrollToSubmittedReplyToken &+= 1
+            return true
+        }
+        return false
+    }
+}
+
+/// Isolated reply composer holding its own draft `@State` so typing never
+/// invalidates or re-renders the `PlaceThreadSheet` reply `LazyVStack`.
+private struct PlaceThreadComposerBar: View {
+    let isSending: Bool
+    @Binding var replyTarget: LocationNotesManager.Note?
+    let onSubmit: (String) -> Bool
+
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ThemedPalette private var palette
+    @State private var replyDraft = ""
+
+    private var maxDraftLines: Int {
+        dynamicTypeSize.isAccessibilitySize ? 5 : 3
+    }
+
+    private var sendEnabled: Bool {
+        let trimmed = replyDraft.trimmed
+        return !trimmed.isEmpty && trimmed.utf8.count <= BoardWireConstants.contentMaxBytes && !isSending
+    }
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let target = replyTarget {
                 HStack(spacing: 6) {
@@ -501,7 +531,7 @@ struct PlaceThreadSheet: View {
                         replyTarget = nil
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 14))
+                            .font(.bitchatSystem(size: 14))
                             .foregroundColor(palette.secondary)
                     }
                     .buttonStyle(.plain)
@@ -519,7 +549,7 @@ struct PlaceThreadSheet: View {
                 .textFieldStyle(.plain)
                 .bitchatFont(size: 15)
                 .foregroundColor(palette.primary)
-                .autocorrectionDisabled(false)
+                .privacyAutocorrectionDisabled()
                 #if os(iOS)
                 .textInputAutocapitalization(.sentences)
                 #endif
@@ -529,13 +559,18 @@ struct PlaceThreadSheet: View {
                 .themedInputBackground()
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                Button(action: submitReply) {
-                    if manager.isSending {
+                Button {
+                    guard let content = replyDraft.trimmedOrNilIfEmpty else { return }
+                    if onSubmit(content) {
+                        replyDraft = ""
+                    }
+                } label: {
+                    if isSending {
                         ProgressView()
                             .frame(width: 32, height: 32)
                     } else {
                         Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 26, weight: .medium))
+                            .font(.bitchatSystem(size: 26, weight: .medium))
                             .foregroundColor(sendEnabled ? palette.accent : palette.secondary.opacity(0.4))
                             .frame(width: 32, height: 32)
                     }
@@ -549,27 +584,5 @@ struct PlaceThreadSheet: View {
         }
         .padding(.top, 8)
         .themedChromePanel(edge: .bottom)
-    }
-
-    private func submitReply() {
-        guard let content = replyDraft.trimmedOrNilIfEmpty else { return }
-        let target = replyTarget ?? rootNote
-        let reference = NostrProtocol.ThreadReference(
-            rootEventID: rootNote.id,
-            replyEventID: target.id == rootNote.id ? nil : target.id,
-            replyAuthorPubkey: target.pubkey
-        )
-        if manager.sendFeedPost(
-            content: content,
-            nickname: senderNickname,
-            expiresAt: nil,
-            urgent: false,
-            teleported: isTeleported,
-            replyTo: reference
-        ) {
-            replyDraft = ""
-            replyTarget = nil
-            scrollToSubmittedReplyToken &+= 1
-        }
     }
 }

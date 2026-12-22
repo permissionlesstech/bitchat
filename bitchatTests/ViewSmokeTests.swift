@@ -246,6 +246,46 @@ private func makeTemporaryImageURL() throws -> URL {
 @Suite("View Smoke Tests", .serialized)
 @MainActor
 struct ViewSmokeTests {
+    #if os(iOS)
+    @Test("Places filtering and chat navigation fit the same compact header")
+    func compactSearchHeaders() {
+        let feed = ChatSearchBar.feedFilter(query: .constant("meetup"), onClose: {})
+        let chat = ChatSearchBar(
+            query: .constant("meetup"), matchCount: 2, activeMatchIndex: 0,
+            onPrevious: {}, onNext: {}, onClose: {}
+        )
+        let compact = CGSize(width: 320, height: 200)
+        let feedSize = UIHostingController(rootView: feed).sizeThatFits(in: compact)
+        let chatSize = UIHostingController(rootView: chat).sizeThatFits(in: compact)
+        #expect(feedSize.height > 0)
+        #expect(feedSize.height == chatSize.height)
+        #expect(feedSize.width <= compact.width)
+        #expect(chatSize.width <= compact.width)
+
+        #if compiler(>=6.2)
+        let host = UIHostingController(rootView: VStack(spacing: 0) {
+            feed
+            chat
+        })
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: .zero)
+        window.frame = CGRect(x: 0, y: 0, width: compact.width, height: feedSize.height + chatSize.height)
+        host.safeAreaRegions = []
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        host.view.frame = window.bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        let screenshot = UIGraphicsImageRenderer(bounds: host.view.bounds).pngData { _ in
+            let rendered = host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+            #expect(rendered)
+        }
+        Attachment.record(screenshot, named: "places-and-chat-search.png")
+        #endif
+    }
+    #endif
+
     @Test
     func fingerprintView_renders_verifiedAndPendingStates() async {
         let (viewModel, transport, _) = makeSmokeViewModel()
@@ -260,7 +300,7 @@ struct ViewSmokeTests {
             makeSnapshot(peerID: verifiedPeer, nickname: "Alice", noiseByte: 0x11),
             makeSnapshot(peerID: pendingPeer, nickname: "Bob", noiseByte: 0x22)
         ])
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        #expect(await TestHelpers.waitUntil { viewModel.allPeers.count >= 2 })
 
         viewModel.verifiedFingerprints.insert(verifiedFingerprint)
 
@@ -336,8 +376,6 @@ struct ViewSmokeTests {
         let myQR = MyQRView(qrString: "bitchat://verify?name=alice&npub=npub1test")
         let qrCode = QRCodeImage(data: "bitchat://verify?hello=world", size: 96)
 
-        _ = myQR.body
-        _ = qrCode.body
         _ = mount(myQR)
         _ = mount(qrCode)
         _ = mount(
@@ -378,7 +416,7 @@ struct ViewSmokeTests {
             makeSnapshot(peerID: connectedPeer, nickname: "Alice", noiseByte: 0x44),
             makeSnapshot(peerID: blockedPeer, nickname: "Mallory", noiseByte: 0x55)
         ])
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        #expect(await TestHelpers.waitUntil { viewModel.allPeers.count >= 2 })
         viewModel.markPrivateChatUnread(blockedPeer)
 
         _ = mount(
@@ -536,21 +574,21 @@ struct ViewSmokeTests {
         // environment, so it can only render mounted with one installed.
         let appInfo = AppInfoView()
             .environment(LocationChannelsModel(manager: makeSmokeLocationManager()))
-        let header = SectionHeader("app_info.features.title")
+        let header = SectionHeader("app_info.privacy.title")
         let featureRow = FeatureRow(info: feature)
         let paymentCashu = PaymentChipView(paymentType: .cashu("cashuA_test-token"))
         let paymentLightning = PaymentChipView(paymentType: .lightning("lightning:lnbc1test"))
 
-        _ = header.body
-        _ = featureRow.body
-        _ = paymentCashu.body
-        _ = paymentLightning.body
-        _ = DeliveryStatusView(status: .sending).body
-        _ = DeliveryStatusView(status: .sent).body
-        _ = DeliveryStatusView(status: .delivered(to: "Alice", at: Date())).body
-        _ = DeliveryStatusView(status: .read(by: "Alice", at: Date())).body
-        _ = DeliveryStatusView(status: .failed(reason: "offline")).body
-        _ = DeliveryStatusView(status: .partiallyDelivered(reached: 2, total: 3)).body
+        // SwiftUI supplies state and environment only to mounted views.
+        let statuses: [DeliveryStatus] = [
+            .notSentYet, .sending, .carried, .sent,
+            .delivered(to: "Alice", at: Date()), .read(by: "Alice", at: Date()),
+            .failed(reason: "offline"), .partiallyDelivered(reached: 2, total: 3)
+        ]
+        for status in statuses {
+            _ = mount(DeliveryStatusView(status: status))
+            #expect(!status.bitchatDescription.isEmpty)
+        }
         _ = mount(appInfo)
         _ = mount(header)
         _ = mount(featureRow)
@@ -571,7 +609,7 @@ struct ViewSmokeTests {
         transport.updatePeerSnapshots([
             makeSnapshot(peerID: peerID, nickname: "Alice", noiseByte: 0x66)
         ])
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        #expect(await TestHelpers.waitUntil { viewModel.allPeers.contains(where: { $0.peerID == peerID }) })
 
         // ContentView + people sheet must mount with the full feature-model
         // set (peerList / publicChat / privateInbox included). Missing any of
@@ -580,7 +618,10 @@ struct ViewSmokeTests {
         _ = mount(installSmokeEnvironment(ContentPeopleSheetHarness(), featureModels: featureModels))
 
         featureModels.privateConversationModel.openConversation(for: peerID)
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        #expect(await TestHelpers.waitUntil {
+            featureModels.privateConversationModel.selectedPeerID == peerID
+                && featureModels.privateConversationModel.selectedHeaderState?.headerPeerID == peerID
+        })
 
         _ = mount(installSmokeEnvironment(ContentPeopleSheetHarness(), featureModels: featureModels))
 
@@ -781,91 +822,166 @@ struct ViewSmokeTests {
 
     @Test
     func voiceAndMediaViews_renderAndWarmCaches() async throws {
-        let audioURL = try makeTemporaryAudioURL()
-        // Use a dedicated cache instance and separate audio URL for the direct
-        // probe: `WaveformCache.shared` is process-wide, so `VoiceNoteView`
-        // warms `audioURL` concurrently and parallel suites calling
-        // `panicClearAllData()` invoke `WaveformCache.shared.resetForPanic()`.
-        let waveformCache = WaveformCache()
-        let waveformProbeURL = try makeTemporaryAudioURL()
-        let imageURL = try makeTemporaryImageURL()
-        defer {
-            try? FileManager.default.removeItem(at: audioURL)
-            try? FileManager.default.removeItem(at: waveformProbeURL)
-            try? FileManager.default.removeItem(at: imageURL)
-            WaveformCache.shared.purge(url: audioURL)
-            waveformCache.purge(url: waveformProbeURL)
-        }
-
-        let waveformView = WaveformView(
-            samples: [0.1, 0.6, 0.3, 0.8],
-            playbackProgress: 0.25,
-            sendProgress: 0.75,
-            onSeek: nil,
-            isInteractive: false
-        )
-        let imageView = BlockRevealImageView(
-            url: imageURL,
-            revealProgress: 0.5,
-            isSending: true,
-            onCancel: {},
-            initiallyBlurred: true,
-            onOpen: {},
-            onDelete: {}
-        )
-        let voiceNoteView = VoiceNoteView(
-            url: audioURL,
-            isSending: true,
-            sendProgress: 0.4,
-            onCancel: {}
-        )
-        let playback = VoiceNotePlaybackController(url: audioURL)
-
-        _ = waveformView.body
-        _ = imageView.body
-        _ = mount(waveformView)
-        _ = mount(imageView)
-        _ = mount(voiceNoteView)
-
-        let bins = await withCheckedContinuation { continuation in
-            waveformCache.waveform(for: waveformProbeURL, bins: 16) { values in
-                continuation.resume(returning: values)
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let audioURL = try makeTemporaryAudioURL()
+            // Use dedicated cache and exclusivity instances: `WaveformCache.shared`
+            // and `VoiceNotePlaybackCoordinator.shared` are process-wide, so a
+            // parallel test calling `panicClearAllData()` would invoke
+            // `stopForPanic()` on a shared-registered controller and zero its duration.
+            let waveformCache = WaveformCache()
+            let exclusivity = VoiceNotePlaybackCoordinator()
+            let waveformProbeURL = try makeTemporaryAudioURL()
+            let imageURL = try makeTemporaryImageURL()
+            defer {
+                try? FileManager.default.removeItem(at: audioURL)
+                try? FileManager.default.removeItem(at: waveformProbeURL)
+                try? FileManager.default.removeItem(at: imageURL)
+                waveformCache.purge(url: audioURL)
+                waveformCache.purge(url: waveformProbeURL)
             }
-        }
-        playback.loadDuration()
-        // loadDuration hops through a background queue and back to main; poll
-        // instead of a fixed sleep so a loaded runner can't outlast the wait.
-        _ = await TestHelpers.waitUntil({ playback.duration > 0 })
-        playback.seek(to: 1.25)
-        playback.stop()
-        VoiceNotePlaybackCoordinator.shared.activate(playback)
-        VoiceNotePlaybackCoordinator.shared.deactivate(playback)
-        await VoiceRecorder.shared.cancelRecording(owner: VoiceRecorder.RecordingOwner())
 
-        #expect(bins.count == 16)
-        #expect(waveformCache.cachedWaveform(for: waveformProbeURL)?.count == 16)
-        #expect(playback.duration > 0)
-        #expect(playback.progress == 0)
+            let waveformView = WaveformView(
+                samples: [0.1, 0.6, 0.3, 0.8],
+                playbackProgress: 0.25,
+                sendProgress: 0.75,
+                onSeek: nil,
+                isInteractive: false
+            )
+            let imageView = BlockRevealImageView(
+                url: imageURL,
+                revealProgress: 0.5,
+                isSending: true,
+                onCancel: {},
+                initiallyBlurred: true,
+                onOpen: {},
+                onDelete: {}
+            )
+            let voiceNoteView = VoiceNoteView(
+                url: audioURL,
+                isSending: true,
+                sendProgress: 0.4,
+                onCancel: {},
+                waveformCache: waveformCache
+            )
+            let playback = VoiceNotePlaybackController(
+                url: audioURL,
+                exclusivity: exclusivity
+            )
+
+            _ = mount(waveformView)
+            _ = mount(imageView)
+            _ = mount(voiceNoteView)
+
+            let bins = await withCheckedContinuation { continuation in
+                waveformCache.waveform(for: waveformProbeURL, bins: 16) { values in
+                    continuation.resume(returning: values)
+                }
+            }
+            playback.loadDuration()
+            // loadDuration hops through a background queue and back to main; poll
+            // instead of a fixed sleep so a loaded runner can't outlast the wait.
+            let durationLoaded = await TestHelpers.waitUntil({ playback.duration > 0 })
+            #expect(durationLoaded)
+            playback.seek(to: 1.25)
+            playback.stop()
+            exclusivity.activate(playback)
+            exclusivity.deactivate(playback)
+            await VoiceRecorder.shared.cancelRecording(owner: VoiceRecorder.RecordingOwner())
+
+            #expect(bins.count == 16)
+            #expect(waveformCache.cachedWaveform(for: waveformProbeURL)?.count == 16)
+            #expect(playback.duration > 0)
+            #expect(playback.progress == 0)
+        }
+    }
+
+    @Test("VoiceNoteWaveformLoader drops stale out-of-order callbacks when URL changes rapidly")
+    func voiceNoteWaveformLoader_dropsStaleOutOfOrderCallbacks() async throws {
+        let urlA = try makeTemporaryAudioURL()
+        let urlB = try makeTemporaryAudioURL()
+        let urlC = try makeTemporaryAudioURL()
+        defer {
+            try? FileManager.default.removeItem(at: urlA)
+            try? FileManager.default.removeItem(at: urlB)
+            try? FileManager.default.removeItem(at: urlC)
+        }
+
+        let canonicalA = ImageDownsampler.canonicalFileURL(for: urlA)
+        let canonicalB = ImageDownsampler.canonicalFileURL(for: urlB)
+        let canonicalC = ImageDownsampler.canonicalFileURL(for: urlC)
+
+        let gateA = DispatchSemaphore(value: 0)
+        let enteredA = DispatchSemaphore(value: 0)
+        let expectedBinsA: [Float] = [0.11, 0.12, 0.13]
+        let expectedBinsB: [Float] = [0.51, 0.52, 0.53]
+        let expectedBinsC: [Float] = [0.91, 0.92, 0.93]
+
+        let cache = WaveformCache(computeHandler: { url, _ in
+            let canonical = ImageDownsampler.canonicalFileURL(for: url)
+            if canonical == canonicalA {
+                enteredA.signal()
+                gateA.wait()
+                return (expectedBinsA, 11.0)
+            } else if canonical == canonicalB {
+                return (expectedBinsB, 22.0)
+            } else if canonical == canonicalC {
+                return (expectedBinsC, 33.0)
+            }
+            return nil
+        })
+
+        let playback = VoiceNotePlaybackController(
+            url: urlA,
+            exclusivity: VoiceNotePlaybackCoordinator()
+        )
+        let loader = VoiceNoteWaveformLoader(cache: cache)
+
+        // 1. Start slow load for urlA, wait until computeHandler has entered.
+        let initial = loader.beginInitialLoad(for: urlA, playback: playback)
+        #expect(!initial.appliedCached)
+        let taskA = Task { @MainActor in
+            await loader.completeDeferredLoad(
+                for: urlA,
+                expectedGeneration: initial.generation,
+                playback: playback
+            )
+        }
+        #expect(await TestHelpers.waitUntil { enteredA.wait(timeout: .now()) == .success })
+
+        // 2. Rapidly reuse the row for urlB before urlA finishes.
+        playback.replaceURL(urlB)
+        loader.loadReplacement(for: urlB, playback: playback)
+        #expect(await TestHelpers.waitUntil { loader.waveform == expectedBinsB })
+        #expect(playback.duration == 22.0)
+
+        // 3. Release urlA's delayed completion: stale result must NOT clobber urlB!
+        gateA.signal()
+        await taskA.value
+        #expect(loader.waveform == expectedBinsB)
+        #expect(playback.duration == 22.0)
+
+        // 4. Stale deferred initial load whose generation was superseded before
+        //    calling `completeDeferredLoad` must bail out immediately without mutating state.
+        let staleInitial = loader.beginInitialLoad(for: urlC, playback: playback)
+        playback.replaceURL(urlB)
+        loader.loadReplacement(for: urlB, playback: playback)
+        await loader.completeDeferredLoad(
+            for: urlC,
+            expectedGeneration: staleInitial.generation,
+            playback: playback
+        )
+        #expect(loader.waveform == expectedBinsB)
+        #expect(playback.duration == 22.0)
     }
 
     @Test
     func messageRows_snapshotDeliveryStatusForSwiftUIDiffing() {
-        // Regression: `BitchatMessage` is a reference type mutated in place
-        // by `ConversationStore.applyDeliveryStatus`, and SwiftUI compares
-        // reference-typed view fields by identity — so a status-only change
-        // (delivered → read) on the SAME instance is invisible to the row's
-        // structural diff and its body gets skipped even when the list
-        // re-renders. The row views must therefore snapshot the status as a
-        // value-typed stored property at init, so a rebuilt row value
-        // compares different and re-renders.
-        func deliveryStatusSnapshot(of row: Any) -> DeliveryStatus? {
-            Mirror(reflecting: row).children
-                .first { $0.label == "deliveryStatus" }?
-                .value as? DeliveryStatus
-        }
-
+        // `BitchatMessage` is a value type, so each row captures an independent
+        // snapshot of `deliveryStatus` directly inside `message`; mutating a
+        // later copy never aliases earlier rows, and rebuilt rows carry the
+        // updated status for SwiftUI structural diffing.
         let delivered = DeliveryStatus.delivered(to: "builder", at: Date(timeIntervalSince1970: 50))
-        let message = BitchatMessage(
+        var message = BitchatMessage(
             id: "dm-status-1",
             sender: "anon",
             content: "hello",
@@ -877,20 +993,22 @@ struct ViewSmokeTests {
             deliveryStatus: delivered
         )
 
-        #expect(deliveryStatusSnapshot(of: TextMessageView(message: message)) == delivered)
+        let beforeTextRow = TextMessageView(message: message)
+        #expect(beforeTextRow.message.deliveryStatus == delivered)
 
-        // In-place mutation of the shared instance (what the store does on a
-        // READ ack); a freshly built row must carry the new status value.
         let read = DeliveryStatus.read(by: "builder", at: Date(timeIntervalSince1970: 100))
         message.deliveryStatus = read
 
-        #expect(deliveryStatusSnapshot(of: TextMessageView(message: message)) == read)
+        let afterTextRow = TextMessageView(message: message)
+        #expect(beforeTextRow.message.deliveryStatus == delivered)
+        #expect(afterTextRow.message.deliveryStatus == read)
+        #expect(beforeTextRow != afterTextRow)
 
         let mediaRow = MediaMessageView(
             message: message,
             media: .image(URL(fileURLWithPath: "/tmp/never-loaded.jpg"))
         )
-        #expect(deliveryStatusSnapshot(of: mediaRow) == read)
+        #expect(mediaRow.message.deliveryStatus == read)
     }
 
     @Test
@@ -955,10 +1073,23 @@ struct ViewSmokeTests {
         }
         window.rootViewController = host
         window.makeKeyAndVisible()
+        func findScrollView(in view: UIView) -> UIScrollView? {
+            if let sv = view as? UIScrollView { return sv }
+            for subview in view.subviews {
+                if let found = findScrollView(in: subview) { return found }
+            }
+            return nil
+        }
+
         host.view.frame = window.bounds
         host.view.setNeedsLayout()
         host.view.layoutIfNeeded()
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        #expect(await TestHelpers.waitUntil {
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            guard let sv = findScrollView(in: host.view) else { return false }
+            return sv.bounds.height > 0 && sv.contentSize.height > 0
+        })
 
         // Switch to empty #ez and simulate the keyboard opening.
         let channel = GeohashChannel(level: .region, geohash: "ez")
@@ -967,10 +1098,13 @@ struct ViewSmokeTests {
         host.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 0, bottom: 330, right: 0)
         host.view.setNeedsLayout()
         host.view.layoutIfNeeded()
-        _ = await TestHelpers.waitUntil {
+        #expect(await TestHelpers.waitUntil {
             featureModels.publicChatModel.activeChannel == .location(channel)
-        }
-        try? await Task.sleep(nanoseconds: 100_000_000)
+                && featureModels.locationChannelsModel.selectedChannel == .location(channel)
+        })
+        await TestHelpers.waitForMainQueueTurn()
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
 
         // Now deliver two system messages (matching the Tor restart screenshot).
         let first = BitchatMessage(
@@ -988,23 +1122,30 @@ struct ViewSmokeTests {
             isRelay: false
         )
         viewModel.conversations.append(first, to: .geohash("ez"))
-        try? await Task.sleep(nanoseconds: 80_000_000)
+        #expect(await TestHelpers.waitUntil {
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            return featureModels.publicChatModel.messages.count == 1
+        })
+        await TestHelpers.waitForMainQueueTurn()
         viewModel.conversations.append(second, to: .geohash("ez"))
-        // Let followToBottom + 50ms retry settle.
-        try? await Task.sleep(nanoseconds: 150_000_000)
+        // Let followToBottom + layout pass settle.
+        #expect(await TestHelpers.waitUntil {
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            guard featureModels.publicChatModel.messages.count == 2,
+                  let sv = findScrollView(in: host.view) else { return false }
+            let contentZeroInWindow = sv.convert(CGPoint.zero, to: window).y
+            let hostSafeTop = host.view.safeAreaInsets.top
+            return sv.contentSize.height > 0
+                && contentZeroInWindow >= hostSafeTop + 40
+                && contentZeroInWindow <= hostSafeTop + 80
+        })
         host.view.setNeedsLayout()
         host.view.layoutIfNeeded()
 
         #expect(featureModels.publicChatModel.activeChannel == .location(channel))
         #expect(featureModels.publicChatModel.messages.count == 2)
-
-        func findScrollView(in view: UIView) -> UIScrollView? {
-            if let sv = view as? UIScrollView { return sv }
-            for subview in view.subviews {
-                if let found = findScrollView(in: subview) { return found }
-            }
-            return nil
-        }
 
         func assertSingleTopInset(for hostController: UIHostingController<some View>, label: String) {
             let scrollView = findScrollView(in: hostController.view)
@@ -1045,7 +1186,12 @@ struct ViewSmokeTests {
         meshHost.view.frame = window.bounds
         meshHost.view.setNeedsLayout()
         meshHost.view.layoutIfNeeded()
-        try? await Task.sleep(nanoseconds: 120_000_000)
+        #expect(await TestHelpers.waitUntil {
+            meshHost.view.setNeedsLayout()
+            meshHost.view.layoutIfNeeded()
+            return meshFeatureModels.appChromeModel.bluetoothState == .poweredOff
+                && findScrollView(in: meshHost.view) != nil
+        })
 
         meshViewModel.bluetoothState = .poweredOn
         meshHost.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 0, bottom: 330, right: 0)
@@ -1056,7 +1202,17 @@ struct ViewSmokeTests {
             timestamp: Date(timeIntervalSince1970: 1_700_001_000),
             isRelay: false
         ), to: .mesh)
-        try? await Task.sleep(nanoseconds: 150_000_000)
+        #expect(await TestHelpers.waitUntil {
+            meshHost.view.setNeedsLayout()
+            meshHost.view.layoutIfNeeded()
+            guard meshFeatureModels.appChromeModel.bluetoothState == .poweredOn,
+                  meshFeatureModels.publicChatModel.messages.count == 1,
+                  let sv = findScrollView(in: meshHost.view) else { return false }
+            let contentZeroInWindow = sv.convert(CGPoint.zero, to: window).y
+            let hostSafeTop = meshHost.view.safeAreaInsets.top
+            return contentZeroInWindow >= hostSafeTop + 40
+                && contentZeroInWindow <= hostSafeTop + 80
+        })
         meshHost.view.setNeedsLayout()
         meshHost.view.layoutIfNeeded()
 
@@ -1104,11 +1260,6 @@ struct ViewSmokeTests {
         }
         window.rootViewController = host
         window.makeKeyAndVisible()
-        host.view.frame = window.bounds
-        host.view.setNeedsLayout()
-        host.view.layoutIfNeeded()
-        try? await Task.sleep(nanoseconds: 150_000_000)
-
         func findScrollView(in view: UIView) -> UIScrollView? {
             if let sv = view as? UIScrollView { return sv }
             for subview in view.subviews {
@@ -1116,6 +1267,17 @@ struct ViewSmokeTests {
             }
             return nil
         }
+
+        host.view.frame = window.bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        #expect(await TestHelpers.waitUntil {
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            guard let sv = findScrollView(in: host.view) else { return false }
+            return sv.bounds.height > 0 && sv.contentSize.height > 0
+        })
+        await TestHelpers.waitForMainQueueTurn()
 
         func assertPinnedUnderHeader(_ label: String, maxExtraTop: CGFloat = 80) {
             host.view.setNeedsLayout()
@@ -1143,11 +1305,24 @@ struct ViewSmokeTests {
 
         // 1. Trigger a top banner (BT off -> on) like startup/foreground transitions
         viewModel.bluetoothState = .poweredOff
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        #expect(await TestHelpers.waitUntil {
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            return featureModels.appChromeModel.bluetoothState == .poweredOff
+        })
+        await TestHelpers.waitForMainQueueTurn()
         assertPinnedUnderHeader("bt-banner-shown", maxExtraTop: 120)
 
         viewModel.bluetoothState = .poweredOn
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        #expect(await TestHelpers.waitUntil {
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            guard featureModels.appChromeModel.bluetoothState == .poweredOn,
+                  let sv = findScrollView(in: host.view) else { return false }
+            let contentZeroY = sv.convert(CGPoint.zero, to: window).y
+            let safeTop = host.view.safeAreaInsets.top
+            return contentZeroY >= safeTop + 40 && contentZeroY <= safeTop + 80
+        })
         assertPinnedUnderHeader("bt-banner-dismissed")
 
         // 2. Append a live message (removes showsAmbientFooter and triggers followToBottom)
@@ -1161,16 +1336,27 @@ struct ViewSmokeTests {
             ),
             to: .mesh
         )
-        try? await Task.sleep(nanoseconds: 150_000_000)
+        #expect(await TestHelpers.waitUntil {
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            return featureModels.publicChatModel.messages.count == 5
+        })
+        await TestHelpers.waitForMainQueueTurn()
         assertPinnedUnderHeader("after-live-append")
 
         // 3. Simulate keyboard up then down (regression: previously overscrolled contentOffset.y to -215.67)
         host.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 0, bottom: 330, right: 0)
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        await TestHelpers.waitForMainQueueTurn()
+        await Task.yield()
         assertPinnedUnderHeader("keyboard-up")
 
         host.additionalSafeAreaInsets = .zero
-        try? await Task.sleep(nanoseconds: 150_000_000)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        await TestHelpers.waitForMainQueueTurn()
+        await Task.yield()
         assertPinnedUnderHeader("keyboard-down")
         window.isHidden = true
     }
@@ -1376,11 +1562,151 @@ struct ViewSmokeTests {
             ContentRootModalPresentationState(isImagePreviewPresented: true).hasPresentation
         )
         #expect(
+            ContentRootModalPresentationState(isSenderProfilePresented: true).hasPresentation
+        )
+        #expect(
             ContentPeopleSheetModalPresentationState(isImagePreviewPresented: true).hasPresentation
         )
+        #expect(
+            ContentPeopleSheetModalPresentationState(isSenderProfilePresented: true).hasPresentation
+        )
+
+        var reportedID: UUID?
+        var reportedPresented = false
+        let modalID = UUID()
+        let reporter = ChildModalPresentationAction { id, presented in
+            reportedID = id
+            reportedPresented = presented
+        }
+        reporter(id: modalID, isPresented: true)
+        #expect(reportedID == modalID)
+        #expect(reportedPresented)
 
         _ = mount(ImagePreviewView(url: sampleURL))
         _ = mount(Text("Hosted").imagePreviewHost(isPresented: .constant(false)))
+    }
+
+    @Test("Scoped image preview host isolates nested modal boundaries, survives content disappearance, and resets on panic wipe")
+    func imagePreviewHost_scopesToNearestBoundaryAndResetsOnPanicWipe() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (viewModel, _, _) = makeSmokeViewModel()
+        let models = makeSmokeFeatureModels(for: viewModel)
+        let sampleURL = try makeTemporaryImageURL()
+        defer { try? FileManager.default.removeItem(at: sampleURL) }
+
+        @MainActor
+        final class ProbeState {
+            var rootPresented = false
+            var childPresented = false
+            var showInnerContent = true
+            var triggerChildOpen: ((URL) -> Void)?
+            var setShowInnerContent: ((Bool) -> Void)?
+        }
+
+        struct TriggerLeaf: View {
+            @Environment(\.openImagePreview) private var openImagePreview
+            let onReady: (@escaping (URL) -> Void) -> Void
+
+            var body: some View {
+                Color.clear
+                    .frame(width: 10, height: 10)
+                    .onAppear {
+                        onReady { url in openImagePreview(url) }
+                    }
+            }
+        }
+
+        struct Harness: View {
+            let state: ProbeState
+            @State private var rootPresented = false
+            @State private var childPresented = false
+            @State private var showInnerContent = true
+
+            var body: some View {
+                VStack {
+                    Group {
+                        if showInnerContent {
+                            TriggerLeaf { trigger in
+                                state.triggerChildOpen = trigger
+                            }
+                        }
+                    }
+                    .imagePreviewHost(isPresented: $childPresented)
+                }
+                .imagePreviewHost(isPresented: $rootPresented)
+                .onAppear {
+                    state.setShowInnerContent = { showInnerContent = $0 }
+                }
+                .onChange(of: rootPresented) { _, newValue in
+                    state.rootPresented = newValue
+                }
+                .onChange(of: childPresented) { _, newValue in
+                    state.childPresented = newValue
+                }
+            }
+        }
+
+        let probe = ProbeState()
+        let rootView = installSmokeEnvironment(Harness(state: probe), featureModels: models)
+
+        #if os(iOS)
+        let host = UIHostingController(rootView: rootView)
+        let windowScene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = windowScene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        host.view.frame = window.bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        #else
+        let host = NSHostingView(rootView: rootView)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: 360),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        defer {
+            if let sheet = window.attachedSheet {
+                window.endSheet(sheet)
+            }
+            window.contentView = nil
+            window.close()
+        }
+        host.layoutSubtreeIfNeeded()
+        #endif
+
+        let ready = await TestHelpers.waitUntil { probe.triggerChildOpen != nil }
+        #expect(ready)
+
+        probe.triggerChildOpen?(sampleURL)
+        let presentedOnChild = await TestHelpers.waitUntil { probe.childPresented }
+        #expect(presentedOnChild)
+        #expect(!probe.rootPresented)
+
+        // Covering or hiding the inner content while the host modifier remains
+        // mounted must not clobber `isPresented` or auto-dismiss the lightbox.
+        probe.setShowInnerContent?(false)
+        #if os(iOS)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        #else
+        host.layoutSubtreeIfNeeded()
+        #endif
+        await TestHelpers.waitForMainQueueTurn()
+        await Task.yield()
+        #expect(probe.childPresented)
+
+        // Panic wipe must dismiss non-root `.imagePreviewHost` scopes as well.
+        models.appChromeModel.panicClearAllData()
+        let clearedByPanic = await TestHelpers.waitUntil { !probe.childPresented }
+        #expect(clearedByPanic)
+        }
     }
 
     @Test("ImagePreviewExportPolicy rejects missing, directory, and non-file URLs and guards document exporter")
@@ -1461,17 +1787,17 @@ struct ViewSmokeTests {
 
         _ = mount(Host(peerID: peerID, models: models))
 
-        let revAfterAppend = models.privateInboxModel.selectedTimelineRevision
+        let revAfterAppend = models.privateInboxModel.timelineRevision(for: peerID)
         #expect(viewModel.conversations.setDeliveryStatus(.sent, forMessageID: message.id, in: .directPeer(peerID)))
-        let revAfterSent = models.privateInboxModel.selectedTimelineRevision
+        let revAfterSent = models.privateInboxModel.timelineRevision(for: peerID)
         #expect(revAfterSent == revAfterAppend + 1)
 
         #expect(viewModel.conversations.setDeliveryStatus(.delivered(to: "lulu", at: Date()), forMessageID: message.id, in: .directPeer(peerID)))
-        let revAfterDelivered = models.privateInboxModel.selectedTimelineRevision
+        let revAfterDelivered = models.privateInboxModel.timelineRevision(for: peerID)
         #expect(revAfterDelivered == revAfterSent + 1)
 
         #expect(viewModel.conversations.setDeliveryStatus(.read(by: "lulu", at: Date()), forMessageID: message.id, in: .directPeer(peerID)))
-        let revAfterRead = models.privateInboxModel.selectedTimelineRevision
+        let revAfterRead = models.privateInboxModel.timelineRevision(for: peerID)
         #expect(revAfterRead == revAfterDelivered + 1)
 
         #expect(models.privateInboxModel.messages(for: peerID).count == 1)
@@ -1532,7 +1858,25 @@ struct ViewSmokeTests {
         host.view.frame = window.bounds
         host.view.setNeedsLayout()
         host.view.layoutIfNeeded()
-        try? await Task.sleep(nanoseconds: 120_000_000)
+        defer { window.isHidden = true }
+
+        func findScrollView(in view: UIView) -> UIScrollView? {
+            if let sv = view as? UIScrollView { return sv }
+            for subview in view.subviews {
+                if let found = findScrollView(in: subview) { return found }
+            }
+            return nil
+        }
+
+        let initialLayout = await TestHelpers.waitUntil {
+            host.view.layoutIfNeeded()
+            guard let scroll = findScrollView(in: host.view) else { return false }
+            return scroll.bounds.height > 0 && scroll.contentSize.height > 0
+        }
+        guard initialLayout else {
+            Issue.record("Expected the initial read-history scroll view to lay out")
+            return
+        }
 
         // Now merge 80 older messages (simulating async encrypted history restore finishing).
         let older: [BitchatMessage] = (0..<80).map { idx in
@@ -1549,33 +1893,39 @@ struct ViewSmokeTests {
         viewModel.conversations.mergeRestoredPrivateMessages(older, into: convID)
         viewModel.conversations.requestPrivateLanding()
 
-        // Let multi-stage landing settle across layout passes.
-        try? await Task.sleep(nanoseconds: 550_000_000)
-        host.view.setNeedsLayout()
-        host.view.layoutIfNeeded()
-
-        func findScrollView(in view: UIView) -> UIScrollView? {
-            if let sv = view as? UIScrollView { return sv }
-            for subview in view.subviews {
-                if let found = findScrollView(in: subview) { return found }
-            }
-            return nil
-        }
-
         guard let sv = findScrollView(in: host.view) else {
             Issue.record("Expected UIScrollView inside PrivateMessageListView")
-            window.isHidden = true
             return
         }
 
-        let minY = -sv.adjustedContentInset.top
-        let maxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+        // The landing needs several layout passes. Between them the list is at
+        // the bottom of an estimated content size, or short of the real one. A
+        // loaded runner can still be between passes after a fixed delay, so
+        // wait until the list stays at the bottom for longer than the 380 ms
+        // landing pass.
+        var minY = -sv.adjustedContentInset.top
+        var maxY = minY
+        var arrived: ContinuousClock.Instant?
+        let settled = await TestHelpers.waitUntil {
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            minY = -sv.adjustedContentInset.top
+            maxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+            guard maxY > minY + 100, maxY - sv.contentOffset.y <= 32 else {
+                arrived = nil
+                return false
+            }
+            guard let start = arrived else {
+                arrived = .now
+                return false
+            }
+            return start.duration(to: .now) >= .milliseconds(400)
+        }
         #expect(maxY > minY + 100, "Expected 81 messages to overflow viewport (contentSize=\(sv.contentSize), bounds=\(sv.bounds))")
         #expect(
-            maxY - sv.contentOffset.y <= 32,
+            settled,
             "Expected DM to land at bottom after async history restore (offsetY=\(sv.contentOffset.y), maxY=\(maxY), contentSize=\(sv.contentSize))"
         )
-        window.isHidden = true
     }
 
     @Test("PrivateMessageListView lands on the unread section instead of top or bottom when a large unread backlog opens")
@@ -1632,13 +1982,6 @@ struct ViewSmokeTests {
         }
         window.rootViewController = host
         window.makeKeyAndVisible()
-        host.view.frame = window.bounds
-        host.view.setNeedsLayout()
-        host.view.layoutIfNeeded()
-        try? await Task.sleep(nanoseconds: 550_000_000)
-        host.view.setNeedsLayout()
-        host.view.layoutIfNeeded()
-
         func findScrollView(in view: UIView) -> UIScrollView? {
             if let sv = view as? UIScrollView { return sv }
             for subview in view.subviews {
@@ -1647,17 +1990,32 @@ struct ViewSmokeTests {
             return nil
         }
 
+        host.view.frame = window.bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        var minY: CGFloat = 0
+        var maxY: CGFloat = 0
+        let landedOnUnread = await TestHelpers.waitUntil {
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            guard let sv = findScrollView(in: host.view) else { return false }
+            minY = -sv.adjustedContentInset.top
+            maxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+            return maxY > minY + 400
+                && sv.contentOffset.y > minY + 100
+                && sv.contentOffset.y < maxY - 100
+        }
+
         guard let sv = findScrollView(in: host.view) else {
             Issue.record("Expected UIScrollView inside PrivateMessageListView")
             window.isHidden = true
             return
         }
 
-        let minY = -sv.adjustedContentInset.top
-        let maxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
         #expect(maxY > minY + 400, "Expected 85 messages to overflow viewport significantly")
         #expect(
-            sv.contentOffset.y > minY + 100 && sv.contentOffset.y < maxY - 100,
+            landedOnUnread,
             "Expected DM with 45 unread messages to land mid-timeline at first unread rather than top or bottom (offsetY=\(sv.contentOffset.y), minY=\(minY), maxY=\(maxY))"
         )
         window.isHidden = true
@@ -1734,13 +2092,6 @@ struct ViewSmokeTests {
         host.view.setNeedsLayout()
         host.view.layoutIfNeeded()
 
-        // Interrupt landing inside the initial 380 ms landing pass before it can
-        // naturally settle `bottomSettledContextKey`.
-        try? await Task.sleep(nanoseconds: 80_000_000)
-        state.highlightedMessageID = "u-75"
-        state.jumpRequestID += 1
-        try? await Task.sleep(nanoseconds: 80_000_000)
-
         func findScrollView(in view: UIView) -> UIScrollView? {
             if let sv = view as? UIScrollView { return sv }
             for subview in view.subviews {
@@ -1749,6 +2100,19 @@ struct ViewSmokeTests {
             return nil
         }
 
+        // Interrupt landing as soon as the initial list renders (inside the
+        // 380 ms landing pass) before it can naturally settle `bottomSettledContextKey`.
+        #expect(await TestHelpers.waitUntil {
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            guard let sv = findScrollView(in: host.view) else { return false }
+            return sv.bounds.height > 0 && sv.contentSize.height > 0
+        })
+        state.highlightedMessageID = "u-75"
+        state.jumpRequestID += 1
+        await TestHelpers.waitForMainQueueTurn()
+        await Task.yield()
+
         guard let sv = findScrollView(in: host.view) else {
             Issue.record("Expected UIScrollView inside PrivateMessageListView")
             window.isHidden = true
@@ -1756,13 +2120,16 @@ struct ViewSmokeTests {
         }
 
         // Scroll to the top of the current 40-message window (`u-60`) without
-        // ever visiting the bottom; expansion must still trigger.
-        sv.setContentOffset(CGPoint(x: 0, y: -sv.adjustedContentInset.top), animated: false)
-        host.view.setNeedsLayout()
-        host.view.layoutIfNeeded()
-
+        // ever visiting the bottom; expansion must still trigger. The jump's
+        // 0.25 s scroll animation can still be in flight and move the list
+        // back to `u-75`, so hold the list at the top until the window expands.
         let expanded = await TestHelpers.waitUntil(
-            { (state.windowCount[peerID] ?? 40) > 40 },
+            {
+                sv.setContentOffset(CGPoint(x: 0, y: -sv.adjustedContentInset.top), animated: false)
+                host.view.setNeedsLayout()
+                host.view.layoutIfNeeded()
+                return (state.windowCount[peerID] ?? 40) > 40
+            },
             timeout: TestConstants.settleTimeout
         )
         #expect(
@@ -1829,13 +2196,6 @@ struct ViewSmokeTests {
         }
         window.rootViewController = host
         window.makeKeyAndVisible()
-        host.view.frame = window.bounds
-        host.view.setNeedsLayout()
-        host.view.layoutIfNeeded()
-        try? await Task.sleep(nanoseconds: 550_000_000)
-        host.view.setNeedsLayout()
-        host.view.layoutIfNeeded()
-
         func findScrollView(in view: UIView) -> UIScrollView? {
             if let sv = view as? UIScrollView { return sv }
             for subview in view.subviews {
@@ -1844,35 +2204,68 @@ struct ViewSmokeTests {
             return nil
         }
 
+        host.view.frame = window.bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        var minYBefore: CGFloat = 0
+        var maxYBefore: CGFloat = 0
+        let landedBeforeReply = await TestHelpers.waitUntil {
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            guard let sv = findScrollView(in: host.view) else { return false }
+            minYBefore = -sv.adjustedContentInset.top
+            maxYBefore = max(minYBefore, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+            return maxYBefore > minYBefore + 200
+                && sv.contentOffset.y > minYBefore + 50
+                && sv.contentOffset.y < maxYBefore - 100
+        }
+
         guard let sv = findScrollView(in: host.view) else {
             Issue.record("Expected UIScrollView inside PrivateMessageListView")
             window.isHidden = true
             return
         }
 
-        let minYBefore = -sv.adjustedContentInset.top
-        let maxYBefore = max(minYBefore, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
-        #expect(sv.contentOffset.y < maxYBefore - 100, "Expected initial unread landing to sit above bottom")
+        #expect(landedBeforeReply, "Expected initial unread landing to sit above bottom")
+
+        // A scroll animation can still be in flight after a fixed delay.
+        // Require the same tolerance through subsequent layout passes.
+        func expectSettledAtBottom(after action: String) async {
+            var arrived: ContinuousClock.Instant?
+            var bottom = maxYBefore
+            let settled = await TestHelpers.waitUntil {
+                host.view.setNeedsLayout()
+                host.view.layoutIfNeeded()
+                bottom = max(-sv.adjustedContentInset.top, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
+                guard abs(bottom - sv.contentOffset.y) <= 32 else {
+                    arrived = nil
+                    return false
+                }
+                guard let start = arrived else {
+                    arrived = .now
+                    return false
+                }
+                return start.duration(to: .now) >= .milliseconds(100)
+            }
+            #expect(settled, "Expected bottom after \(action) (offsetY=\(sv.contentOffset.y), maxY=\(bottom))")
+        }
 
         // 1. Typing a reply in the composer scrolls the list to the bottom.
         draftModel.setReplyTarget(MessageReplyTarget(messageID: "r-84", sender: "Dana", content: "Message 84"))
         draftModel.replaceText("On my way!")
-        try? await Task.sleep(nanoseconds: 500_000_000)
-        host.view.setNeedsLayout()
-        host.view.layoutIfNeeded()
-
-        let minYAfterType = -sv.adjustedContentInset.top
-        let maxYAfterType = max(minYAfterType, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
-        #expect(
-            maxYAfterType - sv.contentOffset.y <= 32,
-            "Expected typing a reply to scroll to bottom (offsetY=\(sv.contentOffset.y), maxY=\(maxYAfterType))"
-        )
+        await expectSettledAtBottom(after: "typing a reply")
 
         // 2. Scroll back to top and send our own reply -> must settle cleanly at the bottom.
-        sv.setContentOffset(CGPoint(x: 0, y: minYAfterType), animated: false)
+        sv.setContentOffset(CGPoint(x: 0, y: -sv.adjustedContentInset.top), animated: false)
         host.view.setNeedsLayout()
         host.view.layoutIfNeeded()
-        try? await Task.sleep(nanoseconds: 80_000_000)
+        #expect(await TestHelpers.waitUntil {
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            return sv.contentOffset.y <= -sv.adjustedContentInset.top + 1
+        })
+        await TestHelpers.waitForMainQueueTurn()
 
         let replyText = draftModel.takeMessageToSend() ?? "On my way!"
         viewModel.conversations.append(
@@ -1889,16 +2282,7 @@ struct ViewSmokeTests {
             ),
             to: convID
         )
-        try? await Task.sleep(nanoseconds: 400_000_000)
-        host.view.setNeedsLayout()
-        host.view.layoutIfNeeded()
-
-        let minYAfterSend = -sv.adjustedContentInset.top
-        let maxYAfterSend = max(minYAfterSend, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
-        #expect(
-            maxYAfterSend - sv.contentOffset.y <= 32,
-            "Expected sending own reply from scrolled-up position to land at bottom (offsetY=\(sv.contentOffset.y), maxY=\(maxYAfterSend))"
-        )
+        await expectSettledAtBottom(after: "sending a reply")
         window.isHidden = true
     }
     #endif
