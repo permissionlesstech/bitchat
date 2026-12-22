@@ -20,12 +20,16 @@ enum ImageDownsampler {
     /// Resolves symlinks on the URL when it exists, or on its deepest existing
     /// ancestor directory when the leaf (or parent) has already been unlinked,
     /// so post-unlink cache purges compute the same canonical key as live loads.
+    ///
+    /// Uses `.standardized` (lexical) rather than `.standardizedFileURL`, which
+    /// on physical iOS strips `/private` only for paths that currently exist on
+    /// disk and would otherwise diverge before vs. after unlink.
     nonisolated static func canonicalFileURL(for url: URL) -> URL {
-        let standardized = url.standardizedFileURL
+        let standardized = url.standardized
         guard standardized.isFileURL else { return standardized }
         let fm = FileManager.default
         if fm.fileExists(atPath: standardized.path) {
-            return standardized.resolvingSymlinksInPath().standardizedFileURL
+            return standardized.resolvingSymlinksInPath().standardized
         }
         var current = standardized
         var trailingComponents: [String] = []
@@ -37,13 +41,18 @@ enum ImageDownsampler {
             current = parent
             if fm.fileExists(atPath: current.path) {
                 var resolved = current.resolvingSymlinksInPath()
-                for trailing in trailingComponents.reversed() {
-                    resolved.appendPathComponent(trailing)
+                let reversed = Array(trailingComponents.reversed())
+                for (index, trailing) in reversed.enumerated() {
+                    let isLast = index == reversed.count - 1
+                    resolved.appendPathComponent(
+                        trailing,
+                        isDirectory: isLast ? standardized.hasDirectoryPath : true
+                    )
                 }
-                return resolved.standardizedFileURL
+                return resolved.standardized
             }
         }
-        return standardized.resolvingSymlinksInPath().standardizedFileURL
+        return standardized.resolvingSymlinksInPath().standardized
     }
 
     #if os(iOS)

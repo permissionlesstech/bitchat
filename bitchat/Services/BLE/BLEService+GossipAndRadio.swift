@@ -66,7 +66,7 @@ extension BLEService: BLERadioControllerDelegate {
 
     func radioAdoptConnectedPeripheral(_ peripheral: CBPeripheral) {
         guard !isPanicSuspended else {
-            centralManager?.cancelPeripheralConnection(peripheral)
+            cancelPeripheralConnectionIfPoweredOn(peripheral, expected: true)
             return
         }
         let peripheralID = peripheral.identifier.uuidString
@@ -76,6 +76,7 @@ extension BLEService: BLERadioControllerDelegate {
         extendBackgroundWakeIfNeeded(reason: "adopt-connected")
         peripheral.delegate = self
         linkStateStore.markConnected(peripheral)
+        radio.updateScanOptionsIfNeeded()
         wakeMaintenanceCadenceIfNeeded()
         serviceDiscoveryRetryCounts.removeValue(forKey: peripheralID)
         radio.recordConnectionSuccess(peripheralID: peripheralID)
