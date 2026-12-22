@@ -91,3 +91,6 @@ Local.xcconfig
 push-gateway/.env
 push-gateway/data/
 push-gateway/.build/
+
+# Local git worktrees
+.worktrees/
