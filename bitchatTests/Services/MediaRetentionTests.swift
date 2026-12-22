@@ -1,5 +1,6 @@
 import BitFoundation
 import Foundation
+import os
 import Testing
 @testable import bitchat
 
@@ -203,6 +204,39 @@ struct MediaRetentionTests {
 
         // A sender retry must not bring back a photo that the user deleted.
         #expect(store.privateMediaReceiptState(messageID: messageID) == .tombstoned)
+    }
+
+    @Test
+    func privacyPurgeForgetsTheReceiptOfADeletedFile() throws {
+        let root = makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let persistenceEnabled = OSAllocatedUnfairLock(initialState: false)
+        let store = BLEIncomingFileStore(
+            baseDirectory: root,
+            persistenceEnabledProvider: { persistenceEnabled.withLock { $0 } }
+        )
+        let photo = try #require(store.save(
+            data: Data(repeating: 0x11, count: 10),
+            preferredName: "delivered.jpg",
+            subdirectory: "images/incoming",
+            fallbackExtension: "jpg",
+            defaultPrefix: "img"
+        ))
+        #expect(store.commitPrivateMediaFile(
+            messageID: "media-00112233445566778899aabbccddeeff",
+            storedURL: photo
+        ))
+
+        #expect(store.purgeManagedMediaForPrivacyMode() == 1)
+
+        // Look at the ledger, not at the receipt state: a lookup would remove
+        // the stale receipt and hide the leak.
+        persistenceEnabled.withLock { $0 = true }
+        store.flushPersistedReceiptsIfNeeded()
+        let ledger = root
+            .appendingPathComponent("files", isDirectory: true)
+            .appendingPathComponent(BLEPrivateMediaReceiptStore.ledgerFileName)
+        #expect(!FileManager.default.fileExists(atPath: ledger.path))
     }
 
     @Test

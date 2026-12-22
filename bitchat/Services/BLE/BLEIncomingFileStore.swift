@@ -868,9 +868,9 @@ struct BLEIncomingFileStore: @unchecked Sendable {
     /// the background, while skipping active `voice_live_*` captures and paths currently
     /// awaiting UI delivery.
     ///
-    /// The receipts stay in RAM. A pending delivery needs its receipt, and a tombstone
-    /// stops a sender retry from restoring a deleted photo. A receipt whose file is gone
-    /// reads as `.absent`.
+    /// Two kinds of receipt stay in RAM. A pending delivery needs its receipt, and a
+    /// tombstone stops a sender retry from restoring a deleted photo. The receipts of the
+    /// deleted files go, because they would fill the ledger and block new private media.
     @discardableResult
     func purgeManagedMediaForPrivacyMode() -> Int {
         storageLock.lock.withLock {
@@ -896,6 +896,7 @@ struct BLEIncomingFileStore: @unchecked Sendable {
                     }
                 }
             }
+            privateMediaReceipts.forgetAcceptedReceiptsWithoutFiles()
             return removed
         }
     }
