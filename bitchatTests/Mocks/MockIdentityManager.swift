@@ -151,6 +151,14 @@ final class MockIdentityManager: SecureIdentityStateManagerProtocol, @unchecked 
         lock.withLock { authenticatedSigningKeys[fingerprint] = signingPublicKey }
     }
 
+    func bindVouchedSigningPublicKey(_ signingPublicKey: Data, fingerprint: String) {
+        lock.withLock {
+            if authenticatedSigningKeys[fingerprint] == nil {
+                authenticatedSigningKeys[fingerprint] = signingPublicKey
+            }
+        }
+    }
+
     func authenticatedSigningPublicKey(forFingerprint fingerprint: String) -> Data? {
         lock.withLock { authenticatedSigningKeys[fingerprint] }
     }

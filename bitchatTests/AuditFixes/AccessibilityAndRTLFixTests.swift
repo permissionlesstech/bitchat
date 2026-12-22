@@ -521,4 +521,126 @@ final class AccessibilityAndRTLFixTests: XCTestCase {
             )
         }
     }
+
+    func test_viewsUseDynamicTypeHelpersInsteadOfFixedSystemFonts() throws {
+        let viewsRoot = Self.repoRoot.appendingPathComponent("bitchat/Views")
+        let enumerator = FileManager.default.enumerator(
+            at: viewsRoot,
+            includingPropertiesForKeys: nil
+        )
+        // Only the 3D-projected Canvas globe renderer computes point sizes
+        // geometrically from the globe projection radius (with halo `size * 0.09`).
+        let allowedGeometricExceptions: Set<String> = ["GlobeRenderer.swift"]
+        var offenders: [String] = []
+
+        while let url = enumerator?.nextObject() as? URL {
+            guard url.pathExtension == "swift",
+                  !allowedGeometricExceptions.contains(url.lastPathComponent) else { continue }
+            let source = try String(contentsOf: url, encoding: .utf8)
+            for (index, line) in source.components(separatedBy: .newlines).enumerated() {
+                if line.contains(".font(.system(size:") {
+                    let relative = url.path.replacingOccurrences(of: Self.repoRoot.path + "/", with: "")
+                    offenders.append("\(relative):\(index + 1)")
+                }
+            }
+        }
+
+        XCTAssertTrue(
+            offenders.isEmpty,
+            "Views should use Dynamic Type `.font(.bitchatSystem(size: ...))` or `.bitchatFont(size: ...)` instead of fixed `.font(.system(size: ...)`: \(offenders.joined(separator: ", "))"
+        )
+    }
+
+    func test_primaryInteractiveControlsExposeStableAccessibilityIdentifiers() throws {
+        let expectedIdentifiersByFile: [(String, [String])] = [
+            ("bitchat/Views/ContentView.swift", [
+                "bitchat.root.container",
+                "bitchat.nav.tab.chats",
+                "bitchat.nav.tab.nearby",
+                "bitchat.nav.tab.places",
+                "bitchat.nav.tab.settings"
+            ]),
+            ("bitchat/Views/ContentHeaderView.swift", [
+                "bitchat.header.bar",
+                "bitchat.header.back",
+                "bitchat.header.people",
+                "bitchat.header.search"
+            ]),
+            ("bitchat/Views/ContentComposerView.swift", [
+                "bitchat.composer.input",
+                "bitchat.composer.send",
+                "bitchat.composer.attach",
+                "bitchat.composer.voice_hold"
+            ]),
+            ("bitchat/Views/MessageListView.swift", [
+                "bitchat.messages.list",
+                "bitchat.messages.scroll_to_bottom"
+            ]),
+            ("bitchat/Views/AppInfoView.swift", [
+                "bitchat.settings.pane_picker",
+                "bitchat.settings.privacy_mode",
+                "bitchat.settings.panic_wipe"
+            ]),
+            ("bitchat/Views/ContentSheetViews.swift", [
+                "bitchat.peers.list",
+                "bitchat.peers.verify_qr"
+            ]),
+            ("bitchat/Views/MeshPeerList.swift", [
+                "bitchat.peers.mesh_row.",
+                "bitchat.peers.mesh_info."
+            ]),
+            ("bitchat/Views/OnboardingSheetView.swift", [
+                "bitchat.onboarding.nickname",
+                "bitchat.onboarding.mode.",
+                "bitchat.onboarding.get_started",
+                "bitchat.onboarding.add_friend"
+            ])
+        ]
+
+        for (relativePath, identifiers) in expectedIdentifiersByFile {
+            let source = try String(
+                contentsOf: Self.repoRoot.appendingPathComponent(relativePath),
+                encoding: .utf8
+            )
+            for identifier in identifiers {
+                XCTAssertTrue(
+                    source.contains(identifier),
+                    "\(relativePath) is missing accessibilityIdentifier \"\(identifier)\""
+                )
+            }
+        }
+    }
+
+    func test_auditedUIBugsRemainFixed() throws {
+        let voiceNoteSource = try String(
+            contentsOf: Self.repoRoot.appendingPathComponent("bitchat/Views/Media/VoiceNoteView.swift"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(
+            voiceNoteSource.contains("loadGeneration"),
+            "VoiceNoteView must guard async WaveformCache callbacks with a monotonic loadGeneration"
+        )
+
+        let appInfoSource = try String(
+            contentsOf: Self.repoRoot.appendingPathComponent("bitchat/Views/AppInfoView.swift"),
+            encoding: .utf8
+        )
+        XCTAssertFalse(
+            appInfoSource.contains("GroupStore(keychain:"),
+            "AppInfoView must not construct a throwaway GroupStore inline inside a SwiftUI view body"
+        )
+
+        let textMessageSource = try String(
+            contentsOf: Self.repoRoot.appendingPathComponent("bitchat/Views/Components/TextMessageView.swift"),
+            encoding: .utf8
+        )
+        XCTAssertFalse(
+            textMessageSource.contains("expandedMessageIDs"),
+            "TextMessageView should track per-row expansion with a Bool instead of a redundant Set<String>"
+        )
+        XCTAssertTrue(
+            textMessageSource.contains("@State private var isExpanded = false"),
+            "TextMessageView must keep scalar @State private var isExpanded"
+        )
+    }
 }
