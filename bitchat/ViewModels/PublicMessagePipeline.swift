@@ -48,6 +48,7 @@ final class PublicMessagePipeline {
     weak var delegate: PublicMessagePipelineDelegate?
 
     private var buffer: [(message: BitchatMessage, conversationID: ConversationID)] = []
+    private var bufferedIDCounts: [String: Int] = [:]
     private nonisolated(unsafe) var timer: Timer?
     private let baseFlushInterval: TimeInterval
     private var dynamicFlushInterval: TimeInterval
@@ -67,7 +68,7 @@ final class PublicMessagePipeline {
     }
 
     deinit {
-        timer?.invalidate()
+        MainThreadDeinit.invalidate(timer)
     }
 
     /// Buffers a message destined for `conversationID`; the next batched
@@ -75,6 +76,7 @@ final class PublicMessagePipeline {
     /// a channel switch mid-batch can never misroute buffered messages.
     func enqueue(_ message: BitchatMessage, to conversationID: ConversationID) {
         buffer.append((message, conversationID))
+        bufferedIDCounts[message.id, default: 0] += 1
         scheduleFlush()
     }
 
@@ -82,6 +84,7 @@ final class PublicMessagePipeline {
     /// this before inserting the authenticated radio copy, so the ~80 ms UI
     /// batch cannot resurrect the replaced bridge alias after store removal.
     func removeMessage(withID messageID: String) {
+        guard bufferedIDCounts.removeValue(forKey: messageID) != nil else { return }
         buffer.removeAll { $0.message.id == messageID }
         if buffer.isEmpty {
             timer?.invalidate()
@@ -90,7 +93,7 @@ final class PublicMessagePipeline {
     }
 
     func containsMessage(withID messageID: String) -> Bool {
-        buffer.contains { $0.message.id == messageID }
+        bufferedIDCounts[messageID] != nil
     }
 
     func flushIfNeeded() {
@@ -103,6 +106,7 @@ final class PublicMessagePipeline {
         timer?.invalidate()
         timer = nil
         buffer.removeAll(keepingCapacity: false)
+        bufferedIDCounts.removeAll(keepingCapacity: false)
         recentBatchSizes.removeAll(keepingCapacity: false)
         dynamicFlushInterval = baseFlushInterval
     }
@@ -125,6 +129,7 @@ private extension PublicMessagePipeline {
         guard !buffer.isEmpty else { return }
         guard let delegate = delegate else {
             buffer.removeAll(keepingCapacity: false)
+            bufferedIDCounts.removeAll(keepingCapacity: false)
             return
         }
 
@@ -165,6 +170,7 @@ private extension PublicMessagePipeline {
         }
 
         buffer.removeAll(keepingCapacity: true)
+        bufferedIDCounts.removeAll(keepingCapacity: true)
         guard !pending.isEmpty else { return }
 
         if pending.count > 1 {

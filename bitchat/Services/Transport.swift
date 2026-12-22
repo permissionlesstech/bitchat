@@ -65,7 +65,7 @@ struct MeshTopologySnapshot: Equatable {
     let edges: [MeshTopologyEdge]
 }
 
-enum TransportEvent: @unchecked Sendable {
+enum TransportEvent: Sendable {
     case messageReceived(BitchatMessage)
     case publicMessageReceived(peerID: PeerID, nickname: String, content: String, timestamp: Date, messageID: String?)
     case noisePayloadReceived(peerID: PeerID, type: NoisePayloadType, payload: Data, timestamp: Date)
@@ -314,6 +314,7 @@ extension BLEService: MeshDiagnosing {}
 extension BLEService: MeshVerifying {}
 extension BLEService: MeshPublicArchiving {}
 extension BLEService: BluetoothStateReporting {}
+extension BLEService: MeshBackgroundLifecycleControlling {}
 extension BLEService: PanicResettingTransport {}
 extension BLEService: MeshBridgingTransport {}
 extension BLEService: MeshTriBandTransporting {}
