@@ -39,7 +39,7 @@ import AppKit
 /// seal. Duplicate deliveries (drop + physical courier + direct link) are
 /// absorbed downstream by message-ID dedup.
 @MainActor
-final class BridgeCourierService: ObservableObject {
+final class BridgeCourierService {
     enum Limits {
         /// Drops waiting for relay connectivity (bounded, drop-oldest).
         static let maxPendingDrops = 20
