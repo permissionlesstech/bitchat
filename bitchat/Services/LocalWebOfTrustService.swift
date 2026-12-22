@@ -83,17 +83,14 @@ final class LocalWebOfTrustService {
 
     private func isSiblingNostrBlocked(
         forNoiseKey noiseKey: Data,
-        excluding normalizedKey: String,
         blockedNostr: Set<String>
     ) -> Bool {
         guard !blockedNostr.isEmpty else { return false }
         if let favHex = resolvedFavoritesService.nostrPubkeyHex(for: noiseKey),
-           favHex != normalizedKey,
            blockedNostr.contains(favHex) {
             return true
         }
         if let routeKey = nostrPeerRouteStore?.nostrPubkeyHex(forNoiseKey: noiseKey),
-           routeKey != normalizedKey,
            blockedNostr.contains(routeKey) {
             return true
         }
@@ -102,12 +99,11 @@ final class LocalWebOfTrustService {
 
     private func isKeyOrSiblingBlocked(
         _ noiseKey: Data,
-        excluding normalizedKey: String,
         blockedNostr: Set<String>,
         identityManager: SecureIdentityStateManagerProtocol
     ) -> Bool {
         identityManager.isBlocked(fingerprint: cachedFingerprint(forNoiseKey: noiseKey))
-            || isSiblingNostrBlocked(forNoiseKey: noiseKey, excluding: normalizedKey, blockedNostr: blockedNostr)
+            || isSiblingNostrBlocked(forNoiseKey: noiseKey, blockedNostr: blockedNostr)
     }
 
     private func cachedFingerprint(forNoiseKey noiseKey: Data) -> String {
@@ -176,18 +172,18 @@ final class LocalWebOfTrustService {
             return .none
         }
         if customNoiseKeyLookup == nil {
-            if isSiblingNostrBlocked(forNoiseKey: primaryNoiseKey, excluding: normalizedKey, blockedNostr: blockedNostr) {
+            if isSiblingNostrBlocked(forNoiseKey: primaryNoiseKey, blockedNostr: blockedNostr) {
                 return .none
             }
             if favoriteKeys.dropFirst().contains(where: {
-                isKeyOrSiblingBlocked($0, excluding: normalizedKey, blockedNostr: blockedNostr, identityManager: identityManager)
+                isKeyOrSiblingBlocked($0, blockedNostr: blockedNostr, identityManager: identityManager)
             }) {
                 return .none
             }
             let extraRoutes = routeKeys ?? nostrPeerRouteStore?.noisePublicKeys(forNostrPubkey: normalizedKey) ?? []
             if extraRoutes.contains(where: {
                 $0 != primaryNoiseKey && !favoriteKeys.contains($0)
-                    && isKeyOrSiblingBlocked($0, excluding: normalizedKey, blockedNostr: blockedNostr, identityManager: identityManager)
+                    && isKeyOrSiblingBlocked($0, blockedNostr: blockedNostr, identityManager: identityManager)
             }) {
                 return .none
             }

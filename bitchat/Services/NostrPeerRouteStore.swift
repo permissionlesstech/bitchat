@@ -38,7 +38,6 @@ final class NostrPeerRouteStore {
 
     @ObservationIgnored private var noiseKeyByNostrHex: [String: Data] = [:]
     @ObservationIgnored private var noiseKeysByNostrHex: [String: [Data]] = [:]
-    @ObservationIgnored private var nostrHexByNoiseKey: [Data: String] = [:]
     @ObservationIgnored private var fingerprintByNoiseKey: [Data: String] = [:]
     @ObservationIgnored private var routeByFingerprint: [String: Route] = [:]
     @ObservationIgnored private var routeByShortPeerID: [PeerID: Route] = [:]
@@ -155,7 +154,7 @@ final class NostrPeerRouteStore {
     }
 
     func nostrPubkeyHex(forNoiseKey noiseKey: Data) -> String? {
-        nostrHexByNoiseKey[noiseKey]
+        routes[noiseKey]?.nostrPubkeyHex
     }
 
     func fingerprint(forNoiseKey noiseKey: Data) -> String? {
@@ -163,8 +162,7 @@ final class NostrPeerRouteStore {
     }
 
     func nostrPubkeyHex(forPeerID peerID: PeerID) -> String? {
-        guard let route = route(forPeerID: peerID) else { return nil }
-        return nostrHexByNoiseKey[route.peerNoisePublicKey]
+        route(forPeerID: peerID)?.nostrPubkeyHex
     }
 
     func route(forPeerID peerID: PeerID) -> Route? {
@@ -182,13 +180,13 @@ final class NostrPeerRouteStore {
     }
 
     func noisePublicKey(forNostrPubkey nostrPubkey: String) -> Data? {
-        guard let key = FavoritesPersistenceService.normalizedPubkeyKey(nostrPubkey) else { return nil }
-        return noiseKeyByNostrHex[key]
+        guard let hex = FavoritesPersistenceService.nostrPubkeyHex(from: nostrPubkey) else { return nil }
+        return noiseKeyByNostrHex[hex]
     }
 
     func noisePublicKeys(forNostrPubkey nostrPubkey: String) -> [Data] {
-        guard let key = FavoritesPersistenceService.normalizedPubkeyKey(nostrPubkey) else { return [] }
-        return noiseKeysByNostrHex[key] ?? []
+        guard let hex = FavoritesPersistenceService.nostrPubkeyHex(from: nostrPubkey) else { return [] }
+        return noiseKeysByNostrHex[hex] ?? []
     }
 
     func nickname(forNoiseKey noiseKey: Data) -> String? {
@@ -292,13 +290,11 @@ final class NostrPeerRouteStore {
     private func rebuildReverseIndex() {
         var index: [String: Data] = [:]
         var keysByHex: [String: [Data]] = [:]
-        var hexByNoiseKey: [Data: String] = [:]
         var fpByNoiseKey: [Data: String] = [:]
         var byFingerprint: [String: Route] = [:]
         var byShortPeerID: [PeerID: Route] = [:]
         index.reserveCapacity(routes.count)
         keysByHex.reserveCapacity(routes.count)
-        hexByNoiseKey.reserveCapacity(routes.count)
         fpByNoiseKey.reserveCapacity(routes.count)
         byFingerprint.reserveCapacity(routes.count)
         byShortPeerID.reserveCapacity(routes.count)
@@ -309,11 +305,9 @@ final class NostrPeerRouteStore {
             return lhs.key.lexicographicallyPrecedes(rhs.key)
         }
         for (noiseKey, route) in ordered {
-            if let normalized = FavoritesPersistenceService.normalizedPubkeyKey(route.nostrPubkeyHex) {
-                index[normalized] = noiseKey
-                keysByHex[normalized, default: []].append(noiseKey)
-                hexByNoiseKey[noiseKey] = normalized
-            }
+            let hex = route.nostrPubkeyHex
+            index[hex] = noiseKey
+            keysByHex[hex, default: []].append(noiseKey)
             let fingerprint = noiseKey.sha256Fingerprint()
             fpByNoiseKey[noiseKey] = fingerprint
             byFingerprint[fingerprint] = route
@@ -324,7 +318,6 @@ final class NostrPeerRouteStore {
         }
         noiseKeyByNostrHex = index
         noiseKeysByNostrHex = keysByHex
-        nostrHexByNoiseKey = hexByNoiseKey
         fingerprintByNoiseKey = fpByNoiseKey
         routeByFingerprint = byFingerprint
         routeByShortPeerID = byShortPeerID
