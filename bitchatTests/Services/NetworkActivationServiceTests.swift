@@ -1,5 +1,7 @@
+import BitLogger
 import Combine
 import Foundation
+import Tor
 import XCTest
 @testable import bitchat
 
@@ -547,8 +549,131 @@ final class NetworkActivationServiceTests: XCTestCase {
         XCTAssertTrue(context.session.connections.isEmpty)
     }
 
+    func test_stopForPanic_andSynchronousRestart_prunesCustomAndSessionRelaysAndEvictsNonDMSessions() async throws {
+        let customRelay = "wss://custom-operator-before-panic.example"
+        let adHocDMRelay = "wss://adhoc-session-dm.example"
+        let geoRelay = "wss://geo-session.example"
+        var activeCustomRelays = [customRelay]
+        let context = makeServiceWithRealRelayManager(
+            torIsReady: true,
+            customRelaysProvider: { activeCustomRelays }
+        )
+        defer { context.cleanup() }
+
+        context.service.start()
+        context.relayManager.ensureConnections(to: [adHocDMRelay])
+
+        var geoFilter = NostrFilter()
+        geoFilter.kinds = [20_000]
+        context.relayManager.subscribe(
+            filter: geoFilter,
+            id: "panic-geo-sub",
+            relayUrls: [geoRelay],
+            isolationContext: .nostrGeo("u4pruy"),
+            handler: { _ in }
+        )
+        var courierFilter = NostrFilter()
+        courierFilter.kinds = [NostrProtocol.EventKind.courierDrop.rawValue]
+        context.relayManager.subscribe(
+            filter: courierFilter,
+            id: "panic-courier-sub",
+            isolationContext: .nostrCourier,
+            handler: { _ in }
+        )
+
+        let preWipeConnected = await waitUntil {
+            context.relayManager.isAnyRelayConnected(among: [customRelay])
+                && context.relayManager.isAnyRelayConnected(among: [adHocDMRelay])
+                && context.relayManager.isAnyRelayConnected(among: [geoRelay], isolationContext: .nostrGeo("u4pruy"))
+        }
+        XCTAssertTrue(preWipeConnected)
+
+        // Reproduce synchronous `ChatViewModel.panicClearAllData()` sequence:
+        // stopForPanic() -> wipe custom relays (notification still queued on main) -> start().
+        context.service.stopForPanic()
+        activeCustomRelays = []
+        context.session.clearRequestedURLs()
+        context.service.start()
+
+        XCTAssertTrue(context.evictedContexts.contains(.nostrGeo("u4pruy")))
+        XCTAssertTrue(context.evictedContexts.contains(.nostrCourier))
+        let postRestartURLs = Set(context.relayManager.getRelayStatuses().map(\.url))
+        XCTAssertFalse(postRestartURLs.contains(customRelay))
+        XCTAssertFalse(postRestartURLs.contains(adHocDMRelay))
+        XCTAssertFalse(postRestartURLs.contains(geoRelay))
+        XCTAssertEqual(postRestartURLs, NostrRelayManager.builtInRelayURLs)
+        XCTAssertFalse(context.session.requestedURLs.contains(customRelay))
+        XCTAssertFalse(context.session.requestedURLs.contains(adHocDMRelay))
+    }
+
+    func test_stopForPanic_fencesInFlightSendCompletionsAndPostWipeLogs() async throws {
+        let targetRelays = Array(NostrRelayManager.builtInRelays.prefix(2))
+        let context = makeServiceWithRealRelayManager(torIsReady: true)
+        defer { context.cleanup() }
+
+        context.service.start()
+        let connected = await waitUntil {
+            targetRelays.allSatisfy { context.relayManager.isAnyRelayConnected(among: [$0]) }
+        }
+        XCTAssertTrue(connected)
+
+        for conn in context.session.connections {
+            conn.deferSendCompletions = true
+        }
+
+        // Queue both an in-flight subscription REQ send and an in-flight confirmed
+        // EVENT send across two sockets so both nil and cancelled completions run post-wipe.
+        var subFilter = NostrFilter()
+        subFilter.kinds = [1]
+        context.relayManager.subscribe(
+            filter: subFilter,
+            id: "in-flight-sub-across-panic",
+            relayUrls: targetRelays,
+            handler: { _ in }
+        )
+
+        let identity = try NostrIdentity.generate()
+        let event = try NostrEvent(
+            pubkey: identity.publicKeyHex,
+            createdAt: Date(),
+            kind: .textNote,
+            tags: [],
+            content: "in-flight write across panic"
+        ).sign(with: identity.schnorrSigningKey())
+
+        var sendCompletions: [Bool] = []
+        context.relayManager.sendEventImmediately(event, to: targetRelays) { accepted in
+            sendCompletions.append(accepted)
+        }
+
+        let preWipeConnections = context.session.connections
+        context.service.stopForPanic()
+        SecureLogger.clearBuffer()
+
+        // Complete pre-wipe socket writes after panic reset (one nil, others cancelled).
+        for (idx, conn) in preWipeConnections.enumerated() {
+            conn.completeDeferredSends(error: idx == 0 ? nil : URLError(.cancelled))
+        }
+        try? await Task.sleep(nanoseconds: 30_000_000)
+
+        XCTAssertTrue(sendCompletions.isEmpty)
+        XCTAssertTrue(
+            context.relayManager.relays.allSatisfy { $0.messagesSent == 0 },
+            "Pre-wipe socket send completion must not increment post-wipe messagesSent"
+        )
+        let postWipeLogs = SecureLogger.recentEntries().map(\.message)
+        XCTAssertFalse(
+            postWipeLogs.contains {
+                $0.contains("Failed to send event")
+                    || $0.contains("Failed to send pending subscription")
+            },
+            "Pre-wipe cancelled socket completions must not write to SecureLogger after clearBuffer()"
+        )
+    }
+
     private func makeServiceWithRealRelayManager(
-        torIsReady: Bool
+        torIsReady: Bool,
+        customRelaysProvider: @escaping () -> [String] = { [] }
     ) -> RealRelayActivationTestContext {
         let suiteName = "NetworkActivationServiceRealRelayTests-\(UUID().uuidString)"
         let storage = UserDefaults(suiteName: suiteName)!
@@ -565,6 +690,7 @@ final class NetworkActivationServiceTests: XCTestCase {
         let session = PanicStopMockRelaySession()
         let scheduler = PanicStopMockRelayScheduler()
         let torWaiter = PanicStopMockTorWaiter(isReady: torIsReady)
+        let evictedBox = PanicStopEvictedContextBox()
 
         weak var weakService: NetworkActivationService?
         let relayManager = NostrRelayManager(
@@ -586,7 +712,9 @@ final class NetworkActivationServiceTests: XCTestCase {
                 now: { Date(timeIntervalSince1970: 1_700_000_000) },
                 jitterUnit: { 0.5 },
                 notificationCenter: notificationCenter,
-                customRelays: { [] }
+                customRelays: customRelaysProvider,
+                makeSessionForContext: { _ in session },
+                evictSessionForContext: { evictedBox.record($0) }
             )
         )
 
@@ -612,6 +740,7 @@ final class NetworkActivationServiceTests: XCTestCase {
             session: session,
             scheduler: scheduler,
             torWaiter: torWaiter,
+            evictedBox: evictedBox,
             cleanup: { storage.removePersistentDomain(forName: suiteName) }
         )
     }
@@ -792,20 +921,50 @@ private struct RealRelayActivationTestContext {
     let session: PanicStopMockRelaySession
     let scheduler: PanicStopMockRelayScheduler
     let torWaiter: PanicStopMockTorWaiter
+    let evictedBox: PanicStopEvictedContextBox
     let cleanup: () -> Void
+
+    var evictedContexts: Set<TorURLSession.IsolationContext> {
+        evictedBox.contexts
+    }
+}
+
+private final class PanicStopEvictedContextBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _contexts = Set<TorURLSession.IsolationContext>()
+
+    var contexts: Set<TorURLSession.IsolationContext> {
+        lock.withLock { _contexts }
+    }
+
+    func record(_ context: TorURLSession.IsolationContext) {
+        _ = lock.withLock { _contexts.insert(context) }
+    }
 }
 
 private final class PanicStopMockRelaySession: NostrRelaySessionProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private var _connections: [PanicStopMockRelayConnection] = []
+    private var _requestedURLs: [String] = []
 
     var connections: [PanicStopMockRelayConnection] {
         lock.withLock { _connections }
     }
 
-    func webSocketTask(with _: URL) -> NostrRelayConnectionProtocol {
+    var requestedURLs: [String] {
+        lock.withLock { _requestedURLs }
+    }
+
+    func clearRequestedURLs() {
+        lock.withLock { _requestedURLs.removeAll() }
+    }
+
+    func webSocketTask(with url: URL) -> NostrRelayConnectionProtocol {
         let connection = PanicStopMockRelayConnection()
-        lock.withLock { _connections.append(connection) }
+        lock.withLock {
+            _requestedURLs.append(url.absoluteString)
+            _connections.append(connection)
+        }
         return connection
     }
 }
@@ -813,27 +972,63 @@ private final class PanicStopMockRelaySession: NostrRelaySessionProtocol, @unche
 private final class PanicStopMockRelayConnection: NostrRelayConnectionProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private var _cancelCallCount = 0
+    private var _deferSendCompletions = false
+    private var deferredSends: [@Sendable (Error?) -> Void] = []
+    private var receiveHandler: (@Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void)?
 
     var cancelCallCount: Int {
         lock.withLock { _cancelCallCount }
     }
 
+    var deferSendCompletions: Bool {
+        get { lock.withLock { _deferSendCompletions } }
+        set { lock.withLock { _deferSendCompletions = newValue } }
+    }
+
     func resume() {}
 
     func cancel(with _: URLSessionWebSocketTask.CloseCode, reason _: Data?) {
-        lock.withLock { _cancelCallCount += 1 }
+        let pendingReceive: (@Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void)? = lock.withLock {
+            _cancelCallCount += 1
+            let current = receiveHandler
+            receiveHandler = nil
+            return current
+        }
+        pendingReceive?(.failure(URLError(.cancelled)))
     }
 
     func send(
         _: URLSessionWebSocketTask.Message,
         completionHandler: @escaping @Sendable (Error?) -> Void
     ) {
-        completionHandler(nil)
+        let shouldCallImmediately: Bool = lock.withLock {
+            if _deferSendCompletions {
+                deferredSends.append(completionHandler)
+                return false
+            }
+            return true
+        }
+        if shouldCallImmediately {
+            completionHandler(nil)
+        }
+    }
+
+    func completeDeferredSends(error: Error?) {
+        let handlers: [@Sendable (Error?) -> Void] = lock.withLock {
+            let copy = deferredSends
+            deferredSends.removeAll()
+            return copy
+        }
+        handlers.forEach { $0(error) }
     }
 
     func receive(
-        completionHandler _: @escaping @Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void
-    ) {}
+        completionHandler: @escaping @Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void
+    ) {
+        lock.withLock {
+            receiveHandler = completionHandler
+        }
+    }
 
     func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void) {
         pongReceiveHandler(nil)

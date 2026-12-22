@@ -21,6 +21,7 @@ struct PrivateDeliveryAttempt {
         return meshHandoff.state != .queued
     }
     var failover: Task<Void, Never>?
+    var nostrCourierFallback: Task<Void, Never>?
 
     var isPublishing: Bool {
         if case .publishing = relay { return true }
@@ -58,5 +59,15 @@ struct PrivateDeliveryAttempt {
     mutating func cancelFailover() {
         failover?.cancel()
         failover = nil
+    }
+
+    mutating func cancelNostrCourierFallback() {
+        nostrCourierFallback?.cancel()
+        nostrCourierFallback = nil
+    }
+
+    mutating func cancelTimers() {
+        cancelFailover()
+        cancelNostrCourierFallback()
     }
 }
