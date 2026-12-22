@@ -39,15 +39,18 @@ struct BLELinkAuthStateTests {
         var auth = BLELinkAuthState()
         let start = Date(timeIntervalSince1970: 1_000)
 
-        let first = auth.permitRebind(linkUUID: "periph-a", now: start, cooldown: 30)
+        let first = auth.permitRebind(link: .peripheral("periph-a"), now: start, cooldown: 30)
         #expect(first)
-        let withinWindow = auth.permitRebind(linkUUID: "periph-a", now: start.addingTimeInterval(10), cooldown: 30)
+        let withinWindow = auth.permitRebind(link: .peripheral("periph-a"), now: start.addingTimeInterval(10), cooldown: 30)
         #expect(!withinWindow)
         // A different link has its own allowance.
-        let otherLink = auth.permitRebind(linkUUID: "periph-b", now: start.addingTimeInterval(10), cooldown: 30)
+        let otherLink = auth.permitRebind(link: .peripheral("periph-b"), now: start.addingTimeInterval(10), cooldown: 30)
         #expect(otherLink)
+        // A central link with the same UUID is a different link.
+        let sameUUIDCentral = auth.permitRebind(link: .central("periph-a"), now: start.addingTimeInterval(10), cooldown: 30)
+        #expect(sameUUIDCentral)
         // The window ages out.
-        let afterWindow = auth.permitRebind(linkUUID: "periph-a", now: start.addingTimeInterval(31), cooldown: 30)
+        let afterWindow = auth.permitRebind(link: .peripheral("periph-a"), now: start.addingTimeInterval(31), cooldown: 30)
         #expect(afterWindow)
     }
 
@@ -56,7 +59,7 @@ struct BLELinkAuthStateTests {
         var auth = BLELinkAuthState()
         let start = Date(timeIntervalSince1970: 2_000)
         auth.markAuthenticated(link, owner: peerID)
-        let rebindBefore = auth.permitRebind(linkUUID: "periph-a", now: start, cooldown: 30)
+        let rebindBefore = auth.permitRebind(link: .peripheral("periph-a"), now: start, cooldown: 30)
         let retirementBefore = auth.permitRedundantRetirement(peerID: peerID, now: start, cooldown: 30)
         #expect(rebindBefore)
         #expect(retirementBefore)
@@ -67,7 +70,7 @@ struct BLELinkAuthStateTests {
         auth.removeAll()
 
         #expect(!auth.isAuthenticated(link, for: peerID))
-        let rebindAfterReset = auth.permitRebind(linkUUID: "periph-a", now: start.addingTimeInterval(5), cooldown: 30)
+        let rebindAfterReset = auth.permitRebind(link: .peripheral("periph-a"), now: start.addingTimeInterval(5), cooldown: 30)
         let retirementAfterReset = auth.permitRedundantRetirement(peerID: peerID, now: start.addingTimeInterval(5), cooldown: 30)
         #expect(!rebindAfterReset)
         #expect(!retirementAfterReset)

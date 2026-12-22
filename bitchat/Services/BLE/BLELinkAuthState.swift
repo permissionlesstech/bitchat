@@ -18,7 +18,7 @@ struct BLELinkAuthState {
     private var authenticatedOwners: [BLEIngressLinkID: PeerID] = [:]
     private var reconnectPolicy = BLENoiseReconnectPolicy()
     // Entries older than the cooldown are pruned on each check.
-    private var lastRebindAt: [String: Date] = [:]
+    private var lastRebindAt: [BLEIngressLinkID: Date] = [:]
     private var lastRedundantRetirementAt: [PeerID: Date] = [:]
 
     // MARK: - Authentication ownership
@@ -92,12 +92,12 @@ struct BLELinkAuthState {
     /// At most one rotation rebind per link per cooldown window, so two
     /// identities can't fight over a link in a replay flip-flop. Prunes,
     /// checks, and records in one transition; true = permitted (recorded).
-    mutating func permitRebind(linkUUID: String, now: Date, cooldown: TimeInterval) -> Bool {
+    mutating func permitRebind(link: BLEIngressLinkID, now: Date, cooldown: TimeInterval) -> Bool {
         lastRebindAt = lastRebindAt.filter {
             now.timeIntervalSince($0.value) < cooldown
         }
-        guard lastRebindAt[linkUUID] == nil else { return false }
-        lastRebindAt[linkUUID] = now
+        guard lastRebindAt[link] == nil else { return false }
+        lastRebindAt[link] = now
         return true
     }
 
