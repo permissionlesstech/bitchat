@@ -30,6 +30,7 @@ struct DebugLogSheetView: View {
     @State private var searchText: String = ""
     @State private var copiedFeedback: Bool = false
     @State private var exportURL: URL? = nil
+    @State private var exportTask: Task<Void, Never>? = nil
 
     private static let rowTimeFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -46,21 +47,23 @@ struct DebugLogSheetView: View {
     }()
 
     private var filteredEntries: [SecureLogger.LogEntry] {
-        let needle = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let needle = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         return entries.filter { entry in
             guard entry.level >= filterLevel else { return false }
             if let selectedCategory, entry.category != selectedCategory {
                 return false
             }
             if !needle.isEmpty {
-                let hay = "\(entry.category) \(entry.fileName) \(entry.message)".lowercased()
-                return hay.contains(needle)
+                return entry.message.localizedCaseInsensitiveContains(needle)
+                    || entry.category.localizedCaseInsensitiveContains(needle)
+                    || entry.fileName.localizedCaseInsensitiveContains(needle)
             }
             return true
         }
     }
 
     var body: some View {
+        let currentFiltered = filteredEntries
         VStack(spacing: 0) {
             ThemedSheetHeader(
                 title: "Debug Logs",
@@ -80,7 +83,7 @@ struct DebugLogSheetView: View {
 
             Divider().opacity(0.35)
 
-            if filteredEntries.isEmpty {
+            if currentFiltered.isEmpty {
                 VStack(spacing: 8) {
                     Spacer()
                     Text(verbatim: "No buffered log entries match the current filter.")
@@ -97,18 +100,19 @@ struct DebugLogSheetView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 6) {
-                        ForEach(filteredEntries.reversed()) { entry in
+                        ForEach(currentFiltered.reversed()) { entry in
                             logRow(entry)
                         }
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                 }
+                .scrollDismissesKeyboard(.interactively)
             }
 
             Divider().opacity(0.35)
 
-            footerBar
+            footerBar(filteredCount: currentFiltered.count)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
         }
@@ -117,6 +121,7 @@ struct DebugLogSheetView: View {
         #endif
         .themedSheetBackground()
         .onAppear { reload() }
+        .onDisappear { exportTask?.cancel() }
         .onChange(of: selectedCategory) { _, _ in refreshExportFile() }
         .onChange(of: filterLevel) { _, _ in refreshExportFile() }
     }
@@ -204,9 +209,9 @@ struct DebugLogSheetView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var footerBar: some View {
+    private func footerBar(filteredCount: Int) -> some View {
         HStack(spacing: 10) {
-            Text(verbatim: "\(filteredEntries.count)/\(entries.count) lines")
+            Text(verbatim: "\(filteredCount)/\(entries.count) lines")
                 .bitchatFont(size: 11)
                 .foregroundColor(palette.secondary)
 
@@ -283,13 +288,26 @@ struct DebugLogSheetView: View {
     }
 
     private func refreshExportFile() {
-        let text = renderedExportText()
+        exportTask?.cancel()
+        let header = exportHeader()
+        let level = filterLevel
+        let category = selectedCategory
         let stamp = Self.fileNameFormatter.string(from: Date())
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("bitchat-debug-\(stamp).log")
-        if let data = text.data(using: .utf8) {
-            try? data.write(to: url, options: .atomic)
-            exportURL = url
+        exportTask = Task {
+            let writtenURL: URL? = await Task.detached(priority: .utility) {
+                let text = SecureLogger.exportLogText(
+                    header: header,
+                    minLevel: level,
+                    category: category
+                )
+                let url = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("bitchat-debug-\(stamp).log")
+                guard let data = text.data(using: .utf8) else { return nil }
+                try? data.write(to: url, options: .atomic)
+                return url
+            }.value
+            guard !Task.isCancelled else { return }
+            exportURL = writtenURL
         }
     }
 

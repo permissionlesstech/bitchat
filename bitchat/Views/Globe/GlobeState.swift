@@ -6,8 +6,8 @@
 // For more information, see <https://unlicense.org>
 //
 
-import Combine
 import Foundation
+import Observation
 import QuartzCore
 #if os(iOS)
 import UIKit
@@ -118,7 +118,7 @@ struct GlobeMotionGovernor {
     }
 
     mutating func recordFrame(millis: Double) {
-        guard isSessionActive else { return }
+        guard isSessionActive, millis.isFinite else { return }
         let frameMillis = min(max(millis, 1), Self.maxSampledFrameMillis)
         windowMillis += frameMillis
         windowCount += 1
@@ -152,8 +152,9 @@ struct GlobeMotionGovernor {
 
 /// High-frequency camera state observed only by `GlobeCanvasView` and `GlobeCrosshairOverlay`,
 /// isolating 120 FPS drags, flings, and zooms from `GlobeView` and `GeohashPickerView`'s chrome overlays.
+@Observable
 @MainActor
-final class GlobeCameraState: ObservableObject {
+final class GlobeCameraState {
     fileprivate(set) var centerLat: Double
     fileprivate(set) var centerLon: Double
     fileprivate(set) var zoom: Double
@@ -175,41 +176,37 @@ final class GlobeCameraState: ObservableObject {
     }
 
     init(centerLat: Double, centerLon: Double, zoom: Double) {
-        self.centerLat = centerLat
-        self.centerLon = centerLon
-        self.zoom = zoom
+        self.centerLat = centerLat.isFinite ? centerLat : 0
+        self.centerLon = centerLon.isFinite ? centerLon : 0
+        self.zoom = zoom.isFinite && zoom > 0 ? zoom : GlobeMath.minZoom
     }
 
     fileprivate func update(lat: Double, lon: Double, zoom newZoom: Double? = nil) {
         let nextZoom = newZoom ?? zoom
+        guard lat.isFinite, lon.isFinite, nextZoom.isFinite, nextZoom > 0 else { return }
         guard centerLat != lat || centerLon != lon || zoom != nextZoom else { return }
-        objectWillChange.send()
         centerLat = lat
         centerLon = lon
         zoom = nextZoom
     }
 
     fileprivate func setZoom(_ newZoom: Double) {
-        guard zoom != newZoom else { return }
-        objectWillChange.send()
+        guard newZoom.isFinite, newZoom > 0, zoom != newZoom else { return }
         zoom = newZoom
     }
 
     fileprivate func setInteracting(_ value: Bool) {
         guard isInteracting != value else { return }
-        objectWillChange.send()
         isInteracting = value
     }
 
     fileprivate func setAnimating(_ value: Bool) {
         guard isAnimating != value else { return }
-        objectWillChange.send()
         isAnimating = value
     }
 
     fileprivate func setMotionDetail(_ value: GlobeMotionDetail) {
         guard motionDetail != value else { return }
-        objectWillChange.send()
         motionDetail = value
     }
 }
@@ -217,25 +214,26 @@ final class GlobeCameraState: ObservableObject {
 /// Hoisted state for the interactive 3D globe: view center, zoom, geohash precision
 /// and the current selection. All mutation funnels through this class so rendering,
 /// gestures and buttons stay in sync.
+@Observable
 @MainActor
-final class GlobeState: ObservableObject {
+final class GlobeState {
     /// Observed by `GlobeCanvasView` and `GlobeCrosshairOverlay` for per-frame rendering
     /// without invalidating outer chrome or touch layers.
     let camera: GlobeCameraState
 
-    @Published private(set) var precision: Int
-    @Published private(set) var selectedGeohash = ""
+    private(set) var precision: Int
+    private(set) var selectedGeohash = ""
 
     private(set) var baseRadius: Double = 0
-    private(set) var screenMin: Double = 0
+    @ObservationIgnored private(set) var screenMin: Double = 0
 
     /// Pending cinematic intro target; consumed once the viewport is known.
-    private var introTarget: (lat: Double, lon: Double, precision: Int)?
+    @ObservationIgnored private var introTarget: (lat: Double, lon: Double, precision: Int)?
 
-    private var motion: Motion?
-    private var lastTick: CFTimeInterval?
-    private var governor = GlobeMotionGovernor()
-    private lazy var clock = GlobeFrameClock { [weak self] timestamp in
+    @ObservationIgnored private var motion: Motion?
+    @ObservationIgnored private var lastTick: CFTimeInterval?
+    @ObservationIgnored private var governor = GlobeMotionGovernor()
+    @ObservationIgnored private lazy var clock = GlobeFrameClock { [weak self] timestamp in
         self?.tick(timestamp)
     }
 
@@ -271,23 +269,24 @@ final class GlobeState: ObservableObject {
     /// - Parameter startZoomedOut: begin from a far, offset view and fly into the
     ///   target once the viewport is laid out.
     init(targetLat: Double, targetLon: Double, initialPrecision: Int, startZoomedOut: Bool) {
+        let safeLat = targetLat.isFinite ? min(max(targetLat, -90), 90) : 0
+        let safeLon = targetLon.isFinite ? GlobeMath.normalizeLon(targetLon) : 0
         let precision = min(max(initialPrecision, 1), GlobeMath.maxPrecision)
-        let initialLat = startZoomedOut ? targetLat * 0.4 : targetLat
-        let initialLon = startZoomedOut ? GlobeMath.normalizeLon(targetLon - 70) : targetLon
+        let initialLat = startZoomedOut ? safeLat * 0.4 : safeLat
+        let initialLon = startZoomedOut ? GlobeMath.normalizeLon(safeLon - 70) : safeLon
         self.camera = GlobeCameraState(centerLat: initialLat, centerLon: initialLon, zoom: GlobeMath.minZoom)
         self.precision = precision
         if startZoomedOut {
-            introTarget = (targetLat, targetLon, precision)
+            introTarget = (safeLat, safeLon, precision)
         }
     }
 
     var globeRadius: Double { baseRadius * camera.zoom }
 
     func setViewport(baseRadius: Double, screenMin: Double, animateIntro: Bool = true) {
-        guard baseRadius > 0, screenMin > 0 else { return }
+        guard baseRadius.isFinite, screenMin.isFinite, baseRadius > 0, screenMin > 0 else { return }
         let firstLayout = self.baseRadius <= 0
         if self.baseRadius != baseRadius {
-            objectWillChange.send()
             self.baseRadius = baseRadius
         }
         self.screenMin = screenMin
@@ -327,12 +326,13 @@ final class GlobeState: ObservableObject {
     /// Direct rotation from drag gestures. Deltas are in screen points.
     func rotateBy(dx: Double, dy: Double) {
         let r = globeRadius
-        guard r > 0 else { return }
+        guard r.isFinite, r > 0, dx.isFinite, dy.isFinite else { return }
         let degPerPoint = 180 / (Double.pi * r)
         let nextLon = GlobeMath.normalizeLon(camera.centerLon - dx * degPerPoint)
         // A view already past the drag limit (a polar target) may move toward the
         // equator but not further out, and never snaps back to the limit.
         let nextLat = clampedLat(camera.centerLat + dy * degPerPoint, reaching: camera.centerLat)
+        guard nextLat.isFinite, nextLon.isFinite else { return }
         camera.update(lat: nextLat, lon: nextLon)
         syncSelection()
     }
@@ -347,6 +347,7 @@ final class GlobeState: ObservableObject {
 
     /// Inertial spin after a fling. Velocities are in points/second.
     func fling(vx: Double, vy: Double) {
+        guard vx.isFinite, vy.isFinite else { return }
         var initialVx = min(max(vx, -Constants.maxFlingPerSecond), Constants.maxFlingPerSecond)
         var initialVy = min(max(vy, -Constants.maxFlingPerSecond), Constants.maxFlingPerSecond)
         if abs(initialVx) < Constants.minFlingPerSecond { initialVx = 0 }
@@ -368,12 +369,16 @@ final class GlobeState: ObservableObject {
 
     /// Animate the view to a lat/lon, optionally to a zoom and precision.
     func animateTo(lat: Double, lon: Double, zoom targetZoom: Double? = nil, precision targetPrecision: Int? = nil, duration: CFTimeInterval = 0.55) {
+        guard lat.isFinite, lon.isFinite, targetZoom?.isFinite ?? true, duration.isFinite, duration > 0 else { return }
+        let normalizedLon = GlobeMath.normalizeLon(lon)
+        let dLon = GlobeMath.normalizeLon(normalizedLon - camera.centerLon)
+        guard normalizedLon.isFinite, dLon.isFinite else { return }
         let endZoom = min(max(targetZoom ?? camera.zoom, GlobeMath.minZoom), GlobeMath.maxZoom)
         start(.tween(Tween(
             startLat: camera.centerLat,
             startLon: camera.centerLon,
-            endLat: lat,
-            dLon: GlobeMath.normalizeLon(lon - camera.centerLon),
+            endLat: min(max(lat, -90), 90),
+            dLon: dLon,
             startZoom: camera.zoom,
             endZoom: endZoom,
             targetPrecision: targetPrecision,
@@ -416,6 +421,7 @@ final class GlobeState: ObservableObject {
 
     /// One display frame. Internal so tests can drive animations deterministically.
     func tick(_ timestamp: CFTimeInterval) {
+        guard timestamp.isFinite else { return }
         let previous = lastTick
         lastTick = timestamp
         let dt = previous.map { min(max(timestamp - $0, 0), Constants.maxFrameDelta) } ?? 0
@@ -497,8 +503,13 @@ final class GlobeState: ObservableObject {
 
     /// Clamps to the drag limit, widened (up to that pole) on `reach`'s side only.
     private func clampedLat(_ lat: Double, reaching reach: Double) -> Double {
-        let lower = max(min(-Constants.maxDragLat, reach), -90)
-        let upper = min(max(Constants.maxDragLat, reach), 90)
+        let safeReach = reach.isFinite ? reach : 0
+        let lower = max(min(-Constants.maxDragLat, safeReach), -90)
+        let upper = min(max(Constants.maxDragLat, safeReach), 90)
+        guard lat.isFinite else {
+            let fallback = camera.centerLat.isFinite ? camera.centerLat : 0
+            return min(max(fallback, lower), upper)
+        }
         return min(max(lat, lower), upper)
     }
 
@@ -603,9 +614,9 @@ final class GlobeFrameClock {
 
     deinit {
         #if os(iOS)
-        displayLink?.invalidate()
+        MainThreadDeinit.perform(with: displayLink) { $0.invalidate() }
         #else
-        timer?.invalidate()
+        MainThreadDeinit.invalidate(timer)
         #endif
     }
 }

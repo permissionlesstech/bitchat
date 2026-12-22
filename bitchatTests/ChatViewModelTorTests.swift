@@ -38,208 +38,236 @@ private func makeTestableViewModel() -> (viewModel: ChatViewModel, transport: Mo
 
 struct ChatViewModelTorTests {
 
-    // MARK: - handleTorWillStart Tests
+    // MARK: - Debounced Transient Banner Tests
 
     @Test @MainActor
-    func handleTorWillStart_whenEnforced_setsAnnouncedFlag() async {
+    func handleTorWillStart_debouncesBeforeSurfacingAndAddsNoChatMessages() async {
         let (viewModel, _) = makeTestableViewModel()
+        viewModel.torTransientBannerDebounce = 0.05
 
-        // Precondition: flag should start false
-        #expect(!viewModel.torStatusAnnounced)
-
-        // Action: simulate Tor starting notification
-        viewModel.handleTorWillStart()
-
-        // Wait for Task to complete
-        let settled = await TestHelpers.waitUntil({ viewModel.torStatusAnnounced })
-
-        // Assert: flag should be set (torEnforced is true in tests)
-        #expect(settled)
-        #expect(viewModel.torStatusAnnounced)
-    }
-
-    @Test @MainActor
-    func handleTorWillStart_whenAlreadyAnnounced_doesNotDuplicate() async {
-        let (viewModel, _) = makeTestableViewModel()
-
-        // Setup: pre-set the flag
-        viewModel.torStatusAnnounced = true
-
-        // Switch to a geohash channel so messages would be visible
         let channel = ChannelID.location(GeohashChannel(level: .city, geohash: "u4pruydq"))
         viewModel.switchLocationChannel(to: channel)
-        _ = await TestHelpers.waitUntil({ viewModel.activeChannel == channel })
+        let initialCount = viewModel.messages.count
 
-        let initialMessageCount = viewModel.messages.count
-
-        // Action: call handler again
         viewModel.handleTorWillStart()
-        try? await Task.sleep(nanoseconds: 50_000_000)
 
-        // Assert: no new message added (flag was already true)
-        #expect(viewModel.messages.count == initialMessageCount)
+        // Recorded immediately as pending, but hidden until debounce elapses.
+        #expect(viewModel.torPendingActivity == .starting)
+        #expect(viewModel.torTransientStatus == nil)
+
+        let surfaced = await TestHelpers.waitUntil({ viewModel.torTransientStatus == .starting })
+        #expect(surfaced)
+        #expect(viewModel.messages.count == initialCount)
     }
 
-    // MARK: - handleTorWillRestart Tests
-
     @Test @MainActor
-    func handleTorWillRestart_setsPendingFlag() async {
+    func handleTorWillRestart_debouncesBeforeSurfacingAndAddsNoChatMessages() async {
         let (viewModel, _) = makeTestableViewModel()
+        viewModel.torTransientBannerDebounce = 0.05
 
-        // Precondition
-        #expect(!viewModel.torRestartPending)
-
-        // Action
+        // Trigger while on mesh, then switch to a location channel: no stale
+        // Tor system messages should ever be queued or flushed into chat.
         viewModel.handleTorWillRestart()
-        let settled = await TestHelpers.waitUntil({ viewModel.torRestartPending })
+        #expect(viewModel.torPendingActivity == .restarting)
+        #expect(viewModel.torTransientStatus == nil)
 
-        // Assert
-        #expect(settled)
-        #expect(viewModel.torRestartPending)
-    }
+        let surfaced = await TestHelpers.waitUntil({ viewModel.torTransientStatus == .restarting })
+        #expect(surfaced)
 
-    @Test @MainActor
-    func handleTorWillRestart_setsFlag_regardlessOfChannel() async {
-        let (viewModel, _) = makeTestableViewModel()
-
-        // Action: call handler (works regardless of channel)
-        viewModel.handleTorWillRestart()
-        let settled = await TestHelpers.waitUntil({ viewModel.torRestartPending })
-
-        // Assert: flag should be set
-        #expect(settled)
-        #expect(viewModel.torRestartPending)
-    }
-
-    // MARK: - handleTorDidBecomeReady Tests
-
-    @Test @MainActor
-    func handleTorDidBecomeReady_afterRestart_clearsPendingFlag() async {
-        let (viewModel, _) = makeTestableViewModel()
-
-        // Setup: simulate restart pending state
-        viewModel.torRestartPending = true
-
-        // Action
-        viewModel.handleTorDidBecomeReady()
-        let settled = await TestHelpers.waitUntil({ !viewModel.torRestartPending })
-
-        // Assert: should clear pending flag
-        #expect(settled)
-        #expect(!viewModel.torRestartPending)
-    }
-
-    @Test @MainActor
-    func handleTorDidBecomeReady_initialStart_setsAnnouncedFlag() async {
-        let (viewModel, _) = makeTestableViewModel()
-
-        // Setup: not restarting, but initial ready not announced yet
-        viewModel.torRestartPending = false
-        viewModel.torInitialReadyAnnounced = false
-
-        // Action
-        viewModel.handleTorDidBecomeReady()
-        let settled = await TestHelpers.waitUntil({ viewModel.torInitialReadyAnnounced })
-
-        // Assert: should set flag (torEnforced is true in tests)
-        #expect(settled)
-        #expect(viewModel.torInitialReadyAnnounced)
-    }
-
-    @Test @MainActor
-    func handleTorDidBecomeReady_alreadyAnnounced_noDuplicate() async {
-        let (viewModel, _) = makeTestableViewModel()
-
-        // Setup: already announced initial ready
-        viewModel.torRestartPending = false
-        viewModel.torInitialReadyAnnounced = true
         let channel = ChannelID.location(GeohashChannel(level: .city, geohash: "u4pruydq"))
         viewModel.switchLocationChannel(to: channel)
-        _ = await TestHelpers.waitUntil({ viewModel.activeChannel == channel })
+        #expect(viewModel.messages.isEmpty)
 
-        let initialMessageCount = viewModel.messages.count
-
-        // Action
+        // Becoming ready clears the banner silently with no "tor restarted" chat line.
         viewModel.handleTorDidBecomeReady()
-        try? await Task.sleep(nanoseconds: 50_000_000)
-
-        // Assert: no new message
-        #expect(viewModel.messages.count == initialMessageCount)
+        #expect(viewModel.torTransientStatus == nil)
+        #expect(viewModel.torPendingActivity == nil)
+        #expect(viewModel.messages.isEmpty)
     }
 
-    // MARK: - handleTorPreferenceChanged Tests
+    @Test @MainActor
+    func fastRecoveryBeforeDebounce_neverFlashesBanner() async {
+        let (viewModel, _) = makeTestableViewModel()
+        viewModel.torTransientBannerDebounce = 0.1
+
+        viewModel.handleTorWillRestart()
+        #expect(viewModel.torPendingActivity == .restarting)
+        #expect(viewModel.torTransientStatus == nil)
+
+        // Tor comes back before the debounce window expires.
+        viewModel.handleTorDidBecomeReady()
+        #expect(viewModel.torPendingActivity == nil)
+        #expect(viewModel.torTransientStatus == nil)
+
+        // Even after the original debounce window passes, the banner stays nil.
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        #expect(viewModel.torTransientStatus == nil)
+    }
 
     @Test @MainActor
-    func handleTorPreferenceChanged_resetsAllFlags() async {
+    func handleTorWillStart_midRestart_preservesRestartingStatus() async {
         let (viewModel, _) = makeTestableViewModel()
+        viewModel.torTransientBannerDebounce = 0.05
 
-        // Setup: set all flags
-        viewModel.torStatusAnnounced = true
-        viewModel.torInitialReadyAnnounced = true
-        viewModel.torRestartPending = true
+        // Arti posts `.TorWillRestart`, stops, then calls `startIfNeeded()`
+        // which posts `.TorWillStart`. Keep `.restarting` throughout.
+        viewModel.handleTorWillRestart()
+        viewModel.handleTorWillStart()
+
+        #expect(viewModel.torPendingActivity == .restarting)
+        let surfaced = await TestHelpers.waitUntil({ viewModel.torTransientStatus == .restarting })
+        #expect(surfaced)
+
+        // Another `.TorWillStart` while already visible still keeps `.restarting`.
+        viewModel.handleTorWillStart()
+        #expect(viewModel.torTransientStatus == .restarting)
+    }
+
+    @Test @MainActor
+    func handleTorWillRestart_upgradesPendingAndVisibleStartingState() async {
+        let (viewModel, _) = makeTestableViewModel()
+        viewModel.torTransientBannerDebounce = 0.05
+
+        viewModel.handleTorWillStart()
+        #expect(viewModel.torPendingActivity == .starting)
+
+        // Interface switch during initial bootstrap upgrades pending state to `.restarting`.
+        viewModel.handleTorWillRestart()
+        #expect(viewModel.torPendingActivity == .restarting)
+
+        let surfaced = await TestHelpers.waitUntil({ viewModel.torTransientStatus == .restarting })
+        #expect(surfaced)
+    }
+
+    @Test @MainActor
+    func handleTorWillStart_andRestart_whenTorPreferenceOff_stayQuiet() async {
+        let (viewModel, _) = makeTestableViewModel()
+        viewModel.torTransientBannerDebounce = 0
+        viewModel.userDefaults.set(false, forKey: NetworkActivationService.torPreferenceKey)
+
+        viewModel.handleTorWillStart()
+        #expect(viewModel.torPendingActivity == nil)
+        #expect(viewModel.torTransientStatus == nil)
+
+        viewModel.handleTorWillRestart()
+        #expect(viewModel.torPendingActivity == nil)
+        #expect(viewModel.torTransientStatus == nil)
+    }
+
+    // MARK: - Stall, Dormancy, and Preference Transitions
+
+    @Test @MainActor
+    func handleTorBootstrapDidStall_promotesTransientBannerToBlockedWithoutChatMessages() async {
+        let (viewModel, _) = makeTestableViewModel()
+        viewModel.torTransientBannerDebounce = 0
+
+        let channel = ChannelID.location(GeohashChannel(level: .city, geohash: "u4pruydq"))
+        viewModel.switchLocationChannel(to: channel)
+
+        viewModel.handleTorWillRestart()
+        #expect(viewModel.torTransientStatus == .restarting)
+
+        viewModel.handleTorBootstrapDidStall()
+        #expect(viewModel.torTransientStatus == nil)
+        #expect(viewModel.torPendingActivity == nil)
+        #expect(viewModel.torBlocked)
+        #expect(viewModel.messages.isEmpty)
+    }
+
+    @Test @MainActor
+    func handleTorDidBecomeReady_clearsBlockedAndTransientBanners() {
+        let (viewModel, _) = makeTestableViewModel()
+        viewModel.torTransientBannerDebounce = 0
+        viewModel.torBlocked = true
+        viewModel.handleTorWillRestart()
         viewModel.torBlocked = true
 
-        // Action
+        viewModel.handleTorDidBecomeReady()
+
+        #expect(!viewModel.torBlocked)
+        #expect(viewModel.torTransientStatus == nil)
+        #expect(viewModel.torPendingActivity == nil)
+    }
+
+    @Test @MainActor
+    func handleTorWillStart_clearsBlockedBanner() {
+        let (viewModel, _) = makeTestableViewModel()
+        viewModel.torTransientBannerDebounce = 0
+        viewModel.torBlocked = true
+
+        viewModel.handleTorWillStart()
+
+        #expect(!viewModel.torBlocked)
+        #expect(viewModel.torTransientStatus == .starting)
+    }
+
+    @Test @MainActor
+    func handleTorWillRestart_clearsBlockedBanner() {
+        let (viewModel, _) = makeTestableViewModel()
+        viewModel.torTransientBannerDebounce = 0
+        viewModel.torBlocked = true
+
+        viewModel.handleTorWillRestart()
+
+        #expect(!viewModel.torBlocked)
+        #expect(viewModel.torTransientStatus == .restarting)
+    }
+
+    @Test @MainActor
+    func handleTorPreferenceChanged_resetsAllBannerState() async {
+        let (viewModel, _) = makeTestableViewModel()
+        viewModel.torTransientBannerDebounce = 0.05
+        viewModel.torBlocked = true
+        viewModel.handleTorWillRestart()
+        viewModel.torBlocked = true
+
         viewModel.handleTorPreferenceChanged()
-        let settled = await TestHelpers.waitUntil({
-            !viewModel.torStatusAnnounced
-                && !viewModel.torInitialReadyAnnounced
-                && !viewModel.torRestartPending
-                && !viewModel.torBlocked
-        })
 
-        // Assert: all flags reset — torBlocked drives the connectivity
-        // banner; toggling tor off must not leave a stale "tor can't
-        // connect" line for a network nobody is waiting on.
-        #expect(settled)
-        #expect(!viewModel.torStatusAnnounced)
-        #expect(!viewModel.torInitialReadyAnnounced)
-        #expect(!viewModel.torRestartPending)
         #expect(!viewModel.torBlocked)
+        #expect(viewModel.torPendingActivity == nil)
+        #expect(viewModel.torTransientStatus == nil)
+
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        #expect(viewModel.torTransientStatus == nil)
     }
 
     @Test @MainActor
-    func handleTorDidBecomeReady_clearsBlockedBanner() async {
+    func handleTorDidStop_cancelsPendingAndClearsVisibleTransientBanner() async {
         let (viewModel, _) = makeTestableViewModel()
-
-        // Setup: a stalled bootstrap raised the banner, then tor got through.
-        viewModel.torBlocked = true
-
-        // Action
-        viewModel.handleTorDidBecomeReady()
-        let settled = await TestHelpers.waitUntil({ !viewModel.torBlocked })
-
-        // Assert
-        #expect(settled)
-        #expect(!viewModel.torBlocked)
-    }
-
-    @Test @MainActor
-    func handleTorWillStart_clearsBlockedBanner() async {
-        let (viewModel, _) = makeTestableViewModel()
-        viewModel.torBlocked = true
-
-        viewModel.handleTorWillStart()
-        let settled = await TestHelpers.waitUntil({ !viewModel.torBlocked })
-
-        #expect(settled)
-        #expect(!viewModel.torBlocked)
-    }
-
-    @Test @MainActor
-    func handleTorWillRestart_clearsBlockedBannerAndStallFlag() async {
-        let (viewModel, _) = makeTestableViewModel()
-        viewModel.torBlocked = true
-        viewModel.torStallAnnounced = true
+        viewModel.torTransientBannerDebounce = 0.05
 
         viewModel.handleTorWillRestart()
-        let settled = await TestHelpers.waitUntil({
-            !viewModel.torBlocked && !viewModel.torStallAnnounced && viewModel.torRestartPending
-        })
+        let surfaced = await TestHelpers.waitUntil({ viewModel.torTransientStatus == .restarting })
+        #expect(surfaced)
 
-        #expect(settled)
-        #expect(!viewModel.torBlocked)
-        #expect(!viewModel.torStallAnnounced)
-        #expect(viewModel.torRestartPending)
+        viewModel.handleTorDidStop()
+        #expect(viewModel.torPendingActivity == nil)
+        #expect(viewModel.torTransientStatus == nil)
+
+        // Also cancels an in-flight debounce timer before it can fire.
+        viewModel.handleTorWillRestart()
+        viewModel.handleTorDidStop()
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        #expect(viewModel.torTransientStatus == nil)
+    }
+
+    @Test @MainActor
+    func appChromeModel_mirrorsTorTransientStatus() async {
+        let (viewModel, _) = makeTestableViewModel()
+        viewModel.torTransientBannerDebounce = 0
+        let chromeModel = AppChromeModel(
+            chatViewModel: viewModel,
+            privateInboxModel: PrivateInboxModel(conversations: ConversationStore())
+        )
+
+        #expect(chromeModel.torTransientStatus == nil)
+
+        viewModel.handleTorWillRestart()
+        let mirroredRestart = await TestHelpers.waitUntil({ chromeModel.torTransientStatus == .restarting })
+        #expect(mirroredRestart)
+
+        viewModel.handleTorDidBecomeReady()
+        let mirroredReady = await TestHelpers.waitUntil({ chromeModel.torTransientStatus == nil })
+        #expect(mirroredReady)
     }
 }

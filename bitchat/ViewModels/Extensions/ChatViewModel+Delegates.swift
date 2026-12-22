@@ -210,13 +210,26 @@ extension ChatViewModel {
         verificationCoordinator.loadVerifiedFingerprints()
     }
 
+    @MainActor
+    func handleIdentityStateRecovered() {
+        unifiedPeerService.refreshPeers()
+        loadVerifiedFingerprints()
+        for peerID in Array(peerIdentityStore.encryptionStatuses.keys) {
+            updateEncryptionStatus(for: peerID)
+        }
+        updateEncryptionStatusForPeers()
+        vouchCoordinator.vouchToConnectedVerifiedPeers()
+        syncDirectNostrRoutes()
+        notifyPeerTrustChanged()
+    }
+
     func setupNoiseCallbacks() {
         verificationCoordinator.setupNoiseCallbacks()
         vouchCoordinator.setupNoiseCallbacks()
         meshService.addPeerAuthenticatedObserver { [weak self] peerID, fingerprint in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.privateConversationCoordinator.exchangeNostrRouteIfEligible(with: peerID)
+                self.privateConversationCoordinator.maybeExchangeNostrRouteOverNoise(with: peerID)
                 self.groupCoordinator.replayPendingGroupKeyUpdates(forFingerprint: fingerprint, peerID: peerID)
             }
         }
@@ -369,6 +382,7 @@ extension ChatViewModel {
 
         case .peerListUpdated(let peers):
             peerListCoordinator.didUpdatePeerListSynchronously(peers)
+            messageRouter.flushUnsentMeshMessages(for: peers, via: meshService)
             // A peer-list update follows every verified announce, which is
             // where a peer's `.vouch` capability actually arrives.
             vouchCoordinator.peersUpdated(peers)
@@ -487,12 +501,6 @@ extension ChatViewModel {
     @MainActor
     func addPublicSystemMessage(_ content: String) {
         publicConversationCoordinator.addPublicSystemMessage(content)
-    }
-
-    /// Add a system message only if viewing a geohash location channel (never post to mesh).
-    @MainActor
-    func addGeohashOnlySystemMessage(_ content: String) {
-        publicConversationCoordinator.addGeohashOnlySystemMessage(content)
     }
 
     /// Add a local system message to one specific geohash timeline, active or

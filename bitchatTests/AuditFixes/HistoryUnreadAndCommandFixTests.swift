@@ -677,6 +677,363 @@ struct HistoryUnreadAndCommandFixTests {
         #expect(transport.sentPrivateMessages.isEmpty)
     }
 
+    @Test("Async /pay <amount> in DM aborts on mid-flight panic wipe without resurrecting wiped DM thread")
+    func asyncPayInDMAbortsOnMidFlightPanicWipeWithoutResurrectingThread() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            for shouldThrow in [true, false] {
+                let (vm, transport, _, _, historyURL, defaults, suiteName) = makeIsolatedEnvironment()
+                defer {
+                    try? FileManager.default.removeItem(at: historyURL.deletingLastPathComponent())
+                    defaults.removePersistentDomain(forName: suiteName)
+                }
+
+                let peerID = PeerID(str: "abcd1234abcd1234")
+                transport.connectedPeers.insert(peerID)
+                transport.peerNicknames[peerID] = "Alice"
+                vm.startPrivateChat(with: peerID)
+
+                var tokenContinuation: CheckedContinuation<String, Error>?
+                var cancelledTokens: [String] = []
+                vm.commandProcessor.cashuSpendableBalance = { _ in 500 }
+                vm.commandProcessor.prepareCashuSendToken = { _, _, _, _, _ in
+                    try await withCheckedThrowingContinuation { continuation in
+                        tokenContinuation = continuation
+                    }
+                }
+                vm.commandProcessor.cancelPreparedCashuSendToken = { token in
+                    cancelledTokens.append(token)
+                }
+
+                let result = vm.commandProcessor.process("/pay 25 coffee")
+                guard case .success = result else {
+                    Issue.record("Expected /pay 25 coffee to start async preparation")
+                    return
+                }
+
+                #expect(await TestHelpers.waitUntil(
+                    { tokenContinuation != nil },
+                    timeout: TestConstants.settleTimeout
+                ))
+
+                #expect(vm.panicClearAllData(restartServices: false))
+                #expect(vm.conversations.conversationsByID[.directPeer(peerID)] == nil)
+
+                // Guard on addLocalPrivateSystemMessage while isPanicResetting is true
+                vm.isPanicResetting = true
+                vm.addLocalPrivateSystemMessage("should be ignored", to: peerID)
+                vm.isPanicResetting = false
+                #expect(vm.conversations.conversationsByID[.directPeer(peerID)] == nil)
+
+                if shouldThrow {
+                    tokenContinuation?.resume(throwing: CashuWalletError.storageUnavailable)
+                } else {
+                    tokenContinuation?.resume(returning: "cashuA_stale_post_wipe_token")
+                }
+
+                #expect(await TestHelpers.waitUntil(
+                    { vm.commandProcessor.activePayTaskCount == 0 },
+                    timeout: TestConstants.settleTimeout
+                ))
+
+                #expect(vm.conversations.conversationsByID[.directPeer(peerID)] == nil)
+                #expect(transport.sentPrivateMessages.isEmpty)
+                #expect(cancelledTokens.isEmpty)
+            }
+        }
+    }
+
+    @Test("Async /pay <amount> aborts and rolls back token when mesh or GeoDM peer is blocked mid-flight")
+    func asyncPayAbortsAndRollsBackWhenPeerBlockedMidFlight() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            // 1. Mesh peer blocked mid-flight
+            do {
+                let (vm, transport, _, _, historyURL, defaults, suiteName) = makeIsolatedEnvironment()
+                defer {
+                    try? FileManager.default.removeItem(at: historyURL.deletingLastPathComponent())
+                    defaults.removePersistentDomain(forName: suiteName)
+                }
+
+                let noiseKey = Data(repeating: 0x42, count: 32)
+                let peerID = PeerID(str: String(noiseKey.sha256Fingerprint().prefix(16)))
+                transport.connectedPeers.insert(peerID)
+                transport.peerNicknames[peerID] = "Alice"
+                transport.peerFingerprints[peerID] = noiseKey.sha256Fingerprint()
+                transport.updatePeerSnapshots([
+                    TransportPeerSnapshot(
+                        peerID: peerID,
+                        nickname: "Alice",
+                        isConnected: true,
+                        noisePublicKey: noiseKey,
+                        lastSeen: Date()
+                    )
+                ])
+                #expect(await TestHelpers.waitUntil(
+                    { vm.unifiedPeerService.getPeer(by: peerID) != nil },
+                    timeout: TestConstants.settleTimeout
+                ))
+                vm.startPrivateChat(with: peerID)
+
+                var tokenContinuation: CheckedContinuation<String, Error>?
+                var cancelledTokens: [String] = []
+                vm.commandProcessor.cashuSpendableBalance = { _ in 500 }
+                vm.commandProcessor.prepareCashuSendToken = { _, _, _, _, _ in
+                    try await withCheckedThrowingContinuation { continuation in
+                        tokenContinuation = continuation
+                    }
+                }
+                vm.commandProcessor.cancelPreparedCashuSendToken = { token in
+                    cancelledTokens.append(token)
+                }
+
+                let result = vm.commandProcessor.process("/pay 25")
+                guard case .success = result else {
+                    Issue.record("Expected /pay 25 to start async preparation")
+                    return
+                }
+
+                #expect(await TestHelpers.waitUntil(
+                    { tokenContinuation != nil },
+                    timeout: TestConstants.settleTimeout
+                ))
+
+                vm.blockMeshPeer(peerID: peerID, displayName: "Alice")
+                #expect(vm.isPeerBlocked(peerID))
+
+                let mintedToken = "cashuB_blocked_peer_token"
+                tokenContinuation?.resume(returning: mintedToken)
+
+                #expect(await TestHelpers.waitUntil(
+                    { cancelledTokens == [mintedToken] && vm.commandProcessor.activePayTaskCount == 0 },
+                    timeout: TestConstants.settleTimeout
+                ))
+                #expect(transport.sentPrivateMessages.isEmpty)
+                #expect(vm.conversations.conversationsByID[.directPeer(peerID)]?.messages.contains(where: { $0.content == mintedToken }) != true)
+
+                // Pre-blocked peer refuses /pay synchronously without invoking prepareCashuSendToken
+                var prepareCalledForBlocked = false
+                vm.commandProcessor.prepareCashuSendToken = { _, _, _, _, _ in
+                    prepareCalledForBlocked = true
+                    return "unexpected"
+                }
+                if case .error = vm.commandProcessor.process("/pay 10") {
+                    // Expected refusal
+                } else {
+                    Issue.record("Expected synchronous error when paying a blocked peer")
+                }
+                #expect(!prepareCalledForBlocked)
+            }
+
+            // 2. GeoDM peer blocked mid-flight
+            do {
+                let (vm, transport, _, _, historyURL, defaults, suiteName) = makeIsolatedEnvironment()
+                defer {
+                    try? FileManager.default.removeItem(at: historyURL.deletingLastPathComponent())
+                    defaults.removePersistentDomain(forName: suiteName)
+                }
+
+                let geoSender = try NostrIdentity.generate()
+                let geoPeerID = PeerID(nostr_: geoSender.publicKeyHex)
+                vm.registerGeoDMGeohash("u4pruydq", for: geoPeerID)
+                vm.registerNostrKeyMapping(geoSender.publicKeyHex, for: geoPeerID)
+                vm.startPrivateChat(with: geoPeerID)
+
+                var tokenContinuation: CheckedContinuation<String, Error>?
+                var cancelledTokens: [String] = []
+                vm.commandProcessor.cashuSpendableBalance = { _ in 500 }
+                vm.commandProcessor.prepareCashuSendToken = { _, _, _, _, _ in
+                    try await withCheckedThrowingContinuation { continuation in
+                        tokenContinuation = continuation
+                    }
+                }
+                vm.commandProcessor.cancelPreparedCashuSendToken = { token in
+                    cancelledTokens.append(token)
+                }
+
+                let result = vm.commandProcessor.process("/pay 15")
+                guard case .success = result else {
+                    Issue.record("Expected /pay 15 to start async preparation in GeoDM")
+                    return
+                }
+
+                #expect(await TestHelpers.waitUntil(
+                    { tokenContinuation != nil },
+                    timeout: TestConstants.settleTimeout
+                ))
+
+                vm.blockGeohashUser(pubkeyHexLowercased: geoSender.publicKeyHex.lowercased(), displayName: "geoPeer")
+
+                let mintedToken = "cashuB_blocked_geodm_token"
+                tokenContinuation?.resume(returning: mintedToken)
+
+                #expect(await TestHelpers.waitUntil(
+                    { cancelledTokens == [mintedToken] && vm.commandProcessor.activePayTaskCount == 0 },
+                    timeout: TestConstants.settleTimeout
+                ))
+                #expect(transport.sentPrivateMessages.isEmpty)
+                #expect(vm.conversations.conversationsByID[.directPeer(geoPeerID)]?.messages.isEmpty != false)
+            }
+        }
+    }
+
+    @Test("Async /pay <amount> in group chat aborts on mid-flight /group leave without resurrecting thread, and normal DM /pay succeeds")
+    func asyncPayAbortsOnMidFlightGroupLeaveAndSucceedsNormallyInDM() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            // 1. Mid-flight /group leave aborts and rolls back token without resurrecting group thread
+            do {
+                let (vm, transport, _, _, historyURL, defaults, suiteName) = makeIsolatedEnvironment()
+                defer {
+                    try? FileManager.default.removeItem(at: historyURL.deletingLastPathComponent())
+                    defaults.removePersistentDomain(forName: suiteName)
+                }
+
+                let createRes = vm.groupCoordinator.createGroup(named: "Payments")
+                if case .error(let err) = createRes {
+                    Issue.record("Failed to create group: \(err)")
+                }
+                let groupPeerID = try #require(vm.selectedPrivateChatPeer)
+                #expect(groupPeerID.isGroup)
+
+                var tokenContinuation: CheckedContinuation<String, Error>?
+                var cancelledTokens: [String] = []
+                vm.commandProcessor.cashuSpendableBalance = { _ in 500 }
+                vm.commandProcessor.prepareCashuSendToken = { _, _, _, _, _ in
+                    try await withCheckedThrowingContinuation { continuation in
+                        tokenContinuation = continuation
+                    }
+                }
+                vm.commandProcessor.cancelPreparedCashuSendToken = { token in
+                    cancelledTokens.append(token)
+                }
+
+                let result = vm.commandProcessor.process("/pay 30")
+                guard case .success = result else {
+                    Issue.record("Expected /pay 30 to start async preparation in group")
+                    return
+                }
+
+                #expect(await TestHelpers.waitUntil(
+                    { tokenContinuation != nil },
+                    timeout: TestConstants.settleTimeout
+                ))
+
+                if case .success = vm.commandProcessor.process("/group leave") {
+                    // Left group mid-flight
+                } else {
+                    Issue.record("Expected /group leave to succeed")
+                }
+                #expect(vm.conversations.conversationsByID[.directPeer(groupPeerID)] == nil)
+
+                let mintedToken = "cashuB_left_group_token"
+                tokenContinuation?.resume(returning: mintedToken)
+
+                #expect(await TestHelpers.waitUntil(
+                    { cancelledTokens == [mintedToken] && vm.commandProcessor.activePayTaskCount == 0 },
+                    timeout: TestConstants.settleTimeout
+                ))
+                #expect(transport.sentPrivateMessages.isEmpty)
+                #expect(vm.conversations.conversationsByID[.directPeer(groupPeerID)] == nil)
+            }
+
+            // 2. Normal unblocked DM /pay <amount> succeeds even if user switches back to #mesh mid-flight
+            do {
+                let (vm, transport, _, _, historyURL, defaults, suiteName) = makeIsolatedEnvironment()
+                defer {
+                    try? FileManager.default.removeItem(at: historyURL.deletingLastPathComponent())
+                    defaults.removePersistentDomain(forName: suiteName)
+                }
+
+                let peerID = PeerID(str: "1122334455667788")
+                transport.connectedPeers.insert(peerID)
+                transport.peerNicknames[peerID] = "Bob"
+                vm.startPrivateChat(with: peerID)
+
+                var tokenContinuation: CheckedContinuation<String, Error>?
+                var cancelledTokens: [String] = []
+                vm.commandProcessor.cashuSpendableBalance = { _ in 500 }
+                vm.commandProcessor.prepareCashuSendToken = { _, _, _, _, _ in
+                    try await withCheckedThrowingContinuation { continuation in
+                        tokenContinuation = continuation
+                    }
+                }
+                vm.commandProcessor.cancelPreparedCashuSendToken = { token in
+                    cancelledTokens.append(token)
+                }
+
+                let result = vm.commandProcessor.process("/pay 20")
+                guard case .success = result else {
+                    Issue.record("Expected /pay 20 to start async preparation in DM")
+                    return
+                }
+
+                #expect(await TestHelpers.waitUntil(
+                    { tokenContinuation != nil },
+                    timeout: TestConstants.settleTimeout
+                ))
+
+                vm.endPrivateChat()
+                let mintedToken = "cashuA_normal_dm_token"
+                tokenContinuation?.resume(returning: mintedToken)
+
+                #expect(await TestHelpers.waitUntil({
+                    vm.conversations.conversationsByID[.directPeer(peerID)]?.messages.contains(where: { $0.content == mintedToken }) == true
+                        && vm.commandProcessor.activePayTaskCount == 0
+                }, timeout: TestConstants.settleTimeout))
+                #expect(cancelledTokens.isEmpty)
+            }
+        }
+    }
+
+    @Test("Async /pay <amount> aborts and rolls back token on mid-flight identity change")
+    func asyncPayAbortsAndRollsBackOnMidFlightIdentityChange() async {
+        await SharedStateTestGate.shared.withSharedAccess {
+            let (vm, transport, _, _, historyURL, defaults, suiteName) = makeIsolatedEnvironment()
+            defer {
+                try? FileManager.default.removeItem(at: historyURL.deletingLastPathComponent())
+                defaults.removePersistentDomain(forName: suiteName)
+            }
+
+            let peerID = PeerID(str: "9988776655443322")
+            transport.connectedPeers.insert(peerID)
+            transport.peerNicknames[peerID] = "Carol"
+            vm.startPrivateChat(with: peerID)
+
+            var tokenContinuation: CheckedContinuation<String, Error>?
+            var cancelledTokens: [String] = []
+            vm.commandProcessor.cashuSpendableBalance = { _ in 500 }
+            vm.commandProcessor.prepareCashuSendToken = { _, _, _, _, _ in
+                try await withCheckedThrowingContinuation { continuation in
+                    tokenContinuation = continuation
+                }
+            }
+            vm.commandProcessor.cancelPreparedCashuSendToken = { token in
+                cancelledTokens.append(token)
+            }
+
+            let result = vm.commandProcessor.process("/pay 50")
+            guard case .success = result else {
+                Issue.record("Expected /pay 50 to start async preparation")
+                return
+            }
+
+            #expect(await TestHelpers.waitUntil(
+                { tokenContinuation != nil },
+                timeout: TestConstants.settleTimeout
+            ))
+
+            vm.conversations.clearAll()
+            vm.commandProcessor.cancelInFlightPayTasks()
+            let mintedToken = "cashuB_identity_restore_token"
+            tokenContinuation?.resume(returning: mintedToken)
+
+            #expect(await TestHelpers.waitUntil(
+                { cancelledTokens == [mintedToken] && vm.commandProcessor.activePayTaskCount == 0 },
+                timeout: TestConstants.settleTimeout
+            ))
+            #expect(transport.sentPrivateMessages.isEmpty)
+            #expect(vm.conversations.conversationsByID[.directPeer(peerID)] == nil)
+        }
+    }
+
     // MARK: - [M13 / #11-M4] `/block` & `/unblock` for Offline 64-Hex Contacts & Route Cleanup
 
     @Test("M13: /block and /unblock work for offline 64-hex contacts and run nostrPeerRouteStore cleanup, syncDirectNostrRoutes, and refreshPeers")
@@ -700,7 +1057,7 @@ struct HistoryUnreadAndCommandFixTests {
                 peerNostrPublicKey: peerNostr.npub,
                 peerNickname: uniqueNickname
             )
-            defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey) }
+            defer { FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: noiseKey) }
 
             vm.nostrPeerRouteStore.upsert(
                 noisePublicKey: noiseKey,
@@ -841,6 +1198,7 @@ struct HistoryUnreadAndCommandFixTests {
             var sentReadReceipts: Set<String> = []
             var selectedPrivateChatPeer: PeerID?
             var isAppActive = true
+            var isStealthMode = false
             var sendReadReceiptsEnabled = true
             var isNostrRelayConnected = true
             var nostrKeyMapping: [PeerID: String] = [:]
@@ -864,19 +1222,16 @@ struct HistoryUnreadAndCommandFixTests {
             }
             func markPrivateChatUnread(_: PeerID) {}
             func migratePrivateChat(from _: PeerID, to _: PeerID) {}
-            func privateChatsContainMessage(withID messageID: String) -> Bool {
-                privateChats.values.contains { $0.contains { $0.id == messageID } }
-            }
-            func markReadReceiptSent(_: String) -> Bool { true }
-            func markReadReceiptWithheld(_: String) -> Bool { true }
-            func markGeoDeliveryAckSent(_: String) -> Bool { true }
+            func hasHandledRead(_: String, in _: PeerID) -> Bool { false }
+            func markReadReceiptSent(_: String, in _: PeerID) -> Bool { true }
+            func markReadReceiptWithheld(_: String, in _: PeerID) -> Bool { true }
+            func markGeoDeliveryAckSent(_: String, fromIdentity _: String) -> Bool { true }
             func handOffSelectedPrivateChat(from _: [PeerID], to _: PeerID) {}
             func peerNickname(for _: PeerID) -> String? { "Alice" }
             func isPeerConnected(_: PeerID) -> Bool { false }
             func isPeerReachable(_: PeerID) -> Bool { false }
             func isPeerBlocked(_: PeerID) -> Bool { false }
             func noisePublicKey(for peerID: PeerID) -> Data? { peerID.noiseKey }
-            func ephemeralPeerID(forNoiseKey _: Data) -> PeerID? { nil }
             func getFingerprint(for peerID: PeerID) -> String? { peerID.noiseKey?.sha256Fingerprint() }
             func storedFingerprint(for _: PeerID) -> String? { nil }
             func clearStoredFingerprint(for _: PeerID) {}
@@ -898,6 +1253,9 @@ struct HistoryUnreadAndCommandFixTests {
             func favoriteRelationship(forNoiseKey _: Data) -> FavoritesPersistenceService.FavoriteRelationship? { nil }
             func favoriteRelationship(forPeerID _: PeerID) -> FavoritesPersistenceService.FavoriteRelationship? { nil }
             func favoriteNoiseKey(forNostrPubkey _: String) -> Data? { nil }
+            func storedNostrPubkeyDiffers(forNoiseKey _: Data, from _: String) -> Bool { false }
+            var nostrBindingStoresLoaded: Bool { true }
+            func waitForNostrBindingStores() async -> Bool { true }
             func myNoisePublicKey() -> Data { Data(repeating: 0x09, count: 32) }
             func updatePeerFavoritedUs(noiseKey _: Data, favorited _: Bool, nickname _: String, nostrPublicKey _: String?) {}
             func notifyPrivateMessage(from _: String, message _: String, peerID _: PeerID) {}

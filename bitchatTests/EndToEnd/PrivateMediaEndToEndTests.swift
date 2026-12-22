@@ -1351,7 +1351,8 @@ struct PrivateMediaEndToEndTests {
             content: m4aBytes
         )
         alice.sendFilePrivate(file, to: bob.myPeerID, transferId: "live-e2e-\(UUID().uuidString)", allowLegacyFallback: false)
-        #expect(await TestHelpers.waitUntil({ tap.hasCompleteFragmentTrain }, timeout: 10))
+        // A wait deadline, not a latency budget: the train is paced 25 ms per fragment.
+        try #require(await TestHelpers.waitUntil({ tap.hasCompleteFragmentTrain }, timeout: TestConstants.settleTimeout))
 
         let fragments = tap.snapshot()
             .filter { $0.type == MessageType.fragment.rawValue }
@@ -1362,20 +1363,22 @@ struct PrivateMediaEndToEndTests {
         await bob._test_drainFragmentPipeline()
         #expect(await TestHelpers.waitUntil({ delegate.snapshot().count == 1 }, timeout: TestConstants.longTimeout))
 
-        let finalizedMessage = try #require(delegate.snapshot().first)
-        // BLEIncomingFileStore persisted the finalized file with a UUID prefix.
-        #expect(finalizedMessage.content.hasPrefix("[voice] "))
-        #expect(finalizedMessage.content.hasSuffix("_\(fileName)"))
+        // 3. Inspect and absorb the received message on the coordinator's
+        // actor so neither the message nor the live bubble crosses actors.
+        try await MainActor.run {
+            let finalizedMessage = try #require(delegate.snapshot().first)
+            // BLEIncomingFileStore persisted the finalized file with a UUID prefix.
+            #expect(finalizedMessage.content.hasPrefix("[voice] "))
+            #expect(finalizedMessage.content.hasSuffix("_\(fileName)"))
 
-        // 3. Bob's live-voice coordinator absorbs the UUID-prefixed finalized note into the single bubble.
-        let (absorbed, finalMessages) = await MainActor.run {
-            let ok = liveCoordinator.absorbFinalizedVoiceNote(finalizedMessage)
-            return (ok, liveContext.messages)
+            let expectedID = finalizedMessage.id
+            let expectedContent = finalizedMessage.content
+            let absorbed = liveCoordinator.absorbFinalizedVoiceNote(finalizedMessage)
+            #expect(absorbed)
+            #expect(liveContext.messages.count == 1)
+            #expect(liveContext.messages.first?.id == expectedID)
+            #expect(liveContext.messages.first?.content == expectedContent)
         }
-        #expect(absorbed)
-        #expect(finalMessages.count == 1)
-        #expect(finalMessages.first?.id == finalizedMessage.id)
-        #expect(finalMessages.first?.content == finalizedMessage.content)
         #expect(!FileManager.default.fileExists(atPath: fallbackPath.path))
         let storedFiles = recursivelyStoredFiles(under: bobRoot)
         #expect(storedFiles.count == 1)
@@ -1586,7 +1589,8 @@ struct PrivateMediaEndToEndTests {
         let bobRoot = root.appendingPathComponent("bob", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let alice = makeService(baseDirectory: aliceRoot)
+        let aliceScheduler = BLEEngineManualScheduler()
+        let alice = makeService(baseDirectory: aliceRoot, engineScheduler: aliceScheduler)
         let bob = makeService(baseDirectory: bobRoot)
         let tap = PacketTap()
         let delegate = MessageCaptureDelegate()
@@ -1615,11 +1619,20 @@ struct PrivateMediaEndToEndTests {
         )
         alice.sendFilePrivate(file, to: bob.myPeerID, transferId: "wire-\(UUID().uuidString)", allowLegacyFallback: false)
 
-        let fragmented = await TestHelpers.waitUntil(
-            { tap.hasCompleteFragmentTrain },
-            timeout: 10
-        )
-        #expect(fragmented)
+        // The sender paces fragments with the engine scheduler. Drive that pacing with a
+        // manual clock, so a slow CI runner cannot stretch the train past a wall-clock wait.
+        let fragmentSpacing = TimeInterval(TransportConfig.bleFragmentSpacingMs) / 1000
+        let trainStarted = await TestHelpers.waitUntil({
+            aliceScheduler.advance(by: 0)
+            return tap.snapshot().contains { $0.type == MessageType.fragment.rawValue }
+        })
+        try #require(trainStarted)
+        var pacingSteps = 0
+        while !tap.hasCompleteFragmentTrain, pacingSteps < 10_000 {
+            aliceScheduler.advance(by: fragmentSpacing)
+            pacingSteps += 1
+        }
+        try #require(tap.hasCompleteFragmentTrain)
 
         let outbound = tap.snapshot()
         let encryptedPackets = outbound.filter { $0.type == MessageType.noiseEncrypted.rawValue }
@@ -1678,7 +1691,8 @@ struct PrivateMediaEndToEndTests {
 
     private func makeService(
         baseDirectory: URL,
-        identityManager: SecureIdentityStateManagerProtocol? = nil
+        identityManager: SecureIdentityStateManagerProtocol? = nil,
+        engineScheduler: BLEEngineScheduling = BLEEngineDispatchScheduler()
     ) -> BLEService {
         let keychain = MockKeychain()
         return BLEService(
@@ -1686,7 +1700,8 @@ struct PrivateMediaEndToEndTests {
             idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
             identityManager: identityManager ?? MockIdentityManager(keychain),
             initializeBluetoothManagers: false,
-            incomingFileStore: BLEIncomingFileStore(baseDirectory: baseDirectory)
+            incomingFileStore: BLEIncomingFileStore(baseDirectory: baseDirectory),
+            engineScheduler: engineScheduler
         )
     }
 
@@ -2030,4 +2045,6 @@ private final class E2ELiveVoiceContext: ChatLiveVoiceContext {
         messages.removeAll { $0.id == messageID }
     }
     func setActivePublicVoiceTalker(_ nickname: String?) {}
+    func autoListenPolicyKey(for peerID: PeerID) -> String { peerID.id }
+    func autoListenPolicyFallbackKeys(for peerID: PeerID) -> [String] { [] }
 }

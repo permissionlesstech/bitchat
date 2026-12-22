@@ -10,8 +10,11 @@ struct ContentPrivateChatSheetView: View {
     @Environment(PeerListModel.self) private var peerListModel
     @Environment(ConversationUIModel.self) private var conversationUIModel
     @Environment(AppChromeModel.self) private var appChromeModel
+    @Environment(\.appEnvironmentModels) private var appEnvironmentModels
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.contentFlexLayout) private var flexLayout
-    private let pttPreferences = PTTPreferences.shared
+
+    private var pttPreferences: PTTPreferences { viewServices.pttPreferences }
 
     @Binding var showSidebar: Bool
     let draftModel: ComposerDraftModel
@@ -30,6 +33,9 @@ struct ContentPrivateChatSheetView: View {
     @State private var searchMatchIndex: Int? = nil
     @State private var searchJumpNonce = 0
     @State private var searchTask: Task<Void, Never>?
+    /// Set by a query change and kept until a search task runs, so a
+    /// timeline refresh that replaces that task still jumps to the newest match.
+    @State private var searchPendingJump = false
 
     let headerHeight: CGFloat
     let onSendMessage: () -> Void
@@ -57,12 +63,18 @@ struct ContentPrivateChatSheetView: View {
         guard isSearchPresented, !trimmed.isEmpty, let peer = privateConversationModel.selectedPeerID else {
             privateSearchMatches = []
             searchMatchIndex = nil
+            searchPendingJump = false
             return
+        }
+        if jumpToLatest {
+            searchPendingJump = true
         }
         let previousActiveID = activePrivateSearchMessageID
         searchTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 80_000_000)
             guard !Task.isCancelled, isSearchPresented else { return }
+            let shouldJump = searchPendingJump
+            searchPendingJump = false
             let latest = MessageInteractionCodec.matchingMessageIDs(
                 in: privateInboxModel.messages(for: peer),
                 query: query
@@ -70,7 +82,7 @@ struct ContentPrivateChatSheetView: View {
             privateSearchMatches = latest
             if latest.isEmpty {
                 searchMatchIndex = nil
-            } else if jumpToLatest {
+            } else if shouldJump {
                 searchMatchIndex = latest.count - 1
                 searchJumpNonce &+= 1
             } else if let previousActiveID, let keptIndex = latest.firstIndex(of: previousActiveID) {
@@ -143,9 +155,13 @@ struct ContentPrivateChatSheetView: View {
             if let peerID = privateConversationModel.selectedPeerID,
                peerID.isGroup,
                let group = privateConversationModel.group(for: peerID) {
+                let services = appEnvironmentModels?.viewServices ?? .live
                 CrewRadarSheetView(
                     group: group,
                     crewInviteURL: privateConversationModel.crewInviteURL(for: group),
+                    radarStore: services.crewRadarStore,
+                    locationManager: services.locationStateManager,
+                    triBandRadio: services.triBandRadioCoordinator,
                     onSendLocationBeacon: { beacon in
                         privateConversationModel.sendCrewLocationBeacon(beacon, to: peerID)
                     },
@@ -173,6 +189,7 @@ struct ContentPrivateChatSheetView: View {
             isSearchPresented = false
             searchQuery = ""
             searchMatchIndex = nil
+            searchPendingJump = false
         }
         .onDisappear {
             pendingOpenWalkieTalkieAfterCrewRadar = false
@@ -188,6 +205,7 @@ struct ContentPrivateChatSheetView: View {
                 searchQuery = ""
                 privateSearchMatches = []
                 searchMatchIndex = nil
+                searchPendingJump = false
             } else {
                 withAnimation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds)) {
                     privateConversationModel.endConversation()
@@ -208,7 +226,7 @@ struct ContentPrivateChatSheetView: View {
                         }
                     }) {
                         Image(systemName: "chevron.left")
-                            .font(.system(size: ChromeMetrics.backChevronSize, weight: .semibold))
+                            .font(.bitchatSystem(size: ChromeMetrics.backChevronSize, weight: .semibold))
                             .flipsForRightToLeftLayoutDirection(true)
                             .foregroundColor(palette.primary)
                             .frame(minWidth: 36, minHeight: ChromeMetrics.iconTapSize)
@@ -266,6 +284,7 @@ struct ContentPrivateChatSheetView: View {
                                 searchQuery = ""
                                 privateSearchMatches = []
                                 searchMatchIndex = nil
+                                searchPendingJump = false
                             }
                         }
                     }
@@ -290,7 +309,7 @@ struct ContentPrivateChatSheetView: View {
                     }
                 } label: {
                     Image(systemName: activeTimer.iconName)
-                        .font(.system(size: ChromeMetrics.iconSize, weight: .medium))
+                        .font(.bitchatSystem(size: ChromeMetrics.iconSize, weight: .medium))
                         .foregroundColor(activeTimer == .off ? palette.secondary : Color.orange)
                         .frame(width: ChromeMetrics.iconTapSize, height: ChromeMetrics.iconTapSize)
                         .contentShape(Rectangle())
@@ -305,13 +324,24 @@ struct ContentPrivateChatSheetView: View {
         }
     }
 
-    @ViewBuilder
     private var privateConnectivityBanner: some View {
-        if appChromeModel.torBlocked,
-           let availability = privateConversationModel.selectedHeaderState?.availability,
-           availability == .nostrQueued || availability == .nostrAvailable {
-            ConnectivityStatusBanner(issue: .torBlocked)
+        let torIssue: ConnectivityIssue? = {
+            guard let availability = privateConversationModel.selectedHeaderState?.availability,
+                  availability == .nostrQueued || availability == .nostrAvailable else {
+                return nil
+            }
+            return ConnectivityIssue.resolveTorOnly(
+                torBlocked: appChromeModel.torBlocked,
+                torTransientStatus: appChromeModel.torTransientStatus
+            )
+        }()
+        return VStack(spacing: 0) {
+            if let torIssue {
+                ConnectivityStatusBanner(issue: torIssue)
+                    .transition(.opacity)
+            }
         }
+        .animation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds), value: torIssue)
     }
 
     @ViewBuilder
@@ -349,6 +379,7 @@ struct ContentPrivateChatSheetView: View {
                         searchQuery = ""
                         privateSearchMatches = []
                         searchMatchIndex = nil
+                        searchPendingJump = false
                     }
                 }
             )
@@ -551,7 +582,8 @@ private struct PrivateChatWalkieTalkieSheetModifier: ViewModifier {
                 if let models = appEnvironmentModels.require("ContentPrivateChatSheetView.walkieTalkieSheet") {
                     WalkieTalkieSheetView(
                         voiceRecordingVM: voiceRecordingVM,
-                        allowsChannelSwitching: false
+                        allowsChannelSwitching: false,
+                        services: models.viewServices
                     )
                     .installAppEnvironment(models)
                     #if os(iOS)
@@ -585,34 +617,34 @@ private struct ContentPrivateHeaderInfoButton: View {
             HStack(spacing: 6) {
                 if headerState.isGroupConversation {
                     Image(systemName: "person.3.fill")
-                        .font(.system(size: 14, weight: .medium))
+                        .font(.bitchatSystem(size: 14, weight: .medium))
                         .foregroundColor(palette.primary)
                         .accessibilityLabel(String(localized: "content.accessibility.group_chat", comment: "Accessibility label for the group chat indicator"))
                 } else {
                     switch headerState.availability {
                     case .bluetoothConnected:
                         Image(systemName: "dot.radiowaves.left.and.right")
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.bitchatSystem(size: 14, weight: .medium))
                             .foregroundColor(palette.primary)
                             .accessibilityLabel(String(localized: "content.accessibility.connected_mesh", comment: "Accessibility label for mesh-connected peer indicator"))
                     case .meshReachable:
                         Image(systemName: "point.3.filled.connected.trianglepath.dotted")
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.bitchatSystem(size: 14, weight: .medium))
                             .foregroundColor(palette.primary)
                             .accessibilityLabel(String(localized: "content.accessibility.reachable_mesh", comment: "Accessibility label for mesh-reachable peer indicator"))
                     case .nostrAvailable:
                         Image(systemName: "globe")
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.bitchatSystem(size: 14, weight: .medium))
                             .foregroundColor(.purple)
                             .accessibilityLabel(String(localized: "content.accessibility.available_nostr", comment: "Accessibility label for Nostr-available peer indicator"))
                     case .nostrQueued:
                         Image(systemName: "clock.arrow.circlepath")
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.bitchatSystem(size: 14, weight: .medium))
                             .foregroundColor(.purple.opacity(0.85))
                             .accessibilityLabel(String(localized: "content.private.transport.group_nostr_queued", defaultValue: "Encrypted · Queued for Nostr relay", comment: "Group transport caption when members have Nostr keys and messages will flush once a Nostr relay connects"))
                     case .offline:
                         Image(systemName: "antenna.radiowaves.left.and.right.slash")
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.bitchatSystem(size: 14, weight: .medium))
                             .foregroundColor(palette.secondary)
                             .accessibilityLabel(String(localized: "mesh_peers.state.offline", comment: "State label for a peer that is not currently reachable"))
                     }
@@ -627,7 +659,7 @@ private struct ContentPrivateHeaderInfoButton: View {
                 if let encryptionStatus = headerState.encryptionStatus,
                    let icon = encryptionStatus.icon {
                     Image(systemName: icon)
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.bitchatSystem(size: 13, weight: .medium))
                         .offset(y: icon.hasPrefix("lock") ? -0.5 : 0)
                         .foregroundColor(
                             encryptionStatus == .noiseVerified || encryptionStatus == .noiseSecured
@@ -643,7 +675,7 @@ private struct ContentPrivateHeaderInfoButton: View {
                         )
                 } else if !headerState.isGroupConversation && headerState.isVerified {
                     Image(systemName: "checkmark.seal.fill")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.bitchatSystem(size: 13, weight: .medium))
                         .foregroundColor(palette.secondary)
                         .accessibilityLabel(
                             String(
@@ -654,7 +686,7 @@ private struct ContentPrivateHeaderInfoButton: View {
                         )
                 } else if headerState.isGroupConversation {
                     Image(systemName: "lock.fill")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.bitchatSystem(size: 13, weight: .medium))
                         .offset(y: -0.5)
                         .foregroundColor(palette.secondary)
                         .accessibilityLabel(

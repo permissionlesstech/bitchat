@@ -1,7 +1,8 @@
+import BitFoundation
 import SwiftUI
 import CoreImage
 import CoreImage.CIFilterBuiltins
-import AVFoundation
+@preconcurrency import AVFoundation
 import os
 #if os(iOS)
 import UIKit
@@ -289,8 +290,7 @@ struct CameraScannerView: UIViewRepresentable {
 
     static func dismantleUIView(_ uiView: PreviewView, coordinator: CameraScannerCoordinator) {
         uiView.onMoveToWindow = nil
-        coordinator.stopRotationUpdates()
-        coordinator.setActive(false)
+        coordinator.teardown()
     }
 
     func makeCoordinator() -> CameraScannerCoordinator { CameraScannerCoordinator() }
@@ -341,7 +341,7 @@ struct CameraScannerView: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ nsView: PreviewView, coordinator: CameraScannerCoordinator) {
-        coordinator.setActive(false)
+        coordinator.teardown()
     }
 
     func makeCoordinator() -> CameraScannerCoordinator { CameraScannerCoordinator() }
@@ -367,19 +367,170 @@ struct CameraScannerView: NSViewRepresentable {
 }
 #endif
 
-final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDelegate, @unchecked Sendable {
+@MainActor
+final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDelegate {
+    #if os(iOS)
+    private struct UncheckedCaptureDevice: @unchecked Sendable {
+        let device: AVCaptureDevice
+    }
+    #endif
+
+    private enum SessionConfigurationResult {
+        case failed
+        case alreadyConfigured
+        #if os(iOS)
+        case configured(AVCaptureDevice)
+        #else
+        case configured
+        #endif
+    }
+
+    /// Owns `AVCaptureSession` and all capture-session lifecycle flags
+    /// exclusively on `sessionQueue`, keeping capture state cleanly separated
+    /// from `@MainActor` UI state.
+    private final class SessionController: @unchecked Sendable {
+        let session = AVCaptureSession()
+        private let sessionQueue = DispatchQueue(label: "chat.bitchat.camera.session", qos: .userInitiated)
+        private var isRunning = false
+        private var permissionGranted = false
+        private var desiredActive = false
+        private var isDismissed = false
+        private var didConfigureSession = false
+
+        func handleAuthorization(granted: Bool, coordinator: CameraScannerCoordinator) {
+            sessionQueue.async { [weak coordinator] in
+                guard !self.isDismissed, let coordinator else { return }
+                self.permissionGranted = granted
+                guard granted else {
+                    Task { @MainActor [weak coordinator] in
+                        coordinator?.reportUnavailable()
+                    }
+                    return
+                }
+                switch self.configureSessionOnQueue(delegate: coordinator) {
+                case .failed:
+                    Task { @MainActor [weak coordinator] in
+                        coordinator?.reportUnavailable()
+                    }
+                    return
+                case .alreadyConfigured:
+                    self.syncRunningStateOnQueue()
+                #if os(iOS)
+                case .configured(let device):
+                    self.syncRunningStateOnQueue()
+                    let boxedDevice = UncheckedCaptureDevice(device: device)
+                    DispatchQueue.main.async { [weak coordinator] in
+                        MainActor.assumeIsolated {
+                            coordinator?.setupRotationCoordinator(for: boxedDevice.device)
+                        }
+                    }
+                #else
+                case .configured:
+                    self.syncRunningStateOnQueue()
+                #endif
+                }
+            }
+        }
+
+        func recordAuthorizationDenied() {
+            sessionQueue.async {
+                self.permissionGranted = false
+            }
+        }
+
+        func setActive(_ active: Bool) {
+            sessionQueue.async {
+                guard !self.isDismissed else { return }
+                self.desiredActive = active
+                self.syncRunningStateOnQueue()
+            }
+        }
+
+        func teardown() {
+            sessionQueue.async {
+                self.isDismissed = true
+                self.desiredActive = false
+                self.syncRunningStateOnQueue()
+                if self.session.isRunning {
+                    self.session.stopRunning()
+                }
+            }
+        }
+
+        private func configureSessionOnQueue(
+            delegate: AVCaptureMetadataOutputObjectsDelegate
+        ) -> SessionConfigurationResult {
+            dispatchPrecondition(condition: .onQueue(sessionQueue))
+            guard !didConfigureSession else { return .alreadyConfigured }
+            session.beginConfiguration()
+            session.sessionPreset = .high
+            guard let device = AVCaptureDevice.default(for: .video),
+                  let input = try? AVCaptureDeviceInput(device: device),
+                  session.canAddInput(input) else {
+                session.commitConfiguration()
+                return .failed
+            }
+            session.addInput(input)
+            let output = AVCaptureMetadataOutput()
+            guard session.canAddOutput(output) else {
+                session.commitConfiguration()
+                return .failed
+            }
+            session.addOutput(output)
+            output.setMetadataObjectsDelegate(delegate, queue: DispatchQueue.main)
+            if output.availableMetadataObjectTypes.contains(.qr) {
+                output.metadataObjectTypes = [.qr]
+            }
+            session.commitConfiguration()
+            didConfigureSession = true
+            #if os(iOS)
+            return .configured(device)
+            #else
+            return .configured
+            #endif
+        }
+
+        private func syncRunningStateOnQueue() {
+            dispatchPrecondition(condition: .onQueue(sessionQueue))
+            let shouldRun = !isDismissed && desiredActive && permissionGranted && didConfigureSession
+            if shouldRun && !isRunning {
+                isRunning = true
+                if !session.isRunning {
+                    session.startRunning()
+                }
+            } else if !shouldRun && isRunning {
+                isRunning = false
+                if session.isRunning {
+                    session.stopRunning()
+                }
+            }
+        }
+    }
+
     private var onCode: ((String) -> Void)?
     private var onUnavailable: (() -> Void)?
-    private let session = AVCaptureSession()
-    private var isRunning = false
-    private var permissionGranted = false
-    private var desiredActive = false
-    private var didConfigureSession = false
-    private weak var previewLayer: AVCaptureVideoPreviewLayer?
+    private let sessionController = SessionController()
     #if os(iOS)
-    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
-    private var rotationObservation: NSKeyValueObservation?
+    private weak var previewLayer: AVCaptureVideoPreviewLayer?
+    private nonisolated(unsafe) var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    private nonisolated(unsafe) var rotationObservation: NSKeyValueObservation?
     #endif
+
+    deinit {
+        #if os(iOS)
+        let observation = rotationObservation
+        let coordinator = rotationCoordinator
+        rotationObservation = nil
+        rotationCoordinator = nil
+        if observation != nil || coordinator != nil {
+            MainThreadDeinit.perform(with: (observation, coordinator)) { pair in
+                pair.0?.invalidate()
+                _ = pair.1
+            }
+        }
+        #endif
+        sessionController.teardown()
+    }
 
     func setup(
         previewLayer: AVCaptureVideoPreviewLayer,
@@ -388,69 +539,27 @@ final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDe
     ) {
         self.onCode = onCode
         self.onUnavailable = onUnavailable
+        #if os(iOS)
         self.previewLayer = previewLayer
-        previewLayer.session = session
+        #endif
+        previewLayer.session = sessionController.session
 
         // Check authorization before creating AVCaptureDeviceInput so tests and
         // cold launches do not trigger a TCC prompt just by constructing input.
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
-            permissionGranted = true
-            if !configureSessionIfNeeded() {
-                reportUnavailable()
-            }
+            sessionController.handleAuthorization(granted: true, coordinator: self)
         case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .video) { granted in
-                DispatchQueue.main.async {
-                    self.permissionGranted = granted
-                    if granted {
-                        if !self.configureSessionIfNeeded() {
-                            self.reportUnavailable()
-                            return
-                        }
-                        if self.desiredActive && !self.isRunning {
-                            self.setActive(true)
-                        }
-                    } else {
-                        self.reportUnavailable()
-                    }
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.sessionController.handleAuthorization(granted: granted, coordinator: self)
                 }
             }
         default:
-            permissionGranted = false
+            sessionController.recordAuthorizationDenied()
             reportUnavailable()
         }
-    }
-
-    @discardableResult
-    private func configureSessionIfNeeded() -> Bool {
-        guard !didConfigureSession else { return true }
-        session.beginConfiguration()
-        session.sessionPreset = .high
-        guard let device = AVCaptureDevice.default(for: .video),
-              let input = try? AVCaptureDeviceInput(device: device),
-              session.canAddInput(input) else {
-            session.commitConfiguration()
-            return false
-        }
-        session.addInput(input)
-        let output = AVCaptureMetadataOutput()
-        guard session.canAddOutput(output) else {
-            session.commitConfiguration()
-            return false
-        }
-        session.addOutput(output)
-        output.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
-        if output.availableMetadataObjectTypes.contains(.qr) {
-            output.metadataObjectTypes = [.qr]
-        }
-        session.commitConfiguration()
-        previewLayer?.session = session
-        #if os(iOS)
-        setupRotationCoordinator(for: device)
-        #endif
-        didConfigureSession = true
-        return true
     }
 
     #if os(iOS)
@@ -466,7 +575,9 @@ final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDe
         ) { [weak self] _, change in
             guard let angle = change.newValue else { return }
             DispatchQueue.main.async { [weak self] in
-                self?.applyPreviewRotation(angle)
+                MainActor.assumeIsolated {
+                    self?.applyPreviewRotation(angle)
+                }
             }
         }
     }
@@ -490,37 +601,51 @@ final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDe
     #endif
 
     private func reportUnavailable() {
-        DispatchQueue.main.async {
-            self.onUnavailable?()
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                self?.onUnavailable?()
+            }
         }
     }
 
     func setActive(_ active: Bool) {
-        desiredActive = active
-        guard permissionGranted, didConfigureSession else { return }
-        if active && !isRunning {
-            isRunning = true
-            DispatchQueue.global(qos: .userInitiated).async {
-                if !self.session.isRunning { self.session.startRunning() }
-            }
-        } else if !active && isRunning {
-            isRunning = false
-            DispatchQueue.global(qos: .userInitiated).async {
-                if self.session.isRunning { self.session.stopRunning() }
-            }
-        }
+        sessionController.setActive(active)
     }
 
-    func metadataOutput(
+    func teardown() {
+        onCode = nil
+        onUnavailable = nil
+        #if os(iOS)
+        stopRotationUpdates()
+        previewLayer = nil
+        #endif
+        sessionController.teardown()
+    }
+
+    nonisolated func metadataOutput(
         _ output: AVCaptureMetadataOutput,
         didOutput metadataObjects: [AVMetadataObject],
         from connection: AVCaptureConnection
     ) {
-        for obj in metadataObjects {
+        let codes = metadataObjects.compactMap { obj -> String? in
             guard let m = obj as? AVMetadataMachineReadableCodeObject,
-                  m.type == .qr,
-                  let str = m.stringValue else { continue }
-            onCode?(str)
+                  m.type == .qr else { return nil }
+            return m.stringValue
+        }
+        guard !codes.isEmpty else { return }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                for code in codes {
+                    self.onCode?(code)
+                }
+            }
+        } else {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                for code in codes {
+                    self.onCode?(code)
+                }
+            }
         }
     }
 }
@@ -528,10 +653,13 @@ final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDe
 // Combined sheet: shows my QR by default with a button to scan instead
 struct VerificationSheetView: View {
     @Environment(VerificationModel.self) private var verificationModel
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.contentFlexLayout) private var flexLayout
     @Binding var isPresented: Bool
     @State private var showingScanner = false
     @ThemedPalette private var palette
+
+    private var uwbService: UWBRangingService { viewServices.triBandRadioCoordinator.uwbService }
 
     private var accentColor: Color { palette.accent }
     private var boxColor: Color { palette.secondary.opacity(0.1) }
@@ -550,6 +678,7 @@ struct VerificationSheetView: View {
                                 .padding(16)
                                 .frame(maxWidth: .infinity)
                         }
+                        .scrollDismissesKeyboard(.interactively)
                     }
                     .frame(height: flex.topHeight)
 
@@ -576,6 +705,7 @@ struct VerificationSheetView: View {
                         .frame(maxWidth: 460)
                         .frame(maxWidth: .infinity)
                     }
+                    .scrollDismissesKeyboard(.interactively)
                 }
             }
         }
@@ -583,7 +713,10 @@ struct VerificationSheetView: View {
         .frame(minWidth: 400, minHeight: 500)
         #endif
         .themedSheetBackground()
-        .onDisappear { showingScanner = false }
+        .onDisappear {
+            showingScanner = false
+            uwbService.cancelProximityVerification()
+        }
     }
 
     private var sheetHeader: some View {
@@ -652,6 +785,19 @@ struct VerificationSheetView: View {
                 .tint(.gray)
             }
 
+            // Band 1: Speed-of-light UWB "Point to Verify" when a peer is
+            // selected, unverified, and UWB hardware is active — or when an
+            // inbound UWB proximity session is already active while the sheet
+            // was opened from #mesh or Chats (`selectedPeerID == nil`).
+            if let uwbPeerID = Self.resolvedUWBVerificationPeerID(
+                selectedPeerID: verificationModel.selectedPeerID,
+                verificationState: uwbService.verificationState,
+                isHardwareActive: uwbService.shouldAdvertiseCapability,
+                isPeerVerified: { verificationModel.isVerified(peerID: $0) }
+            ) {
+                uwbProximityVerificationCard(for: uwbPeerID)
+            }
+
             // Optional: Remove verification for selected peer (if verified)
             if let peerID = verificationModel.selectedPeerID,
                verificationModel.isVerified(peerID: peerID) {
@@ -672,5 +818,217 @@ struct VerificationSheetView: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 10)
+    }
+
+    @ViewBuilder
+    private func uwbProximityVerificationCard(for peerID: PeerID) -> some View {
+        let targetPeer = peerID.toShort()
+        let activeState: UWBProximityVerificationState = {
+            switch uwbService.verificationState {
+            case .awaitingToken(let activePeer),
+                 .ranging(let activePeer, _, _, _),
+                 .readyToConfirm(let activePeer, _, _, _):
+                return activePeer == targetPeer ? uwbService.verificationState : .idle
+            case .idle, .failed:
+                return uwbService.verificationState
+            }
+        }()
+
+        VStack(spacing: 8) {
+            switch activeState {
+            case .idle, .failed:
+                Button {
+                    _ = uwbService.startProximityVerification(with: peerID)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "dot.radiowaves.right")
+                        Text(String(
+                            localized: "verification.uwb.action.point_to_verify",
+                            defaultValue: "Point to Verify (UWB)",
+                            comment: "Button to start Ultra Wideband physical proximity verification"
+                        ))
+                    }
+                    .bitchatFont(size: 13, weight: .semibold)
+                }
+                .buttonStyle(.bordered)
+                .tint(.cyan)
+
+                if case .failed(let reason) = activeState {
+                    Text(verbatim: reason)
+                        .bitchatFont(size: 11)
+                        .foregroundColor(.orange)
+                        .multilineTextAlignment(.center)
+                }
+
+            case .awaitingToken:
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text(String(
+                        localized: "verification.uwb.status.exchanging_token",
+                        defaultValue: "Exchanging encrypted UWB token…",
+                        comment: "Status shown while exchanging Noise-encrypted UWB discovery tokens"
+                    ))
+                        .bitchatFont(size: 12)
+                        .foregroundColor(palette.secondary)
+                }
+                Button {
+                    uwbService.cancelProximityVerification()
+                } label: {
+                    Text(String(
+                        localized: "verification.uwb.action.cancel",
+                        defaultValue: "Cancel UWB",
+                        comment: "Button to cancel an in-progress UWB proximity verification"
+                    ))
+                        .bitchatFont(size: 11)
+                }
+                .buttonStyle(.plain)
+                .foregroundColor(palette.secondary)
+
+            case let .ranging(_, distanceMeters, closeCount, required):
+                VStack(spacing: 4) {
+                    let distLabel: String = distanceMeters.map { d in
+                        d < 1.0 ? "\(max(1, Int((d * 100.0).rounded()))) cm" : String(format: "%.2f m", locale: .current, d)
+                    } ?? String(
+                        localized: "verification.uwb.status.locating",
+                        defaultValue: "Locating…",
+                        comment: "Placeholder distance label while UWB ranging is acquiring a fix"
+                    )
+                    Text(verbatim: String(
+                        format: String(
+                            localized: "verification.uwb.status.hold_within",
+                            defaultValue: "Hold phones within 35 cm · %@",
+                            comment: "Instruction during UWB proximity verification with live distance placeholder"
+                        ),
+                        locale: .current,
+                        distLabel
+                    ))
+                        .bitchatFont(size: 12, weight: .semibold)
+                        .foregroundColor(.cyan)
+                    Text(verbatim: String(
+                        format: String(
+                            localized: "verification.uwb.status.tof_lock",
+                            defaultValue: "Time-of-flight lock: %1$lld/%2$lld",
+                            comment: "Progress indicator for consecutive close UWB readings: 1=current count, 2=required count"
+                        ),
+                        locale: .current,
+                        closeCount,
+                        required
+                    ))
+                        .bitchatFont(size: 11)
+                        .foregroundColor(palette.secondary)
+                }
+                Button {
+                    uwbService.cancelProximityVerification()
+                } label: {
+                    Text(String(
+                        localized: "verification.uwb.action.cancel",
+                        defaultValue: "Cancel UWB",
+                        comment: "Button to cancel an in-progress UWB proximity verification"
+                    ))
+                        .bitchatFont(size: 11)
+                }
+                .buttonStyle(.plain)
+                .foregroundColor(palette.secondary)
+
+            case let .readyToConfirm(_, fingerprint, distanceMeters, sasCode):
+                let cm = max(1, Int((distanceMeters * 100.0).rounded()))
+                VStack(spacing: 6) {
+                    Text(verbatim: String(
+                        format: String(
+                            localized: "verification.uwb.status.proximity_proven",
+                            defaultValue: "Physical Proximity Proven (%lld cm)",
+                            comment: "Header shown after UWB verifies physical proximity at the given distance in centimeters"
+                        ),
+                        locale: .current,
+                        cm
+                    ))
+                        .bitchatFont(size: 12, weight: .bold)
+                        .foregroundColor(.green)
+                    Text(String(
+                        localized: "verification.uwb.status.confirm_both_screens",
+                        defaultValue: "Confirm both screens show:",
+                        comment: "Prompt asking users to compare the 6-digit SAS code on both phones"
+                    ))
+                        .bitchatFont(size: 11)
+                        .foregroundColor(palette.secondary)
+                    Text(verbatim: sasCode)
+                        .font(.bitchatSystem(size: 26, weight: .bold, design: .monospaced))
+                        .foregroundColor(palette.primary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 4)
+                        .background(Color.green.opacity(0.14))
+                        .cornerRadius(8)
+                    Text(verbatim: String(
+                        format: String(
+                            localized: "verification.uwb.status.key_prefix",
+                            defaultValue: "Key: %@…",
+                            comment: "Label showing the peer's truncated cryptographic fingerprint prefix"
+                        ),
+                        locale: .current,
+                        String(fingerprint.prefix(16))
+                    ))
+                        .bitchatFont(size: 10)
+                        .foregroundColor(palette.secondary)
+                    HStack(spacing: 10) {
+                        Button {
+                            uwbService.cancelProximityVerification()
+                        } label: {
+                            Text(String(
+                                localized: "verification.uwb.action.mismatch",
+                                defaultValue: "Mismatch",
+                                comment: "Button to reject UWB proximity verification when SAS codes do not match"
+                            ))
+                                .bitchatFont(size: 12)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.red)
+                        Button {
+                            if viewServices.triBandRadioCoordinator.confirmUWBProximityVerification(confirmedSASCode: sasCode) {
+                                isPresented = false
+                            }
+                        } label: {
+                            Text(String(
+                                localized: "verification.uwb.action.codes_match",
+                                defaultValue: "Codes Match · Verify",
+                                comment: "Button to confirm matching SAS codes and mark the peer verified"
+                            ))
+                                .bitchatFont(size: 13, weight: .semibold)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.green)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity)
+        .background(boxColor)
+        .cornerRadius(8)
+        .onAppear {
+            uwbService.setProximityVerifySheetPeer(peerID)
+        }
+        .onDisappear {
+            uwbService.clearProximityVerifySheetPeer(peerID)
+        }
+    }
+
+    static func resolvedUWBVerificationPeerID(
+        selectedPeerID: PeerID?,
+        verificationState: UWBProximityVerificationState,
+        isHardwareActive: Bool,
+        isPeerVerified: (PeerID) -> Bool
+    ) -> PeerID? {
+        guard isHardwareActive else { return nil }
+        if let selectedPeerID {
+            return isPeerVerified(selectedPeerID) ? nil : selectedPeerID
+        }
+        switch verificationState {
+        case .awaitingToken(let activePeer),
+             .ranging(let activePeer, _, _, _),
+             .readyToConfirm(let activePeer, _, _, _):
+            return isPeerVerified(activePeer) ? nil : activePeer
+        case .idle, .failed:
+            return nil
+        }
     }
 }

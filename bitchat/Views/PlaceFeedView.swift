@@ -13,10 +13,58 @@
 
 import SwiftUI
 
+/// Generation-guarded lifecycle state for `PlaceFeedView` image uploads so a
+/// cancelled preparation/upload task can never clear a newer upload's task or
+/// busy indicator.
+struct PlaceFeedMediaUploadState {
+    private var generation: UInt64 = 0
+    var isUploading = false
+    var error: String?
+    private(set) var task: Task<Void, Never>?
+
+    mutating func begin() -> UInt64 {
+        task?.cancel()
+        generation &+= 1
+        isUploading = true
+        error = nil
+        task = nil
+        return generation
+    }
+
+    mutating func attach(_ task: Task<Void, Never>, for activeGeneration: UInt64) {
+        guard generation == activeGeneration, isUploading else {
+            task.cancel()
+            return
+        }
+        self.task = task
+    }
+
+    mutating func cancelActive(clearError: Bool = false) {
+        generation &+= 1
+        task?.cancel()
+        task = nil
+        isUploading = false
+        if clearError {
+            error = nil
+        }
+    }
+
+    @discardableResult
+    mutating func finish(generation completedGeneration: UInt64, error: String? = nil) -> Bool {
+        guard generation == completedGeneration else { return false }
+        if let error {
+            self.error = error
+        }
+        isUploading = false
+        task = nil
+        return true
+    }
+}
+
 struct PlaceFeedView: View {
     let channel: GeohashChannel
     let senderNickname: String
-    @ObservedObject var board: BoardManager
+    let board: BoardManager
     let isTeleported: Bool
     let searchQuery: String
     let topContentInset: CGFloat
@@ -26,24 +74,24 @@ struct PlaceFeedView: View {
 
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @ThemedPalette private var palette
 
     @State private var liveManager: LocationNotesManager?
-    @State private var locationNotesEnabled = LocationNotesSettings.enabled
     @State private var sort: PlaceFeedSort = .latest
     @State private var filter: PlaceFeedFilter = .all
-    /// Lifetime until the post fades; defaults to the user's last choice (or permanent `∞`).
+    /// Lifetime until the post fades; starts at permanent `∞` (see `PostExpiry.lastUsed`).
     @State private var expiry: PostExpiry = PostExpiry.lastUsed(allowsPermanent: true)
+    /// Owned here, not in the bar: the bar leaves the view when notes turn
+    /// off or the feed disappears, and its own state would lose the text.
+    @State private var draft = ComposerTextDraft()
     @State private var identityMode: PostingIdentityMode = .placePersona
     @State private var showPublicProfileSheet = false
     @State private var selectedThreadRoot: LocationNotesManager.Note?
     @State private var bottomComposerHeight: CGFloat = 0
     @State private var showPhotoPicker = false
     @State private var pendingAttachments: [NostrProtocol.MediaAttachment] = []
-    @State private var isUploadingMedia = false
-    @State private var mediaUploadError: String?
-    @State private var mediaUploadTask: Task<Void, Never>?
+    @State private var mediaUpload = PlaceFeedMediaUploadState()
 
     init(
         channel: GeohashChannel,
@@ -79,9 +127,7 @@ struct PlaceFeedView: View {
 
     var body: some View {
         Group {
-            if !locationNotesEnabled {
-                disabledView
-            } else if let manager = activeManager {
+            if let manager = activeManager {
                 PlaceFeedContent(
                     channel: channel,
                     senderNickname: senderNickname,
@@ -101,8 +147,9 @@ struct PlaceFeedView: View {
                     bottomComposerHeight: $bottomComposerHeight,
                     showPhotoPicker: $showPhotoPicker,
                     pendingAttachments: $pendingAttachments,
-                    isUploadingMedia: $isUploadingMedia,
-                    mediaUploadError: $mediaUploadError,
+                    isUploadingMedia: $mediaUpload.isUploading,
+                    mediaUploadError: $mediaUpload.error,
+                    draft: draft,
                     maxDraftLines: maxDraftLines
                 )
             } else {
@@ -128,14 +175,8 @@ struct PlaceFeedView: View {
             // previous identity mode so switching personas never links them.
             resetPendingMediaUploads()
         }
-        .onReceive(NotificationCenter.default.publisher(for: LocationNotesSettings.didChangeNotification)) { _ in
-            locationNotesEnabled = LocationNotesSettings.enabled
-            reconcileManager()
-        }
         .onDisappear {
-            mediaUploadTask?.cancel()
-            mediaUploadTask = nil
-            isUploadingMedia = false
+            mediaUpload.cancelActive()
             releaseLiveManager()
         }
         .sheet(item: $selectedThreadRoot) { rootNote in
@@ -176,104 +217,106 @@ struct PlaceFeedView: View {
 
     #if os(iOS)
     private func uploadSelectedImage(_ image: UIImage) {
-        guard !isUploadingMedia else { return }
-        isUploadingMedia = true
-        mediaUploadError = nil
-        Task {
-            let jpeg = await Task.detached(priority: .userInitiated) {
+        guard !mediaUpload.isUploading else { return }
+        startMediaUpload(prepareData: {
+            await Task.detached(priority: .userInitiated) {
                 image.jpegData(compressionQuality: 0.9)
             }.value
-            if let jpeg {
-                uploadPreparedImageData(jpeg)
-            } else {
-                isUploadingMedia = false
-            }
-        }
+        })
     }
     #else
+    nonisolated private static let maxLocalImageFileBytes: Int64 = 16 * 1024 * 1024
+
     private func uploadSelectedImageURL(_ url: URL) {
-        guard !isUploadingMedia else { return }
-        isUploadingMedia = true
-        mediaUploadError = nil
-        Task {
-            let data = await Task.detached(priority: .userInitiated) {
-                try? Data(contentsOf: url)
+        guard !mediaUpload.isUploading else { return }
+        startMediaUpload(prepareData: {
+            await Task.detached(priority: .userInitiated) {
+                guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                      let fileSize = attrs[.size] as? NSNumber,
+                      fileSize.int64Value > 0,
+                      fileSize.int64Value <= Self.maxLocalImageFileBytes else {
+                    return nil
+                }
+                return try? Data(contentsOf: url)
             }.value
-            if let data {
-                uploadPreparedImageData(data)
-            } else {
-                isUploadingMedia = false
-            }
-        }
+        })
     }
     #endif
 
     private func resetPendingMediaUploads() {
-        mediaUploadTask?.cancel()
-        mediaUploadTask = nil
-        isUploadingMedia = false
-        mediaUploadError = nil
+        mediaUpload.cancelActive(clearError: true)
         pendingAttachments.removeAll()
     }
 
-    private func uploadPreparedImageData(_ rawData: Data) {
+    private func startMediaUpload(prepareData: @escaping @Sendable () async -> Data?) {
         let targetIdentityMode = identityMode
-        let usePublicHandle = targetIdentityMode == .publicHandle && NostrProfileStore.shared.isPublicHandleEnabled
+        let usePublicHandle = targetIdentityMode == .publicHandle && viewServices.nostrProfileStore.isPublicHandleEnabled
         let targetGeohash = geohash
+        let uploadGeneration = mediaUpload.begin()
+        let identityBridge = viewServices.nostrIdentityBridge
+        let blossomService = viewServices.blossomMediaService
 
-        mediaUploadTask?.cancel()
-        mediaUploadTask = Task {
+        let task = Task {
+            let prepared = await prepareData()
+            guard !Task.isCancelled else {
+                await MainActor.run {
+                    _ = mediaUpload.finish(generation: uploadGeneration)
+                }
+                return
+            }
+            guard let rawData = prepared else {
+                await MainActor.run {
+                    _ = mediaUpload.finish(generation: uploadGeneration)
+                }
+                return
+            }
             do {
                 let identity: NostrIdentity
-                if usePublicHandle, let persistent = try NostrIdentityBridge.shared.getCurrentNostrIdentity() {
+                if usePublicHandle, let persistent = try identityBridge.getCurrentNostrIdentity() {
                     identity = persistent
                 } else {
-                    identity = try NostrIdentityBridge.shared.deriveIdentity(forGeohash: targetGeohash)
+                    identity = try identityBridge.deriveIdentity(forGeohash: targetGeohash)
                 }
-                let attachment = try await BlossomMediaService.shared.uploadImage(
+                let attachment = try await blossomService.uploadImage(
                     rawData: rawData,
                     senderIdentity: identity
                 )
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled else {
+                    await MainActor.run {
+                        _ = mediaUpload.finish(generation: uploadGeneration)
+                    }
+                    return
+                }
                 await MainActor.run {
                     guard self.geohash == targetGeohash,
                           self.identityMode == targetIdentityMode else {
-                        self.isUploadingMedia = false
-                        self.mediaUploadTask = nil
+                        _ = mediaUpload.finish(generation: uploadGeneration)
                         return
                     }
-                    if pendingAttachments.count < NostrProtocol.maxAttachmentsPerNote {
+                    if mediaUpload.finish(generation: uploadGeneration),
+                       pendingAttachments.count < NostrProtocol.maxAttachmentsPerNote {
                         pendingAttachments.append(attachment)
                     }
-                    isUploadingMedia = false
-                    mediaUploadTask = nil
                 }
             } catch is CancellationError {
                 await MainActor.run {
-                    isUploadingMedia = false
-                    mediaUploadTask = nil
+                    _ = mediaUpload.finish(generation: uploadGeneration)
                 }
             } catch {
                 await MainActor.run {
                     guard self.geohash == targetGeohash else {
-                        isUploadingMedia = false
-                        mediaUploadTask = nil
+                        _ = mediaUpload.finish(generation: uploadGeneration)
                         return
                     }
-                    mediaUploadError = error.localizedDescription
-                    isUploadingMedia = false
-                    mediaUploadTask = nil
+                    _ = mediaUpload.finish(generation: uploadGeneration, error: error.localizedDescription)
                 }
             }
         }
+        mediaUpload.attach(task, for: uploadGeneration)
     }
 
     private func reconcileManager() {
         guard injectedNotesManager == nil else { return }
-        guard locationNotesEnabled else {
-            releaseLiveManager()
-            return
-        }
         if let existing = liveManager {
             if existing.geohash == geohash {
                 if existing.state == .idle {
@@ -281,57 +324,98 @@ struct PlaceFeedView: View {
                 }
                 return
             }
-            LocationNotesPool.shared.release(existing)
+            viewServices.locationNotesPool.release(existing)
             liveManager = nil
         }
-        liveManager = LocationNotesPool.shared.acquire(geohash)
+        liveManager = viewServices.locationNotesPool.acquire(geohash)
     }
 
     private func releaseLiveManager() {
         guard injectedNotesManager == nil, let existing = liveManager else { return }
-        LocationNotesPool.shared.release(existing)
+        viewServices.locationNotesPool.release(existing)
         liveManager = nil
-    }
-
-    private var disabledView: some View {
-        ScrollView {
-            ThemedCard {
-                Toggle(
-                    isOn: Binding(
-                        get: { locationNotesEnabled },
-                        set: { enabled in
-                            locationNotesEnabled = enabled
-                            LocationNotesSettings.enabled = enabled
-                        }
-                    )
-                ) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(String(localized: "app_info.location.notes.title"))
-                            .bitchatFont(size: 15, weight: .semibold)
-                            .foregroundColor(palette.primary)
-                        Text(String(localized: "app_info.location.notes.description"))
-                            .bitchatFont(size: 13)
-                            .foregroundColor(palette.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .toggleStyle(.switch)
-            }
-            .padding(16)
-            .padding(.top, usesOverlayChrome ? topContentInset : 0)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(ThemedRootBackground())
     }
 }
 
 // MARK: - Observed Feed Body
 
+/// Leaf row wrapper isolating per-author `NostrProfileStore` and `NostrFollowsStore`
+/// observation from `PlaceFeedContent`, so incoming kind-0 profiles or follow
+/// toggles never invalidate the parent list or re-run `UnifiedNotices.merge` /
+/// `PlaceFeedOrganizer.organize` across all 500 posts.
+private struct PlaceFeedPostRow: View {
+    let item: NoticeItem
+    let geohash: String
+    let isOwn: Bool
+    let replyCount: Int
+    let reactions: [AggregatedReaction]
+    let onSelectAuthorProfile: (FeedAuthorProfileTarget) -> Void
+    let onOpenThread: () -> Void
+    let onToggleReaction: (String) -> Void
+    let onDelete: () -> Void
+
+    @Environment(\.appViewServices) private var viewServices
+
+    private var profileStore: NostrProfileStore { viewServices.nostrProfileStore }
+    private var followsStore: NostrFollowsStore { viewServices.nostrFollowsStore }
+    private var webOfTrust: LocalWebOfTrustService { viewServices.localWebOfTrustService }
+
+    var body: some View {
+        let authorHex = item.nostrNote?.pubkey
+        let postSourceGeohash = item.nostrNote?.geohash.trimmedOrNilIfEmpty ?? geohash
+        let resolvedAuthor = item.nostrNote.map {
+            profileStore.displayName(for: $0.pubkey, fallbackNickname: $0.nickname)
+        } ?? item.author
+        let resolvedNip05 = authorHex.flatMap { profileStore.profile(for: $0)?.nip05 }
+        let resolvedTrust = authorHex.map { webOfTrust.trust(forNostrPubkey: $0) } ?? .none
+        PlaceFeedPostCard(
+            item: item,
+            isOwn: isOwn,
+            replyCount: replyCount,
+            reactions: reactions,
+            authorDisplayName: resolvedAuthor,
+            authorNip05: resolvedNip05,
+            authorTrust: resolvedTrust,
+            isFollowingAuthor: authorHex.map { followsStore.isFollowing($0) } ?? false,
+            onTapAuthor: authorHex.map { hex in
+                {
+                    onSelectAuthorProfile(FeedAuthorProfileTarget(
+                        pubkeyHex: hex,
+                        fallbackNickname: item.nostrNote?.nickname,
+                        sourceGeohash: postSourceGeohash,
+                        isOwn: isOwn
+                    ))
+                }
+            },
+            onToggleFollow: (!isOwn && authorHex != nil) ? {
+                guard let hex = authorHex else { return }
+                let alias = profileStore.displayName(for: hex, fallbackNickname: item.nostrNote?.nickname)
+                followsStore.toggleFollow(
+                    hex,
+                    alias: alias,
+                    sourceGeohash: postSourceGeohash
+                )
+                if followsStore.isFollowing(hex) {
+                    profileStore.ensureProfiles(for: [hex])
+                }
+            } : nil,
+            onBlockAuthor: (!isOwn && authorHex != nil) ? {
+                guard let hex = authorHex else { return }
+                webOfTrust.blockNostrAuthor(hex)
+                followsStore.unfollow(hex)
+            } : nil,
+            onOpenThread: onOpenThread,
+            onToggleReaction: onToggleReaction,
+            onDelete: onDelete
+        )
+    }
+}
+
 private struct PlaceFeedContent: View {
     let channel: GeohashChannel
     let senderNickname: String
-    @ObservedObject var board: BoardManager
-    @ObservedObject var manager: LocationNotesManager
+    let board: BoardManager
+    let manager: LocationNotesManager
     let isTeleported: Bool
     let userTorEnabled: Bool
     let searchQuery: String
@@ -348,13 +432,15 @@ private struct PlaceFeedContent: View {
     @Binding var pendingAttachments: [NostrProtocol.MediaAttachment]
     @Binding var isUploadingMedia: Bool
     @Binding var mediaUploadError: String?
+    let draft: ComposerTextDraft
     let maxDraftLines: Int
 
-    private let profileStore = NostrProfileStore.shared
-    private let followsStore = NostrFollowsStore.shared
+    @Environment(\.appViewServices) private var viewServices
     @ThemedPalette private var palette
-    @State private var blockedPubkeys: Set<String> = LocalWebOfTrustService.shared.blockedNostrPubkeys()
     @State private var selectedAuthorProfile: FeedAuthorProfileTarget?
+
+    private var profileStore: NostrProfileStore { viewServices.nostrProfileStore }
+    private var webOfTrust: LocalWebOfTrustService { viewServices.localWebOfTrustService }
 
     private var geohash: String { channel.geohash.lowercased() }
 
@@ -371,12 +457,12 @@ private struct PlaceFeedContent: View {
             sort: sort,
             filter: filter,
             query: searchQuery,
-            blockedPubkeys: blockedPubkeys,
+            blockedPubkeys: webOfTrust.blockedNostrPubkeys(),
             replyCount: { manager.replyCount(forRootID: $0) },
             reactionCount: { manager.totalReactionCount(forNoteID: $0) },
             isVouched: { item in
                 guard let note = item.nostrNote else { return false }
-                return LocalWebOfTrustService.shared.isTrustedAuthor(note.pubkey)
+                return webOfTrust.isTrustedAuthor(note.pubkey)
             }
         )
     }
@@ -445,50 +531,13 @@ private struct PlaceFeedContent: View {
                 } else {
                     ForEach(items) { item in
                         let own = isOwn(item)
-                        let authorHex = item.nostrNote?.pubkey
-                        let postSourceGeohash = item.nostrNote?.geohash.trimmedOrNilIfEmpty ?? geohash
-                        let resolvedAuthor = item.nostrNote.map {
-                            profileStore.displayName(for: $0.pubkey, fallbackNickname: $0.nickname)
-                        } ?? item.author
-                        let resolvedNip05 = authorHex.flatMap { profileStore.profile(for: $0)?.nip05 }
-                        let resolvedTrust = authorHex.map { LocalWebOfTrustService.shared.trust(forNostrPubkey: $0) } ?? .none
-                        PlaceFeedPostCard(
+                        PlaceFeedPostRow(
                             item: item,
+                            geohash: geohash,
                             isOwn: own,
                             replyCount: item.nostrNote.map { manager.replyCount(forRootID: $0.id) } ?? 0,
                             reactions: item.nostrNote.map { manager.reactions(forNoteID: $0.id) } ?? [],
-                            authorDisplayName: resolvedAuthor,
-                            authorNip05: resolvedNip05,
-                            authorTrust: resolvedTrust,
-                            isFollowingAuthor: authorHex.map { followsStore.isFollowing($0) } ?? false,
-                            onTapAuthor: authorHex.map { hex in
-                                {
-                                    selectedAuthorProfile = FeedAuthorProfileTarget(
-                                        pubkeyHex: hex,
-                                        fallbackNickname: item.nostrNote?.nickname,
-                                        sourceGeohash: postSourceGeohash,
-                                        isOwn: own
-                                    )
-                                }
-                            },
-                            onToggleFollow: (!own && authorHex != nil) ? {
-                                guard let hex = authorHex else { return }
-                                let alias = profileStore.displayName(for: hex, fallbackNickname: item.nostrNote?.nickname)
-                                followsStore.toggleFollow(
-                                    hex,
-                                    alias: alias,
-                                    sourceGeohash: postSourceGeohash
-                                )
-                                if followsStore.isFollowing(hex) {
-                                    profileStore.ensureProfiles(for: [hex])
-                                }
-                            } : nil,
-                            onBlockAuthor: (!own && authorHex != nil) ? {
-                                guard let hex = authorHex else { return }
-                                LocalWebOfTrustService.shared.blockNostrAuthor(hex)
-                                followsStore.unfollow(hex)
-                                blockedPubkeys.insert(hex.lowercased())
-                            } : nil,
+                            onSelectAuthorProfile: { selectedAuthorProfile = $0 },
                             onOpenThread: {
                                 if let note = item.nostrNote {
                                     selectedThreadRoot = note
@@ -513,16 +562,8 @@ private struct PlaceFeedContent: View {
         .refreshable {
             manager.refresh()
         }
-        .onAppear {
-            blockedPubkeys = LocalWebOfTrustService.shared.blockedNostrPubkeys()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)) { _ in
-            blockedPubkeys = LocalWebOfTrustService.shared.blockedNostrPubkeys()
-        }
         .sheet(item: $selectedAuthorProfile) { target in
-            FeedAuthorProfileSheet(target: target) {
-                blockedPubkeys.insert(target.pubkeyHex.lowercased())
-            }
+            FeedAuthorProfileSheet(target: target)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(ThemedRootBackground())
@@ -565,13 +606,13 @@ private struct PlaceFeedContent: View {
                         HStack(spacing: 4) {
                             if option == .localOnly {
                                 Image(systemName: "location.fill")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.bitchatSystem(size: 10, weight: .semibold))
                             } else if option == .verifiedPoW {
                                 Image(systemName: "bolt.shield.fill")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.bitchatSystem(size: 10, weight: .semibold))
                             } else if option == .vouched {
                                 Image(systemName: "checkmark.seal.fill")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.bitchatSystem(size: 10, weight: .semibold))
                             }
                             Text(filterTitle(option))
                                 .bitchatFont(size: 12, weight: isSelected ? .semibold : .medium)
@@ -591,7 +632,7 @@ private struct PlaceFeedContent: View {
                 if userTorEnabled {
                     HStack(spacing: 3) {
                         Image(systemName: "shield.lefthalf.filled")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.bitchatSystem(size: 10, weight: .semibold))
                         Text(String(localized: "place_feed.badge.tor", defaultValue: "Tor", comment: "Indicator that Place Feed traffic is routed over Tor"))
                             .bitchatFont(size: 11, weight: .semibold)
                     }
@@ -646,7 +687,7 @@ private struct PlaceFeedContent: View {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundColor(palette.alertRed)
-                        .font(.system(size: 12))
+                        .font(.bitchatSystem(size: 12))
                     Text(error)
                         .bitchatFont(size: 12)
                         .foregroundColor(palette.primary)
@@ -665,7 +706,7 @@ private struct PlaceFeedContent: View {
     private var emptyStateCard: some View {
         VStack(spacing: 10) {
             Image(systemName: isFiltering ? "line.3.horizontal.decrease.circle" : "text.bubble")
-                .font(.system(size: 24, weight: .medium))
+                .font(.bitchatSystem(size: 24, weight: .medium))
                 .foregroundColor(palette.secondary)
                 .frame(width: 52, height: 52)
                 .background(palette.cardBackground)
@@ -698,6 +739,7 @@ private struct PlaceFeedContent: View {
             isTeleported: isTeleported,
             isSending: manager.isSending,
             maxDraftLines: maxDraftLines,
+            draft: draft,
             expiry: $expiry,
             pendingAttachments: $pendingAttachments,
             isUploadingMedia: isUploadingMedia,
@@ -818,6 +860,7 @@ private struct PlaceFeedComposerBar: View {
     let isTeleported: Bool
     let isSending: Bool
     let maxDraftLines: Int
+    @Bindable var draft: ComposerTextDraft
     @Binding var expiry: PostExpiry
     @Binding var pendingAttachments: [NostrProtocol.MediaAttachment]
     let isUploadingMedia: Bool
@@ -828,10 +871,9 @@ private struct PlaceFeedComposerBar: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @ThemedPalette private var palette
-    @State private var draft = ""
 
     private var sendEnabled: Bool {
-        let trimmed = draft.trimmed
+        let trimmed = draft.text.trimmed
         return !trimmed.isEmpty && trimmed.utf8.count <= BoardWireConstants.contentMaxBytes && !isSending
     }
 
@@ -841,7 +883,7 @@ private struct PlaceFeedComposerBar: View {
                 Button(action: onToggleIdentity) {
                     HStack(spacing: 4) {
                         Image(systemName: isPublicHandleActive ? "person.crop.circle.fill" : "theatermasks.fill")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.bitchatSystem(size: 10, weight: .semibold))
                             .foregroundColor(isPublicHandleActive ? palette.accent : PeerColorContrast.selfColor(isDark: colorScheme == .dark))
                         Text(
                             String(
@@ -854,7 +896,7 @@ private struct PlaceFeedComposerBar: View {
                         .foregroundColor(palette.secondary)
                         .lineLimit(1)
                         Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.bitchatSystem(size: 9, weight: .semibold))
                             .foregroundColor(palette.secondary.opacity(0.75))
                     }
                     .padding(.horizontal, 7)
@@ -895,7 +937,7 @@ private struct PlaceFeedComposerBar: View {
                             .foregroundColor(palette.secondary)
                     } else if !pendingAttachments.isEmpty {
                         Image(systemName: "photo.badge.checkmark")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.bitchatSystem(size: 11, weight: .semibold))
                             .foregroundColor(palette.locationAccent)
                         Text(
                             pendingAttachments.count == 1
@@ -909,7 +951,7 @@ private struct PlaceFeedComposerBar: View {
                             pendingAttachments.removeAll()
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 13))
+                                .font(.bitchatSystem(size: 13))
                                 .foregroundColor(palette.secondary)
                         }
                         .buttonStyle(.plain)
@@ -917,7 +959,7 @@ private struct PlaceFeedComposerBar: View {
                         .accessibilityHint(Text(verbatim: "Removes attached photos from this post"))
                     } else if let mediaUploadError {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 11))
+                            .font(.bitchatSystem(size: 11))
                             .foregroundColor(palette.alertRed)
                         Text(mediaUploadError)
                             .bitchatFont(size: 11)
@@ -928,7 +970,7 @@ private struct PlaceFeedComposerBar: View {
                             self.mediaUploadError = nil
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 13))
+                                .font(.bitchatSystem(size: 13))
                                 .foregroundColor(palette.secondary)
                         }
                         .buttonStyle(.plain)
@@ -942,7 +984,7 @@ private struct PlaceFeedComposerBar: View {
             HStack(alignment: .bottom, spacing: 8) {
                 Button(action: onAttachPhoto) {
                     Image(systemName: "photo")
-                        .font(.system(size: 17, weight: .medium))
+                        .font(.bitchatSystem(size: 17, weight: .medium))
                         .foregroundColor(pendingAttachments.isEmpty ? palette.secondary : palette.locationAccent)
                         .frame(width: 32, height: 32)
                 }
@@ -952,13 +994,13 @@ private struct PlaceFeedComposerBar: View {
 
                 TextField(
                     String(localized: "place_feed.composer.placeholder", defaultValue: "Post to this place…", comment: "Placeholder text for the Place Feed post composer"),
-                    text: $draft,
+                    text: $draft.text,
                     axis: .vertical
                 )
                 .textFieldStyle(.plain)
                 .bitchatFont(size: 15)
                 .foregroundColor(palette.primary)
-                .autocorrectionDisabled(false)
+                .privacyAutocorrectionDisabled()
                 #if os(iOS)
                 .textInputAutocapitalization(.sentences)
                 #endif
@@ -969,9 +1011,9 @@ private struct PlaceFeedComposerBar: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 Button {
-                    guard let content = draft.trimmedOrNilIfEmpty else { return }
+                    guard let content = draft.text.trimmedOrNilIfEmpty else { return }
                     if onSubmit(content) {
-                        draft = ""
+                        draft.text = ""
                     }
                 } label: {
                     if isSending {
@@ -979,7 +1021,7 @@ private struct PlaceFeedComposerBar: View {
                             .frame(width: 32, height: 32)
                     } else {
                         Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 26, weight: .medium))
+                            .font(.bitchatSystem(size: 26, weight: .medium))
                             .foregroundColor(sendEnabled ? palette.accent : palette.secondary.opacity(0.4))
                             .frame(width: 32, height: 32)
                     }

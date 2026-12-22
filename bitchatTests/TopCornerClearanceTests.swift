@@ -67,4 +67,39 @@ final class TopCornerClearanceTests: XCTestCase {
         XCTAssertEqual(clearance.leading, 0, accuracy: 0.01)
         XCTAssertEqual(clearance.trailing, 55, accuracy: 0.01)
     }
+
+    func test_contentPaddingEvaluatesCircularArcAtVerticalOffset() {
+        // Duo 55pt corner at y = 14pt intrudes ~18.34pt (not 55pt), so a header
+        // with 16pt base inset only needs ~2.34pt extra instead of 39pt.
+        let headerExtra = TopCornerClearance.contentPadding(
+            forCornerRadius: 55,
+            contentTopOffset: 14,
+            baseInset: 16
+        )
+        let radius: CGFloat = 55
+        let dy: CGFloat = 41
+        let expectedExtra: CGFloat = radius - sqrt(radius * radius - dy * dy) - 16
+        XCTAssertEqual(headerExtra, expectedExtra, accuracy: 0.05)
+        XCTAssertLessThan(headerExtra, 4.0)
+
+        // Floating glass AppTopBar already has >= 24pt inset, which clears the
+        // ~22pt arc at y = 11pt with zero extra inner squeeze.
+        let glassBarExtra = TopCornerClearance.contentPadding(
+            forCornerRadius: 55,
+            contentTopOffset: 11,
+            baseInset: 24
+        )
+        XCTAssertEqual(glassBarExtra, 0, accuracy: 0.01)
+
+        // Standard notch iPhone sub-point reach needs zero extra padding.
+        XCTAssertEqual(
+            TopCornerClearance.contentPadding(
+                forCornerRadius: 0.38,
+                contentTopOffset: 11,
+                baseInset: 14
+            ),
+            0,
+            accuracy: 0.01
+        )
+    }
 }

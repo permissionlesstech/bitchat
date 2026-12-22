@@ -11,6 +11,8 @@ import XCTest
 @testable import bitchat
 
 final class PostExpiryTests: XCTestCase {
+    private let legacyGeoKey = "bitchat.postExpiry.lastUsed"
+    private let meshKey = "bitchat.postExpiry.lastUsedMesh"
     private var suiteName: String!
     private var defaults: UserDefaults!
 
@@ -66,29 +68,51 @@ final class PostExpiryTests: XCTestCase {
         XCTAssertEqual(PostExpiry.lastUsed(allowsPermanent: false, in: defaults), .days7)
     }
 
-    func test_lastUsedPersistsIndependentlyAndClears() {
-        PostExpiry.persistLastUsed(.hours6, allowsPermanent: true, in: defaults)
-        XCTAssertEqual(PostExpiry.lastUsed(allowsPermanent: true, in: defaults), .hours6)
-        // Before mesh has its own saved preference, it inherits an expiring general choice.
-        XCTAssertEqual(PostExpiry.lastUsed(allowsPermanent: false, in: defaults), .hours6)
+    func test_geoChoiceIsNotSaved() {
+        // A non-∞ geo post also goes to the mesh board under the device key,
+        // so the geo composers never keep a non-∞ choice for later posts.
+        for option in PostExpiry.allCases {
+            PostExpiry.persistLastUsed(option, allowsPermanent: true, in: defaults)
+            XCTAssertEqual(PostExpiry.lastUsed(allowsPermanent: true, in: defaults), .permanent)
+            XCTAssertEqual(PostExpiry.lastUsed(allowsPermanent: false, in: defaults), .days7)
+        }
+        XCTAssertNil(defaults.object(forKey: legacyGeoKey))
+        XCTAssertNil(defaults.object(forKey: meshKey))
+    }
 
-        // Switching permanent-capable back to permanent falls mesh back to its default (7d).
-        PostExpiry.persistLastUsed(.permanent, allowsPermanent: true, in: defaults)
+    func test_legacyGeoChoiceIsIgnored() {
+        // Earlier builds saved the geo choice here, and mesh fell back to it.
+        defaults.set(PostExpiry.hours6.rawValue, forKey: legacyGeoKey)
         XCTAssertEqual(PostExpiry.lastUsed(allowsPermanent: true, in: defaults), .permanent)
         XCTAssertEqual(PostExpiry.lastUsed(allowsPermanent: false, in: defaults), .days7)
+    }
 
-        // Saving a mesh preference does not overwrite the permanent-capable preference.
+    func test_meshChoiceIsSaved() {
         PostExpiry.persistLastUsed(.hours1, allowsPermanent: false, in: defaults)
         XCTAssertEqual(PostExpiry.lastUsed(allowsPermanent: false, in: defaults), .hours1)
         XCTAssertEqual(PostExpiry.lastUsed(allowsPermanent: true, in: defaults), .permanent)
 
-        // Ignoring permanent when asked to persist for mesh-only scope.
+        // ∞ is not a mesh option, so it never replaces the saved mesh choice.
         PostExpiry.persistLastUsed(.permanent, allowsPermanent: false, in: defaults)
         XCTAssertEqual(PostExpiry.lastUsed(allowsPermanent: false, in: defaults), .hours1)
+    }
 
-        // Clearing resets both back to defaults.
+    func test_meshIgnoresInvalidSavedValues() {
+        defaults.set(PostExpiry.permanent.rawValue, forKey: meshKey)
+        XCTAssertEqual(PostExpiry.lastUsed(allowsPermanent: false, in: defaults), .days7)
+
+        defaults.set("2h", forKey: meshKey)
+        XCTAssertEqual(PostExpiry.lastUsed(allowsPermanent: false, in: defaults), .days7)
+    }
+
+    func test_clearPersistedRemovesMeshAndLegacyKeys() {
+        defaults.set(PostExpiry.hours6.rawValue, forKey: legacyGeoKey)
+        PostExpiry.persistLastUsed(.hours1, allowsPermanent: false, in: defaults)
+
         PostExpiry.clearPersisted(in: defaults)
-        XCTAssertEqual(PostExpiry.lastUsed(allowsPermanent: true, in: defaults), .permanent)
+
+        XCTAssertNil(defaults.object(forKey: legacyGeoKey))
+        XCTAssertNil(defaults.object(forKey: meshKey))
         XCTAssertEqual(PostExpiry.lastUsed(allowsPermanent: false, in: defaults), .days7)
     }
 

@@ -1,13 +1,15 @@
 import BitLogger
 import Combine
 import Foundation
+import Observation
 
 /// Dependencies for location notes, allowing tests to stub relay/identity behavior.
 
 /// Persistent location notes and Place Feed (Nostr kind 1 posts/NIP-10 replies
 /// + kind 7 NIP-25 reactions) scoped to a geohash and its 8 immediate neighbors.
+@Observable
 @MainActor
-final class LocationNotesManager: ObservableObject {
+final class LocationNotesManager {
     enum State: Equatable {
         case idle
         case loading
@@ -92,45 +94,53 @@ final class LocationNotesManager: ObservableObject {
     }
 
     /// Top-level posts, newest first.
-    @Published var notes: [Note] = []
+    var notes: [Note] = []
     /// NIP-10 replies grouped by `rootEventID`, sorted chronologically (oldest -> newest).
-    @Published var repliesByRootID: [String: [Note]] = [:]
+    var repliesByRootID: [String: [Note]] = [:]
     /// Aggregated NIP-25 reactions keyed by target event ID.
-    @Published var reactionsByNoteID: [String: [AggregatedReaction]] = [:]
-    @Published private(set) var geohash: String
-    @Published private(set) var initialLoadComplete: Bool = false
-    @Published var state: State = .loading
-    @Published var errorMessage: String?
+    var reactionsByNoteID: [String: [AggregatedReaction]] = [:]
+    private(set) var geohash: String
+    private(set) var initialLoadComplete: Bool = false
+    var state: State = .loading
+    var errorMessage: String?
     /// True while an outgoing NIP-13 PoW mining task is running.
-    @Published var isSending: Bool = false
+    var isSending: Bool = false
 
     /// Public key of our per-geohash Nostr identity; identifies our own notes and reactions.
-    var ownPubkey: String?
+    @ObservationIgnored var ownPubkey: String? {
+        didSet { ownPubkeyLower = ownPubkey?.lowercased() }
+    }
     /// Public key of our persistent primary Nostr identity (when available), so
     /// notes posted under `.publicHandle` are also recognized as ours for delete/highlight.
-    var ownPublicPubkey: String?
-    private var subscriptionID: String?
-    var noteIDs = Set<String>() // O(1) duplicate detection for kind-1 notes & replies
-    var reactionEventIDs = Set<String>() // O(1) dedup for kind-7 reactions
+    @ObservationIgnored var ownPublicPubkey: String? {
+        didSet { ownPublicPubkeyLower = ownPublicPubkey?.lowercased() }
+    }
+    @ObservationIgnored private var ownPubkeyLower: String?
+    @ObservationIgnored private var ownPublicPubkeyLower: String?
+    @ObservationIgnored private var subscriptionID: String?
+    @ObservationIgnored var noteIDs = Set<String>() // O(1) duplicate detection for kind-1 notes & replies
+    @ObservationIgnored var liveRootNoteIDs = Set<String>() // O(1) live top-level note IDs
+    @ObservationIgnored var liveNoteIDs = Set<String>() // O(1) live top-level + reply IDs
+    @ObservationIgnored var reactionEventIDs = Set<String>() // O(1) dedup for kind-7 reactions
     /// targetEventID -> emoji -> Set<authorPubkey>
-    var reactionActorsByTarget: [String: [String: Set<String>]] = [:]
+    @ObservationIgnored var reactionActorsByTarget: [String: [String: Set<String>]] = [:]
     /// targetEventID -> insertion order of emojis for stable UI pills
-    var reactionEmojiOrderByTarget: [String: [String]] = [:]
+    @ObservationIgnored var reactionEmojiOrderByTarget: [String: [String]] = [:]
     /// Latest own kind-7 reaction event ID per (target, emoji) key so toggling off can emit NIP-09 delete.
-    var ownReactionEventIDs: [String: String] = [:]
+    @ObservationIgnored var ownReactionEventIDs: [String: String] = [:]
     /// Maps kind-7 reaction event ID -> (targetID, emoji, actorPubkey) so inbound NIP-09 deletions can retract reactions.
-    var reactionMetaByEventID: [String: (targetID: String, emoji: String, actorPubkey: String)] = [:]
+    @ObservationIgnored var reactionMetaByEventID: [String: (targetID: String, emoji: String, actorPubkey: String)] = [:]
     /// Event IDs retracted by verified NIP-09 kind-5 deletions or local deletes
     /// (prevents out-of-order replay or refresh resurrection).
-    var deletedEventIDs = BoundedCache<String, Void>(capacity: maxTrackedDeletions)
+    @ObservationIgnored var deletedEventIDs = BoundedCache<String, Void>(capacity: maxTrackedDeletions)
     /// NIP-09 kind-5 deletions that arrived before their target kind-1/kind-7
     /// event (normal for descending `created_at` relay backfill): targetID -> deleter pubkeys.
-    private var pendingDeletionsByTargetID = BoundedCache<String, Set<String>>(capacity: maxTrackedDeletions)
+    @ObservationIgnored private var pendingDeletionsByTargetID = BoundedCache<String, Set<String>>(capacity: maxTrackedDeletions)
 
-    private var directoryUpdateCancellable: AnyCancellable?
-    private var networkAvailableCancellable: AnyCancellable?
-    nonisolated(unsafe) private var expiryPruneTimer: Timer?
-    nonisolated(unsafe) private var connectivityRetryTimer: Timer?
+    @ObservationIgnored private var directoryUpdateCancellable: AnyCancellable?
+    @ObservationIgnored private var networkAvailableCancellable: AnyCancellable?
+    @ObservationIgnored nonisolated(unsafe) private var expiryPruneTimer: Timer?
+    @ObservationIgnored nonisolated(unsafe) private var connectivityRetryTimer: Timer?
 
     let dependencies: LocationNotesDependencies
     /// Center geohash + 8 immediate neighbors precomputed once at init.
@@ -169,8 +179,12 @@ final class LocationNotesManager: ObservableObject {
         if !Geohash.isValidGeohash(norm) {
             SecureLogger.warning("LocationNotesManager: invalid geohash '\(norm)' (expected 1-12 valid base32 chars)", category: .nostr)
         }
-        ownPubkey = (try? dependencies.deriveIdentity(norm))?.publicKeyHex.lowercased()
-        ownPublicPubkey = (try? dependencies.publicIdentity())?.publicKeyHex.lowercased()
+        let derivedOwn = (try? dependencies.deriveIdentity(norm))?.publicKeyHex.lowercased()
+        let derivedPublic = (try? dependencies.publicIdentity())?.publicKeyHex.lowercased()
+        ownPubkey = derivedOwn
+        ownPubkeyLower = derivedOwn
+        ownPublicPubkey = derivedPublic
+        ownPublicPubkeyLower = derivedPublic
         subscribe()
         // The relay directory may load after init (remote fetch over Tor);
         // retry automatically instead of staying stuck on "no relays".
@@ -221,8 +235,8 @@ final class LocationNotesManager: ObservableObject {
     }
 
     deinit {
-        expiryPruneTimer?.invalidate()
-        connectivityRetryTimer?.invalidate()
+        MainThreadDeinit.invalidate(expiryPruneTimer)
+        MainThreadDeinit.invalidate(connectivityRetryTimer)
         // A live REQ must not outlive its manager: relays would keep
         // streaming events nobody consumes. deinit is nonisolated, so hop to
         // the main actor with just the captured closure and id.
@@ -261,7 +275,10 @@ final class LocationNotesManager: ObservableObject {
         if notes.contains(where: { $0.expiresAt.map { $0 <= now } ?? false }) {
             notes.removeAll { note in
                 if let expiresAt = note.expiresAt, expiresAt <= now {
-                    evictedTargetIDs.insert(note.id.lowercased())
+                    let normalized = note.id.lowercased()
+                    evictedTargetIDs.insert(normalized)
+                    liveRootNoteIDs.remove(note.id)
+                    liveNoteIDs.remove(note.id)
                     return true
                 }
                 return false
@@ -273,6 +290,7 @@ final class LocationNotesManager: ObservableObject {
             if evictedTargetIDs.contains(rootID.lowercased()) {
                 for reply in thread {
                     evictedTargetIDs.insert(reply.id.lowercased())
+                    liveNoteIDs.remove(reply.id)
                 }
                 updatedReplies.removeValue(forKey: rootID)
                 repliesChanged = true
@@ -284,6 +302,7 @@ final class LocationNotesManager: ObservableObject {
                 for reply in thread {
                     if let expiresAt = reply.expiresAt, expiresAt <= now {
                         evictedTargetIDs.insert(reply.id.lowercased())
+                        liveNoteIDs.remove(reply.id)
                     } else {
                         remaining.append(reply)
                     }
@@ -318,6 +337,10 @@ final class LocationNotesManager: ObservableObject {
         repliesByRootID.removeAll()
         reactionsByNoteID.removeAll()
         noteIDs.removeAll()
+        liveRootNoteIDs.removeAll()
+        liveNoteIDs.removeAll()
+        nextReactionOrphanSweepAt = Self.maxTrackedReactionTargets
+        nextReplyOrphanSweepAt = Self.maxTrackedReplyThreads
         reactionEventIDs.removeAll()
         reactionActorsByTarget.removeAll()
         reactionEmojiOrderByTarget.removeAll()
@@ -564,7 +587,9 @@ final class LocationNotesManager: ObservableObject {
             if let noteIndex = notes.firstIndex(where: { $0.id == targetID }) {
                 guard notes[noteIndex].pubkey.lowercased() == deleterPubkey else { continue }
                 recordDeletedEventID(targetID)
-                notes.remove(at: noteIndex)
+                let removed = notes.remove(at: noteIndex)
+                liveRootNoteIDs.remove(removed.id)
+                liveNoteIDs.remove(removed.id)
                 continue
             }
             var matchedReply = false
@@ -574,7 +599,8 @@ final class LocationNotesManager: ObservableObject {
                     guard replies[replyIndex].pubkey.lowercased() == deleterPubkey else { break }
                     recordDeletedEventID(targetID)
                     var updated = replies
-                    updated.remove(at: replyIndex)
+                    let removed = updated.remove(at: replyIndex)
+                    liveNoteIDs.remove(removed.id)
                     if updated.isEmpty {
                         repliesByRootID.removeValue(forKey: rootID)
                     } else {
@@ -609,11 +635,14 @@ final class LocationNotesManager: ObservableObject {
         }
         if notes.contains(where: { $0.id == targetID }) {
             notes.removeAll { $0.id == targetID }
+            liveRootNoteIDs.remove(targetID)
+            liveNoteIDs.remove(targetID)
             return
         }
         for (rootID, replies) in repliesByRootID {
             if replies.contains(where: { $0.id == targetID }) {
                 let remaining = replies.filter { $0.id != targetID }
+                liveNoteIDs.remove(targetID)
                 if remaining.isEmpty {
                     repliesByRootID.removeValue(forKey: rootID)
                 } else {
@@ -626,64 +655,60 @@ final class LocationNotesManager: ObservableObject {
 
     func removeReaction(targetID: String, emoji: String, actorPubkey: String) {
         let normalizedTarget = targetID.lowercased()
-        guard var byEmoji = reactionActorsByTarget[normalizedTarget],
-              var actors = byEmoji[emoji] else {
+        let normalizedActor = actorPubkey.lowercased()
+        guard reactionActorsByTarget[normalizedTarget]?[emoji]?.remove(normalizedActor) != nil else {
             return
         }
-        actors.remove(actorPubkey)
-        if actors.isEmpty {
-            byEmoji.removeValue(forKey: emoji)
-        } else {
-            byEmoji[emoji] = actors
+        if reactionActorsByTarget[normalizedTarget]?[emoji]?.isEmpty == true {
+            reactionActorsByTarget[normalizedTarget]?.removeValue(forKey: emoji)
         }
-        if byEmoji.isEmpty {
+        if reactionActorsByTarget[normalizedTarget]?.isEmpty == true {
             reactionActorsByTarget.removeValue(forKey: normalizedTarget)
-        } else {
-            reactionActorsByTarget[normalizedTarget] = byEmoji
         }
         rebuildAggregatedReactions(forTargetID: normalizedTarget)
     }
 
     func isOwnPubkey(_ pubkeyHex: String) -> Bool {
         let lower = pubkeyHex.lowercased()
-        if let ownPubkey, lower == ownPubkey.lowercased() { return true }
-        if let ownPublicPubkey, lower == ownPublicPubkey.lowercased() { return true }
+        if let ownPubkeyLower, lower == ownPubkeyLower { return true }
+        if let ownPublicPubkeyLower, lower == ownPublicPubkeyLower { return true }
         return false
     }
 
-    private static let maxTrackedReplyThreads = 500
-    private static let maxTrackedReactionTargets = 1_000
+    static let maxTrackedReplyThreads = 500
+    static let maxTrackedReactionTargets = 1_000
+    var nextReplyOrphanSweepAt = maxTrackedReplyThreads
+    var nextReactionOrphanSweepAt = maxTrackedReactionTargets
 
     func applyReaction(targetID: String, emoji: String, actorPubkey: String, eventID: String) {
         let normalizedTarget = targetID.lowercased()
+        let normalizedActor = actorPubkey.lowercased()
         // Cap orphan reaction maps so a relay flooding reactions to random
         // unknown event IDs cannot grow reaction dictionaries unboundedly.
         if reactionActorsByTarget[normalizedTarget] == nil,
-           reactionActorsByTarget.count >= Self.maxTrackedReactionTargets {
-            let liveNoteIDs = Set(notes.map(\.id))
+           reactionActorsByTarget.count >= nextReactionOrphanSweepAt {
             let orphanKeys = reactionActorsByTarget.keys.filter { !liveNoteIDs.contains($0) }
-            for key in orphanKeys.prefix(max(1, reactionActorsByTarget.count / 4)) {
-                reactionActorsByTarget.removeValue(forKey: key)
-                reactionEmojiOrderByTarget.removeValue(forKey: key)
-                reactionsByNoteID.removeValue(forKey: key)
+            if orphanKeys.isEmpty {
+                nextReactionOrphanSweepAt = reactionActorsByTarget.count + 250
+            } else {
+                for key in orphanKeys.prefix(max(1, reactionActorsByTarget.count / 4)) {
+                    reactionActorsByTarget.removeValue(forKey: key)
+                    reactionEmojiOrderByTarget.removeValue(forKey: key)
+                    reactionsByNoteID.removeValue(forKey: key)
+                }
+                nextReactionOrphanSweepAt = max(Self.maxTrackedReactionTargets, reactionActorsByTarget.count)
             }
         }
-        reactionMetaByEventID[eventID] = (targetID: normalizedTarget, emoji: emoji, actorPubkey: actorPubkey)
-        var byEmoji = reactionActorsByTarget[normalizedTarget, default: [:]]
-        var actors = byEmoji[emoji, default: []]
-        let inserted = actors.insert(actorPubkey).inserted
-        byEmoji[emoji] = actors
-        reactionActorsByTarget[normalizedTarget] = byEmoji
+        reactionMetaByEventID[eventID] = (targetID: normalizedTarget, emoji: emoji, actorPubkey: normalizedActor)
+        let inserted = reactionActorsByTarget[normalizedTarget, default: [:]][emoji, default: []]
+            .insert(normalizedActor).inserted
 
-        if inserted {
-            var order = reactionEmojiOrderByTarget[normalizedTarget, default: []]
-            if !order.contains(emoji) {
-                order.append(emoji)
-                reactionEmojiOrderByTarget[normalizedTarget] = order
-            }
-        }
-        if isOwnPubkey(actorPubkey) {
+        if isOwnPubkey(normalizedActor) {
             ownReactionEventIDs[Self.reactionTargetKey(targetID: normalizedTarget, emoji: emoji)] = eventID
+        }
+        guard inserted else { return }
+        if reactionEmojiOrderByTarget[normalizedTarget]?.contains(emoji) != true {
+            reactionEmojiOrderByTarget[normalizedTarget, default: []].append(emoji)
         }
         rebuildAggregatedReactions(forTargetID: normalizedTarget)
     }
@@ -693,15 +718,20 @@ final class LocationNotesManager: ObservableObject {
             reactionsByNoteID.removeValue(forKey: targetID)
             return
         }
+        let ownLower = ownPubkeyLower
+        let ownPublicLower = ownPublicPubkeyLower
         let order = reactionEmojiOrderByTarget[targetID] ?? Array(byEmoji.keys)
-        let aggregated: [AggregatedReaction] = order.compactMap { emoji in
-            guard let actors = byEmoji[emoji], !actors.isEmpty else { return nil }
-            let includesMe = actors.contains { isOwnPubkey($0) }
-            return AggregatedReaction(
+        var aggregated: [AggregatedReaction] = []
+        aggregated.reserveCapacity(order.count)
+        for emoji in order {
+            guard let actors = byEmoji[emoji], !actors.isEmpty else { continue }
+            let includesMe = (ownLower.map { actors.contains($0) } ?? false)
+                || (ownPublicLower.map { actors.contains($0) } ?? false)
+            aggregated.append(AggregatedReaction(
                 emoji: emoji,
                 count: actors.count,
                 includesCurrentUser: includesMe
-            )
+            ))
         }
         if aggregated.isEmpty {
             reactionsByNoteID.removeValue(forKey: targetID)
@@ -723,6 +753,8 @@ final class LocationNotesManager: ObservableObject {
             }
         }
         notes.insert(note, at: low)
+        liveRootNoteIDs.insert(note.id)
+        liveNoteIDs.insert(note.id)
     }
 
     /// Inserts a NIP-10 reply in ascending `createdAt` order (oldest -> newest).
@@ -730,11 +762,19 @@ final class LocationNotesManager: ObservableObject {
         // Cap total reply threads so replies targeting non-existent root IDs
         // cannot grow `repliesByRootID` without bound.
         if repliesByRootID[rootID] == nil,
-           repliesByRootID.count >= Self.maxTrackedReplyThreads {
-            let liveNoteIDs = Set(notes.map(\.id))
-            let orphanRoots = repliesByRootID.keys.filter { !liveNoteIDs.contains($0) }
-            for orphan in orphanRoots.prefix(max(1, repliesByRootID.count / 4)) {
-                repliesByRootID.removeValue(forKey: orphan)
+           repliesByRootID.count >= nextReplyOrphanSweepAt {
+            let orphanRoots = repliesByRootID.keys.filter { !liveRootNoteIDs.contains($0) }
+            if orphanRoots.isEmpty {
+                nextReplyOrphanSweepAt = repliesByRootID.count + 125
+            } else {
+                for orphan in orphanRoots.prefix(max(1, repliesByRootID.count / 4)) {
+                    if let evicted = repliesByRootID.removeValue(forKey: orphan) {
+                        for evictedReply in evicted {
+                            liveNoteIDs.remove(evictedReply.id)
+                        }
+                    }
+                }
+                nextReplyOrphanSweepAt = max(Self.maxTrackedReplyThreads, repliesByRootID.count)
             }
         }
         var thread = repliesByRootID[rootID] ?? []
@@ -749,21 +789,26 @@ final class LocationNotesManager: ObservableObject {
             }
         }
         thread.insert(reply, at: low)
+        liveNoteIDs.insert(reply.id)
         if thread.count > maxRepliesPerThread {
-            thread = Array(thread.suffix(maxRepliesPerThread))
+            let overflow = thread.count - maxRepliesPerThread
+            for evicted in thread.prefix(overflow) {
+                liveNoteIDs.remove(evicted.id)
+            }
+            thread.removeFirst(overflow)
         }
         repliesByRootID[rootID] = thread
     }
 
     func recordNoteID(_ id: String) {
         noteIDs.insert(id)
-        if noteIDs.count > maxNotesInMemory * 4 {
+        // Bound retired dedup history above the active root+reply population so
+        // large active reply threads never trigger a permanent O(N) rebuild cliff.
+        let pruneThreshold = max(maxNotesInMemory * 4, liveNoteIDs.count + maxNotesInMemory * 2)
+        if noteIDs.count > pruneThreshold {
             // Keep all currently visible note & reply IDs so active items never duplicate.
-            var liveIDs = Set(notes.map(\.id))
-            for thread in repliesByRootID.values {
-                liveIDs.formUnion(thread.map(\.id))
-            }
-            noteIDs = liveIDs.union([id])
+            noteIDs = liveNoteIDs
+            noteIDs.insert(id)
         }
     }
 
@@ -844,6 +889,10 @@ final class LocationNotesManager: ObservableObject {
         repliesByRootID.removeAll(keepingCapacity: false)
         reactionsByNoteID.removeAll(keepingCapacity: false)
         noteIDs.removeAll(keepingCapacity: false)
+        liveRootNoteIDs.removeAll(keepingCapacity: false)
+        liveNoteIDs.removeAll(keepingCapacity: false)
+        nextReactionOrphanSweepAt = Self.maxTrackedReactionTargets
+        nextReplyOrphanSweepAt = Self.maxTrackedReplyThreads
         reactionEventIDs.removeAll(keepingCapacity: false)
         reactionActorsByTarget.removeAll(keepingCapacity: false)
         reactionEmojiOrderByTarget.removeAll(keepingCapacity: false)

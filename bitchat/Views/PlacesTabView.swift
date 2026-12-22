@@ -28,10 +28,10 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
     @Environment(AppChromeModel.self) private var appChromeModel
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
     @Environment(PeerListModel.self) private var peerListModel
-    @Environment(\.appEnvironmentModels) private var appEnvironmentModels
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.appTheme) private var theme
     @Environment(\.isSplitLayout) private var isSplitLayout
+    @Environment(\.usesVerticalChromeRail) private var usesVerticalChromeRail
     @Environment(\.topCornerClearance) private var cornerClearance
     @ScaledMetric(relativeTo: .body) private var topBarHeight: CGFloat = ChromeMetrics.barHeight
     @ThemedPalette private var palette
@@ -51,24 +51,45 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
     @Binding var activeLocationChannel: GeohashChannel?
     @Binding var activeLocationTitle: String?
     var splitLayout: ContentSplitLayout? = nil
+    var externalTabMode: Binding<PlacesTabMode>? = nil
+    var externalShowPublicProfileSheet: Binding<Bool>? = nil
+    var externalShowGlobePicker: Binding<Bool>? = nil
     @ViewBuilder let roomContent: (GeohashChannel) -> RoomContent
     @ViewBuilder let townSquareTrailing: (GeohashChannel) -> TrailingContent
 
     @State private var customGeohash = ""
     @State private var customError: String?
-    @State private var showGlobePicker = false
+    @State private var internalShowGlobePicker = false
     @State private var pickedGeohash: String?
     @State private var pendingShareGeohash: String?
     @State private var showSharePrecisionWarning = false
     @State private var activeSharePayload: ChannelSharePayload?
-    @State private var showLocalPlaceNotes = false
-    @State private var tabMode: PlacesTabMode = .explore
-    @State private var showPublicProfileSheet = false
-    @State private var holdsNotesCounter = false
+    @State private var internalTabMode: PlacesTabMode = .explore
+    @State private var internalShowPublicProfileSheet = false
+    @Environment(\.appViewServices) private var viewServices
     @State private var holdsLiveRefresh = false
-    @State private var locationNotesEnabled = LocationNotesSettings.enabled
-    @Environment(NearbyNotesCounter.self) private var nearbyNotes
-    private let profileStore = NostrProfileStore.shared
+
+    private var profileStore: NostrProfileStore { viewServices.nostrProfileStore }
+
+    private var tabMode: PlacesTabMode {
+        externalTabMode?.wrappedValue ?? internalTabMode
+    }
+
+    private func setTabMode(_ mode: PlacesTabMode) {
+        if let externalTabMode {
+            externalTabMode.wrappedValue = mode
+        } else {
+            internalTabMode = mode
+        }
+    }
+
+    private var showGlobePickerBinding: Binding<Bool> {
+        externalShowGlobePicker ?? $internalShowGlobePicker
+    }
+
+    private var showPublicProfileBinding: Binding<Bool> {
+        externalShowPublicProfileSheet ?? $internalShowPublicProfileSheet
+    }
 
     var body: some View {
         Group {
@@ -107,21 +128,12 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
             }
         }
         .onAppear {
-            locationNotesEnabled = LocationNotesSettings.enabled
             reconcileLiveRefresh()
-            if !holdsNotesCounter {
-                holdsNotesCounter = true
-                nearbyNotes.activate()
-            }
         }
         .onDisappear {
             if holdsLiveRefresh {
                 holdsLiveRefresh = false
                 locationChannelsModel.endLiveRefresh(owner: "placesTab")
-            }
-            if holdsNotesCounter {
-                holdsNotesCounter = false
-                nearbyNotes.deactivate()
             }
         }
         .onChange(of: scenePhase) { _, _ in
@@ -132,9 +144,6 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
         }
         .onChange(of: activeLocationChannel) { _, _ in
             reconcileLiveRefresh()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: LocationNotesSettings.didChangeNotification)) { _ in
-            locationNotesEnabled = LocationNotesSettings.enabled
         }
         .onChange(of: locationChannelsModel.permissionState) { _, newValue in
             if newValue == .authorized {
@@ -160,28 +169,29 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
         .sheet(item: $activeSharePayload) { payload in
             ShareActivityView(text: payload.text)
         }
-        .sheet(isPresented: $showLocalPlaceNotes) {
-            NoticesView(
-                senderNickname: appChromeModel.nickname,
-                board: appChromeModel.boardManager,
-                initialTab: .geo,
-                lockedScope: .geo,
-                prefersDeviceLocation: true
-            )
-            .environment(locationChannelsModel)
-        }
-        .sheet(isPresented: $showPublicProfileSheet) {
+        .sheet(isPresented: showPublicProfileBinding) {
             PublicProfileSheet(defaultNickname: appChromeModel.nickname)
         }
         #if os(iOS)
-        .fullScreenCover(isPresented: $showGlobePicker, onDismiss: applyPickedGeohash) {
+        .fullScreenCover(isPresented: showGlobePickerBinding, onDismiss: applyPickedGeohash) {
             globePicker
         }
         #else
-        .sheet(isPresented: $showGlobePicker, onDismiss: applyPickedGeohash) {
+        .sheet(isPresented: showGlobePickerBinding, onDismiss: applyPickedGeohash) {
             globePicker
         }
         #endif
+    }
+
+    private var railTitleHeader: some View {
+        CompactRailTitleHeader(
+            title: tabMode == .feed
+                ? String(localized: "place_feed.mode.feed", defaultValue: "Feed", comment: "Segment label for Home Feed")
+                : String(localized: "tab.places", defaultValue: "Places", comment: "Navigation item for Places location channels")
+        )
+        .stealthTripleTapPanicWipe {
+            appChromeModel.requestPanicWipe()
+        }
     }
 
     private var placesDirectory: some View {
@@ -198,7 +208,7 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                 systemImage: profileStore.isPublicHandleEnabled ? "person.crop.circle.fill" : "person.crop.circle",
                 accessibilityLabel: String(localized: "public_profile.title", defaultValue: "Identity & Following", comment: "Button opening the Public Handle and Private Following sheet"),
                 color: profileStore.isPublicHandleEnabled ? palette.accent : palette.secondary,
-                action: { showPublicProfileSheet = true }
+                action: { showPublicProfileBinding.wrappedValue = true }
             )
         }
         .stealthTripleTapPanicWipe {
@@ -209,8 +219,8 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
             if tabMode == .feed {
                 HomeFeedView(
                     senderNickname: appChromeModel.nickname,
-                    topContentInset: floatingTopInset,
-                    usesOverlayChrome: theme.usesGlassChrome,
+                    topContentInset: usesVerticalChromeRail ? 0 : floatingTopInset,
+                    usesOverlayChrome: !usesVerticalChromeRail && theme.usesGlassChrome,
                     onSelectPlace: { gh, title in
                         let level = GeohashCoverage.level(forLength: gh.count)
                         let channel = GeohashChannel(level: level, geohash: gh)
@@ -220,28 +230,34 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                     },
                     onExplorePlaces: {
                         withAnimation(.easeInOut(duration: 0.16)) {
-                            tabMode = .explore
+                            setTabMode(.explore)
                         }
                     },
                     onOpenProfileSheet: {
-                        showPublicProfileSheet = true
+                        showPublicProfileBinding.wrappedValue = true
                     }
                 )
             } else {
                 ScrollView {
+                    let torIssue = ConnectivityIssue.resolveTorOnly(
+                        torBlocked: appChromeModel.torBlocked,
+                        torTransientStatus: appChromeModel.torTransientStatus
+                    )
                     VStack(alignment: .leading, spacing: 20) {
                         if appChromeModel.panicWipeBlocked {
                             ConnectivityStatusBanner(issue: .panicWipeBlocked)
                         }
-                        if appChromeModel.torBlocked {
-                            ConnectivityStatusBanner(issue: .torBlocked)
+                        if let torIssue {
+                            ConnectivityStatusBanner(issue: torIssue)
+                                .transition(.opacity)
                         }
 
                         locationPermissionCard
-                        localPlaceNotesCard
                         nearbyPlacesSection
 
-                        if let suggestion = QuickJoinSuggestion.current() {
+                        let existingGeohashes = locationChannelsModel.availableChannels.map(\.geohash)
+                            + locationChannelsModel.bookmarks
+                        if let suggestion = QuickJoinSuggestion.visible(excluding: existingGeohashes) {
                             quickJoinCard(suggestion)
                         }
 
@@ -251,13 +267,21 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
 
                         teleportSection
                     }
+                    .animation(.easeInOut(duration: TransportConfig.uiAnimationMediumSeconds), value: torIssue)
                     .padding(16)
                 }
+                .scrollDismissesKeyboard(.interactively)
             }
         }
 
         return Group {
-            if theme.usesGlassChrome {
+            if usesVerticalChromeRail {
+                VStack(spacing: 0) {
+                    railTitleHeader
+                    scrollBody
+                        .hideTopScrollEdgeEffect()
+                }
+            } else if theme.usesGlassChrome {
                 if tabMode == .feed {
                     scrollBody
                         .overlay(alignment: .top) { topBar }
@@ -284,7 +308,7 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                 let isSelected = tabMode == mode
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) {
-                        tabMode = mode
+                        setTabMode(mode)
                     }
                 } label: {
                     Text(
@@ -416,110 +440,56 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
         }
     }
 
-    @ViewBuilder
-    private var localPlaceNotesCard: some View {
-        if locationChannelsModel.permissionState == .authorized,
-           locationNotesEnabled {
-            let count = nearbyNotes.noteCount
-            let subtitle: String = {
-                if count == 1 {
-                    return String(localized: "content.empty.notes_one", comment: "Hint when exactly one note was left at this place")
-                } else if count > 1 {
-                    return String(
-                        format: String(localized: "content.empty.notes_many", comment: "Hint counting notes left at this place"),
-                        locale: .current,
-                        count
-                    )
-                }
-                return String(localized: "location_notes.description", comment: "Explainer for notes pinned to a place")
-            }()
-
-            Button {
-                if let building = locationChannelsModel.currentBuildingGeohash {
-                    appEnvironmentModels?.boardAlertsModel.markSeen(forScopes: [building])
-                }
-                showLocalPlaceNotes = true
-            } label: {
-                ThemedCard {
-                    HStack(spacing: 12) {
-                        Image(systemName: count > 0 ? "pin.fill" : "pin")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(count > 0 ? Color.orange : palette.locationAccent)
-                            .frame(width: 32, height: 32)
-                            .background((count > 0 ? Color.orange : palette.locationAccent).opacity(0.14))
-                            .clipShape(Circle())
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(String(localized: "app_info.location.notes.title", defaultValue: "Location Notes", comment: "Title for the place notes card in Places tab").capitalized)
-                                    .bitchatFont(size: 15, weight: .semibold)
-                                    .foregroundColor(palette.primary)
-                                if let building = locationChannelsModel.currentBuildingGeohash {
-                                    Text(verbatim: "#\(building)")
-                                        .bitchatFont(size: 11)
-                                        .foregroundColor(palette.locationAccent)
-                                }
-                            }
-                            Text(subtitle)
-                                .bitchatFont(size: 12)
-                                .foregroundColor(palette.secondary)
-                                .lineLimit(2)
-                        }
-
-                        Spacer()
-
-                        if count > 0 {
-                            Text(verbatim: "\(count)")
-                                .bitchatFont(size: 11, weight: .semibold)
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Color(red: 0.72, green: 0.34, blue: 0.0))
-                                .clipShape(Capsule())
-                        }
-
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 12, weight: .semibold))
-                            .flipsForRightToLeftLayoutDirection(true)
-                            .foregroundColor(palette.secondary)
-                    }
-                }
-            }
-            .buttonStyle(.plain)
-        }
-    }
-
     private func quickJoinCard(_ suggestion: QuickJoinSuggestion) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ThemedSectionLabel(text: String(localized: "places.section.regional", defaultValue: "POPULAR REGION", comment: "Section header for quick join region"))
+        let coverage = GeohashCoverage.string(forPrecision: suggestion.geohash.count)
+        let subtitle = "\(GeohashChannelLevel.region.displayName) · \(coverage) · #\(suggestion.geohash)"
+        return VStack(alignment: .leading, spacing: 8) {
+            ThemedSectionLabel(
+                text: String(
+                    localized: "location_channels.quick_join.title",
+                    defaultValue: "Quick Join",
+                    comment: "Section header in the location channels sheet for the one-tap suggestion of the region channel derived from the device region"
+                ).localizedUppercase
+            )
 
             Button {
-                let level = GeohashCoverage.level(forLength: suggestion.geohash.count)
+                guard let channel = locationChannelsModel.teleport(to: suggestion.geohash) else { return }
                 activeLocationTitle = suggestion.localizedName
-                activeLocationChannel = GeohashChannel(level: level, geohash: suggestion.geohash)
-                locationChannelsModel.teleport(to: suggestion.geohash)
+                activeLocationChannel = channel
             } label: {
                 ThemedCard {
                     HStack(spacing: 12) {
                         Text(suggestion.flag)
-                            .font(.system(size: 22))
+                            .font(.bitchatSystem(size: 22))
+                            .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(suggestion.localizedName)
                                 .bitchatFont(size: 15, weight: .semibold)
                                 .foregroundColor(palette.primary)
-                            Text(verbatim: "#\(suggestion.geohash)")
+                            Text(verbatim: subtitle)
                                 .bitchatFont(size: 12)
                                 .foregroundColor(palette.secondary)
                         }
                         Spacer()
                         Image(systemName: "chevron.right")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.bitchatSystem(size: 12, weight: .semibold))
                             .flipsForRightToLeftLayoutDirection(true)
                             .foregroundColor(palette.secondary)
                     }
                 }
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(
+                String(
+                    format: String(
+                        localized: "location_channels.quick_join.join_label",
+                        comment: "Accessibility label for the quick join row; %@ is the localized country/region name"
+                    ),
+                    locale: .current,
+                    suggestion.localizedName
+                )
+            )
+            .accessibilityValue(subtitle)
         }
     }
 
@@ -566,11 +536,11 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
             ThemedCard(spacing: 12) {
                 if showsModalGlobeButton {
                     Button {
-                        showGlobePicker = true
+                        showGlobePickerBinding.wrappedValue = true
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "globe.americas.fill")
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.bitchatSystem(size: 15, weight: .semibold))
                                 .foregroundColor(palette.locationAccent)
                                 .frame(width: 32, height: 32)
                                 .background(palette.locationAccent.opacity(0.14))
@@ -580,7 +550,7 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                                 .foregroundColor(palette.primary)
                             Spacer()
                             Image(systemName: "chevron.right")
-                                .font(.system(size: ChromeMetrics.rowChevronSize, weight: .semibold))
+                                .font(.bitchatSystem(size: ChromeMetrics.rowChevronSize, weight: .semibold))
                                 .flipsForRightToLeftLayoutDirection(true)
                                 .foregroundColor(palette.secondary)
                         }
@@ -649,20 +619,18 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
         let normalized = customGeohash.trimmed.lowercased()
         if normalized.isEmpty {
             if showsModalGlobeButton {
-                showGlobePicker = true
+                showGlobePickerBinding.wrappedValue = true
             }
             return
         }
-        guard Geohash.isValidGeohash(normalized) else {
+        guard let channel = locationChannelsModel.teleport(to: normalized) else {
             customError = String(localized: "location_channels.error.invalid_geohash", comment: "Error shown when a custom geohash is invalid")
             return
         }
         customError = nil
         activeLocationTitle = nil
-        locationChannelsModel.teleport(to: normalized)
-        locationChannelsModel.resolveBookmarkNameIfNeeded(for: normalized)
-        let level = GeohashCoverage.level(forLength: normalized.count)
-        activeLocationChannel = GeohashChannel(level: level, geohash: normalized)
+        locationChannelsModel.resolveBookmarkNameIfNeeded(for: channel.geohash)
+        activeLocationChannel = channel
     }
 
     private func placeRow(
@@ -715,7 +683,7 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                 locationChannelsModel.toggleBookmark(geohash)
             } label: {
                 Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.bitchatSystem(size: 15, weight: .medium))
                     .foregroundColor(isBookmarked ? palette.locationAccent : palette.secondary)
                     .frame(width: ChromeMetrics.iconTapSize, height: ChromeMetrics.iconTapSize)
                     .contentShape(Rectangle().inset(by: -4))
@@ -756,8 +724,8 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
             return customGeohash.trimmed.lowercased()
         }()
         let beacons = GlobeActivityBeacon.buildBeacons(
-            chatCounts: GeohashChatActivityTracker.shared.activeGeohashCounts(),
-            noteCounts: LocationNotesPool.shared.activeNoteCounts(),
+            chatCounts: viewServices.geohashChatActivityTracker.activeGeohashCounts(),
+            noteCounts: viewServices.locationNotesPool.activeNoteCounts(),
             bookmarks: locationChannelsModel.bookmarks
         )
         return GeohashPickerView(
@@ -766,16 +734,16 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
             activityBeacons: beacons,
             onSelect: { geohash in
                 pickedGeohash = geohash
-                showGlobePicker = false
+                showGlobePickerBinding.wrappedValue = false
             },
-            onCancel: { showGlobePicker = false }
+            onCancel: { showGlobePickerBinding.wrappedValue = false }
         )
     }
 
     private var embeddedGlobePicker: some View {
         let beacons = GlobeActivityBeacon.buildBeacons(
-            chatCounts: GeohashChatActivityTracker.shared.activeGeohashCounts(),
-            noteCounts: LocationNotesPool.shared.activeNoteCounts(),
+            chatCounts: viewServices.geohashChatActivityTracker.activeGeohashCounts(),
+            noteCounts: viewServices.locationNotesPool.activeNoteCounts(),
             bookmarks: locationChannelsModel.bookmarks
         )
         return GeohashPickerView(
@@ -796,12 +764,10 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
     }
 
     private func enterPickedGeohash(_ geohash: String) {
-        guard Geohash.isValidGeohash(geohash) else { return }
+        guard let channel = locationChannelsModel.teleport(to: geohash) else { return }
         activeLocationTitle = nil
-        locationChannelsModel.teleport(to: geohash)
-        locationChannelsModel.resolveBookmarkNameIfNeeded(for: geohash)
-        let level = GeohashCoverage.level(forLength: geohash.count)
-        activeLocationChannel = GeohashChannel(level: level, geohash: geohash)
+        locationChannelsModel.resolveBookmarkNameIfNeeded(for: channel.geohash)
+        activeLocationChannel = channel
     }
 
     private func requestShare(forGeohash geohash: String) {
