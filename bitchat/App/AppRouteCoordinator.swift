@@ -1,6 +1,6 @@
 import BitFoundation
-import Combine
 import Foundation
+import Observation
 import UserNotifications
 #if os(iOS)
 import UIKit
@@ -19,12 +19,31 @@ final class AppRouteCoordinator {
         let consumePushAuthenticatedHandoff: (String, String, Data) -> PushAuthenticatedHandoff?
         let drainPushAuthenticatedHandoffs: (String, Data) -> [PushAuthenticatedHandoff]
         let addCrewInviteFavorite: (Data, String?, String) -> Void
+        let pushHandoffStoreWaitTimeout: () -> TimeInterval
+
+        init(
+            clearDeliveredNotifications: @escaping (Set<String>) -> Void,
+            clearDeliveredNotificationIDs: @escaping ([String]) -> Void,
+            consumePushAuthenticatedHandoff: @escaping (String, String, Data) -> PushAuthenticatedHandoff?,
+            drainPushAuthenticatedHandoffs: @escaping (String, Data) -> [PushAuthenticatedHandoff],
+            addCrewInviteFavorite: @escaping (Data, String?, String) -> Void,
+            pushHandoffStoreWaitTimeout: @escaping () -> TimeInterval = { 5.0 }
+        ) {
+            self.clearDeliveredNotifications = clearDeliveredNotifications
+            self.clearDeliveredNotificationIDs = clearDeliveredNotificationIDs
+            self.consumePushAuthenticatedHandoff = consumePushAuthenticatedHandoff
+            self.drainPushAuthenticatedHandoffs = drainPushAuthenticatedHandoffs
+            self.addCrewInviteFavorite = addCrewInviteFavorite
+            self.pushHandoffStoreWaitTimeout = pushHandoffStoreWaitTimeout
+        }
     }
 
     private let chatViewModel: ChatViewModel
     private let models: AppEnvironmentModels
     private let dependencies: Dependencies
-    private var cancellables = Set<AnyCancellable>()
+    private var observations = Set<ObservationToken>()
+    private var pendingHandoffDrainTask: Task<Void, Never>?
+    private var pendingHandoffDrainGeneration: UInt64 = 0
 
     private var conversations: ConversationStore { chatViewModel.conversations }
 
@@ -36,25 +55,23 @@ final class AppRouteCoordinator {
     }
 
     private func observeSelections() {
-        conversations.$selectedPrivatePeerID
-            .dropFirst()
-            .removeDuplicates()
-            .sink { [weak self] peerID in
-                guard let self, let peerID else { return }
-                self.clearDeliveredNotifications(forPrivatePeer: peerID)
-            }
-            .store(in: &cancellables)
+        ObservationToken.observe({ [weak self] in
+            self?.conversations.selectedPrivatePeerID
+        }) { [weak self] peerID in
+            guard let self, let peerID else { return }
+            self.clearDeliveredNotifications(forPrivatePeer: peerID)
+        }
+        .store(in: &observations)
 
-        models.locationChannelsModel.selectedChannelPublisher
-            .dropFirst()
-            .removeDuplicates()
-            .sink { [weak self] channel in
-                guard let self, case .location(let geoChannel) = channel else { return }
-                self.dependencies.clearDeliveredNotifications([
-                    NotificationService.geohashThreadID(for: geoChannel.geohash)
-                ])
-            }
-            .store(in: &cancellables)
+        ObservationToken.observe({ [weak self] in
+            self?.models.locationChannelsModel.selectedChannel
+        }) { [weak self] channel in
+            guard let self, case .location(let geoChannel) = channel else { return }
+            self.dependencies.clearDeliveredNotifications([
+                NotificationService.geohashThreadID(for: geoChannel.geohash)
+            ])
+        }
+        .store(in: &observations)
     }
 
     func checkForSharedContent() {
@@ -66,22 +83,27 @@ final class AppRouteCoordinator {
         models.sharedContentImportModel.refresh(destination: destination)
     }
 
-    func handleOpenURL(_ url: URL) {
-        if url.scheme == "bitchat", url.host == "share" {
-            checkForSharedContent()
-            return
-        }
-        if let invite = FriendInvite.parse(url: url) {
-            _ = chatViewModel.acceptFriendInvite(invite)
-            return
-        }
-        if let crewInvite = CrewInvite.parse(url: url) {
-            dependencies.addCrewInviteFavorite(
+    /// Adds the crew link's inviter as a favorite, so they can add us to the
+    /// crew. Runs from the Add button in Add Friend, not on opening the link.
+    func acceptCrewInvite(_ crewInvite: CrewInvite) {
+        // Like an invite link, a crew link does not replace a stored npub,
+        // and stored npubs are compared only after their stores finish loading.
+        chatViewModel.runAfterNostrBindingStoresLoad { [weak self] in
+            guard let self else { return }
+            guard self.chatViewModel.canBindNostrIdentityFromUnauthenticatedChannel(
+                noiseKey: crewInvite.inviterNoisePublicKey,
+                signingKey: crewInvite.inviterSigningPublicKey,
+                nostrNpub: crewInvite.inviterNostrNpub,
+                hasVerifiedEd25519Binding: crewInvite.hasVerifiedEd25519Binding
+            ) else {
+                return
+            }
+            self.dependencies.addCrewInviteFavorite(
                 crewInvite.inviterNoisePublicKey,
                 crewInvite.inviterNostrNpub,
                 crewInvite.inviterNickname
             )
-            chatViewModel.addSystemMessage(
+            self.chatViewModel.addSystemMessage(
                 String(
                     format: String(localized: "crew.invite.accepted", defaultValue: "Added %@ for crew #%@ — they can now add you over mesh or Nostr", comment: "System notice after opening a Crew invite link"),
                     locale: .current,
@@ -89,6 +111,19 @@ final class AppRouteCoordinator {
                     crewInvite.groupName
                 )
             )
+        }
+    }
+
+    func handleOpenURL(_ url: URL, inviteSceneID: UUID? = nil) {
+        guard chatViewModel.networkActivationAllowed else { return }
+        if url.scheme == "bitchat", url.host == "share" {
+            checkForSharedContent()
+            return
+        }
+        if FriendInvite.parse(url: url) != nil || CrewInvite.parse(url: url) != nil {
+            // Show the friend or crew invite in Add Friend; its Add button
+            // accepts it, the same step as for a pasted link.
+            models.appChromeModel.requestFriendInviteConfirmation(url.absoluteString, sceneID: inviteSceneID)
             return
         }
         if url.scheme?.lowercased() == "bitchat",
@@ -115,6 +150,7 @@ final class AppRouteCoordinator {
             conversations.requestPrivateLanding()
             clearDeliveredNotifications(forPrivatePeer: peerID)
         case .push(let handoffID):
+            guard chatViewModel.backgroundWakeStoresAreReady else { return }
             showChats()
             openPush(handoffID: handoffID)
         case .nearby:
@@ -154,16 +190,15 @@ final class AppRouteCoordinator {
             let targetPeerID = chatViewModel.accountDMConversationKey(
                 for: senderHex, fallback: PeerID(str: handoff.peerID)
             )
-            let resolvedPeerID = ingestPushAuthenticatedHandoff(
+            let ingested = ingestPushAuthenticatedHandoff(
                 handoff,
                 currentIdentity: identity,
                 targetPeerID: targetPeerID,
                 markAsRead: false
-            ) ?? targetPeerID
+            )
+            let resolvedPeerID = ingested?.peerID ?? targetPeerID
             chatViewModel.startPrivateChat(with: resolvedPeerID)
-            let nonEmptyEmbeddedID = handoff.embeddedMessageID.flatMap { $0.isEmpty ? nil : $0 }
-            let nonEmptyRumorID = handoff.rumorID.flatMap { $0.isEmpty ? nil : $0 }
-            if let msgID = nonEmptyEmbeddedID ?? nonEmptyRumorID,
+            if let msgID = ingested?.messageID ?? handoff.preferredMessageID,
                !chatViewModel.hasHandledRead(msgID, in: resolvedPeerID) {
                 conversations.recordSessionUnreadAnchor(msgID, for: .directPeer(resolvedPeerID))
             }
@@ -183,18 +218,28 @@ final class AppRouteCoordinator {
         forNotificationIdentifier identifier: String,
         userInfo: [AnyHashable: Any]
     ) -> UNNotificationPresentationOptions {
+        presentationOptions(
+            forNotificationIdentifier: identifier,
+            payload: NotificationPayload(userInfo: userInfo)
+        )
+    }
+
+    func presentationOptions(
+        forNotificationIdentifier identifier: String,
+        payload: NotificationPayload
+    ) -> UNNotificationPresentationOptions {
         // Suppress generic remote wake-up alerts while the app is already open
         // in the foreground (the live Nostr connection delivers the real message),
         // while still displaying explicit /v1/test-push probes.
-        if (userInfo["bitchat_silent_control"] as? Bool) == true {
+        if payload.isSilentControl {
             return []
         }
-        if (userInfo["bitchat_wakeup"] as? Bool) == true,
-           (userInfo["event_id"] as? String) != "test-push" {
+        if payload.isWakeup,
+           payload.eventID != "test-push" {
             return []
         }
 
-        if identifier.hasPrefix("private-"), let peerID = PeerID(str: userInfo["peerID"] as? String) {
+        if identifier.hasPrefix("private-"), let peerID = PeerID(str: payload.peerID) {
             if isSameConversation(peerID, as: conversations.selectedPrivatePeerID) {
                 return []
             }
@@ -206,11 +251,11 @@ final class AppRouteCoordinator {
         }
 
         if identifier.hasPrefix("mention-") {
-            if let target = userInfo["target"] as? String,
+            if let target = payload.target,
                target == NotificationService.nearbyTargetValue {
                 return models.publicChatModel.isViewingNearbyMesh ? [] : [.banner, .sound]
             }
-            if let geohash = geohashFromDeepLink(userInfo["deeplink"] as? String),
+            if let geohash = geohashFromDeepLink(payload.deepLink),
                isActivelyViewingGeohashChat(geohash) {
                 return []
             }
@@ -218,7 +263,7 @@ final class AppRouteCoordinator {
         }
 
         if identifier.hasPrefix("geo-activity-"),
-           let geohash = geohashFromDeepLink(userInfo["deeplink"] as? String),
+           let geohash = geohashFromDeepLink(payload.deepLink),
            isActivelyViewingGeohashChat(geohash) {
             return []
         }
@@ -287,19 +332,17 @@ final class AppRouteCoordinator {
         currentIdentity: NostrIdentity,
         targetPeerID: PeerID,
         markAsRead: Bool
-    ) -> PeerID? {
+    ) -> (peerID: PeerID, messageID: String?)? {
         guard handoff.isGroupMessage != true else { return nil }
         let senderHex = handoff.senderPubkeyHex.lowercased()
         chatViewModel.registerNostrKeyMapping(senderHex, for: targetPeerID)
         guard let content = handoff.decryptedContent, !content.isEmpty else {
-            return targetPeerID
+            return (targetPeerID, handoff.preferredMessageID)
         }
         let createdAt = handoff.rumorTimestamp.map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? Date()
+        let messageID = handoff.preferredMessageID ?? UUID().uuidString
         if handoff.isBitChatEmbedded == true {
-            let messageID = handoff.embeddedMessageID.flatMap { $0.isEmpty ? nil : $0 }
-                ?? handoff.rumorID.flatMap { $0.isEmpty ? nil : $0 }
-                ?? UUID().uuidString
-            return chatViewModel.ingestPushDecryptedBitChatMessage(
+            let resolvedPeerID = chatViewModel.ingestPushDecryptedBitChatMessage(
                 messageID: messageID,
                 content: content,
                 senderPubkeyHex: senderHex,
@@ -308,10 +351,10 @@ final class AppRouteCoordinator {
                 isLegacyV2: handoff.isLegacyV2 ?? true,
                 markAsRead: markAsRead
             )
+            return (resolvedPeerID, messageID)
         } else {
-            let rumorID = handoff.rumorID.flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
             chatViewModel.ingestPushDecryptedStandardNIP17Message(
-                messageID: rumorID,
+                messageID: messageID,
                 content: content,
                 senderPubkeyHex: senderHex,
                 peerID: targetPeerID,
@@ -319,12 +362,49 @@ final class AppRouteCoordinator {
                 timestamp: createdAt,
                 markAsRead: markAsRead
             )
-            return targetPeerID
+            return (targetPeerID, messageID)
         }
     }
 
+    func cancelPendingHandoffDrain() {
+        pendingHandoffDrainGeneration &+= 1
+        pendingHandoffDrainTask?.cancel()
+        pendingHandoffDrainTask = nil
+    }
+
+    /// Drains sealed push handoffs from the App Group ONLY after persisted
+    /// Noise/Nostr binding and history stores have finished loading so
+    /// `accountDMConversationKey` maps incoming messages onto canonical 64-hex
+    /// Noise threads instead of splitting into `nostr_` aliases and starving a
+    /// cold-launch notification tap awaiting store readiness.
     func drainPendingHandoffs() {
-        drainPendingPushAuthenticatedHandoffs(activeIdentity: nil, explicitOpenPeerID: nil)
+        guard chatViewModel.networkActivationAllowed else { return }
+        if chatViewModel.backgroundWakeStoresAreReady {
+            drainPendingPushAuthenticatedHandoffs(activeIdentity: nil, explicitOpenPeerID: nil)
+            return
+        }
+        guard pendingHandoffDrainTask == nil else { return }
+        pendingHandoffDrainGeneration &+= 1
+        let drainGen = pendingHandoffDrainGeneration
+        let timeoutSeconds = dependencies.pushHandoffStoreWaitTimeout()
+        pendingHandoffDrainTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.pendingHandoffDrainGeneration == drainGen {
+                    self.pendingHandoffDrainTask = nil
+                }
+            }
+            let ready = await self.chatViewModel.waitForBackgroundWakeStoresReady(
+                timeoutSeconds: timeoutSeconds
+            )
+            guard ready,
+                  !Task.isCancelled,
+                  self.pendingHandoffDrainGeneration == drainGen,
+                  self.chatViewModel.networkActivationAllowed else {
+                return
+            }
+            self.drainPendingPushAuthenticatedHandoffs(activeIdentity: nil, explicitOpenPeerID: nil)
+        }
     }
 
     private func drainPendingPushAuthenticatedHandoffs(
