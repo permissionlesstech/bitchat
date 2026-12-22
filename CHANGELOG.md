@@ -2,6 +2,25 @@
 
 All notable changes to **bitchat** are documented in this file.
 
+## [2.2.4] - 2026-12-22
+
+### Security & Privacy Hardening
+- **Embedded Tor / Arti hardening & xcframework rebuild:** Added per-run constant-time SOCKS5 authentication (`arti_start_authenticated`), ephemeral loopback port binding (`arti_bound_port()`), 300-second idle stream timeouts, true LRU circuit-isolation eviction, `catch_unwind` FFI guards, and wired `arti_go_dormant()` / `arti_wake()` for iOS background suspension with synchronous restart readiness clearing (`#2789`, `#2805`).
+- **Cryptography & identity protection:** Added RFC 7914 `scrypt` key derivation (v2) for encrypted identity backups, zeroizing `SchnorrPrivateKey` and ephemeral ECDH buffers, `signatureV3` group-state hardening, Crew beacon TTL caps, prekey UKS binding, and Nostr identity binding (`#2795`, `#2811`).
+- **Stealth Mode, panic wipe & local storage:** Introduced phase-ordered `PanicWipeRegistry`, crypto-shredded Stealth encrypted history keys, encrypted the macOS Blossom media cache with ChaChaPoly, added Share Access Group Keychain bulk-delete fallback, canonicalized iOS media paths, and closed the `UTType(mimeType:)` `.octetStream` MIME allowlist bypass (`#2785`, `#2796`, `#2896`).
+- **Universal Links & Cashu wallet safety:** Switched `FriendInvite` and `CrewInvite` Universal Links to `#`-fragment parameters so invite keys/tokens never transit HTTPS query strings; added Stealth Mode transaction-metadata scrubbing, explicit untrusted-mint confirmation UI, fee overflow checks, and fail-closed NUT-12 DLEQ validation (`#2786`, `#2792`).
+
+### Transports, Push Gateway & Reliability
+- **BLE mesh & Nostr resilience:** Normalized 64-hex Noise peer aliases across BLE handshakes and outbox flushes, replaced nuclear BLE relay queue flushes with admission-time priority shedding, reserved a BLE central slot for fringe peers, fixed CoreBluetooth restore/scan churn and Noise relay races, added Nostr relay forged-signature strike quarantine, retried failed WebSocket writes, and settled unsubscribed EOSE waiters (`#2692`, `#2787`, `#2790`, `#2896`).
+- **Crash & concurrency fixes:** Fixed `TorURLSession` invalidation and iOS 17.0–17.3 Release reflection crashes, eliminated `@unchecked Sendable` data races across location/verification/Noise/BLE services, and moved off-main `Timer` / `CADisplayLink` invalidation safely onto the main thread (`#2791`, `#2798`).
+- **Push gateway (`push-gateway/`):** Replaced the blocking POSIX server on Linux with non-blocking SwiftNIO (`NIOHTTP1`), backed `RegistrationStore` with SQLite WAL + HMAC-salted `seenEventIDs` (with automatic legacy JSON/WAL migration), deduplicated concurrent multi-relay verify/rate-limit work, enforced explicit `CLUSTER_SECRET` (`REQUIRE_EXPLICIT_CLUSTER_SECRET=1`), and pinned OCI container base images by `@sha256` digest (`#2788`, `#2793`, `#2799`, `#2804`, `#2897`).
+
+### Architecture, Accessibility, Tests & Supply Chain
+- **Architecture & UI responsiveness:** Converted `BitchatMessage` to an immutable `Sendable` struct with a bounded `@MainActor` render cache, migrated `Conversation`, `ConversationStore`, `PeerIdentityStore`, and `LocationPresenceStore` to `@Observable` with `AppViewServices` dependency injection, migrated fixed fonts to Dynamic Type across primary views, and added `accessibilityIdentifier`s across core controls (`#2794`, `#2800`, `#2801`, `#2806`).
+- **Verification & release integrity:** Added the iOS `bitchatUITests` XCUITest suite with deterministic `--ui-testing` isolation, enabled macOS host-bundle tests in CI, reconciled specs/docs with shipped behavior, and published the maintainer OpenPGP release-signing key (`6B9DFE27FC3F03A9F0A53345DA12248D2C1D5C1A`) in `docs/keys/bitchat-release-signing.asc` and `docs/VERIFYING-A-BUILD.md` (`#2793`, `#2797`, `#2803`, `#2897`).
+
+---
+
 ## [2.2.3] - 2026-12-20
 
 ### Security & Privacy Hardening

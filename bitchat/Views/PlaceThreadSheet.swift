@@ -16,18 +16,15 @@ struct PlaceThreadSheet: View {
     let geohash: String
     let senderNickname: String
     let isTeleported: Bool
-    @ObservedObject var manager: LocationNotesManager
+    let manager: LocationNotesManager
 
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @ThemedPalette private var palette
 
-    private let followsStore = NostrFollowsStore.shared
-    private let profileStore = NostrProfileStore.shared
-
     /// Optional nested reply target inside the thread (nil replies directly to rootNote).
     @State private var replyTarget: LocationNotesManager.Note?
-    @State private var blockedPubkeys: Set<String> = LocalWebOfTrustService.shared.blockedNostrPubkeys()
     /// Reply whose author waits for the Block confirmation.
     @State private var replyPendingBlock: LocationNotesManager.Note?
     @State private var showReplyBlockConfirm = false
@@ -36,10 +33,15 @@ struct PlaceThreadSheet: View {
     /// Bumped when the user submits a reply so the thread scrolls down to show it.
     @State private var scrollToSubmittedReplyToken: UInt = 0
 
+    private var followsStore: NostrFollowsStore { viewServices.nostrFollowsStore }
+    private var profileStore: NostrProfileStore { viewServices.nostrProfileStore }
+    private var webOfTrust: LocalWebOfTrustService { viewServices.localWebOfTrustService }
+
     private static let threadBottomAnchorID = "place-thread-bottom"
 
     private var replies: [LocationNotesManager.Note] {
         let all = manager.replies(forRootID: rootNote.id)
+        let blockedPubkeys = webOfTrust.blockedNostrPubkeys()
         guard !blockedPubkeys.isEmpty else { return all }
         return all.filter { !blockedPubkeys.contains($0.pubkey.lowercased()) }
     }
@@ -102,7 +104,7 @@ struct PlaceThreadSheet: View {
                             reactions: manager.reactions(forNoteID: rootNote.id),
                             authorDisplayName: rootDisplayName,
                             authorNip05: profileStore.profile(for: rootNote.pubkey)?.nip05,
-                            authorTrust: LocalWebOfTrustService.shared.trust(forNostrPubkey: rootNote.pubkey),
+                            authorTrust: webOfTrust.trust(forNostrPubkey: rootNote.pubkey),
                             isFollowingAuthor: followsStore.isFollowing(rootNote.pubkey),
                             onTapAuthor: {
                                 selectedAuthorProfile = FeedAuthorProfileTarget(
@@ -124,9 +126,8 @@ struct PlaceThreadSheet: View {
                             },
                             onBlockAuthor: rootIsOwn ? nil : {
                                 let hex = rootNote.pubkey
-                                LocalWebOfTrustService.shared.blockNostrAuthor(hex)
+                                webOfTrust.blockNostrAuthor(hex)
                                 followsStore.unfollow(hex)
-                                blockedPubkeys.insert(hex.lowercased())
                                 dismiss()
                             },
                             onOpenThread: { replyTarget = nil },
@@ -182,12 +183,6 @@ struct PlaceThreadSheet: View {
             )
         }
         .themedSurface()
-        .onAppear {
-            blockedPubkeys = LocalWebOfTrustService.shared.blockedNostrPubkeys()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)) { _ in
-            blockedPubkeys = LocalWebOfTrustService.shared.blockedNostrPubkeys()
-        }
         .alert(
             replyBlockConfirmTitle,
             isPresented: $showReplyBlockConfirm,
@@ -198,15 +193,13 @@ struct PlaceThreadSheet: View {
                 role: .destructive
             ) {
                 let hex = reply.pubkey
-                LocalWebOfTrustService.shared.blockNostrAuthor(hex)
-                NostrFollowsStore.shared.unfollow(hex)
-                blockedPubkeys.insert(hex.lowercased())
+                webOfTrust.blockNostrAuthor(hex)
+                followsStore.unfollow(hex)
             }
             Button(String(localized: "common.cancel"), role: .cancel) {}
         }
         .sheet(item: $selectedAuthorProfile) { target in
             FeedAuthorProfileSheet(target: target) {
-                blockedPubkeys.insert(target.pubkeyHex.lowercased())
                 if target.pubkeyHex.lowercased() == rootNote.pubkey.lowercased() {
                     dismiss()
                 }
@@ -220,7 +213,7 @@ struct PlaceThreadSheet: View {
 
     private var replyBlockConfirmTitle: String {
         let name = replyPendingBlock.map {
-            NostrProfileStore.shared.displayName(for: $0.pubkey, fallbackNickname: $0.nickname)
+            profileStore.displayName(for: $0.pubkey, fallbackNickname: $0.nickname)
         } ?? ""
         return String(
             format: String(localized: "contact.detail.block_confirm_title", defaultValue: "Block %@?", comment: "Confirmation dialog title before blocking a contact"),
@@ -245,7 +238,7 @@ struct PlaceThreadSheet: View {
         let replySourceGeohash = reply.geohash.trimmedOrNilIfEmpty ?? geohash
         let isFollowingReplyAuthor = followsStore.isFollowing(reply.pubkey)
         let isExplicitlyFollowingReplyAuthor = followsStore.isExplicitlyFollowing(reply.pubkey)
-        let authorTrust = LocalWebOfTrustService.shared.trust(forNostrPubkey: reply.pubkey)
+        let authorTrust = webOfTrust.trust(forNostrPubkey: reply.pubkey)
         let openReplyAuthorProfile = {
             selectedAuthorProfile = FeedAuthorProfileTarget(
                 pubkeyHex: reply.pubkey,

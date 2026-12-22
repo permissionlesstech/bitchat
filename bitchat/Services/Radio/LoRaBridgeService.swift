@@ -23,9 +23,9 @@
 
 import BitFoundation
 import BitLogger
-import Combine
 @preconcurrency import CoreBluetooth
 import Foundation
+import Observation
 
 // MARK: - Models & Policy
 
@@ -693,8 +693,9 @@ extension LiveCoreBluetoothLoRaBackend: CBCentralManagerDelegate, CBPeripheralDe
 
 // MARK: - LoRaBridgeService
 
+@Observable
 @MainActor
-final class LoRaBridgeService: ObservableObject {
+final class LoRaBridgeService {
     static let shared = LoRaBridgeService()
 
     enum Limits {
@@ -718,41 +719,41 @@ final class LoRaBridgeService: ObservableObject {
         }
     }
 
-    @Published private(set) var isEnabled: Bool
-    @Published private(set) var regionPreset: LoRaRegionPreset
-    @Published private(set) var connectionState: LoRaConnectionState = .disconnected
-    @Published private(set) var discoveredDevices: [LoRaHardwareDevice] = []
-    @Published private(set) var packetsBridgedOutbound: Int = 0
-    @Published private(set) var packetsBridgedInbound: Int = 0
-    @Published private(set) var pendingOutboundCount: Int = 0
-    @Published private(set) var recentFramesInLastMinute: Int = 0
+    private(set) var isEnabled: Bool
+    private(set) var regionPreset: LoRaRegionPreset
+    private(set) var connectionState: LoRaConnectionState = .disconnected
+    private(set) var discoveredDevices: [LoRaHardwareDevice] = []
+    private(set) var packetsBridgedOutbound: Int = 0
+    private(set) var packetsBridgedInbound: Int = 0
+    private(set) var pendingOutboundCount: Int = 0
+    private(set) var recentFramesInLastMinute: Int = 0
 
-    private let backend: any LoRaRadioBackend
-    private let now: () -> Date
-    private let userDefaults: UserDefaults
-    private var reassembler = LoRaReassemblyBuffer()
-    private var seenPacketIDs: [UInt32] = []
-    private var seenPacketIDSet: Set<UInt32> = []
-    private var seenWireFrameIDs: [UInt32] = []
-    private var seenWireFrameIDSet: Set<UInt32> = []
-    private var outboundQueue: [OutboundQueueEntry] = []
-    private var sentFrameTimestamps: [Date] = []
-    private var drainTask: Task<Void, Never>?
-    private var nextOuterFrameID: UInt32 = UInt32.random(in: 1...UInt32.max)
-    private var isNotifyingCapacityAvailable = false
+    @ObservationIgnored private let backend: any LoRaRadioBackend
+    @ObservationIgnored private let now: () -> Date
+    @ObservationIgnored private let userDefaults: UserDefaults
+    @ObservationIgnored private var reassembler = LoRaReassemblyBuffer()
+    @ObservationIgnored private var seenPacketIDs: [UInt32] = []
+    @ObservationIgnored private var seenPacketIDSet: Set<UInt32> = []
+    @ObservationIgnored private var seenWireFrameIDs: [UInt32] = []
+    @ObservationIgnored private var seenWireFrameIDSet: Set<UInt32> = []
+    @ObservationIgnored private var outboundQueue: [OutboundQueueEntry] = []
+    @ObservationIgnored private var sentFrameTimestamps: [Date] = []
+    @ObservationIgnored private var drainTask: Task<Void, Never>?
+    @ObservationIgnored private var nextOuterFrameID: UInt32 = UInt32.random(in: 1...UInt32.max)
+    @ObservationIgnored private var isNotifyingCapacityAvailable = false
 
     // MARK: - Wiring (closure-injected)
 
     /// Injects a validated, reassembled `BitchatPacket` received over LoRa back
     /// into the local BLE mesh engine for decryption, display, and local relay.
-    var onInboundMeshPacket: (@MainActor (_ packet: BitchatPacket) -> Void)?
+    @ObservationIgnored var onInboundMeshPacket: (@MainActor (_ packet: BitchatPacket) -> Void)?
     /// Fired when the `.loraBridge` capability bit should be advertised/withdrawn.
-    var onAvailabilityChanged: (@MainActor (_ advertised: Bool) -> Void)?
+    @ObservationIgnored var onAvailabilityChanged: (@MainActor (_ advertised: Bool) -> Void)?
     /// Fired when a queued outbound entry drains and frees queue capacity so
     /// deferred carried courier envelopes can enter the radio queue.
-    var onOutboundCapacityAvailable: (@MainActor () -> Void)?
+    @ObservationIgnored var onOutboundCapacityAvailable: (@MainActor () -> Void)?
     /// Injectable drain scheduler for deterministic tests.
-    var scheduleDrain: (@MainActor (_ delay: TimeInterval, _ action: @escaping @MainActor @Sendable () -> Void) -> Void)?
+    @ObservationIgnored var scheduleDrain: (@MainActor (_ delay: TimeInterval, _ action: @escaping @MainActor @Sendable () -> Void) -> Void)?
 
     /// Advertise `.loraBridge` on BLE mesh only when enabled, Stealth Mode is
     /// off, AND an external LoRa radio is actively connected.
@@ -763,8 +764,9 @@ final class LoRaBridgeService: ObservableObject {
     }
 
     /// Pure read-only airtime utilization fraction in `[0, 1]`. Safe to read
-    /// during SwiftUI view updates without mutating `@Published` state.
+    /// during SwiftUI view updates without mutating observed state.
     var airtimeUtilizationFraction: Double {
+        _ = recentFramesInLastMinute
         let cutoff = now().addingTimeInterval(-Limits.airtimeWindowSeconds)
         let activeCount = sentFrameTimestamps.reduce(into: 0) { count, timestamp in
             if timestamp >= cutoff { count += 1 }
