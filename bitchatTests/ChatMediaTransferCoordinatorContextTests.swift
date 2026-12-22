@@ -635,6 +635,29 @@ struct ChatMediaTransferCoordinatorContextTests {
     }
 
     @Test @MainActor
+    func refusedTombstoneMarksOnlyACancelledSendAsFailed() {
+        let context = MockChatMediaTransferContext()
+        let coordinator = ChatMediaTransferCoordinator(context: context)
+        let sending = "media-00112233445566778899aabbccddee01"
+        let received = "media-00112233445566778899aabbccddee02"
+        context.requiredTombstoneIDs = [sending, received]
+        context.deletedMediaPersistenceResult = false
+        coordinator.registerTransfer(transferId: "uploading", messageID: sending)
+
+        coordinator.deleteMediaMessage(messageID: sending)
+        coordinator.deleteMediaMessage(messageID: received)
+
+        #expect(context.cancelledTransfers == ["uploading"])
+        #expect(context.removedMessages.isEmpty)
+        #expect(context.mediaDeletionRefusals == [sending, received])
+        #expect(context.deliveryStatusUpdates.map(\.messageID) == [sending])
+        guard case .failed = context.deliveryStatusUpdates.first?.status else {
+            Issue.record("Expected the cancelled send to be marked failed")
+            return
+        }
+    }
+
+    @Test @MainActor
     func deleteIncomingStableMediaCompletionAfterPanicIsIgnored() {
         let context = MockChatMediaTransferContext()
         let coordinator = ChatMediaTransferCoordinator(context: context)
