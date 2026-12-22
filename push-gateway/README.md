@@ -1,8 +1,8 @@
 # bitchat-push-gateway
 
-Zero-knowledge, open-source Nostr → APNs push bridge for BitChat.
+Content-blind, open-source Nostr → APNs push bridge for BitChat.
 
-- **Blind to plaintext & senders:** Watches kind-1059 gift wraps (already end-to-end encrypted and ephemeral-key signed) on BitChat's default DM relays and forwards opaque ciphertext with a generic `"New private message"` APNs alert so iOS wakes immediately (even in Low Power Mode or when force-quit).
+- **Content-blind (not strictly zero-knowledge):** Watches kind-1059 gift wraps (already end-to-end encrypted and ephemeral-key signed) on BitChat's default DM relays and forwards opaque ciphertext with a generic `"New private message"` APNs alert so iOS wakes immediately (even in Low Power Mode or when force-quit). The gateway cannot decrypt NIP-17 gift wraps or learn sender identities, while persisting active `Nostr pubkey → APNs device token` mappings (Apple-linkable) and kind-1059 `seenEventIDs` (72h deduplication) in `/data/registrations.json` (plus its companion `.wal`).
 - **30-day inactivity TTL:** Device token registrations automatically expire after 30 days without refresh (`PUSH_TTL_DAYS`, default `30`), in addition to immediate `/v1/unregister` removal and automatic APNs `410`/`Unregistered` cleanup.
 - **Cross-platform Swift:** Zero third-party dependencies on macOS (`CryptoKit` + `URLSession`), and native SwiftNIO HTTP/2 + WebSockets on Linux (`swift-crypto` + `async-http-client` + `websocket-kit`) for Fly.io deployment.
 - **Auto sandbox/production routing:** Routes Xcode Debug builds (`sandbox: true`) to `api.sandbox.push.apple.com` and TestFlight / App Store builds (`sandbox: false`) to `api.push.apple.com` automatically.
@@ -23,10 +23,12 @@ APP=bitchat-push
 fly apps create "$APP"
 fly volumes create bitchat_push_data --app "$APP" --region sjc --size 1
 
-# 3. Upload your .p8 key as an encrypted Fly secret (replace XXXXXXXXXX with your 10-char Key ID)
+# 3. Upload your .p8 key and a random cluster auth secret as encrypted Fly secrets
+# (replace XXXXXXXXXX with your 10-char Key ID)
 fly secrets set --app "$APP" \
   APNS_KEY_ID=XXXXXXXXXX \
-  APNS_KEY_BASE64="$(base64 -i ~/Downloads/AuthKey_XXXXXXXXXX.p8 | tr -d '\n')"
+  APNS_KEY_BASE64="$(base64 -i ~/Downloads/AuthKey_XXXXXXXXXX.p8 | tr -d '\n')" \
+  CLUSTER_SECRET="$(openssl rand -hex 32)"
 
 # 4. Build on Fly's remote builder & deploy
 fly deploy . --app "$APP" --config push-gateway/fly.toml --dockerfile push-gateway/Dockerfile
@@ -62,12 +64,12 @@ curl "https://${APP}.fly.dev/health"
 # Example: {"cluster_peers":6,"connected_relays":4,"ok":true,"owned_pubkeys":18,"region":"sjc","registered_pubkeys":104,"relays":4}
 ```
 
-Optional cluster environment variables (all automatic on Fly.io by default):
+Cluster environment variables (configured in the shipped `fly.toml` by default):
 - `CLUSTER_SYNC_INTERVAL_SECONDS` — peer discovery + anti-entropy sync interval (default `15`; the shipped `fly.toml` sets `60`).
-- `CLUSTER_SECRET` — explicit shared secret for `/internal/*` peer auth (defaults to a SHA-256 key derived from `APNS_KEY_BASE64`, and `/internal/*` always rejects public proxy requests carrying `Fly-Client-IP`).
-- `REQUIRE_EXPLICIT_CLUSTER_SECRET=1` — fail closed at startup if clustering is enabled and `CLUSTER_SECRET` is unset (recommended for production instead of falling back to key derivation from `APNS_KEY_BASE64`).
+- `CLUSTER_SECRET` — explicit shared secret for `/internal/*` peer auth (**required** by the shipped `fly.toml`, which sets `REQUIRE_EXPLICIT_CLUSTER_SECRET=1`; when `REQUIRE_EXPLICIT_CLUSTER_SECRET` is disabled and `CLUSTER_SECRET` is unset, falls back to a SHA-256 key derived from `APNS_KEY_BASE64`, and `/internal/*` always rejects public proxy requests carrying `Fly-Client-IP`).
+- `REQUIRE_EXPLICIT_CLUSTER_SECRET=1` — fail closed at startup if clustering is enabled and `CLUSTER_SECRET` is unset (enabled in the shipped `fly.toml` so cluster auth never falls back to key derivation from `APNS_KEY_BASE64`).
 - `INTERNAL_PORT` (and optional `INTERNAL_BIND_HOST`) — serve `/internal/*` cluster endpoints on a dedicated internal TCP port and remove `/internal/*` from the public `PORT` listener. The shipped `fly.toml` sets `8788`.
-- **Upgrading from a version without hashed tombstones or `INTERNAL_PORT`:** old and new machines cannot sync with each other. Deploy all machines at once with `fly deploy --strategy immediate`. Expect a short outage.
+- **Upgrading to explicit `CLUSTER_SECRET` (or from a version without hashed tombstones or `INTERNAL_PORT`):** old and new machines cannot sync with each other. Stage `CLUSTER_SECRET` with `fly secrets set --stage`, then deploy all machines at once with `fly deploy --strategy immediate`. Expect a short outage.
 - `CLUSTER_ENABLED=false` — disable peer discovery and run standalone.
 - `CLUSTER_SELF_URL` & `CLUSTER_PEERS` — comma-separated static peer URLs for local or non-Fly multi-node testing.
 
