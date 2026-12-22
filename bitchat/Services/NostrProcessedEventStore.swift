@@ -21,8 +21,11 @@ import os
 /// until-first-unlock file protection is the right at-rest posture — the
 /// file must also load during a locked-background restoration relaunch.
 /// Persistence is suppressed and any on-disk file is scrubbed in Stealth
-/// Mode or when private history is set to RAM-only. Wiped on panic via
-/// the dedup service's clear paths.
+/// Mode or when private history is set to RAM-only. As an intentional
+/// privacy tradeoff, relaunching in those modes can replay recent Nostr
+/// DMs within the 24h relay lookback window as unread with alerts and a
+/// repeat DELIVERED ack rather than keeping processed envelope IDs on
+/// disk. Wiped on panic via the dedup service's clear paths.
 final class NostrProcessedEventStore: @unchecked Sendable {
     private enum LoadResult {
         case loaded([String])

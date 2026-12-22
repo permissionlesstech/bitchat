@@ -400,7 +400,7 @@ final class MessageDeduplicationService {
                 }
             }
             nostrEventCache.record(eventId, value: true)
-            if nostrEventStore != nil, isNostrPersistenceEnabled {
+            if isNostrPersistenceEnabled {
                 pendingPersistIDs.append(eventId)
                 schedulePersistIfNeeded()
             }

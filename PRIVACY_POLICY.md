@@ -75,7 +75,7 @@ bitchat is designed for private, account-free communication. This policy describ
 
 ## Temporary Session Data
 
-While running, bitchat maintains active connections, routing state, deduplication state, in-memory Offline Crew Mode pins, in-memory UWB ranging samples (10-second expiry), ephemeral P2P Wi-Fi transfer sessions, LoRa bridge queues/reassembly buffers, and bounded in-memory conversation timelines. Closing the app clears active connections, in-memory Crew pins, Tri-Band Radio runtime state, and public in-memory timelines; in Stealth Mode (or when local history is turned off), private timelines are also cleared when the app closes. Closing the app does not erase the persistent stores listed above.
+While running, bitchat maintains active connections, routing state, deduplication state, in-memory Offline Crew Mode pins, in-memory UWB ranging samples (10-second expiry), ephemeral P2P Wi-Fi transfer sessions, LoRa bridge queues/reassembly buffers, and bounded in-memory conversation timelines. Closing the app clears active connections, in-memory Crew pins, Tri-Band Radio runtime state, and public in-memory timelines; in Stealth Mode (or when local history is turned off), private timelines and processed Nostr DM event IDs are also kept in RAM only (with any saved deduplication file deleted), so relaunching the app can redeliver recent Nostr DMs within the relay lookback window as unread with alerts and repeat delivery acknowledgements. Closing the app does not erase the persistent stores listed above.
 
 ## What Is Shared
 
