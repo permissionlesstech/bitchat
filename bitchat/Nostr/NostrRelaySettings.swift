@@ -25,8 +25,27 @@ enum NostrRelaySettings {
     static let maxCustomRelays = 8
 
     private static let storageKey = "nostr.customRelays"
+    private static let publishCustomRelaysInDMListKey = "nostr.publishCustomRelaysInDMList"
 
     static let didChangeNotification = Notification.Name("bitchat.nostrRelaySettingsDidChange")
+
+    /// Whether hand-added custom relays may be advertised publicly in the
+    /// account's signed NIP-17 kind-10050 DM relay list. Defaults to `false`
+    /// because custom relays are sensitive routing metadata (personal relays,
+    /// private communities, censorship-bypass endpoints) that should not be
+    /// published under the user's Nostr identity without explicit opt-in.
+    static func shouldPublishCustomRelaysInDMList(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: publishCustomRelaysInDMListKey)
+    }
+
+    static func setPublishCustomRelaysInDMList(
+        _ enabled: Bool,
+        in defaults: UserDefaults = .standard,
+        notificationCenter: NotificationCenter = .default
+    ) {
+        defaults.set(enabled, forKey: publishCustomRelaysInDMListKey)
+        notificationCenter.post(name: didChangeNotification, object: nil)
+    }
 
     enum AddFailure: Error, Equatable {
         case malformed
@@ -94,6 +113,7 @@ enum NostrRelaySettings {
     /// through, which is exactly the kind of trace a wipe should not leave.
     static func reset(in defaults: UserDefaults = .standard) {
         defaults.removeObject(forKey: storageKey)
+        defaults.removeObject(forKey: publishCustomRelaysInDMListKey)
         NotificationCenter.default.post(name: didChangeNotification, object: nil)
     }
 

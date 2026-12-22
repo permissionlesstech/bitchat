@@ -61,15 +61,16 @@ private func makeTestableViewModel(
 struct ChatViewModelInitializationTests {
 
     @Test @MainActor
-    func initialization_deletesRetiredMeshSightingsData() throws {
-        let suiteName = "chat.bitchat.tests.retiredSightings.\(UUID().uuidString)"
+    func initialization_deletesRetiredUserDefaults() throws {
+        let suiteName = "chat.bitchat.tests.retiredDefaults.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let retiredKeys = [
             "meshSightings.dayKey",
             "meshSightings.salt",
             "meshSightings.hashes",
-            "meshSightings.lastSeenAt"
+            "meshSightings.lastSeenAt",
+            "locationNotes.enabled"
         ]
         retiredKeys.forEach { defaults.set(Data([1, 2, 3]), forKey: $0) }
         let keychain = MockKeychain()
@@ -764,7 +765,8 @@ struct ChatViewModelFormattingTests {
         #expect(String(fullText.characters).hasPrefix("<@Alice#a1b2> hello"))
         let senderColor = viewModel.colorForPeer(id: PeerID(str: "00000000000000b3"), isDark: true)
         #expect(
-            message.getCachedFormattedText(
+            MessageRenderCache.shared.formattedText(
+                for: message,
                 isDark: true,
                 isSelf: false,
                 variant: ChatMessageFormatter.headerCacheNamespace + "|\(senderColor.hashValue)"
@@ -2946,6 +2948,82 @@ struct ChatViewModelPanicTests {
     }
 
     @Test @MainActor
+    func failedTransientContainerWipeRetainsRecoveryMarkersAndBlocksRestart() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            var events: [String] = []
+            let operations = PanicRecoveryOperations(
+                isPending: { false },
+                begin: {
+                    events.append("begin")
+                    return PanicRecoveryIntent(
+                        fileMarkerEstablished: true,
+                        externalMarkerEstablished: true
+                    )
+                },
+                wipeMedia: { _ in events.append("wipeMedia") },
+                wipeTransientContainers: {
+                    events.append("wipeTransient")
+                    return false
+                },
+                complete: { events.append("complete") }
+            )
+            let lifecycle = PanicNetworkLifecycle(
+                stop: { events.append("stop") },
+                restart: { events.append("restart") }
+            )
+            let (viewModel, transport) = makeTestableViewModel(
+                panicRecoveryOperations: operations,
+                panicNetworkLifecycle: lifecycle
+            )
+            let startsBeforePanic = transport.startServicesCallCount
+
+            let completed = viewModel.panicClearAllData()
+
+            #expect(!completed)
+            #expect(events == ["stop", "begin", "wipeTransient", "wipeMedia"])
+            #expect(transport.startServicesCallCount == startsBeforePanic)
+            #expect(!viewModel.networkActivationAllowed)
+        }
+    }
+
+    @Test @MainActor
+    func transientContainerWipeRunsBeforeDurablePanicCommit() async {
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            var events: [String] = []
+            let operations = PanicRecoveryOperations(
+                isPending: { false },
+                begin: {
+                    events.append("begin")
+                    return PanicRecoveryIntent(
+                        fileMarkerEstablished: true,
+                        externalMarkerEstablished: true
+                    )
+                },
+                wipeMedia: { _ in events.append("wipeMedia") },
+                wipeTransientContainers: {
+                    events.append("wipeTransient")
+                    return true
+                },
+                complete: { events.append("complete") }
+            )
+            let lifecycle = PanicNetworkLifecycle(
+                stop: { events.append("stop") },
+                restart: { events.append("restart") }
+            )
+            let (viewModel, _) = makeTestableViewModel(
+                panicRecoveryOperations: operations,
+                panicNetworkLifecycle: lifecycle
+            )
+
+            let completed = viewModel.panicClearAllData()
+
+            #expect(completed)
+            #expect(events == ["stop", "begin", "wipeTransient", "wipeMedia", "complete", "restart"])
+            #expect(viewModel.networkActivationAllowed)
+        }
+    }
+
+    @Test @MainActor
     func panicClearAllData_delegatesToTransport() async {
         await SharedStateTestGate.shared.withExclusiveAccess {
             let (viewModel, transport) = makeTestableViewModel()
@@ -3048,13 +3126,14 @@ struct ChatViewModelPanicTests {
     }
 
     @Test @MainActor
-    func panicClearAllData_clearsLegacyMeshSightingsKeys() async {
+    func panicClearAllData_clearsRetiredUserDefaults() async {
         await SharedStateTestGate.shared.withExclusiveAccess {
             let legacyKeys = [
                 "meshSightings.dayKey",
                 "meshSightings.salt",
                 "meshSightings.hashes",
-                "meshSightings.lastSeenAt"
+                "meshSightings.lastSeenAt",
+                "locationNotes.enabled"
             ]
             defer {
                 legacyKeys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
@@ -3065,6 +3144,7 @@ struct ChatViewModelPanicTests {
             UserDefaults.standard.set(Data([1, 2, 3]), forKey: "meshSightings.salt")
             UserDefaults.standard.set(["abc"], forKey: "meshSightings.hashes")
             UserDefaults.standard.set(1_700_000_000.0, forKey: "meshSightings.lastSeenAt")
+            UserDefaults.standard.set(false, forKey: "locationNotes.enabled")
 
             viewModel.panicClearAllData()
 
