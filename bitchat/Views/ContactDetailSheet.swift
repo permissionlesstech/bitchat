@@ -104,6 +104,7 @@ struct ContactDetailSheet: View {
                         avatarTint: avatarTint,
                         summary: summary,
                         fpState: fpState,
+                        isBlocked: isBlocked,
                         nostrProfile: nostrProfile
                     )
 
@@ -324,6 +325,7 @@ struct ContactDetailSheet: View {
         avatarTint: Color,
         summary: ContactProfileSummary,
         fpState: FingerprintPresentationState,
+        isBlocked: Bool,
         nostrProfile: NostrProtocol.ProfileMetadata?
     ) -> some View {
         ThemedCard {
@@ -345,7 +347,7 @@ struct ContactDetailSheet: View {
                                 .foregroundColor(palette.primary)
                                 .lineLimit(1)
 
-                            if !summary.isGeoPeer && !summary.isBridgedPeer {
+                            if !summary.isGeoPeer && !summary.isBridgedPeer && !isBlocked {
                                 if fpState.isVerified {
                                     Image(systemName: "checkmark.seal.fill")
                                         .font(.bitchatSystem(size: 14))
