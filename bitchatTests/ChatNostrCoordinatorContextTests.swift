@@ -957,6 +957,50 @@ struct ChatNostrCoordinatorContextTests {
         )
         #expect(relayManager.hasRegisteredSubscription(id: "bridge-rendezvous"))
     }
+
+    @MainActor
+    private final class DirectoryRefreshState {
+        var isForeground = true
+        var relays: [String] = []
+    }
+
+    @Test @MainActor
+    func relayDirectoryRefresh_waitsForForegroundBeforeOpeningTheLocationChannel() throws {
+        let relayManager = makeIsolatedRelayManager(hasLocationPermission: true)
+        let context = MockChatNostrContext()
+        context.nostrRelayManager = relayManager
+        context.geohashIdentities["9q8yy"] = try NostrIdentity.generate()
+        let state = DirectoryRefreshState()
+        let presence = GeoPresenceTracker(context: context)
+        let subscriptions = GeohashSubscriptionManager(
+            context: context,
+            inbound: NostrInboundPipeline(context: context, presence: presence),
+            presence: presence,
+            dependencies: GeohashSubscriptionDependencies(
+                defaultRelayManager: { relayManager },
+                closestRelays: { _, _ in state.relays },
+                isTorReady: { true },
+                isForeground: { state.isForeground },
+                rebroadcastRelayEvent: { _, _, _ in },
+                uplinkViaMesh: { _, _ in false }
+            )
+        )
+        // The channel opens before any geo relay is known, so it has no chat subscription.
+        subscriptions.switchLocationChannel(to: .location(GeohashChannel(level: .city, geohash: "9q8yy")))
+        let pending = context.geoSubscriptionID
+        #expect(pending.map { relayManager.hasRegisteredSubscription(id: $0) } != true)
+
+        state.relays = ["wss://relay.primal.net"]
+        state.isForeground = false
+        subscriptions.handleRelayDirectoryRefresh()
+        #expect(context.geoSubscriptionID == pending)
+        #expect(pending.map { relayManager.hasRegisteredSubscription(id: $0) } != true)
+
+        state.isForeground = true
+        subscriptions.handleRelayDirectoryRefresh()
+        let chatSub = try #require(context.geoSubscriptionID)
+        #expect(relayManager.hasRegisteredSubscription(id: chatSub))
+    }
 }
 
 // MARK: - GeoPresenceTracker Tests

@@ -485,8 +485,7 @@ private extension ChatViewModelBootstrapper {
             .sink { [weak viewModel] _ in
                 MainActor.assumeIsolated {
                     guard let viewModel else { return }
-                    viewModel.nostrCoordinator.subscriptions.ensureCurrentGeohashSubscribed()
-                    viewModel.nostrCoordinator.subscriptions.retryPendingSamplingSubscriptions()
+                    viewModel.nostrCoordinator.subscriptions.handleRelayDirectoryRefresh()
                 }
             }
             .store(in: &viewModel.cancellables)
