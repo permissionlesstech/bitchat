@@ -57,8 +57,12 @@ public final class RelayWatcher: @unchecked Sendable {
     /// always `>= now - 48h > reqTime - 72h`).
     public static let subscriptionSinceLookbackSeconds: TimeInterval = 72 * 60 * 60
     /// Maximum `#p` pubkeys included in a single NIP-01 `REQ` filter so relay filter caps
-    /// are never exceeded.
-    public static let defaultMaxPubkeysPerSubscription = 256
+    /// are never exceeded while keeping subscription counts well below typical relay
+    /// `max_subscriptions` limits.
+    public static let defaultMaxPubkeysPerSubscription = 512
+    /// Upper bound for adaptive per-relay chunk coalescing when a relay rejects
+    /// concurrent subscriptions with a `CLOSED` limit error.
+    public static let maxAdaptivePubkeysPerSubscription = 2_048
     /// Maximum inbound WebSocket text frame size in UTF-8 bytes accepted before JSON parsing.
     public static let defaultMaxInboundFrameBytes = 128 * 1024
     /// Default short asynchronous backoff delays for transient per-device APNs failures
@@ -99,6 +103,9 @@ public final class RelayWatcher: @unchecked Sendable {
         var pendingEOSEDSubIDs: Set<String> = []
         var pendingGeneration: UInt64 = 0
         var consecutiveClosedCount: Int = 0
+        var subscriptionLimitClosedCount: Int = 0
+        var preferCloseBeforeOpen: Bool = false
+        var adaptiveChunkSize: Int? = nil
         var consecutiveEOSEStalls: Int = 0
         var pendingIsFullRebuild: Bool = true
         var slotLiveSubID: [Int: String] = [:]
@@ -428,8 +435,25 @@ public final class RelayWatcher: @unchecked Sendable {
     private var inboundBudgetsByRelay: [String: RelayIngressBudget] = [:]
     private var deliveryTasks: [UUID: Task<Void, Never>] = [:]
     private var outboundPushBuckets: [String: OutboundPushBucket] = [:]
+    private var signatureVerificationCount: Int = 0
+    private static let eventProcessingStripeCount = 64
+    private let eventProcessingLocks: [NSLock] = (0..<RelayWatcher.eventProcessingStripeCount).map { _ in NSLock() }
     private static let maxOutboundPushBuckets = 16_384
     private static let expirySweepIntervalSeconds: TimeInterval = 3600
+
+    internal var signatureVerificationCountForTesting: Int {
+        lock.withLock { signatureVerificationCount }
+    }
+
+    private func eventProcessingLock(forEventID eventID: String) -> NSLock {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in eventID.utf8 {
+            let lower = (byte >= 0x41 && byte <= 0x5A) ? (byte &+ 32) : byte
+            hash ^= UInt64(lower)
+            hash &*= 1_099_511_628_211
+        }
+        return eventProcessingLocks[Int(hash % UInt64(eventProcessingLocks.count))]
+    }
 
     #if os(Linux)
     private struct LinuxWebSocketBox: @unchecked Sendable {
@@ -691,7 +715,7 @@ public final class RelayWatcher: @unchecked Sendable {
             let now = clock()
             let planned: (slots: [ChunkSlot], subIDs: [String])? = lock.withLock {
                 guard !isStopped else { return nil }
-                let slots = activeChunkSlotsLocked(fallbackPubkeys: fallbackPubkeys)
+                let slots = activeChunkSlotsLocked(forRelayKey: key, fallbackPubkeys: fallbackPubkeys)
                 let subIDs = reserveSubscriptionIDsLocked(count: slots.count)
                 return (slots, subIDs)
             }
@@ -829,6 +853,15 @@ public final class RelayWatcher: @unchecked Sendable {
         return slots
     }
 
+    private func activeChunkSlotsLocked(forRelayKey relayKey: String, fallbackPubkeys: [String]) -> [ChunkSlot] {
+        if let adaptiveSize = subStateByRelay[relayKey]?.adaptiveChunkSize,
+           adaptiveSize > maxPubkeysPerSubscription {
+            let activePubkeys = lastSubscribedPubkeys ?? fallbackPubkeys
+            return Self.buildChunkSlots(pubkeys: activePubkeys, chunkSize: adaptiveSize)
+        }
+        return activeChunkSlotsLocked(fallbackPubkeys: fallbackPubkeys)
+    }
+
     private func activeChunkSlotsLocked(fallbackPubkeys: [String]) -> [ChunkSlot] {
         if incrementalChunkRefresh && !logicalChunkSlots.isEmpty {
             return logicalChunkSlots
@@ -854,8 +887,15 @@ public final class RelayWatcher: @unchecked Sendable {
         relayKey: String,
         chunks: [BuiltChunk]
     ) {
+        let prev = subStateByRelay[relayKey]
         guard !chunks.isEmpty else {
-            subStateByRelay[relayKey] = RelaySubscriptionState()
+            var emptyState = RelaySubscriptionState()
+            if let prev {
+                emptyState.pendingGeneration = prev.pendingGeneration &+ 1
+                emptyState.preferCloseBeforeOpen = prev.preferCloseBeforeOpen
+                emptyState.adaptiveChunkSize = prev.adaptiveChunkSize
+            }
+            subStateByRelay[relayKey] = emptyState
             cancelEOSETimeoutLocked(forRelayKey: relayKey)
             return
         }
@@ -878,8 +918,10 @@ public final class RelayWatcher: @unchecked Sendable {
             slotBySubID: slotBySub,
             replacesLiveSubID: [:]
         )
-        if let prev = subStateByRelay[relayKey] {
+        if let prev {
             state.pendingGeneration = prev.pendingGeneration &+ 1
+            state.preferCloseBeforeOpen = prev.preferCloseBeforeOpen
+            state.adaptiveChunkSize = prev.adaptiveChunkSize
         }
         subStateByRelay[relayKey] = state
         scheduleEOSETimeoutLocked(forRelayKey: relayKey, generation: state.pendingGeneration)
@@ -983,16 +1025,31 @@ public final class RelayWatcher: @unchecked Sendable {
         let now = clock()
         let pubkeySet = Set(pubkeys)
 
-        // Phase 1 (under lock): inspect change, plan full vs incremental slots, and reserve subIDs.
-        let plan: RefreshPlan = lock.withLock {
-            guard !isStopped else { return .noOp }
+        // Phase 1 (under lock): inspect change, plan full vs incremental slots,
+        // reserve subIDs, and plan full adaptive rebuilds for any relay whose
+        // adaptive chunk size diverges from the global `logicalChunkSlots`.
+        let phase1: (plan: RefreshPlan, adaptivePlans: [Int: (slots: [ChunkSlot], subIDs: [String])]) = lock.withLock {
+            guard !isStopped else { return (.noOp, [:]) }
             if !force && lastSubscribedPubkeys == pubkeys {
                 lastSubscribedStoreGen = postReadStoreGen
                 lastSubscribedTopologyGen = effectiveTopoGen
-                return .noOp
+                return (.noOp, [:])
             }
             if pubkeys.isEmpty {
-                return .closeAll
+                return (.closeAll, [:])
+            }
+
+            var adaptivePlans: [Int: (slots: [ChunkSlot], subIDs: [String])] = [:]
+            var neededAdaptiveSizes = Set<Int>()
+            for state in subStateByRelay.values {
+                if let adaptiveSize = state.adaptiveChunkSize, adaptiveSize > maxPubkeysPerSubscription {
+                    neededAdaptiveSizes.insert(adaptiveSize)
+                }
+            }
+            for adaptiveSize in neededAdaptiveSizes.sorted() {
+                let adaptiveSlots = Self.buildChunkSlots(pubkeys: pubkeys, chunkSize: adaptiveSize)
+                let adaptiveSubIDs = reserveSubscriptionIDsLocked(count: adaptiveSlots.count)
+                adaptivePlans[adaptiveSize] = (slots: adaptiveSlots, subIDs: adaptiveSubIDs)
             }
 
             let topologyChanged = (effectiveTopoGen != nil && lastSubscribedTopologyGen != effectiveTopoGen)
@@ -1058,19 +1115,23 @@ public final class RelayWatcher: @unchecked Sendable {
 
                 let dirtySlots = updatedSlots.filter { dirtySlotIDs.contains($0.slotID) }
                 let dirtySubIDs = reserveSubscriptionIDsLocked(count: dirtySlots.count)
-                return .incremental(
-                    updatedSlots: updatedSlots,
-                    dirtySlots: dirtySlots,
-                    dirtySubIDs: dirtySubIDs,
-                    removedSlotIDs: removedSlotIDs,
-                    nextSlotID: nextSlotID
+                return (
+                    .incremental(
+                        updatedSlots: updatedSlots,
+                        dirtySlots: dirtySlots,
+                        dirtySubIDs: dirtySubIDs,
+                        removedSlotIDs: removedSlotIDs,
+                        nextSlotID: nextSlotID
+                    ),
+                    adaptivePlans
                 )
             } else {
                 let slots = partitionIntoChunkSlots(pubkeys, startingSlotID: 0)
                 let subIDs = reserveSubscriptionIDsLocked(count: slots.count)
-                return .fullRebuild(slots: slots, subIDs: subIDs, nextSlotID: slots.count)
+                return (.fullRebuild(slots: slots, subIDs: subIDs, nextSlotID: slots.count), adaptivePlans)
             }
         }
+        let plan = phase1.plan
 
         // Phase 2 (UNLOCKED): serialize REQ JSON frames without blocking inbound relay handling.
         let builtChunks: [BuiltChunk]
@@ -1084,6 +1145,14 @@ public final class RelayWatcher: @unchecked Sendable {
             guard !builtChunks.isEmpty else { return }
         case .incremental(_, let dirtySlots, let dirtySubIDs, _, _):
             builtChunks = serializeBuiltChunks(slots: dirtySlots, subIDs: dirtySubIDs, now: now)
+        }
+        var adaptiveBuiltChunksBySize: [Int: [BuiltChunk]] = [:]
+        for (adaptiveSize, adaptivePlan) in phase1.adaptivePlans {
+            adaptiveBuiltChunksBySize[adaptiveSize] = serializeBuiltChunks(
+                slots: adaptivePlan.slots,
+                subIDs: adaptivePlan.subIDs,
+                now: now
+            )
         }
 
         // Phase 3 (under lock): commit state and gather outbound frame batches.
@@ -1126,12 +1195,24 @@ public final class RelayWatcher: @unchecked Sendable {
                 logicalSlotSubIDs = Dictionary(uniqueKeysWithValues: builtChunks.map { ($0.slotID, $0.subID) })
                 for (url, ws) in socketsByURL {
                     let key = url.absoluteString
-                    let frames = openPendingSubscriptionsLocked(newChunks: builtChunks, forRelayKey: key)
-                    outgoingSockets.append((ws, frames))
+                    let frames = applyRefreshToRelayLocked(
+                        relayKey: key,
+                        isFullRebuild: true,
+                        globalBuiltChunks: builtChunks,
+                        removedSlotIDs: [],
+                        adaptiveBuiltChunksBySize: adaptiveBuiltChunksBySize
+                    )
+                    if !frames.isEmpty { outgoingSockets.append((ws, frames)) }
                 }
                 for (key, sender) in simulatedSendersByRelay {
-                    let frames = openPendingSubscriptionsLocked(newChunks: builtChunks, forRelayKey: key)
-                    outgoingSimulated.append((sender, frames))
+                    let frames = applyRefreshToRelayLocked(
+                        relayKey: key,
+                        isFullRebuild: true,
+                        globalBuiltChunks: builtChunks,
+                        removedSlotIDs: [],
+                        adaptiveBuiltChunksBySize: adaptiveBuiltChunksBySize
+                    )
+                    if !frames.isEmpty { outgoingSimulated.append((sender, frames)) }
                 }
                 logicalActiveSubIDs = builtChunks.map(\.subID)
                 outgoingLogicalFrames.append(contentsOf: builtChunks.map(\.frame))
@@ -1141,18 +1222,22 @@ public final class RelayWatcher: @unchecked Sendable {
                 nextChunkSlotID = nextSlotID
                 for (url, ws) in socketsByURL {
                     let key = url.absoluteString
-                    let frames = applyIncrementalChunkUpdateLocked(
-                        dirtyChunks: builtChunks,
+                    let frames = applyRefreshToRelayLocked(
+                        relayKey: key,
+                        isFullRebuild: false,
+                        globalBuiltChunks: builtChunks,
                         removedSlotIDs: removedSlotIDs,
-                        forRelayKey: key
+                        adaptiveBuiltChunksBySize: adaptiveBuiltChunksBySize
                     )
                     if !frames.isEmpty { outgoingSockets.append((ws, frames)) }
                 }
                 for (key, sender) in simulatedSendersByRelay {
-                    let frames = applyIncrementalChunkUpdateLocked(
-                        dirtyChunks: builtChunks,
+                    let frames = applyRefreshToRelayLocked(
+                        relayKey: key,
+                        isFullRebuild: false,
+                        globalBuiltChunks: builtChunks,
                         removedSlotIDs: removedSlotIDs,
-                        forRelayKey: key
+                        adaptiveBuiltChunksBySize: adaptiveBuiltChunksBySize
                     )
                     if !frames.isEmpty { outgoingSimulated.append((sender, frames)) }
                 }
@@ -1207,12 +1292,24 @@ public final class RelayWatcher: @unchecked Sendable {
                 logicalSlotSubIDs = Dictionary(uniqueKeysWithValues: builtChunks.map { ($0.slotID, $0.subID) })
                 for (url, sender) in sendersByURL {
                     let key = url.absoluteString
-                    let frames = openPendingSubscriptionsLocked(newChunks: builtChunks, forRelayKey: key)
-                    outgoingSenders.append((sender, frames))
+                    let frames = applyRefreshToRelayLocked(
+                        relayKey: key,
+                        isFullRebuild: true,
+                        globalBuiltChunks: builtChunks,
+                        removedSlotIDs: [],
+                        adaptiveBuiltChunksBySize: adaptiveBuiltChunksBySize
+                    )
+                    if !frames.isEmpty { outgoingSenders.append((sender, frames)) }
                 }
                 for (key, sender) in simulatedSendersByRelay {
-                    let frames = openPendingSubscriptionsLocked(newChunks: builtChunks, forRelayKey: key)
-                    outgoingSimulated.append((sender, frames))
+                    let frames = applyRefreshToRelayLocked(
+                        relayKey: key,
+                        isFullRebuild: true,
+                        globalBuiltChunks: builtChunks,
+                        removedSlotIDs: [],
+                        adaptiveBuiltChunksBySize: adaptiveBuiltChunksBySize
+                    )
+                    if !frames.isEmpty { outgoingSimulated.append((sender, frames)) }
                 }
                 logicalActiveSubIDs = builtChunks.map(\.subID)
                 outgoingLogicalFrames.append(contentsOf: builtChunks.map(\.frame))
@@ -1222,18 +1319,22 @@ public final class RelayWatcher: @unchecked Sendable {
                 nextChunkSlotID = nextSlotID
                 for (url, sender) in sendersByURL {
                     let key = url.absoluteString
-                    let frames = applyIncrementalChunkUpdateLocked(
-                        dirtyChunks: builtChunks,
+                    let frames = applyRefreshToRelayLocked(
+                        relayKey: key,
+                        isFullRebuild: false,
+                        globalBuiltChunks: builtChunks,
                         removedSlotIDs: removedSlotIDs,
-                        forRelayKey: key
+                        adaptiveBuiltChunksBySize: adaptiveBuiltChunksBySize
                     )
                     if !frames.isEmpty { outgoingSenders.append((sender, frames)) }
                 }
                 for (key, sender) in simulatedSendersByRelay {
-                    let frames = applyIncrementalChunkUpdateLocked(
-                        dirtyChunks: builtChunks,
+                    let frames = applyRefreshToRelayLocked(
+                        relayKey: key,
+                        isFullRebuild: false,
+                        globalBuiltChunks: builtChunks,
                         removedSlotIDs: removedSlotIDs,
-                        forRelayKey: key
+                        adaptiveBuiltChunksBySize: adaptiveBuiltChunksBySize
                     )
                     if !frames.isEmpty { outgoingSimulated.append((sender, frames)) }
                 }
@@ -1276,7 +1377,13 @@ public final class RelayWatcher: @unchecked Sendable {
             #endif
             guard hasTransport else { return nil }
             guard !pubkeys.isEmpty else { return ([], []) }
-            let slots = activeChunkSlotsLocked(fallbackPubkeys: pubkeys)
+            let relayAdaptiveChunk = subStateByRelay[relayKey]?.adaptiveChunkSize
+            let slots: [ChunkSlot]
+            if let relayAdaptiveChunk, relayAdaptiveChunk > maxPubkeysPerSubscription {
+                slots = Self.buildChunkSlots(pubkeys: pubkeys, chunkSize: relayAdaptiveChunk)
+            } else {
+                slots = activeChunkSlotsLocked(fallbackPubkeys: pubkeys)
+            }
             let subIDs = reserveSubscriptionIDsLocked(count: slots.count)
             return (slots, subIDs)
         }
@@ -1382,8 +1489,11 @@ public final class RelayWatcher: @unchecked Sendable {
     ) -> [String] {
         var state = subStateByRelay[key] ?? RelaySubscriptionState()
         var frames: [String] = []
-        // Close any superseded pending chunks that never finished EOSE as a full generation,
-        // while keeping `liveSubIDs` open (make-before-break) until all new chunks hit EOSE.
+        // Close any superseded pending chunks that never finished EOSE as a full generation.
+        // Normally keeps `liveSubIDs` open (make-before-break) until all new chunks hit EOSE;
+        // when this relay previously rejected subscriptions due to `max_subscriptions` limits
+        // (`preferCloseBeforeOpen == true`), close old live subs FIRST so peak open `REQ`s
+        // never double during rebuilds.
         let supersededPending = state.pendingSubIDs
             .union(state.pendingEOSEDSubIDs)
             .subtracting(state.liveSubIDs)
@@ -1392,6 +1502,16 @@ public final class RelayWatcher: @unchecked Sendable {
             frames.append(makeCloseFrame(subID: oldPending))
             state.slotBySubID.removeValue(forKey: oldPending)
             state.replacesLiveSubID.removeValue(forKey: oldPending)
+        }
+        if state.preferCloseBeforeOpen && !state.liveSubIDs.isEmpty {
+            let oldLive = state.liveSubIDs.sorted()
+            for oldID in oldLive {
+                frames.append(makeCloseFrame(subID: oldID))
+                state.slotBySubID.removeValue(forKey: oldID)
+                state.replacesLiveSubID.removeValue(forKey: oldID)
+            }
+            state.liveSubIDs.removeAll()
+            state.slotLiveSubID.removeAll()
         }
         state.pendingSubIDs = Set(newChunks.map(\.subID))
         state.pendingEOSEDSubIDs.removeAll()
@@ -1453,6 +1573,11 @@ public final class RelayWatcher: @unchecked Sendable {
                 state.replacesLiveSubID.removeValue(forKey: oldPending)
                 frames.append(makeCloseFrame(subID: oldPending))
             }
+            if state.preferCloseBeforeOpen, let liveID = state.slotLiveSubID.removeValue(forKey: chunk.slotID) {
+                state.liveSubIDs.remove(liveID)
+                state.slotBySubID.removeValue(forKey: liveID)
+                frames.append(makeCloseFrame(subID: liveID))
+            }
             state.slotPendingSubID[chunk.slotID] = chunk.subID
             state.slotBySubID[chunk.subID] = chunk.slotID
             state.pendingSubIDs.insert(chunk.subID)
@@ -1474,6 +1599,35 @@ public final class RelayWatcher: @unchecked Sendable {
         return frames
     }
 
+    /// Applies a global refresh plan to a single relay. Relays with an adaptive chunk size
+    /// larger than `maxPubkeysPerSubscription` use their own coalesced slot layout rather
+    /// than the smaller global `logicalChunkSlots`, so they must be rebuilt with their
+    /// adaptive chunks rather than patched with incompatible global incremental diffs.
+    private func applyRefreshToRelayLocked(
+        relayKey: String,
+        isFullRebuild: Bool,
+        globalBuiltChunks: [BuiltChunk],
+        removedSlotIDs: Set<Int>,
+        adaptiveBuiltChunksBySize: [Int: [BuiltChunk]]
+    ) -> [String] {
+        if let adaptiveSize = subStateByRelay[relayKey]?.adaptiveChunkSize,
+           adaptiveSize > maxPubkeysPerSubscription {
+            if let adaptiveChunks = adaptiveBuiltChunksBySize[adaptiveSize], !adaptiveChunks.isEmpty {
+                return openPendingSubscriptionsLocked(newChunks: adaptiveChunks, forRelayKey: relayKey)
+            }
+            scheduleClosedRecoveryLocked(forRelayKey: relayKey, backoffExponent: 0)
+            return []
+        }
+        if isFullRebuild {
+            return openPendingSubscriptionsLocked(newChunks: globalBuiltChunks, forRelayKey: relayKey)
+        }
+        return applyIncrementalChunkUpdateLocked(
+            dirtyChunks: globalBuiltChunks,
+            removedSlotIDs: removedSlotIDs,
+            forRelayKey: relayKey
+        )
+    }
+
     private func cancelEOSETimeoutLocked(forRelayKey key: String) {
         if let existing = eoseTimersByRelay.removeValue(forKey: key) {
             existing.cancel()
@@ -1491,7 +1645,7 @@ public final class RelayWatcher: @unchecked Sendable {
         subscriptionQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: workItem)
     }
 
-    private func scheduleClosedRecoveryLocked(forRelayKey key: String) {
+    private func scheduleClosedRecoveryLocked(forRelayKey key: String, backoffExponent: Int = 0) {
         guard !isStopped, closedRecoveryWorkItemsByRelay[key] == nil else { return }
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
@@ -1501,8 +1655,41 @@ public final class RelayWatcher: @unchecked Sendable {
             self.recoverSingleRelayOnSubscriptionQueue(relayKey: key)
         }
         closedRecoveryWorkItemsByRelay[key] = workItem
-        let delayMs = max(10, Int((closedRecoveryDelaySeconds * 1000).rounded()))
+        let clampedExp = max(0, min(4, backoffExponent))
+        let scaledDelay = min(
+            reconnectMaxDelaySeconds,
+            closedRecoveryDelaySeconds * pow(2.0, Double(clampedExp))
+        )
+        let delayMs = max(10, Int((scaledDelay * 1000).rounded()))
         subscriptionQueue.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: workItem)
+    }
+
+    private static func buildChunkSlots(pubkeys: [String], chunkSize: Int) -> [ChunkSlot] {
+        let size = max(1, chunkSize)
+        var slots: [ChunkSlot] = []
+        slots.reserveCapacity((pubkeys.count + size - 1) / size)
+        var idx = 0
+        var slotID = 0
+        while idx < pubkeys.count {
+            let end = min(idx + size, pubkeys.count)
+            slots.append(ChunkSlot(slotID: slotID, pubkeys: Array(pubkeys[idx..<end])))
+            slotID += 1
+            idx = end
+        }
+        return slots
+    }
+
+    internal static func isSubscriptionLimitClosedReason(_ reason: String) -> Bool {
+        let lowered = reason.lowercased()
+        if lowered.contains("too many")
+            || lowered.contains("max_sub")
+            || lowered.contains("max sub")
+            || lowered.contains("subscription limit")
+            || lowered.contains("rate-limit")
+            || lowered.contains("rate limit") {
+            return true
+        }
+        return lowered.contains("subscription") && lowered.contains("limit")
     }
 
     private func makeCloseFrame(subID: String) -> String {
@@ -1661,7 +1848,7 @@ public final class RelayWatcher: @unchecked Sendable {
                 let now = self.clock()
                 let planned: (slots: [ChunkSlot], subIDs: [String])? = self.lock.withLock {
                     guard self.isRunning, self.runEpoch == epoch else { return nil }
-                    let slots = self.activeChunkSlotsLocked(fallbackPubkeys: pubkeys)
+                    let slots = self.activeChunkSlotsLocked(forRelayKey: relayKey, fallbackPubkeys: pubkeys)
                     let subIDs = self.reserveSubscriptionIDsLocked(count: slots.count)
                     return (slots, subIDs)
                 }
@@ -1728,7 +1915,7 @@ public final class RelayWatcher: @unchecked Sendable {
             let now = clock()
             let planned: (slots: [ChunkSlot], subIDs: [String])? = lock.withLock {
                 guard isRunning, runEpoch == epoch else { return nil }
-                let slots = activeChunkSlotsLocked(fallbackPubkeys: pubkeys)
+                let slots = activeChunkSlotsLocked(forRelayKey: relayKey, fallbackPubkeys: pubkeys)
                 let subIDs = reserveSubscriptionIDsLocked(count: slots.count)
                 return (slots, subIDs)
             }
@@ -2089,16 +2276,32 @@ public final class RelayWatcher: @unchecked Sendable {
 
         // Fast read-only precheck: if every registered device for this recipient has ALREADY
         // been permanently delivered OR currently has an active in-flight delivery for `eventID`,
-        // skip redundant BIP-340 verification across sibling relays while still allowing partial
-        // retries when any device failed transiently.
-        let allAlreadyHandled = deliveries.allSatisfy { _, devices in
-            devices.allSatisfy { store.isDeliveredOrInFlight(eventID: eventID, deviceToken: $0.token, now: currentNow) }
+        // skip redundant BIP-340 verification and per-event lock acquisition across sibling relays
+        // while still allowing partial retries when any device failed transiently.
+        let storeRef = self.store
+        let areAllDevicesHandled: () -> Bool = {
+            deliveries.allSatisfy { _, devices in
+                devices.allSatisfy { storeRef.isDeliveredOrInFlight(eventID: eventID, deviceToken: $0.token, now: currentNow) }
+            }
         }
-        guard !allAlreadyHandled else { return }
+        guard !areAllDevicesHandled() else { return }
+
+        // Serialize verification, delivery claiming, and outbound rate-limit charging per
+        // `eventID` stripe so concurrent sibling relays delivering the same gift wrap verify
+        // BIP-340 at most once, never split multi-device claims, and never double-charge the
+        // recipient's push quota—while forged frames never poison dedup for genuine events.
+        let eventLock = eventProcessingLock(forEventID: eventID)
+        eventLock.lock()
+        defer { eventLock.unlock() }
+
+        guard !areAllDevicesHandled() else { return }
 
         // Verify canonical NIP-01 event ID and BIP-340 Schnorr signature BEFORE accepting
         // or recording in the persisted seenEventIDs cache (stops rogue relays from
         // forging APNs spam or evicting the 8,192-entry dedup table).
+        lock.withLock {
+            signatureVerificationCount &+= 1
+        }
         guard NIP98Verifier.verifyNostrEventSignature(
             id: eventID,
             pubkey: ephemeralPubkey,
@@ -2112,26 +2315,42 @@ public final class RelayWatcher: @unchecked Sendable {
             return
         }
 
-        let storeRef = self.store
         // Avoid retaining up to 128 KiB of ciphertext per in-flight APNs retry when it already
         // exceeds APNSClient's 4 KiB envelope cap (APNSClient strips `gw` and sends `gw_oversized`).
         let deliveryCiphertext = ciphertext.utf8.count > APNSClient.maxAPNSBodyBytes
             ? Self.oversizedCiphertextSentinel
             : ciphertext
         for (pubkey, devices) in deliveries {
-            // Per-pubkey outbound push rate limit (checked post-signature so forged frames
-            // cannot exhaust a legitimate recipient's push quota).
-            guard allowOutboundPush(forPubkey: pubkey, now: currentNow) else {
+            let availableSlots: Int = lock.withLock {
+                guard !isStopped else { return 0 }
+                return max(0, maxQueuedDeliveryTasks - deliveryTasks.count)
+            }
+            guard availableSlots > 0 else { return }
+
+            // Atomically claim unclaimed devices BEFORE charging `allowOutboundPush` so
+            // already-delivered or in-flight duplicates never burn outbound push quota.
+            var claimedDevices: [DeviceRegistration] = []
+            claimedDevices.reserveCapacity(min(devices.count, availableSlots))
+            for device in devices {
+                guard claimedDevices.count < availableSlots else { break }
+                if storeRef.tryBeginDelivery(eventID: eventID, deviceToken: device.token, now: currentNow) {
+                    claimedDevices.append(device)
+                }
+            }
+            guard !claimedDevices.isEmpty else {
                 continue
             }
-            for device in devices {
-                let canSchedule: Bool = lock.withLock {
-                    !isStopped && deliveryTasks.count < maxQueuedDeliveryTasks
+
+            // Per-pubkey outbound push rate limit (checked post-signature AND post-claim so
+            // neither forged frames nor duplicate sibling-relay frames burn push quota).
+            guard allowOutboundPush(forPubkey: pubkey, now: currentNow) else {
+                for device in claimedDevices {
+                    storeRef.clearInFlight(eventID: eventID, deviceToken: device.token)
                 }
-                guard canSchedule else { return }
-                guard storeRef.tryBeginDelivery(eventID: eventID, deviceToken: device.token, now: currentNow) else {
-                    continue
-                }
+                continue
+            }
+
+            for device in claimedDevices {
                 let initialToken = device.token
                 let taskID = UUID()
                 let scheduled = lock.withLock { () -> Bool in
@@ -2301,6 +2520,7 @@ public final class RelayWatcher: @unchecked Sendable {
         guard var state = subStateByRelay[relayKey], state.pendingSubIDs.contains(subID) else { return [] }
         state.pendingSubIDs.remove(subID)
         state.consecutiveClosedCount = 0
+        state.subscriptionLimitClosedCount = 0
         state.consecutiveEOSEStalls = 0
         if let url = URL(string: relayKey) {
             reconnectAttemptByURL[url] = 0
@@ -2344,6 +2564,7 @@ public final class RelayWatcher: @unchecked Sendable {
 
     private func applyClosedLocked(
         subID: String,
+        reason: String,
         relayKey: String,
         hasRealTransport: Bool
     ) -> (closeFrames: [String], shouldForceReconnect: Bool)? {
@@ -2387,7 +2608,24 @@ public final class RelayWatcher: @unchecked Sendable {
 
         state.consecutiveClosedCount += 1
         var shouldForceReconnect = false
-        if state.consecutiveClosedCount >= 3 && hasRealTransport {
+        if Self.isSubscriptionLimitClosedReason(reason) {
+            // Relay hit a subscription/rate limit: stop make-before-break doubling,
+            // coalesce chunks adaptively for this relay, and back off recovery
+            // instead of force-reconnecting in a tight thrash loop with identical chunks.
+            state.preferCloseBeforeOpen = true
+            state.subscriptionLimitClosedCount += 1
+            let currentEffective = max(maxPubkeysPerSubscription, state.adaptiveChunkSize ?? maxPubkeysPerSubscription)
+            let cap = max(Self.maxAdaptivePubkeysPerSubscription, maxPubkeysPerSubscription)
+            state.adaptiveChunkSize = min(cap, currentEffective * 2)
+            if state.liveSubIDs.isEmpty && state.subscriptionLimitClosedCount >= 5 && hasRealTransport {
+                shouldForceReconnect = true
+            } else {
+                scheduleClosedRecoveryLocked(
+                    forRelayKey: relayKey,
+                    backoffExponent: state.subscriptionLimitClosedCount - 1
+                )
+            }
+        } else if state.consecutiveClosedCount >= 3 && hasRealTransport {
             shouldForceReconnect = true
         } else {
             scheduleClosedRecoveryLocked(forRelayKey: relayKey)
@@ -2508,7 +2746,7 @@ public final class RelayWatcher: @unchecked Sendable {
             var closeFramesAndSim: (@Sendable (String) -> Void, [String])?
             lock.withLock {
                 let hasReal = URL(string: relayKey).flatMap { socketsByURL[$0] } != nil
-                guard let outcome = applyClosedLocked(subID: subID, relayKey: relayKey, hasRealTransport: hasReal) else {
+                guard let outcome = applyClosedLocked(subID: subID, reason: reason, relayKey: relayKey, hasRealTransport: hasReal) else {
                     return
                 }
                 shouldForceReconnect = outcome.shouldForceReconnect
@@ -2532,7 +2770,7 @@ public final class RelayWatcher: @unchecked Sendable {
             var closeFramesAndSim: (@Sendable (String) -> Void, [String])?
             lock.withLock {
                 let hasReal = URL(string: relayKey).flatMap { tasksByURL[$0] } != nil
-                guard let outcome = applyClosedLocked(subID: subID, relayKey: relayKey, hasRealTransport: hasReal) else {
+                guard let outcome = applyClosedLocked(subID: subID, reason: reason, relayKey: relayKey, hasRealTransport: hasReal) else {
                     return
                 }
                 shouldForceReconnect = outcome.shouldForceReconnect
