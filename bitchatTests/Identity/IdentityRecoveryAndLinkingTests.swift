@@ -15,6 +15,25 @@ import Testing
 
 struct IdentityRecoveryAndLinkingTests {
 
+    /// Dedicated serial `.utility`-QoS queue so Debug (`-Onone`) `scrypt`
+    /// derivations (`N = 16,384` / `32,768`, 2–5s each) never block Swift
+    /// Concurrency's 3-thread cooperative pool on CI runners and starve
+    /// parallel `async` tests.
+    private static let scryptOffloadQueue = DispatchQueue(
+        label: "chat.bitchat.tests.scrypt-offload",
+        qos: .utility
+    )
+
+    private static func runOffCooperativePool<T: Sendable>(
+        _ work: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            scryptOffloadQueue.async {
+                continuation.resume(with: Result(catching: work))
+            }
+        }
+    }
+
     private func makeTestPayload() throws -> IdentityBackupPayload {
         let noise = Curve25519.KeyAgreement.PrivateKey()
         let ed = Curve25519.Signing.PrivateKey()
@@ -104,6 +123,97 @@ struct IdentityRecoveryAndLinkingTests {
         #expect(replaced?.privateKey == payload.nostrPrivateKey)
     }
 
+    @Test @MainActor func restoringAnOlderBackupKeepsTheNewerGroupEpoch() throws {
+        let payload = try makeTestPayload()
+        let keychain = PreviewKeychainManager()
+        let bridge = NostrIdentityBridge(keychain: keychain)
+        let groupStore = GroupStore(keychain: keychain, persistsToDisk: false)
+        let favorites = FavoritesPersistenceService(keychain: keychain)
+        _ = try IdentityRecoveryKit.restore(
+            payload: payload,
+            keychain: keychain,
+            idBridge: bridge,
+            favorites: favorites,
+            groupStore: groupStore
+        )
+
+        // The group moves on after the backup was made, for example a member was removed.
+        var newer = try #require(payload.groups.first?.group)
+        newer.epoch = 3
+        let newerKey = Data(repeating: 0xBB, count: 32)
+        _ = groupStore.upsert(newer, key: newerKey)
+
+        // Restoring the same older backup again must not move the group back to epoch 2.
+        _ = try IdentityRecoveryKit.restore(
+            payload: payload,
+            keychain: keychain,
+            idBridge: bridge,
+            favorites: favorites,
+            groupStore: groupStore
+        )
+        #expect(groupStore.group(withID: newer.groupID)?.epoch == 3)
+        #expect(groupStore.key(forGroupID: newer.groupID) == newerKey)
+    }
+
+    @Test @MainActor func restoreBeforeTheLaunchLoadFinishesKeepsTheNewerGroupEpoch() throws {
+        let payload = try makeTestPayload()
+        let keychain = PreviewKeychainManager()
+        let disk = try GroupsOnDisk()
+        defer { disk.remove() }
+        let (newer, newerKey) = try disk.storeNewerGroup(from: payload, keychain: keychain)
+
+        // A cold launch: the roster read has not finished when the restore runs.
+        let groupStore = GroupStore(
+            keychain: keychain,
+            fileURL: disk.fileURL,
+            defaults: disk.defaults,
+            notificationCenter: NotificationCenter(),
+            loadSynchronously: false,
+            readRosterAsync: { _ in }
+        )
+        #expect(groupStore.group(withID: newer.groupID) == nil)
+
+        _ = try IdentityRecoveryKit.restore(
+            payload: payload,
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: keychain),
+            favorites: FavoritesPersistenceService(keychain: keychain),
+            groupStore: groupStore
+        )
+        #expect(groupStore.group(withID: newer.groupID)?.epoch == 3)
+        #expect(groupStore.key(forGroupID: newer.groupID) == newerKey)
+    }
+
+    @Test @MainActor func restoreAfterALockedLaunchKeepsTheNewerGroupEpoch() throws {
+        let payload = try makeTestPayload()
+        let keychain = MockKeychain()
+        let disk = try GroupsOnDisk()
+        defer { disk.remove() }
+        let (newer, newerKey) = try disk.storeNewerGroup(from: payload, keychain: keychain)
+
+        // The launch load fails because the device is locked; the user unlocks it later.
+        keychain.simulatedReadError = .deviceLocked
+        keychain.simulatedReadErrorKeys = ["groupStoreEncryptionKey"]
+        let groupStore = GroupStore(
+            keychain: keychain,
+            fileURL: disk.fileURL,
+            defaults: disk.defaults,
+            notificationCenter: NotificationCenter()
+        )
+        #expect(groupStore.group(withID: newer.groupID) == nil)
+        keychain.simulatedReadError = nil
+
+        _ = try IdentityRecoveryKit.restore(
+            payload: payload,
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: keychain),
+            favorites: FavoritesPersistenceService(keychain: keychain),
+            groupStore: groupStore
+        )
+        #expect(groupStore.group(withID: newer.groupID)?.epoch == 3)
+        #expect(groupStore.key(forGroupID: newer.groupID) == newerKey)
+    }
+
     @Test @MainActor func deviceLinkingPinOfferExpiryAndPanicWipe() throws {
         var clock = Date(timeIntervalSince1970: 1_800_000_000)
         let primaryKeychain = PreviewKeychainManager()
@@ -152,6 +262,72 @@ struct IdentityRecoveryAndLinkingTests {
         // Panic wipe clears linked devices
         primaryService.resetForPanic()
         #expect(!primaryService.hasLinkedDevices)
+    }
+
+    @Test @MainActor func removedLinkedDeviceIsNotSilentlyRelinkedBySelfCopy() throws {
+        let keychain = PreviewKeychainManager()
+        let service = DeviceLinkingService(keychain: keychain, now: { Date(timeIntervalSince1970: 1_800_000_000) })
+
+        // A self-copy from a sibling with our keys records an implicit linked device.
+        #expect(service.recordImplicitLinkedDeviceIfNeeded())
+        let sibling = try #require(service.linkedDevices.first)
+
+        // After the user removes it, its next self-copy must not link it again.
+        service.removeLinkedDevice(id: sibling.id)
+        #expect(!service.recordImplicitLinkedDeviceIfNeeded())
+        #expect(service.linkedDevices.isEmpty)
+
+        // The block survives a relaunch; a panic wipe clears it.
+        let relaunched = DeviceLinkingService(keychain: keychain, now: { Date(timeIntervalSince1970: 1_800_000_000) })
+        #expect(!relaunched.recordImplicitLinkedDeviceIfNeeded())
+        relaunched.resetForPanic()
+        #expect(relaunched.recordImplicitLinkedDeviceIfNeeded())
+    }
+
+    @Test @MainActor func selfCopyAfterUnlinkDoesNotConfirmAPendingOffer() throws {
+        let keychain = PreviewKeychainManager()
+        let service = DeviceLinkingService(keychain: keychain, now: { Date(timeIntervalSince1970: 1_800_000_000) })
+        #expect(service.recordImplicitLinkedDeviceIfNeeded())
+        service.removeLinkedDevice(id: try #require(service.linkedDevices.first).id)
+
+        // The user starts linking a new device. The next self-copy may still come from the removed one.
+        let offer = try service.createLinkOffer(payload: makeTestPayload(), sourceDeviceName: "Mac", sourcePlatform: "macOS")
+        #expect(!service.recordImplicitLinkedDeviceIfNeeded())
+        #expect(service.linkedDevices.isEmpty)
+        #expect(service.pendingOffers.map(\.id) == [offer.id])
+
+        // The user confirms the new link in the linking sheet, which lifts the block.
+        #expect(service.confirmLinkOffer(id: offer.id))
+        #expect(service.linkedDevices.map(\.id) == [offer.id])
+        #expect(keychain.getIdentityKey(forKey: DeviceLinkingService.implicitRelinkBlockedKey) == nil)
+    }
+
+    @Test @MainActor func unreadableUnlinkMarkerStillBlocksRelink() throws {
+        let keychain = MockKeychain()
+        let service = DeviceLinkingService(keychain: keychain, now: { Date(timeIntervalSince1970: 1_800_000_000) })
+        #expect(service.recordImplicitLinkedDeviceIfNeeded())
+        service.removeLinkedDevice(id: try #require(service.linkedDevices.first).id)
+
+        // After a relaunch the marker cannot be read, for example because the device is locked.
+        keychain.simulatedReadError = .deviceLocked
+        keychain.simulatedReadErrorKeys = [DeviceLinkingService.implicitRelinkBlockedKey]
+        let relaunched = DeviceLinkingService(keychain: keychain, now: { Date(timeIntervalSince1970: 1_800_000_000) })
+        #expect(!relaunched.recordImplicitLinkedDeviceIfNeeded())
+        #expect(relaunched.linkedDevices.isEmpty)
+    }
+
+    @Test @MainActor func failedUnlinkMarkerWriteStillBlocksRelink() throws {
+        let keychain = SelectiveFailingKeychain(wrapped: PreviewKeychainManager())
+        let service = DeviceLinkingService(keychain: keychain, now: { Date(timeIntervalSince1970: 1_800_000_000) })
+        #expect(service.recordImplicitLinkedDeviceIfNeeded())
+
+        // The Keychain refuses the marker, for example because storage is full.
+        keychain.failNextSaveKey = DeviceLinkingService.implicitRelinkBlockedKey
+        service.removeLinkedDevice(id: try #require(service.linkedDevices.first).id)
+        #expect(keychain.getIdentityKey(forKey: DeviceLinkingService.implicitRelinkBlockedKey) == nil)
+
+        #expect(!service.recordImplicitLinkedDeviceIfNeeded())
+        #expect(service.linkedDevices.isEmpty)
     }
 
     @Test @MainActor func failedRestoreRollsBackPreviousIdentityKeys() throws {
@@ -281,6 +457,261 @@ struct IdentityRecoveryAndLinkingTests {
         #expect(throws: IdentityRecoveryError.invalidBackupFormat) {
             _ = try IdentityRecoveryKit.open(encoded: "bitchat-backup-v1:AAAA", passphrase: "passphrase-long")
         }
+        #expect(throws: IdentityRecoveryError.invalidBackupFormat) {
+            _ = try IdentityRecoveryKit.open(encoded: "bitchat-backup-v2:AAAA", passphrase: "passphrase-long")
+        }
+    }
+
+    @Test func scryptMatchesOfficialRFC7914TestVectorsAndValidatesParameters() async throws {
+        // RFC 7914 Section 12 Vector 1: P="", S="", N=16, r=1, p=1, dkLen=64
+        let v1 = try await Self.runOffCooperativePool {
+            try ScryptKDF.deriveKey(
+                password: [],
+                salt: [],
+                costN: 16,
+                blockSizeR: 1,
+                parallelizationP: 1,
+                derivedKeyLength: 64
+            )
+        }
+        #expect(
+            Data(v1).hexEncodedString()
+                == "77d6576238657b203b19ca42c18a0497f16b4844e3074ae8dfdffa3fede21442"
+                + "fcd0069ded0948f8326a753a0fc81f17e8d3e0fb2e0d3628cf35e20c38d18906"
+        )
+
+        // RFC 7914 Section 12 Vector 2: P="password", S="NaCl", N=1024, r=8, p=16, dkLen=64
+        let v2 = try await Self.runOffCooperativePool {
+            try ScryptKDF.deriveKey(
+                password: Array("password".utf8),
+                salt: Array("NaCl".utf8),
+                costN: 1024,
+                blockSizeR: 8,
+                parallelizationP: 16,
+                derivedKeyLength: 64
+            )
+        }
+        #expect(
+            Data(v2).hexEncodedString()
+                == "fdbabe1c9d3472007856e7190d01e9fe7c6ad7cbc8237830e77376634b373162"
+                + "2eaf30d92e22a3886ff109279d9830dac727afb94a83ee6d8360cbdfa2cc0640"
+        )
+
+        // RFC 7914 Section 12 Vector 3: P="pleaseletmein", S="SodiumChloride", N=16384, r=8, p=1, dkLen=64
+        let v3 = try await Self.runOffCooperativePool {
+            try ScryptKDF.deriveKey(
+                password: Array("pleaseletmein".utf8),
+                salt: Array("SodiumChloride".utf8),
+                costN: 16_384,
+                blockSizeR: 8,
+                parallelizationP: 1,
+                derivedKeyLength: 64
+            )
+        }
+        #expect(
+            Data(v3).hexEncodedString()
+                == "7023bdcb3afd7348461c06cd81fd38ebfda8fbba904f8e3ea9b543f6545da1f2"
+                + "d5432955613f0fcf62d49705242a9af9e61e85dc0d651e40dfcf017b45575887"
+        )
+
+        // Non-power-of-2 N, zero r/p/dkLen, and memory-limit DoS must fail closed.
+        #expect(throws: ScryptKDF.Error.invalidParameters) {
+            _ = try ScryptKDF.deriveKey(password: [], salt: [], costN: 12, blockSizeR: 1, parallelizationP: 1, derivedKeyLength: 32)
+        }
+        #expect(throws: ScryptKDF.Error.invalidParameters) {
+            _ = try ScryptKDF.deriveKey(password: [], salt: [], costN: 1, blockSizeR: 1, parallelizationP: 1, derivedKeyLength: 32)
+        }
+        #expect(throws: ScryptKDF.Error.invalidParameters) {
+            _ = try ScryptKDF.deriveKey(password: [], salt: [], costN: 16, blockSizeR: 0, parallelizationP: 1, derivedKeyLength: 32)
+        }
+        #expect(throws: ScryptKDF.Error.invalidParameters) {
+            _ = try ScryptKDF.deriveKey(password: [], salt: [], costN: 16, blockSizeR: 1, parallelizationP: 0, derivedKeyLength: 32)
+        }
+        #expect(throws: ScryptKDF.Error.invalidParameters) {
+            _ = try ScryptKDF.deriveKey(password: [], salt: [], costN: 16, blockSizeR: 1, parallelizationP: 1, derivedKeyLength: 0)
+        }
+        #expect(throws: ScryptKDF.Error.memoryLimitExceeded) {
+            _ = try ScryptKDF.deriveKey(
+                password: [],
+                salt: [],
+                costN: 16_384,
+                blockSizeR: 8,
+                parallelizationP: 1,
+                derivedKeyLength: 32,
+                maxMemoryBytes: 1024 * 1024
+            )
+        }
+    }
+
+    @Test func backupV2ScryptDefaultRoundTripAADBindingAndParameterBounds() async throws {
+        let payload = try makeTestPayload()
+        // Exercise the real production scrypt default (N = 32,768, r = 8, p = 1 = 32 MiB)
+        // off the Swift Concurrency cooperative pool so parallel async tests never starve.
+        let sealedDefault = try await Self.runOffCooperativePool {
+            try IdentityRecoveryKit.seal(
+                payload: payload,
+                passphrase: "correct-horse-battery-staple"
+            )
+        }
+        #expect(sealedDefault.hasPrefix(IdentityRecoveryKit.wirePrefixV2))
+
+        let restoredDefault = try await Self.runOffCooperativePool {
+            try IdentityRecoveryKit.open(
+                encoded: sealedDefault,
+                passphrase: "correct-horse-battery-staple"
+            )
+        }
+        #expect(restoredDefault.noiseStaticPrivateKey == payload.noiseStaticPrivateKey)
+        #expect(restoredDefault.ed25519SigningPrivateKey == payload.ed25519SigningPrivateKey)
+        #expect(restoredDefault.nostrPrivateKey == payload.nostrPrivateKey)
+        #expect(restoredDefault.nostrDeviceSeed == payload.nostrDeviceSeed)
+        #expect(restoredDefault.groups == payload.groups)
+
+        // Use fast valid v2 scrypt parameters (N = 1024, r = 8, p = 1) for tamper & edge-case tests.
+        let fastParams = IdentityRecoveryKit.ScryptParameters(costN: 1_024, blockSizeR: 8, parallelizationP: 1)
+        let sealedFast = try IdentityRecoveryKit.seal(
+            payload: payload,
+            passphrase: "correct-horse-battery-staple",
+            scryptParameters: fastParams
+        )
+        #expect(throws: IdentityRecoveryError.decryptionFailed) {
+            _ = try IdentityRecoveryKit.open(encoded: sealedFast, passphrase: "wrong-passphrase-here")
+        }
+
+        // Tampering with scrypt parameters (N, r, p) or salt in the header must fail AAD / KDF verification.
+        let rawBodyString = String(sealedFast.dropFirst(IdentityRecoveryKit.wirePrefixV2.count))
+        let body = try #require(Base64URLCoding.decode(rawBodyString))
+
+        // Flip version byte -> invalidBackupFormat
+        var badVersion = body
+        badVersion[0] = 0x03
+        #expect(throws: IdentityRecoveryError.invalidBackupFormat) {
+            _ = try IdentityRecoveryKit.open(
+                encoded: IdentityRecoveryKit.wirePrefixV2 + Base64URLCoding.encode(badVersion),
+                passphrase: "correct-horse-battery-staple"
+            )
+        }
+
+        // Flip kdfID byte -> invalidBackupFormat
+        var badKdfID = body
+        badKdfID[1] = 0x02
+        #expect(throws: IdentityRecoveryError.invalidBackupFormat) {
+            _ = try IdentityRecoveryKit.open(
+                encoded: IdentityRecoveryKit.wirePrefixV2 + Base64URLCoding.encode(badKdfID),
+                passphrase: "correct-horse-battery-staple"
+            )
+        }
+
+        // Bump N from 1024 to 2048 (valid parameter, mismatched AAD & KDF) -> decryptionFailed
+        var tamperedN = body
+        var newN = UInt32(2_048).bigEndian
+        withUnsafeBytes(of: &newN) { tamperedN.replaceSubrange(18..<22, with: $0) }
+        #expect(throws: IdentityRecoveryError.decryptionFailed) {
+            _ = try IdentityRecoveryKit.open(
+                encoded: IdentityRecoveryKit.wirePrefixV2 + Base64URLCoding.encode(tamperedN),
+                passphrase: "correct-horse-battery-staple"
+            )
+        }
+
+        // Flip salt byte -> decryptionFailed
+        var tamperedSalt = body
+        tamperedSalt[2] ^= 0x01
+        #expect(throws: IdentityRecoveryError.decryptionFailed) {
+            _ = try IdentityRecoveryKit.open(
+                encoded: IdentityRecoveryKit.wirePrefixV2 + Base64URLCoding.encode(tamperedSalt),
+                passphrase: "correct-horse-battery-staple"
+            )
+        }
+
+        // Weak or DoS-sized scrypt parameters rejected on seal.
+        #expect(throws: IdentityRecoveryError.invalidBackupFormat) {
+            _ = try IdentityRecoveryKit.seal(
+                payload: payload,
+                passphrase: "correct-horse-battery-staple",
+                scryptParameters: .init(costN: 16, blockSizeR: 8, parallelizationP: 1)
+            )
+        }
+        #expect(throws: IdentityRecoveryError.invalidBackupFormat) {
+            _ = try IdentityRecoveryKit.seal(
+                payload: payload,
+                passphrase: "correct-horse-battery-staple",
+                scryptParameters: .init(costN: 262_144, blockSizeR: 8, parallelizationP: 1)
+            )
+        }
+        #expect(throws: IdentityRecoveryError.invalidBackupFormat) {
+            _ = try IdentityRecoveryKit.seal(
+                payload: payload,
+                passphrase: "correct-horse-battery-staple",
+                scryptParameters: .init(costN: 1_500, blockSizeR: 8, parallelizationP: 1)
+            )
+        }
+    }
+
+    @Test func validateKeyMaterialRejectsMalformedDeviceSeedAndGroupSymmetricKey() throws {
+        let base = try makeTestPayload()
+
+        let badSeedPayload = IdentityBackupPayload(
+            nickname: base.nickname,
+            noiseStaticPrivateKey: base.noiseStaticPrivateKey,
+            ed25519SigningPrivateKey: base.ed25519SigningPrivateKey,
+            nostrPrivateKey: base.nostrPrivateKey,
+            nostrDeviceSeed: Data(repeating: 0x07, count: 16),
+            favorites: [],
+            groups: base.groups
+        )
+        #expect(throws: IdentityRecoveryError.corruptedKeyMaterial) {
+            try IdentityRecoveryKit.validateKeyMaterial(badSeedPayload)
+        }
+
+        let baseGroup = try #require(base.groups.first?.group)
+        let badGroupKeyPayload = IdentityBackupPayload(
+            nickname: base.nickname,
+            noiseStaticPrivateKey: base.noiseStaticPrivateKey,
+            ed25519SigningPrivateKey: base.ed25519SigningPrivateKey,
+            nostrPrivateKey: base.nostrPrivateKey,
+            nostrDeviceSeed: base.nostrDeviceSeed,
+            favorites: [],
+            groups: [BackedUpGroup(group: baseGroup, symmetricKey: Data(repeating: 0xAA, count: 16))]
+        )
+        #expect(throws: IdentityRecoveryError.corruptedKeyMaterial) {
+            try IdentityRecoveryKit.validateKeyMaterial(badGroupKeyPayload)
+        }
+    }
+}
+
+/// A temporary group file and isolated defaults for group stores that persist.
+private struct GroupsOnDisk {
+    let fileURL: URL
+    let defaults: UserDefaults
+    private let suiteName: String
+
+    init() throws {
+        suiteName = "identity-restore-groups-\(UUID().uuidString)"
+        defaults = try #require(UserDefaults(suiteName: suiteName))
+        fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(suiteName, isDirectory: true)
+            .appendingPathComponent("groups.json")
+    }
+
+    /// Writes the backup's group at epoch 3 with a new key, as this device holds it
+    /// after the backup was made.
+    @MainActor
+    func storeNewerGroup(
+        from payload: IdentityBackupPayload,
+        keychain: KeychainManagerProtocol
+    ) throws -> (group: BitchatGroup, key: Data) {
+        var newer = try #require(payload.groups.first?.group)
+        newer.epoch = 3
+        let newerKey = Data(repeating: 0xBB, count: 32)
+        let writer = GroupStore(keychain: keychain, fileURL: fileURL, defaults: defaults, notificationCenter: NotificationCenter())
+        #expect(writer.upsert(newer, key: newerKey))
+        AppSupportFileStore.drainPendingWrites()
+        return (newer, newerKey)
+    }
+
+    func remove() {
+        defaults.removePersistentDomain(forName: suiteName)
+        try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent())
     }
 }
 

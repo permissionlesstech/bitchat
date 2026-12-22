@@ -1,17 +1,19 @@
 import Foundation
 import AVFoundation
 import BitLogger
+import Observation
 
 /// Controls playback for a single voice note and coordinates exclusive playback across the app.
+@Observable
 @MainActor
-final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlayerDelegate {
-    @Published private(set) var isPlaying: Bool = false
-    @Published private(set) var currentTime: TimeInterval = 0
-    @Published private(set) var duration: TimeInterval = 0
-    @Published private(set) var progress: Double = 0
+final class VoiceNotePlaybackController: NSObject, AVAudioPlayerDelegate {
+    private(set) var isPlaying: Bool = false
+    private(set) var currentTime: TimeInterval = 0
+    private(set) var duration: TimeInterval = 0
+    private(set) var progress: Double = 0
 
     /// Internal lifecycle visibility for deterministic acquisition tests.
-    var isPlaybackStartPending: Bool { sessionAcquireInFlight }
+    var isPlaybackStartPending: Bool { playbackSession.isPending }
 
     /// rounded so 4.9s shows "00:05"
     var roundedDuration: Int {
@@ -26,18 +28,13 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
         return min(roundedDuration, Int(ceil(min(remaining, Double(Int.max / 2)))))
     }
 
-    private nonisolated(unsafe) var player: AVAudioPlayer?
-    private nonisolated(unsafe) var timer: Timer?
-    private var url: URL
-    /// Test seam; `AudioSessionCoordinator.shared` when nil.
-    private let sessionCoordinatorOverride: AudioSessionCoordinator?
+    @ObservationIgnored private nonisolated(unsafe) var player: AVAudioPlayer?
+    @ObservationIgnored private nonisolated(unsafe) var timer: Timer?
+    @ObservationIgnored private var url: URL
+    @ObservationIgnored private let playbackSession: VoiceNotePlaybackSession
     /// Injectable so tests don't fight over the app-wide exclusive-playback
     /// slot (a parallel test's `play()` would pause this controller mid-test).
-    private let exclusivity: VoiceNotePlaybackCoordinator
-    private var sessionToken: AudioSessionCoordinator.Token?
-    /// A session acquire is in flight (it suspends off-main for the blocking
-    /// session IPC); gates against double acquisition on rapid play taps.
-    private var sessionAcquireInFlight = false
+    @ObservationIgnored private let exclusivity: VoiceNotePlaybackCoordinator
 
     init(
         url: URL,
@@ -45,7 +42,7 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
         exclusivity: VoiceNotePlaybackCoordinator? = nil
     ) {
         self.url = url
-        self.sessionCoordinatorOverride = sessionCoordinator
+        self.playbackSession = VoiceNotePlaybackSession(coordinator: sessionCoordinator)
         self.exclusivity = exclusivity ?? .shared
         super.init()
         // Don't load anything eagerly - wait until user interaction or view is fully displayed
@@ -84,8 +81,14 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
     }
 
     deinit {
-        timer?.invalidate()
-        player?.stop()
+        let timer = self.timer
+        let player = self.player
+        if timer != nil || player != nil {
+            MainThreadDeinit.perform(with: (timer, player)) { pair in
+                pair.0?.invalidate()
+                pair.1?.stop()
+            }
+        }
     }
 
     func replaceURL(_ url: URL) {
@@ -102,49 +105,63 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
     }
 
     func play() {
-        guard ensurePlayerReady() else { return }
+        guard !isPlaying, ensurePlayerReady(), let player else { return }
         exclusivity.activate(self)
+        self.player = nil
         isPlaying = true
-        startTimer()
-        updateProgress()
-        // Acquired here (not in ensurePlayerReady): scrubbing a paused note
-        // must not hold the session while nothing is audible. The session
-        // calls block on audio-server IPC, so they run off the main thread;
-        // the player starts once the session is configured.
-        startPlayerAfterAcquiringSession()
+        playbackSession.start(player, onInterrupted: { [weak self] in
+            self?.pause()
+        }) { [weak self] prepared in
+            guard let self else { return }
+            guard let prepared else {
+                self.cancelPlaybackStart()
+                return
+            }
+            self.player = prepared
+            prepared.delegate = self
+            // A scrub while the player was off-main updates only the UI.
+            if abs(prepared.currentTime - self.currentTime) > 1e-4 {
+                prepared.currentTime = self.currentTime
+            }
+            guard prepared.play() else {
+                SecureLogger.error("Voice note player refused to start " + self.url.lastPathComponent, category: .voice)
+                self.cancelPlaybackStart()
+                return
+            }
+            self.startTimer()
+            self.updateProgress()
+        }
     }
 
     func pause() {
         player?.pause()
         stopTimer()
-        updateProgress()
+        if player != nil { updateProgress() }
         isPlaying = false
-        releaseSession()
+        playbackSession.release()
     }
 
     func stop() {
         player?.stop()
         player?.currentTime = 0
         stopTimer()
-        updateProgress()
+        currentTime = 0
+        progress = 0
         isPlaying = false
-        releaseSession()
+        playbackSession.release()
         exclusivity.deactivate(self)
     }
 
     func seek(to fraction: Double) {
-        guard ensurePlayerReady() else { return }
         let clamped = max(0, min(1, fraction))
-        if let player = player {
-            player.currentTime = clamped * player.duration
-            // While the session acquire is still in flight, don't start
-            // audio pre-activation — the pending acquire's completion starts
-            // playback (from the new position) once the session resolves.
-            if isPlaying, !sessionAcquireInFlight {
-                startPreparedPlayer()
-            }
-            updateProgress()
+        if playbackSession.isPending {
+            currentTime = clamped * duration
+            progress = clamped
+            return
         }
+        guard ensurePlayerReady(), let player else { return }
+        player.currentTime = clamped * player.duration
+        updateProgress()
     }
 
     // MARK: - AVAudioPlayerDelegate
@@ -160,7 +177,7 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
                 self.stopTimer()
                 self.updateProgress()
                 self.isPlaying = false
-                self.releaseSession()
+                self.playbackSession.release()
                 self.exclusivity.deactivate(self)
             }
         }
@@ -174,11 +191,12 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
         // hardware outside the AudioSessionCoordinator token lifetime.
         do {
             let player = try AVAudioPlayer(contentsOf: url)
-            player.delegate = self
             self.player = player
+            exclusivity.registerPrepared(self)
             duration = player.duration
-            currentTime = player.currentTime
-            progress = duration > 0 ? currentTime / duration : 0
+            // A paused preparation gave up its player but kept its scrub position.
+            if currentTime > 0 { player.currentTime = currentTime }
+            updateProgress()
         } catch {
             SecureLogger.error("Voice note playback failed for \(url.lastPathComponent): \(error)", category: .voice)
             player = nil
@@ -195,76 +213,9 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
         return player != nil
     }
 
-    /// All entry points (SwiftUI actions, `pauseForExclusivity`, the
-    /// delegate's main-queue hop) run on the main thread; the acquire itself
-    /// suspends while the blocking session IPC runs on the coordinator's
-    /// queue, and the player starts when it resolves. An acquire failure
-    /// leaves playback stopped: starting without a registered token would
-    /// bypass interruption fan-out and the coordinator's refcount. A
-    /// pause/stop landing mid-acquire hands the token straight back.
-    private func startPlayerAfterAcquiringSession() {
-        if sessionToken != nil {
-            startPreparedPlayer()
-            return
-        }
-        guard !sessionAcquireInFlight else { return }
-        sessionAcquireInFlight = true
-        let coordinator = sessionCoordinatorOverride ?? AudioSessionCoordinator.shared
-        Task { @MainActor [weak self] in
-            var token: AudioSessionCoordinator.Token?
-            do {
-                token = try await coordinator.acquire(.playback) { [weak self] in
-                    self?.pause()
-                }
-            } catch {
-                SecureLogger.error("Failed to activate audio session: \(error)", category: .voice)
-            }
-            guard let self else {
-                // The row was discarded while acquiring; deinit had no token
-                // to release yet.
-                token.map(coordinator.release)
-                return
-            }
-            self.sessionAcquireInFlight = false
-            guard self.isPlaying else {
-                // Paused/stopped while the session was activating.
-                token.map(coordinator.release)
-                return
-            }
-            guard let token else {
-                self.failPlaybackStart()
-                return
-            }
-            self.sessionToken = token
-            self.startPreparedPlayer()
-        }
-    }
-
-    @discardableResult
-    private func startPreparedPlayer() -> Bool {
-        guard let player,
-              player.prepareToPlay(),
-              player.play()
-        else {
-            SecureLogger.error("Voice note player refused to start " + url.lastPathComponent, category: .voice)
-            failPlaybackStart()
-            return false
-        }
-        return true
-    }
-
-    private func failPlaybackStart() {
-        player?.pause()
-        stopTimer()
-        updateProgress()
-        isPlaying = false
-        releaseSession()
+    private func cancelPlaybackStart() {
+        pause()
         exclusivity.deactivate(self)
-    }
-
-    private func releaseSession() {
-        sessionToken.map((sessionCoordinatorOverride ?? .shared).release)
-        sessionToken = nil
     }
 
     private func startTimer() {
@@ -311,11 +262,30 @@ final class VoiceNotePlaybackController: NSObject, ObservableObject, AVAudioPlay
 @MainActor
 protocol ExclusivePlayback: AnyObject {
     func pauseForExclusivity()
+    func stopForPanic()
+}
+
+extension ExclusivePlayback {
+    func stopForPanic() {
+        pauseForExclusivity()
+    }
 }
 
 extension VoiceNotePlaybackController: ExclusivePlayback {
     func pauseForExclusivity() {
         pause()
+    }
+
+    func stopForPanic() {
+        stopTimer()
+        player?.stop()
+        player = nil
+        isPlaying = false
+        currentTime = 0
+        duration = 0
+        progress = 0
+        playbackSession.release()
+        exclusivity.deactivate(self)
     }
 }
 
@@ -330,32 +300,45 @@ final class VoiceNotePlaybackCoordinator {
 
     private weak var activeController: (any ExclusivePlayback)?
     private weak var latestReservedController: (any ExclusivePlayback)?
+    private let preparedControllers = NSHashTable<AnyObject>.weakObjects()
     private var latestReservation = Reservation(generation: 0)
 
     /// Internal so tests can isolate their own exclusivity slot; the app
     /// uses `shared`.
     init() {}
 
+    /// Tracks any controller holding an open `AVAudioPlayer` or in-memory audio
+    /// buffer (including paused scrubbed notes) so `stopAllForPanic()` tears it down.
+    func registerPrepared(_ controller: any ExclusivePlayback) {
+        preparedControllers.add(controller)
+    }
+
     /// Records playback intent without interrupting audio that is already
     /// audible. Async starters reserve before suspension, then activate only
     /// after their audio resource is ready.
     func reserve(_ controller: any ExclusivePlayback) -> Reservation {
+        preparedControllers.add(controller)
         latestReservation = Reservation(generation: latestReservation.generation &+ 1)
         latestReservedController = controller
         return latestReservation
     }
 
-    /// Stops any active or reserved voice playback during panic wipe so unlinked
-    /// audio files cannot continue playing in memory.
+    /// Destroys any active, reserved, or prepared voice playback during panic wipe so
+    /// unlinked audio files or in-memory buffers cannot remain open or replayable.
     func stopAllForPanic() {
         latestReservation = Reservation(generation: latestReservation.generation &+ 1)
         let active = activeController
         let reserved = latestReservedController
+        let prepared = preparedControllers.allObjects.compactMap { $0 as? any ExclusivePlayback }
         activeController = nil
         latestReservedController = nil
-        active?.pauseForExclusivity()
-        if let reserved, reserved !== active {
-            reserved.pauseForExclusivity()
+        preparedControllers.removeAllObjects()
+
+        var seen = Set<ObjectIdentifier>()
+        for candidate in ([active, reserved].compactMap { $0 } + prepared) {
+            if seen.insert(ObjectIdentifier(candidate)).inserted {
+                candidate.stopForPanic()
+            }
         }
     }
 

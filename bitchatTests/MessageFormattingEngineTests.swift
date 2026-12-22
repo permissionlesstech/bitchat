@@ -8,6 +8,7 @@
 
 import Testing
 import Foundation
+import SwiftUI
 import BitFoundation
 @testable import bitchat
 
@@ -79,6 +80,26 @@ struct MessageFormattingEngineTests {
         #expect(matches.count == 1)
     }
 
+    @Test func cashuPattern_endsOnTheTokenNotOnPunctuationAfterIt() {
+        func matchedText(_ content: String) -> [String] {
+            let nsContent = content as NSString
+            let range = NSRange(location: 0, length: nsContent.length)
+            return MessageFormattingEngine.Patterns.cashu.matches(in: content, options: [], range: range)
+                .map { nsContent.substring(with: $0.range) }
+        }
+
+        let body = "cashuB" + String(repeating: "x", count: 39)
+        // A token may end in any base64url character, `-` included.
+        for token in [body + "Q", body + "_", body + "-"] {
+            for content in [token, "pay \(token)", "pay \(token).", "(\(token))", "\(token)..."] {
+                #expect(matchedText(content) == [token], "\(content)")
+            }
+        }
+        // The minimum is still 40 characters after the prefix.
+        #expect(matchedText(body).isEmpty)
+        #expect(matchedText(body + ".").isEmpty)
+    }
+
     // MARK: - URL Detection Tests
 
     @Test func linkDetector_httpURL() {
@@ -103,6 +124,38 @@ struct MessageFormattingEngineTests {
         let range = NSRange(location: 0, length: nsContent.length)
         let matches = MessageFormattingEngine.Patterns.linkDetector?.matches(in: content, options: [], range: range) ?? []
         #expect(matches.count == 2)
+    }
+
+    @Test func scanContentHints_matchesURLPrefixesCaseInsensitively() {
+        let urlInputs = [
+            "www.example.com",
+            "Www.example.com",
+            "WWW.EXAMPLE.COM",
+            "Visit WwW.example.com/docs",
+            "Https://example.com",
+            "HTTP://example.com"
+        ]
+        for content in urlInputs {
+            let hints = MessageFormattingEngine.scanContentHints(in: content)
+            #expect(hints.hasURLs, "Expected URL hint for \(content)")
+            #expect(hints.any)
+        }
+
+        let plainInputs = [
+            "hello world",
+            "What a day",
+            "Www",
+            "WWW",
+            "Www ",
+            "ww.",
+            "HTTP 404 on example.com",
+            "hTtP example.com"
+        ]
+        for content in plainInputs {
+            let hints = MessageFormattingEngine.scanContentHints(in: content)
+            #expect(!hints.hasURLs, "Did not expect URL hint for \(content)")
+            #expect(!hints.any)
+        }
     }
 
     // MARK: - String Extension Tests
@@ -154,7 +207,7 @@ struct MessageFormattingEngineTests {
         #expect(content.isLongForDisplay())
     }
 
-    @Test func contentScan_matchesTheStringScansAndIsCachedOnTheMessage() {
+    @Test @MainActor func contentScan_matchesTheStringScansAndIsCachedInRenderCache() {
         let cashu = "cashuA" + String(repeating: "a", count: 40)
         let invoice = "lnbc1" + String(repeating: "q", count: 60)
         let long = String(repeating: "a", count: TransportConfig.uiLongMessageLengthThreshold + 1)
@@ -167,30 +220,59 @@ struct MessageFormattingEngineTests {
 
         for content in contents {
             let message = BitchatMessage(sender: "alice", content: content, timestamp: Date(), isRelay: false)
-            #expect(message.getCachedContentScan() == nil)
+            #expect(MessageRenderCache.shared.contentScan(for: message) == nil)
 
             let scan = message.contentScan
             #expect(scan.cashuLinks == content.extractCashuLinks())
             #expect(scan.lightningLinks == content.extractLightningLinks())
             #expect(scan.isLongForDisplay == content.isLongForDisplay())
-            #expect(message.getCachedContentScan() == scan)
+            #expect(MessageRenderCache.shared.contentScan(for: message) == scan)
         }
     }
 
-    @Test func contentScan_servesTheCachedScanWithoutRescanning() {
+    @Test @MainActor func contentScan_servesTheCachedScanWithoutRescanning() {
         let cashu = "cashuA" + String(repeating: "a", count: 40)
         let message = BitchatMessage(sender: "alice", content: "pay \(cashu)", timestamp: Date(), isRelay: false)
         // A sentinel no scan of this content could produce.
         let sentinel = BitchatMessage.ContentScan(cashuLinks: [], lightningLinks: ["lightning:sentinel"], isLongForDisplay: true)
 
-        message.setCachedContentScan(sentinel)
+        MessageRenderCache.shared.setContentScan(sentinel, for: message)
 
         #expect(message.contentScan == sentinel)
     }
 
+    @Test @MainActor func renderCache_evictsBoundedEntriesInvalidatesEditedContentAndClearsOnPanic() {
+        let cache = MessageRenderCache(formattedTextCapacity: 2, contentScanCapacity: 2)
+        let ts = Date(timeIntervalSince1970: 1_700_000_000)
+        let m1 = BitchatMessage(id: "cache-1", sender: "alice", content: "first", timestamp: ts, isRelay: false)
+        let m2 = BitchatMessage(id: "cache-2", sender: "alice", content: "second", timestamp: ts, isRelay: false)
+        let m3 = BitchatMessage(id: "cache-3", sender: "alice", content: "third", timestamp: ts, isRelay: false)
+
+        cache.setFormattedText(AttributedString("one"), for: m1, isDark: true, isSelf: false, variant: "v")
+        cache.setFormattedText(AttributedString("two"), for: m2, isDark: true, isSelf: false, variant: "v")
+        cache.setFormattedText(AttributedString("three"), for: m3, isDark: true, isSelf: false, variant: "v")
+
+        #expect(cache.formattedText(for: m1, isDark: true, isSelf: false, variant: "v") == nil)
+        #expect(cache.formattedText(for: m2, isDark: true, isSelf: false, variant: "v") == AttributedString("two"))
+        #expect(cache.formattedText(for: m3, isDark: true, isSelf: false, variant: "v") == AttributedString("three"))
+
+        // Reusing the same message ID with different content must never hit a stale entry.
+        let editedM2 = BitchatMessage(id: "cache-2", sender: "alice", content: "second-edited", timestamp: ts, isRelay: false)
+        #expect(cache.formattedText(for: editedM2, isDark: true, isSelf: false, variant: "v") == nil)
+
+        let scan1 = BitchatMessage.ContentScan(cashuLinks: [], lightningLinks: [], isLongForDisplay: false)
+        cache.setContentScan(scan1, for: m2)
+        #expect(cache.contentScan(for: m2) == scan1)
+        #expect(cache.contentScan(for: editedM2) == nil)
+
+        cache.resetForPanic()
+        #expect(cache.formattedText(for: m2, isDark: true, isSelf: false, variant: "v") == nil)
+        #expect(cache.contentScan(for: m2) == nil)
+    }
+
     // MARK: - Lightning Link Extraction Tests
 
-    @Test func extractLightningLinks_deduplicatesSchemeWithBolt11() {
+    @Test @MainActor func extractLightningLinks_deduplicatesSchemeWithBolt11() {
         let invoice = "lnbc10u1pjexampleinvoice0000000000000000000000000000000000000000000"
         let uriContent = "Pay lightning:\(invoice)"
         let mixedContent = "Pay lightning:\(invoice) or \(invoice)"
@@ -432,5 +514,80 @@ struct MessageFormattingEngineTests {
         #expect("lightning:?LIGHTNING=\(lnurl.uppercased())".extractLightningLinks() == [
             "lightning:?lightning=\(lnurl)"
         ])
+    }
+
+    // MARK: - Mention Starter & Combining Mark Tests
+
+    @Test @MainActor
+    func mentionPatterns_requireStarterBeforeCombiningMarksAndPreserveBareMarkText() throws {
+        let validMentions = ["@cafe\u{0301}#ab12", "@q\u{0301}", "@नमस्ते", "@สวัสดี", "@_a\u{0300}"]
+        for token in validMentions {
+            let ns = token as NSString
+            let fullRange = NSRange(location: 0, length: ns.length)
+            let mentionMatches = MessageFormattingEngine.Patterns.mention.matches(in: token, options: [], range: fullRange)
+            #expect(mentionMatches.count == 1, "Expected Patterns.mention match for \(token.debugDescription)")
+            #expect(mentionMatches.first?.range(at: 0) == fullRange)
+        }
+
+        let autocompleteValid = ["@", "@cafe\u{0301}", "@नमस्ते"]
+        for draft in autocompleteValid {
+            #expect(AutocompleteService.mentionPrefix(in: draft, cursorPosition: draft.count) != nil)
+        }
+
+        // Bare combining mark or grapheme extender (e.g. U+0301, U+FF9E/U+FF9F) attached
+        // directly to `@` must not match as a mention, diverge between `mentionPrefix`
+        // and `getSuggestions`, or render `@@` in ChatMessageFormatter.
+        for barePrefix in ["\u{0301}", "\u{FF9E}", "\u{FF9F}"] {
+            let bareMark = "@\(barePrefix)"
+            let bareWithLetters = "hi @\(barePrefix)alice"
+            let nsBare = bareWithLetters as NSString
+            let bareMatches = MessageFormattingEngine.Patterns.mention.matches(
+                in: bareWithLetters,
+                options: [],
+                range: NSRange(location: 0, length: nsBare.length)
+            )
+            #expect(bareMatches.isEmpty, "Unexpected mention match for \(bareWithLetters.debugDescription)")
+            #expect(AutocompleteService.mentionPrefix(in: bareMark, cursorPosition: bareMark.count) == nil)
+            #expect(
+                AutocompleteService().getSuggestions(
+                    for: bareMark,
+                    peers: ["\(barePrefix)alice", "alice"],
+                    cursorPosition: bareMark.count
+                ).suggestions.isEmpty
+            )
+        }
+
+        // A combining mark attached to the last hex digit of `#abcd` must not split
+        // the grapheme cluster after `#ab12`; matching stops cleanly at `@alice`.
+        let markedSuffix = "@alice#ab12\u{0301}"
+        let nsMarked = markedSuffix as NSString
+        let markedMatch = try #require(
+            MessageFormattingEngine.Patterns.mention.firstMatch(
+                in: markedSuffix,
+                options: [],
+                range: NSRange(location: 0, length: nsMarked.length)
+            )
+        )
+        #expect(nsMarked.substring(with: markedMatch.range(at: 1)) == "alice")
+
+        let bareWithLetters = "hi @\u{FF9E}alice and @\u{0301}bob"
+
+        let keychain = MockKeychain()
+        let suiteName = "MessageFormattingEngineTests.\(UUID().uuidString)"
+        let storage = UserDefaults(suiteName: suiteName) ?? .standard
+        defer { storage.removePersistentDomain(forName: suiteName) }
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: MockIdentityManager(keychain),
+            transport: MockTransport(),
+            locationManager: LocationChannelManager(storage: storage),
+            userDefaults: storage,
+            panicMediaWipe: {}
+        )
+        let formatter = ChatMessageFormatter(viewModel: viewModel)
+        let msg = BitchatMessage(sender: "bob", content: bareWithLetters, timestamp: Date(), isRelay: false)
+        let body = formatter.formatMessageBody(msg, colorScheme: .dark, theme: .liquidGlass)
+        #expect(Array(String(body.characters).unicodeScalars) == Array(bareWithLetters.unicodeScalars))
     }
 }

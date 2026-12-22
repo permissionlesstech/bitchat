@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 import BitFoundation
@@ -694,6 +695,453 @@ final class SecureIdentityStateManagerTests: XCTestCase {
         XCTAssertFalse(reloaded.isNostrBlocked(pubkeyHexLowercased: nostrHex))
     }
 
+    func test_associatedNostrBlock_preservesMultipleKeysAcrossReloadAndClearsAllOnUnblock() {
+        let keychain = MockKeychain()
+        let fingerprint = String(repeating: "ef", count: 32)
+        let firstHex = String(repeating: "11", count: 32)
+        let secondHex = String(repeating: "22", count: 32)
+
+        let manager = SecureIdentityStateManager(keychain)
+        manager.setBlocked(fingerprint, isBlocked: true)
+        manager.setAssociatedNostrBlock(forFingerprint: fingerprint, nostrPubkeyHex: firstHex)
+        manager.setAssociatedNostrBlock(forFingerprint: fingerprint, nostrPubkeyHex: secondHex)
+        manager.forceSave()
+
+        XCTAssertTrue(manager.isNostrBlocked(pubkeyHexLowercased: firstHex))
+        XCTAssertTrue(manager.isNostrBlocked(pubkeyHexLowercased: secondHex))
+
+        let reloaded = SecureIdentityStateManager(keychain)
+        XCTAssertTrue(reloaded.isBlocked(fingerprint: fingerprint))
+        XCTAssertTrue(reloaded.isNostrBlocked(pubkeyHexLowercased: firstHex))
+        XCTAssertTrue(reloaded.isNostrBlocked(pubkeyHexLowercased: secondHex))
+
+        reloaded.setBlocked(fingerprint, isBlocked: false)
+        XCTAssertFalse(reloaded.isBlocked(fingerprint: fingerprint))
+        XCTAssertFalse(reloaded.isNostrBlocked(pubkeyHexLowercased: firstHex))
+        XCTAssertFalse(reloaded.isNostrBlocked(pubkeyHexLowercased: secondHex))
+
+        let afterUnblock = SecureIdentityStateManager(keychain)
+        XCTAssertFalse(afterUnblock.isBlocked(fingerprint: fingerprint))
+        XCTAssertFalse(afterUnblock.isNostrBlocked(pubkeyHexLowercased: firstHex))
+        XCTAssertFalse(afterUnblock.isNostrBlocked(pubkeyHexLowercased: secondHex))
+    }
+
+    /// A launch before first unlock cannot read the cache, so every save is
+    /// skipped. On unlock the session's changes are replayed onto the
+    /// persisted cache, changing only the fields the session changed.
+    func test_lockedLaunch_replaysSessionChangesOntoPersistedCacheAfterUnlock() {
+        let keychain = LockableIdentityKeychain()
+        let earlierBlock = String(repeating: "a1", count: 32)
+        let petnamed = String(repeating: "a2", count: 32)
+        let sessionBlock = String(repeating: "a3", count: 32)
+        let nostrHex = String(repeating: "b4", count: 32)
+
+        let earlier = SecureIdentityStateManager(keychain)
+        earlier.setBlocked(earlierBlock, isBlocked: true)
+        earlier.updateSocialIdentity(SocialIdentity(
+            fingerprint: petnamed,
+            localPetname: "Mom",
+            claimedNickname: "pat",
+            trustLevel: .casual,
+            isFavorite: false,
+            isBlocked: false,
+            notes: "call on sundays"
+        ))
+        earlier.forceSave()
+
+        keychain.isLocked = true
+        let session = SecureIdentityStateManager(keychain)
+        XCTAssertFalse(session.isBlocked(fingerprint: earlierBlock))
+        session.setBlocked(sessionBlock, isBlocked: true)
+        session.setAssociatedNostrBlock(forFingerprint: sessionBlock, nostrPubkeyHex: nostrHex)
+        // Built from the empty session view, as a block of an unseen peer is.
+        session.updateSocialIdentity(SocialIdentity(
+            fingerprint: petnamed,
+            localPetname: nil,
+            claimedNickname: "pat-new",
+            trustLevel: .unknown,
+            isFavorite: false,
+            isBlocked: true,
+            notes: nil
+        ))
+
+        session.retryDeferredLoad()
+        XCTAssertFalse(session.isBlocked(fingerprint: earlierBlock), "still locked: nothing to recover yet")
+
+        let recovered = expectation(
+            forNotification: SecureIdentityStateManager.blockedUsersDidChangeNotification,
+            object: nil
+        )
+        keychain.isLocked = false
+        session.retryDeferredLoad()
+        wait(for: [recovered], timeout: TestConstants.settleTimeout)
+
+        XCTAssertTrue(session.isBlocked(fingerprint: earlierBlock))
+        XCTAssertTrue(session.isBlocked(fingerprint: sessionBlock))
+        XCTAssertTrue(session.isNostrBlocked(pubkeyHexLowercased: nostrHex))
+        let merged = session.getSocialIdentity(for: petnamed)
+        XCTAssertEqual(merged?.localPetname, "Mom")
+        XCTAssertEqual(merged?.notes, "call on sundays")
+        XCTAssertEqual(merged?.trustLevel, .casual)
+        XCTAssertEqual(merged?.claimedNickname, "pat-new")
+        XCTAssertEqual(merged?.isBlocked, true)
+
+        let nextLaunch = SecureIdentityStateManager(keychain)
+        XCTAssertTrue(nextLaunch.isBlocked(fingerprint: earlierBlock))
+        XCTAssertTrue(nextLaunch.isBlocked(fingerprint: sessionBlock))
+        XCTAssertTrue(nextLaunch.isNostrBlocked(pubkeyHexLowercased: nostrHex))
+        XCTAssertEqual(nextLaunch.getSocialIdentity(for: petnamed)?.localPetname, "Mom")
+        nextLaunch.setBlocked(sessionBlock, isBlocked: false)
+        XCTAssertFalse(nextLaunch.isNostrBlocked(pubkeyHexLowercased: nostrHex))
+    }
+
+    func test_lockedLaunch_replayStillRefusesSigningKeyThatConflictsWithPersistedPin() {
+        let keychain = LockableIdentityKeychain()
+        let fingerprint = String(repeating: "c5", count: 32)
+        let shortID = PeerID(str: String(fingerprint.prefix(16)))
+        let noiseKey = Data(repeating: 0x11, count: 32)
+        let pinnedKey = Data(repeating: 0x22, count: 32)
+        let forgedKey = Data(repeating: 0x33, count: 32)
+
+        let earlier = SecureIdentityStateManager(keychain)
+        earlier.upsertCryptographicIdentity(
+            fingerprint: fingerprint,
+            noisePublicKey: noiseKey,
+            signingPublicKey: pinnedKey,
+            claimedNickname: nil
+        )
+        earlier.forceSave()
+
+        keychain.isLocked = true
+        let session = SecureIdentityStateManager(keychain)
+        // The session cannot see the pin, so it accepts this key for now.
+        session.upsertCryptographicIdentity(
+            fingerprint: fingerprint,
+            noisePublicKey: noiseKey,
+            signingPublicKey: forgedKey,
+            claimedNickname: nil
+        )
+
+        keychain.isLocked = false
+        session.retryDeferredLoad()
+
+        XCTAssertEqual(session.getCryptoIdentitiesByPeerIDPrefix(shortID).first?.signingPublicKey, pinnedKey)
+        let nextLaunch = SecureIdentityStateManager(keychain)
+        XCTAssertEqual(nextLaunch.getCryptoIdentitiesByPeerIDPrefix(shortID).first?.signingPublicKey, pinnedKey)
+    }
+
+    /// A panic wipe while the keychain is locked can delete nothing; recovery
+    /// must not bring the old cache back.
+    func test_panicWipeWhileLocked_recoveryStartsFromEmptyCache() {
+        let keychain = LockableIdentityKeychain()
+        let earlierBlock = String(repeating: "d6", count: 32)
+        let afterWipe = String(repeating: "d7", count: 32)
+
+        let earlier = SecureIdentityStateManager(keychain)
+        earlier.setBlocked(earlierBlock, isBlocked: true)
+        earlier.forceSave()
+
+        keychain.isLocked = true
+        let session = SecureIdentityStateManager(keychain)
+        session.clearAllIdentityData()
+        session.setBlocked(afterWipe, isBlocked: true)
+
+        keychain.isLocked = false
+        session.retryDeferredLoad()
+
+        XCTAssertFalse(session.isBlocked(fingerprint: earlierBlock))
+        XCTAssertTrue(session.isBlocked(fingerprint: afterWipe))
+        let nextLaunch = SecureIdentityStateManager(keychain)
+        XCTAssertFalse(nextLaunch.isBlocked(fingerprint: earlierBlock))
+        XCTAssertTrue(nextLaunch.isBlocked(fingerprint: afterWipe))
+    }
+
+    func test_lockedLaunch_explicitUnblocksAndUnverifiesAreRecordedAcrossNoOpGuards() {
+        let keychain = LockableIdentityKeychain()
+        let noiseKey = Data(repeating: 0x41, count: 32)
+        let noiseFingerprint = noiseKey.sha256Fingerprint()
+        let standaloneNostrHex = String(repeating: "e1", count: 32)
+        let linkedNostrHex = String(repeating: "e2", count: 32)
+        let verifiedFingerprint = String(repeating: "e3", count: 32)
+
+        let earlier = SecureIdentityStateManager(keychain)
+        earlier.setNostrBlocked(standaloneNostrHex, isBlocked: true)
+        earlier.setBlocked(noiseFingerprint, isBlocked: true)
+        earlier.setAssociatedNostrBlock(forFingerprint: noiseFingerprint, nostrPubkeyHex: linkedNostrHex)
+        earlier.setVerified(fingerprint: verifiedFingerprint, verified: true)
+        earlier.forceSave()
+
+        keychain.isLocked = true
+        let session = SecureIdentityStateManager(keychain)
+        // Simulate an announce creating an unblocked session SocialIdentity before unblock.
+        session.upsertCryptographicIdentity(
+            fingerprint: noiseFingerprint,
+            noisePublicKey: noiseKey,
+            signingPublicKey: nil,
+            claimedNickname: "alice"
+        )
+        session.setNostrBlocked(standaloneNostrHex, isBlocked: false)
+        session.setBlocked(noiseFingerprint, isBlocked: false)
+        session.setVerified(fingerprint: verifiedFingerprint, verified: false)
+
+        keychain.isLocked = false
+        session.retryDeferredLoad()
+
+        XCTAssertFalse(session.isNostrBlocked(pubkeyHexLowercased: standaloneNostrHex))
+        XCTAssertFalse(session.isBlocked(fingerprint: noiseFingerprint))
+        XCTAssertFalse(session.isNostrBlocked(pubkeyHexLowercased: linkedNostrHex))
+        XCTAssertFalse(session.isVerified(fingerprint: verifiedFingerprint))
+
+        let nextLaunch = SecureIdentityStateManager(keychain)
+        XCTAssertFalse(nextLaunch.isNostrBlocked(pubkeyHexLowercased: standaloneNostrHex))
+        XCTAssertFalse(nextLaunch.isBlocked(fingerprint: noiseFingerprint))
+        XCTAssertFalse(nextLaunch.isNostrBlocked(pubkeyHexLowercased: linkedNostrHex))
+        XCTAssertFalse(nextLaunch.isVerified(fingerprint: verifiedFingerprint))
+    }
+
+    @MainActor
+    func test_lockedLaunch_recoveryRefreshesVerifiedReplicaEncryptionStatusAndVouchAcceptance() async throws {
+        let keychain = LockableIdentityKeychain()
+        let peerNoiseKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let peerSigningPrivate = Curve25519.Signing.PrivateKey()
+        let peerSigningKey = peerSigningPrivate.publicKey.rawRepresentation
+        let peerFingerprint = peerNoiseKey.sha256Fingerprint()
+        let peerShortID = PeerID(publicKey: peerNoiseKey)
+
+        let voucheeNoiseKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        let voucheeSigningKey = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation
+        let voucheeFingerprint = voucheeNoiseKey.sha256Fingerprint()
+
+        let earlier = SecureIdentityStateManager(keychain)
+        earlier.applyAuthenticatedPeerState(
+            fingerprint: peerFingerprint,
+            noisePublicKey: peerNoiseKey,
+            signingPublicKey: peerSigningKey,
+            markPrivateMediaCapable: true
+        )
+        earlier.setVerified(fingerprint: peerFingerprint, verified: true)
+        earlier.forceSave()
+
+        keychain.isLocked = true
+        let session = SecureIdentityStateManager(keychain)
+        let transport = MockTransport()
+        transport.connectedPeers.insert(peerShortID)
+        transport.peerFingerprints[peerShortID] = peerFingerprint
+        transport.peerNoiseStates[peerShortID] = .established
+
+        let locSuite = "locked-recovery-loc-\(UUID().uuidString)"
+        let locDefaults = try XCTUnwrap(UserDefaults(suiteName: locSuite))
+        defer { locDefaults.removePersistentDomain(forName: locSuite) }
+        let vmSuite = "locked-recovery-vm-\(UUID().uuidString)"
+        let vmDefaults = try XCTUnwrap(UserDefaults(suiteName: vmSuite))
+        defer { vmDefaults.removePersistentDomain(forName: vmSuite) }
+
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: session,
+            transport: transport,
+            locationManager: LocationChannelManager(storage: locDefaults),
+            userDefaults: vmDefaults,
+            panicMediaWipe: {}
+        )
+        viewModel.updateEncryptionStatus(for: peerShortID)
+
+        // While locked, the verified replica is empty and the live session looks unverified.
+        XCTAssertFalse(viewModel.isVerifiedFingerprint(peerFingerprint))
+        XCTAssertEqual(viewModel.getEncryptionStatus(for: peerShortID), .noiseSecured)
+
+        let voucheeFpData = try XCTUnwrap(Data(hexString: voucheeFingerprint))
+        let attestation = try XCTUnwrap(VouchAttestation.build(
+            voucheeFingerprint: voucheeFpData,
+            voucheeSigningKey: voucheeSigningKey,
+            timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+            sign: { try? peerSigningPrivate.signature(for: $0) }
+        ))
+        let vouchPayload = try XCTUnwrap(VouchAttestation.encodeList([attestation]))
+        viewModel.vouchCoordinator.handleVouchPayload(from: peerShortID, payload: vouchPayload)
+        XCTAssertFalse(session.isVouched(fingerprint: voucheeFingerprint))
+
+        keychain.isLocked = false
+        session.retryDeferredLoad()
+
+        let deadline = Date().addingTimeInterval(TestConstants.settleTimeout)
+        while Date() < deadline {
+            if viewModel.isVerifiedFingerprint(peerFingerprint)
+                && viewModel.getEncryptionStatus(for: peerShortID) == .noiseVerified {
+                break
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(viewModel.isVerifiedFingerprint(peerFingerprint))
+        XCTAssertEqual(viewModel.getEncryptionStatus(for: peerShortID), .noiseVerified)
+        XCTAssertEqual(viewModel.peerIdentityStore.encryptionStatuses[peerShortID], .noiseVerified)
+
+        viewModel.vouchCoordinator.handleVouchPayload(from: peerShortID, payload: vouchPayload)
+        XCTAssertTrue(session.isVouched(fingerprint: voucheeFingerprint))
+    }
+
+    /// A locked session cannot see persisted bindings or verifications, so it
+    /// accepts vouched signing keys that the live vouch path refuses. Replay
+    /// must refuse them again: a vouch never replaces a bound key and never
+    /// binds a key for a peer I verified.
+    @MainActor
+    func test_lockedLaunch_replayedVouchKeepsPersistedSigningKeyBindings() async throws {
+        let keychain = LockableIdentityKeychain()
+        let newNoiseKey = { Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation }
+        let newSigningKey = { Curve25519.Signing.PrivateKey().publicKey.rawRepresentation }
+
+        let voucherNoiseKey = newNoiseKey()
+        let voucherSigningPrivate = Curve25519.Signing.PrivateKey()
+        let voucherFingerprint = voucherNoiseKey.sha256Fingerprint()
+        let voucherShortID = PeerID(publicKey: voucherNoiseKey)
+
+        // Verified contact with a Noise-authenticated binding.
+        let verifiedNoiseKey = newNoiseKey()
+        let verifiedFingerprint = verifiedNoiseKey.sha256Fingerprint()
+        let verifiedKey = newSigningKey()
+        // Unverified peer with a Noise-authenticated binding.
+        let boundNoiseKey = newNoiseKey()
+        let boundFingerprint = boundNoiseKey.sha256Fingerprint()
+        let boundKey = newSigningKey()
+        // Verified contact without a binding (a cache from before bindings).
+        let verifiedUnboundFingerprint = newNoiseKey().sha256Fingerprint()
+        // Unknown peer: the live vouch path binds the vouched key.
+        let unknownFingerprint = newNoiseKey().sha256Fingerprint()
+
+        let earlier = SecureIdentityStateManager(keychain)
+        earlier.applyAuthenticatedPeerState(
+            fingerprint: verifiedFingerprint,
+            noisePublicKey: verifiedNoiseKey,
+            signingPublicKey: verifiedKey,
+            markPrivateMediaCapable: false
+        )
+        earlier.setVerified(fingerprint: verifiedFingerprint, verified: true)
+        earlier.applyAuthenticatedPeerState(
+            fingerprint: boundFingerprint,
+            noisePublicKey: boundNoiseKey,
+            signingPublicKey: boundKey,
+            markPrivateMediaCapable: false
+        )
+        earlier.setVerified(fingerprint: verifiedUnboundFingerprint, verified: true)
+        earlier.forceSave()
+
+        keychain.isLocked = true
+        let session = SecureIdentityStateManager(keychain)
+        let transport = MockTransport()
+        transport.connectedPeers.insert(voucherShortID)
+        transport.peerFingerprints[voucherShortID] = voucherFingerprint
+        transport.peerNoiseStates[voucherShortID] = .established
+
+        let locSuite = "locked-vouch-replay-loc-\(UUID().uuidString)"
+        let locDefaults = try XCTUnwrap(UserDefaults(suiteName: locSuite))
+        defer { locDefaults.removePersistentDomain(forName: locSuite) }
+        let vmSuite = "locked-vouch-replay-vm-\(UUID().uuidString)"
+        let vmDefaults = try XCTUnwrap(UserDefaults(suiteName: vmSuite))
+        defer { vmDefaults.removePersistentDomain(forName: vmSuite) }
+
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            identityManager: session,
+            transport: transport,
+            locationManager: LocationChannelManager(storage: locDefaults),
+            userDefaults: vmDefaults,
+            panicMediaWipe: {}
+        )
+
+        // The user meets and verifies the voucher during the locked session.
+        session.applyAuthenticatedPeerState(
+            fingerprint: voucherFingerprint,
+            noisePublicKey: voucherNoiseKey,
+            signingPublicKey: voucherSigningPrivate.publicKey.rawRepresentation,
+            markPrivateMediaCapable: false
+        )
+        viewModel.verifyFingerprint(for: voucherShortID)
+
+        let now = Date()
+        var vouchedKeys: [String: Data] = [:]
+        var attestations: [VouchAttestation] = []
+        for fingerprint in [verifiedFingerprint, boundFingerprint, verifiedUnboundFingerprint, unknownFingerprint] {
+            let vouchedKey = newSigningKey()
+            vouchedKeys[fingerprint] = vouchedKey
+            attestations.append(try XCTUnwrap(VouchAttestation.build(
+                voucheeFingerprint: try XCTUnwrap(Data(hexString: fingerprint)),
+                voucheeSigningKey: vouchedKey,
+                timestampMs: UInt64(now.timeIntervalSince1970 * 1000),
+                sign: { try? voucherSigningPrivate.signature(for: $0) }
+            )))
+        }
+        let payload = try XCTUnwrap(VouchAttestation.encodeList(attestations))
+        viewModel.vouchCoordinator.handleVouchPayload(from: voucherShortID, payload: payload, now: now)
+        // The session cannot see the persisted state, so it binds every vouched key for now.
+        for (fingerprint, vouchedKey) in vouchedKeys {
+            XCTAssertEqual(session.authenticatedSigningPublicKey(forFingerprint: fingerprint), vouchedKey)
+        }
+
+        keychain.isLocked = false
+        session.retryDeferredLoad()
+
+        let nextLaunch = SecureIdentityStateManager(keychain)
+        for manager in [session, nextLaunch] {
+            XCTAssertEqual(manager.authenticatedSigningPublicKey(forFingerprint: verifiedFingerprint), verifiedKey)
+            XCTAssertEqual(manager.signingPublicKey(forFingerprint: verifiedFingerprint), verifiedKey)
+            XCTAssertEqual(manager.authenticatedSigningPublicKey(forFingerprint: boundFingerprint), boundKey)
+            XCTAssertEqual(manager.signingPublicKey(forFingerprint: boundFingerprint), boundKey)
+            XCTAssertFalse(manager.isVouched(fingerprint: boundFingerprint))
+            XCTAssertNil(manager.authenticatedSigningPublicKey(forFingerprint: verifiedUnboundFingerprint))
+            XCTAssertEqual(
+                manager.authenticatedSigningPublicKey(forFingerprint: unknownFingerprint),
+                vouchedKeys[unknownFingerprint]
+            )
+            XCTAssertTrue(manager.isVouched(fingerprint: unknownFingerprint))
+        }
+    }
+
+    func test_lockedLaunch_authoritativeNoOpConfirmationOverridesProvisionalVouchOnRecovery() {
+        let keychain = LockableIdentityKeychain()
+        let noiseKey = Data(repeating: 0x71, count: 32)
+        let fingerprint = noiseKey.sha256Fingerprint()
+        let oldKey = Data(repeating: 0xAA, count: 32)
+        let rotatedKey = Data(repeating: 0xBB, count: 32)
+
+        let earlier = SecureIdentityStateManager(keychain)
+        earlier.applyAuthenticatedPeerState(
+            fingerprint: fingerprint,
+            noisePublicKey: noiseKey,
+            signingPublicKey: oldKey,
+            markPrivateMediaCapable: false
+        )
+        earlier.forceSave()
+
+        keychain.isLocked = true
+        let session = SecureIdentityStateManager(keychain)
+        // Provisional vouch + announce populate `rotatedKey` in the incomplete session cache.
+        session.bindVouchedSigningPublicKey(rotatedKey, fingerprint: fingerprint)
+        session.upsertCryptographicIdentity(
+            fingerprint: fingerprint,
+            noisePublicKey: noiseKey,
+            signingPublicKey: rotatedKey,
+            claimedNickname: "alice"
+        )
+        // Authoritative Noise peer-state confirms `rotatedKey` (no-op against session cache).
+        session.applyAuthenticatedPeerState(
+            fingerprint: fingerprint,
+            noisePublicKey: noiseKey,
+            signingPublicKey: rotatedKey,
+            markPrivateMediaCapable: false
+        )
+
+        keychain.isLocked = false
+        session.retryDeferredLoad()
+
+        XCTAssertEqual(session.authenticatedSigningPublicKey(forFingerprint: fingerprint), rotatedKey)
+        XCTAssertEqual(session.signingPublicKey(forFingerprint: fingerprint), rotatedKey)
+        let nextLaunch = SecureIdentityStateManager(keychain)
+        XCTAssertEqual(nextLaunch.authenticatedSigningPublicKey(forFingerprint: fingerprint), rotatedKey)
+        XCTAssertEqual(nextLaunch.signingPublicKey(forFingerprint: fingerprint), rotatedKey)
+    }
+
     private func waitUntil(
         timeout: TimeInterval = TestConstants.settleTimeout,
         condition: @escaping () -> Bool
@@ -800,5 +1248,84 @@ private final class FailingCacheSaveKeychain: KeychainManagerProtocol, @unchecke
 
     func deleteAll(service: String) {
         serviceStorage.removeValue(forKey: service)
+    }
+}
+
+/// A keychain that behaves like one before first unlock while `isLocked`:
+/// identity reads report `.deviceLocked`, and saves and deletes fail.
+private final class LockableIdentityKeychain: KeychainManagerProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _isLocked = false
+    private var storage: [String: Data] = [:]
+    private var serviceStorage: [String: [String: Data]] = [:]
+
+    var isLocked: Bool {
+        get { lock.withLock { _isLocked } }
+        set { lock.withLock { _isLocked = newValue } }
+    }
+
+    func saveIdentityKey(_ keyData: Data, forKey key: String) -> Bool {
+        lock.withLock {
+            guard !_isLocked else { return false }
+            storage[key] = keyData
+            return true
+        }
+    }
+
+    func getIdentityKey(forKey key: String) -> Data? {
+        lock.withLock { _isLocked ? nil : storage[key] }
+    }
+
+    func deleteIdentityKey(forKey key: String) -> Bool {
+        lock.withLock {
+            guard !_isLocked else { return false }
+            storage.removeValue(forKey: key)
+            return true
+        }
+    }
+
+    func deleteAllKeychainData() -> Bool {
+        lock.withLock {
+            guard !_isLocked else { return false }
+            storage.removeAll()
+            serviceStorage.removeAll()
+            return true
+        }
+    }
+
+    func secureClear(_ data: inout Data) {
+        data = Data()
+    }
+
+    func verifyIdentityKeyExists() -> Bool {
+        lock.withLock { storage["identity_noiseStaticKey"] != nil }
+    }
+
+    func getIdentityKeyWithResult(forKey key: String) -> KeychainReadResult {
+        lock.withLock {
+            if _isLocked { return .deviceLocked }
+            if let data = storage[key] { return .success(data) }
+            return .itemNotFound
+        }
+    }
+
+    func saveIdentityKeyWithResult(_ keyData: Data, forKey key: String) -> KeychainSaveResult {
+        saveIdentityKey(keyData, forKey: key) ? .success : .otherError(OSStatus(-1))
+    }
+
+    func save(key: String, data: Data, service: String, accessible: CFString?) {
+        lock.withLock { serviceStorage[service, default: [:]][key] = data }
+    }
+
+    func load(key: String, service: String) -> Data? {
+        lock.withLock { serviceStorage[service]?[key] }
+    }
+
+    func delete(key: String, service: String) {
+        lock.withLock { _ = serviceStorage[service]?.removeValue(forKey: key) }
+    }
+
+    func deleteAll(service: String) {
+        lock.withLock { _ = serviceStorage.removeValue(forKey: service) }
     }
 }
