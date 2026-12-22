@@ -58,6 +58,7 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     @discardableResult
     func routeReadReceipt(_ receipt: ReadReceipt, to peerID: PeerID) -> Bool
     func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity)
+    func sendGeohashReadReceipt(_ messageID: String, toRecipientHex recipientHex: String, from identity: NostrIdentity, in peerID: PeerID)
 
     // MARK: Nostr & geohash
     func deriveNostrIdentity(forGeohash geohash: String) throws -> NostrIdentity
@@ -68,6 +69,17 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     /// Confirms the Noise identity key is still present in the keychain.
     @discardableResult
     func verifyIdentityKeyExists() -> Bool
+}
+
+extension ChatLifecycleContext {
+    func sendGeohashReadReceipt(
+        _ messageID: String,
+        toRecipientHex recipientHex: String,
+        from identity: NostrIdentity,
+        in _: PeerID
+    ) {
+        sendGeohashReadReceipt(messageID, toRecipientHex: recipientHex, from: identity)
+    }
 }
 
 extension ChatViewModel: ChatLifecycleContext {
@@ -291,13 +303,8 @@ final class ChatLifecycleCoordinator {
                   NostrPeerInteropStore.shared.mode(forPubkeyHex: recipientHex)?.expectsPlaintextRumor != true else {
                 return
             }
-            let geohash: String? = context.geohashForGeoDM(peerID) ?? {
-                if case .location(let channel) = context.activeChannel {
-                    return channel.geohash
-                }
-                return nil
-            }()
-            guard let geohash,
+            // Only the thread's own geohash signs, never the active channel's.
+            guard let geohash = context.geohashForGeoDM(peerID),
                   let identity = try? context.deriveNostrIdentity(forGeohash: geohash) else {
                 return
             }
@@ -313,7 +320,8 @@ final class ChatLifecycleCoordinator {
                 context.sendGeohashReadReceipt(
                     message.id,
                     toRecipientHex: recipientHex,
-                    from: identity
+                    from: identity,
+                    in: peerID
                 )
                 context.markReadReceiptSent(message.id, in: peerID)
             }
