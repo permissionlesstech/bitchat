@@ -23,6 +23,36 @@ import Glibc
 import Dispatch
 import Foundation
 
+/// Synchronizes signal-driven and normal-return shutdown paths so `store.flush()`
+/// always executes exactly once and completes before the process exits.
+public final class GracefulShutdownCoordinator: @unchecked Sendable {
+    private let lock = NSLock()
+    private var started = false
+    private let completed = DispatchSemaphore(value: 0)
+    private let action: @Sendable () -> Void
+
+    public init(action: @escaping @Sendable () -> Void) {
+        self.action = action
+    }
+
+    /// Runs the shutdown action once (if first caller) or blocks until the in-progress
+    /// shutdown action finishes.
+    public func runOnceAndWait() {
+        let shouldRun: Bool = lock.withLock {
+            guard !started else { return false }
+            started = true
+            return true
+        }
+        if shouldRun {
+            action()
+            completed.signal()
+        } else {
+            completed.wait()
+            completed.signal()
+        }
+    }
+}
+
 public struct HTTPRequest: Equatable, Sendable {
     public let method: String
     public let path: String
@@ -85,6 +115,7 @@ public struct HTTPResponse: Equatable, Sendable {
         case 429: return "Too Many Requests"
         case 502: return "Bad Gateway"
         case 503: return "Service Unavailable"
+        case 505: return "HTTP Version Not Supported"
         default: return "Error"
         }
     }
@@ -102,6 +133,24 @@ public final class PushGatewayRouter: @unchecked Sendable {
         var lastRefill: Date
     }
 
+    internal struct ParsedHeaderBlock: Sendable {
+        let method: String
+        let path: String
+        let query: String?
+        let headers: [String: String]
+        let contentLength: Int?
+    }
+
+    private struct RateBucket {
+        var timestamps: [Date]
+        var limitPerMinute: Int
+        var lastSeen: Date
+
+        var isSaturated: Bool {
+            timestamps.count >= limitPerMinute
+        }
+    }
+
     private let store: RegistrationStore
     private let apns: APNSClient
     private let allowedOrigins: Set<String>
@@ -112,6 +161,7 @@ public final class PushGatewayRouter: @unchecked Sendable {
     public let trustFlyClientIP: Bool
     private let onSubscriptionsChanged: @Sendable () -> Void
     private let relayCountProvider: @Sendable () -> Int
+    private let connectedRelayCountProvider: (@Sendable () -> Int)?
     private let clusterPeerCountProvider: @Sendable () -> Int
     private let ownedPubkeyCountProvider: (@Sendable () -> Int)?
     private let pubkeyCountsProvider: (@Sendable () -> (registered: Int, owned: Int))?
@@ -120,9 +170,12 @@ public final class PushGatewayRouter: @unchecked Sendable {
 
     private let guardLock = NSLock()
     private var seenNIP98EventIDs: [String: Date] = [:]
-    private var rateBuckets: [String: [Date]] = [:]
+    private var lastNIP98PruneAt: Date?
+    private var rateBuckets: [String: RateBucket] = [:]
     private var preAuthIPBuckets: [String: TokenBucket] = [:]
     private var preAuthGlobalBucket: TokenBucket?
+    private var newPubkeyIPBuckets: [String: TokenBucket] = [:]
+    private var newPubkeyGlobalBucket: TokenBucket?
     private var healthIPBuckets: [String: TokenBucket] = [:]
     private var healthGlobalBucket: TokenBucket?
     private var cachedHealthCounts: (storeGen: UInt64, cachedAt: Date, registered: Int, owned: Int)?
@@ -130,13 +183,18 @@ public final class PushGatewayRouter: @unchecked Sendable {
     private let maxTestPushesPerMinutePerPubkey: Int
     private let preAuthPerIPCapacity: Double
     private let preAuthGlobalCapacity: Double
+    private let newPubkeyPerIPPerHourCapacity: Double
+    private let newPubkeyGlobalPerHourCapacity: Double
+    private let minRegisterPoWBits: Int
     private let healthPerIPCapacity: Double
     private let healthGlobalCapacity: Double
+    private let maxRateBuckets: Int
     private static let healthCacheTTLSeconds: TimeInterval = 2.0
     private static let maxLegacySyncResponseBytes = 3_500_000
     private static let nip98ReplayTTLSeconds: TimeInterval = TimeInterval(NIP98Verifier.maxClockSkewSeconds * 2 + 60)
+    private static let nip98PruneMinIntervalSeconds: TimeInterval = 30.0
     private static let maxSeenNIP98Events = 16_384
-    private static let maxRateBuckets = 8_192
+    public static let defaultMaxRateBuckets = 8_192
     private static let maxPreAuthIPBuckets = 16_384
 
     public static func defaultTrustFlyClientIP(
@@ -159,6 +217,7 @@ public final class PushGatewayRouter: @unchecked Sendable {
         allowedOrigins: Set<String> = [],
         allowedBundleIDs: Set<String>? = nil,
         relayCountProvider: @escaping @Sendable () -> Int = { 0 },
+        connectedRelayCountProvider: (@Sendable () -> Int)? = nil,
         onSubscriptionsChanged: @escaping @Sendable () -> Void = {},
         clusterAuthToken: String? = nil,
         clusterPeerCountProvider: @escaping @Sendable () -> Int = { 1 },
@@ -171,8 +230,12 @@ public final class PushGatewayRouter: @unchecked Sendable {
         maxTestPushesPerMinutePerPubkey: Int = 5,
         preAuthPerIPRatePerMinute: Int = 60,
         preAuthGlobalRatePerMinute: Int = 1_200,
+        newPubkeyPerIPRatePerHour: Int = 20,
+        newPubkeyGlobalRatePerHour: Int = 600,
+        minRegisterPoWBits: Int = 0,
         healthPerIPRatePerMinute: Int? = nil,
         healthGlobalRatePerMinute: Int? = nil,
+        maxRateBuckets: Int = PushGatewayRouter.defaultMaxRateBuckets,
         onRegisterReplicated: (@Sendable (String, DeviceRegistration) -> Void)? = nil,
         onUnregisterReplicated: (@Sendable (String, String, Date) -> Void)? = nil
     ) {
@@ -189,6 +252,7 @@ public final class PushGatewayRouter: @unchecked Sendable {
         self.routeScope = routeScope
         self.trustFlyClientIP = trustFlyClientIP
         self.relayCountProvider = relayCountProvider
+        self.connectedRelayCountProvider = connectedRelayCountProvider
         self.onSubscriptionsChanged = onSubscriptionsChanged
         self.clusterPeerCountProvider = clusterPeerCountProvider
         self.ownedPubkeyCountProvider = ownedPubkeyCountProvider
@@ -197,8 +261,12 @@ public final class PushGatewayRouter: @unchecked Sendable {
         self.maxTestPushesPerMinutePerPubkey = max(1, maxTestPushesPerMinutePerPubkey)
         self.preAuthPerIPCapacity = Double(max(1, preAuthPerIPRatePerMinute))
         self.preAuthGlobalCapacity = Double(max(1, preAuthGlobalRatePerMinute))
+        self.newPubkeyPerIPPerHourCapacity = Double(max(1, newPubkeyPerIPRatePerHour))
+        self.newPubkeyGlobalPerHourCapacity = Double(max(1, newPubkeyGlobalRatePerHour))
+        self.minRegisterPoWBits = max(0, min(32, minRegisterPoWBits))
         self.healthPerIPCapacity = Double(max(1, healthPerIPRatePerMinute ?? preAuthPerIPRatePerMinute))
         self.healthGlobalCapacity = Double(max(1, healthGlobalRatePerMinute ?? preAuthGlobalRatePerMinute))
+        self.maxRateBuckets = max(1, maxRateBuckets)
         self.onRegisterReplicated = onRegisterReplicated
         self.onUnregisterReplicated = onUnregisterReplicated
     }
@@ -241,12 +309,13 @@ public final class PushGatewayRouter: @unchecked Sendable {
         clientIP: String,
         perIPCapacity: Double,
         globalCapacity: Double,
+        windowSeconds: Double = 60.0,
         ipBuckets: inout [String: TokenBucket],
         globalBucketStorage: inout TokenBucket?,
         now: Date
     ) -> Bool {
-        let perIPRefillPerSec = perIPCapacity / 60.0
-        let globalRefillPerSec = globalCapacity / 60.0
+        let perIPRefillPerSec = perIPCapacity / windowSeconds
+        let globalRefillPerSec = globalCapacity / windowSeconds
 
         var ipBucket = ipBuckets[clientIP] ?? TokenBucket(tokens: perIPCapacity, lastRefill: now)
         let ipElapsed = max(0, now.timeIntervalSince(ipBucket.lastRefill))
@@ -275,7 +344,13 @@ public final class PushGatewayRouter: @unchecked Sendable {
 
         if ipBuckets[clientIP] == nil && ipBuckets.count >= Self.maxPreAuthIPBuckets {
             let staleCutoff = now.addingTimeInterval(-120)
-            ipBuckets = ipBuckets.filter { $0.value.lastRefill > staleCutoff }
+            var staleKeys: [String] = []
+            for (k, v) in ipBuckets where v.lastRefill <= staleCutoff {
+                staleKeys.append(k)
+            }
+            for k in staleKeys {
+                ipBuckets.removeValue(forKey: k)
+            }
             if ipBuckets.count >= Self.maxPreAuthIPBuckets {
                 let evictCount = max(1, ipBuckets.count / 4)
                 let oldest = ipBuckets
@@ -306,9 +381,53 @@ public final class PushGatewayRouter: @unchecked Sendable {
         }
     }
 
+    /// Enforces stricter per-IP and global hourly admission quotas exclusively
+    /// on brand-new pubkey registrations so Sybil attacks cannot exhaust
+    /// `maxPubkeys` in minutes while existing users refresh uninterrupted.
+    private func allowNewPubkeyRegistration(_ request: HTTPRequest, now: Date) -> Bool {
+        let clientIP = resolvedClientIP(for: request)
+        return guardLock.withLock {
+            consumeTokenBucket(
+                clientIP: clientIP,
+                perIPCapacity: newPubkeyPerIPPerHourCapacity,
+                globalCapacity: newPubkeyGlobalPerHourCapacity,
+                windowSeconds: 3600.0,
+                ipBuckets: &newPubkeyIPBuckets,
+                globalBucketStorage: &newPubkeyGlobalBucket,
+                now: now
+            )
+        }
+    }
+
+    /// Counts leading zero bits in a lowercase 64-hex NIP-01 event ID (NIP-13 PoW).
+    public static func leadingZeroBits(hex: String) -> Int {
+        var bits = 0
+        for byte in hex.utf8 {
+            let nibble: UInt8
+            switch byte {
+            case 0x30...0x39: nibble = byte - 0x30
+            case 0x61...0x66: nibble = byte - 0x61 + 10
+            case 0x41...0x46: nibble = byte - 0x41 + 10
+            default: return bits
+            }
+            if nibble == 0 {
+                bits += 4
+            } else {
+                bits += Int(nibble.leadingZeroBitCount - 4)
+                return bits
+            }
+        }
+        return bits
+    }
+
     /// Enforces dedicated pre-auth per-IP and global rate limits on `GET /health` without
-    /// draining the `/v1/*` token buckets.
+    /// draining the `/v1/*` token buckets. Exempts internal non-proxied Fly.io health probes
+    /// (`trustFlyClientIP && Fly-Client-IP == nil`) so public `/health` floods cannot trip
+    /// Fly liveness checks.
     private func allowHealthRequest(_ request: HTTPRequest, now: Date) -> Bool {
+        if trustFlyClientIP && request.header("fly-client-ip") == nil {
+            return true
+        }
         let clientIP = resolvedClientIP(for: request)
         return guardLock.withLock {
             consumeTokenBucket(
@@ -353,64 +472,98 @@ public final class PushGatewayRouter: @unchecked Sendable {
         return counts
     }
 
+    private func pruneExpiredNIP98Locked(cutoff: Date, now: Date) {
+        lastNIP98PruneAt = now
+        var expired: [String] = []
+        for (id, ts) in seenNIP98EventIDs where ts < cutoff {
+            expired.append(id)
+        }
+        for id in expired {
+            seenNIP98EventIDs.removeValue(forKey: id)
+        }
+    }
+
     private func recordNIP98EventIfFresh(_ eventID: String, now: Date) -> Bool {
         guardLock.withLock {
             let cutoff = now.addingTimeInterval(-Self.nip98ReplayTTLSeconds)
-            if seenNIP98EventIDs.count > Self.maxSeenNIP98Events / 2 {
-                seenNIP98EventIDs = seenNIP98EventIDs.filter { $0.value >= cutoff }
-            }
             if let seenAt = seenNIP98EventIDs[eventID], seenAt >= cutoff {
                 return false
             }
+            if seenNIP98EventIDs.count > Self.maxSeenNIP98Events / 2 {
+                let pruneDue = lastNIP98PruneAt.map { abs(now.timeIntervalSince($0)) >= Self.nip98PruneMinIntervalSeconds } ?? true
+                if pruneDue {
+                    pruneExpiredNIP98Locked(cutoff: cutoff, now: now)
+                }
+            }
             if seenNIP98EventIDs.count >= Self.maxSeenNIP98Events {
-                let oldest = seenNIP98EventIDs.sorted { $0.value < $1.value }.prefix(Self.maxSeenNIP98Events / 4)
-                for (id, _) in oldest { seenNIP98EventIDs.removeValue(forKey: id) }
+                pruneExpiredNIP98Locked(cutoff: cutoff, now: now)
+                if seenNIP98EventIDs.count >= Self.maxSeenNIP98Events {
+                    let oldest = seenNIP98EventIDs.sorted { $0.value < $1.value }.prefix(Self.maxSeenNIP98Events / 4)
+                    for (id, _) in oldest { seenNIP98EventIDs.removeValue(forKey: id) }
+                }
             }
             seenNIP98EventIDs[eventID] = now
             return true
         }
     }
 
-    private func allowRateLimited(bucketKey: String, limitPerMinute: Int, now: Date) -> Bool {
+    func allowRateLimited(bucketKey: String, limitPerMinute: Int, now: Date) -> Bool {
         guardLock.withLock {
             let cutoff = now.addingTimeInterval(-60)
-            var timestamps = (rateBuckets[bucketKey] ?? []).filter { $0 > cutoff }
+            let existing = rateBuckets[bucketKey]
+            var timestamps = (existing?.timestamps ?? []).filter { $0 > cutoff }
             guard timestamps.count < limitPerMinute else {
-                rateBuckets[bucketKey] = timestamps
+                rateBuckets[bucketKey] = RateBucket(
+                    timestamps: timestamps,
+                    limitPerMinute: limitPerMinute,
+                    lastSeen: now
+                )
                 return false
             }
             timestamps.append(now)
-            if rateBuckets[bucketKey] == nil && rateBuckets.count >= Self.maxRateBuckets {
-                rateBuckets = rateBuckets.filter { ($0.value.last ?? .distantPast) > cutoff }
-                if rateBuckets.count >= Self.maxRateBuckets {
-                    // Evict only the oldest 25% of buckets so ephemeral-key flooding
-                    // cannot reset active rate limits for targeted pubkeys.
+            if existing == nil && rateBuckets.count >= maxRateBuckets {
+                rateBuckets = rateBuckets.compactMapValues { bucket in
+                    let active = bucket.timestamps.filter { $0 > cutoff }
+                    guard !active.isEmpty else { return nil }
+                    return RateBucket(
+                        timestamps: active,
+                        limitPerMinute: bucket.limitPerMinute,
+                        lastSeen: bucket.lastSeen
+                    )
+                }
+                if rateBuckets.count >= maxRateBuckets {
+                    // Never reset an active quota just to admit a new key.
                     let evictCount = max(1, rateBuckets.count / 4)
-                    let oldest = rateBuckets
-                        .sorted { ($0.value.last ?? .distantPast) < ($1.value.last ?? .distantPast) }
+                    let victims = rateBuckets
+                        .filter { !$0.value.isSaturated }
+                        .sorted { $0.value.lastSeen < $1.value.lastSeen }
                         .prefix(evictCount)
-                    for (key, _) in oldest {
+                    guard !victims.isEmpty else { return false }
+                    for (key, _) in victims {
                         rateBuckets.removeValue(forKey: key)
                     }
                 }
             }
-            rateBuckets[bucketKey] = timestamps
+            rateBuckets[bucketKey] = RateBucket(
+                timestamps: timestamps,
+                limitPerMinute: limitPerMinute,
+                lastSeen: now
+            )
             return true
         }
     }
 
+    /// Validates an APNs hex device token across BOTH public (`/v1/*`) and internal (`/internal/*`)
+    /// endpoints (`>= 64` and `<= 256` hex chars) so public writes can never fail peer replication.
     private static func isValidDeviceToken(_ token: String) -> Bool {
-        guard token.utf8.count >= 16, token.utf8.count <= 256 else { return false }
+        guard token.utf8.count >= 64, token.utf8.count <= 256 else { return false }
         return token.utf8.allSatisfy { b in
             (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66)
         }
     }
 
     private static func isValidInternalDeviceToken(_ token: String) -> Bool {
-        guard token.utf8.count >= 64, token.utf8.count <= 256 else { return false }
-        return token.utf8.allSatisfy { b in
-            (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66)
-        }
+        isValidDeviceToken(token)
     }
 
     private static func isValidPubkeyHex(_ pubkey: String) -> Bool {
@@ -418,6 +571,52 @@ public final class PushGatewayRouter: @unchecked Sendable {
         return pubkey.utf8.allSatisfy { b in
             (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66)
         }
+    }
+
+    /// Sanitizes an inbound `/internal/sync` snapshot before merging into local state so
+    /// untrusted/malformed tokens, bundle IDs, pubkeys, or oversized platform strings cannot
+    /// bypass validation enforced on `/internal/register`.
+    private func sanitizedSyncSnapshot(_ snapshot: RegistrationSnapshot) -> RegistrationSnapshot {
+        guard !snapshot.devicesByPubkey.isEmpty else {
+            return snapshot
+        }
+        var cleanDevicesByPubkey: [String: [DeviceRegistration]] = [:]
+        cleanDevicesByPubkey.reserveCapacity(snapshot.devicesByPubkey.count)
+        for (rawPubkey, devices) in snapshot.devicesByPubkey {
+            let cleanPubkey = rawPubkey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard Self.isValidPubkeyHex(cleanPubkey) else { continue }
+            var cleanDevices: [DeviceRegistration] = []
+            cleanDevices.reserveCapacity(devices.count)
+            for device in devices {
+                let cleanToken = device.token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard Self.isValidInternalDeviceToken(cleanToken) else { continue }
+                let resolvedBundleID: String?
+                if let rawBundle = device.bundleID?.trimmingCharacters(in: .whitespacesAndNewlines), !rawBundle.isEmpty {
+                    guard APNSClient.isValidBundleID(rawBundle), allowedBundleIDs.contains(rawBundle) else {
+                        continue
+                    }
+                    resolvedBundleID = rawBundle
+                } else {
+                    resolvedBundleID = nil
+                }
+                cleanDevices.append(DeviceRegistration(
+                    token: cleanToken,
+                    platform: Self.normalizedPlatform(device.platform),
+                    bundleID: resolvedBundleID,
+                    sandbox: device.sandbox,
+                    silentOnly: device.silentOnly,
+                    updatedAt: device.updatedAt
+                ))
+            }
+            if !cleanDevices.isEmpty {
+                cleanDevicesByPubkey[cleanPubkey, default: []].append(contentsOf: cleanDevices)
+            }
+        }
+        return RegistrationSnapshot(
+            devicesByPubkey: cleanDevicesByPubkey,
+            tombstones: snapshot.tombstones,
+            seenEventIDs: snapshot.seenEventIDs
+        )
     }
 
     public func handle(_ request: HTTPRequest, now: Date = Date()) async -> HTTPResponse {
@@ -431,12 +630,15 @@ public final class PushGatewayRouter: @unchecked Sendable {
                 return HTTPResponse(statusCode: 429, json: ["error": "Rate limit exceeded."])
             }
             let counts = resolveHealthPubkeyCounts(now: now)
+            let relays = relayCountProvider()
+            let connectedRelays = connectedRelayCountProvider?() ?? relays
             var health: [String: Any] = [
                 "ok": true,
                 "registered_pubkeys": counts.registered,
                 "owned_pubkeys": counts.owned,
                 "cluster_peers": clusterPeerCountProvider(),
-                "relays": relayCountProvider()
+                "relays": relays,
+                "connected_relays": connectedRelays
             ]
             if let region, !region.isEmpty {
                 health["region"] = region
@@ -530,8 +732,12 @@ public final class PushGatewayRouter: @unchecked Sendable {
             silentOnly: payload.device.silentOnly,
             updatedAt: payload.device.updatedAt
         )
-        if store.applyRemoteRegister(pubkeyHex: cleanPubkey, device: sanitizedDevice, now: now) {
+        let outcome = store.applyRemoteRegisterDetailed(pubkeyHex: cleanPubkey, device: sanitizedDevice, now: now)
+        if outcome.pubkeySetChanged {
             onSubscriptionsChanged()
+        }
+        if outcome.capacityRejected {
+            return HTTPResponse(statusCode: 200, json: ["ok": true, "capacity_rejected": true])
         }
         return HTTPResponse(statusCode: 200, json: ["ok": true])
     }
@@ -568,21 +774,39 @@ public final class PushGatewayRouter: @unchecked Sendable {
         if !request.body.isEmpty,
            let syncReq = try? decoder.decode(ClusterSyncRequest.self, from: request.body),
            syncReq.paginated {
+            var mergeCapacityRejected = false
             if let pushSnapshot = syncReq.pushSnapshot, !pushSnapshot.isEmpty {
-                if store.merge(snapshot: pushSnapshot, now: now) {
-                    onSubscriptionsChanged()
+                let sanitized = sanitizedSyncSnapshot(pushSnapshot)
+                if !sanitized.isEmpty {
+                    let outcome = store.mergeDetailed(snapshot: sanitized, now: now)
+                    if outcome.pubkeySetChanged {
+                        onSubscriptionsChanged()
+                    }
+                    if outcome.capacityRejected {
+                        mergeCapacityRejected = true
+                    }
                 }
             }
             if !syncReq.pull {
-                return HTTPResponse(
-                    statusCode: 200,
-                    body: Data(#"{"devicesByPubkey":{},"tombstones":{},"seenEventIDs":{}}"#.utf8)
+                let isPushOnlyAck = syncReq.pushSnapshot != nil
+                let ack = ClusterSyncResponse(
+                    digests: isPushOnlyAck ? nil : store.syncDigests(now: now),
+                    devicesCapacityRejected: mergeCapacityRejected ? true : nil
                 )
+                let body = (try? JSONEncoder().encode(ack))
+                    ?? Data(#"{"devicesByPubkey":{},"tombstones":{},"seenEventIDs":{}}"#.utf8)
+                return HTTPResponse(statusCode: 200, body: body)
             }
             let pageLimit = syncReq.limit ?? RegistrationStore.defaultSyncPageLimit
             let (_, encoded) = store.snapshotPage(
                 cursor: syncReq.cursor,
                 limit: pageLimit,
+                includeDevices: syncReq.includeDevices ?? true,
+                includeTombstones: syncReq.includeTombstones ?? true,
+                includeSeenEvents: syncReq.includeSeenEvents ?? true,
+                seenSince: syncReq.seenSince,
+                includeDigests: syncReq.cursor == nil,
+                devicesCapacityRejected: mergeCapacityRejected ? true : nil,
                 now: now
             )
             return HTTPResponse(statusCode: 200, body: encoded)
@@ -593,7 +817,8 @@ public final class PushGatewayRouter: @unchecked Sendable {
             guard let remote = try? decoder.decode(RegistrationSnapshot.self, from: request.body) else {
                 return HTTPResponse(statusCode: 400, json: ["error": "Invalid snapshot payload."])
             }
-            if store.merge(snapshot: remote, now: now) {
+            let sanitized = sanitizedSyncSnapshot(remote)
+            if !sanitized.isEmpty && store.merge(snapshot: sanitized, now: now) {
                 onSubscriptionsChanged()
             }
         }
@@ -701,11 +926,23 @@ public final class PushGatewayRouter: @unchecked Sendable {
             silentOnly: payload.silent_only ?? false,
             updatedAt: now
         )
+        let isExistingPubkey = store.hasPubkey(authPubkey, now: now)
+        if !isExistingPubkey {
+            if minRegisterPoWBits > 0,
+               Self.leadingZeroBits(hex: verified.eventID) < minRegisterPoWBits {
+                return HTTPResponse(statusCode: 400, json: ["error": "Registration requires NIP-13 proof of work."])
+            }
+            guard allowNewPubkeyRegistration(request, now: now) else {
+                return HTTPResponse(statusCode: 429, json: ["error": "New registration rate limit exceeded."])
+            }
+        }
         let isNew: Bool
         let storedDevice: DeviceRegistration
         switch store.registerChecked(pubkeyHex: authPubkey, device: device, now: now) {
         case .capacityReached:
             return HTTPResponse(statusCode: 503, json: ["error": "Gateway registration capacity reached."])
+        case .tokenLimitReached:
+            return HTTPResponse(statusCode: 429, json: ["error": "Device token registration limit reached."])
         case .registered(let registeredAsNew, let effectiveDevice):
             isNew = registeredAsNew
             storedDevice = effectiveDevice
@@ -836,77 +1073,215 @@ public final class PushGatewayRouter: @unchecked Sendable {
         return HTTPResponse(statusCode: 502, json: ["ok": false, "error": lastError ?? "APNs delivery failed"])
     }
 
-    /// Validates raw HTTP/1.1 headers against request-smuggling and header-ambiguity vectors:
-    /// - Rejects any `Transfer-Encoding` header (chunked smuggling / TE.CL desync).
-    /// - Rejects duplicate `Host`, `Authorization`, or `X-Cluster-Auth` headers.
-    public static func validateRawHeaderText(_ headerText: String) -> Bool {
-        let lines = headerText.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else { return false }
-        let parts = requestLine.split(separator: " ")
-        guard parts.count >= 2 else { return false }
-
-        var hostCount = 0
-        var authCount = 0
-        var clusterAuthCount = 0
-        for line in lines.dropFirst() {
-            guard !line.isEmpty else { continue }
-            guard let colon = line.firstIndex(of: ":") else { return false }
-            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-            switch name {
-            case "transfer-encoding":
-                return false
-            case "host":
-                hostCount += 1
-                if hostCount > 1 { return false }
-            case "authorization":
-                authCount += 1
-                if authCount > 1 { return false }
-            case ClusterAuth.headerName:
-                clusterAuthCount += 1
-                if clusterAuthCount > 1 { return false }
-            default:
-                break
-            }
-        }
-        return true
+    internal enum HeaderParseError: Error, Equatable, Sendable {
+        case malformed
+        case unsupportedHTTPVersion
     }
 
-    /// Parses a raw HTTP/1.1 request buffer.
-    public static func parseHTTPRequest(_ raw: Data, remoteAddress: String? = nil) -> HTTPRequest? {
-        guard let headerRange = raw.range(of: Data("\r\n\r\n".utf8)),
-              let headerString = String(data: raw[..<headerRange.lowerBound], encoding: .utf8) else {
+    private static func isHTTPTokenByte(_ byte: UInt8) -> Bool {
+        switch byte {
+        case 0x30...0x39, // 0-9
+             0x41...0x5A, // A-Z
+             0x61...0x7A, // a-z
+             0x21, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2A, 0x2B, // ! # $ % & ' * +
+             0x2D, 0x2E, 0x5E, 0x5F, 0x60, 0x7C, 0x7E:       // - . ^ _ ` | ~
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func isAllowedHeaderValueByte(_ byte: UInt8) -> Bool {
+        // RFC 9110 §5.5: HTAB (0x09), SP (0x20), VCHAR (0x21..0x7E), obs-text (0x80..0xFF).
+        byte == 0x09 || (byte >= 0x20 && byte != 0x7F)
+    }
+
+    private static func isSyntacticHTTPVersion(_ version: String) -> Bool {
+        let bytes = Array(version.utf8)
+        // "HTTP/" DIGIT ("." DIGIT)?
+        guard bytes.count == 6 || bytes.count == 8,
+              bytes[0] == 0x48, bytes[1] == 0x54, bytes[2] == 0x54, bytes[3] == 0x50, bytes[4] == 0x2F,
+              bytes[5] >= 0x30 && bytes[5] <= 0x39 else {
+            return false
+        }
+        if bytes.count == 6 {
+            return true
+        }
+        return bytes[6] == 0x2E && bytes[7] >= 0x30 && bytes[7] <= 0x39
+    }
+
+    private static func splitStrictCRLF(_ text: String) -> [String]? {
+        let bytes = Array(text.utf8)
+        var lines: [String] = []
+        var start = 0
+        var idx = 0
+        while idx < bytes.count {
+            let byte = bytes[idx]
+            if byte == 0x0D {
+                guard idx + 1 < bytes.count, bytes[idx + 1] == 0x0A else {
+                    return nil
+                }
+                guard let line = String(bytes: bytes[start..<idx], encoding: .utf8) else {
+                    return nil
+                }
+                lines.append(line)
+                idx += 2
+                start = idx
+            } else if byte == 0x0A {
+                return nil
+            } else {
+                idx += 1
+            }
+        }
+        guard let tail = String(bytes: bytes[start..<bytes.count], encoding: .utf8) else {
             return nil
         }
-        guard validateRawHeaderText(headerString) else {
-            return nil
+        lines.append(tail)
+        return lines
+    }
+
+    private static func trimOWS(_ substring: Substring) -> String {
+        let bytes = Array(substring.utf8)
+        var low = 0
+        var high = bytes.count
+        while low < high && (bytes[low] == 0x20 || bytes[low] == 0x09) {
+            low += 1
         }
-        let lines = headerString.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else { return nil }
-        let parts = requestLine.split(separator: " ")
-        guard parts.count >= 2 else { return nil }
+        while high > low && (bytes[high - 1] == 0x20 || bytes[high - 1] == 0x09) {
+            high -= 1
+        }
+        return String(bytes: bytes[low..<high], encoding: .utf8) ?? ""
+    }
+
+    /// Validates raw HTTP/1.1 headers against RFC 9112 request-smuggling and header-ambiguity vectors:
+    /// - Enforces strict CRLF framing (rejecting bare CR or LF).
+    /// - Enforces an exact 3-token RFC 9112 request-line (`METHOD SP TARGET SP HTTP/1.0|HTTP/1.1`).
+    /// - Rejects obs-fold and any whitespace around header field names (RFC 9112 §5.1).
+    /// - Rejects any `Transfer-Encoding` header (chunked smuggling / TE.CL desync).
+    /// - Rejects duplicate `Host`, `Authorization`, `X-Cluster-Auth`, or `Fly-Client-IP` headers.
+    public static func validateRawHeaderText(_ headerText: String) -> Bool {
+        parseHeaderBlock(headerText) != nil
+    }
+
+    /// Parses and validates an HTTP/1.x header block per RFC 9112 in a single pass.
+    internal static func parseHeaderBlockResult(_ headerText: String) -> Result<ParsedHeaderBlock, HeaderParseError> {
+        guard let lines = splitStrictCRLF(headerText),
+              let requestLine = lines.first,
+              !requestLine.isEmpty,
+              requestLine.utf8.allSatisfy({ $0 >= 0x20 && $0 <= 0x7E }) else {
+            return .failure(.malformed)
+        }
+        let parts = requestLine.split(separator: " ", omittingEmptySubsequences: false)
+        guard parts.count == 3 else {
+            return .failure(.malformed)
+        }
         let method = String(parts[0])
         let fullTarget = String(parts[1])
+        let version = String(parts[2])
+        guard !method.isEmpty,
+              method.utf8.allSatisfy(isHTTPTokenByte),
+              !fullTarget.isEmpty,
+              fullTarget.utf8.allSatisfy({ $0 >= 0x21 && $0 <= 0x7E }) else {
+            return .failure(.malformed)
+        }
+        if version != "HTTP/1.1" && version != "HTTP/1.0" {
+            if isSyntacticHTTPVersion(version) {
+                return .failure(.unsupportedHTTPVersion)
+            }
+            return .failure(.malformed)
+        }
+
         let targetPieces = fullTarget.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
         let path = targetPieces.first.map(String.init) ?? fullTarget
         let query: String? = targetPieces.count > 1 ? String(targetPieces[1]) : nil
 
         var headers: [String: String] = [:]
+        var hostCount = 0
+        var authCount = 0
+        var clusterAuthCount = 0
+        var flyClientIPCount = 0
+        var parsedContentLength: Int?
+
         for line in lines.dropFirst() {
-            if let colon = line.firstIndex(of: ":") {
-                let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-                let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                headers[name] = value
+            guard !line.isEmpty else { return .failure(.malformed) }
+            guard let colon = line.firstIndex(of: ":") else { return .failure(.malformed) }
+            let rawName = line[..<colon]
+            // RFC 9112 §5.1: reject obs-fold and any whitespace around field-name.
+            guard !rawName.isEmpty, rawName.utf8.allSatisfy(isHTTPTokenByte) else {
+                return .failure(.malformed)
             }
+            let rawValue = line[line.index(after: colon)...]
+            guard rawValue.utf8.allSatisfy(isAllowedHeaderValueByte) else {
+                return .failure(.malformed)
+            }
+            let name = String(rawName).lowercased()
+            let value = trimOWS(rawValue)
+            switch name {
+            case "transfer-encoding":
+                return .failure(.malformed)
+            case "host":
+                hostCount += 1
+                if hostCount > 1 { return .failure(.malformed) }
+            case "authorization":
+                authCount += 1
+                if authCount > 1 { return .failure(.malformed) }
+            case ClusterAuth.headerName:
+                clusterAuthCount += 1
+                if clusterAuthCount > 1 { return .failure(.malformed) }
+            case "fly-client-ip":
+                flyClientIPCount += 1
+                if flyClientIPCount > 1 { return .failure(.malformed) }
+            case "content-length":
+                guard !value.isEmpty,
+                      value.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+                      let val = Int(value),
+                      val >= 0 else {
+                    return .failure(.malformed)
+                }
+                if let existing = parsedContentLength, existing != val {
+                    return .failure(.malformed)
+                }
+                parsedContentLength = val
+            default:
+                break
+            }
+            headers[name] = value
+        }
+
+        return .success(ParsedHeaderBlock(
+            method: method,
+            path: path,
+            query: query,
+            headers: headers,
+            contentLength: parsedContentLength
+        ))
+    }
+
+    /// Parses and validates an HTTP/1.1 header block in a single pass (used by both
+    /// `POSIXHTTPServer.readHTTPRequest` and `parseHTTPRequest`).
+    internal static func parseHeaderBlock(_ headerText: String) -> ParsedHeaderBlock? {
+        if case .success(let parsed) = parseHeaderBlockResult(headerText) {
+            return parsed
+        }
+        return nil
+    }
+
+    /// Parses a raw HTTP/1.1 request buffer.
+    public static func parseHTTPRequest(_ raw: Data, remoteAddress: String? = nil) -> HTTPRequest? {
+        guard let headerRange = raw.range(of: Data("\r\n\r\n".utf8)),
+              let headerString = String(data: raw[..<headerRange.lowerBound], encoding: .utf8),
+              let parsed = parseHeaderBlock(headerString) else {
+            return nil
         }
 
         let body = Data(raw[headerRange.upperBound...])
         return HTTPRequest(
-            method: method,
-            path: path,
-            headers: headers,
+            method: parsed.method,
+            path: parsed.path,
+            headers: parsed.headers,
             body: body,
             remoteAddress: remoteAddress,
-            query: query
+            query: parsed.query
         )
     }
 }
@@ -1027,40 +1402,144 @@ public final class POSIXHTTPServer: @unchecked Sendable {
         }
     }
 
+    internal final class OneShotCompletion: @unchecked Sendable {
+        private let lock = NSLock()
+        private var completed = false
+        private let action: @Sendable () -> Void
+
+        init(_ action: @escaping @Sendable () -> Void) {
+            self.action = action
+        }
+
+        func complete() {
+            let shouldRun: Bool = lock.withLock {
+                guard !completed else { return false }
+                completed = true
+                return true
+            }
+            if shouldRun {
+                action()
+            }
+        }
+
+        deinit {
+            complete()
+        }
+    }
+
+    internal final class InFlightTracker: @unchecked Sendable {
+        private let group = DispatchGroup()
+        private let lock = NSLock()
+        private var count = 0
+
+        func enter() -> OneShotCompletion {
+            lock.withLock {
+                count += 1
+            }
+            group.enter()
+            return OneShotCompletion { [self] in
+                self.lock.withLock {
+                    if self.count > 0 {
+                        self.count -= 1
+                    }
+                }
+                self.group.leave()
+            }
+        }
+
+        @discardableResult
+        func wait(timeoutSeconds: TimeInterval) -> Bool {
+            let clamped = max(0, timeoutSeconds)
+            return group.wait(timeout: .now() + clamped) == .success
+        }
+
+        var activeCount: Int {
+            lock.withLock { count }
+        }
+    }
+
     private struct QueuedReadConnection: Sendable {
         let fd: Int32
         let peerIP: String
         let alreadyBoundIP: Bool
         let acceptedAt: Date
+        let headerBuffer: Data
+
+        init(
+            fd: Int32,
+            peerIP: String,
+            alreadyBoundIP: Bool,
+            acceptedAt: Date,
+            headerBuffer: Data = Data()
+        ) {
+            self.fd = fd
+            self.peerIP = peerIP
+            self.alreadyBoundIP = alreadyBoundIP
+            self.acceptedAt = acceptedAt
+            self.headerBuffer = headerBuffer
+        }
+    }
+
+    private struct ReadPoolContext: @unchecked Sendable {
+        let router: PushGatewayRouter
+        let limiter: ConnectionLimiter
+        let writeDispatcher: BoundedWorkDispatcher
+        let inFlight: InFlightTracker
+        let isStopping: @Sendable () -> Bool
     }
 
     /// Bounded reader pool that caps concurrent blocking `poll()` threads safely below
-    /// Linux's 64-thread GCD limit and prioritizes queued sockets that already have
-    /// `POLLIN` bytes ready so idle Slowloris sockets cannot head-of-line block fast clients.
+    /// Linux's 64-thread GCD limit, caps blocking pre-header waiters so slow or unbound
+    /// proxy sockets cannot starve fast-lane ready readers, and prioritizes queued sockets
+    /// with `POLLIN` bytes ready.
     private final class BoundedSocketReadPool: @unchecked Sendable {
+        private enum PopDecision {
+            case work(conn: QueuedReadConnection, canBlockForHeader: Bool, inFlightToken: OneShotCompletion)
+            case scheduleRecheck
+            case exit
+        }
+
         private let lock = NSLock()
         private let queue: DispatchQueue
         let maxConcurrency: Int
+        let maxPreHeaderWaiters: Int
         let readDeadlineSeconds: TimeInterval
+        let idleReadTimeoutSeconds: TimeInterval
         private var activeWorkers = 0
+        private var activePreHeaderWaiters = 0
         private var pending: [QueuedReadConnection] = []
+        private var pollScratch: [pollfd] = []
         private var isDrainingForStop = false
+        private var pendingCheckScheduled = false
+        private var generation: UInt64 = 0
 
-        init(queue: DispatchQueue, maxConcurrency: Int, readDeadlineSeconds: TimeInterval) {
+        init(
+            queue: DispatchQueue,
+            maxConcurrency: Int,
+            maxPreHeaderWaiters: Int,
+            readDeadlineSeconds: TimeInterval,
+            idleReadTimeoutSeconds: TimeInterval
+        ) {
             self.queue = queue
             self.maxConcurrency = max(1, maxConcurrency)
+            self.maxPreHeaderWaiters = min(self.maxConcurrency, max(1, maxPreHeaderWaiters))
             self.readDeadlineSeconds = max(0.05, readDeadlineSeconds)
+            self.idleReadTimeoutSeconds = max(0.05, idleReadTimeoutSeconds)
         }
 
         func resetForStart() {
             lock.withLock {
                 isDrainingForStop = false
+                pendingCheckScheduled = false
+                generation &+= 1
             }
         }
 
         func drainAndCancelAll(limiter: ConnectionLimiter) {
             let dropped: [QueuedReadConnection] = lock.withLock {
                 isDrainingForStop = true
+                pendingCheckScheduled = false
+                generation &+= 1
                 let all = pending
                 pending.removeAll()
                 return all
@@ -1071,12 +1550,8 @@ public final class POSIXHTTPServer: @unchecked Sendable {
             }
         }
 
-        func enqueue(
-            _ conn: QueuedReadConnection,
-            router: PushGatewayRouter,
-            limiter: ConnectionLimiter,
-            writeDispatcher: BoundedWorkDispatcher
-        ) {
+        @discardableResult
+        func enqueue(_ conn: QueuedReadConnection, context: ReadPoolContext) -> Bool {
             let action: (rejected: Bool, spawn: Bool) = lock.withLock {
                 if isDrainingForStop {
                     return (true, false)
@@ -1090,59 +1565,249 @@ public final class POSIXHTTPServer: @unchecked Sendable {
             }
             if action.rejected {
                 close(conn.fd)
-                limiter.release(ip: conn.alreadyBoundIP ? conn.peerIP : nil)
-                return
+                context.limiter.release(ip: conn.alreadyBoundIP ? conn.peerIP : nil)
+                return false
             }
             if action.spawn {
-                spawnWorker(router: router, limiter: limiter, writeDispatcher: writeDispatcher)
+                spawnWorker(context: context)
+            }
+            return true
+        }
+
+        private func releasePreHeaderWaiter(context: ReadPoolContext) {
+            let shouldSpawn: Bool = lock.withLock {
+                if activePreHeaderWaiters > 0 {
+                    activePreHeaderWaiters -= 1
+                }
+                guard !isDrainingForStop, !pending.isEmpty, activeWorkers < maxConcurrency else {
+                    return false
+                }
+                activeWorkers += 1
+                return true
+            }
+            if shouldSpawn {
+                spawnWorker(context: context)
             }
         }
 
-        private func popNextReadyLocked() -> QueuedReadConnection? {
-            guard !pending.isEmpty else { return nil }
-            if pending.count > 1 {
-                for idx in pending.indices {
-                    var pfd = pollfd(fd: pending[idx].fd, events: Int16(POLLIN), revents: 0)
-                    if poll(&pfd, 1, 0) > 0 {
-                        return pending.remove(at: idx)
-                    }
+        private func requeueIncompleteHeader(_ conn: QueuedReadConnection, context: ReadPoolContext) {
+            let action: (rejected: Bool, shouldSchedule: Bool) = lock.withLock {
+                if isDrainingForStop {
+                    return (true, false)
+                }
+                pending.append(conn)
+                let schedule = !pendingCheckScheduled
+                if schedule {
+                    pendingCheckScheduled = true
+                }
+                return (false, schedule)
+            }
+            if action.rejected {
+                close(conn.fd)
+                context.limiter.release(ip: conn.alreadyBoundIP ? conn.peerIP : nil)
+                return
+            }
+            if action.shouldSchedule {
+                schedulePendingRecheck(context: context)
+            }
+        }
+
+        private func pollPendingLocked() -> Int32 {
+            pollScratch.removeAll(keepingCapacity: true)
+            pollScratch.reserveCapacity(pending.count)
+            for conn in pending {
+                pollScratch.append(pollfd(fd: conn.fd, events: Int16(POLLIN), revents: 0))
+            }
+            return pollScratch.withUnsafeMutableBufferPointer { buf -> Int32 in
+                guard let base = buf.baseAddress else { return 0 }
+                return poll(base, nfds_t(buf.count), 0)
+            }
+        }
+
+        private func popNextDecisionLocked(
+            inFlight: InFlightTracker
+        ) -> (decision: PopDecision, expiredToClose: [QueuedReadConnection]) {
+            if isDrainingForStop {
+                activeWorkers -= 1
+                return (.exit, [])
+            }
+            guard !pending.isEmpty else {
+                activeWorkers -= 1
+                return (.exit, [])
+            }
+
+            let now = Date()
+            let headerTimeout = min(readDeadlineSeconds, idleReadTimeoutSeconds)
+            let readyCount = pollPendingLocked()
+
+            var selectedConn: QueuedReadConnection?
+            var expiredToClose: [QueuedReadConnection] = []
+            var kept: [QueuedReadConnection] = []
+            kept.reserveCapacity(pending.count)
+
+            for idx in pending.indices {
+                let conn = pending[idx]
+                let isReady = readyCount > 0 && pollScratch[idx].revents != 0
+                if selectedConn == nil && isReady {
+                    selectedConn = conn
+                } else if !isReady && now.timeIntervalSince(conn.acceptedAt) >= headerTimeout {
+                    expiredToClose.append(conn)
+                } else {
+                    kept.append(conn)
                 }
             }
-            return pending.removeFirst()
+            pending = kept
+
+            if let conn = selectedConn {
+                let canBlock = activePreHeaderWaiters < maxPreHeaderWaiters
+                if canBlock {
+                    activePreHeaderWaiters += 1
+                }
+                let token = inFlight.enter()
+                return (.work(conn: conn, canBlockForHeader: canBlock, inFlightToken: token), expiredToClose)
+            }
+
+            guard !pending.isEmpty else {
+                activeWorkers -= 1
+                return (.exit, expiredToClose)
+            }
+
+            if activePreHeaderWaiters < maxPreHeaderWaiters {
+                let conn = pending.removeFirst()
+                activePreHeaderWaiters += 1
+                let token = inFlight.enter()
+                return (.work(conn: conn, canBlockForHeader: true, inFlightToken: token), expiredToClose)
+            }
+
+            activeWorkers -= 1
+            let shouldSchedule = !pendingCheckScheduled
+            if shouldSchedule {
+                pendingCheckScheduled = true
+            }
+            return (shouldSchedule ? .scheduleRecheck : .exit, expiredToClose)
         }
 
-        private func spawnWorker(
-            router: PushGatewayRouter,
-            limiter: ConnectionLimiter,
-            writeDispatcher: BoundedWorkDispatcher
-        ) {
+        private func schedulePendingRecheck(context: ReadPoolContext) {
+            let expectedGen = lock.withLock { generation }
+            queue.asyncAfter(deadline: .now() + .milliseconds(25)) { [weak self] in
+                guard let self else { return }
+                let result: (workersToSpawn: Int, expired: [QueuedReadConnection], reschedule: Bool) = self.lock.withLock {
+                    self.pendingCheckScheduled = false
+                    guard !self.isDrainingForStop, self.generation == expectedGen, !self.pending.isEmpty else {
+                        return (0, [], false)
+                    }
+
+                    let now = Date()
+                    let headerTimeout = min(self.readDeadlineSeconds, self.idleReadTimeoutSeconds)
+                    let readyCount = self.pollPendingLocked()
+
+                    var readySockets = 0
+                    var expired: [QueuedReadConnection] = []
+                    var kept: [QueuedReadConnection] = []
+                    kept.reserveCapacity(self.pending.count)
+                    for idx in self.pending.indices {
+                        let conn = self.pending[idx]
+                        let isReady = readyCount > 0 && self.pollScratch[idx].revents != 0
+                        if isReady {
+                            readySockets += 1
+                            kept.append(conn)
+                        } else if now.timeIntervalSince(conn.acceptedAt) >= headerTimeout {
+                            expired.append(conn)
+                        } else {
+                            kept.append(conn)
+                        }
+                    }
+                    self.pending = kept
+
+                    guard !self.pending.isEmpty else {
+                        return (0, expired, false)
+                    }
+
+                    let freeWaiterSlots = max(0, self.maxPreHeaderWaiters - self.activePreHeaderWaiters)
+                    let dispatchable = max(readySockets, freeWaiterSlots)
+                    let availableWorkers = max(0, self.maxConcurrency - self.activeWorkers)
+                    let toSpawn = min(dispatchable, availableWorkers)
+                    self.activeWorkers += toSpawn
+
+                    let stillWaiting = self.pending.count > toSpawn
+                    let shouldReschedule = stillWaiting && !self.pendingCheckScheduled
+                    if shouldReschedule {
+                        self.pendingCheckScheduled = true
+                    }
+                    return (toSpawn, expired, shouldReschedule)
+                }
+
+                for conn in result.expired {
+                    close(conn.fd)
+                    context.limiter.release(ip: conn.alreadyBoundIP ? conn.peerIP : nil)
+                }
+                for _ in 0..<result.workersToSpawn {
+                    self.spawnWorker(context: context)
+                }
+                if result.reschedule {
+                    self.schedulePendingRecheck(context: context)
+                }
+            }
+        }
+
+        private func spawnWorker(context: ReadPoolContext) {
             queue.async { [self] in
                 while true {
-                    let nextConn: QueuedReadConnection? = self.lock.withLock {
-                        guard let item = self.popNextReadyLocked() else {
-                            self.activeWorkers -= 1
-                            return nil
-                        }
-                        return item
+                    let (decision, expired) = self.lock.withLock {
+                        self.popNextDecisionLocked(inFlight: context.inFlight)
                     }
-                    guard let nextConn else { return }
-                    let elapsed = Date().timeIntervalSince(nextConn.acceptedAt)
-                    // Always grant at least a short non-blocking drain window so clients
-                    // whose full HTTP request already arrived in the kernel buffer while
-                    // `ioQueue` was momentarily queued behind a CPU burst are served cleanly,
-                    // while idle Slowloris sockets still time out promptly.
-                    let remaining = max(0.25, self.readDeadlineSeconds - elapsed)
-                    POSIXHTTPServer.processConnectionOnIOQueue(
-                        fd: nextConn.fd,
-                        peerIP: nextConn.peerIP,
-                        router: router,
-                        ioQueue: self.queue,
-                        writeQueue: nil,
-                        writeDispatcher: { work in writeDispatcher.submit(work) },
-                        limiter: limiter,
-                        alreadyBoundIP: nextConn.alreadyBoundIP,
-                        readDeadlineSeconds: remaining
-                    )
+                    for conn in expired {
+                        close(conn.fd)
+                        context.limiter.release(ip: conn.alreadyBoundIP ? conn.peerIP : nil)
+                    }
+                    switch decision {
+                    case .exit:
+                        return
+                    case .scheduleRecheck:
+                        self.schedulePendingRecheck(context: context)
+                        return
+                    case .work(let nextConn, let canBlockForHeader, let inFlightToken):
+                        let waiterRelease: OneShotCompletion? = canBlockForHeader
+                            ? OneShotCompletion { [self] in
+                                self.releasePreHeaderWaiter(context: context)
+                            }
+                            : nil
+                        let elapsed = Date().timeIntervalSince(nextConn.acceptedAt)
+                        let remaining = max(0.25, self.readDeadlineSeconds - elapsed)
+                        let remainingHeader = max(
+                            0.05,
+                            min(self.readDeadlineSeconds, self.idleReadTimeoutSeconds) - elapsed
+                        )
+                        POSIXHTTPServer.processConnectionOnIOQueue(
+                            fd: nextConn.fd,
+                            peerIP: nextConn.peerIP,
+                            router: context.router,
+                            ioQueue: self.queue,
+                            writeQueue: nil,
+                            writeDispatcher: { work in context.writeDispatcher.submit(work) },
+                            limiter: context.limiter,
+                            alreadyBoundIP: nextConn.alreadyBoundIP,
+                            readDeadlineSeconds: remaining,
+                            idleReadTimeoutSeconds: min(remaining, self.idleReadTimeoutSeconds),
+                            headerDeadlineSeconds: remainingHeader,
+                            initialHeaderBuffer: nextConn.headerBuffer,
+                            canBlockForHeader: canBlockForHeader,
+                            isStopping: context.isStopping,
+                            onPreHeaderFinished: { waiterRelease?.complete() },
+                            onIncompleteHeader: { [self] partialHeader in
+                                let parked = QueuedReadConnection(
+                                    fd: nextConn.fd,
+                                    peerIP: nextConn.peerIP,
+                                    alreadyBoundIP: nextConn.alreadyBoundIP,
+                                    acceptedAt: nextConn.acceptedAt,
+                                    headerBuffer: partialHeader
+                                )
+                                self.requeueIncompleteHeader(parked, context: context)
+                            },
+                            onComplete: { inFlightToken.complete() }
+                        )
+                        waiterRelease?.complete()
+                    }
                 }
             }
         }
@@ -1166,48 +1831,107 @@ public final class POSIXHTTPServer: @unchecked Sendable {
     private let connectionLimiter: ConnectionLimiter
     private let readPool: BoundedSocketReadPool
     private let writeDispatcher: BoundedWorkDispatcher
+    private let inFlightTracker = InFlightTracker()
+    public let maxConnectionsPerIP: Int
+    public let maxConcurrentReads: Int
+    public let maxConcurrentWrites: Int
+    public let shutdownDrainTimeoutSeconds: TimeInterval
 
     private static let maxPublicBodyBytes = 64 * 1024
     private static let maxInternalSyncBodyBytes = 4 * 1024 * 1024
     private static let maxHeaderBytes = 16 * 1024
     public static let defaultMaxConcurrentConnections = 256
-    public static let defaultMaxConnectionsPerIP = 16
+    /// Strictly below both `defaultMaxConcurrentReads` (32) and `defaultMaxConcurrentWrites` (16)
+    /// so a single IP cannot exhaust either worker pool.
+    public static let defaultMaxConnectionsPerIP = 8
     /// Capped at half of Linux's 64-thread `swift-corelibs-libdispatch` pool so blocking
     /// `poll()` reads can never starve `writeQueue` or Swift Concurrency tasks.
     public static let defaultMaxConcurrentReads = 32
     public static let defaultMaxConcurrentWrites = 16
     public static let defaultReadDeadlineSeconds: TimeInterval = 5.0
+    public static let defaultIdleReadTimeoutSeconds: TimeInterval = 2.0
+    public static let defaultShutdownDrainTimeoutSeconds: TimeInterval = 5.0
+    private static let minTrickleBodyBytesPerSecond: Double = 512.0
+    private static let trickleGraceSeconds: TimeInterval = 1.0
     private static let totalReadDeadlineSeconds: TimeInterval = defaultReadDeadlineSeconds
     private static let totalWriteDeadlineSeconds: TimeInterval = 5.0
+
+    /// Computes a safe default per-IP connection ceiling strictly bounded to at most half
+    /// of both the read and write worker pools so a single client IP cannot starve either pool.
+    public static func safeDefaultMaxConnectionsPerIP(
+        maxConcurrentReads: Int,
+        maxConcurrentWrites: Int,
+        maxConcurrentConnections: Int = POSIXHTTPServer.defaultMaxConcurrentConnections
+    ) -> Int {
+        let effectiveTotal = max(1, maxConcurrentConnections)
+        let effectiveReads = min(max(1, maxConcurrentReads), 48)
+        let effectiveWrites = min(max(1, maxConcurrentWrites), 16)
+        let workerHalfBound = max(1, min(effectiveReads / 2, effectiveWrites / 2))
+        return min(effectiveTotal, min(defaultMaxConnectionsPerIP, workerHalfBound))
+    }
 
     public init(
         port: UInt16,
         router: PushGatewayRouter,
         bindHost: String? = nil,
         maxConcurrentConnections: Int = POSIXHTTPServer.defaultMaxConcurrentConnections,
-        maxConnectionsPerIP: Int = POSIXHTTPServer.defaultMaxConnectionsPerIP,
+        maxConnectionsPerIP: Int? = nil,
         maxConcurrentReads: Int = POSIXHTTPServer.defaultMaxConcurrentReads,
         maxConcurrentWrites: Int = POSIXHTTPServer.defaultMaxConcurrentWrites,
-        readDeadlineSeconds: TimeInterval = POSIXHTTPServer.defaultReadDeadlineSeconds
+        readDeadlineSeconds: TimeInterval = POSIXHTTPServer.defaultReadDeadlineSeconds,
+        idleReadTimeoutSeconds: TimeInterval = POSIXHTTPServer.defaultIdleReadTimeoutSeconds,
+        shutdownDrainTimeoutSeconds: TimeInterval = POSIXHTTPServer.defaultShutdownDrainTimeoutSeconds
     ) {
+        let effectiveTotal = max(1, maxConcurrentConnections)
+        let effectiveReads = min(max(1, maxConcurrentReads), 48)
+        let effectiveWrites = min(max(1, maxConcurrentWrites), 16)
+        let effectivePerIP: Int
+        if let maxConnectionsPerIP {
+            effectivePerIP = min(effectiveTotal, max(1, maxConnectionsPerIP))
+        } else {
+            effectivePerIP = Self.safeDefaultMaxConnectionsPerIP(
+                maxConcurrentReads: effectiveReads,
+                maxConcurrentWrites: effectiveWrites,
+                maxConcurrentConnections: effectiveTotal
+            )
+        }
         self.port = port
         self.bindHost = bindHost?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
             ? bindHost?.trimmingCharacters(in: .whitespacesAndNewlines)
             : nil
         self.router = router
+        self.maxConnectionsPerIP = effectivePerIP
+        self.maxConcurrentReads = effectiveReads
+        self.maxConcurrentWrites = effectiveWrites
+        self.shutdownDrainTimeoutSeconds = max(0, shutdownDrainTimeoutSeconds)
         self.connectionLimiter = ConnectionLimiter(
-            maxTotal: maxConcurrentConnections,
-            maxPerIP: maxConnectionsPerIP
+            maxTotal: effectiveTotal,
+            maxPerIP: effectivePerIP
         )
+        let maxPreHeaderWaiters = max(1, min(effectiveReads / 2, effectivePerIP))
         self.readPool = BoundedSocketReadPool(
             queue: ioQueue,
-            maxConcurrency: min(max(1, maxConcurrentReads), 48),
-            readDeadlineSeconds: readDeadlineSeconds
+            maxConcurrency: effectiveReads,
+            maxPreHeaderWaiters: maxPreHeaderWaiters,
+            readDeadlineSeconds: readDeadlineSeconds,
+            idleReadTimeoutSeconds: idleReadTimeoutSeconds
         )
         self.writeDispatcher = BoundedWorkDispatcher(
             queue: writeQueue,
-            maxConcurrency: min(max(1, maxConcurrentWrites), 16)
+            maxConcurrency: effectiveWrites
         )
+    }
+
+    internal var maxPreHeaderWaiters: Int {
+        readPool.maxPreHeaderWaiters
+    }
+
+    internal var activeInFlightCount: Int {
+        inFlightTracker.activeCount
+    }
+
+    internal var activeConnectionCount: Int {
+        connectionLimiter.activeTotalCount
     }
 
     public var boundPort: UInt16 {
@@ -1235,11 +1959,12 @@ public final class POSIXHTTPServer: @unchecked Sendable {
             serverFD = -1
             return fd
         }
-        readPool.drainAndCancelAll(limiter: connectionLimiter)
         if fdToClose >= 0 {
             _ = shutdown(fdToClose, Int32(SHUT_RDWR))
             close(fdToClose)
         }
+        readPool.drainAndCancelAll(limiter: connectionLimiter)
+        _ = inFlightTracker.wait(timeoutSeconds: shutdownDrainTimeoutSeconds)
     }
 
     private func startListening() throws -> Int32 {
@@ -1254,6 +1979,55 @@ public final class POSIXHTTPServer: @unchecked Sendable {
         return fd
     }
 
+    @discardableResult
+    internal func acceptClientSocket(fd clientFD: Int32, peerIP: String, trustProxy: Bool? = nil) -> Bool {
+        let useProxyMode = trustProxy ?? router.trustFlyClientIP
+        let alreadyBoundIP: Bool
+        if useProxyMode {
+            // Behind Fly.io's edge proxy all public sockets share `fly-proxy`'s peer IP:
+            // enforce the global socket ceiling now and bind per-client-IP concurrency
+            // once the HTTP header block (`Fly-Client-IP`) has been read.
+            guard connectionLimiter.tryAcquireGlobal() else {
+                close(clientFD)
+                return false
+            }
+            alreadyBoundIP = false
+        } else {
+            guard connectionLimiter.tryAcquire(ip: peerIP) else {
+                // Shed excess global or per-IP connections immediately (Slowloris mitigation).
+                close(clientFD)
+                return false
+            }
+            alreadyBoundIP = true
+        }
+
+        Self.configureNoSigPipe(fd: clientFD)
+        let flags = fcntl(clientFD, F_GETFL, 0)
+        if flags >= 0 {
+            _ = fcntl(clientFD, F_SETFL, flags | O_NONBLOCK)
+        }
+
+        let context = ReadPoolContext(
+            router: router,
+            limiter: connectionLimiter,
+            writeDispatcher: writeDispatcher,
+            inFlight: inFlightTracker,
+            isStopping: { [weak self] in
+                guard let self else { return true }
+                return self.stateLock.withLock { self.isStopped }
+            }
+        )
+        return readPool.enqueue(
+            QueuedReadConnection(
+                fd: clientFD,
+                peerIP: peerIP,
+                alreadyBoundIP: alreadyBoundIP,
+                acceptedAt: Date()
+            ),
+            context: context
+        )
+    }
+
     private func acceptLoop(listenFD: Int32) {
         let trustProxy = router.trustFlyClientIP
         while true {
@@ -1265,51 +2039,22 @@ public final class POSIXHTTPServer: @unchecked Sendable {
                 }
             }
             if clientFD < 0 {
+                // Capture errno BEFORE locking so mutex/syscall side effects cannot clobber it.
+                let err = errno
                 if stateLock.withLock({ isStopped }) {
                     return
                 }
-                if errno == EBADF || errno == EINVAL {
+                if err == EBADF || err == EINVAL {
                     return
+                }
+                if err == EMFILE || err == ENFILE {
+                    // Brief sleep backoff prevents 100% CPU busy-spin on FD exhaustion.
+                    usleep(50_000)
                 }
                 continue
             }
             let peerIP = Self.extractPeerIP(from: &clientAddr) ?? "unknown"
-            let alreadyBoundIP: Bool
-            if trustProxy {
-                // Behind Fly.io's edge proxy all public sockets share `fly-proxy`'s peer IP:
-                // enforce the global socket ceiling now and bind per-client-IP concurrency
-                // once the HTTP header block (`Fly-Client-IP`) has been read.
-                guard connectionLimiter.tryAcquireGlobal() else {
-                    close(clientFD)
-                    continue
-                }
-                alreadyBoundIP = false
-            } else {
-                guard connectionLimiter.tryAcquire(ip: peerIP) else {
-                    // Shed excess global or per-IP connections immediately (Slowloris mitigation).
-                    close(clientFD)
-                    continue
-                }
-                alreadyBoundIP = true
-            }
-
-            Self.configureNoSigPipe(fd: clientFD)
-            let flags = fcntl(clientFD, F_GETFL, 0)
-            if flags >= 0 {
-                _ = fcntl(clientFD, F_SETFL, flags | O_NONBLOCK)
-            }
-
-            readPool.enqueue(
-                QueuedReadConnection(
-                    fd: clientFD,
-                    peerIP: peerIP,
-                    alreadyBoundIP: alreadyBoundIP,
-                    acceptedAt: Date()
-                ),
-                router: router,
-                limiter: connectionLimiter,
-                writeDispatcher: writeDispatcher
-            )
+            acceptClientSocket(fd: clientFD, peerIP: peerIP, trustProxy: trustProxy)
         }
     }
 
@@ -1364,9 +2109,13 @@ public final class POSIXHTTPServer: @unchecked Sendable {
         return nil
     }
 
+    private static func isIPv6UnavailableError(_ err: Int32) -> Bool {
+        err == EAFNOSUPPORT || err == EPROTONOSUPPORT || err == EADDRNOTAVAIL
+    }
+
     /// Creates a listening socket. When `bindHost` is `nil`, binds dual-stack IPv6 (`::` with
-    /// `IPV6_V6ONLY = 0`) with IPv4 (`0.0.0.0`) fallback so both Fly.io 6PN IPv6 peers and
-    /// IPv4 edge-proxy traffic are accepted. When `bindHost` is set, binds only to that IP.
+    /// `IPV6_V6ONLY = 0`) and falls back to IPv4 (`0.0.0.0`) ONLY when IPv6 is unavailable on
+    /// the host — never silently hiding `EADDRINUSE` / `EACCES` errors that would break 6PN.
     private func createListeningSocket(port: UInt16, bindHost: String?) throws -> Int32 {
         #if os(Linux)
         let streamType = Int32(SOCK_STREAM.rawValue)
@@ -1467,10 +2216,19 @@ public final class POSIXHTTPServer: @unchecked Sendable {
             if bindResult == 0 && listen(v6FD, 128) == 0 {
                 return v6FD
             }
+            let v6Err = errno
             close(v6FD)
+            guard Self.isIPv6UnavailableError(v6Err) else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(v6Err))
+            }
+        } else {
+            let v6SockErr = errno
+            guard Self.isIPv6UnavailableError(v6SockErr) else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(v6SockErr))
+            }
         }
 
-        // IPv4 fallback
+        // IPv4 fallback (only when IPv6 is genuinely unsupported on this host).
         let v4FD = socket(AF_INET, streamType, 0)
         guard v4FD >= 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
@@ -1492,18 +2250,20 @@ public final class POSIXHTTPServer: @unchecked Sendable {
             }
         }
         guard bindResult == 0 else {
+            let err = errno
             close(v4FD)
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
         }
         guard listen(v4FD, 128) == 0 else {
+            let err = errno
             close(v4FD)
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
         }
         return v4FD
     }
 
     /// Runs all blocking POSIX socket reads on the bounded read pool (never on Swift's
-    /// cooperative thread pool), enforces a total wall-clock read deadline against Slowloris
+    /// cooperative thread pool), enforces total + idle/trickle read deadlines against Slowloris
     /// trickling, and dispatches response writes onto a dedicated `writeQueue` so slow
     /// readers cannot starve response completion.
     private static func configureNoSigPipe(fd: Int32) {
@@ -1524,7 +2284,15 @@ public final class POSIXHTTPServer: @unchecked Sendable {
         writeDispatcher: (@Sendable (@escaping @Sendable () -> Void) -> Void)? = nil,
         limiter: ConnectionLimiter,
         alreadyBoundIP: Bool = true,
-        readDeadlineSeconds: TimeInterval = POSIXHTTPServer.totalReadDeadlineSeconds
+        readDeadlineSeconds: TimeInterval = POSIXHTTPServer.totalReadDeadlineSeconds,
+        idleReadTimeoutSeconds: TimeInterval = POSIXHTTPServer.defaultIdleReadTimeoutSeconds,
+        headerDeadlineSeconds: TimeInterval? = nil,
+        initialHeaderBuffer: Data = Data(),
+        canBlockForHeader: Bool = true,
+        isStopping: (@Sendable () -> Bool)? = nil,
+        onPreHeaderFinished: (@Sendable () -> Void)? = nil,
+        onIncompleteHeader: (@Sendable (Data) -> Void)? = nil,
+        onComplete: (@Sendable () -> Void)? = nil
     ) {
         _ = ioQueue
         Self.configureNoSigPipe(fd: fd)
@@ -1547,36 +2315,62 @@ public final class POSIXHTTPServer: @unchecked Sendable {
             router: router,
             limiter: limiter,
             alreadyBoundIP: alreadyBoundIP,
-            deadlineSeconds: readDeadlineSeconds
+            deadlineSeconds: readDeadlineSeconds,
+            idleTimeoutSeconds: min(readDeadlineSeconds, max(0.05, idleReadTimeoutSeconds)),
+            headerDeadlineSeconds: headerDeadlineSeconds,
+            initialHeaderBuffer: initialHeaderBuffer,
+            canBlockForHeader: canBlockForHeader,
+            isStopping: isStopping,
+            onPreHeaderFinished: onPreHeaderFinished
         )
         switch readResult {
+        case .incompleteHeader(let partialHeader):
+            if let onIncompleteHeader {
+                onIncompleteHeader(partialHeader)
+            } else {
+                close(fd)
+                limiter.release(ip: alreadyBoundIP ? peerIP : nil)
+            }
+            onComplete?()
         case .perIPLimitExceeded:
             let response = HTTPResponse(statusCode: 429, json: ["error": "Too many concurrent connections."])
             enqueueWrite {
                 Self.writeResponseAndClose(fd: fd, response: response)
                 limiter.release(ip: nil)
+                onComplete?()
             }
         case .payloadTooLarge(let boundIP):
             let response = HTTPResponse(statusCode: 413, json: ["error": "Payload too large"])
             enqueueWrite {
                 Self.writeResponseAndClose(fd: fd, response: response)
                 limiter.release(ip: boundIP)
+                onComplete?()
             }
         case .malformed(let boundIP):
             let response = HTTPResponse(statusCode: 400, json: ["error": "Malformed HTTP request"])
             enqueueWrite {
                 Self.writeResponseAndClose(fd: fd, response: response)
                 limiter.release(ip: boundIP)
+                onComplete?()
+            }
+        case .unsupportedHTTPVersion(let boundIP):
+            let response = HTTPResponse(statusCode: 505, json: ["error": "HTTP version not supported"])
+            enqueueWrite {
+                Self.writeResponseAndClose(fd: fd, response: response)
+                limiter.release(ip: boundIP)
+                onComplete?()
             }
         case .timedOut(let boundIP):
             close(fd)
             limiter.release(ip: boundIP)
+            onComplete?()
         case .request(let req, let boundIP):
             Task {
                 let response = await router.handle(req)
                 enqueueWrite {
                     Self.writeResponseAndClose(fd: fd, response: response)
                     limiter.release(ip: boundIP)
+                    onComplete?()
                 }
             }
         }
@@ -1586,9 +2380,13 @@ public final class POSIXHTTPServer: @unchecked Sendable {
         case request(HTTPRequest, boundIP: String?)
         case payloadTooLarge(boundIP: String?)
         case malformed(boundIP: String?)
+        case unsupportedHTTPVersion(boundIP: String?)
         case timedOut(boundIP: String?)
         case perIPLimitExceeded
+        case incompleteHeader(Data)
     }
+
+    private static let headerTerminator = Data("\r\n\r\n".utf8)
 
     private static func readHTTPRequest(
         fd: Int32,
@@ -1596,101 +2394,200 @@ public final class POSIXHTTPServer: @unchecked Sendable {
         router: PushGatewayRouter,
         limiter: ConnectionLimiter,
         alreadyBoundIP: Bool,
-        deadlineSeconds: TimeInterval
+        deadlineSeconds: TimeInterval,
+        idleTimeoutSeconds: TimeInterval,
+        headerDeadlineSeconds: TimeInterval? = nil,
+        initialHeaderBuffer: Data = Data(),
+        canBlockForHeader: Bool = true,
+        isStopping: (@Sendable () -> Bool)? = nil,
+        onPreHeaderFinished: (@Sendable () -> Void)? = nil
     ) -> SocketReadResult {
-        let deadline = Date().addingTimeInterval(deadlineSeconds)
-        var buffer = Data()
-        var chunk = [UInt8](repeating: 0, count: 8192)
-        var headerEndOffset: Int?
+        defer { onPreHeaderFinished?() }
+        let startTime = Date()
+        let totalDeadline = startTime.addingTimeInterval(deadlineSeconds)
+        let effectiveHeaderTimeout = min(deadlineSeconds, max(0.05, headerDeadlineSeconds ?? idleTimeoutSeconds))
+        let headerDeadline = startTime.addingTimeInterval(effectiveHeaderTimeout)
+        let maxPollSliceMs: Double = isStopping != nil ? 100.0 : 5000.0
+        var lastProgressAt = startTime
+        var headerBuffer = initialHeaderBuffer
+        var chunk = [UInt8](repeating: 0, count: 16_384)
+        var parsedHeader: PushGatewayRouter.ParsedHeaderBlock?
+        var bodyBuffer = Data()
         var expectedContentLength = 0
-        var maxTotalBytes = maxHeaderBytes + maxPublicBodyBytes
+        var bodyStartedAt: Date?
         var boundIP: String? = alreadyBoundIP ? peerIP : nil
 
-        while buffer.count < maxTotalBytes {
-            let remaining = deadline.timeIntervalSinceNow
-            if remaining <= 0 {
+        // Phase 1: Read and parse the HTTP header block (capped at `maxHeaderBytes` and `headerDeadline`).
+        while parsedHeader == nil {
+            let n = recv(fd, &chunk, chunk.count, 0)
+            if n > 0 {
+                lastProgressAt = Date()
+                headerBuffer.append(contentsOf: chunk[0..<n])
+
+                if let headerRange = headerBuffer.range(of: headerTerminator) {
+                    guard headerRange.upperBound <= maxHeaderBytes else {
+                        return .payloadTooLarge(boundIP: boundIP)
+                    }
+                    guard let headerText = String(data: headerBuffer[..<headerRange.lowerBound], encoding: .utf8) else {
+                        return .malformed(boundIP: boundIP)
+                    }
+                    let parsed: PushGatewayRouter.ParsedHeaderBlock
+                    switch PushGatewayRouter.parseHeaderBlockResult(headerText) {
+                    case .success(let header):
+                        parsed = header
+                    case .failure(.malformed):
+                        return .malformed(boundIP: boundIP)
+                    case .failure(.unsupportedHTTPVersion):
+                        return .unsupportedHTTPVersion(boundIP: boundIP)
+                    }
+                    if !alreadyBoundIP {
+                        let resolvedIP = router.resolvedClientIP(headers: parsed.headers, remoteAddress: peerIP)
+                        guard limiter.tryBindIP(resolvedIP) else {
+                            return .perIPLimitExceeded
+                        }
+                        boundIP = resolvedIP
+                    }
+                    let bodyLimit = Self.bodyLimit(path: parsed.path, headers: parsed.headers, router: router)
+                    expectedContentLength = parsed.contentLength ?? 0
+                    if expectedContentLength > bodyLimit {
+                        return .payloadTooLarge(boundIP: boundIP)
+                    }
+                    parsedHeader = parsed
+                    bodyStartedAt = lastProgressAt
+
+                    // Transfer any already-buffered body bytes directly into `bodyBuffer`
+                    // and drop `headerBuffer` immediately (eliminating extra multi-MiB copies).
+                    if expectedContentLength > 0 {
+                        let initialReserve = min(expectedContentLength, 64 * 1024)
+                        bodyBuffer.reserveCapacity(initialReserve)
+                        let available = headerBuffer.endIndex - headerRange.upperBound
+                        if available > 0 {
+                            let toCopy = min(available, expectedContentLength)
+                            bodyBuffer.append(headerBuffer[headerRange.upperBound..<(headerRange.upperBound + toCopy)])
+                        }
+                    }
+                    headerBuffer = Data()
+                    break
+                } else if headerBuffer.count > maxHeaderBytes {
+                    return .payloadTooLarge(boundIP: boundIP)
+                }
+                if lastProgressAt >= headerDeadline || lastProgressAt >= totalDeadline {
+                    return .timedOut(boundIP: boundIP)
+                }
+                continue
+            } else if n == 0 {
+                return .malformed(boundIP: boundIP)
+            } else {
+                let err = errno
+                if err == EINTR { continue }
+                guard err == EAGAIN || err == EWOULDBLOCK else {
+                    return .malformed(boundIP: boundIP)
+                }
+            }
+
+            let now = Date()
+            let remainingTotal = totalDeadline.timeIntervalSince(now)
+            let remainingHeader = headerDeadline.timeIntervalSince(now)
+            let waitSec = min(remainingTotal, remainingHeader)
+            if waitSec <= 0 {
                 return .timedOut(boundIP: boundIP)
             }
+            if isStopping?() == true {
+                return .timedOut(boundIP: boundIP)
+            }
+            if !canBlockForHeader {
+                return .incompleteHeader(headerBuffer)
+            }
+
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let timeoutMs = max(1, Int32(min(remaining * 1000.0, 5000.0)))
+            let timeoutMs = max(1, Int32(min(waitSec * 1000.0, maxPollSliceMs)))
             let ready = poll(&pfd, 1, timeoutMs)
             if ready < 0 {
-                if errno == EINTR { continue }
+                let err = errno
+                if err == EINTR { continue }
+                return .malformed(boundIP: boundIP)
+            }
+            if ready == 0 {
+                if isStopping?() == true {
+                    return .timedOut(boundIP: boundIP)
+                }
+                if Date() >= headerDeadline || Date() >= totalDeadline {
+                    return .timedOut(boundIP: boundIP)
+                }
+                continue
+            }
+        }
+
+        // Release blocking pre-header waiter slot as soon as Phase 1 finishes.
+        onPreHeaderFinished?()
+
+        guard let header = parsedHeader else {
+            return .malformed(boundIP: boundIP)
+        }
+
+        // Phase 2: Stream remaining body bytes directly into `bodyBuffer` with idle + trickle timeouts.
+        let effectiveGrace = min(trickleGraceSeconds, max(0.1, idleTimeoutSeconds * 0.5))
+        while bodyBuffer.count < expectedContentLength {
+            let now = Date()
+            let remainingTotal = totalDeadline.timeIntervalSince(now)
+            let remainingIdle = lastProgressAt.addingTimeInterval(idleTimeoutSeconds).timeIntervalSince(now)
+            let waitSec = min(remainingTotal, remainingIdle)
+            if waitSec <= 0 {
+                return .timedOut(boundIP: boundIP)
+            }
+            if let started = bodyStartedAt {
+                let bodyElapsed = now.timeIntervalSince(started)
+                if bodyElapsed >= effectiveGrace {
+                    let bytesPerSec = Double(bodyBuffer.count) / bodyElapsed
+                    if bytesPerSec < minTrickleBodyBytesPerSecond {
+                        return .timedOut(boundIP: boundIP)
+                    }
+                }
+            }
+
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let timeoutMs = max(1, Int32(min(waitSec * 1000.0, maxPollSliceMs)))
+            let ready = poll(&pfd, 1, timeoutMs)
+            if ready < 0 {
+                let err = errno
+                if err == EINTR { continue }
                 break
             }
             if ready == 0 {
-                return .timedOut(boundIP: boundIP)
+                if isStopping?() == true {
+                    return .timedOut(boundIP: boundIP)
+                }
+                let afterPoll = Date()
+                if afterPoll >= totalDeadline || afterPoll >= lastProgressAt.addingTimeInterval(idleTimeoutSeconds) {
+                    return .timedOut(boundIP: boundIP)
+                }
+                continue
             }
 
-            let n = recv(fd, &chunk, chunk.count, 0)
+            let toRead = min(chunk.count, expectedContentLength - bodyBuffer.count)
+            let n = recv(fd, &chunk, toRead, 0)
             if n < 0 {
-                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
+                let err = errno
+                if err == EINTR || err == EAGAIN || err == EWOULDBLOCK { continue }
                 break
             }
             if n == 0 { break }
-            buffer.append(contentsOf: chunk[0..<n])
-
-            if headerEndOffset == nil, let headerRange = buffer.range(of: Data("\r\n\r\n".utf8)) {
-                guard headerRange.upperBound <= maxHeaderBytes else {
-                    return .payloadTooLarge(boundIP: boundIP)
-                }
-                headerEndOffset = headerRange.upperBound
-                guard let headerText = String(data: buffer[..<headerRange.lowerBound], encoding: .utf8),
-                      PushGatewayRouter.validateRawHeaderText(headerText) else {
-                    return .malformed(boundIP: boundIP)
-                }
-                if !alreadyBoundIP {
-                    var parsedHeaders: [String: String] = [:]
-                    for line in headerText.components(separatedBy: "\r\n").dropFirst() {
-                        if let colon = line.firstIndex(of: ":") {
-                            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-                            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                            parsedHeaders[name] = value
-                        }
-                    }
-                    let resolvedIP = router.resolvedClientIP(headers: parsedHeaders, remoteAddress: peerIP)
-                    guard limiter.tryBindIP(resolvedIP) else {
-                        return .perIPLimitExceeded
-                    }
-                    boundIP = resolvedIP
-                }
-                let bodyLimit = Self.bodyLimit(forHeaderText: headerText, router: router)
-                maxTotalBytes = headerRange.upperBound + bodyLimit
-                switch Self.parseContentLength(from: headerText) {
-                case .none:
-                    expectedContentLength = 0
-                case .valid(let length):
-                    expectedContentLength = length
-                case .invalid:
-                    return .malformed(boundIP: boundIP)
-                }
-                if expectedContentLength > bodyLimit {
-                    return .payloadTooLarge(boundIP: boundIP)
-                }
-            } else if headerEndOffset == nil && buffer.count > maxHeaderBytes {
-                return .payloadTooLarge(boundIP: boundIP)
-            }
-
-            if let endOffset = headerEndOffset {
-                let bodySoFar = buffer.count - endOffset
-                if bodySoFar >= expectedContentLength { break }
-            }
+            lastProgressAt = Date()
+            bodyBuffer.append(contentsOf: chunk[0..<n])
         }
 
-        guard let endOffset = headerEndOffset else {
+        guard bodyBuffer.count == expectedContentLength else {
             return .malformed(boundIP: boundIP)
         }
-        let bodySoFar = buffer.count - endOffset
-        guard bodySoFar >= expectedContentLength else {
-            return .malformed(boundIP: boundIP)
-        }
-        if expectedContentLength > (maxTotalBytes - endOffset) {
-            return .payloadTooLarge(boundIP: boundIP)
-        }
-        let exactRequestData = Data(buffer[..<(endOffset + expectedContentLength)])
-        guard let req = PushGatewayRouter.parseHTTPRequest(exactRequestData, remoteAddress: peerIP) else {
-            return .malformed(boundIP: boundIP)
-        }
+
+        let req = HTTPRequest(
+            method: header.method,
+            path: header.path,
+            headers: header.headers,
+            body: bodyBuffer,
+            remoteAddress: peerIP,
+            query: header.query
+        )
         return .request(req, boundIP: boundIP)
     }
 
@@ -1714,19 +2611,30 @@ public final class POSIXHTTPServer: @unchecked Sendable {
 
     private static func sendAll(fd: Int32, data: Data, deadlineSeconds: TimeInterval) {
         let deadline = Date().addingTimeInterval(deadlineSeconds)
+        #if os(Linux)
+        let sendFlags = Int32(MSG_NOSIGNAL)
+        #else
+        let sendFlags: Int32 = 0
+        #endif
         data.withUnsafeBytes { rawBuffer in
             guard let base = rawBuffer.baseAddress else { return }
             var totalSent = 0
             while totalSent < data.count {
                 let remaining = deadline.timeIntervalSinceNow
                 if remaining <= 0 { break }
-                let written = send(fd, base.advanced(by: totalSent), data.count - totalSent, 0)
+                let written = send(fd, base.advanced(by: totalSent), data.count - totalSent, sendFlags)
                 if written < 0 {
-                    if errno == EINTR { continue }
-                    if errno == EAGAIN || errno == EWOULDBLOCK {
+                    let err = errno
+                    if err == EINTR { continue }
+                    if err == EAGAIN || err == EWOULDBLOCK {
                         var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
                         let timeoutMs = max(1, Int32(min(remaining * 1000.0, 5000.0)))
-                        if poll(&pfd, 1, timeoutMs) <= 0 { break }
+                        let ready = poll(&pfd, 1, timeoutMs)
+                        if ready < 0 {
+                            if errno == EINTR { continue }
+                            break
+                        }
+                        if ready == 0 { break }
                         continue
                     }
                     break
@@ -1737,53 +2645,17 @@ public final class POSIXHTTPServer: @unchecked Sendable {
         }
     }
 
-    internal static func bodyLimit(forHeaderText headerText: String, router: PushGatewayRouter) -> Int {
-        let lines = headerText.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else { return maxPublicBodyBytes }
-        let parts = requestLine.split(separator: " ")
-        guard parts.count >= 2 else { return maxPublicBodyBytes }
-        let path = String(parts[1]).split(separator: "?").first.map(String.init) ?? String(parts[1])
-        var headers: [String: String] = [:]
-        for line in lines.dropFirst() {
-            if let colon = line.firstIndex(of: ":") {
-                let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-                let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                headers[name] = value
-            }
-        }
+    private static func bodyLimit(path: String, headers: [String: String], router: PushGatewayRouter) -> Int {
         if router.isAuthorizedInternalSyncHeader(path: path, headers: headers) {
             return maxInternalSyncBodyBytes
         }
         return maxPublicBodyBytes
     }
 
-    private enum ContentLengthResult {
-        case none
-        case valid(Int)
-        case invalid
-    }
-
-    private static func parseContentLength(from headerText: String) -> ContentLengthResult {
-        var parsed: Int?
-        for line in headerText.components(separatedBy: "\r\n").dropFirst() {
-            guard let colon = line.firstIndex(of: ":") else { continue }
-            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-            guard name == "content-length" else { continue }
-            let rawValue = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            guard !rawValue.isEmpty,
-                  rawValue.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
-                  let val = Int(rawValue),
-                  val >= 0 else {
-                return .invalid
-            }
-            if let existing = parsed, existing != val {
-                return .invalid
-            }
-            parsed = val
+    internal static func bodyLimit(forHeaderText headerText: String, router: PushGatewayRouter) -> Int {
+        guard let parsed = PushGatewayRouter.parseHeaderBlock(headerText) else {
+            return maxPublicBodyBytes
         }
-        if let parsed {
-            return .valid(parsed)
-        }
-        return .none
+        return bodyLimit(path: parsed.path, headers: parsed.headers, router: router)
     }
 }

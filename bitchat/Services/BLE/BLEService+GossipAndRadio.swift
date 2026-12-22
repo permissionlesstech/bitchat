@@ -64,6 +64,26 @@ extension BLEService: BLERadioControllerDelegate {
         wakeMaintenanceCadenceIfNeeded()
     }
 
+    func radioAdoptConnectedPeripheral(_ peripheral: CBPeripheral) {
+        guard !isPanicSuspended else {
+            cancelPeripheralConnectionIfPoweredOn(peripheral, expected: true)
+            return
+        }
+        let peripheralID = peripheral.identifier.uuidString
+        if let existing = linkStateStore.state(forPeripheralID: peripheralID), existing.isConnected {
+            return
+        }
+        extendBackgroundWakeIfNeeded(reason: "adopt-connected")
+        peripheral.delegate = self
+        linkStateStore.markConnected(peripheral)
+        radio.updateScanOptionsIfNeeded()
+        wakeMaintenanceCadenceIfNeeded()
+        serviceDiscoveryRetryCounts.removeValue(forKey: peripheralID)
+        radio.recordConnectionSuccess(peripheralID: peripheralID)
+        SecureLogger.info("♻️ Adopted already-connected peripheral link=p:\(peripheralID.prefix(8))…", category: .ble)
+        peripheral.discoverServices([BLEService.serviceUUID])
+    }
+
     /// bleQueue half of a peripheral-link teardown: the link's write
     /// backpressure and its physical link-state entry. Identity retirement
     /// (proof, epoch, binding repair) rides a separate engine hop —

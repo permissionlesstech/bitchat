@@ -16,8 +16,8 @@
 
 import BitFoundation
 import BitLogger
-import Combine
 import Foundation
+import Observation
 
 struct TriBandPeerCapabilitiesSummary: Equatable, Sendable {
     let uwbPeers: [PeerID]
@@ -25,40 +25,48 @@ struct TriBandPeerCapabilitiesSummary: Equatable, Sendable {
     let loraBridgePeers: [PeerID]
 }
 
+@Observable
 @MainActor
-final class TriBandRadioCoordinator: ObservableObject {
+final class TriBandRadioCoordinator {
     static let shared = TriBandRadioCoordinator()
 
-    let uwbService: UWBRangingService
-    let wifiBulkService: WiFiBulkTransferService
-    let loraBridgeService: LoRaBridgeService
+    @ObservationIgnored let uwbService: UWBRangingService
+    @ObservationIgnored let wifiBulkService: WiFiBulkTransferService
+    @ObservationIgnored let loraBridgeService: LoRaBridgeService
+    private(set) var advertisedCapabilities: PeerCapabilities = []
+    @ObservationIgnored private let crewRadarStore: CrewRadarStore
 
-    private weak var transport: (any MeshTriBandTransporting)?
-    private nonisolated(unsafe) var privacyObserver: NSObjectProtocol?
-    private var cancellables = Set<AnyCancellable>()
-    private var onPeerVerifiedByUWB: (@MainActor (_ peerID: PeerID) -> Void)?
-    private var resolveFingerprintForPeer: (@MainActor (_ peerID: PeerID) -> String?)?
+    @ObservationIgnored private weak var transport: (any MeshTriBandTransporting)?
+    @ObservationIgnored private nonisolated(unsafe) var privacyObserver: NSObjectProtocol?
+    @ObservationIgnored private var observations = Set<ObservationToken>()
+    @ObservationIgnored private var onPeerVerifiedByUWB: (@MainActor (_ peerID: PeerID, _ confirmedFingerprint: String) -> Bool)?
+    @ObservationIgnored private var resolveFingerprintForPeer: (@MainActor (_ peerID: PeerID) -> String?)?
 
     init(
         uwbService: UWBRangingService = .shared,
         wifiBulkService: WiFiBulkTransferService = .shared,
-        loraBridgeService: LoRaBridgeService = .shared
+        loraBridgeService: LoRaBridgeService = .shared,
+        crewRadarStore: CrewRadarStore = .shared
     ) {
         self.uwbService = uwbService
         self.wifiBulkService = wifiBulkService
         self.loraBridgeService = loraBridgeService
+        self.crewRadarStore = crewRadarStore
 
-        // Re-publish objectWillChange whenever any child radio service updates
-        // so SwiftUI views observing the coordinator stay live.
-        uwbService.objectWillChange
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
-        wifiBulkService.objectWillChange
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
-        loraBridgeService.objectWillChange
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
+        // Observe only coarse capability-affecting state transitions rather than
+        // 60–360 Hz UWB ranging samples or Wi-Fi transfer progress ticks, so
+        // views like AppInfoView do not redraw continuously.
+        ObservationToken.observe({ [weak self] in
+            guard let self else { return }
+            _ = self.uwbService.isEnabled
+            _ = self.wifiBulkService.isEnabled
+            _ = self.loraBridgeService.isEnabled
+            _ = self.loraBridgeService.connectionState
+        }) { [weak self] in
+            self?.syncAdvertisedCapabilities()
+        }
+        .store(in: &observations)
+        syncAdvertisedCapabilities()
 
         privacyObserver = NotificationCenter.default.addObserver(
             forName: PrivacyModeSettings.didChangeNotification,
@@ -83,9 +91,12 @@ final class TriBandRadioCoordinator: ObservableObject {
         transport: any MeshTriBandTransporting,
         localFingerprint: @escaping @MainActor () -> String?,
         isPeerBlocked: @escaping @MainActor (PeerID) -> Bool,
+        isPeerAuthorizedForCrewRanging: @escaping @MainActor (PeerID, Data) -> Bool = { _, _ in false },
+        isPeerAuthorizedForWiFiBulk: @escaping @MainActor (PeerID) -> Bool = { _ in false },
         hasEstablishedNoiseSession: @escaping @MainActor (PeerID) -> Bool,
         peerFingerprint: @escaping @MainActor (PeerID) -> String?,
-        onPeerVerifiedByUWB: @escaping @MainActor (PeerID) -> Void
+        onPeerVerifiedByUWB: @escaping @MainActor (PeerID, String) -> Bool,
+        onBlockedOutboundTransferCancelled: (@MainActor (String) -> Void)? = nil
     ) {
         self.transport = transport
         self.resolveFingerprintForPeer = peerFingerprint
@@ -99,6 +110,7 @@ final class TriBandRadioCoordinator: ObservableObject {
         uwbService.peerFingerprintProvider = peerFingerprint
         uwbService.hasEstablishedNoiseSession = hasEstablishedNoiseSession
         uwbService.isPeerBlocked = isPeerBlocked
+        uwbService.isPeerAuthorizedForCrewRanging = isPeerAuthorizedForCrewRanging
         uwbService.onAvailabilityChanged = { [weak self] _ in
             self?.syncAdvertisedCapabilities()
         }
@@ -107,7 +119,7 @@ final class TriBandRadioCoordinator: ObservableObject {
                   let fingerprint = self.resolveFingerprintForPeer?(sample.peerID) else {
                 return
             }
-            CrewRadarStore.shared.recordUWBSample(sample, forFingerprint: fingerprint)
+            self.crewRadarStore.recordUWBSample(sample, forFingerprint: fingerprint)
         }
 
         // Band 2: P2P Wi-Fi Bulk
@@ -118,6 +130,7 @@ final class TriBandRadioCoordinator: ObservableObject {
             transport?.sendWiFiBulkAccept(payload, to: peerID)
         }
         wifiBulkService.isPeerBlocked = isPeerBlocked
+        wifiBulkService.isPeerAuthorizedForAutoAccept = isPeerAuthorizedForWiFiBulk
         wifiBulkService.hasEstablishedNoiseSession = hasEstablishedNoiseSession
         wifiBulkService.peerSupportsWiFiBulk = { [weak transport] peerID in
             transport?.peerAdvertisesCapability(.wifiBulk, peerID: peerID) ?? false
@@ -128,6 +141,7 @@ final class TriBandRadioCoordinator: ObservableObject {
         wifiBulkService.onReceivedPrivateFile = { [weak transport] filePacket, peerID, transferID in
             transport?.deliverExternalPrivateFile(filePacket, from: peerID, transferID: transferID)
         }
+        wifiBulkService.onBlockedOutboundTransferCancelled = onBlockedOutboundTransferCancelled
 
         // Band 3: LoRa Bridge
         loraBridgeService.onInboundMeshPacket = { [weak transport] packet in
@@ -135,9 +149,6 @@ final class TriBandRadioCoordinator: ObservableObject {
         }
         loraBridgeService.onAvailabilityChanged = { [weak self] _ in
             self?.syncAdvertisedCapabilities()
-        }
-        transport.onOutboundMeshPacketForBridge = { [weak self] packet in
-            self?.loraBridgeService.enqueueForLoRaBridge(packet)
         }
 
         refreshForPrivacyMode()
@@ -148,6 +159,7 @@ final class TriBandRadioCoordinator: ObservableObject {
     func refreshForPrivacyMode() {
         uwbService.refreshForPrivacyMode()
         wifiBulkService.refreshForPrivacyMode()
+        loraBridgeService.refreshForPrivacyMode()
         syncAdvertisedCapabilities()
     }
 
@@ -162,9 +174,23 @@ final class TriBandRadioCoordinator: ObservableObject {
         if loraBridgeService.shouldAdvertiseCapability {
             next.insert(.loraBridge)
         }
+        if advertisedCapabilities != next {
+            advertisedCapabilities = next
+        }
+        let loraActive = next.contains(.loraBridge)
         transport?.setLocalCapability(.uwbRanging, enabled: next.contains(.uwbRanging))
         transport?.setLocalCapability(.wifiBulk, enabled: next.contains(.wifiBulk))
-        transport?.setLocalCapability(.loraBridge, enabled: next.contains(.loraBridge))
+        transport?.setLocalCapability(.loraBridge, enabled: loraActive)
+        // Only install the outbound LoRa forwarding sink when the bridge is
+        // actually enabled and connected, avoiding unnecessary BLE encode +
+        // MainActor hop overhead on 100% of mesh packets when LoRa is idle.
+        if loraActive {
+            transport?.onOutboundMeshPacketForBridge = { [weak self] packet in
+                self?.loraBridgeService.enqueueForLoRaBridge(packet)
+            }
+        } else {
+            transport?.onOutboundMeshPacketForBridge = nil
+        }
     }
 
     func reachableCapabilityPeers() -> TriBandPeerCapabilitiesSummary {
@@ -201,6 +227,19 @@ final class TriBandRadioCoordinator: ObservableObject {
         wifiBulkService.handlePeerDisconnected(peerID)
     }
 
+    @discardableResult
+    func handlePeerBlocked(_ peerID: PeerID) -> [String] {
+        let shortPeer = peerID.toShort()
+        transport?.cancelPendingTriBandPayloads(for: shortPeer)
+        uwbService.handlePeerBlocked(shortPeer)
+        let cancelledWiFiTransferIDs = wifiBulkService.handlePeerBlocked(shortPeer)
+        let fingerprint = resolveFingerprintForPeer?(peerID)
+            ?? (shortPeer != peerID ? resolveFingerprintForPeer?(shortPeer) : nil)
+            ?? peerID.noiseKey?.sha256Fingerprint()
+        crewRadarStore.removeUWBSample(forFingerprint: fingerprint, peerID: shortPeer)
+        return cancelledWiFiTransferIDs
+    }
+
     // MARK: - High-Level Actions
 
     /// Starts UWB centimeter ranging with all currently reachable group members
@@ -233,20 +272,36 @@ final class TriBandRadioCoordinator: ObservableObject {
         guard let confirmed = uwbService.consumeConfirmedProximityVerification(confirmedSASCode: confirmedSASCode) else {
             return false
         }
-        onPeerVerifiedByUWB?(confirmed.peerID)
-        return true
+        guard let onPeerVerifiedByUWB else {
+            return true
+        }
+        return onPeerVerifiedByUWB(confirmed.peerID, confirmed.fingerprint)
     }
 
-    // MARK: - Panic Wipe
+    // MARK: - Identity Replacement & Panic Wipe
+
+    /// Tears down active UWB/Wi-Fi sessions and clears queued LoRa traffic from
+    /// a replaced identity while keeping user radio preferences intact.
+    func resetForIdentityChange() {
+        uwbService.resetForIdentityChange()
+        wifiBulkService.resetForIdentityChange()
+        loraBridgeService.resetForIdentityChange()
+        CrewRadarStore.shared.clearUWBSamples()
+        syncAdvertisedCapabilities()
+    }
 
     func resetForPanic() {
         uwbService.resetForPanic()
         wifiBulkService.resetForPanic()
         loraBridgeService.resetForPanic()
-        CrewRadarStore.shared.clearUWBSamples()
+        crewRadarStore.clearUWBSamples()
         TriBandRadioSettings.resetForPanic()
         transport?.setLocalCapability(.uwbRanging, enabled: false)
         transport?.setLocalCapability(.wifiBulk, enabled: false)
         transport?.setLocalCapability(.loraBridge, enabled: false)
+        transport?.onOutboundMeshPacketForBridge = nil
+        if !advertisedCapabilities.isEmpty {
+            advertisedCapabilities = []
+        }
     }
 }

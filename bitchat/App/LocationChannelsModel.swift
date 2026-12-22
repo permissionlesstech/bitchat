@@ -1,4 +1,3 @@
-import Combine
 import Foundation
 import Observation
 
@@ -18,19 +17,7 @@ final class LocationChannelsModel {
     @ObservationIgnored private let manager: LocationChannelManager
     @ObservationIgnored private let network: NetworkActivationService
     @ObservationIgnored private let gateway: GatewayService
-    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
-
-    var selectedChannelPublisher: AnyPublisher<ChannelID, Never> {
-        manager.$selectedChannel.eraseToAnyPublisher()
-    }
-
-    var teleportedPublisher: AnyPublisher<Bool, Never> {
-        manager.$teleported.eraseToAnyPublisher()
-    }
-
-    var availableChannelsPublisher: AnyPublisher<[GeohashChannel], Never> {
-        manager.$availableChannels.eraseToAnyPublisher()
-    }
+    @ObservationIgnored private var observations = Set<ObservationToken>()
 
     init(
         manager: LocationChannelManager? = nil,
@@ -100,7 +87,7 @@ final class LocationChannelsModel {
     }
 
     /// Resolves the header title for a place room without letting the user's
-    /// own GPS location names bleed into teleported or popular regions.
+    /// own GPS location names bleed into teleported or quick-join regions.
     nonisolated static func resolveDisplayTitle(
         for channel: GeohashChannel,
         availableChannels: [GeohashChannel],
@@ -151,9 +138,11 @@ final class LocationChannelsModel {
     /// keeping saved teleport state intact when no current regional fix is
     /// loaded (for example after location permission is revoked).
     func selectPlaceChannel(_ channel: GeohashChannel) {
-        if !availableChannels.isEmpty {
-            let isRegional = availableChannels.contains { $0.geohash == channel.geohash }
-            markTeleported(for: channel.geohash, !isRegional)
+        // Only set the mark: select(_:) clears it when the manager's own current
+        // fix covers the cell, while this mirror can lag the manager by a hop.
+        if !availableChannels.isEmpty,
+           !availableChannels.contains(where: { $0.geohash == channel.geohash }) {
+            markTeleported(for: channel.geohash, true)
         }
         select(.location(channel))
     }
@@ -177,35 +166,33 @@ final class LocationChannelsModel {
             return nil
         }
         let channel = GeohashChannel(level: GeohashCoverage.level(forLength: normalized.count), geohash: normalized)
+        // Always mark: select(_:) clears the mark when the manager's own current
+        // fix covers the cell, while this mirror can lag the manager by a hop.
         markTeleported(for: normalized, true)
         select(.location(channel))
         return channel
     }
 
     private func bind() {
-        mirror(manager.$permissionState, to: \.permissionState)
-        mirror(manager.$availableChannels, to: \.availableChannels)
-        mirror(manager.$selectedChannel, to: \.selectedChannel)
-        mirror(manager.$teleported, to: \.teleported)
-        mirror(manager.$bookmarks, to: \.bookmarks)
-        mirror(manager.$bookmarkNames, to: \.bookmarkNames)
-        mirror(manager.$locationNames, to: \.locationNames)
-        mirror(network.$userTorEnabled, to: \.userTorEnabled)
-        mirror(gateway.$isEnabled, to: \.gatewayEnabled)
+        mirror({ [weak manager] in manager?.permissionState }, to: \.permissionState)
+        mirror({ [weak manager] in manager?.availableChannels }, to: \.availableChannels)
+        mirror({ [weak manager] in manager?.selectedChannel }, to: \.selectedChannel)
+        mirror({ [weak manager] in manager?.teleported }, to: \.teleported)
+        mirror({ [weak manager] in manager?.bookmarks }, to: \.bookmarks)
+        mirror({ [weak manager] in manager?.bookmarkNames }, to: \.bookmarkNames)
+        mirror({ [weak manager] in manager?.locationNames }, to: \.locationNames)
+        mirror({ [weak network] in network?.userTorEnabled }, to: \.userTorEnabled)
+        mirror({ [weak gateway] in gateway?.isEnabled }, to: \.gatewayEnabled)
     }
 
     private func mirror<Value: Equatable>(
-        _ publisher: Published<Value>.Publisher,
+        _ read: @escaping @MainActor () -> Value?,
         to keyPath: ReferenceWritableKeyPath<LocationChannelsModel, Value>
     ) {
-        publisher
-            .removeDuplicates()
-            .dropFirst()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] value in
-                guard let self, self[keyPath: keyPath] != value else { return }
-                self[keyPath: keyPath] = value
-            }
-            .store(in: &cancellables)
+        ObservationToken.observe(read) { [weak self] value in
+            guard let self, let value, self[keyPath: keyPath] != value else { return }
+            self[keyPath: keyPath] = value
+        }
+        .store(in: &observations)
     }
 }
