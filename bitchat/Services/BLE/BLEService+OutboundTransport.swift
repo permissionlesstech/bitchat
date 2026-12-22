@@ -203,14 +203,14 @@ extension BLEService {
            state.isConnected,
            state.characteristic != nil {
             let peripheralMaxLen = state.peripheral.maximumWriteValueLength(for: .withoutResponse)
-            if data.count > peripheralMaxLen {
+            if data.count > BLEOutboundPacketPolicy.frameLimit(forLinkLimit: peripheralMaxLen) {
                 let chunk = BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: peripheralMaxLen)
                 sendFragmentedPacket(packet, pad: pad, maxChunk: chunk, directedOnlyPeer: linkTargetPeerID)
                 return
             }
         }
         if let centralMaxLen = recipientCentral?.maximumUpdateValueLength,
-           data.count > centralMaxLen {
+           data.count > BLEOutboundPacketPolicy.frameLimit(forLinkLimit: centralMaxLen) {
             let chunk = BLEOutboundPacketPolicy.fragmentChunkSize(forLinkLimit: centralMaxLen)
             sendFragmentedPacket(packet, pad: pad, maxChunk: chunk, directedOnlyPeer: linkTargetPeerID)
             return
