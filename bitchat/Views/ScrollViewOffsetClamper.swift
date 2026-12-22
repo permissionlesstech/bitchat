@@ -24,39 +24,81 @@ struct ChatDefaultScrollAnchorModifier: ViewModifier {
     }
 }
 
-#if os(iOS)
-/// Read-only bridge exposing live `UIScrollView` bottom/overflow geometry and
-/// user-drag notifications to `MessageListView` without touching `delegate`.
+/// Snapshot of the viewport state derived from SwiftUI's `ScrollGeometry`.
+/// Returned as the `Equatable` transform value of `.onScrollGeometryChange` so
+/// SwiftUI only notifies when `isAtBottom` or `hasScrollableOverflow` flips
+/// rather than on every scroll frame.
+struct ScrollViewportMetrics: Equatable, Sendable {
+    let isAtBottom: Bool
+    let hasScrollableOverflow: Bool
+}
+
+extension ScrollViewportMetrics {
+    init?(geometry: ScrollGeometry) {
+        // Use `visibleRect.height` (the scroll view's full bounds height, matching
+        // `UIScrollView.bounds.height`) rather than `containerSize.height`, which
+        // already subtracts safe-area/content insets on iOS.
+        let viewportHeight = geometry.visibleRect.height
+        guard viewportHeight.isFinite, viewportHeight > 0 else { return nil }
+        let minY = -geometry.contentInsets.top
+        let maxY = max(minY, geometry.contentSize.height - viewportHeight + geometry.contentInsets.bottom)
+        let visibleHeight = viewportHeight - geometry.contentInsets.top - geometry.contentInsets.bottom
+        self.isAtBottom = geometry.contentOffset.y >= maxY - 8
+        self.hasScrollableOverflow = geometry.contentSize.height > visibleHeight + 1
+    }
+}
+
+/// Cross-platform bridge exposing live scroll bottom/overflow geometry and
+/// user-drag notifications to `MessageListView` via `.onScrollGeometryChange`
+/// and `.onScrollPhaseChange`.
 @MainActor
 final class ScrollViewportMonitor {
-    private weak var scrollView: UIScrollView?
+    private(set) var metrics: ScrollViewportMetrics?
     var onUserInteraction: (() -> Void)?
 
-    func attach(_ scrollView: UIScrollView) {
-        self.scrollView = scrollView
-    }
-
-    func notifyUserInteraction() {
-        onUserInteraction?()
-    }
-
-    /// True when the backing `UIScrollView` is physically within 8pt of its
-    /// maximum vertical offset (also true for non-scrollable short timelines).
+    /// True when the viewport is physically within 8pt of its maximum vertical
+    /// offset (also true for non-scrollable short timelines).
     var isAtBottom: Bool? {
-        guard let sv = scrollView, sv.window != nil, sv.bounds.height > 0 else { return nil }
-        let minY = -sv.adjustedContentInset.top
-        let maxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
-        return sv.contentOffset.y >= maxY - 8
+        metrics?.isAtBottom
     }
 
     /// True when the content is taller than the visible inset viewport.
     var hasScrollableOverflow: Bool? {
-        guard let sv = scrollView, sv.window != nil, sv.bounds.height > 0 else { return nil }
-        let visibleHeight = sv.bounds.height - sv.adjustedContentInset.top - sv.adjustedContentInset.bottom
-        return sv.contentSize.height > visibleHeight + 1
+        metrics?.hasScrollableOverflow
+    }
+
+    func update(_ metrics: ScrollViewportMetrics?) {
+        self.metrics = metrics
+    }
+
+    func reset() {
+        metrics = nil
+    }
+
+    func handleScrollPhaseChange(_ phase: ScrollPhase) {
+        if phase == .tracking || phase == .interacting {
+            onUserInteraction?()
+        }
     }
 }
 
+struct ScrollViewportMonitorModifier: ViewModifier {
+    let monitor: ScrollViewportMonitor
+
+    func body(content: Content) -> some View {
+        content
+            .onScrollGeometryChange(for: ScrollViewportMetrics?.self) { geometry in
+                ScrollViewportMetrics(geometry: geometry)
+            } action: { _, newMetrics in
+                monitor.update(newMetrics)
+            }
+            .onScrollPhaseChange { _, newPhase in
+                monitor.handleScrollPhaseChange(newPhase)
+            }
+    }
+}
+
+#if os(iOS)
 /// Guards the SwiftUI-backed `UIScrollView` against programmatic overscroll
 /// past `-adjustedContentInset.top` or beyond the bottom bound when
 /// `.contentMargins` or keyboard safe-area insets change on a short timeline.
@@ -66,10 +108,8 @@ final class ScrollViewportMonitor {
 /// Never touches `scrollView.delegate` and never interferes while the user is
 /// tracking, dragging, or decelerating.
 struct ScrollViewOffsetClamper: UIViewRepresentable {
-    var monitor: ScrollViewportMonitor?
-
     func makeCoordinator() -> Coordinator {
-        Coordinator(monitor: monitor)
+        Coordinator()
     }
 
     func makeUIView(context: Context) -> ClamperAnchorView {
@@ -83,7 +123,6 @@ struct ScrollViewOffsetClamper: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: ClamperAnchorView, context: Context) {
-        context.coordinator.monitor = monitor
         context.coordinator.attachIfNeeded(from: uiView)
         context.coordinator.clampIfNeeded(allowBottomClamp: false)
     }
@@ -99,15 +138,10 @@ struct ScrollViewOffsetClamper: UIViewRepresentable {
 
     @MainActor
     final class Coordinator {
-        weak var monitor: ScrollViewportMonitor?
         private weak var scrollView: UIScrollView?
         private var observations: [NSKeyValueObservation] = []
         private var isClamping = false
         private var deferredClampScheduled = false
-
-        init(monitor: ScrollViewportMonitor?) {
-            self.monitor = monitor
-        }
 
         deinit {
             observations.removeAll()
@@ -124,7 +158,6 @@ struct ScrollViewOffsetClamper: UIViewRepresentable {
                 current = view.superview
             }
             guard let found else { return }
-            monitor?.attach(found)
             guard found !== scrollView else { return }
             observations.removeAll()
             scrollView = found
@@ -153,7 +186,6 @@ struct ScrollViewOffsetClamper: UIViewRepresentable {
         private func handleContentOffsetChange() {
             guard let sv = scrollView else { return }
             if sv.isTracking || sv.isDragging {
-                monitor?.notifyUserInteraction()
                 return
             }
             clampIfNeeded(allowBottomClamp: false)
