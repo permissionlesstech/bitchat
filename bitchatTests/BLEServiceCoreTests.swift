@@ -1606,6 +1606,156 @@ struct BLEServiceCoreTests {
         ))
     }
 
+    @Test
+    func restoredAdvertisementMatchesBitChat_acceptsCBUUIDStringUUIDAndDataAndRejectsLocalNameOrForeignUUIDs() throws {
+        let uuidString = BLEService.serviceUUID.uuidString
+        let foundationUUID = try #require(UUID(uuidString: uuidString))
+
+        #expect(BLEService.restoredAdvertisementMatchesBitChat([
+            CBAdvertisementDataServiceUUIDsKey: [BLEService.serviceUUID]
+        ]))
+        #expect(BLEService.restoredAdvertisementMatchesBitChat([
+            CBAdvertisementDataServiceUUIDsKey: [uuidString]
+        ]))
+        #expect(BLEService.restoredAdvertisementMatchesBitChat([
+            CBAdvertisementDataServiceUUIDsKey: [uuidString.lowercased()]
+        ]))
+        #expect(BLEService.restoredAdvertisementMatchesBitChat([
+            CBAdvertisementDataServiceUUIDsKey: [foundationUUID]
+        ]))
+        #expect(BLEService.restoredAdvertisementMatchesBitChat([
+            CBAdvertisementDataServiceUUIDsKey: [BLEService.serviceUUID.data]
+        ]))
+
+        // Privacy rule: restored adverts carrying a Local Name must be restarted.
+        #expect(!BLEService.restoredAdvertisementMatchesBitChat([
+            CBAdvertisementDataServiceUUIDsKey: [BLEService.serviceUUID],
+            CBAdvertisementDataLocalNameKey: "leaked-name"
+        ]))
+        // Empty, malformed, or foreign UUIDs must trigger a restart.
+        #expect(!BLEService.restoredAdvertisementMatchesBitChat([:]))
+        #expect(!BLEService.restoredAdvertisementMatchesBitChat([
+            CBAdvertisementDataServiceUUIDsKey: []
+        ]))
+        #expect(!BLEService.restoredAdvertisementMatchesBitChat([
+            CBAdvertisementDataServiceUUIDsKey: ["not-a-valid-uuid"]
+        ]))
+        #expect(!BLEService.restoredAdvertisementMatchesBitChat([
+            CBAdvertisementDataServiceUUIDsKey: [
+                BLEService.serviceUUID,
+                CBUUID(string: "0000180F-0000-1000-8000-00805F9B34FB")
+            ]
+        ]))
+    }
+
+    @Test
+    func noiseHandshakeCompletingViaRelayBeforeDirectCopyStillAuthenticatesBoundDirectLink() async throws {
+        let ble = makeService()
+        let relayPeerID = PeerID(str: "1122334455667788")
+        let relayLink = "central-relay"
+        let directLink = "central-direct-peer"
+        let lateDirectLink = "central-direct-peer-late"
+
+        let remoteNoise = makeNoiseService()
+        let announcement = AnnouncementPacket(
+            nickname: "peer",
+            noisePublicKey: remoteNoise.getStaticPublicKeyData(),
+            signingPublicKey: remoteNoise.getSigningPublicKeyData(),
+            directNeighbors: nil
+        )
+        let remotePeerID = PeerID(publicKey: announcement.noisePublicKey)
+
+        ble._test_seedConnectedPeer(relayPeerID, nickname: "relay")
+        ble._test_bindCentral(relayLink, to: relayPeerID)
+        ble._test_seedConnectedPeer(remotePeerID, nickname: "peer")
+        ble._test_bindCentral(directLink, to: remotePeerID)
+        ble._test_bindCentral(lateDirectLink, to: remotePeerID)
+
+        // Start Noise XX from `ble` toward `remotePeerID`; `remoteNoise` replies with msg 2.
+        let message1 = try ble._test_noiseInitiateHandshake(with: remotePeerID)
+        let message2 = try #require(
+            try remoteNoise.processHandshakeMessage(from: ble.myPeerID, message: message1)
+        )
+        let tsMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let senderData = try #require(Data(hexString: remotePeerID.id))
+        let recipientData = try #require(Data(hexString: ble.myPeerID.id))
+
+        let relayedMsg2 = BitchatPacket(
+            type: MessageType.noiseHandshake.rawValue,
+            senderID: senderData,
+            recipientID: recipientData,
+            timestamp: tsMs,
+            payload: message2,
+            signature: nil,
+            ttl: 6
+        )
+        let directMsg2 = BitchatPacket(
+            type: MessageType.noiseHandshake.rawValue,
+            senderID: senderData,
+            recipientID: recipientData,
+            timestamp: tsMs,
+            payload: message2,
+            signature: nil,
+            ttl: 7
+        )
+
+        // Relayed copy wins the race first and completes the Noise session;
+        // direct copy on `remotePeerID`'s bound link arrives right afterward.
+        ble._test_ingestFrame(relayedMsg2, link: .central(relayLink))
+        ble._test_fenceEngine()
+        let established = await TestHelpers.waitUntil(
+            { ble.canDeliverSecurely(to: remotePeerID) },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(established)
+        ble._test_fenceEngine()
+        // Relay link must never be marked Noise-authenticated for remotePeerID.
+        #expect(!ble._test_isNoiseAuthenticatedCentral(relayLink, for: remotePeerID))
+        #expect(!ble._test_isNoiseAuthenticatedCentral(directLink, for: remotePeerID))
+        #expect(!ble._test_isNoiseAuthenticatedCentral(lateDirectLink, for: remotePeerID))
+
+        // Direct duplicate of the exact completing handshake packet lands on
+        // remotePeerID's bound direct link and promotes it.
+        ble._test_ingestFrame(directMsg2, link: .central(directLink))
+        ble._test_fenceEngine()
+        #expect(!ble._test_isNoiseAuthenticatedCentral(relayLink, for: remotePeerID))
+        #expect(ble._test_isNoiseAuthenticatedCentral(directLink, for: remotePeerID))
+
+        // Even after the short 3s ingress dedup window expires, a late direct
+        // duplicate of the exact completing handshake packet still promotes a
+        // bound direct link before `messageDeduplicator` drops it.
+        ble.onEngine { ble.ingressLinks.removeAll() }
+        ble._test_ingestFrame(directMsg2, link: .central(lateDirectLink))
+        ble._test_fenceEngine()
+        #expect(ble._test_isNoiseAuthenticatedCentral(lateDirectLink, for: remotePeerID))
+
+        // A follow-up verified direct announce on `directLink` must NOT tear down
+        // the freshly established session.
+        let outbound = OutboundPacketTap()
+        ble._test_onOutboundPacket = outbound.record
+        let payload = try #require(announcement.encode())
+        let unsignedAnnounce = BitchatPacket(
+            type: MessageType.announce.rawValue,
+            senderID: senderData,
+            recipientID: nil,
+            timestamp: tsMs + 72,
+            payload: payload,
+            signature: nil,
+            ttl: 7
+        )
+        let signedAnnounce = try #require(remoteNoise.signPacket(unsignedAnnounce))
+        ble._test_ingestFrame(signedAnnounce, link: .central(directLink))
+        ble._test_fenceEngine()
+
+        let toreDown = await TestHelpers.waitUntil(
+            { !ble.canDeliverSecurely(to: remotePeerID) },
+            timeout: TestConstants.negativeWaitWindow
+        )
+        #expect(!toreDown)
+        #expect(ble.canDeliverSecurely(to: remotePeerID))
+        #expect(outbound.count(ofType: .noiseHandshake) == 0)
+    }
+
     /// Pings are unsigned, so their claimed sender is attacker-controlled.
     /// Even on an unbound BLE link (where no verified announce has bound a
     /// `PeerID` yet), rotating forged outer/inner sender IDs across single-frame
@@ -1694,6 +1844,73 @@ struct BLEServiceCoreTests {
         #expect(bobReachedBudget)
         await ble._test_drainAllPipelines()
         #expect(outbound.count(ofType: .pong) == budget * 2)
+    }
+
+    @Test
+    func full64HexNoiseSessionQueriesAndTriggerReuseEstablished16HexSession() async throws {
+        let alice = makeService()
+        let bob = makeService()
+        let bobShortID = bob.myPeerID
+        let bobFull64Hex = PeerID(hexData: bob.noiseStaticPublicKeyData())
+        let expectedShortRecipientData = Data(hexString: bobShortID.id)
+
+        // Establish a Noise session under the 16-hex wire ID (as BLE discovery does).
+        let msg1 = try alice._test_noiseInitiateHandshake(with: bobShortID)
+        let msg2 = try #require(
+            try bob._test_noiseProcessHandshakeMessage(from: alice.myPeerID, message: msg1)
+        )
+        let msg3 = try #require(
+            try alice._test_noiseProcessHandshakeMessage(from: bobShortID, message: msg2)
+        )
+        _ = try bob._test_noiseProcessHandshakeMessage(from: alice.myPeerID, message: msg3)
+        await alice._test_drainAllPipelines()
+
+        let outbound = OutboundPacketTap()
+        alice._test_onOutboundPacket = outbound.record
+
+        // Opening a 64-hex private chat queries state/key and triggers handshake if not established.
+        let initialFullState = alice.getNoiseSessionState(for: bobFull64Hex)
+        if case .established = initialFullState {
+            // Expected
+        } else {
+            Issue.record("Expected established state for 64-hex alias, got \(initialFullState)")
+        }
+        #expect(alice.noiseSessionPublicKeyData(for: bobFull64Hex) == bob.noiseStaticPublicKeyData())
+
+        alice.triggerHandshake(with: bobFull64Hex)
+        alice.initiateNoiseHandshake(with: bobFull64Hex)
+        await alice._test_drainAllPipelines()
+
+        // Must NOT fire a duplicate Message 1 or disturb the established session.
+        #expect(outbound.count(ofType: .noiseHandshake) == 0)
+        if case .established = alice.getNoiseSessionState(for: bobShortID) {
+            // Expected
+        } else {
+            Issue.record("Expected established state for 16-hex short ID after 64-hex trigger")
+        }
+        if case .established = alice.getNoiseSessionState(for: bobFull64Hex) {
+            // Expected
+        } else {
+            Issue.record("Expected established state for 64-hex alias after 64-hex trigger")
+        }
+
+        // Live PTT voice frames addressed by 64-hex must reuse the 16-hex session
+        // and emit an 8-byte short wire recipient ID.
+        alice.sendVoiceFrame(Data("ptt-burst".utf8), to: bobFull64Hex)
+        await alice._test_drainAllPipelines()
+        let encryptedPackets = outbound.snapshot().filter { $0.type == MessageType.noiseEncrypted.rawValue }
+        #expect(encryptedPackets.count == 1)
+        #expect(encryptedPackets.first?.recipientID == expectedShortRecipientData)
+
+        // When no session exists, triggering a handshake via 64-hex still emits an
+        // 8-byte short wire recipient ID (not a 32-byte key).
+        let carol = makeService()
+        let carolFull64Hex = PeerID(hexData: carol.noiseStaticPublicKeyData())
+        alice.triggerHandshake(with: carolFull64Hex)
+        await alice._test_drainAllPipelines()
+        let handshakePackets = outbound.snapshot().filter { $0.type == MessageType.noiseHandshake.rawValue }
+        #expect(handshakePackets.count == 1)
+        #expect(handshakePackets.first?.recipientID == Data(hexString: carol.myPeerID.id))
     }
 }
 

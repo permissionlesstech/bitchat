@@ -27,25 +27,30 @@ struct PushExtensionsMediaFixTests {
 
     // MARK: - H6: NSE Entitlements, Empty Suppression Content & `gw_oversized` Quiet Fallback
 
-    @Test("H6: NSE entitlements plist parses cleanly with App Group and Keychain Access Group")
+    @Test("H6: NSE entitlements plists parse cleanly with filtering on shipping and non-filtering fallback for Local.xcconfig")
     func nseEntitlementsIncludeSharedGroups() throws {
         let sourceFile = URL(fileURLWithPath: #filePath)
         let repoRoot = sourceFile
             .deletingLastPathComponent() // AuditFixes
             .deletingLastPathComponent() // bitchatTests
             .deletingLastPathComponent() // repo root
-        let entitlementsURL = repoRoot
-            .appendingPathComponent("bitchatNotificationServiceExtension")
-            .appendingPathComponent("bitchatNotificationServiceExtension.entitlements")
-        let data = try Data(contentsOf: entitlementsURL)
-        let plist = try #require(
-            PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        let nseDir = repoRoot.appendingPathComponent("bitchatNotificationServiceExtension")
+
+        let shippingData = try Data(contentsOf: nseDir.appendingPathComponent("bitchatNotificationServiceExtension.entitlements"))
+        let shippingPlist = try #require(
+            PropertyListSerialization.propertyList(from: shippingData, format: nil) as? [String: Any]
         )
-        #expect(plist["com.apple.security.application-groups"] as? [String] == ["$(APP_GROUP_ID)"])
-        #expect(plist["keychain-access-groups"] as? [String] == ["$(AppIdentifierPrefix)$(PUSH_KEYCHAIN_GROUP)"])
-        // Restricted `com.apple.developer.usernotifications.filtering` stays omitted
-        // until Apple approves the capability for `chat.bitchat.NotificationServiceExtension`.
-        #expect(plist["com.apple.developer.usernotifications.filtering"] == nil)
+        #expect(shippingPlist["com.apple.security.application-groups"] as? [String] == ["$(APP_GROUP_ID)"])
+        #expect(shippingPlist["keychain-access-groups"] as? [String] == ["$(AppIdentifierPrefix)$(PUSH_KEYCHAIN_GROUP)"])
+        #expect(shippingPlist["com.apple.developer.usernotifications.filtering"] as? Bool == true)
+
+        let localData = try Data(contentsOf: nseDir.appendingPathComponent("bitchatNotificationServiceExtension-Local.entitlements"))
+        let localPlist = try #require(
+            PropertyListSerialization.propertyList(from: localData, format: nil) as? [String: Any]
+        )
+        #expect(localPlist["com.apple.security.application-groups"] as? [String] == ["$(APP_GROUP_ID)"])
+        #expect(localPlist["keychain-access-groups"] as? [String] == ["$(AppIdentifierPrefix)$(PUSH_KEYCHAIN_GROUP)"])
+        #expect(localPlist["com.apple.developer.usernotifications.filtering"] == nil)
     }
 
     @Test("H6: NotificationServiceProcessor.deliveryContent returns genuinely empty UNNotificationContent when suppressed and quiet passive fallback on gw_oversized")
@@ -440,12 +445,11 @@ struct PushExtensionsMediaFixTests {
             .deletingLastPathComponent() // bitchatTests
             .deletingLastPathComponent() // repo root
 
-        let plistPaths = [
+        let pushKeychainPlists = [
             "bitchat/Info.plist",
-            "bitchatNotificationServiceExtension/Info.plist",
-            "bitchatShareExtension/Info.plist"
+            "bitchatNotificationServiceExtension/Info.plist"
         ]
-        for relative in plistPaths {
+        for relative in pushKeychainPlists {
             let url = repoRoot.appendingPathComponent(relative)
             let data = try Data(contentsOf: url)
             let plist = try #require(
@@ -457,19 +461,123 @@ struct PushExtensionsMediaFixTests {
             #expect(plist["PushKeychainGroup"] as? String == "$(PUSH_KEYCHAIN_GROUP)", "\(relative) must expose $(PUSH_KEYCHAIN_GROUP)")
         }
 
+        // Share Extension must use a dedicated ShareKeychainGroup isolated from PushKeychainGroup
+        // so it never gains access to the user's Nostr private key stored for NSE.
+        let shareInfoData = try Data(contentsOf: repoRoot.appendingPathComponent("bitchatShareExtension/Info.plist"))
+        let shareInfo = try #require(
+            PropertyListSerialization.propertyList(from: shareInfoData, format: nil) as? [String: Any]
+        )
+        #expect(shareInfo["AppIdentifierPrefix"] == nil)
+        #expect(shareInfo["DevelopmentTeamID"] as? String == "$(DEVELOPMENT_TEAM)")
+        #expect(shareInfo["ShareKeychainGroup"] as? String == "$(SHARE_KEYCHAIN_GROUP)")
+        #expect(shareInfo["PushKeychainGroup"] == nil, "bitchatShareExtension must not reference PushKeychainGroup")
+
+        let shareEntitlementsData = try Data(contentsOf: repoRoot.appendingPathComponent("bitchatShareExtension/bitchatShareExtension.entitlements"))
+        let shareEntitlements = try #require(
+            PropertyListSerialization.propertyList(from: shareEntitlementsData, format: nil) as? [String: Any]
+        )
+        let shareGroups = shareEntitlements["keychain-access-groups"] as? [String] ?? []
+        #expect(shareGroups == ["$(AppIdentifierPrefix)$(SHARE_KEYCHAIN_GROUP)"])
+        #expect(!shareGroups.contains("$(AppIdentifierPrefix)$(PUSH_KEYCHAIN_GROUP)"))
+
         let nseInfoData = try Data(contentsOf: repoRoot.appendingPathComponent("bitchatNotificationServiceExtension/Info.plist"))
         let nseInfo = try #require(
             PropertyListSerialization.propertyList(from: nseInfoData, format: nil) as? [String: Any]
         )
-        let nseEntitlementsData = try Data(contentsOf: repoRoot.appendingPathComponent("bitchatNotificationServiceExtension/bitchatNotificationServiceExtension.entitlements"))
-        let nseEntitlements = try #require(
-            PropertyListSerialization.propertyList(from: nseEntitlementsData, format: nil) as? [String: Any]
+        #expect(
+            nseInfo["NotificationFilteringEntitled"] as? String == "$(NSE_NOTIFICATION_FILTERING_ENTITLED)",
+            "bitchatNotificationServiceExtension/Info.plist must bind NotificationFilteringEntitled to $(NSE_NOTIFICATION_FILTERING_ENTITLED)"
         )
-        let entitlementsFiltering = (nseEntitlements["com.apple.developer.usernotifications.filtering"] as? Bool) == true
-        let infoFiltering = NotificationServiceProcessor.supportsNotificationFiltering(
-            infoValue: nseInfo["NotificationFilteringEntitled"]
+        #expect(
+            !NotificationServiceProcessor.supportsNotificationFiltering(infoValue: nseInfo["NotificationFilteringEntitled"]),
+            "Unexpanded $(NSE_NOTIFICATION_FILTERING_ENTITLED) placeholder must fail closed"
         )
-        #expect(infoFiltering == entitlementsFiltering)
+
+        func parseXCConfig(_ relativePath: String) throws -> [String: String] {
+            let text = try String(contentsOf: repoRoot.appendingPathComponent(relativePath), encoding: .utf8)
+            var values: [String: String] = [:]
+            for rawLine in text.components(separatedBy: .newlines) {
+                let withoutComment = rawLine.components(separatedBy: "//").first ?? rawLine
+                let line = withoutComment.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !line.isEmpty, !line.hasPrefix("#"),
+                      let equals = line.firstIndex(of: "=") else {
+                    continue
+                }
+                let key = line[..<equals].trimmingCharacters(in: .whitespaces)
+                let value = line[line.index(after: equals)...].trimmingCharacters(in: .whitespaces)
+                values[key] = value
+            }
+            return values
+        }
+
+        let releaseConfig = try parseXCConfig("Configs/Release.xcconfig")
+        let localConfig = try parseXCConfig("Configs/Local.xcconfig.example")
+
+        let releaseEntitlementsPath = try #require(releaseConfig["NSE_CODE_SIGN_ENTITLEMENTS"])
+        let localEntitlementsPath = try #require(localConfig["NSE_CODE_SIGN_ENTITLEMENTS"])
+        #expect(releaseEntitlementsPath == "bitchatNotificationServiceExtension/bitchatNotificationServiceExtension.entitlements")
+        #expect(localEntitlementsPath == "bitchatNotificationServiceExtension/bitchatNotificationServiceExtension-Local.entitlements")
+
+        let releaseEntitlementsData = try Data(contentsOf: repoRoot.appendingPathComponent(releaseEntitlementsPath))
+        let releaseEntitlements = try #require(
+            PropertyListSerialization.propertyList(from: releaseEntitlementsData, format: nil) as? [String: Any]
+        )
+        let localEntitlementsData = try Data(contentsOf: repoRoot.appendingPathComponent(localEntitlementsPath))
+        let localEntitlements = try #require(
+            PropertyListSerialization.propertyList(from: localEntitlementsData, format: nil) as? [String: Any]
+        )
+
+        let releaseEntitled = (releaseEntitlements["com.apple.developer.usernotifications.filtering"] as? Bool) == true
+        let releaseInfoFiltering = NotificationServiceProcessor.supportsNotificationFiltering(
+            infoValue: releaseConfig["NSE_NOTIFICATION_FILTERING_ENTITLED"]
+        )
+        #expect(releaseEntitled, "Shipping NSE entitlements must enable com.apple.developer.usernotifications.filtering")
+        #expect(releaseInfoFiltering == releaseEntitled)
+
+        let localEntitled = (localEntitlements["com.apple.developer.usernotifications.filtering"] as? Bool) == true
+        let localInfoFiltering = NotificationServiceProcessor.supportsNotificationFiltering(
+            infoValue: localConfig["NSE_NOTIFICATION_FILTERING_ENTITLED"]
+        )
+        #expect(!localEntitled, "Local.xcconfig NSE entitlements must omit restricted com.apple.developer.usernotifications.filtering")
+        #expect(localInfoFiltering == localEntitled)
+
+        // Keep shared App Group and Keychain groups identical between shipping and local NSE entitlements.
+        #expect(
+            releaseEntitlements["com.apple.security.application-groups"] as? [String]
+                == localEntitlements["com.apple.security.application-groups"] as? [String]
+        )
+        #expect(
+            releaseEntitlements["keychain-access-groups"] as? [String]
+                == localEntitlements["keychain-access-groups"] as? [String]
+        )
+
+        let pbxproj = try String(
+            contentsOf: repoRoot.appendingPathComponent("bitchat.xcodeproj/project.pbxproj"),
+            encoding: .utf8
+        )
+        let overriddenNSEOccurrences = pbxproj.components(separatedBy: "CODE_SIGN_ENTITLEMENTS = \"$(NSE_CODE_SIGN_ENTITLEMENTS)\";").count - 1
+        #expect(overriddenNSEOccurrences == 2, "Both Debug and Release NSE configurations must use $(NSE_CODE_SIGN_ENTITLEMENTS)")
+        #expect(
+            !pbxproj.contains("CODE_SIGN_ENTITLEMENTS = bitchatNotificationServiceExtension/"),
+            "NSE target must not hardcode its entitlements path"
+        )
+    }
+
+    @Test("supportsNotificationFiltering parses Booleans and expanded xcconfig strings and fails closed on placeholders")
+    func supportsNotificationFilteringParsesBoolAndXCConfigStrings() {
+        #expect(NotificationServiceProcessor.supportsNotificationFiltering(infoValue: true))
+        #expect(!NotificationServiceProcessor.supportsNotificationFiltering(infoValue: false))
+        #expect(NotificationServiceProcessor.supportsNotificationFiltering(infoValue: "YES"))
+        #expect(NotificationServiceProcessor.supportsNotificationFiltering(infoValue: " yes "))
+        #expect(NotificationServiceProcessor.supportsNotificationFiltering(infoValue: "true"))
+        #expect(NotificationServiceProcessor.supportsNotificationFiltering(infoValue: "TRUE"))
+        #expect(NotificationServiceProcessor.supportsNotificationFiltering(infoValue: "1"))
+        #expect(!NotificationServiceProcessor.supportsNotificationFiltering(infoValue: "NO"))
+        #expect(!NotificationServiceProcessor.supportsNotificationFiltering(infoValue: "false"))
+        #expect(!NotificationServiceProcessor.supportsNotificationFiltering(infoValue: "0"))
+        #expect(!NotificationServiceProcessor.supportsNotificationFiltering(infoValue: ""))
+        #expect(!NotificationServiceProcessor.supportsNotificationFiltering(infoValue: "$(NSE_NOTIFICATION_FILTERING_ENTITLED)"))
+        #expect(!NotificationServiceProcessor.supportsNotificationFiltering(infoValue: nil))
     }
 
     @Test("Push Keychain group resolves cleanly from DevelopmentTeamID + PushKeychainGroup and rejects placeholders")
@@ -559,6 +667,19 @@ struct PushExtensionsMediaFixTests {
             now: now
         )
         #expect(NotificationServiceProcessor.shouldSuppressNotification(mutable))
+
+        // With filtering entitlement enabled, deliveryContent returns a genuinely empty
+        // UNNotificationContent() so iOS drops the suppressed push completely.
+        let filtered = NotificationServiceProcessor.deliveryContent(
+            for: mutable,
+            supportsNotificationFiltering: true
+        )
+        #expect(filtered.title.isEmpty)
+        #expect(filtered.subtitle.isEmpty)
+        #expect(filtered.body.isEmpty)
+        #expect(filtered.sound == nil)
+        #expect(filtered.badge == nil)
+        #expect(filtered.userInfo.isEmpty)
 
         // Without filtering entitlement, content must be non-empty + passive + silent
         // so iOS does not reject empty content and fall back to loud TIME SENSITIVE alerts.
