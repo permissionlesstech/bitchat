@@ -8,7 +8,7 @@ bitchat is designed for private, account-free communication. This policy describ
 
 ## Summary
 
-- **No accounts or project-operated messaging servers** — Bluetooth mesh is peer-to-peer; optional internet messaging uses public or user-selected Nostr relays. If you opt in to Background Notifications in Everyday Mode, a minimal zero-knowledge push gateway operated by **Permissionless Tech** (`https://bitchat-push.fly.dev`) stores your Nostr public key and Apple Push Notification (APNs) device token so encrypted message alerts can wake your device.
+- **No accounts or project-operated messaging servers** — Bluetooth mesh is peer-to-peer; optional internet messaging uses public or user-selected Nostr relays. If you opt in to Background Notifications in Everyday Mode, a minimal content-blind push gateway operated by **Permissionless Tech** (`https://bitchat-push.fly.dev`) stores your Nostr public key and Apple Push Notification (APNs) device token so encrypted message alerts can wake your device.
 - **Tor on by default** — Optional internet traffic (Nostr relays, Blossom media, Cashu mints, and push gateway registration) routes over Tor by default in both Everyday Mode and Stealth Mode unless you explicitly disable Tor in Everyday Mode's Connectivity settings.
 - **No analytics, advertising, telemetry, or tracking** — the app does not contain an analytics or advertising SDK.
 - **No sale of data** — Permissionless Tech does not sell user data or build advertising profiles.
@@ -213,7 +213,7 @@ No cryptographic system can protect content after a recipient reads, copies, scr
 
 bitchat and Permissionless Tech do not:
 
-- Operate an account database or plaintext messaging backend (the only project-operated endpoints are the optional, opt-in zero-knowledge push gateway and the static Universal Link host `bitchat.free` described above).
+- Operate an account database or plaintext messaging backend (the only project-operated endpoints are the optional, opt-in content-blind push gateway and the static Universal Link host `bitchat.free` described above).
 - Include advertising, analytics, or tracking SDKs.
 - Sell user data or create advertising profiles.
 - Include exact GPS coordinates in public mesh, geohash, Place Feed, or unencrypted Nostr payloads.

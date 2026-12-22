@@ -6,7 +6,7 @@ Last reviewed: December 2026
 
 - BLE discovery, mesh routing, gossip sync, private delivery, and courier behavior
 - Nostr private fallback (NIP-17 / NIP-44 v2 / NIP-59 and legacy `v2:`), bridge courier drops, mesh bridging, geohash channels, and notices
-- Opt-in zero-knowledge APNs push gateway (`bitchat-push.fly.dev`) and `bitchatNotificationServiceExtension`
+- Opt-in content-blind APNs push gateway (`bitchat-push.fly.dev`) and `bitchatNotificationServiceExtension`
 - Offline Crew Mode (opt-in encrypted GPS pins and check-ins), CoreLocation, and reverse geocoding
 - Tri-Band Radio Fabric: Ultra Wideband (`NearbyInteraction`) proximity ranging, opportunistic P2P Wi-Fi (AWDL / Bonjour) bulk transfer, and BLE-attached LoRa bridge (Meshtastic / RNode KISS)
 - Optional Cashu ecash wallet and local device linking / encrypted recovery kits
@@ -16,7 +16,7 @@ The user-facing contract is `PRIVACY_POLICY.md`. This document records implement
 
 ## Current Posture
 
-- Permissionless Tech operates no account system, analytics pipeline, advertising SDK, or plaintext messaging backend. The only project-operated endpoints are the optional, opt-in zero-knowledge APNs push gateway (`https://bitchat-push.fly.dev`, hosted on Fly.io) and the static Universal Link host `bitchat.free` (serving `apple-app-site-association` and the `/invite` / `/crew` fallback page; in-person friend QR codes use offline `bitchat://`, while Universal Links emit client-only `#` fragments so keys and tokens never leave the device in HTTP requests, and still parse legacy `?` links for backward compatibility).
+- Permissionless Tech operates no account system, analytics pipeline, advertising SDK, or plaintext messaging backend. The only project-operated endpoints are the optional, opt-in content-blind APNs push gateway (`https://bitchat-push.fly.dev`, hosted on Fly.io) and the static Universal Link host `bitchat.free` (serving `apple-app-site-association` and the `/invite` / `/crew` fallback page; in-person friend QR codes use offline `bitchat://`, while Universal Links emit client-only `#` fragments so keys and tokens never leave the device in HTTP requests, and still parse legacy `?` links for backward compatibility).
 - Tor defaults **ON** in both Everyday Mode and Stealth Mode; disabling Tor requires an explicit opt-out in Everyday Mode's Connectivity settings.
 - Mesh transport is peer-to-peer. Optional internet features use third-party Nostr relays, Blossom media servers, and Cashu mints, which can observe public content, coarse geohashes, timing, relay, and (if Tor is turned off) network metadata.
 - Private payloads (including Offline Crew Mode GPS pins) are end-to-end encrypted, but public mesh, board, bridge, and geohash content is intentionally visible to its participants.
