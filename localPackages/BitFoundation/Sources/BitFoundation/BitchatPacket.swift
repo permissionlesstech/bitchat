@@ -137,11 +137,17 @@ public struct BitchatPacket: Codable, Sendable {
     /// Preimages a verifier accepts. The second, padded like the wire, is what
     /// iOS 2.0.0 and 2.1.0 signed; it exists only for some frame sizes.
     public func signingPreimagesForVerification() -> [Data] {
-        guard let unsigned = unsignedEncoding() else { return [] }
-        var preimage = unsigned
-        MessagePadding.padInPlace(&preimage, toSize: MessagePadding.signingBlockSize(for: unsigned.count))
-        var wirePadded = unsigned
-        MessagePadding.padInPlace(&wirePadded, toSize: MessagePadding.optimalBlockSize(for: unsigned.count))
+        guard var preimage = unsignedEncoding() else { return [] }
+        let unpaddedCount = preimage.count
+        let signingSize = MessagePadding.signingBlockSize(for: unpaddedCount)
+        let wireSize = MessagePadding.optimalBlockSize(for: unpaddedCount)
+        if signingSize == wireSize {
+            MessagePadding.padInPlace(&preimage, toSize: signingSize)
+            return [preimage]
+        }
+        var wirePadded = preimage
+        MessagePadding.padInPlace(&preimage, toSize: signingSize)
+        MessagePadding.padInPlace(&wirePadded, toSize: wireSize)
         return wirePadded.count == preimage.count ? [preimage] : [preimage, wirePadded]
     }
 

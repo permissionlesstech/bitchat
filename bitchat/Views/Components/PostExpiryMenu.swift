@@ -54,14 +54,14 @@ struct PostExpiryMenu: View {
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: "clock")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.bitchatSystem(size: 10, weight: .semibold))
                     .foregroundColor(showsExpiringHighlight ? palette.accent : palette.secondary)
                 Text(verbatim: selection.shortLabel)
                     .bitchatFont(size: 11, weight: .semibold)
                     .foregroundColor(showsExpiringHighlight ? palette.accent : palette.secondary)
                     .lineLimit(1)
                 Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
+                    .font(.bitchatSystem(size: 8, weight: .semibold))
                     .foregroundColor(showsExpiringHighlight ? palette.accent.opacity(0.8) : palette.secondary.opacity(0.75))
             }
             .padding(.horizontal, 8)

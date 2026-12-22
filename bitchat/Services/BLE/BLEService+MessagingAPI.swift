@@ -28,6 +28,9 @@ extension BLEService {
         // Noise cleanup remains asynchronous, but deferred private-media work
         // cannot pass another admission boundary after this returns.
         privateMediaTransferAdmissions.cancel(transferId)
+        Task { @MainActor in
+            WiFiBulkTransferService.shared.cancelTransfer(transferId)
+        }
         messageQueue.async { [weak self] in
             guard let self = self else { return }
 
@@ -453,10 +456,15 @@ extension BLEService {
         }
     }
 
-    func isAcceptedIngressPayload(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
+    func isAcceptedIngressPayload(
+        _ packet: BitchatPacket,
+        from peerID: PeerID,
+        nowMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)
+    ) -> Bool {
         switch BLEIngressPacketGuard.validatePayload(
             packet,
             from: peerID,
+            nowMs: nowMs,
             isValidSyncResponse: { [requestSyncManager] peerID in
                 requestSyncManager.isValidResponse(from: peerID, isRSR: true)
             }
@@ -698,6 +706,16 @@ extension BLEService {
                     completion: completion,
                     finalization: finalization
                 )
+            },
+            mediaWipeGeneration: { [weak self] in
+                self?.incomingFileStore.currentWipeGeneration ?? 0
+            },
+            commitPrivateMediaFileForGeneration: { [weak self] messageID, storedURL, expectedWipeGeneration in
+                self?.incomingFileStore.commitPrivateMediaFile(
+                    messageID: messageID,
+                    storedURL: storedURL,
+                    expectedWipeGeneration: expectedWipeGeneration
+                ) ?? false
             }
         )
     }
@@ -712,6 +730,11 @@ extension BLEService {
         var includesNostrIdentity = false
         
         if let myNostrIdentity = try? idBridge.getCurrentNostrIdentity() {
+            // Over BLE Noise, the session already cryptographically authenticates
+            // our Noise static key, and `sendPrivateMessage` enforces the legacy
+            // 255-byte `0x01` TLV cap. Omit the optional `:ed25519=` suffix here
+            // (250 bytes <= 255); `sendNostrRouteExchangeIfEligible` carries the
+            // full Ed25519-co-signed bundle over `NoisePayloadType.nostrRouteExchange`.
             if isFavorite,
                let signedInvite = FriendInvite.makeSigned(
                    nickname: myNickname,
@@ -719,7 +742,7 @@ extension BLEService {
                    signingPublicKey: noiseSigningPublicKeyData(),
                    nostrIdentity: myNostrIdentity
                ) {
-                content = signedInvite.favoriteAcceptancePayload()
+                content = signedInvite.favoriteAcceptancePayload(includeEd25519Binding: false)
             } else {
                 content += ":" + myNostrIdentity.npub
             }
@@ -766,6 +789,13 @@ extension BLEService {
     /// keeps delayed/relayed leaves verifiable after the live registry entry
     /// has aged out.
     func handleLeave(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
+        guard !packet.isRSR else {
+            SecureLogger.warning(
+                "🚫 Dropping RSR-flagged leave for claimed sender \(peerID.id.prefix(8))…",
+                category: .security
+            )
+            return false
+        }
         let auth = verifyKnownPeerSignature(for: packet, peerID: peerID)
         guard auth.verifiedViaRegistry || auth.signedDisplayName != nil else {
             SecureLogger.warning(
@@ -933,6 +963,7 @@ extension BLEService {
     /// `sendNoisePayload` this never queues behind a handshake: live audio is
     /// only useful now, so without an established session frames are dropped.
     func sendVoiceFrame(_ burstContent: Data, to peerID: PeerID) {
+        let peerID = peerID.toShort()
         messageQueue.async { [weak self] in
             guard let self, !self.isPanicSuspended else { return }
             guard self.noiseService.hasEstablishedSession(with: peerID) else {

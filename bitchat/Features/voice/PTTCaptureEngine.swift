@@ -79,7 +79,8 @@ final class PTTCaptureEngine: @unchecked Sendable {
     /// Whether `engine.start()` succeeded for the current capture
     /// (see `stopEngineIfStarted`).
     @MainActor private var engineStarted = false
-    @MainActor private var configChangeObserver: NSObjectProtocol?
+    private let configObserverLock = NSLock()
+    private var configChangeObserver: NSObjectProtocol?
     /// Called on the capture queue with each batch of encoded AAC frames.
     var onFrames: (([Data]) -> Void)?
     /// Called on the capture queue with normalized input loudness in `0...1`
@@ -94,6 +95,17 @@ final class PTTCaptureEngine: @unchecked Sendable {
 
     init(coordinator: AudioSessionCoordinator = .shared) {
         self.coordinator = coordinator
+    }
+
+    deinit {
+        let observer = configObserverLock.withLock { () -> NSObjectProtocol? in
+            let current = configChangeObserver
+            configChangeObserver = nil
+            return current
+        }
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     /// Async because acquiring the session hops its blocking IPC off the main
@@ -135,12 +147,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
               let pcmFormat = PTTAudioFormat.pcmFormat
         else { throw CaptureError.audioSetupFailed }
 
-        let file = try AVAudioFile(
-            forWriting: outputURL,
-            settings: PTTAudioFormat.voiceNoteFileSettings,
-            commonFormat: pcmFormat.commonFormat,
-            interleaved: pcmFormat.isInterleaved
-        )
+        let file = try Self.makeCaptureOutputFile(at: outputURL, pcmFormat: pcmFormat)
 
         queue.sync {
             self.resampler = resampler
@@ -160,7 +167,7 @@ final class PTTCaptureEngine: @unchecked Sendable {
         // stop and finalize cleanly — the .m4a captured so far still sends.
         // Registered before start() so no reconfigure lands unobserved
         // (handleInterruption also validates this capture generation).
-        configChangeObserver = NotificationCenter.default.addObserver(
+        let observer = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: engine,
             queue: .main
@@ -168,6 +175,14 @@ final class PTTCaptureEngine: @unchecked Sendable {
             Task { @MainActor [weak self] in
                 self?.handleInterruption(for: generation)
             }
+        }
+        let previousObserver = configObserverLock.withLock { () -> NSObjectProtocol? in
+            let previous = configChangeObserver
+            configChangeObserver = observer
+            return previous
+        }
+        if let previousObserver {
+            NotificationCenter.default.removeObserver(previousObserver)
         }
         engine.prepare()
         do {
@@ -196,6 +211,9 @@ final class PTTCaptureEngine: @unchecked Sendable {
             let url = fileURL
             let frames = encodedFrameCount
             teardown(deleteFile: false)
+            if let url {
+                BLEIncomingFileStore.applyMediaProtectionAndBackupExclusion(to: url)
+            }
             return (url, frames)
         }
         releaseSessionToken()
@@ -232,6 +250,9 @@ final class PTTCaptureEngine: @unchecked Sendable {
             file = nil
             encoder = nil
             resampler = nil
+            if let url = fileURL {
+                BLEIncomingFileStore.applyMediaProtectionAndBackupExclusion(to: url)
+            }
         }
         releaseSessionToken()
         SecureLogger.info("PTT: capture interrupted — burst finalized early", category: .voice)
@@ -242,9 +263,13 @@ final class PTTCaptureEngine: @unchecked Sendable {
     /// errors — a canceled-before-start hold must not touch the engine.
     @MainActor
     private func stopEngineIfStarted() {
-        if let observer = configChangeObserver {
-            NotificationCenter.default.removeObserver(observer)
+        let observer = configObserverLock.withLock { () -> NSObjectProtocol? in
+            let current = configChangeObserver
             configChangeObserver = nil
+            return current
+        }
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
         }
         guard engineStarted else { return }
         engineStarted = false
@@ -254,7 +279,9 @@ final class PTTCaptureEngine: @unchecked Sendable {
 
     @MainActor
     private func releaseSessionToken() {
+        guard let token = sessionToken else { return }
         sessionToken = nil
+        coordinator.release(token)
     }
 
     // MARK: - Capture queue
@@ -306,6 +333,26 @@ final class PTTCaptureEngine: @unchecked Sendable {
             try? FileManager.default.removeItem(at: url)
         }
         fileURL = nil
+    }
+
+    /// Opens the outgoing `.m4a` capture file and stamps explicit media
+    /// protection attributes and backup exclusion on it.
+    static func makeCaptureOutputFile(
+        at outputURL: URL,
+        pcmFormat: AVAudioFormat,
+        fileManager: FileManager = .default
+    ) throws -> AVAudioFile {
+        let file = try AVAudioFile(
+            forWriting: outputURL,
+            settings: PTTAudioFormat.voiceNoteFileSettings,
+            commonFormat: pcmFormat.commonFormat,
+            interleaved: pcmFormat.isInterleaved
+        )
+        BLEIncomingFileStore.applyMediaProtectionAndBackupExclusion(
+            to: outputURL,
+            fileManager: fileManager
+        )
+        return file
     }
 
     /// Copies PCM samples from CoreAudio's tap buffer into an owned buffer before
