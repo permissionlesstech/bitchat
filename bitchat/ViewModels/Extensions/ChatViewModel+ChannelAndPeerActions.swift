@@ -411,30 +411,24 @@ extension ChatViewModel {
     }
 
     /// True when at least one verified 1:1 Nostr route exists OR the user belongs
-    /// to an authorized multi-member group (locally created/participated, or created
-    /// by a user-favorited / verified 1:1 Nostr contact). Unsolicited BLE `groupInvite`s
-    /// from strangers never auto-activate Nostr/Tor on a mesh-only device.
+    /// to an authorized multi-member group (locally created/participated, or the invite
+    /// came from a user-favorited / verified 1:1 Nostr contact). Unsolicited BLE
+    /// `groupInvite`s from strangers never auto-activate Nostr/Tor on a mesh-only
+    /// device, also when they name this user or a contact as the creator.
     func shouldActivateHybridNostr(forRoutes routes: [PeerID: String]) -> Bool {
         if !routes.isEmpty {
             return true
         }
-        let myFingerprint = myNoiseFingerprint()
         return groupStore.groups.contains { group in
             guard group.members.count > 1 else { return false }
-            if group.creatorFingerprint == myFingerprint
-                || groupStore.isLocallyParticipated(groupID: group.groupID) {
-                return true
+            return groupStore.hasLocalConsent(groupID: group.groupID) { inviter in
+                guard !identityManager.isBlocked(fingerprint: inviter),
+                      !identityManager.isBlocked(fingerprint: group.creatorFingerprint) else { return false }
+                if FavoritesPersistenceService.shared.favorite(forFingerprint: inviter)?.relationship.isFavorite == true {
+                    return true
+                }
+                return !isStealthMode && nostrPeerRouteStore.route(forFingerprint: inviter) != nil
             }
-            let creatorFP = group.creatorFingerprint
-            guard !identityManager.isBlocked(fingerprint: creatorFP) else { return false }
-            if let fav = FavoritesPersistenceService.shared.favorite(forFingerprint: creatorFP),
-               fav.relationship.isFavorite {
-                return true
-            }
-            if !isStealthMode, nostrPeerRouteStore.route(forFingerprint: creatorFP) != nil {
-                return true
-            }
-            return false
         }
     }
 
