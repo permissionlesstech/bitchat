@@ -18,11 +18,13 @@ struct MimeTypeTests {
     @Test(arguments: [
         ("image/jpeg", MimeType.jpeg, "jpg"),
         ("image/jpg", MimeType.jpeg, "jpg"),
+        ("  IMAGE/JPG  ", MimeType.jpeg, "jpg"),
         ("image/png", MimeType.png, "png"),
         ("image/gif", MimeType.gif, "gif"),
         ("image/webp", MimeType.webp, "webp"),
         ("audio/mp4", MimeType.mp4Audio, "m4a"),
         ("audio/m4a", MimeType.m4a, "m4a"),
+        ("audio/x-m4a", MimeType.m4a, "m4a"),
         ("audio/aac", MimeType.aac, "m4a"),
         ("audio/mpeg", MimeType.mpeg, "mp3"),
         ("audio/mp3", MimeType.mp3, "mp3"),
@@ -30,7 +32,8 @@ struct MimeTypeTests {
         ("audio/x-wav", MimeType.xWav, "wav"),
         ("audio/ogg", MimeType.ogg, "ogg"),
         ("application/pdf", MimeType.pdf, "pdf"),
-        ("application/octet-stream", MimeType.octetStream, "bin")
+        ("application/octet-stream", MimeType.octetStream, "bin"),
+        ("  APPLICATION/OCTET-STREAM  ", MimeType.octetStream, "bin")
     ])
     func mimeTypeParsingAndExtensions(
         mimeString: String,
@@ -46,6 +49,28 @@ struct MimeTypeTests {
         #expect(mime.mimeString == expectedType.mimeString)
         #expect(mime.defaultExtension == expectedExt)
         #expect(mime.isAllowed)
+    }
+
+    @Test(arguments: [
+        "text/html",
+        "text/plain",
+        "image/svg+xml",
+        "application/javascript",
+        "application/x-msdownload",
+        "application/x-mach-binary",
+        "video/mp4",
+        "totally/fake",
+        "",
+        "   ",
+        "text/html; charset=utf-8",
+        "application/octet-stream; name=evil.exe"
+    ])
+    func disallowedAndUnknownMimeTypesAreRejected(mimeString: String) {
+        #expect(MimeType(mimeString) == nil, "Disallowed or unknown MIME '\(mimeString)' must not resolve")
+    }
+
+    @Test func nilMimeTypeReturnsNil() {
+        #expect(MimeType(nil) == nil)
     }
 
     // MARK: - File Signature Validation
