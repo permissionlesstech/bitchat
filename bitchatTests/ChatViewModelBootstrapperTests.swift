@@ -10,6 +10,7 @@ import BitFoundation
 import Combine
 import CoreLocation
 import Foundation
+import Observation
 import os
 import Testing
 @testable import bitchat
@@ -409,97 +410,167 @@ struct ChatViewModelBootstrapperTests {
         }
     }
 
-    @Test("markLocallyParticipated notifies @Observable observers without relying on groups self-assignment")
-    func groupLocalParticipationNotifiesObserversWithoutMutatingGroupsArray() async {
-        let viewModel = makeViewModel()
-        let groupID = Data(repeating: 0x31, count: BitchatGroup.groupIDLength)
-        let key = Data(repeating: 0x42, count: BitchatGroup.keyLength)
-        let creator = GroupMember(
-            fingerprint: String(repeating: "aa", count: 32),
-            signingKey: Data(repeating: 0x11, count: 32),
-            nickname: "creator"
-        )
-        let localMember = GroupMember(
-            fingerprint: String(repeating: "bb", count: 32),
-            signingKey: Data(repeating: 0x22, count: 32),
-            nickname: "me"
-        )
-        let group = BitchatGroup(
-            groupID: groupID,
-            name: "Unsolicited Crew",
-            epoch: 1,
-            members: [creator, localMember],
-            creatorFingerprint: creator.fingerprint
-        )
-        #expect(viewModel.groupStore.upsert(group, key: key, isUnsolicitedInvite: true))
-        await drainMainQueue()
-        #expect(!viewModel.groupStore.isLocallyParticipated(groupID: groupID))
-        #expect(!viewModel.shouldActivateHybridNostr(forRoutes: [:]))
+    /// A proven Nostr key can equal the unproven key that the roster already
+    /// holds. The app's own observers must still react to the new proof.
+    @Test func provenMemberKeyReachesGroupObservers() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let harness = try await makeGroupObserverHarness()
 
-        var notifications = 0
-        let token = ObservationToken.observe {
-            _ = viewModel.groupStore.groups
-            _ = viewModel.groupStore.locallyParticipatedGroupIDs
-        } onChange: {
-            notifications += 1
+            await expectGroupObserversReact(in: harness) {
+                harness.recordProvenMemberKey()
+            }
         }
-        defer { token.cancel() }
-
-        viewModel.groupStore.markLocallyParticipated(groupID: groupID)
-        let notified = await TestHelpers.waitUntil { notifications == 1 }
-        #expect(notified)
-        #expect(viewModel.groupStore.isLocallyParticipated(groupID: groupID))
-        #expect(viewModel.shouldActivateHybridNostr(forRoutes: [:]))
     }
 
-    @Test("recordVerifiedMemberNostrPubkey notifies @Observable observers even when unverified member key already matches")
-    func verifiedMemberBindingNotifiesObserversWhenGroupsArrayIsEqual() async {
-        let viewModel = makeViewModel()
-        let groupID = Data(repeating: 0x51, count: BitchatGroup.groupIDLength)
-        let key = Data(repeating: 0x62, count: BitchatGroup.keyLength)
-        let memberNostrHex = String(repeating: "cd", count: 32)
-        let creator = GroupMember(
-            fingerprint: String(repeating: "cc", count: 32),
-            signingKey: Data(repeating: 0x33, count: 32),
-            nickname: "creator"
-        )
-        let member = GroupMember(
-            fingerprint: String(repeating: "dd", count: 32),
-            signingKey: Data(repeating: 0x44, count: 32),
-            nickname: "bob",
-            nostrPubkeyHex: memberNostrHex
-        )
-        let group = BitchatGroup(
-            groupID: groupID,
-            name: "Verified Route Group",
-            epoch: 1,
-            members: [creator, member],
-            creatorFingerprint: creator.fingerprint
-        )
-        #expect(viewModel.groupStore.upsert(group, key: key))
-        await drainMainQueue()
-        #expect(viewModel.groupStore.verifiedMemberNostrPubkeyHex(inGroup: groupID, member: member) == nil)
+    /// The first local participation leaves `groups` as it was. The app's own
+    /// observers must still react to it, but not to each later group send.
+    @Test func firstLocalParticipationReachesGroupObservers() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let harness = try await makeGroupObserverHarness()
+            let store = harness.viewModel.groupStore
+            harness.recordProvenMemberKey()
+            await drainMainQueue()
+            #expect(!harness.viewModel.shouldActivateHybridNostr(forRoutes: [:]))
 
-        var notifications = 0
-        let token = ObservationToken.observe {
-            _ = viewModel.groupStore.groups
-            _ = viewModel.groupStore.verifiedMemberBindingsByGroupID
-        } onChange: {
-            notifications += 1
+            // Without the route, only a new sync can make the member reachable.
+            _ = harness.nostrTransport.updateAdditionalNostrRoutes([:])
+            await expectGroupObserversReact(in: harness) {
+                store.markLocallyParticipated(groupID: harness.group.groupID)
+            }
+            #expect(harness.viewModel.shouldActivateHybridNostr(forRoutes: [:]))
+
+            let revision = store.rosterRevision
+            store.markLocallyParticipated(groupID: harness.group.groupID)
+            #expect(store.rosterRevision == revision)
         }
-        defer { token.cancel() }
+    }
 
-        #expect(
-            viewModel.groupStore.recordVerifiedMemberNostrPubkey(
-                groupID: groupID,
+    @MainActor
+    private struct GroupObserverHarness {
+        let viewModel: ChatViewModel
+        let nostrTransport: NostrTransport
+        let model: PrivateConversationModel
+        let group: BitchatGroup
+        let member: GroupMember
+        let memberNostrHex: String
+
+        var memberPeerID: PeerID { PeerID(str: String(member.fingerprint.prefix(16))) }
+
+        func recordProvenMemberKey() {
+            #expect(viewModel.groupStore.recordVerifiedMemberNostrPubkey(
+                groupID: group.groupID,
                 memberFingerprint: member.fingerprint,
                 signingKey: member.signingKey,
                 nostrPubkeyHex: memberNostrHex
+            ))
+        }
+    }
+
+    /// Checks the observers through what each one does: the bootstrapper sends
+    /// the direct routes to the Nostr transport, and `PrivateConversationModel`
+    /// changes its group revision and its settings revision.
+    private func expectGroupObserversReact(
+        in harness: GroupObserverHarness,
+        to change: @MainActor () -> Void
+    ) async {
+        #expect(!harness.nostrTransport.isPeerReachable(harness.memberPeerID))
+        let settingsRevision = harness.model.settingsRevision
+        let groupReads = ObservationCounter()
+        withObservationTracking {
+            // Not a group ID, so this reads the model's revision only.
+            _ = harness.model.group(for: harness.memberPeerID)
+        } onChange: {
+            groupReads.increment()
+        }
+
+        change()
+        await drainMainQueue()
+
+        #expect(harness.nostrTransport.isPeerReachable(harness.memberPeerID))
+        #expect(groupReads.value == 1)
+        #expect(harness.model.settingsRevision != settingsRevision)
+    }
+
+    private func makeGroupObserverHarness() async throws -> GroupObserverHarness {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: MockKeychainHelper())
+        let suite = "ChatViewModelBootstrapperTests.groups.\(UUID().uuidString)"
+        let storage = try #require(UserDefaults(suiteName: suite))
+        storage.removePersistentDomain(forName: suite)
+        let locationManager = LocationChannelManager(storage: storage)
+        let nostrTransport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { try idBridge.getCurrentNostrIdentity() },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() }
             )
         )
-        let notified = await TestHelpers.waitUntil { notifications == 1 }
-        #expect(notified)
-        #expect(viewModel.groupStore.verifiedMemberNostrPubkeyHex(inGroup: groupID, member: member) == memberNostrHex)
+        let viewModel = ChatViewModel(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: SecureIdentityStateManager(keychain),
+            transport: MockTransport(),
+            locationManager: locationManager,
+            userDefaults: storage,
+            nostrTransport: nostrTransport,
+            panicMediaWipe: {}
+        )
+        let model = PrivateConversationModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            locationChannelsModel: LocationChannelsModel(manager: locationManager),
+            notificationCenter: NotificationCenter()
+        )
+
+        let noiseKey = TestHelpers.generateRandomData(length: 32)
+        let signingKey = TestHelpers.generateRandomData(length: 32)
+        let memberNostrHex = try NostrIdentity.generate().publicKeyHex
+        let member = GroupMember(
+            fingerprint: noiseKey.sha256Fingerprint(),
+            signingKey: signingKey,
+            nickname: "bob",
+            nostrPubkeyHex: memberNostrHex
+        )
+        viewModel.identityManager.upsertCryptographicIdentity(
+            fingerprint: member.fingerprint,
+            noisePublicKey: noiseKey,
+            signingPublicKey: signingKey,
+            claimedNickname: "bob"
+        )
+        let localMember = GroupMember(
+            fingerprint: viewModel.myNoiseFingerprint(),
+            signingKey: TestHelpers.generateRandomData(length: 32),
+            nickname: "me"
+        )
+        let group = BitchatGroup(
+            groupID: TestHelpers.generateRandomData(length: BitchatGroup.groupIDLength),
+            name: "crew",
+            epoch: 1,
+            members: [member, localMember],
+            creatorFingerprint: member.fingerprint
+        )
+        #expect(viewModel.groupStore.upsert(
+            group,
+            key: TestHelpers.generateRandomData(length: BitchatGroup.keyLength),
+            isUnsolicitedInvite: true
+        ))
+        await drainMainQueue()
+        return GroupObserverHarness(
+            viewModel: viewModel,
+            nostrTransport: nostrTransport,
+            model: model,
+            group: group,
+            member: member,
+            memberNostrHex: memberNostrHex
+        )
     }
 
     private struct BridgeWiringHarness {
