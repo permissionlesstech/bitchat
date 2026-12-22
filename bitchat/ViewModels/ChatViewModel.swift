@@ -523,6 +523,7 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     // production; injectable so tests can use a scratch suite that does not
     // leak state between runs.
     let readReceiptsDefaults: UserDefaults
+    private let ephemeralReadReceiptsSuiteName: String?
 
     /// Default read-receipt persistence store. Production uses `.standard`.
     /// Under test, every instance gets its own scratch suite: a per-process
@@ -531,11 +532,15 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
     /// CI flake on a duplicated message ID), and tests never pollute
     /// `.standard`.
     static func defaultReadReceiptsDefaults() -> UserDefaults {
-        guard TestEnvironment.isRunningTests else { return .standard }
+        makeDefaultReadReceiptsDefaults().defaults
+    }
+
+    private static func makeDefaultReadReceiptsDefaults() -> (defaults: UserDefaults, suiteName: String?) {
+        guard TestEnvironment.isRunningTests else { return (.standard, nil) }
         let suiteName = "chat.bitchat.tests.readReceipts.\(UUID().uuidString)"
-        guard let scratch = UserDefaults(suiteName: suiteName) else { return .standard }
+        guard let scratch = UserDefaults(suiteName: suiteName) else { return (.standard, nil) }
         scratch.removePersistentDomain(forName: suiteName)
-        return scratch
+        return (scratch, suiteName)
     }
 
     // Track sent read receipts to avoid duplicates. Persisted exclusively inside
@@ -1334,9 +1339,15 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         self.autocompleteService = services.autocompleteService
         self.deduplicationService = services.deduplicationService
         self.publicMessagePipeline = services.publicMessagePipeline
-        let readReceiptsDefaults = readReceiptsDefaults ?? Self.defaultReadReceiptsDefaults()
-        self.readReceiptsDefaults = readReceiptsDefaults
-        self.sentReadReceipts = ChatViewModelBootstrapper.loadPersistedReadReceipts(userDefaults: readReceiptsDefaults)
+        let resolvedReadReceipts: (defaults: UserDefaults, suiteName: String?)
+        if let readReceiptsDefaults {
+            resolvedReadReceipts = (readReceiptsDefaults, nil)
+        } else {
+            resolvedReadReceipts = Self.makeDefaultReadReceiptsDefaults()
+        }
+        self.readReceiptsDefaults = resolvedReadReceipts.defaults
+        self.ephemeralReadReceiptsSuiteName = resolvedReadReceipts.suiteName
+        self.sentReadReceipts = ChatViewModelBootstrapper.loadPersistedReadReceipts(userDefaults: resolvedReadReceipts.defaults)
 
         self.messageRouter.isNostrDeliveryAllowed = { [weak self] in
             guard let self else { return false }
@@ -1419,6 +1430,12 @@ final class ChatViewModel: ObservableObject, SynchronousMessageTransportEventDel
         if networkActivationAllowed {
             restorePersistedPrivateHistoryIfEnabled()
             ChatViewModelBootstrapper(viewModel: self).configure()
+        }
+    }
+
+    deinit {
+        if let suiteName = ephemeralReadReceiptsSuiteName {
+            UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
         }
     }
 

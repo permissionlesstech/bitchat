@@ -192,7 +192,11 @@ struct EncryptedRemoteMediaMessageView: View {
                         }
                         Text(conversationUIModel.formatMessageHeader(message, colorScheme: colorScheme, theme: theme))
                             .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(verbatim: "[\(message.formattedTimestamp)]")
+                            .bitchatFont(size: 10)
+                            .foregroundColor(Color.gray.opacity(0.7))
+                            .fixedSize()
+                        Spacer(minLength: 4)
                         if showsDeliveryStatus {
                             MessageDeliveryStatusButton(status: deliveryStatus, showDetail: $showDeliveryDetail)
                         }
