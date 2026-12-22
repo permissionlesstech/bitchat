@@ -243,6 +243,95 @@ private func makeTemporaryImageURL() throws -> URL {
     return url
 }
 
+/// Hosts a view in a real window and reads its platform scroll view.
+@MainActor
+private final class ScrollTestWindow {
+    #if os(iOS)
+    typealias PlatformView = UIView
+    typealias PlatformScrollView = UIScrollView
+    private let window: UIWindow
+    #else
+    typealias PlatformView = NSView
+    typealias PlatformScrollView = NSScrollView
+    private let window: NSWindow
+    #endif
+    private let root: PlatformView
+
+    init(_ view: some View, size: CGSize) {
+        let frame = CGRect(origin: .zero, size: size)
+        #if os(iOS)
+        let host = UIHostingController(rootView: view)
+        host.safeAreaRegions = []
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: frame)
+        window.frame = frame
+        window.rootViewController = host
+        window.isHidden = false
+        root = host.view
+        root.frame = frame
+        #else
+        window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        root = NSHostingView(rootView: view)
+        window.contentView = root
+        window.orderFrontRegardless()
+        #endif
+        layout()
+    }
+
+    func close() {
+        #if os(iOS)
+        window.isHidden = true
+        #else
+        window.close()
+        #endif
+    }
+
+    func layout() {
+        #if os(iOS)
+        root.setNeedsLayout()
+        root.layoutIfNeeded()
+        #else
+        root.layoutSubtreeIfNeeded()
+        #endif
+    }
+
+    var scrollView: PlatformScrollView? {
+        func find(_ view: PlatformView) -> PlatformScrollView? {
+            if let scrollView = view as? PlatformScrollView { return scrollView }
+            for subview in view.subviews {
+                if let found = find(subview) { return found }
+            }
+            return nil
+        }
+        return find(root)
+    }
+
+    /// True within 8pt of the end of content that is taller than the viewport.
+    var isScrolledToBottom: Bool {
+        guard let scrollView else { return false }
+        #if os(iOS)
+        let height = scrollView.contentSize.height
+        let visibleBottom = scrollView.bounds.maxY - scrollView.adjustedContentInset.bottom
+        #else
+        let height = scrollView.documentView?.bounds.height ?? 0
+        let visibleBottom = scrollView.documentVisibleRect.maxY
+        #endif
+        return height > scrollView.bounds.height && visibleBottom >= height - 8
+    }
+
+    func scrollToTop() {
+        guard let scrollView else { return }
+        #if os(iOS)
+        scrollView.contentOffset.y = -scrollView.adjustedContentInset.top
+        #else
+        scrollView.contentView.scroll(to: .zero)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        #endif
+        layout()
+    }
+}
+
 @Suite("View Smoke Tests", .serialized)
 @MainActor
 struct ViewSmokeTests {
@@ -1361,6 +1450,100 @@ struct ViewSmokeTests {
         window.isHidden = true
     }
     #endif
+
+    /// `.id(contextKey)` shows the next chat's list before the previous list's
+    /// `onDisappear` runs, and both share one state. The late cleanup must not
+    /// cancel the landing that the new list has started.
+    @Test("Switching from one DM to another keeps the new list's landing alive")
+    func messageList_chatSwitchKeepsLanding() async throws {
+        let (viewModel, _, _) = makeSmokeViewModel()
+        let models = makeSmokeFeatureModels(for: viewModel)
+        let alice = PeerID(str: "0123456789abcdef")
+        let bob = PeerID(str: "fedcba9876543210")
+        for peer in [alice, bob] {
+            viewModel.conversations.appendBatch((0..<80).map { i in
+                BitchatMessage(
+                    id: "\(peer)-\(i)",
+                    sender: "peer",
+                    content: "message number \(i)",
+                    timestamp: Date(timeIntervalSince1970: 1_700_000_000 + Double(i)),
+                    isRelay: false,
+                    isPrivate: true,
+                    senderPeerID: peer
+                )
+            }, to: .directPeer(peer))
+        }
+        viewModel.conversations.setSelectedPrivatePeer(alice)
+
+        struct Host: View {
+            let models: SmokeFeatureModels
+            @State private var isAtBottom = true
+            @State private var windowCount: [PeerID: Int] = [:]
+            @State private var showSidebar = false
+            @FocusState private var isTextFieldFocused: Bool
+
+            var body: some View {
+                PrivateMessageListView(
+                    privatePeer: models.privateConversationModel.selectedPeerID,
+                    isAtBottom: $isAtBottom,
+                    windowCountPrivate: $windowCount,
+                    showSidebar: $showSidebar,
+                    isTextFieldFocused: $isTextFieldFocused
+                )
+                .installAppEnvironment(models.environmentModels)
+            }
+        }
+
+        let window = ScrollTestWindow(Host(models: models), size: CGSize(width: 390, height: 600))
+        defer { window.close() }
+        #expect(await TestHelpers.waitUntil { window.isScrolledToBottom })
+
+        // The landing's later checkpoints bring a moved list back, but only if
+        // they still run. One return is not enough: on macOS a `scrollTo` that
+        // had nothing to do stays queued and brings the list back once. The
+        // last checkpoint is at 380 ms, so a slow machine can need a new switch.
+        var landingSurvived = false
+        for peer in [bob, alice, bob, alice, bob] where !landingSurvived {
+            let previousList = try #require(window.scrollView)
+            viewModel.conversations.setSelectedPrivatePeer(peer)
+            #expect(await TestHelpers.waitUntil {
+                window.layout()
+                return window.scrollView != nil && window.scrollView !== previousList && window.isScrolledToBottom
+            })
+
+            var returns = 0
+            while returns < 2 {
+                window.scrollToTop()
+                // test-timing-ok: a miss only repeats the switch.
+                guard await TestHelpers.waitUntil({ window.isScrolledToBottom }, timeout: 1) else { break }
+                returns += 1
+            }
+            landingSurvived = returns == 2
+        }
+        #expect(landingSurvived)
+    }
+
+    /// Hand-made `ScrollGeometry` values cannot tell `visibleRect` from
+    /// `containerSize`, so this reads the values that SwiftUI reports for a
+    /// list with chrome insets.
+    @Test("Scroll metrics count the chrome insets once", arguments: [
+        (contentHeight: CGFloat(440), isAtBottom: true, hasOverflow: false),
+        (contentHeight: CGFloat(520), isAtBottom: false, hasOverflow: true)
+    ])
+    func scrollViewportMetrics_matchHostedList(contentHeight: CGFloat, isAtBottom: Bool, hasOverflow: Bool) async {
+        // 600pt high, minus the insets: 472pt are visible.
+        let monitor = ScrollViewportMonitor()
+        let window = ScrollTestWindow(
+            ScrollView { Color.clear.frame(height: contentHeight) }
+                .modifier(ScrollViewportMonitorModifier(monitor: monitor))
+                .modifier(ScrollChromeInsetsModifier(top: 56, bottom: 72)),
+            size: CGSize(width: 390, height: 600)
+        )
+        defer { window.close() }
+
+        #expect(await TestHelpers.waitUntil { monitor.metrics != nil })
+        #expect(monitor.metrics == ScrollViewportMetrics(isAtBottom: isAtBottom, hasScrollableOverflow: hasOverflow))
+    }
 
     @Test("Message list external URL allowlist permits only safe schemes")
     func messageListExternalURLAllowlist() throws {
