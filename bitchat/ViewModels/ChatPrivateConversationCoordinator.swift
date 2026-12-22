@@ -21,14 +21,14 @@ private extension ChatPrivateConversationContext {
 
 @MainActor
 final class ChatPrivateConversationCoordinator {
-    private unowned let context: any ChatPrivateConversationContext
+    private weak var context: (any ChatPrivateConversationContext)?
 
     // Outbox retries re-wrap the same message in fresh gift-wrap events, so
-    // relay-level event-ID dedup can't catch them; track inbound GeoDM
-    // message IDs so each copy past the first costs one (already-deduped)
-    // ack check and nothing else.
+    // relay-level event-ID dedup can't catch them; track inbound Nostr DM
+    // message IDs per receiving identity so each copy past the first costs
+    // one (already-deduped) ack check and nothing else.
     private static let seenInboundGeoDMCap = 512
-    private var seenInboundGeoDMIDs = BoundedCache<String, Void>(capacity: seenInboundGeoDMCap)
+    private var seenInboundGeoDMs = BoundedCache<NostrInboundDMKey, Void>(capacity: seenInboundGeoDMCap)
 
     private struct PendingGeoDM {
         let messageID: String
@@ -39,13 +39,39 @@ final class ChatPrivateConversationCoordinator {
         let createdAt: Date
         var attempts: Int = 0
     }
+    private struct PendingDeliveryAck {
+        let key: NostrInboundDMKey
+        let messageID: String
+        let senderPubKey: String
+        let identity: NostrIdentity
+        let conversationPeerID: PeerID?
+        let messageTimestamp: Date?
+        let isGeohashDM: Bool
+        var consumesPushHandoffAck: Bool
+        let queuedAt: Date
+    }
+    private struct DeliveryAckMetadata {
+        let conversationPeerID: PeerID?
+        let messageTimestamp: Date?
+        let isGeohashDM: Bool
+    }
+    private static let pendingDeliveryAckCap = 256
+    private static let maxDeliveryAckRetryAttempts = 4
     private var pendingGeohashDMs: [PendingGeoDM] = []
+    private var pendingDeliveryAcks: [PendingDeliveryAck] = []
+    private var deliveryAckMetadataByKey = BoundedCache<NostrInboundDMKey, DeliveryAckMetadata>(capacity: pendingDeliveryAckCap)
+    private var deliveryAckRetryCountByKey = BoundedCache<NostrInboundDMKey, Int>(capacity: pendingDeliveryAckCap)
     private var inFlightGeoDMIDs: Set<String> = []
     private var geoDMRetryTask: Task<Void, Never>?
+    private var deliveryAckRetryTask: Task<Void, Never>?
     private var wipeGeneration: UInt64 = 0
     /// Noise keys to which we already sent our signed `nostrRouteExchange`
     /// this session, preventing repeated sends on every message.
     private var sentNostrRouteExchanges: Set<Data> = []
+    private var routeRefreshPeers: Set<Data> = []
+    private var lastRouteRefreshReply: [Data: Date] = [:]
+    private static let routeRefreshRequest = ":route-refresh-v1"
+    private static let routeRefreshReplyInterval: TimeInterval = 10
 
     init(context: any ChatPrivateConversationContext) {
         self.context = context
@@ -53,28 +79,84 @@ final class ChatPrivateConversationCoordinator {
 
     deinit {
         geoDMRetryTask?.cancel()
+        deliveryAckRetryTask?.cancel()
     }
 
     func resetForPanic() {
         wipeGeneration &+= 1
         geoDMRetryTask?.cancel()
         geoDMRetryTask = nil
+        deliveryAckRetryTask?.cancel()
+        deliveryAckRetryTask = nil
         pendingGeohashDMs.removeAll()
+        pendingDeliveryAcks.removeAll()
+        deliveryAckMetadataByKey.removeAll()
+        deliveryAckRetryCountByKey.removeAll()
         inFlightGeoDMIDs.removeAll()
         sentNostrRouteExchanges.removeAll()
-        seenInboundGeoDMIDs.removeAll()
+        routeRefreshPeers.removeAll()
+        lastRouteRefreshReply.removeAll()
+        seenInboundGeoDMs.removeAll()
     }
 
-    /// Returns `false` if this GeoDM message ID was already handled.
-    private func markInboundGeoDMSeen(_ messageId: String) -> Bool {
-        seenInboundGeoDMIDs.set(messageId, value: (), refreshOrder: false)
+    private static func blockedDeliveryReason() -> String {
+        String(localized: "content.delivery.reason.blocked", comment: "Failure reason when the user is blocked")
+    }
+
+    private func cancelGeoDMRetryIfEmpty() {
+        guard pendingGeohashDMs.isEmpty else { return }
+        geoDMRetryTask?.cancel()
+        geoDMRetryTask = nil
+    }
+
+    /// Discards queued GeoDMs for `peerID` (e.g. when a GeoDM thread is cleared
+    /// or deleted) so a later relay reconnect cannot send discarded drafts.
+    func discardPendingGeohashDMs(for peerID: PeerID) {
+        pendingGeohashDMs.removeAll { $0.peerID == peerID }
+        cancelGeoDMRetryIfEmpty()
+    }
+
+    /// Discards a single queued GeoDM by `messageID`.
+    func discardPendingGeohashDM(messageID: String) {
+        pendingGeohashDMs.removeAll { $0.messageID == messageID }
+        cancelGeoDMRetryIfEmpty()
+    }
+
+    /// Removes any queued GeoDMs addressed to a Nostr pubkey that is now blocked
+    /// and marks still-present thread rows as failed instead of leaving them `.sending`.
+    func pruneBlockedPendingGeohashDMs() {
+        guard !pendingGeohashDMs.isEmpty, let context else { return }
+        pendingGeohashDMs.removeAll { item in
+            guard context.isNostrBlocked(pubkeyHexLowercased: item.recipientHex.lowercased()) else {
+                return false
+            }
+            context.setPrivateDeliveryStatus(
+                .failed(reason: Self.blockedDeliveryReason()),
+                forMessageID: item.messageID,
+                peerID: item.peerID
+            )
+            return true
+        }
+        cancelGeoDMRetryIfEmpty()
+    }
+
+    /// Returns `false` if the identity `recipientPubkeyHex` already handled
+    /// this message ID. The same ID sent to another of our identities is a
+    /// new message for that identity: dropping it would withhold its
+    /// DELIVERED ack and show the sender that both identities are ours.
+    private func markInboundGeoDMSeen(_ messageId: String, recipientPubkeyHex: String) -> Bool {
+        seenInboundGeoDMs.set(
+            NostrInboundDMKey(messageID: messageId, recipientPubkeyHex: recipientPubkeyHex),
+            value: (),
+            refreshOrder: false
+        )
     }
 
     /// Join the routing ID and Noise key. A virtual account conversation can
     /// join them once the full, authenticated Nostr sender is bound to this
     /// Noise key. Conversations using a location identity stay separate.
     private func accountConversationAliases(for peerID: PeerID, accountPubkey: String? = nil) -> [PeerID] {
-        guard peerID.prefix == .empty, peerID.isShort || peerID.isNoiseKeyHex else { return [peerID] }
+        guard let context, peerID.prefix == .empty, peerID.isShort || peerID.isNoiseKeyHex else { return [peerID] }
         let noiseKey = peerID.noiseKey ?? context.noisePublicKey(for: peerID)
         guard let noiseKey, noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength else {
             return [peerID]
@@ -104,6 +186,7 @@ final class ChatPrivateConversationCoordinator {
         accountPubkey: String? = nil,
         rewritingSenderPeerIDs: Bool = true
     ) -> PeerID {
+        guard let context else { return peerID }
         let aliases = accountConversationAliases(for: peerID, accountPubkey: accountPubkey)
         guard aliases.count > 1 else { return peerID }
 
@@ -127,7 +210,7 @@ final class ChatPrivateConversationCoordinator {
     /// ID, even if the user has since closed that chat. Keep the local echo and
     /// send on the active alias conversation.
     private func outboundConversationPeer(for requested: PeerID) -> PeerID {
-        guard requested.prefix == .empty, requested.isShort || requested.isNoiseKeyHex else { return requested }
+        guard let context, requested.prefix == .empty, requested.isShort || requested.isNoiseKeyHex else { return requested }
         if let selected = context.selectedPrivateChatPeer,
            selected != requested,
            selected.prefix == .empty,
@@ -153,7 +236,7 @@ final class ChatPrivateConversationCoordinator {
     }
 
     func sendPrivateMessage(_ content: String, to requestedPeerID: PeerID) {
-        guard !content.isEmpty else { return }
+        guard !content.isEmpty, let context else { return }
         let peerID = outboundConversationPeer(for: requestedPeerID)
 
         if context.isPeerBlocked(peerID) || (peerID != requestedPeerID && context.isPeerBlocked(requestedPeerID)) {
@@ -206,7 +289,8 @@ final class ChatPrivateConversationCoordinator {
             ?? "anon"
 
         let messageID = UUID().uuidString
-        let status = initialDeliveryStatus(for: content)
+        let hasNostrPath = (isMutualFavorite && hasNostrKey) || context.hasDirectNostrRoute(for: peerID)
+        let status = initialDeliveryStatus(for: content, allowsExtendedNostrMedia: hasNostrPath)
         let message = BitchatMessage(
             id: messageID,
             sender: context.nickname,
@@ -237,24 +321,22 @@ final class ChatPrivateConversationCoordinator {
             recipientNickname: recipientNickname,
             messageID: messageID
         )
-        let hasNostrPath = (isMutualFavorite && hasNostrKey) || context.hasDirectNostrRoute(for: peerID)
-        if isConnected || isReachable || (!context.usesConfirmedNostrPrivateSend && hasNostrPath && context.isNostrRelayConnected) {
+        let requiresNostrTransport = !PrivateMessagePacket.contentFitsOnWire(content)
+        if (!requiresNostrTransport && (isConnected || isReachable) && context.confirmsMeshSendImmediately(to: peerID))
+            || (!context.usesConfirmedNostrPrivateSend && hasNostrPath && context.isNostrRelayConnected) {
             context.setPrivateDeliveryStatus(.sent, forMessageID: messageID, peerID: peerID)
         }
-        // If we are chatting live over BLE (direct or multi-hop) and route
-        // exchange is authorized (mutual DM or trusted contact), silently share
-        // our signed Nostr route over Noise so subsequent DMs keep flowing over
-        // Nostr once we walk out of radio range.
-        if isConnected || isReachable {
-            maybeExchangeNostrRouteOverNoise(with: peerID)
-        }
+        // If we are chatting live over BLE (direct or multi-hop) and bilateral
+        // route exchange consent exists, silently share our signed Nostr route
+        // over Noise so subsequent DMs keep flowing over Nostr outside radio range.
+        maybeExchangeNostrRouteOverNoise(with: peerID)
         // Otherwise the message stays "sending"; router callbacks move it to
         // sent (on NIP-01 OK), carried (📦) when a courier/bridge copy ships,
         // delivered/read on acks, or failed when the outbox TTL expires.
     }
 
     func sendPrivateEmote(_ wireContent: String, localEcho: String, to requestedPeerID: PeerID) {
-        guard !wireContent.isEmpty else { return }
+        guard !wireContent.isEmpty, let context else { return }
         let peerID = outboundConversationPeer(for: requestedPeerID)
 
         if context.isPeerBlocked(peerID) || (peerID != requestedPeerID && context.isPeerBlocked(requestedPeerID)) {
@@ -316,19 +398,13 @@ final class ChatPrivateConversationCoordinator {
             recipientNickname: recipientNickname,
             messageID: messageID
         )
-        if context.isPeerConnected(peerID) || context.isPeerReachable(peerID) {
-            maybeExchangeNostrRouteOverNoise(with: peerID)
-        }
+        maybeExchangeNostrRouteOverNoise(with: peerID)
     }
 
     private func sendGeohashEmote(_ wireContent: String, localEcho: String, to peerID: PeerID) {
-        let resolvedGeohash: String? = context.geohashForGeoDM(peerID) ?? {
-            if case .location(let channel) = context.activeChannel {
-                return channel.geohash
-            }
-            return nil
-        }()
-        guard let geohash = resolvedGeohash else {
+        guard let context else { return }
+        // Only the thread's own geohash signs, never the active channel's.
+        guard let geohash = context.geohashForGeoDM(peerID) else {
             context.addLocalPrivateSystemMessage(
                 String(localized: "system.location.not_in_channel", comment: "System message when attempting to send without being in a location channel"),
                 to: peerID
@@ -380,8 +456,13 @@ final class ChatPrivateConversationCoordinator {
         }
     }
 
-    private func initialDeliveryStatus(for content: String) -> DeliveryStatus {
-        guard PrivateMessagePacket.contentFitsOnWire(content) else {
+    private func initialDeliveryStatus(
+        for content: String,
+        allowsExtendedNostrMedia: Bool = false
+    ) -> DeliveryStatus {
+        let fits = PrivateMessagePacket.contentFitsOnWire(content)
+            || (allowsExtendedNostrMedia && PrivateMessagePacket.contentFitsOnNostrWire(content))
+        guard fits else {
             return .failed(
                 reason: String(
                     localized: "content.delivery.reason.too_long",
@@ -394,13 +475,10 @@ final class ChatPrivateConversationCoordinator {
     }
 
     func sendGeohashDM(_ content: String, to peerID: PeerID) {
-        let resolvedGeohash: String? = context.geohashForGeoDM(peerID) ?? {
-            if case .location(let channel) = context.activeChannel {
-                return channel.geohash
-            }
-            return nil
-        }()
-        guard let geohash = resolvedGeohash else {
+        guard let context else { return }
+        // Only the thread's own geohash signs. The active channel may belong
+        // to another identity: an account thread has no geohash at all.
+        guard let geohash = context.geohashForGeoDM(peerID) else {
             // The failure happened inside a geoDM thread — surface it there,
             // not on the public timeline (matches the sibling blocked/unknown
             // errors routed into the thread by #1415).
@@ -412,7 +490,7 @@ final class ChatPrivateConversationCoordinator {
         }
 
         let messageID = UUID().uuidString
-        let status = initialDeliveryStatus(for: content)
+        let status = initialDeliveryStatus(for: content, allowsExtendedNostrMedia: true)
         let message = BitchatMessage(
             id: messageID,
             sender: context.nickname,
@@ -498,6 +576,10 @@ final class ChatPrivateConversationCoordinator {
     /// Flushes queued GeoDMs over connected DM relays, advancing `.sending` → `.sent`
     /// only after a relay explicitly confirms NIP-01 `OK`.
     func flushPendingGeohashDMs(now: Date = Date()) {
+        flushPendingDeliveryAcks(now: now)
+        guard !pendingGeohashDMs.isEmpty, let context else { return }
+
+        pruneBlockedPendingGeohashDMs()
         guard !pendingGeohashDMs.isEmpty else { return }
 
         // Expire items older than 24 hours.
@@ -514,15 +596,23 @@ final class ChatPrivateConversationCoordinator {
             }
         }
         pendingGeohashDMs = fresh
+        cancelGeoDMRetryIfEmpty()
 
-        guard context.isNostrRelayConnected else { return }
+        guard !pendingGeohashDMs.isEmpty, context.isNostrRelayConnected else { return }
         let generation = wipeGeneration
+        let snapshot = pendingGeohashDMs
 
-        for item in pendingGeohashDMs {
+        for item in snapshot {
+            guard pendingGeohashDMs.contains(where: { $0.messageID == item.messageID }) else { continue }
+            if context.isNostrBlocked(pubkeyHexLowercased: item.recipientHex.lowercased()) {
+                pruneBlockedPendingGeohashDMs()
+                continue
+            }
             guard inFlightGeoDMIDs.insert(item.messageID).inserted else { continue }
             guard let identity = try? context.deriveNostrIdentity(forGeohash: item.geohash) else {
                 inFlightGeoDMIDs.remove(item.messageID)
                 pendingGeohashDMs.removeAll { $0.messageID == item.messageID }
+                cancelGeoDMRetryIfEmpty()
                 context.setPrivateDeliveryStatus(
                     .failed(reason: String(localized: "content.delivery.reason.send_error", comment: "Failure reason for a generic send error")),
                     forMessageID: item.messageID,
@@ -541,17 +631,29 @@ final class ChatPrivateConversationCoordinator {
                 from: identity,
                 messageID: item.messageID
             ) { [weak self] accepted in
-                guard let self, self.wipeGeneration == generation else { return }
+                guard let self, let context = self.context, self.wipeGeneration == generation else { return }
                 self.inFlightGeoDMIDs.remove(item.messageID)
+                guard let idx = self.pendingGeohashDMs.firstIndex(where: { $0.messageID == item.messageID }) else {
+                    return
+                }
                 if accepted {
-                    self.pendingGeohashDMs.removeAll { $0.messageID == item.messageID }
-                    self.context.setPrivateDeliveryStatus(.sent, forMessageID: item.messageID, peerID: item.peerID)
-                } else if self.context.isNostrRelayConnected,
-                          let idx = self.pendingGeohashDMs.firstIndex(where: { $0.messageID == item.messageID }) {
+                    self.pendingGeohashDMs.remove(at: idx)
+                    self.cancelGeoDMRetryIfEmpty()
+                    context.setPrivateDeliveryStatus(.sent, forMessageID: item.messageID, peerID: item.peerID)
+                } else if context.isNostrBlocked(pubkeyHexLowercased: item.recipientHex.lowercased()) {
+                    let blocked = self.pendingGeohashDMs.remove(at: idx)
+                    self.cancelGeoDMRetryIfEmpty()
+                    context.setPrivateDeliveryStatus(
+                        .failed(reason: Self.blockedDeliveryReason()),
+                        forMessageID: blocked.messageID,
+                        peerID: blocked.peerID
+                    )
+                } else if context.isNostrRelayConnected {
                     self.pendingGeohashDMs[idx].attempts += 1
                     if self.pendingGeohashDMs[idx].attempts >= 8 {
                         let dropped = self.pendingGeohashDMs.remove(at: idx)
-                        self.context.setPrivateDeliveryStatus(
+                        self.cancelGeoDMRetryIfEmpty()
+                        context.setPrivateDeliveryStatus(
                             .failed(reason: String(localized: "content.delivery.reason.not_delivered", comment: "Failure reason shown when the router gave up delivering a message")),
                             forMessageID: dropped.messageID,
                             peerID: dropped.peerID
@@ -578,15 +680,18 @@ final class ChatPrivateConversationCoordinator {
     /// Handles a standard NIP-17 / NIP-44 v2 plaintext DM from an external Nostr
     /// client (Damus, Amethyst, Primal, etc.) or a multi-device NIP-17 self-copy
     /// sent by another linked device sharing the same Nostr identity.
+    /// `recipientPubkeyHex` is the local identity that received it.
     func handleStandardNIP17Message(
         messageID: String,
         content: String,
         senderPubkey: String,
         convKey: PeerID,
+        recipientPubkeyHex: String,
         messageTimestamp: Date,
         isSelfCopy: Bool,
         giftWrapID: String? = nil
     ) {
+        guard let context else { return }
         if !isSelfCopy {
             if context.isNostrBlocked(pubkeyHexLowercased: senderPubkey.lowercased())
                 || (convKey.noiseKey != nil && context.isPeerBlocked(convKey)) {
@@ -594,12 +699,13 @@ final class ChatPrivateConversationCoordinator {
             }
         }
 
-        guard markInboundGeoDMSeen(messageID) else { return }
+        guard markInboundGeoDMSeen(messageID, recipientPubkeyHex: recipientPubkeyHex) else { return }
 
-        let conversationPeerID = consolidateAccountConversationAliases(
-            for: convKey, accountPubkey: isSelfCopy ? context.nostrKeyMapping[convKey] : senderPubkey
-        )
-        if context.privateChatsContainMessage(withID: messageID) { return }
+        let accountPubkey = isSelfCopy ? context.nostrKeyMapping[convKey] : senderPubkey
+        let conversationPeerID = consolidateAccountConversationAliases(for: convKey, accountPubkey: accountPubkey)
+        if peerThreadsContainMessage(messageID, in: conversationPeerID, aliasesOf: convKey, accountPubkey: accountPubkey) {
+            return
+        }
         if context.isDeletedPrivateMessage(
             messageID: messageID,
             peerID: conversationPeerID,
@@ -651,7 +757,7 @@ final class ChatPrivateConversationCoordinator {
         PushNotificationExtensionBridge.recordSeenEventIDs(pushCandidateIDs)
 
         let isViewing = context.isAppActive && context.selectedPrivateChatPeer == conversationPeerID
-        let wasReadBefore = context.sentReadReceipts.contains(messageID)
+        let wasReadBefore = context.hasHandledRead(messageID, in: conversationPeerID)
         let shouldMarkUnread = !wasReadBefore && !isViewing
         if shouldMarkUnread {
             context.markPrivateChatUnread(conversationPeerID, firstUnreadMessageID: message.id)
@@ -679,7 +785,7 @@ final class ChatPrivateConversationCoordinator {
         isGeohashDM: Bool = false,
         giftWrapID: String? = nil
     ) {
-        guard let pm = PrivateMessagePacket.decode(from: payload.data) else { return }
+        guard let context, let pm = PrivateMessagePacket.decode(from: payload.data) else { return }
         let messageId = pm.messageID
 
         // Block check before anything that answers the sender: a blocked
@@ -691,14 +797,13 @@ final class ChatPrivateConversationCoordinator {
             return
         }
 
-        guard markInboundGeoDMSeen(messageId) else { return }
+        let inboundKey = NostrInboundDMKey(messageID: messageId, recipientPubkeyHex: id.publicKeyHex)
+        let isFirstSeen = markInboundGeoDMSeen(messageId, recipientPubkeyHex: id.publicKeyHex)
+        if !isFirstSeen, !hasDeferredDeliveryAck(for: inboundKey), !context.hasPendingPushHandoffAck(messageId) {
+            return
+        }
 
         SecureLogger.info("GeoDM: recv PM <- sender=\(senderPubkey.prefix(8))… mid=\(messageId.prefix(8))…", category: .session)
-
-        // Ack only once the block and dedup checks pass. Outbox retries of a
-        // message we've already acked are dropped by the dedup guard, and
-        // markGeoDeliveryAckSent dedups the actual sends by message ID.
-        sendDeliveryAckIfNeeded(to: messageId, senderPubKey: senderPubkey, from: id)
 
         // Prefer the favorite's stored nickname when the sender resolved to a
         // known noise key; the Nostr display name is a geohash-scoped
@@ -707,11 +812,13 @@ final class ChatPrivateConversationCoordinator {
         let senderName = resolvedNostrSenderName(senderPubkey: senderPubkey, convKey: convKey)
 
         // Favorite notifications ride the PM channel over account Nostr DMs;
-        // never let geohash DMs mutate favorite or identity state.
-        if !isGeohashDM,
-           pm.content.hasPrefix("[FAVORITED]") || pm.content.hasPrefix("[UNFAVORITED]") {
+        // never let geohash DMs mutate favorite or identity state, and never
+        // emit a redundant kind-1059 DELIVERED ACK for favorite control frames.
+        let trimmed = pm.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !isGeohashDM, NotificationServiceProcessor.isFavoriteControlContent(trimmed) {
+            guard isFirstSeen else { return }
             handleFavoriteNotification(
-                pm.content,
+                trimmed,
                 from: convKey,
                 senderNickname: senderName,
                 senderNostrPubkeyHex: senderPubkey,
@@ -722,7 +829,6 @@ final class ChatPrivateConversationCoordinator {
 
         let conversationPeerID = consolidateAccountConversationAliases(for: convKey, accountPubkey: senderPubkey)
 
-        if context.privateChatsContainMessage(withID: messageId) { return }
         if context.isDeletedPrivateMessage(
             messageID: messageId,
             peerID: conversationPeerID,
@@ -731,6 +837,77 @@ final class ChatPrivateConversationCoordinator {
         ) {
             return
         }
+
+        if peerThreadsContainMessage(messageId, in: conversationPeerID, aliasesOf: convKey, accountPubkey: senderPubkey) {
+            // Only emit a DELIVERED ACK when this message was pre-inserted via
+            // NSE push handoff (which could not send wire ACKs before relays
+            // reconnected) or when an earlier gated delivery withheld its ACK;
+            // skip redundant ACKs for already-persisted history or BLE-delivered
+            // duplicates so reconnects never cause ACK push storms.
+            if context.hasPendingPushHandoffAck(messageId) {
+                if context.isNostrOutboundAllowed && context.isNostrRelayConnected {
+                    if context.consumePendingPushHandoffAck(messageId) {
+                        sendDeliveryAckIfNeeded(
+                            to: messageId,
+                            senderPubKey: senderPubkey,
+                            from: id,
+                            in: conversationPeerID,
+                            messageTimestamp: messageTimestamp,
+                            isGeohashDM: isGeohashDM
+                        )
+                    }
+                } else {
+                    queueDeferredDeliveryAck(
+                        messageID: messageId,
+                        senderPubKey: senderPubkey,
+                        from: id,
+                        in: conversationPeerID,
+                        messageTimestamp: messageTimestamp,
+                        isGeohashDM: isGeohashDM,
+                        consumesPushHandoffAck: true
+                    )
+                }
+            } else if hasDeferredDeliveryAck(for: inboundKey) {
+                sendDeliveryAckIfNeeded(
+                    to: messageId,
+                    senderPubKey: senderPubkey,
+                    from: id,
+                    in: conversationPeerID,
+                    messageTimestamp: messageTimestamp,
+                    isGeohashDM: isGeohashDM
+                )
+            }
+            // If this message was already inserted ahead of relay replay (e.g.
+            // via the Notification Service Extension handoff on tap) while the
+            // user is actively viewing the chat, still emit or withhold READ
+            // now that the live relay delivery arrived.
+            let isViewing = context.isAppActive && context.selectedPrivateChatPeer == conversationPeerID
+            let aliases = Set(accountConversationAliases(for: convKey, accountPubkey: senderPubkey))
+            if isViewing,
+               !context.isOutgoingPrivateMessage(messageId, toAny: aliases),
+               !context.hasHandledRead(messageId, in: conversationPeerID) {
+                if context.sendReadReceiptsEnabled {
+                    sendReadReceiptIfNeeded(to: messageId, senderPubKey: senderPubkey, from: id, in: conversationPeerID)
+                } else {
+                    context.markReadReceiptWithheld(messageId, in: conversationPeerID)
+                }
+            }
+            return
+        }
+
+        guard isFirstSeen else { return }
+
+        // Ack only once block, control, deletion, and duplicate checks pass.
+        // Outbox retries of a message we've already acked are dropped by the
+        // dedup guard, and markGeoDeliveryAckSent dedups sends per identity.
+        sendDeliveryAckIfNeeded(
+            to: messageId,
+            senderPubKey: senderPubkey,
+            from: id,
+            in: conversationPeerID,
+            messageTimestamp: messageTimestamp,
+            isGeohashDM: isGeohashDM
+        )
 
         let message = processActionMessage(
             BitchatMessage(
@@ -756,7 +933,7 @@ final class ChatPrivateConversationCoordinator {
         PushNotificationExtensionBridge.recordSeenEventIDs(pushCandidateIDs)
 
         let isViewing = context.isAppActive && context.selectedPrivateChatPeer == conversationPeerID
-        let wasReadBefore = context.sentReadReceipts.contains(messageId)
+        let wasReadBefore = context.hasHandledRead(messageId, in: conversationPeerID)
         let shouldMarkUnread = !wasReadBefore && !isViewing
         if shouldMarkUnread {
             context.markPrivateChatUnread(conversationPeerID, firstUnreadMessageID: message.id)
@@ -764,11 +941,11 @@ final class ChatPrivateConversationCoordinator {
 
         if isViewing {
             if context.sendReadReceiptsEnabled {
-                sendReadReceiptIfNeeded(to: messageId, senderPubKey: senderPubkey, from: id)
+                sendReadReceiptIfNeeded(to: messageId, senderPubKey: senderPubkey, from: id, in: conversationPeerID)
             } else {
                 // Receipts are off: record the read as handled, so turning
                 // receipts on later never sends a READ for it after the fact.
-                context.markReadReceiptWithheld(messageId)
+                context.markReadReceiptWithheld(messageId, in: conversationPeerID)
             }
         }
 
@@ -791,7 +968,76 @@ final class ChatPrivateConversationCoordinator {
 
     }
 
+    /// Immediately appends a BitChat (`bitchat1:`) DM that was already
+    /// authenticated and decrypted on-device by `bitchatNotificationServiceExtension`,
+    /// without consuming `markInboundGeoDMSeen` or dropping delivery/read ACKs
+    /// while Nostr relays are still reconnecting. When relays later replay the
+    /// same gift wrap, `handlePrivateMessage` sends the live `DELIVERED` ACK and
+    /// deduplicates cleanly via `peerThreadsContainMessage`.
+    @discardableResult
+    func ingestPushDecryptedBitChatMessage(
+        messageID: String,
+        content: String,
+        senderPubkey: String,
+        convKey: PeerID,
+        messageTimestamp: Date
+    ) -> (conversationPeerID: PeerID, didInsert: Bool) {
+        guard let context else { return (convKey, false) }
+        let normalizedSender = senderPubkey.lowercased()
+        if context.isNostrBlocked(pubkeyHexLowercased: normalizedSender)
+            || (convKey.noiseKey != nil && context.isPeerBlocked(convKey)) {
+            return (convKey, false)
+        }
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !NotificationServiceProcessor.isFavoriteControlContent(trimmed),
+              !trimmed.hasPrefix("verify:") else {
+            return (convKey, false)
+        }
+
+        let conversationPeerID = consolidateAccountConversationAliases(for: convKey, accountPubkey: normalizedSender)
+        if peerThreadsContainMessage(messageID, in: conversationPeerID, aliasesOf: convKey, accountPubkey: normalizedSender) {
+            return (conversationPeerID, false)
+        }
+        if context.isDeletedPrivateMessage(
+            messageID: messageID,
+            peerID: conversationPeerID,
+            senderPubkey: normalizedSender,
+            timestamp: messageTimestamp
+        ) {
+            return (conversationPeerID, false)
+        }
+
+        let senderName = resolvedNostrSenderName(senderPubkey: normalizedSender, convKey: conversationPeerID)
+        let message = processActionMessage(
+            BitchatMessage(
+                id: messageID,
+                sender: senderName,
+                content: content,
+                timestamp: messageTimestamp,
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: context.nickname,
+                senderPeerID: conversationPeerID,
+                deliveryStatus: .delivered(to: context.nickname, at: Date())
+            )
+        )
+
+        if context.absorbFinalizedPrivateVoiceNote(message) {
+            PushNotificationExtensionBridge.recordSeenEventIDs([messageID])
+            return (conversationPeerID, false)
+        }
+
+        guard context.appendPrivateMessage(message, to: conversationPeerID) else {
+            return (conversationPeerID, false)
+        }
+        context.recordPendingPushHandoffAck(messageID)
+        PushNotificationExtensionBridge.recordSeenEventIDs([messageID])
+        return (conversationPeerID, true)
+    }
+
     private func resolvedNostrSenderName(senderPubkey: String, convKey: PeerID) -> String {
+        guard let context else { return "anon#\(senderPubkey.suffix(4))" }
         if let noiseKey = convKey.noiseKey,
            let favoriteNickname = context.favoriteRelationship(forNoiseKey: noiseKey)?.peerNickname,
            !favoriteNickname.isEmpty {
@@ -814,6 +1060,7 @@ final class ChatPrivateConversationCoordinator {
     }
 
     private func handleDeliveryReceipt(_ payload: NoisePayload, senderPubkey: String, convKey: PeerID, isRead: Bool) {
+        guard let context else { return }
         if context.isNostrBlocked(pubkeyHexLowercased: senderPubkey.lowercased())
             || (convKey.noiseKey != nil && context.isPeerBlocked(convKey)) {
             return
@@ -843,31 +1090,215 @@ final class ChatPrivateConversationCoordinator {
                 "GeoDM: recv \(label) for mid=\(messageID.prefix(8))… from=\(senderPubkey.prefix(8))…",
                 category: .session
             )
-        } else if clearedRetainedMessage {
-            context.confirmPrivateMediaDelivery(messageID)
-            SecureLogger.debug(
-                "GeoDM: recv \(label) for cleared mid=\(messageID.prefix(8))… from=\(senderPubkey.prefix(8))…",
-                category: .session
-            )
         } else {
-            // A stale ack for a message this device no longer tracks (dropped
-            // outbox entry, cleared chat, or a peer re-acking after losing our
-            // receipt) — expected occasionally, not actionable.
-            SecureLogger.debug("GeoDM: \(isRead ? "read" : "delivered") ack for unknown mid=\(messageID.prefix(8))… conv=\(convKey)", category: .session)
+            if clearedRetainedMessage {
+                context.confirmPrivateMediaDelivery(messageID)
+            }
+            if context.shouldBufferUnmatchedDeliveryReceipt {
+                let displayName = resolvedNostrSenderName(senderPubkey: senderPubkey, convKey: convKey)
+                let status: DeliveryStatus = isRead
+                    ? .read(by: displayName, at: Date())
+                    : .delivered(to: displayName, at: Date())
+                context.bufferPendingDeliveryReceipt(
+                    messageID: messageID,
+                    status: status,
+                    from: Set(aliases),
+                    senderPubkey: isAccountDM ? senderPubkey : nil,
+                    isAccountScoped: isAccountDM
+                )
+                SecureLogger.debug(
+                    "GeoDM: buffered early \(label) mid=\(messageID.prefix(8))… awaiting history restore",
+                    category: .session
+                )
+            } else if clearedRetainedMessage {
+                SecureLogger.debug(
+                    "GeoDM: recv \(label) for cleared mid=\(messageID.prefix(8))… from=\(senderPubkey.prefix(8))…",
+                    category: .session
+                )
+            } else {
+                // A stale ack for a message this device no longer tracks (dropped
+                // outbox entry, cleared chat, or a peer re-acking after losing our
+                // receipt) — expected occasionally, not actionable.
+                SecureLogger.debug("GeoDM: \(isRead ? "read" : "delivered") ack for unknown mid=\(messageID.prefix(8))… conv=\(convKey)", category: .session)
+            }
         }
     }
 
-    func sendDeliveryAckIfNeeded(to messageId: String, senderPubKey: String, from id: NostrIdentity) {
-        guard context.markGeoDeliveryAckSent(messageId) else { return }
+    func sendDeliveryAckIfNeeded(
+        to messageId: String,
+        senderPubKey: String,
+        from id: NostrIdentity,
+        in conversationPeerID: PeerID? = nil,
+        messageTimestamp: Date? = nil,
+        isGeohashDM: Bool = true
+    ) {
+        guard let context else { return }
+        let key = NostrInboundDMKey(messageID: messageId, recipientPubkeyHex: id.publicKeyHex)
+        guard !context.hasSentGeoDeliveryAck(messageId, fromIdentity: id.publicKeyHex) else {
+            pendingDeliveryAcks.removeAll { $0.key == key }
+            return
+        }
+        guard context.isNostrOutboundAllowed && context.isNostrRelayConnected else {
+            queueDeferredDeliveryAck(
+                messageID: messageId,
+                senderPubKey: senderPubKey,
+                from: id,
+                in: conversationPeerID,
+                messageTimestamp: messageTimestamp,
+                isGeohashDM: isGeohashDM,
+                consumesPushHandoffAck: false
+            )
+            return
+        }
+        pendingDeliveryAcks.removeAll { $0.key == key }
+        guard context.markGeoDeliveryAckSent(messageId, fromIdentity: id.publicKeyHex) else { return }
+        deliveryAckMetadataByKey.set(
+            key,
+            value: DeliveryAckMetadata(
+                conversationPeerID: conversationPeerID,
+                messageTimestamp: messageTimestamp,
+                isGeohashDM: isGeohashDM
+            )
+        )
         context.sendGeohashDeliveryAck(for: messageId, toRecipientHex: senderPubKey, from: id)
     }
 
-    func sendReadReceiptIfNeeded(to messageId: String, senderPubKey: String, from id: NostrIdentity) {
-        guard context.markReadReceiptSent(messageId) else { return }
-        context.sendGeohashReadReceipt(messageId, toRecipientHex: senderPubKey, from: id)
+    /// Re-queues a Nostr DELIVERED ACK that failed to get NIP-01 `OK`
+    /// (e.g. relay disconnected mid-flight, app backgrounded, or transient
+    /// rate-limit rejection), bounded by `maxDeliveryAckRetryAttempts`.
+    func handleDeliveryAckSendFailed(
+        messageID: String,
+        senderPubKey: String,
+        from identity: NostrIdentity,
+        in fallbackPeerID: PeerID? = nil,
+        consumesPushHandoffAck: Bool = false
+    ) {
+        guard let context else { return }
+        let key = NostrInboundDMKey(messageID: messageID, recipientPubkeyHex: identity.publicKeyHex)
+        context.unmarkGeoDeliveryAckSent(messageID, fromIdentity: identity.publicKeyHex)
+        let priorRetries = deliveryAckRetryCountByKey.value(for: key) ?? 0
+        guard priorRetries < Self.maxDeliveryAckRetryAttempts else { return }
+        deliveryAckRetryCountByKey.set(key, value: priorRetries + 1)
+        let metadata = deliveryAckMetadataByKey.value(for: key)
+        queueDeferredDeliveryAck(
+            messageID: messageID,
+            senderPubKey: senderPubKey,
+            from: identity,
+            in: metadata?.conversationPeerID ?? fallbackPeerID,
+            messageTimestamp: metadata?.messageTimestamp,
+            isGeohashDM: metadata?.isGeohashDM ?? (fallbackPeerID?.isGeoDM ?? false),
+            consumesPushHandoffAck: consumesPushHandoffAck
+        )
+        if context.isNostrOutboundAllowed && context.isNostrRelayConnected {
+            scheduleDeliveryAckRetryIfNeeded()
+        }
+    }
+
+    private func scheduleDeliveryAckRetryIfNeeded(delaySeconds: TimeInterval = 5.0) {
+        guard deliveryAckRetryTask == nil, !pendingDeliveryAcks.isEmpty else { return }
+        let generation = wipeGeneration
+        deliveryAckRetryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+            guard let self, !Task.isCancelled, self.wipeGeneration == generation else { return }
+            self.deliveryAckRetryTask = nil
+            self.flushPendingDeliveryAcks()
+        }
+    }
+
+    private func hasDeferredDeliveryAck(for key: NostrInboundDMKey) -> Bool {
+        pendingDeliveryAcks.contains { $0.key == key }
+    }
+
+    private func queueDeferredDeliveryAck(
+        messageID: String,
+        senderPubKey: String,
+        from identity: NostrIdentity,
+        in conversationPeerID: PeerID?,
+        messageTimestamp: Date?,
+        isGeohashDM: Bool,
+        consumesPushHandoffAck: Bool
+    ) {
+        let key = NostrInboundDMKey(messageID: messageID, recipientPubkeyHex: identity.publicKeyHex)
+        if let idx = pendingDeliveryAcks.firstIndex(where: { $0.key == key }) {
+            if consumesPushHandoffAck {
+                pendingDeliveryAcks[idx].consumesPushHandoffAck = true
+            }
+            return
+        }
+        if pendingDeliveryAcks.count >= Self.pendingDeliveryAckCap {
+            pendingDeliveryAcks.removeFirst()
+        }
+        pendingDeliveryAcks.append(
+            PendingDeliveryAck(
+                key: key,
+                messageID: messageID,
+                senderPubKey: senderPubKey,
+                identity: identity,
+                conversationPeerID: conversationPeerID,
+                messageTimestamp: messageTimestamp,
+                isGeohashDM: isGeohashDM,
+                consumesPushHandoffAck: consumesPushHandoffAck,
+                queuedAt: Date()
+            )
+        )
+    }
+
+    private func flushPendingDeliveryAcks(now: Date = Date()) {
+        guard let context, !pendingDeliveryAcks.isEmpty else { return }
+        pendingDeliveryAcks.removeAll { now.timeIntervalSince($0.queuedAt) > 24 * 60 * 60 }
+        guard !pendingDeliveryAcks.isEmpty,
+              context.isNostrOutboundAllowed,
+              context.isNostrRelayConnected else { return }
+
+        let queued = pendingDeliveryAcks
+        pendingDeliveryAcks.removeAll()
+        for item in queued {
+            if context.isNostrBlocked(pubkeyHexLowercased: item.senderPubKey.lowercased())
+                || (item.conversationPeerID?.noiseKey != nil && context.isPeerBlocked(item.conversationPeerID!)) {
+                continue
+            }
+            if let peer = item.conversationPeerID,
+               let timestamp = item.messageTimestamp,
+               context.isDeletedPrivateMessage(
+                   messageID: item.messageID,
+                   peerID: peer,
+                   senderPubkey: item.senderPubKey,
+                   timestamp: timestamp
+               ) {
+                continue
+            }
+            if !item.isGeohashDM,
+               let currentIdentity = context.currentNostrIdentity(),
+               currentIdentity.publicKeyHex.lowercased() != item.identity.publicKeyHex.lowercased() {
+                continue
+            }
+            if item.consumesPushHandoffAck {
+                guard context.consumePendingPushHandoffAck(item.messageID) else { continue }
+            }
+            sendDeliveryAckIfNeeded(
+                to: item.messageID,
+                senderPubKey: item.senderPubKey,
+                from: item.identity,
+                in: item.conversationPeerID,
+                messageTimestamp: item.messageTimestamp,
+                isGeohashDM: item.isGeohashDM
+            )
+        }
+    }
+
+    /// Sends a READ for `messageId` from `id` unless `peerID`'s thread
+    /// already handled that read. Requires at least one connected DM relay so
+    /// momentarily disconnected sends stay unmarked for reconnect retry.
+    func sendReadReceiptIfNeeded(to messageId: String, senderPubKey: String, from id: NostrIdentity, in peerID: PeerID) {
+        guard let context,
+              context.isNostrOutboundAllowed,
+              context.isNostrRelayConnected,
+              context.markReadReceiptSent(messageId, in: peerID) else { return }
+        context.sendGeohashReadReceipt(messageId, toRecipientHex: senderPubKey, from: id, in: peerID)
     }
 
     func handlePrivateMessage(_ message: BitchatMessage) {
+        guard let context else { return }
         SecureLogger.debug("📥 handlePrivateMessage called for message from \(message.sender)", category: .session)
         // Every inbound path stamps the sender ID. A nickname is self-chosen
         // and not unique, so it never stands in for a missing ID.
@@ -876,8 +1307,9 @@ final class ChatPrivateConversationCoordinator {
             return
         }
 
-        if message.content.hasPrefix("[FAVORITED]") || message.content.hasPrefix("[UNFAVORITED]") {
-            handleFavoriteNotification(message.content, from: senderPeerID, senderNickname: message.sender)
+        let trimmed = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        if NotificationServiceProcessor.isFavoriteControlContent(trimmed) {
+            handleFavoriteNotification(trimmed, from: senderPeerID, senderNickname: message.sender)
             return
         }
 
@@ -924,15 +1356,15 @@ final class ChatPrivateConversationCoordinator {
             if !context.sendReadReceiptsEnabled {
                 // Receipts are off: record the read as handled, so turning
                 // receipts on later never sends a READ for it after the fact.
-                context.markReadReceiptWithheld(processedMessage.id)
-            } else if !context.sentReadReceipts.contains(processedMessage.id) {
+                context.markReadReceiptWithheld(processedMessage.id, in: peerID)
+            } else if !context.hasHandledRead(processedMessage.id, in: peerID) {
                 let receipt = ReadReceipt(
                     originalMessageID: processedMessage.id,
                     readerID: context.myPeerID,
                     readerNickname: context.nickname
                 )
                 if context.routeReadReceipt(receipt, to: peerID) {
-                    context.markReadReceiptSent(processedMessage.id)
+                    context.markReadReceiptSent(processedMessage.id, in: peerID)
                 }
             }
         } else {
@@ -953,17 +1385,9 @@ final class ChatPrivateConversationCoordinator {
             }
         }
 
-        // Once eligible (mutual 1:1 DM or trusted contact), exchange signed
-        // Nostr routing keys over the authenticated Noise session so future DMs
-        // work seamlessly over Nostr when out of Bluetooth range.
-        if context.isPeerConnected(peerID) || context.isPeerReachable(peerID) {
-            maybeExchangeNostrRouteOverNoise(with: peerID)
-        }
-    }
-
-    /// Attempts a signed Nostr route exchange over Noise when a BLE peer
-    /// authenticates or a private media message is sent.
-    func exchangeNostrRouteIfEligible(with peerID: PeerID) {
+        // Once bilateral consent exists (mutual 1:1 DM or mutual contact), exchange
+        // signed Nostr routing keys over the authenticated Noise session so future
+        // DMs work seamlessly over Nostr when out of Bluetooth range.
         maybeExchangeNostrRouteOverNoise(with: peerID)
     }
 
@@ -971,13 +1395,25 @@ final class ChatPrivateConversationCoordinator {
     /// the next BLE encounter can re-exchange if either side missed it.
     func clearNostrRouteExchangeSent(for peerNoiseKey: Data) {
         sentNostrRouteExchanges.remove(peerNoiseKey)
+        routeRefreshPeers.remove(peerNoiseKey)
+        lastRouteRefreshReply.removeValue(forKey: peerNoiseKey)
+    }
+
+    func resetNostrRouteExchangesForStealth(learnedRouteNoiseKeys: [Data] = []) {
+        routeRefreshPeers.formUnion(learnedRouteNoiseKeys)
+        routeRefreshPeers.formUnion(sentNostrRouteExchanges)
+        sentNostrRouteExchanges.removeAll()
+        lastRouteRefreshReply.removeAll()
     }
 
     /// Processes a signed `NoisePayloadType.nostrRouteExchange` received over
-    /// an authenticated Noise session. Requires a valid Schnorr proof binding
-    /// the peer's Nostr npub to the exact Noise static key of this session.
+    /// an authenticated Noise session. Requires Everyday Mode, local DM/contact
+    /// consent, and a valid Schnorr proof binding the peer's Nostr npub to the
+    /// exact Noise static key of this session.
     func handleNostrRouteExchangePayload(from peerID: PeerID, payload: Data) {
-        guard let payloadString = String(data: payload, encoding: .utf8),
+        guard let context,
+              !context.isStealthMode,
+              let payloadString = String(data: payload, encoding: .utf8),
               let peerNoiseKey = peerID.noiseKey ?? context.noisePublicKey(for: peerID),
               peerNoiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength else {
             return
@@ -985,8 +1421,19 @@ final class ChatPrivateConversationCoordinator {
         let myNoiseKey = context.myNoisePublicKey()
         guard peerNoiseKey != myNoiseKey else { return }
 
+        let shortPeerID = peerID.toShort()
         let stablePeerID = PeerID(hexData: peerNoiseKey)
-        guard !context.isPeerBlocked(peerID), !context.isPeerBlocked(stablePeerID) else {
+        guard !context.isPeerBlocked(peerID),
+              !context.isPeerBlocked(shortPeerID),
+              !context.isPeerBlocked(stablePeerID) else {
+            return
+        }
+
+        // Reject unsolicited BLE strangers so zero-interaction passersby cannot
+        // plant persistent route state or trigger hybrid Nostr/Tor activation.
+        guard hasSentDMMessage(to: peerID, peerNoiseKey: peerNoiseKey)
+                || context.favoriteRelationship(forNoiseKey: peerNoiseKey)?.isFavorite == true
+                || context.hasStoredNostrPeerRoute(forNoiseKey: peerNoiseKey) else {
             return
         }
 
@@ -1003,6 +1450,10 @@ final class ChatPrivateConversationCoordinator {
             SecureLogger.warning("🚫 Dropping Nostr route exchange with mismatched Noise key from \(peerID.id.prefix(8))…", category: .security)
             return
         }
+        guard let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: verified.nostrNpub),
+              !context.isNostrBlocked(pubkeyHexLowercased: nostrHex) else {
+            return
+        }
         if let existingOwner = context.favoriteNoiseKey(forNostrPubkey: verified.nostrNpub),
            existingOwner != peerNoiseKey {
             SecureLogger.warning("🚫 Dropping Nostr route exchange claiming another peer's npub", category: .security)
@@ -1012,24 +1463,34 @@ final class ChatPrivateConversationCoordinator {
         context.storeNostrPeerRoute(
             noiseKey: peerNoiseKey,
             nostrPubkey: verified.nostrNpub,
-            nickname: senderNickname
+            nickname: senderNickname,
+            authenticatedOverNoise: true
         )
         SecureLogger.info("🌐 Learned verified Nostr DM route over Noise for \(peerID.id.prefix(8))…", category: .session)
 
-        // Reciprocate when mutual 1:1 DM consent or explicit contact trust exists.
-        if context.isPeerConnected(peerID) || context.isPeerReachable(peerID) {
-            maybeExchangeNostrRouteOverNoise(with: peerID)
-        }
+        // Reciprocate when bilateral 1:1 DM or mutual contact consent exists.
+        let requestsRefresh = payloadString.hasSuffix(Self.routeRefreshRequest)
+        maybeExchangeNostrRouteOverNoise(with: peerID, replyingToRefresh: requestsRefresh)
     }
 
-    private func maybeExchangeNostrRouteOverNoise(with peerID: PeerID) {
-        guard !peerID.isGeoDM, !peerID.isGroup,
+    func maybeExchangeNostrRouteOverNoise(with peerID: PeerID) {
+        maybeExchangeNostrRouteOverNoise(with: peerID, replyingToRefresh: false)
+    }
+
+    private func maybeExchangeNostrRouteOverNoise(with peerID: PeerID, replyingToRefresh: Bool) {
+        guard let context,
+              !context.isStealthMode,
+              !peerID.isGeoDM, !peerID.isGroup,
+              context.isPeerConnected(peerID) || context.isPeerReachable(peerID),
               let peerNoiseKey = peerID.noiseKey ?? context.noisePublicKey(for: peerID),
               peerNoiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength,
               peerNoiseKey != context.myNoisePublicKey(),
-              !sentNostrRouteExchanges.contains(peerNoiseKey) else {
+              replyingToRefresh || !sentNostrRouteExchanges.contains(peerNoiseKey) else {
             return
         }
+        let now = Date()
+        if replyingToRefresh, let last = lastRouteRefreshReply[peerNoiseKey],
+           now.timeIntervalSince(last) < Self.routeRefreshReplyInterval { return }
         let shortPeerID = peerID.toShort()
         let stablePeerID = PeerID(hexData: peerNoiseKey)
         guard !context.isPeerBlocked(peerID),
@@ -1047,27 +1508,46 @@ final class ChatPrivateConversationCoordinator {
                   nickname: context.nickname,
                   noisePublicKey: myNoiseKey,
                   signingPublicKey: mySigningKey,
-                  nostrIdentity: myNostrIdentity
-              ),
-              let payload = signed.favoriteAcceptancePayload().data(using: .utf8) else {
+                  nostrIdentity: myNostrIdentity,
+                  signWithEd25519: { context.noiseSignData($0) }
+              ) else {
             return
         }
+        // Existing clients parse the signed bundle and ignore trailing fields.
+        // Updated recipients answer a refresh even if they already sent once;
+        // the reply has no request marker, so it cannot make a reply loop.
+        var payload = signed.favoriteAcceptancePayload()
+        if routeRefreshPeers.remove(peerNoiseKey) != nil && !replyingToRefresh {
+            payload += Self.routeRefreshRequest
+        }
+        if replyingToRefresh { lastRouteRefreshReply[peerNoiseKey] = now }
         sentNostrRouteExchanges.insert(peerNoiseKey)
-        context.sendNostrRouteExchangePayload(payload, to: peerID)
+        context.sendNostrRouteExchangePayload(Data(payload.utf8), to: peerID)
     }
 
-    /// True when we may safely share our signed Nostr route with `peerID` over
-    /// Noise: either both sides have exchanged a 1:1 DM (mutual consent), or we
-    /// explicitly trust the contact (verified fingerprint or favorited).
+    /// True when we may share our signed Nostr route with `peerID` over Noise:
+    /// requires bilateral consent — either both sides have exchanged a 1:1 DM
+    /// or the contact relationship is mutual (`isMutual`).
     private func isEligibleForNostrRouteExchange(with peerID: PeerID, peerNoiseKey: Data) -> Bool {
+        guard let context else { return false }
         if hasMutualDMConversation(with: peerID, peerNoiseKey: peerNoiseKey) {
             return true
         }
-        if context.isVerifiedFingerprint(peerNoiseKey.sha256Fingerprint()) {
+        if context.favoriteRelationship(forNoiseKey: peerNoiseKey)?.isMutual == true {
             return true
         }
-        if context.favoriteRelationship(forNoiseKey: peerNoiseKey)?.isFavorite == true {
-            return true
+        return false
+    }
+
+    private func hasSentDMMessage(to peerID: PeerID, peerNoiseKey: Data) -> Bool {
+        guard let context else { return false }
+        let aliases = Set([peerID, peerID.toShort(), PeerID(hexData: peerNoiseKey)])
+        for alias in aliases {
+            if context.privateMessages(for: alias).contains(where: {
+                $0.sender != "system" && $0.senderPeerID == context.myPeerID
+            }) {
+                return true
+            }
         }
         return false
     }
@@ -1075,6 +1555,7 @@ final class ChatPrivateConversationCoordinator {
     /// True when both we and `peerID` have sent at least one non-system message
     /// in this 1:1 conversation (mutual conversation consent).
     private func hasMutualDMConversation(with peerID: PeerID, peerNoiseKey: Data) -> Bool {
+        guard let context else { return false }
         let aliases = Set([peerID, peerID.toShort(), PeerID(hexData: peerNoiseKey)])
         var hasOwnMessage = false
         var hasPeerMessage = false
@@ -1093,16 +1574,48 @@ final class ChatPrivateConversationCoordinator {
         return false
     }
 
-    /// O(1)-per-conversation dedup via the store's message-ID indexes
-    /// (replaces the full scan over every private chat).
-    func isDuplicateMessage(_ messageId: String, targetPeerID _: PeerID) -> Bool {
-        context.privateChatsContainMessage(withID: messageId)
+    /// O(1)-per-conversation dedup via the store's message-ID indexes,
+    /// limited to the target peer's own threads, including a `nostr_`
+    /// account thread whose key is now bound to the peer's Noise key.
+    func isDuplicateMessage(_ messageId: String, targetPeerID: PeerID) -> Bool {
+        guard let context else { return false }
+        return peerThreadsContainMessage(messageId, in: targetPeerID, aliasesOf: targetPeerID)
+            || context.privateChatsContainMessage(withID: messageId, inAnyOf: boundNostrThreads(of: targetPeerID))
+    }
+
+    /// Account `nostr_` threads (no location geohash) whose sender key an
+    /// authenticated binding (favorite or learned route) ties to `peerID`'s
+    /// Noise key. Such a thread can still hold a message that the peer now
+    /// resends over mesh. Location threads stay apart: they belong to
+    /// another of our identities.
+    private func boundNostrThreads(of peerID: PeerID) -> [PeerID] {
+        guard let context, let noiseKey = peerID.noiseKey ?? context.noisePublicKey(for: peerID) else { return [] }
+        return context.boundAccountNostrThreads(forNoiseKey: noiseKey)
+    }
+
+    /// Whether this peer's own threads (`conversationPeerID` and the
+    /// authenticated aliases of `peerID`) already hold `messageID`. Dedup
+    /// never looks at other peers' threads: there the same ID is another
+    /// message. Hiding that copy would mean its READ never goes out, which
+    /// shows the sender that both threads reach one person.
+    private func peerThreadsContainMessage(
+        _ messageID: String,
+        in conversationPeerID: PeerID,
+        aliasesOf peerID: PeerID,
+        accountPubkey: String? = nil
+    ) -> Bool {
+        guard let context else { return false }
+        var threads = accountConversationAliases(for: peerID, accountPubkey: accountPubkey)
+        if !threads.contains(conversationPeerID) {
+            threads.append(conversationPeerID)
+        }
+        return context.privateChatsContainMessage(withID: messageID, inAnyOf: threads)
     }
 
     func addMessageToPrivateChatsIfNeeded(_ message: BitchatMessage, targetPeerID: PeerID) {
         // Store upsert replaces in place by message ID or inserts in
         // timestamp order; the old per-append sanitize re-sort is obsolete.
-        context.upsertPrivateMessage(message, in: targetPeerID)
+        context?.upsertPrivateMessage(message, in: targetPeerID)
     }
 
     /// Applies an inbound `[FAVORITED]`/`[UNFAVORITED]` marker from either
@@ -1117,8 +1630,39 @@ final class ChatPrivateConversationCoordinator {
         senderNostrPubkeyHex: String? = nil,
         isGeohashDM: Bool = false
     ) {
-        guard !isGeohashDM else { return }
+        guard !isGeohashDM, let context else { return }
 
+        // Over Nostr, compare with stored npubs only after the stores loaded.
+        if senderNostrPubkeyHex != nil, !context.nostrBindingStoresLoaded {
+            let generation = wipeGeneration
+            Task { @MainActor [weak self] in
+                guard let self,
+                      await self.context?.waitForNostrBindingStores() == true,
+                      self.wipeGeneration == generation else { return }
+                self.applyFavoriteNotification(
+                    content,
+                    from: peerID,
+                    senderNickname: senderNickname,
+                    senderNostrPubkeyHex: senderNostrPubkeyHex
+                )
+            }
+            return
+        }
+        applyFavoriteNotification(
+            content,
+            from: peerID,
+            senderNickname: senderNickname,
+            senderNostrPubkeyHex: senderNostrPubkeyHex
+        )
+    }
+
+    private func applyFavoriteNotification(
+        _ content: String,
+        from peerID: PeerID,
+        senderNickname: String,
+        senderNostrPubkeyHex: String?
+    ) {
+        guard let context else { return }
         let isFavorite = content.hasPrefix("[FAVORITED]")
         let parts = content.split(separator: ":", omittingEmptySubsequences: false)
         let expectedSenderHex = senderNostrPubkeyHex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1167,7 +1711,21 @@ final class ChatPrivateConversationCoordinator {
                 SecureLogger.warning("🚫 Rejecting invite acceptance claiming an npub already bound to another peer", category: .security)
                 return
             }
-            context.registerVerifiedFriendInviteIdentity(verifiedInvite)
+            // Reject conflicting npub bindings and block unauthenticated Nostr
+            // hijacking of locally known BLE-only peers/favorites/group members.
+            guard context.canBindNostrIdentityFromUnauthenticatedChannel(
+                noiseKey: verifiedInvite.noisePublicKey,
+                signingKey: verifiedInvite.signingPublicKey,
+                nostrNpub: verifiedInvite.nostrNpub,
+                hasVerifiedEd25519Binding: verifiedInvite.hasVerifiedEd25519Binding
+            ) else {
+                SecureLogger.warning("🚫 Rejecting invite acceptance with conflicting or unverified binding for a known Noise key", category: .security)
+                return
+            }
+            context.registerVerifiedFriendInviteIdentity(
+                verifiedInvite,
+                pinSigningKey: verifiedInvite.hasVerifiedEd25519Binding
+            )
             resolvedNoiseKey = verifiedInvite.noisePublicKey
             nostrPubkey = verifiedInvite.nostrNpub
         }
@@ -1222,6 +1780,17 @@ final class ChatPrivateConversationCoordinator {
             nostrPubkey = nil
         }
 
+        // Over Nostr, never change the npub already stored for this Noise key.
+        if isAuthenticatedNostrSender,
+           let candidateNpub = nostrPubkey,
+           context.storedNostrPubkeyDiffers(forNoiseKey: finalNoiseKey, from: candidateNpub) {
+            SecureLogger.warning(
+                "🚫 Ignoring Nostr npub that differs from the stored one for \(peerID.id.prefix(8))…",
+                category: .security
+            )
+            nostrPubkey = nil
+        }
+
         context.updatePeerFavoritedUs(
             noiseKey: finalNoiseKey,
             favorited: isFavorite,
@@ -1233,7 +1802,8 @@ final class ChatPrivateConversationCoordinator {
             context.storeNostrPeerRoute(
                 noiseKey: finalNoiseKey,
                 nostrPubkey: nostrPubkey,
-                nickname: senderNickname
+                nickname: senderNickname,
+                authenticatedOverNoise: !isAuthenticatedNostrSender
             )
             SecureLogger.info(
                 "💾 Storing Nostr key association for \(senderNickname): \(nostrPubkey.prefix(16))...",
@@ -1264,7 +1834,8 @@ final class ChatPrivateConversationCoordinator {
     // migrates here. handlePrivateMessage joins key-derived aliases around
     // this call: a Noise-key ID's short ID before, a stable-key chat after.
     func migratePrivateChatsIfNeeded(for peerID: PeerID) {
-        guard context.privateMessages(for: peerID).isEmpty,
+        guard let context,
+              context.privateMessages(for: peerID).isEmpty,
               let currentFp = context.getFingerprint(for: peerID) else {
             return
         }
@@ -1323,6 +1894,7 @@ final class ChatPrivateConversationCoordinator {
     }
 
     func isMessageBlocked(_ message: BitchatMessage) -> Bool {
+        guard let context else { return false }
         if let peerID = message.senderPeerID {
             if context.isPeerBlocked(peerID) { return true }
             if peerID.isGeoChat || peerID.isGeoDM,

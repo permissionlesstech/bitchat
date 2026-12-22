@@ -16,7 +16,7 @@ In order of how much verification is possible:
 
 ## Verifying source
 
-Every tagged release has a `SOURCE-MANIFEST.txt` produced by `.github/workflows/source-manifest.yml`. It records the tag, the commit, the git tree hash, and a SHA-256 for every tracked file.
+When a tag matching `v*` is pushed, [the source manifest workflow](../.github/workflows/source-manifest.yml) generates `SOURCE-MANIFEST.txt`. It records the tag, commit, Git tree hash and SHA-256 for every tracked file. Look for it on the release or in the workflow run's `source-manifest` artifact.
 
 Keep the downloaded manifest *outside* the source tree (say, `/tmp`) — a stray copy inside the checkout would itself trip the completeness checks below. Then check a copy of the source against it:
 
@@ -59,17 +59,36 @@ gh attestation verify /tmp/SOURCE-MANIFEST.txt --repo permissionlesstech/bitchat
 
 That last step is what makes this resistant to a hostile mirror. Without it, whoever gives you the source can give you a matching manifest.
 
-### If the manifest is unavailable
+### Verifying signed release tags
 
-Compare against a commit instead. Git object hashes cover content and history, so if you can obtain the expected commit hash through any channel you trust — a second mirror, a maintainer's post elsewhere, someone who cloned earlier — then:
+Starting with releases after `v2.2.3`, official release tags are signed with the maintainer OpenPGP release-signing key checked in at [docs/keys/bitchat-release-signing.asc](keys/bitchat-release-signing.asc):
+
+- **UID:** `jack (BitChat Release Signing) <212554440+jackjackbits@users.noreply.github.com>`
+- **Key type:** Ed25519 (`[SC]`, expires `2028-12-21`)
+- **Key ID:** `DA12248D2C1D5C1A`
+- **Fingerprint:** `6B9D FE27 FC3F 03A9 F0A5 3345 DA12 248D 2C1D 5C1A`
+
+Import the public key, confirm the fingerprint matches an independent source, and verify the tag before building:
 
 ```sh
-git fetch <mirror> --tags
-git rev-parse v1.2.3        # compare against the hash you trust
-git verify-tag v1.2.3       # if the tag is signed
+gpg --import docs/keys/bitchat-release-signing.asc
+gpg --fingerprint DA12248D2C1D5C1A
+git verify-tag vX.Y.Z
 ```
 
-A mirror whose history matches a commit hash you trust from elsewhere is a faithful mirror.
+Confirm that `git verify-tag` reports a good signature from `6B9DFE27FC3F03A9F0A53345DA12248D2C1D5C1A` and that `git rev-parse 'refs/tags/vX.Y.Z^{commit}'` matches `git rev-parse HEAD`. Historical tags through `v2.2.3` predate this key and remain unsigned lightweight tags (verify those with `SOURCE-MANIFEST.txt` and `gh attestation verify` above).
+
+### If the manifest is unavailable
+
+Obtain the expected commit ID from a trusted independent source. In a clean checkout, substitute the actual tag for `v1.2.3` below. The `^{commit}` suffix resolves both annotated and lightweight tags to their commits.
+
+```sh
+git rev-parse --verify 'refs/tags/v1.2.3^{commit}'
+git rev-parse HEAD
+git status --porcelain --ignored
+```
+
+Compare **both** commit IDs with the expected ID. The status command should print nothing. If the tag is signed and you know the maintainer's signing fingerprint independently, also run `git verify-tag v1.2.3` and confirm the signer.
 
 ## Builds from other sources
 
@@ -81,14 +100,13 @@ Do not rely on the app looking right. A modified build has no reason to look dif
 
 ## For maintainers
 
-Cutting a release:
+1. Identify the tested commit with `git rev-parse HEAD`. Record the results of the [three-iPhone delivery check](DEVICE-DELIVERY-CHECK.md) alongside the build and simulator results.
+2. Create and sign the tag locally before pushing it. For example, use `git tag -s v1.2.3 -m 'Release v1.2.3' HEAD`, substituting the release version. Check the signature with `git verify-tag v1.2.3` and compare `git rev-parse 'refs/tags/v1.2.3^{commit}'` with the tested commit.
+3. Push that tag with `git push origin refs/tags/v1.2.3`. Check that `source-manifest.yml` succeeded and attached `SOURCE-MANIFEST.txt`. If the release did not exist when the workflow ran, attach the manifest from its artifact when publishing.
+4. Publish the commit ID and signing fingerprint through an independent channel so readers can verify a mirror.
 
-- Push the tag. `source-manifest.yml` runs and attaches `SOURCE-MANIFEST.txt` to the release; if the release does not exist yet, collect the manifest from the workflow artifact and attach it when you publish.
-- Sign the tag (`git tag -s`). A signed tag lets anyone verify the release came from a key you control, independent of GitHub. This needs a published key fingerprint to be useful — see the gap below.
-- Note the commit hash somewhere outside this repository. If the repository is taken down, a hash recorded elsewhere is what lets people verify a mirror.
+## Known gaps
 
-Known gaps, so nobody assumes more protection than exists:
-
-- **No published signing key.** Tags are not currently verifiable against a known key. Publishing a fingerprint through channels independent of GitHub, and signing tags with it from then on, is the missing piece.
+- **Historical tags through `v2.2.3` are unsigned.** The maintainer signing key (`6B9DFE27FC3F03A9F0A53345DA12248D2C1D5C1A`) was introduced after `v2.2.3`. Against a compromised mirror, cross-check the fingerprint through an independent channel outside GitHub rather than trusting the copy inside the mirror alone.
 - **No verifiable compiled builds outside the App Store.** Closing this needs either a signed-and-notarized release pipeline or a reproducible build, and until one exists the guidance above stands.
 - **No non-GitHub source mirror.** Every remote for this project is on the platform the takedown demands were served to. A mirror on independent infrastructure, published before it is needed, would mean a takedown does not remove the ability to verify.

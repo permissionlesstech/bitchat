@@ -20,7 +20,10 @@ extension CashuWalletStore {
         quarantineOnDefinitiveRejection: Bool = false
     ) async -> Bool {
         let inputProofs = entries.map(\.proof)
-        let total = inputProofs.reduce(0) { $0 + $1.amount }
+        guard let total = Self.checkedSum(inputProofs.map(\.amount)) else {
+            lastSyncError = "Pending proof amounts exceed maximum representable balance."
+            return true
+        }
         let uniqueClaimTxIDs = Set(entries.compactMap(\.claimTransactionID))
         let singleClaimTxID = (uniqueClaimTxIDs.count == 1 && entries.allSatisfy { $0.claimTransactionID != nil })
             ? uniqueClaimTxIDs.first
@@ -34,13 +37,12 @@ extension CashuWalletStore {
                 origin: .claim,
                 claimTransactionID: singleClaimTxID
             ) { fee in
-                let netAmount = total - fee
-                guard netAmount > 0 else {
+                guard total > fee else {
                     throw CashuWalletError.mintSwapFailed(
                         "Pending proofs (\(total) \(unit)) do not cover mint fee (\(fee) \(unit))."
                     )
                 }
-                return CashuProtocol.splitAmountToDenominations(netAmount)
+                return CashuProtocol.splitAmountToDenominations(total - fee)
             }
             guard wipeGeneration == gen else { return true }
             let consumedIDs = Set(entries.map(\.id))
@@ -52,14 +54,14 @@ extension CashuWalletStore {
                     unit: unit,
                     proof: $0,
                     status: .unspent,
-                    dleqVerifiedOffline: true,
+                    dleqVerifiedOffline: $0.dleq != nil,
                     addedAt: now(),
                     sentTokenID: nil
                 )
             })
             recordSettledClaimAmounts(
                 forEntries: entries,
-                swappedAmount: swapped.reduce(0) { $0 + $1.amount }
+                swappedAmount: Self.saturatingSum(swapped.map(\.amount))
             )
             reconcileOfflineClaimTransactions(
                 forEntries: entries,
@@ -75,18 +77,33 @@ extension CashuWalletStore {
             guard wipeGeneration == gen else { return true }
             lastSyncError = error.localizedDescription
             if quarantineOnDefinitiveRejection {
-                let badIDs = Set(entries.map(\.id))
-                for i in proofs.indices where badIDs.contains(proofs[i].id) && proofs[i].status == .pendingClaim {
-                    proofs[i].status = .spent
-                }
-                reconcileOfflineClaimTransactions(
-                    forEntries: entries,
-                    mintURL: mintURL,
-                    unit: unit,
-                    succeeded: false
-                )
-                if !persistToDisk() {
-                    SecureLogger.warning("CashuWallet: failed to persist quarantined pending claim", category: .session)
+                // Only transition a `.pendingClaim` proof to `.spent` when NUT-07
+                // `/v1/checkstate` confirms it is actually `SPENT` at the mint;
+                // non-spent swap rejections (e.g. HTTP 422 short keyset IDs, fee/keyset
+                // rotation races, or `.invalidMintURL`) must keep unspent ecash claimable.
+                let spentIDs = await confirmedSpentEntryIDs(entries, mintURL: mintURL, generation: gen)
+                guard wipeGeneration == gen else { return true }
+                if !spentIDs.isEmpty {
+                    let activeLockedIDs = pendingSwapInputIDs.union(inFlightClaimProofIDs)
+                    var quarantinedEntries: [StoredCashuProof] = []
+                    for i in proofs.indices
+                        where spentIDs.contains(proofs[i].id)
+                            && proofs[i].status == .pendingClaim
+                            && !activeLockedIDs.contains(proofs[i].id) {
+                        quarantinedEntries.append(proofs[i])
+                        proofs[i].status = .spent
+                    }
+                    if !quarantinedEntries.isEmpty {
+                        reconcileOfflineClaimTransactions(
+                            forEntries: quarantinedEntries,
+                            mintURL: mintURL,
+                            unit: unit,
+                            succeeded: false
+                        )
+                        if !persistToDisk() {
+                            SecureLogger.warning("CashuWallet: failed to persist quarantined pending claim", category: .session)
+                        }
+                    }
                 }
             }
             return false
@@ -112,9 +129,14 @@ extension CashuWalletStore {
               let idx = transactions.firstIndex(where: { $0.id == txID && $0.state == .pendingOffline }) else {
             return
         }
-        transactions[idx].settledClaimAmount = (transactions[idx].settledClaimAmount ?? 0) + amount
+        transactions[idx].settledClaimAmount = Self.saturatingAdd(transactions[idx].settledClaimAmount ?? 0, amount)
     }
 
+    /// Notes how much of each claim has settled, for the case where the claim later fails
+    /// in part and the settled part gets its own history entry. A batch with one claim
+    /// records what the swap returned, net of the mint fee. A batch with several claims
+    /// records face value: the fee is one rounded-up figure for the whole batch and has
+    /// no exact share per claim.
     private func recordSettledClaimAmounts(forEntries entries: [StoredCashuProof], swappedAmount: Int) {
         let taggedEntries = entries.filter { $0.claimTransactionID != nil }
         guard !taggedEntries.isEmpty else { return }
@@ -124,7 +146,7 @@ extension CashuWalletStore {
             return
         }
         for (txID, txEntries) in groupedByTxID {
-            let entryAmount = txEntries.reduce(0) { $0 + $1.proof.amount }
+            let entryAmount = Self.saturatingSum(txEntries.map(\.proof.amount))
             addSettledClaimAmount(entryAmount, toTxID: txID)
         }
     }
@@ -281,15 +303,19 @@ extension CashuWalletStore {
         }
     }
 
-    private static func mergedValidKeys(
+    static func mergedValidKeys(
         existing: [Int: String]?,
         fetched: [Int: String]
-    ) -> [Int: String] {
+    ) -> [Int: String]? {
         var merged = existing ?? [:]
         for (amount, pubHex) in fetched {
             if let pubData = Data(hexString: pubHex),
                BitSecp256k1.isValidCompressedPublicKey(pubData) {
-                merged[amount] = pubHex.lowercased()
+                let normalized = pubHex.lowercased()
+                if let prior = merged[amount], prior != normalized {
+                    return nil
+                }
+                merged[amount] = normalized
             }
         }
         return merged
@@ -390,10 +416,12 @@ extension CashuWalletStore {
                     } else {
                         let fetched = try await mintClient.fetchKeys(mintURL: canonicalMint, keysetID: intent.keysetID)
                         guard wipeGeneration == gen else { return }
-                        let merged = Self.mergedValidKeys(
+                        guard let merged = Self.mergedValidKeys(
                             existing: cachedKeysets[canonicalMint]?[intent.keysetID],
                             fetched: fetched
-                        )
+                        ) else {
+                            throw CashuMintError.invalidResponse
+                        }
                         if !merged.isEmpty {
                             cachedKeysets[canonicalMint, default: [:]][intent.keysetID] = merged
                         }
@@ -410,37 +438,34 @@ extension CashuWalletStore {
                         restoredPairs.map { ($0.0.B_.lowercased(), $0.1) },
                         uniquingKeysWith: { first, _ in first }
                     )
-                    var recovered: [CashuProof] = []
-                    for draft in intent.drafts {
-                        guard let sig = sigByB[draft.blindedMessageB_.lowercased()],
-                              sig.amount == draft.amount,
-                              sig.id == draft.keysetID,
-                              let blindingFactor = Data(hexString: draft.blindingFactorHex),
-                              let pubHex = keys[sig.amount],
-                              let pubData = Data(hexString: pubHex),
-                              let cPrime = Data(hexString: sig.C_) else {
-                            continue
-                        }
-                        if let cPoint = try? CashuProtocol.unblindSignature(
-                            C_: cPrime,
-                            blindingFactor: blindingFactor,
-                            mintPublicKey: pubData
-                        ) {
-                            let forwardDLEQ = sig.dleq.map {
-                                CashuDLEQ(e: $0.e, s: $0.s, r: draft.blindingFactorHex)
-                            }
-                            let candidate = CashuProof(
-                                id: sig.id,
-                                amount: sig.amount,
-                                secret: draft.secret,
-                                C: cPoint.hexEncodedString(),
-                                dleq: forwardDLEQ
-                            )
-                            if forwardDLEQ != nil, !CashuProtocol.verifyDLEQ(proof: candidate, mintPublicKey: pubData) {
+                    let intentDrafts = intent.drafts
+                    let keysSnapshot = keys
+                    let recovered: [CashuProof] = await Task.detached(priority: .userInitiated) {
+                        var out: [CashuProof] = []
+                        out.reserveCapacity(intentDrafts.count)
+                        for draft in intentDrafts {
+                            guard let sig = sigByB[draft.blindedMessageB_.lowercased()],
+                                  var blindingFactor = Data(hexString: draft.blindingFactorHex) else {
                                 continue
                             }
-                            recovered.append(candidate)
+                            defer { CashuProtocol.zeroize(&blindingFactor) }
+                            guard let candidate = try? CashuWalletStore.unblindVerifiedProof(
+                                signature: sig,
+                                expectedAmount: draft.amount,
+                                expectedKeysetID: draft.keysetID,
+                                secret: draft.secret,
+                                blindingFactor: blindingFactor,
+                                keys: keysSnapshot
+                            ) else {
+                                continue
+                            }
+                            out.append(candidate)
                         }
+                        return out
+                    }.value
+                    guard wipeGeneration == gen else { return }
+                    guard !isIntentActive(intent), pendingSwaps.contains(where: { $0.id == intent.id }) else {
+                        continue
                     }
 
                     if recovered.count == intent.drafts.count {
@@ -482,7 +507,7 @@ extension CashuWalletStore {
                                     unit: intent.unit,
                                     proof: p,
                                     status: .unspent,
-                                    dleqVerifiedOffline: true,
+                                    dleqVerifiedOffline: p.dleq != nil,
                                     addedAt: now(),
                                     sentTokenID: nil
                                 ))
@@ -500,7 +525,7 @@ extension CashuWalletStore {
                             }
                         }
                         if intent.origin == .reclaim || (intent.origin == nil && !reclaimTxIDs.isEmpty && !isClaim) {
-                            let recoveredAmount = recovered.reduce(0) { $0 + $1.amount }
+                            let recoveredAmount = Self.saturatingSum(recovered.map(\.amount))
                             if recoveredAmount > 0 {
                                 recordTransaction(
                                     CashuWalletTransaction(
@@ -518,7 +543,7 @@ extension CashuWalletStore {
                                 )
                             }
                         } else if isClaim || !settledClaimTxIDs.isEmpty || hasLegacyClaimInput {
-                            let recoveredAmount = recovered.reduce(0) { $0 + $1.amount }
+                            let recoveredAmount = Self.saturatingSum(recovered.map(\.amount))
                             if let explicitClaimTxID = intent.claimTransactionID,
                                settledClaimTxIDs == [explicitClaimTxID] {
                                 addSettledClaimAmount(recoveredAmount, toTxID: explicitClaimTxID)
@@ -545,14 +570,24 @@ extension CashuWalletStore {
 
                 // 2. `/v1/restore` returned `[]` (confirmed empty) or failed (`restoreConfirmedEmpty == false`):
                 // inspect input proof states via NUT-07 `/v1/checkstate`.
-                var yBySecret: [String: String] = [:]
-                var ys: [String] = []
-                for input in intent.inputProofs {
-                    guard let yHex = try? CashuProtocol.secretPointY(for: input.secret).hexEncodedString().lowercased() else {
-                        continue
+                let inputSecrets = intent.inputProofs.map(\.secret)
+                let (yBySecret, ys): ([String: String], [String]) = await Task.detached(priority: .userInitiated) {
+                    var map: [String: String] = [:]
+                    var list: [String] = []
+                    map.reserveCapacity(inputSecrets.count)
+                    list.reserveCapacity(inputSecrets.count)
+                    for secret in inputSecrets {
+                        guard let yHex = try? CashuProtocol.secretPointY(for: secret).hexEncodedString().lowercased() else {
+                            continue
+                        }
+                        map[secret] = yHex
+                        list.append(yHex)
                     }
-                    yBySecret[input.secret] = yHex
-                    ys.append(yHex)
+                    return (map, list)
+                }.value
+                guard wipeGeneration == gen else { return }
+                guard !isIntentActive(intent), pendingSwaps.contains(where: { $0.id == intent.id }) else {
+                    continue
                 }
                 guard yBySecret.count == intent.inputProofs.count, !ys.isEmpty else {
                     if let restoreFailure {
@@ -763,7 +798,9 @@ extension CashuWalletStore {
         // so concurrent `/pay` or reclaim calls cannot double-spend them while we
         // fetch keysets/keys or wait on the mint.
         let reservedIDs = inputProofs.map { StoredCashuProof.makeID(mintURL: mintURL, keysetID: $0.id, secret: $0.secret) }
-        let inputTotal = inputProofs.reduce(0) { $0 + $1.amount }
+        guard let inputTotal = Self.checkedSum(inputProofs.map(\.amount)) else {
+            throw CashuWalletError.mintSwapFailed("Input proof amounts exceed maximum representable balance.")
+        }
         guard reservedIDs.allSatisfy({ !reservedProofIDs.contains($0) }) else {
             throw CashuWalletError.insufficientBalance(
                 available: spendableBalance(unit: unit, mintURL: mintURL),
@@ -800,7 +837,11 @@ extension CashuWalletStore {
         let outputAmounts = try outputAmountsForFee(inputFee)
         guard !outputAmounts.isEmpty,
               outputAmounts.allSatisfy({ $0 > 0 }),
-              outputAmounts.reduce(0, +) + inputFee == inputTotal else {
+              let outputTotal = Self.checkedSum(outputAmounts) else {
+            throw CashuWalletError.mintSwapFailed("Swap outputs do not match inputs minus mint fee.")
+        }
+        let (expectedInputTotal, sumOverflow) = outputTotal.addingReportingOverflow(inputFee)
+        guard !sumOverflow, expectedInputTotal == inputTotal else {
             throw CashuWalletError.mintSwapFailed("Swap outputs do not match inputs minus mint fee.")
         }
 
@@ -826,10 +867,12 @@ extension CashuWalletStore {
                 throw CashuWalletError.mintSwapFailed(error.localizedDescription)
             }
             guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
-            let merged = Self.mergedValidKeys(
+            guard let merged = Self.mergedValidKeys(
                 existing: cachedKeysets[mintURL]?[activeKeyset.id],
                 fetched: fetched
-            )
+            ) else {
+                throw CashuMintError.invalidResponse
+            }
             guard Self.hasCompleteValidKeys(merged, for: requiredDenominations) else {
                 throw CashuMintError.invalidResponse
             }
@@ -837,12 +880,21 @@ extension CashuWalletStore {
             keys = merged
         }
 
-        // Blind outputs and durably persist the swap intent BEFORE submitting to the mint
-        // so lost responses or mid-swap crashes remain recoverable via NUT-09/NUT-07.
-        var drafts: [CashuBlindedDraft] = []
-        drafts.reserveCapacity(outputAmounts.count)
-        for amount in outputAmounts {
-            drafts.append(try CashuProtocol.blindMessage(amount: amount, keysetID: activeKeyset.id))
+        // Blind outputs off-main and durably persist the swap intent BEFORE submitting
+        // to the mint so lost responses or mid-swap crashes remain recoverable via NUT-09/NUT-07.
+        let activeKeysetID = activeKeyset.id
+        var drafts: [CashuBlindedDraft] = try await Task.detached(priority: .userInitiated) {
+            var built: [CashuBlindedDraft] = []
+            built.reserveCapacity(outputAmounts.count)
+            for amount in outputAmounts {
+                built.append(try CashuProtocol.blindMessage(amount: amount, keysetID: activeKeysetID))
+            }
+            return built
+        }.value
+        defer {
+            for idx in drafts.indices {
+                CashuProtocol.zeroize(&drafts[idx].blindingFactor)
+            }
         }
 
         guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
@@ -888,6 +940,19 @@ extension CashuWalletStore {
             )
         } catch let error as CashuMintError where isDefinitiveRejection(error) {
             guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
+            if case .httpError(let code) = error, code == 400 || code == 422 {
+                // Unstructured HTTP 400/422 (no Cashu JSON `detail`) can come from a reverse
+                // proxy after the upstream mint already committed `/v1/swap`; keep the NUT-09
+                // recovery intent unless `/v1/checkstate` confirms every input is still `UNSPENT`.
+                let allUnspent = try await areAllInputsConfirmedUnspent(
+                    inputProofs,
+                    mintURL: mintURL,
+                    generation: gen
+                )
+                guard allUnspent else {
+                    throw CashuMintError.invalidResponse
+                }
+            }
             pendingSwaps.removeAll { $0.id == intentID }
             persistToDisk()
             throw error
@@ -897,40 +962,134 @@ extension CashuWalletStore {
             throw CashuMintError.invalidResponse
         }
 
-        // Unblind each signature with the mint's key for that denomination
-        var result: [CashuProof] = []
-        result.reserveCapacity(signatures.count)
-        for (draft, sig) in zip(drafts, signatures) {
-            guard sig.amount == draft.message.amount,
-                  sig.id == draft.message.id,
-                  let pubHex = keys[sig.amount],
-                  let pubData = Data(hexString: pubHex),
-                  let cPrime = Data(hexString: sig.C_) else {
-                throw CashuMintError.invalidResponse
-            }
-            let cPoint = try CashuProtocol.unblindSignature(
-                C_: cPrime,
-                blindingFactor: draft.blindingFactor,
-                mintPublicKey: pubData
-            )
-            // Attach blinding factor `r` onto DLEQ if mint supplied one so recipients can verify offline (NUT-12)!
-            let forwardDLEQ = sig.dleq.map {
-                CashuDLEQ(e: $0.e, s: $0.s, r: draft.blindingFactor.hexEncodedString())
-            }
-            let proof = CashuProof(
-                id: sig.id,
-                amount: sig.amount,
-                secret: draft.secret,
-                C: cPoint.hexEncodedString(),
-                dleq: forwardDLEQ
-            )
-            if forwardDLEQ != nil, !CashuProtocol.verifyDLEQ(proof: proof, mintPublicKey: pubData) {
-                throw CashuMintError.invalidResponse
-            }
-            result.append(proof)
-        }
+        // Unblind each signature off-main with the mint's key for that denomination
+        let result = try await Self.unblindDrafts(drafts, signatures: signatures, keys: keys)
+        guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
         pendingSwaps.removeAll { $0.id == intentID }
         return result
+    }
+
+    nonisolated private static func unblindDrafts(
+        _ drafts: [CashuBlindedDraft],
+        signatures: [CashuBlindSignature],
+        keys: [Int: String]
+    ) async throws -> [CashuProof] {
+        try await Task.detached(priority: .userInitiated) {
+            var unblinded: [CashuProof] = []
+            unblinded.reserveCapacity(signatures.count)
+            for (draft, sig) in zip(drafts, signatures) {
+                unblinded.append(try CashuWalletStore.unblindVerifiedProof(
+                    signature: sig,
+                    expectedAmount: draft.message.amount,
+                    expectedKeysetID: draft.message.id,
+                    secret: draft.secret,
+                    blindingFactor: draft.blindingFactor,
+                    keys: keys
+                ))
+            }
+            return unblinded
+        }.value
+    }
+
+    nonisolated private static func unblindVerifiedProof(
+        signature sig: CashuBlindSignature,
+        expectedAmount: Int,
+        expectedKeysetID: String,
+        secret: String,
+        blindingFactor: Data,
+        keys: [Int: String]
+    ) throws -> CashuProof {
+        guard sig.amount == expectedAmount,
+              sig.id == expectedKeysetID,
+              let pubHex = keys[sig.amount],
+              let pubData = Data(hexString: pubHex),
+              let cPrime = Data(hexString: sig.C_) else {
+            throw CashuMintError.invalidResponse
+        }
+        let cPoint = try CashuProtocol.unblindSignature(
+            C_: cPrime,
+            blindingFactor: blindingFactor,
+            mintPublicKey: pubData
+        )
+        // Attach blinding factor `r` onto DLEQ if mint supplied one so recipients can verify offline (NUT-12).
+        let forwardDLEQ = sig.dleq.map {
+            CashuDLEQ(e: $0.e, s: $0.s, r: blindingFactor.hexEncodedString())
+        }
+        let proof = CashuProof(
+            id: sig.id,
+            amount: sig.amount,
+            secret: secret,
+            C: cPoint.hexEncodedString(),
+            dleq: forwardDLEQ
+        )
+        if forwardDLEQ != nil, !CashuProtocol.verifyDLEQ(proof: proof, mintPublicKey: pubData) {
+            throw CashuMintError.invalidResponse
+        }
+        return proof
+    }
+
+    private func confirmedSpentEntryIDs(
+        _ entries: [StoredCashuProof],
+        mintURL: String,
+        generation gen: UInt64
+    ) async -> Set<String> {
+        let pairs = entries.map { (secret: $0.proof.secret, id: $0.id) }
+        let yToEntryIDs: [String: [String]] = await Task.detached(priority: .userInitiated) {
+            var map: [String: [String]] = [:]
+            map.reserveCapacity(pairs.count)
+            for pair in pairs {
+                if let y = try? CashuProtocol.secretPointY(for: pair.secret) {
+                    map[y.hexEncodedString().lowercased(), default: []].append(pair.id)
+                }
+            }
+            return map
+        }.value
+        guard wipeGeneration == gen,
+              !yToEntryIDs.isEmpty,
+              let rawStates = try? await mintClient.checkStates(mintURL: mintURL, ys: Array(yToEntryIDs.keys)),
+              wipeGeneration == gen else {
+            return []
+        }
+        let states = CashuMintClient.normalizeCheckStates(rawStates)
+        var spentIDs = Set<String>()
+        for (yHex, state) in states where state == .spent {
+            for entryID in yToEntryIDs[yHex] ?? [] {
+                spentIDs.insert(entryID)
+            }
+        }
+        return spentIDs
+    }
+
+    private func areAllInputsConfirmedUnspent(
+        _ inputs: [CashuProof],
+        mintURL: String,
+        generation gen: UInt64
+    ) async throws -> Bool {
+        guard !inputs.isEmpty else { return true }
+        let secrets = inputs.map(\.secret)
+        let ys: [String]? = await Task.detached(priority: .userInitiated) {
+            var out: [String] = []
+            out.reserveCapacity(secrets.count)
+            for secret in secrets {
+                guard let y = try? CashuProtocol.secretPointY(for: secret) else {
+                    return nil
+                }
+                out.append(y.hexEncodedString().lowercased())
+            }
+            return out
+        }.value
+        guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
+        guard let ys else { return false }
+        let rawStates: [String: CashuProofState]
+        do {
+            rawStates = try await mintClient.checkStates(mintURL: mintURL, ys: ys)
+        } catch {
+            guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
+            return false
+        }
+        guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
+        let normalized = CashuMintClient.normalizeCheckStates(rawStates)
+        return Set(ys).allSatisfy { normalized[$0] == .unspent }
     }
 
     func isDefinitiveRejection(_ error: CashuMintError) -> Bool {
@@ -962,7 +1121,7 @@ extension CashuWalletStore {
         // Otherwise prefer the largest balance that still covers the amount after its
         // cached input fees (unknown fees count as zero); ties go to the URL order.
         let candidates = grouped
-            .map { (mintURL: $0.key, entries: $0.value, total: $0.value.reduce(0) { $0 + $1.proof.amount }) }
+            .map { (mintURL: $0.key, entries: $0.value, total: Self.saturatingSum($0.value.map(\.proof.amount))) }
             .filter { $0.total >= amount }
             .sorted { $0.total != $1.total ? $0.total > $1.total : $0.mintURL < $1.mintURL }
         let feeCovered = candidates.first { candidate in
@@ -984,17 +1143,25 @@ extension CashuWalletStore {
         amounts: (Int) -> Int,
         target: Int
     ) -> [Int]? {
-        // Fast path: greedy descending (always exact for canonical power-of-2 Cashu proofs!)
+        // Fast path: greedy descending (provably exact when all proofs are powers of 2!)
         let sorted = indices.sorted { amounts($0) > amounts($1) }
         var remaining = target
         var greedyPick: [Int] = []
+        var allPowersOfTwo = true
         for idx in sorted {
             let a = amounts(idx)
+            if a <= 0 || a.nonzeroBitCount != 1 {
+                allPowersOfTwo = false
+            }
             if a <= remaining {
                 greedyPick.append(idx)
                 remaining -= a
                 if remaining == 0 { return greedyPick }
             }
+        }
+        // For canonical power-of-2 denominations, greedy failure guarantees no exact subset exists.
+        if allPowersOfTwo {
+            return nil
         }
         // Fallback bounded subset search (for non-canonical denominations)
         var dp: [Int: [Int]] = [0: []]
@@ -1003,8 +1170,8 @@ extension CashuWalletStore {
             guard a <= target else { continue }
             let snapshot = dp
             for (sum, picked) in snapshot {
-                let next = sum + a
-                if next <= target, dp[next] == nil {
+                let (next, overflow) = sum.addingReportingOverflow(a)
+                if !overflow, next <= target, dp[next] == nil {
                     dp[next] = picked + [idx]
                     if next == target { return dp[next] }
                 }
@@ -1026,6 +1193,10 @@ extension CashuWalletStore {
             if overflow { return Int.max / 1000 }
             totalPPK = sum
         }
+        return Self.feeFromTotalPPK(totalPPK)
+    }
+
+    private static func feeFromTotalPPK(_ totalPPK: Int) -> Int {
         guard totalPPK > 0 else { return 0 }
         let (adjusted, overflow) = totalPPK.addingReportingOverflow(999)
         if overflow { return (totalPPK / 1000) + 1 }
@@ -1039,33 +1210,36 @@ extension CashuWalletStore {
         feePPK: (Int) -> Int,
         target: Int
     ) -> (indices: [Int], fee: Int)? {
-        func feeFor(_ picked: [Int]) -> Int {
-            var totalPPK = 0
-            for idx in picked {
-                let ppk = max(0, feePPK(idx))
-                let (sum, overflow) = totalPPK.addingReportingOverflow(ppk)
-                if overflow { return Int.max / 1000 }
-                totalPPK = sum
-            }
-            guard totalPPK > 0 else { return 0 }
-            let (adjusted, overflow) = totalPPK.addingReportingOverflow(999)
-            if overflow { return (totalPPK / 1000) + 1 }
-            return adjusted / 1000
-        }
-
+        guard target > 0 else { return nil }
         let sortedAsc = indices.sorted { amounts($0) < amounts($1) }
         // Single proof >= target + its own input fee? Prefer the smallest one that covers it.
-        if let single = sortedAsc.first(where: { amounts($0) >= target + feeFor([$0]) }) {
-            return ([single], feeFor([single]))
+        for idx in sortedAsc {
+            let amt = amounts(idx)
+            guard amt > 0 else { continue }
+            let singleFee = feeFromTotalPPK(max(0, feePPK(idx)))
+            let (required, reqOverflow) = target.addingReportingOverflow(singleFee)
+            if !reqOverflow, amt >= required {
+                return ([idx], singleFee)
+            }
         }
-        // Otherwise accumulate largest proofs first until sum >= target + fee(picked)
+        // Otherwise accumulate largest proofs first in O(K) until sum >= target + fee(picked)
         var picked: [Int] = []
+        picked.reserveCapacity(sortedAsc.count)
         var total = 0
+        var totalPPK = 0
         for idx in sortedAsc.reversed() {
+            let amt = amounts(idx)
+            guard amt > 0 else { continue }
+            let (nextTotal, totalOverflow) = total.addingReportingOverflow(amt)
+            guard !totalOverflow else { return nil }
+            let (nextPPK, ppkOverflow) = totalPPK.addingReportingOverflow(max(0, feePPK(idx)))
+            guard !ppkOverflow else { return nil }
             picked.append(idx)
-            total += amounts(idx)
-            let fee = feeFor(picked)
-            if total >= target + fee {
+            total = nextTotal
+            totalPPK = nextPPK
+            let fee = feeFromTotalPPK(totalPPK)
+            let (required, reqOverflow) = target.addingReportingOverflow(fee)
+            if !reqOverflow, total >= required {
                 return (picked, fee)
             }
         }
@@ -1087,10 +1261,27 @@ extension CashuWalletStore {
     }
 
     func recordTransaction(_ tx: CashuWalletTransaction) {
-        transactions.insert(tx, at: 0)
-        if transactions.count > Self.maxTransactions {
-            transactions.removeLast(transactions.count - Self.maxTransactions)
+        var updated = transactions
+        updated.insert(tx, at: 0)
+        transactions = Self.trimmedHistory(updated)
+    }
+
+    /// Drops the oldest entries over `maxTransactions`, but never a send that can
+    /// still be reclaimed (its record is the only way back to those proofs) and
+    /// never one of the newest `recentHistoryCount` entries. So the history can
+    /// go over the cap while many sends are unclaimed.
+    static func trimmedHistory(_ history: [CashuWalletTransaction]) -> [CashuWalletTransaction] {
+        var excess = history.count - maxTransactions
+        guard excess > 0 else { return history }
+        var keptNewestLast: [CashuWalletTransaction] = []
+        for (index, tx) in history.enumerated().reversed() {
+            if excess > 0 && index >= recentHistoryCount && !tx.isReclaimablePendingSend {
+                excess -= 1
+                continue
+            }
+            keptNewestLast.append(tx)
         }
+        return keptNewestLast.reversed()
     }
 
     // MARK: - Encrypted Persistence
@@ -1143,7 +1334,9 @@ extension CashuWalletStore {
         var normalizedFees: [String: [String: Int]] = [:]
         for (rawMint, feeMap) in raw.cachedKeysetFees {
             let canon = CashuProtocol.canonicalMintURL(rawMint)
-            normalizedFees[canon, default: [:]].merge(feeMap) { _, new in new }
+            for (ksID, fee) in feeMap {
+                normalizedFees[canon, default: [:]][ksID] = min(CashuKeysetInfo.maxInputFeePPK, max(0, fee))
+            }
         }
 
         var seenClaimed = Set<String>()
@@ -1156,6 +1349,16 @@ extension CashuWalletStore {
             }
         }
 
+        var seenTrustedMints = Set<String>()
+        var normalizedTrustedMints: [String] = []
+        normalizedTrustedMints.reserveCapacity(raw.trustedMintURLs.count)
+        for rawMint in raw.trustedMintURLs {
+            let canon = CashuProtocol.canonicalMintURL(rawMint)
+            if !canon.isEmpty, seenTrustedMints.insert(canon).inserted {
+                normalizedTrustedMints.append(canon)
+            }
+        }
+
         return Snapshot(
             version: raw.version,
             proofs: dedupedProofs,
@@ -1163,34 +1366,33 @@ extension CashuWalletStore {
             cachedKeysetFees: normalizedFees,
             transactions: raw.transactions,
             pendingSwaps: raw.pendingSwaps,
-            claimedInputProofIDs: normalizedClaimedIDs
+            claimedInputProofIDs: normalizedClaimedIDs,
+            trustedMintURLs: normalizedTrustedMints
         )
     }
 
     func loadFromDisk() {
-        let readResult: KeychainReadResult
-        if let existingKey = encryptionKey {
-            readResult = .success(existingKey.withUnsafeBytes { Data($0) })
-        } else {
-            readResult = keychain.getIdentityKeyWithResult(forKey: Self.keyAccount)
-        }
-        switch readResult {
-        case .success(let keyData) where keyData.count == 32:
-            encryptionKey = SymmetricKey(data: keyData)
-        case .itemNotFound:
-            // Lazy key creation on first write
-            encryptionKey = nil
-            loadUnavailable = false
-            canRetryProtectedLoad = false
-            return
-        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
-            loadUnavailable = true
-            canRetryProtectedLoad = true
-            return
-        default:
-            loadUnavailable = true
-            canRetryProtectedLoad = false
-            return
+        if encryptionKey == nil {
+            let readResult = keychain.getIdentityKeyWithResult(forKey: Self.keyAccount)
+            switch readResult {
+            case .success(var keyData) where keyData.count == 32:
+                defer { CashuProtocol.zeroize(&keyData) }
+                encryptionKey = SymmetricKey(data: keyData)
+            case .itemNotFound:
+                // Lazy key creation on first write
+                encryptionKey = nil
+                loadUnavailable = false
+                canRetryProtectedLoad = false
+                return
+            case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+                loadUnavailable = true
+                canRetryProtectedLoad = true
+                return
+            default:
+                loadUnavailable = true
+                canRetryProtectedLoad = false
+                return
+            }
         }
 
         guard let key = encryptionKey,
@@ -1222,17 +1424,29 @@ extension CashuWalletStore {
         }
         do {
             let box = try ChaChaPoly.SealedBox(combined: sealedData)
-            let plaintext = try ChaChaPoly.open(box, using: key)
+            var plaintext: Data
+            do {
+                plaintext = try ChaChaPoly.open(box, using: key, authenticating: Self.walletSnapshotAAD)
+            } catch CryptoKitError.authenticationFailure {
+                // Seamless fallback for pre-AAD legacy `wallet.sealed` files sealed with empty AAD.
+                plaintext = try ChaChaPoly.open(box, using: key)
+            }
+            defer { CashuProtocol.zeroize(&plaintext) }
             let rawSnapshot = try JSONDecoder().decode(Snapshot.self, from: plaintext)
             let snapshot = Self.normalizeLoadedSnapshot(rawSnapshot)
+            let persistMetadata = shouldPersistTransactionMetadata()
             self.proofs = snapshot.proofs
             self.cachedKeysets = snapshot.cachedKeysets
             self.cachedKeysetFees = snapshot.cachedKeysetFees
-            self.transactions = snapshot.transactions
+            self.transactions = persistMetadata ? snapshot.transactions : []
             self.pendingSwaps = snapshot.pendingSwaps
             self.claimedInputProofIDs = snapshot.claimedInputProofIDs
+            self.trustedMintURLs = Set(snapshot.trustedMintURLs)
             self.loadUnavailable = false
             self.canRetryProtectedLoad = false
+            if !persistMetadata && !snapshot.transactions.isEmpty {
+                _ = persistToDisk(forceOmitTransactions: true)
+            }
         } catch {
             loadUnavailable = true
             canRetryProtectedLoad = false
@@ -1244,7 +1458,8 @@ extension CashuWalletStore {
         if let encryptionKey { return encryptionKey }
         guard !loadUnavailable else { return nil }
         let key = SymmetricKey(size: .bits256)
-        let keyData = key.withUnsafeBytes { Data($0) }
+        var keyData = key.withUnsafeBytes { Data($0) }
+        defer { CashuProtocol.zeroize(&keyData) }
         guard keychain.saveIdentityKey(keyData, forKey: Self.keyAccount) else {
             return nil
         }
@@ -1253,19 +1468,22 @@ extension CashuWalletStore {
     }
 
     @discardableResult
-    func persistToDisk() -> Bool {
+    func persistToDisk(forceOmitTransactions: Bool = false) -> Bool {
         guard !loadUnavailable, let key = ensureEncryptionKey() else { return false }
+        let persistedTransactions = (!forceOmitTransactions && shouldPersistTransactionMetadata()) ? transactions : []
         let snapshot = Snapshot(
             proofs: proofs,
             cachedKeysets: cachedKeysets,
             cachedKeysetFees: cachedKeysetFees,
-            transactions: transactions,
+            transactions: persistedTransactions,
             pendingSwaps: pendingSwaps,
-            claimedInputProofIDs: claimedInputProofIDs
+            claimedInputProofIDs: claimedInputProofIDs,
+            trustedMintURLs: trustedMintURLs.sorted()
         )
         do {
-            let plaintext = try JSONEncoder().encode(snapshot)
-            let sealed = try ChaChaPoly.seal(plaintext, using: key)
+            var plaintext = try JSONEncoder().encode(snapshot)
+            defer { CashuProtocol.zeroize(&plaintext) }
+            let sealed = try ChaChaPoly.seal(plaintext, using: key, authenticating: Self.walletSnapshotAAD)
             try fileStore.writeRaw(sealed.combined)
             return true
         } catch {
