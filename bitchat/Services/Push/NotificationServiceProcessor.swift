@@ -9,8 +9,8 @@
 // This is free and unencumbered software released into the public domain.
 //
 
+import BitNostrCore
 import BitSecp256k1
-import Compression
 import CryptoKit
 #if canImport(Darwin)
 import Darwin
@@ -318,9 +318,40 @@ enum NotificationServiceProcessor {
             .appendingPathComponent(".pushExt.lock", isDirectory: false)
     }
 
+    private static func canonicalLockPath(for url: URL) -> String {
+        let standardized = url.standardized
+        guard standardized.isFileURL else { return standardized.path }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: standardized.path) {
+            return standardized.resolvingSymlinksInPath().standardized.path
+        }
+        var current = standardized
+        var trailingComponents: [String] = []
+        while current.path != "/" {
+            let component = current.lastPathComponent
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { break }
+            trailingComponents.append(component)
+            current = parent
+            if fm.fileExists(atPath: current.path) {
+                var resolved = current.resolvingSymlinksInPath()
+                let reversed = Array(trailingComponents.reversed())
+                for (index, trailing) in reversed.enumerated() {
+                    let isLast = index == reversed.count - 1
+                    resolved.appendPathComponent(
+                        trailing,
+                        isDirectory: isLast ? standardized.hasDirectoryPath : true
+                    )
+                }
+                return resolved.standardized.path
+            }
+        }
+        return standardized.resolvingSymlinksInPath().standardized.path
+    }
+
     private static func lockKey(defaults: UserDefaults?, lockFileURL: URL?) -> String {
         if let lockFileURL {
-            return "file:\(lockFileURL.standardizedFileURL.path)"
+            return "file:\(canonicalLockPath(for: lockFileURL))"
         }
         if let defaults {
             return "defaults:\(UInt(bitPattern: ObjectIdentifier(defaults)))"
@@ -1314,20 +1345,7 @@ enum NotificationServiceProcessor {
     /// Lowercase hex without `String(format:)` per byte. Gift-wrap decrypt
     /// and event-id checks do this for every push.
     static func lowercaseHex(_ bytes: some Sequence<UInt8>) -> String {
-        let source = Array(bytes)
-        if source.isEmpty { return "" }
-        return String(unsafeUninitializedCapacity: source.count &* 2) { buffer in
-            guard let dst = buffer.baseAddress else { return 0 }
-            var out = 0
-            for byte in source {
-                let hi = byte &>> 4
-                let lo = byte & 0x0F
-                dst[out] = hi < 10 ? hi &+ 48 : hi &+ 87
-                dst[out &+ 1] = lo < 10 ? lo &+ 48 : lo &+ 87
-                out &+= 2
-            }
-            return out
-        }
+        NostrEventCrypto.lowercaseHex(bytes)
     }
 
     // MARK: - NIP-17 / NIP-44 v2 Decryption
@@ -1347,7 +1365,7 @@ enum NotificationServiceProcessor {
         let outerIsLegacy = ciphertext.hasPrefix("v2:")
 
         // Layer 1: Gift Wrap (kind 1059) -> Seal (kind 13)
-        guard let sealJSON = decryptLayer(
+        guard let sealJSON = NostrEventCrypto.decryptNIP17Layer(
             ciphertext: ciphertext,
             recipientPrivateKey: recipientPrivateKey,
             senderPubkeyData: ephemeralPubData
@@ -1365,12 +1383,12 @@ enum NotificationServiceProcessor {
               sealContent.utf8.count <= maxCiphertextBytes,
               let sealID = sealDict["id"] as? String,
               let sealSigHex = sealDict["sig"] as? String,
-              isLowercaseHex(sealID, expectedUTF8Count: 64),
-              isLowercaseHex(sealPubHex, expectedUTF8Count: 64),
-              isLowercaseHex(sealSigHex, expectedUTF8Count: 128),
+              NostrEventCrypto.isLowercaseHex(sealID, expectedUTF8Count: 64),
+              NostrEventCrypto.isLowercaseHex(sealPubHex, expectedUTF8Count: 64),
+              NostrEventCrypto.isLowercaseHex(sealSigHex, expectedUTF8Count: 128),
               let sealPubData = hexData(sealPubHex), sealPubData.count == 32,
               let sealSigData = hexData(sealSigHex), sealSigData.count == 64,
-              verifyNostrEventSignature(
+              NostrEventCrypto.verifyEventSignature(
                   idHex: sealID,
                   pubkeyHex: sealPubHex,
                   pubkeyData: sealPubData,
@@ -1385,7 +1403,7 @@ enum NotificationServiceProcessor {
         }
 
         // Layer 2: Seal (kind 13) -> Rumor (kind 14)
-        guard let rumorJSON = decryptLayer(
+        guard let rumorJSON = NostrEventCrypto.decryptNIP17Layer(
             ciphertext: sealContent,
             recipientPrivateKey: recipientPrivateKey,
             senderPubkeyData: sealPubData
@@ -1398,7 +1416,12 @@ enum NotificationServiceProcessor {
               let rumorPubHex = rumorDict["pubkey"] as? String,
               rumorPubHex == sealPubHex,
               let rumorTags = rumorDict["tags"] as? [[String]],
-              isWithinInboundTagLimits(rumorTags),
+              NostrEventCrypto.isWithinInboundTagLimits(
+                  rumorTags,
+                  maxTags: maxEventTags,
+                  maxTagValues: maxEventTagValues,
+                  maxTagValueBytes: maxEventTagValueBytes
+              ),
               let rawContent = rumorDict["content"] as? String,
               let createdAt = rumorDict["created_at"] as? Int else {
             return nil
@@ -1422,15 +1445,13 @@ enum NotificationServiceProcessor {
             return nil
         }
 
-        guard let rumorID = computeNostrEventID(
-            pubkeyHex: senderHex,
+        let rumorID = NostrEventCrypto.computeEventID(
+            pubkey: senderHex,
             createdAt: createdAt,
             kind: 14,
             tags: rumorTags,
             content: rawContent
-        )?.idHex else {
-            return nil
-        }
+        ).idHex
         if let rawID = rumorDict["id"], !(rawID is NSNull) {
             guard let claimedID = rawID as? String,
                   claimedID.isEmpty || claimedID == rumorID else {
@@ -1524,77 +1545,6 @@ enum NotificationServiceProcessor {
             previewText: preview,
             isSilentControl: false
         )
-    }
-
-    private static func computeNostrEventID(
-        pubkeyHex: String,
-        createdAt: Int,
-        kind: Int,
-        tags: [[String]],
-        content: String
-    ) -> (idHex: String, digest: Data)? {
-        let serialized: [Any] = [0, pubkeyHex, createdAt, kind, tags, content]
-        guard let jsonData = try? JSONSerialization.data(
-            withJSONObject: serialized,
-            options: [.withoutEscapingSlashes]
-        ) else {
-            return nil
-        }
-        let digest = Data(CryptoKit.SHA256.hash(data: jsonData))
-        return (Self.lowercaseHex(digest), digest)
-    }
-
-    private static func verifyNostrEventSignature(
-        idHex: String,
-        pubkeyHex: String,
-        pubkeyData: Data,
-        createdAt: Int,
-        kind: Int,
-        tags: [[String]],
-        content: String,
-        signatureData: Data
-    ) -> Bool {
-        guard isLowercaseHex(idHex, expectedUTF8Count: 64),
-              let computed = computeNostrEventID(
-            pubkeyHex: pubkeyHex,
-            createdAt: createdAt,
-            kind: kind,
-            tags: tags,
-            content: content
-        ),
-              computed.idHex == idHex else {
-            return false
-        }
-        return BitSecp256k1.verifySchnorr(
-            signature: signatureData,
-            message: [UInt8](computed.digest),
-            xonlyPublicKey: pubkeyData
-        )
-    }
-
-    @inline(__always)
-    private static func isLowercaseHex(_ value: String, expectedUTF8Count: Int) -> Bool {
-        let utf8 = value.utf8
-        guard utf8.count == expectedUTF8Count else { return false }
-        for byte in utf8 {
-            let isDigit = byte >= 0x30 && byte <= 0x39
-            let isLowerAlpha = byte >= 0x61 && byte <= 0x66
-            if !isDigit && !isLowerAlpha {
-                return false
-            }
-        }
-        return true
-    }
-
-    private static func isWithinInboundTagLimits(_ tags: [[String]]) -> Bool {
-        guard tags.count <= maxEventTags else { return false }
-        for tag in tags {
-            guard tag.count <= maxEventTagValues,
-                  tag.allSatisfy({ $0.utf8.count <= maxEventTagValueBytes }) else {
-                return false
-            }
-        }
-        return true
     }
 
     private static func validRumorTags(
@@ -1911,7 +1861,7 @@ enum NotificationServiceProcessor {
         let payload = packet[(packet.startIndex + payloadOffset)..<(packet.startIndex + payloadOffset + payloadLength)]
 
         if msgType == 0x25 {
-            if !isCompressed, isSilentGroupTelemetryEnvelope(payload) {
+            if !isCompressed, EmbeddedBitChatCodec.isSilentGroupTelemetryEnvelope(payload) {
                 return (nil, nil, nil, true, true)
             }
             return (nil, localized("push.preview.new_group_message", fallback: "New group message"), nil, true, false)
@@ -1933,7 +1883,7 @@ enum NotificationServiceProcessor {
         switch noiseType {
         case 0x01:
             let tlvBytes = Data(decodedPayload.dropFirst())
-            let decoded = decodePrivateMessage(tlvBytes)
+            let decoded = EmbeddedBitChatCodec.decodePrivateMessageTLV(tlvBytes, maxPlaintextBytes: maxPlaintextBytes)
             if let text = decoded.content {
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty
@@ -1957,192 +1907,19 @@ enum NotificationServiceProcessor {
     /// Shared with the DM receiver: a marker followed by prose is chat text,
     /// not a favorite update. Only a colon can introduce a control payload.
     static func isFavoriteControlContent(_ trimmed: String) -> Bool {
-        trimmed == "[FAVORITED]"
-            || trimmed.hasPrefix("[FAVORITED]:")
-            || trimmed == "[UNFAVORITED]"
-            || trimmed.hasPrefix("[UNFAVORITED]:")
+        EmbeddedBitChatCodec.isFavoriteControlContent(trimmed)
     }
 
     static func decompressEmbeddedPayload(_ payload: Data.SubSequence, version: UInt8) -> Data? {
-        let lengthFieldBytes: Int
-        switch version {
-        case 1: lengthFieldBytes = 2
-        case 2: lengthFieldBytes = 4
-        default: return nil
-        }
-        guard payload.count > lengthFieldBytes else { return nil }
-        let start = payload.startIndex
-        let originalSize: Int
-        if version == 2 {
-            originalSize = (Int(payload[start]) << 24)
-                | (Int(payload[payload.index(start, offsetBy: 1)]) << 16)
-                | (Int(payload[payload.index(start, offsetBy: 2)]) << 8)
-                | Int(payload[payload.index(start, offsetBy: 3)])
-        } else {
-            originalSize = (Int(payload[start]) << 8) | Int(payload[payload.index(after: start)])
-        }
-        let maxDecompressedBytes = maxPlaintextBytes + 512
-        let compressedData = Data(payload[payload.index(start, offsetBy: lengthFieldBytes)...])
-        let (maxAllowed, ratioOverflow) = compressedData.count.multipliedReportingOverflow(by: 32)
-        guard originalSize > 0,
-              originalSize <= maxDecompressedBytes,
-              !compressedData.isEmpty,
-              ratioOverflow || originalSize <= maxAllowed else {
-            return nil
-        }
-        // Allocate one extra sentinel byte so streams expanding past `originalSize`
-        // return `originalSize + 1` instead of silently truncating.
-        var output = Data(count: originalSize + 1)
-        let decodedSize = output.withUnsafeMutableBytes { dstRaw -> Int in
-            guard let dstPtr = dstRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-            return compressedData.withUnsafeBytes { srcRaw -> Int in
-                guard let srcPtr = srcRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                return compression_decode_buffer(
-                    dstPtr, originalSize + 1,
-                    srcPtr, compressedData.count,
-                    nil, COMPRESSION_ZLIB
-                )
-            }
-        }
-        guard decodedSize == originalSize else { return nil }
-        output.count = originalSize
-        return output
-    }
-
-    private static func decodePrivateMessage(_ data: Data) -> (messageID: String?, content: String?) {
-        var idx = data.startIndex
-        var messageID: String?
-        var content: String?
-        while idx < data.endIndex {
-            guard data.distance(from: idx, to: data.endIndex) >= 2 else { break }
-            let type = data[idx]
-            let len: Int
-            let valStart: Data.Index
-            switch type {
-            case 0x00, 0x01:
-                len = Int(data[data.index(after: idx)])
-                valStart = data.index(idx, offsetBy: 2)
-            case 0x02:
-                guard data.distance(from: idx, to: data.endIndex) >= 3 else { return (nil, nil) }
-                let hi = Int(data[data.index(after: idx)])
-                let lo = Int(data[data.index(idx, offsetBy: 2)])
-                len = (hi << 8) | lo
-                guard len <= maxPlaintextBytes else { return (nil, nil) }
-                valStart = data.index(idx, offsetBy: 3)
-            default:
-                return (nil, nil)
-            }
-            guard data.distance(from: valStart, to: data.endIndex) >= len else { return (nil, nil) }
-            let valEnd = data.index(valStart, offsetBy: len)
-            if type == 0x00 {
-                guard messageID == nil,
-                      let decoded = String(data: data[valStart..<valEnd], encoding: .utf8),
-                      !decoded.isEmpty else { return (nil, nil) }
-                messageID = decoded
-            } else if type == 0x01 || type == 0x02 {
-                guard content == nil,
-                      let decoded = String(data: data[valStart..<valEnd], encoding: .utf8) else { return (nil, nil) }
-                content = decoded
-            }
-            idx = valEnd
-        }
-        guard let messageID, let content else { return (nil, nil) }
-        return (messageID, content)
-    }
-
-    private static func isSilentGroupTelemetryEnvelope(_ data: Data) -> Bool {
-        var idx = data.startIndex
-        while idx < data.endIndex {
-            guard data.distance(from: idx, to: data.endIndex) >= 3 else { return false }
-            let type = data[idx]
-            let len = (Int(data[data.index(idx, offsetBy: 1)]) << 8) | Int(data[data.index(idx, offsetBy: 2)])
-            let valStart = data.index(idx, offsetBy: 3)
-            guard data.distance(from: valStart, to: data.endIndex) >= len else { return false }
-            let valEnd = data.index(valStart, offsetBy: len)
-            if type == 0x05, len == 1, data[valStart] == 0x01 {
-                return true
-            }
-            idx = valEnd
-        }
-        return false
-    }
-
-    private static func decryptLayer(
-        ciphertext: String,
-        recipientPrivateKey: Data,
-        senderPubkeyData: Data
-    ) -> String? {
-        if ciphertext.hasPrefix("v2:") {
-            return decryptBitChatLegacyV2(
-                ciphertext: ciphertext,
-                recipientPrivateKey: recipientPrivateKey,
-                senderPubkeyData: senderPubkeyData
-            )
-        }
-        guard var convKey = try? NIP44v2.conversationKey(
-            privateKey: recipientPrivateKey,
-            peerXOnlyPublicKey: senderPubkeyData
-        ) else {
-            return nil
-        }
-        defer { zeroize(&convKey) }
-        return try? NIP44v2.decrypt(payload: ciphertext, conversationKey: convKey)
-    }
-
-    private static func decryptBitChatLegacyV2(
-        ciphertext: String,
-        recipientPrivateKey: Data,
-        senderPubkeyData: Data
-    ) -> String? {
-        let encoded = String(ciphertext.dropFirst(3))
-        var b64 = encoded.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-        let rem = b64.count % 4
-        if rem != 0 { b64 += String(repeating: "=", count: 4 - rem) }
-        guard let data = Data(base64Encoded: b64), data.count > (24 + 16) else { return nil }
-
-        let nonce24 = Data(data.prefix(24))
-        let rest = data.dropFirst(24)
-        let tag = Data(rest.suffix(16))
-        let ct = Data(rest.dropLast(16))
-
-        func attempt(prefixByte: UInt8) -> Data? {
-            let compressed = Data([prefixByte]) + senderPubkeyData
-            guard var shared = try? BitSecp256k1.ecdhCompressed(
-                privateKey: recipientPrivateKey,
-                compressedPublicKey: compressed
-            ) else {
-                return nil
-            }
-            defer { zeroize(&shared) }
-            let derived = HKDF<CryptoKit.SHA256>.deriveKey(
-                inputKeyMaterial: SymmetricKey(data: shared),
-                salt: Data(),
-                info: Data("nip44-v2".utf8),
-                outputByteCount: 32
-            )
-            var keyData = derived.withUnsafeBytes { Data($0) }
-            defer { zeroize(&keyData) }
-            return try? XChaCha20Poly1305Compat.open(
-                ciphertext: ct,
-                tag: tag,
-                key: keyData,
-                nonce24: nonce24
-            )
-        }
-
-        guard let plaintext = attempt(prefixByte: 0x02) ?? attempt(prefixByte: 0x03) else {
-            return nil
-        }
-        return String(data: plaintext, encoding: .utf8)
+        EmbeddedBitChatCodec.decompressEmbeddedPayload(
+            payload,
+            version: version,
+            maxDecompressedBytes: maxPlaintextBytes + 512
+        )
     }
 
     private static func zeroize(_ data: inout Data) {
-        let count = data.count
-        guard count > 0 else { return }
-        data.withUnsafeMutableBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            _ = memset_s(base, count, 0, count)
-        }
+        NostrEventCrypto.zeroize(&data)
     }
 
     static func shortNpub(forHex hex: String) -> String {
@@ -2154,31 +1931,7 @@ enum NotificationServiceProcessor {
         return String(hex.prefix(12))
     }
 
-    /// One ASCII hex digit. `nil` for anything that is not `0-9`, `a-f`, or `A-F`.
-    static func hexNibble(_ byte: UInt8) -> UInt8? {
-        switch byte {
-        case 48...57: return byte &- 48
-        case 97...102: return byte &- 87
-        case 65...70: return byte &- 55
-        default: return nil
-        }
-    }
-
     static func hexData(_ hex: String) -> Data? {
-        let utf8 = hex.utf8
-        guard utf8.count & 1 == 0 else { return nil }
-        var out = Data()
-        out.reserveCapacity(utf8.count / 2)
-        var pending: UInt8?
-        for byte in utf8 {
-            guard let nibble = hexNibble(byte) else { return nil }
-            if let high = pending {
-                out.append(high &<< 4 | nibble)
-                pending = nil
-            } else {
-                pending = nibble
-            }
-        }
-        return out
+        NostrEventCrypto.hexData(hex)
     }
 }
