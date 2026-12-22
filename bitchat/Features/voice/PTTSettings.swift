@@ -93,11 +93,6 @@ enum PTTSettings {
         set { setLiveVoiceEnabled(newValue, in: .standard) }
     }
 
-    static var toneCuesEnabled: Bool {
-        get { toneCuesEnabled(in: .standard) }
-        set { setToneCuesEnabled(newValue, in: .standard) }
-    }
-
     /// Controls whether unprompted incoming live bursts in public Nearby (`#mesh`)
     /// auto-play aloud when Live Voice is enabled. Off by default so trusted DMs
     /// and groups can auto-play without strangers' voices playing out loud in public.
