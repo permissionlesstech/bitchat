@@ -453,7 +453,7 @@ struct PushWakeupServiceTests {
         ])
     }
 
-    @Test @MainActor func tokenUpdateDuringGatewaySwitchNeverRegistersWithTheOldGateway() async throws {
+    @Test @MainActor func tokenUpdateDuringGatewaySwitchRegistersOnceWithTheNewGateway() async throws {
         let identity = try NostrIdentity.generate()
         let suiteName = "push-switch-token-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
@@ -477,8 +477,9 @@ struct PushWakeupServiceTests {
                         await MainActor.run { box.service?.updateDeviceToken(newToken) }
                         _ = await TestHelpers.waitUntil(
                             { requestBox.all.contains { $0.url?.path == "/v1/register" && Self.token(in: $0) == newToken.hexEncodedString() } },
-                            timeout: TestConstants.settleTimeout
+                            timeout: TestConstants.negativeWaitWindow
                         )
+                        box.registeredDuringSwitch = requestBox.all.contains { Self.token(in: $0) == newToken.hexEncodedString() && $0.url?.path == "/v1/register" }
                     }
                     let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
                     return (Data(), resp)
@@ -497,8 +498,8 @@ struct PushWakeupServiceTests {
         let hosts = requestBox.all
             .filter { $0.url?.path == "/v1/register" && Self.token(in: $0) == newToken.hexEncodedString() }
             .compactMap { $0.url?.host }
-        #expect(!hosts.isEmpty)
-        #expect(Set(hosts) == ["new-gw.example.com"])
+        #expect(!box.registeredDuringSwitch)
+        #expect(hosts == ["new-gw.example.com"])
     }
 
     private nonisolated static func token(in request: URLRequest) -> String? {
@@ -2673,6 +2674,11 @@ private actor AsyncGate {
 private final class ServiceBox: @unchecked Sendable {
     private let lock = NSLock()
     private var sawUnregister = false
+    private var registered = false
+    var registeredDuringSwitch: Bool {
+        get { lock.withLock { registered } }
+        set { lock.withLock { registered = newValue } }
+    }
     @MainActor weak var service: PushWakeupService?
     func takeFirstUnregister() -> Bool {
         lock.withLock {

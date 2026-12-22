@@ -276,6 +276,7 @@ final class PushWakeupService: ObservableObject {
     private let defaults: UserDefaults
     private let dependencies: Dependencies
     private var wipeGeneration: UInt64 = 0
+    private var gatewaySwitchesInFlight = 0
     private var inFlightRegistrationGeneration: UInt64?
     nonisolated(unsafe) private var blockedUsersObserver: NSObjectProtocol?
     nonisolated(unsafe) private var mutedChatsObserver: NSObjectProtocol?
@@ -387,7 +388,7 @@ final class PushWakeupService: ObservableObject {
         let previousHex = loadStoredDeviceTokenHex()
         if keychain.saveIdentityKey(Data(hex.utf8), forKey: Self.apnsTokenKeychainAccount) {
             hasDeviceToken = true
-            if PushWakeupSettings.isEnabled(in: defaults) {
+            if PushWakeupSettings.isEnabled(in: defaults), gatewaySwitchesInFlight == 0 {
                 Task {
                     if let previousHex, previousHex.caseInsensitiveCompare(hex) != .orderedSame {
                         await unregisterFromGateway(tokenHexOverride: previousHex)
@@ -439,10 +440,12 @@ final class PushWakeupService: ObservableObject {
         if !previousRegistered.isEmpty,
            Self.normalizedGatewayURL(previousRegistered).lowercased() != normalizedNew.lowercased() {
             wipeGeneration &+= 1
-            // Store the new gateway before suspending, so a token update during
-            // the unregister call registers there and not at the old one.
-            PushWakeupSettings.setGatewayURL(resolvedURL, in: defaults)
+            // No other registration may start while this waits. It would go to
+            // the old gateway, or to one that a Stealth switch does not know to
+            // revoke. This call registers the stored token itself afterwards.
+            gatewaySwitchesInFlight += 1
             await unregisterFromGateway(gatewayURL: previousRegistered)
+            gatewaySwitchesInFlight -= 1
             PushWakeupSettings.setRegisteredGatewayURL("", in: defaults)
             PushWakeupSettings.setLastSyncedAt(nil, in: defaults)
         }
@@ -833,7 +836,7 @@ final class PushWakeupService: ObservableObject {
             return
         }
         let gen = wipeGeneration
-        if state == .registering || inFlightRegistrationGeneration == gen {
+        if state == .registering || inFlightRegistrationGeneration == gen || gatewaySwitchesInFlight > 0 {
             return
         }
         let now = dependencies.now()
