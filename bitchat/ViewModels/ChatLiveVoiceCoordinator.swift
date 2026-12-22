@@ -11,9 +11,10 @@ struct LiveVoiceTalker: Equatable {
 
 /// The narrow surface `ChatLiveVoiceCoordinator` needs from its owner.
 ///
-/// Follows the `ChatDeliveryContext` exemplar: the coordinator depends on the
-/// minimal context it actually uses instead of holding an `unowned` back-ref
-/// to the whole `ChatViewModel`, keeping it independently testable.
+/// Follows the `ChatDeliveryContext` / `ChatMediaTransferContext` exemplar:
+/// the coordinator depends on the minimal context it actually uses instead of
+/// holding an `unowned` back-ref to the whole `ChatViewModel`. Held `weak` so
+/// async live-voice tasks can never trap on owner teardown.
 @MainActor
 protocol ChatLiveVoiceContext: AnyObject {
     var nickname: String { get }
@@ -76,6 +77,8 @@ protocol ChatLiveVoiceContext: AnyObject {
     /// Resolves the current direct conversation key holding `messageID` (e.g.
     /// after a short-ID chat migrated to a 64-hex Noise key on disconnect).
     func directConversationPeerID(containingMessageID messageID: String) -> PeerID?
+    /// Current delivery status of `messageID` in the conversation store, if any.
+    func deliveryStatus(forMessageID messageID: String) -> DeliveryStatus?
     /// Whether `peerID` (DM contact or private group) is trusted for automatic
     /// encrypted remote-media upgrades without an explicit tap.
     func isTrustedRemoteMediaPeer(_ peerID: PeerID) -> Bool
@@ -92,6 +95,7 @@ extension ChatLiveVoiceContext {
     func isConversationMutedForLiveVoice(_ peerID: PeerID) -> Bool { false }
     func containsPrivateMessage(withID messageID: String, in peerID: PeerID) -> Bool { true }
     func directConversationPeerID(containingMessageID messageID: String) -> PeerID? { nil }
+    func deliveryStatus(forMessageID messageID: String) -> DeliveryStatus? { nil }
     func isTrustedRemoteMediaPeer(_ peerID: PeerID) -> Bool { false }
     func allowsEncryptedMediaDiskCache(for peerID: PeerID) -> Bool { false }
 }
@@ -416,12 +420,13 @@ final class ChatLiveVoiceCoordinator {
     private static let gapSkipSeconds: TimeInterval = 0.5
     private static let finishedBurstsCap = 32
 
-    private unowned let context: any ChatLiveVoiceContext
+    private weak var context: (any ChatLiveVoiceContext)?
     private let fileStore: BLEIncomingFileStore
     private let blossomMediaService: BlossomMediaService
     private let idleTimeoutSeconds: TimeInterval
     private let pinnedSystemPTTTargetProvider: @MainActor () -> VoiceNoteTarget?
     private let systemPTTSpeakerReporter: @MainActor (String?) -> Void
+    private let systemPTTChannelLeaver: @MainActor () -> Void
     private var systemPTTObservationCancellables: Set<AnyCancellable> = []
     private let ioQueue = DispatchQueue(label: "chat.bitchat.ptt.live-io", qos: .utility)
     private let quotaQueue = DispatchQueue(label: "chat.bitchat.ptt.quota", qos: .utility)
@@ -465,7 +470,8 @@ final class ChatLiveVoiceCoordinator {
         idleTimeoutSeconds: TimeInterval = TransportConfig.pttBurstEndTimeoutSeconds,
         pinnedSystemPTTTarget: (@MainActor () -> VoiceNoteTarget?)? = nil,
         reportSystemPTTRemoteSpeaker: (@MainActor (String?) -> Void)? = nil,
-        systemPTTTargetChanges: AnyPublisher<Void, Never>? = nil
+        systemPTTTargetChanges: AnyPublisher<Void, Never>? = nil,
+        leaveSystemPTTChannel: (@MainActor () -> Void)? = nil
     ) {
         self.context = context
         self.fileStore = fileStore
@@ -481,12 +487,15 @@ final class ChatLiveVoiceCoordinator {
         self.systemPTTSpeakerReporter = reportSystemPTTRemoteSpeaker ?? { nickname in
             SystemPTTChannelManager.shared.reportRemoteSpeaker(nickname)
         }
+        self.systemPTTChannelLeaver = leaveSystemPTTChannel ?? {
+            SystemPTTChannelManager.shared.leaveCurrentChannel(abortActiveCapture: true)
+        }
         let resolvedTargetChanges: AnyPublisher<Void, Never>?
         if let systemPTTTargetChanges {
             resolvedTargetChanges = systemPTTTargetChanges
         } else {
             #if os(iOS)
-            resolvedTargetChanges = (pinnedSystemPTTTarget == nil && reportSystemPTTRemoteSpeaker == nil)
+            resolvedTargetChanges = (pinnedSystemPTTTarget == nil && reportSystemPTTRemoteSpeaker == nil && leaveSystemPTTChannel == nil)
                 ? Self.systemPTTTargetChanges(for: .shared)
                 : nil
             #else
@@ -524,16 +533,18 @@ final class ChatLiveVoiceCoordinator {
 
     /// Inbound DM burst packet (`NoisePayloadType.voiceFrame`).
     func handleVoiceFramePayload(from peerID: PeerID, payload: Data, timestamp: Date) {
-        handle(payload, from: peerID, scope: .directMessage, nickname: context.resolveNickname(for: peerID), timestamp: timestamp)
+        guard let context else { return }
+        handle(payload, from: peerID, scope: .directMessage, resolveNickname: { context.resolveNickname(for: peerID) }, timestamp: timestamp)
     }
 
     /// Inbound public burst packet (`MessageType.voiceFrame`), already
     /// signature-verified by the transport, which resolved the nickname.
     func handlePublicVoiceFramePayload(from peerID: PeerID, nickname: String, payload: Data, timestamp: Date) {
-        handle(payload, from: peerID, scope: .publicMesh, nickname: nickname, timestamp: timestamp)
+        handle(payload, from: peerID, scope: .publicMesh, resolveNickname: { nickname }, timestamp: timestamp)
     }
 
-    private func handle(_ payload: Data, from peerID: PeerID, scope: VoiceBurstScope, nickname: String, timestamp: Date) {
+    private func handle(_ payload: Data, from peerID: PeerID, scope: VoiceBurstScope, resolveNickname: () -> String, timestamp: Date) {
+        guard let context else { return }
         // Live voice off means classic-notes-only in both directions: no live
         // bubble, no partial file, no early notification — the finalized
         // voice note still arrives through the normal pipeline.
@@ -583,6 +594,7 @@ final class ChatLiveVoiceCoordinator {
                 SecureLogger.debug("PTT: dropping burst from \(peerID.id.prefix(8))… — assembly cap reached", category: .voice)
                 return
             }
+            let nickname = resolveNickname()
             guard let assembly = makeAssembly(burstID: packet.burstID, peerID: peerID, scope: resolvedScope, nickname: nickname, timestamp: timestamp) else { return }
             assemblies[key] = assembly
             updatePublicTalkerIndicator()
@@ -611,10 +623,10 @@ final class ChatLiveVoiceCoordinator {
         drainingPlayers.removeAll(keepingCapacity: false)
     }
 
-    /// Stop every live file handle/player before the panic media directory is
-    /// removed. This prevents an in-flight assembly from continuing to write
-    /// through an unlinked file after the wipe returns.
-    func resetForPanic() {
+    /// Cancels active live-voice bursts, closes capture file handles, and
+    /// joins background file/quota queues before wiping local media directories
+    /// without leaving an active Everyday Mode system PTT channel.
+    func cancelActiveBurstsForMediaWipe() {
         panicGeneration &+= 1
         for task in pendingRemoteUpgradeTasks.values {
             task.cancel()
@@ -634,8 +646,15 @@ final class ChatLiveVoiceCoordinator {
         startupSweepTask = nil
         quotaQueue.sync {}
         ioQueue.sync {}
-        SystemPTTChannelManager.shared.leaveCurrentChannel()
         updatePublicTalkerIndicator()
+    }
+
+    /// Stop every live file handle/player before the panic media directory is
+    /// removed. This prevents an in-flight assembly from continuing to write
+    /// through an unlinked file after the wipe returns.
+    func resetForPanic() {
+        cancelActiveBurstsForMediaWipe()
+        systemPTTChannelLeaver()
     }
 
     /// Called for every inbound private or group message: when it is the
@@ -644,6 +663,7 @@ final class ChatLiveVoiceCoordinator {
     /// name), swap it into the existing live bubble and report `true` so the
     /// caller skips normal handling — no duplicate row, no second notification.
     func absorbFinalizedVoiceNote(_ message: BitchatMessage, groupPeerID: PeerID? = nil) -> Bool {
+        guard let context else { return false }
         let burstID: Data?
         let remoteDescriptor: EncryptedRemoteMediaDescriptor?
         let prefix = MimeType.Category.audio.messagePrefix
@@ -816,7 +836,8 @@ final class ChatLiveVoiceCoordinator {
 
     /// Whether the app may download this row's remote voice note without a tap.
     private func allowsAutomaticUpgrade(of message: BitchatMessage, in peerID: PeerID) -> Bool {
-        context.allowsEncryptedMediaDiskCache(for: peerID)
+        guard let context else { return false }
+        return context.allowsEncryptedMediaDiskCache(for: peerID)
             && EncryptedRemoteMedia.allowsAutomaticFetch(
                 message: message,
                 privatePeer: peerID,
@@ -849,7 +870,7 @@ final class ChatLiveVoiceCoordinator {
         let blossomMediaService = self.blossomMediaService
         let fileManager = self.fileManager
         pendingRemoteUpgradeTasks[messageID]?.cancel()
-        pendingRemoteUpgradeTasks[messageID] = Task { @MainActor [weak self, weak context = self.context] in
+        pendingRemoteUpgradeTasks[messageID] = Task { @MainActor [weak self] in
             defer { self?.pendingRemoteUpgradeTasks.removeValue(forKey: messageID) }
             do {
                 _ = try await blossomMediaService.downloadAndDecryptBlob(
@@ -857,8 +878,8 @@ final class ChatLiveVoiceCoordinator {
                     allowDiskCache: true,
                     // The chat can become RAM-only, lose trust or lose the row
                     // while this waits, so check again right before the write.
-                    mayWriteDisk: { [weak self, weak context] in
-                        guard let self, let context else { return false }
+                    mayWriteDisk: { [weak self] in
+                        guard let self, let context = self.context else { return false }
                         return self.allowsAutomaticUpgrade(of: upgradedMessage, in: targetPeerID)
                             && context.containsPrivateMessage(withID: messageID, in: targetPeerID)
                     }
@@ -872,7 +893,7 @@ final class ChatLiveVoiceCoordinator {
                 return
             }
             guard let self,
-                  let context,
+                  let context = self.context,
                   !Task.isCancelled,
                   self.panicGeneration == gen,
                   context.allowsEncryptedMediaDiskCache(for: targetPeerID),
@@ -889,6 +910,7 @@ final class ChatLiveVoiceCoordinator {
     // MARK: - Assembly lifecycle
 
     private func makeAssembly(burstID: Data, peerID: PeerID, scope: VoiceBurstScope, nickname: String, timestamp: Date) -> Assembly? {
+        guard let context else { return nil }
         guard let fileURL = makeIncomingURL(burstID: burstID, peerID: peerID, scope: scope) else {
             SecureLogger.error("PTT: cannot resolve incoming media directory for burst \(burstID.hexEncodedString())", category: .voice)
             return nil
@@ -1004,9 +1026,9 @@ final class ChatLiveVoiceCoordinator {
     /// is currently talking live in the public mesh channel, a DM, or a group.
     private func updatePublicTalkerIndicator() {
         let publicTalker = assemblies.values.first { $0.scope == .publicMesh }?.nickname
-        context.setActivePublicVoiceTalker(publicTalker)
+        context?.setActivePublicVoiceTalker(publicTalker)
 
-        let selected = context.selectedPrivateChatPeer
+        let selected = context?.selectedPrivateChatPeer
         let matchingDirect = assemblies.values.first { assembly in
             switch assembly.scope {
             case .directMessage:
@@ -1031,30 +1053,36 @@ final class ChatLiveVoiceCoordinator {
                 return LiveVoiceTalker(peerID: assembly.peerID, nickname: assembly.nickname)
             }
         }
-        context.setActiveDirectVoiceTalker(directTalker)
+        context?.setActiveDirectVoiceTalker(directTalker)
         refreshSystemPTTRemoteSpeaker()
     }
 
     #if os(iOS)
     /// Publishes whenever `manager` pins, switches, activates, or leaves its Lock-Screen PTT channel.
     static func systemPTTTargetChanges(for manager: SystemPTTChannelManager) -> AnyPublisher<Void, Never> {
-        Publishers.Merge(
-            manager.$activeChannel
-                .dropFirst()
-                .removeDuplicates()
-                .map { _ in () },
-            manager.$status
-                .dropFirst()
-                .compactMap { status -> Void? in
-                    guard case .active = status else { return nil }
-                    return ()
+        let subject = PassthroughSubject<Void, Never>()
+        // `ObservationToken` hops once onto the next main-actor turn after `didSet`
+        // so `SystemPTTChannelManager` reads the updated `activeChannel.channelUUID`.
+        let activeChannelToken = ObservationToken.observe({ [weak manager] in
+            manager?.activeChannel
+        }) { _ in
+            subject.send(())
+        }
+        let statusToken = ObservationToken.observe({ [weak manager] in
+            manager?.status
+        }) { status in
+            if case .active = status {
+                subject.send(())
+            }
+        }
+        return subject
+            .handleEvents(receiveCancel: {
+                Task { @MainActor in
+                    activeChannelToken.cancel()
+                    statusToken.cancel()
                 }
-        )
-        // `@Published` emits in `willSet` before `activeChannel` and `requestJoinChannel`
-        // finish updating on the current turn; hop once on main so `SystemPTTChannelManager`
-        // reads the new `activeChannel.channelUUID`.
-        .receive(on: DispatchQueue.main)
-        .eraseToAnyPublisher()
+            })
+            .eraseToAnyPublisher()
     }
     #endif
 
@@ -1240,6 +1268,7 @@ final class ChatLiveVoiceCoordinator {
     }
 
     private func removeBubble(of assembly: Assembly) {
+        guard let context else { return }
         switch assembly.scope {
         case .directMessage, .group:
             context.removePrivateMessage(withID: assembly.messageID)
@@ -1249,9 +1278,10 @@ final class ChatLiveVoiceCoordinator {
     }
 
     private func republishBubble(of assembly: Assembly, fileURL: URL) {
-        // Same row (same ID), content re-pointed at `fileURL`; the delivery
-        // status is carried over because the inbound pipeline may have
-        // updated it on the shared original.
+        guard let context else { return }
+        // Same row (same ID), content re-pointed at `fileURL`; read the live
+        // delivery status from the store so any receipt applied after the
+        // burst began is preserved across the upsert.
         let isPrivate: Bool = switch assembly.scope {
         case .directMessage, .group: true
         case .publicMesh: false
@@ -1259,6 +1289,7 @@ final class ChatLiveVoiceCoordinator {
         let targetPeerID: PeerID? = assembly.scope == .directMessage
             ? (context.directConversationPeerID(containingMessageID: assembly.messageID) ?? assembly.peerID)
             : nil
+        let deliveryStatus = context.deliveryStatus(forMessageID: assembly.messageID) ?? assembly.message.deliveryStatus
         let message = BitchatMessage(
             id: assembly.messageID,
             sender: assembly.nickname,
@@ -1268,7 +1299,7 @@ final class ChatLiveVoiceCoordinator {
             isPrivate: isPrivate,
             recipientNickname: isPrivate ? context.nickname : nil,
             senderPeerID: targetPeerID ?? assembly.peerID,
-            deliveryStatus: assembly.message.deliveryStatus
+            deliveryStatus: deliveryStatus
         )
         switch assembly.scope {
         case .directMessage:
@@ -1326,7 +1357,7 @@ final class ChatLiveVoiceCoordinator {
             while !Task.isCancelled {
                 // Compute the next deadline or finalize synchronously so strong
                 // references to `self` and `assembly` are never held across
-                // `Task.sleep` (which would outlive the `unowned` context).
+                // `Task.sleep`.
                 let nextDeadline: ContinuousClock.Instant? = {
                     guard let self,
                           let assembly,

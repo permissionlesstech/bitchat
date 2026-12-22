@@ -22,16 +22,36 @@ struct ChatSearchBar: View {
     let onNext: () -> Void
     let onClose: () -> Void
 
+    /// A feed filters visible posts directly. Chat match counts and jumps only
+    /// apply to the message timeline, even when both share a room header.
+    static func feedFilter(query: Binding<String>, onClose: @escaping () -> Void) -> Self {
+        Self(
+            query: query,
+            matchCount: 0,
+            activeMatchIndex: nil,
+            showNavigationControls: false,
+            onPrevious: {},
+            onNext: {},
+            onClose: onClose
+        )
+    }
+
+    static var feedSearchLabel: String {
+        String(localized: "place_feed.search", defaultValue: "Search posts", comment: "Search button and field in the Places feed")
+    }
+
     @FocusState private var isSearchFocused: Bool
 
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 13, weight: .medium))
+                .font(.bitchatSystem(size: 13, weight: .medium))
                 .foregroundColor(palette.secondary)
 
             TextField(
-                String(localized: "chat.search.placeholder", defaultValue: "Search in chat", comment: "Placeholder in the in-chat search bar"),
+                showNavigationControls
+                    ? String(localized: "chat.search.placeholder", defaultValue: "Search in chat", comment: "Placeholder in the in-chat search bar")
+                    : Self.feedSearchLabel,
                 text: $query
             )
             .textFieldStyle(.plain)
@@ -64,7 +84,7 @@ struct ChatSearchBar: View {
                 HStack(spacing: 2) {
                     Button(action: onPrevious) {
                         Image(systemName: "chevron.up")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.bitchatSystem(size: 12, weight: .semibold))
                             .foregroundColor(matchCount > 0 ? palette.primary : palette.secondary.opacity(0.4))
                             .frame(width: 28, height: 28)
                             .contentShape(Rectangle().inset(by: -8))
@@ -75,7 +95,7 @@ struct ChatSearchBar: View {
 
                     Button(action: onNext) {
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.bitchatSystem(size: 12, weight: .semibold))
                             .foregroundColor(matchCount > 0 ? palette.primary : palette.secondary.opacity(0.4))
                             .frame(width: 28, height: 28)
                             .contentShape(Rectangle().inset(by: -8))
@@ -91,7 +111,7 @@ struct ChatSearchBar: View {
                 onClose()
             }) {
                 Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 16))
+                    .font(.bitchatSystem(size: 16))
                     .foregroundColor(palette.secondary)
                     .frame(width: 28, height: 28)
                     .contentShape(Rectangle().inset(by: -8))

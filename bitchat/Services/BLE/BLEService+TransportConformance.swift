@@ -139,9 +139,7 @@ extension BLEService {
             // Restart peripheral advertising if Bluetooth is already powered on
             // (e.g. after stopServicesImmediatelyForPanic() stopped advertising
             // without tearing down the CBPeripheralManager).
-            if let pm = self.peripheralManager, pm.state == .poweredOn, !pm.isAdvertising {
-                pm.startAdvertising(BLERadioController.advertisementData())
-            }
+            self.ensurePeripheralAdvertisingIfPoweredOn()
         }
         
         // Send initial announce after services are ready
@@ -214,20 +212,101 @@ extension BLEService {
     }
 
     func shutdownRadioAndDisconnectPeripherals() {
+        backgroundWakeCoordinator.endWakeWindow()
         // Clear pending notifications, stop timers/duty-cycle, and tear down
         // CoreBluetooth radio activity on bleQueue so shutdown cannot race
         // delegate callbacks or in-flight scan-resume work.
         bleQueue.sync {
+            postSubscribeAnnouncePendingPeripherals.removeAll()
             pendingNotifications.removeAll()
             maintenanceTimer?.cancel()
             maintenanceTimer = nil
             radio.stopDutyCycle()
             radio.cancelFragmentScanPauses()
-            centralManager?.stopScan()
-            peripheralManager?.stopAdvertising()
-            for state in linkStateStore.peripheralStates {
-                centralManager?.cancelPeripheralConnection(state.peripheral)
+            if let central = centralManager, central.state == .poweredOn {
+                if central.isScanning {
+                    central.stopScan()
+                }
+                for state in linkStateStore.peripheralStates {
+                    _ = radio.cancelPeripheralConnection(state.peripheral, using: central, expected: true)
+                }
             }
+            if let peripheral = peripheralManager, peripheral.state == .poweredOn, peripheral.isAdvertising {
+                peripheral.stopAdvertising()
+            }
+        }
+    }
+
+    // MARK: - Background Lifecycle & State Restoration (MeshBackgroundLifecycleControlling)
+
+    var lastAllPeersDisconnectedAt: Date? {
+        peerRegistry.lastAllPeersDisconnectedAt
+    }
+
+    var lastCompletedEmptyInterval: MeshEmptyInterval? {
+        peerRegistry.lastCompletedEmptyInterval
+    }
+
+    #if os(iOS)
+    /// Prepares for OS background termination on iOS WITHOUT cancelling
+    /// CoreBluetooth scans, advertising, or pending connections so iOS
+    /// preserves state restoration and relaunches the app when peers appear.
+    func prepareForSystemTerminationPreservingRestoration() {
+        gossipSyncManager?.persistNow()
+        backgroundWakeCoordinator.endWakeWindow()
+        bleQueue.sync {
+            maintenanceTimer?.cancel()
+            maintenanceTimer = nil
+            radio.stopDutyCycle()
+            radio.cancelFragmentScanPauses()
+            if !isPanicSuspended {
+                radio.startScanning()
+                ensurePeripheralAdvertisingIfPoweredOn()
+            }
+        }
+    }
+
+    func noteBackgroundRestorationLaunch(
+        centralIdentifiers: [String],
+        peripheralIdentifiers: [String]
+    ) {
+        SecureLogger.info(
+            "♻️ Background launch restoration: centrals=\(centralIdentifiers) peripherals=\(peripheralIdentifiers)",
+            category: .ble
+        )
+        guard !isPanicSuspended else { return }
+        initializeBluetoothManagersIfNeeded()
+        extendBackgroundWakeIfNeeded(reason: "launch-restore")
+    }
+    #endif
+
+    func performBackgroundMeshHealthRefresh() {
+        guard !isPanicSuspended else { return }
+        initializeBluetoothManagersIfNeeded()
+        extendBackgroundWakeIfNeeded(reason: "bg-refresh")
+        bleQueue.async { [weak self] in
+            guard let self, !self.isPanicSuspended else { return }
+            self.radio.cancelFragmentScanPauses()
+            self.radio.stopDutyCycle()
+            self.radio.pruneExpiredPendingConnects()
+            if let central = self.centralManager, central.state == .poweredOn {
+                self.radio.reconcileRestoredPendingConnects()
+                self.adoptOSConnectedPeripherals(using: central)
+                // Synchronously restart scanning to clear CoreBluetooth's
+                // background duplicate-suppression filter (`AllowDuplicates: false`)
+                // so stationary nearby peers are rediscovered.
+                self.radio.restartScanning()
+                #if os(iOS)
+                if !self.isAppActive {
+                    self.radio.armPendingBackgroundConnects(runSynchronouslyIfOnQueue: true)
+                }
+                #endif
+            }
+            self.ensurePeripheralAdvertisingIfPoweredOn()
+            self.radio.tryConnectFromQueue()
+            self.checkPeerConnectivity()
+            self.drainPendingNotificationsIfPossible()
+            self.drainAllPendingWrites()
         }
     }
     
@@ -524,6 +603,7 @@ extension BLEService {
         sessionGeneration: UUID?,
         nonce: UUID
     ) {
+        let peerID = peerID.toShort()
         // If a pre-handshake proof timer fires right as the Noise handshake
         // finishes on `noiseQueue` (before `handleNoisePeerAuthenticated` has
         // reconciled the new generation), reconcile the live generation so
@@ -619,9 +699,10 @@ extension BLEService {
     }
     
     func getNoiseSessionState(for peerID: PeerID) -> LazyHandshakeState {
-        if noiseService.hasEstablishedSession(with: peerID) {
+        let normalizedPeerID = peerID.toShort()
+        if noiseService.hasEstablishedSession(with: normalizedPeerID) {
             return .established
-        } else if noiseService.hasSession(with: peerID) {
+        } else if noiseService.hasSession(with: normalizedPeerID) {
             return .handshaking
         } else {
             return .none
@@ -629,17 +710,18 @@ extension BLEService {
     }
     
     func triggerHandshake(with peerID: PeerID) {
+        let normalizedPeerID = peerID.toShort()
         // Callers are on the main actor; the handshake broadcast sync-waits
         // on bleQueue for link state, so hop off main first.
         messageQueue.async { [weak self] in
-            self?.initiateNoiseHandshake(with: peerID)
+            self?.initiateNoiseHandshake(with: normalizedPeerID)
         }
     }
     
     // MARK: Noise identity/session access (narrow Transport wrappers)
 
     func noiseSessionPublicKeyData(for peerID: PeerID) -> Data? {
-        noiseService.getPeerPublicKeyData(peerID)
+        noiseService.getPeerPublicKeyData(peerID.toShort())
     }
 
     func noiseIdentityFingerprint() -> String {
