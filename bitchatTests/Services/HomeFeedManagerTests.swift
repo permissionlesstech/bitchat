@@ -38,7 +38,6 @@ struct HomeFeedManagerTests {
                 publicIdentity: { hasIdentity ? me : nil },
                 ensureProfiles: { _ in },
                 isNetworkActivationAllowed: { networkAllowed },
-                isLocationNotesEnabled: { false },
                 now: { now }
             )
         )
@@ -107,7 +106,6 @@ struct HomeFeedManagerTests {
                 publicIdentity: { me },
                 ensureProfiles: { _ in },
                 isNetworkActivationAllowed: { true },
-                isLocationNotesEnabled: { false },
                 now: { now }
             )
         )
@@ -191,7 +189,6 @@ struct HomeFeedManagerTests {
                 publicIdentity: { nil },
                 ensureProfiles: { _ in },
                 isNetworkActivationAllowed: { true },
-                isLocationNotesEnabled: { false },
                 now: { now }
             )
         )
@@ -289,7 +286,6 @@ struct HomeFeedManagerTests {
                 publicIdentity: { nil },
                 ensureProfiles: { _ in },
                 isNetworkActivationAllowed: { true },
-                isLocationNotesEnabled: { true },
                 now: { now },
                 isPublicHandleEnabled: { false },
                 geoRelayLookup: { gh, _ in
@@ -391,7 +387,6 @@ struct HomeFeedManagerTests {
                 publicIdentity: { nil },
                 ensureProfiles: { _ in },
                 isNetworkActivationAllowed: { activationAllowed },
-                isLocationNotesEnabled: { true },
                 now: { now },
                 isPublicHandleEnabled: { false },
                 geoRelayLookup: { gh, _ in gh == "9q8yy" ? ["wss://geo.example"] : [] },
@@ -466,7 +461,6 @@ struct HomeFeedManagerTests {
                 publicIdentity: { me },
                 ensureProfiles: { _ in },
                 isNetworkActivationAllowed: { true },
-                isLocationNotesEnabled: { false },
                 now: Date.init,
                 isPublicHandleEnabled: { true }
             )
@@ -475,5 +469,68 @@ struct HomeFeedManagerTests {
         manager.activate(bookmarks: [], followedPubkeys: [])
         #expect(subscribedAuthors == [[me.publicKeyHex.lowercased()]])
         manager.deactivate()
+    }
+
+    @Test("Off-main deallocation with an active expiry prune timer invalidates safely on main thread")
+    func offMainDeallocationWithActiveExpiryTimerIsSafe() async throws {
+        final class ReleaseBox<Value>: @unchecked Sendable {
+            var value: Value?
+            init(_ value: Value) { self.value = value }
+        }
+
+        let alice = try NostrIdentity.generate()
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var followingHandler: ((NostrEvent) -> Void)?
+        var unsubscribedIDs: [String] = []
+
+        let (box, isDeallocated): (ReleaseBox<HomeFeedManager>, () -> Bool) = try {
+            let manager = HomeFeedManager(
+                dependencies: HomeFeedDependencies(
+                    acquirePlaceManager: { LocationNotesManager(geohash: $0) },
+                    releasePlaceManager: { _ in },
+                    subscribeDefaultRelays: { _, _, handler, onEOSE in
+                        followingHandler = handler
+                        onEOSE?()
+                    },
+                    unsubscribe: { unsubscribedIDs.append($0) },
+                    sendDefaultRelays: { _ in },
+                    publicIdentity: { nil },
+                    ensureProfiles: { _ in },
+                    isNetworkActivationAllowed: { true },
+                    now: { now }
+                )
+            )
+
+            manager.activate(bookmarks: [], followedPubkeys: [alice.publicKeyHex])
+            let expiringPost = try NostrProtocol.createPublicTextNote(
+                content: "expiring post",
+                senderIdentity: alice,
+                nickname: "alice",
+                expiresAt: now.addingTimeInterval(3600),
+                createdAt: now
+            )
+            followingHandler?(expiringPost)
+            #expect(manager.items.count == 1)
+
+            return (ReleaseBox(manager), { [weak manager] in manager == nil })
+        }()
+
+        let releasedOffMain = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let offMain = !Thread.isMainThread
+                box.value = nil
+                continuation.resume(returning: offMain)
+            }
+        }
+        #expect(releasedOffMain)
+        #expect(isDeallocated())
+
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                continuation.resume()
+            }
+        }
+        let unsubscribed = await TestHelpers.waitUntil { !unsubscribedIDs.isEmpty }
+        #expect(unsubscribed)
     }
 }
