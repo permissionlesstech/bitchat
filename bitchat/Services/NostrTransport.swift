@@ -120,7 +120,7 @@ final class NostrTransport: Transport, @unchecked Sendable {
                 scheduleAfter: { delay, action in
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action)
                 },
-                relayConnectivity: { NostrRelayManager.shared.$isDMRelayConnected.eraseToAnyPublisher() },
+                relayConnectivity: { ObservationToken.publisher { NostrRelayManager.shared.isDMRelayConnected } },
                 ackPacer: NostrTransport.sharedAckPacer,
                 peerInteropStore: .shared,
                 sendEventIsolated: { event, context in

@@ -86,18 +86,18 @@ struct HomeFeedDependencies {
         },
         networkBecameAvailable: {
             Publishers.Merge4(
-                NetworkActivationService.shared.$activationAllowed
+                ObservationToken.publisher { NetworkActivationService.shared.activationAllowed }
                     .removeDuplicates()
                     .filter { $0 }
                     .map { _ in () },
                 NostrRelayManager.shared.defaultRelayPolicyPublisher
                     .filter { $0 }
                     .map { _ in () },
-                NostrRelayManager.shared.$isDMRelayConnected
+                ObservationToken.publisher { NostrRelayManager.shared.isDMRelayConnected }
                     .removeDuplicates()
                     .filter { $0 }
                     .map { _ in () },
-                NostrRelayManager.shared.$isConnected
+                ObservationToken.publisher { NostrRelayManager.shared.isConnected }
                     .removeDuplicates()
                     .filter { $0 }
                     .map { _ in () }

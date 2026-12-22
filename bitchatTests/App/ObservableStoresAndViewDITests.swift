@@ -534,4 +534,34 @@ struct ObservableStoresAndViewDITests {
             #expect(match == nil, "\(relativePath) must not bind @ObservedObject singletons directly")
         }
     }
+
+    @Test("App target uses @Observable with zero ObservableObject conformances or Combine view wrappers")
+    func appTargetHasZeroObservableObjectConformancesOrLegacyViewWrappers() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // App
+            .deletingLastPathComponent() // bitchatTests
+            .deletingLastPathComponent() // repo root
+        let appRoot = repoRoot.appendingPathComponent("bitchat")
+        let viewsRoot = appRoot.appendingPathComponent("Views")
+
+        let observableObjectPattern = try NSRegularExpression(pattern: #"\bObservableObject\b"#)
+        let legacyWrapperPattern = try NSRegularExpression(pattern: #"@(?:ObservedObject|StateObject|EnvironmentObject)\b"#)
+
+        let enumerator = try #require(FileManager.default.enumerator(at: appRoot, includingPropertiesForKeys: nil))
+        for case let fileURL as URL in enumerator where fileURL.pathExtension == "swift" {
+            let source = try String(contentsOf: fileURL, encoding: .utf8)
+            let range = NSRange(source.startIndex..., in: source)
+            let relativePath = fileURL.path.replacingOccurrences(of: repoRoot.path + "/", with: "")
+            #expect(
+                observableObjectPattern.firstMatch(in: source, range: range) == nil,
+                "\(relativePath) must use @Observable instead of ObservableObject"
+            )
+            if fileURL.path.hasPrefix(viewsRoot.path + "/") {
+                #expect(
+                    legacyWrapperPattern.firstMatch(in: source, range: range) == nil,
+                    "\(relativePath) must not use @ObservedObject, @StateObject, or @EnvironmentObject"
+                )
+            }
+        }
+    }
 }

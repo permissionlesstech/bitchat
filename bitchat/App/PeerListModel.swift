@@ -401,26 +401,30 @@ final class PeerListModel {
     }
 
     private func bind() {
-        // No equality guard: `BitchatPeer.==` compares only peer IDs, so a
-        // rename or a connection, favorite or petname change looks unchanged,
-        // and blocking someone republishes identical peers. The refresh is
-        // coalesced with per-section dirty flags, and rows are compared in
+        // Track `allPeersRevision` alongside `allPeers`: `BitchatPeer.==`
+        // compares only peer IDs, so a rename or a connection, favorite or
+        // petname change looks equal under Swift 6.2 `@Observable`. The refresh
+        // is coalesced with per-section dirty flags, and rows are compared in
         // full before they're written.
-        chatViewModel.$allPeers
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] peers in
-                guard let self else { return }
-                self.allPeers = peers
-                self.setNeedsRefresh([.mesh, .recent, .inbox])
-            }
-            .store(in: &cancellables)
+        ObservationToken.observe { [weak self] in
+            guard let self else { return }
+            _ = self.chatViewModel.allPeers
+            _ = self.chatViewModel.allPeersRevision
+        } onChange: { [weak self] in
+            guard let self else { return }
+            self.allPeers = self.chatViewModel.allPeers
+            self.setNeedsRefresh([.mesh, .recent, .inbox])
+        }
+        .store(in: &observations)
 
-        chatViewModel.nicknamePublisher
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.setNeedsRefresh(.mesh)
-            }
-            .store(in: &cancellables)
+        ObservationToken.observe { [weak self] in
+            guard let self else { return }
+            _ = self.chatViewModel.nickname
+            _ = self.chatViewModel.nicknameRevision
+        } onChange: { [weak self] in
+            self?.setNeedsRefresh(.mesh)
+        }
+        .store(in: &observations)
 
         observeLocationPresenceStore()
 

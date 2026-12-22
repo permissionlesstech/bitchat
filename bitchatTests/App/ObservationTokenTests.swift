@@ -122,4 +122,30 @@ struct ObservationTokenTests {
         await TestHelpers.waitForMainQueueTurn()
         #expect(received == [0, 1, 2])
     }
+
+    @Test("emitInitial delivers initial value once, avoids duplicates on immediate mutation, and respects cancel")
+    func emitInitialDeliversOnceDeduplicatesAndRespectsCancel() async {
+        let model = SampleObservableBox()
+        var received: [String] = []
+
+        let token = ObservationToken.observe({ model.label }, emitInitial: true) { value in
+            received.append(value)
+        }
+        // Mutating synchronously before the initial async turn must deliver
+        // both values in order without duplicating the mutated value.
+        model.label = "updated"
+        #expect(await TestHelpers.waitUntil { received == ["initial", "updated"] })
+        await TestHelpers.waitForMainQueueTurn()
+        #expect(received == ["initial", "updated"])
+        token.cancel()
+
+        // Cancelling before the next main-actor turn suppresses the initial callback.
+        var cancelledValues: [String] = []
+        let cancelled = ObservationToken.observe({ model.label }, emitInitial: true) { value in
+            cancelledValues.append(value)
+        }
+        cancelled.cancel()
+        await TestHelpers.waitForMainQueueTurn()
+        #expect(cancelledValues.isEmpty)
+    }
 }

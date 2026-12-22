@@ -45,27 +45,52 @@ final class ObservationToken: Hashable {
 
     /// Observes the `@Observable` properties accessed by `track` and invokes
     /// `onChange` on the next main-actor turn whenever any tracked property changes.
+    /// When `emitInitial` is `true`, also invokes `onChange` once on the next
+    /// main-actor turn unless the token is cancelled or deallocated first.
     @discardableResult
     static func observe(
         _ track: @escaping @MainActor () -> Void,
+        emitInitial: Bool = false,
         onChange: @escaping @MainActor () -> Void
     ) -> ObservationToken {
         let token = ObservationToken()
         token.arm(track: track, onChange: onChange)
+        if emitInitial {
+            DispatchQueue.main.async { [weak token] in
+                MainActor.assumeIsolated {
+                    guard let token, !token.isCancelled else { return }
+                    onChange()
+                }
+            }
+        }
         return token
     }
 
     /// Observes the `Equatable` value produced by `read`, invoking `onChange` on
     /// subsequent main-actor turns only when the value changes from the previous
     /// observation (analogous to Combine's `.dropFirst().removeDuplicates()`).
+    /// When `emitInitial` is `true`, also delivers the initial value captured at
+    /// registration on the next main-actor turn unless the token is cancelled or
+    /// deallocated first (matching `@Published.removeDuplicates().receive(on: DispatchQueue.main)`).
     @discardableResult
     static func observe<Value: Equatable>(
         _ read: @escaping @MainActor () -> Value,
+        emitInitial: Bool = false,
         onChange: @escaping @MainActor (Value) -> Void
     ) -> ObservationToken {
         let token = ObservationToken()
         let box = ValueBox<Value>()
         token.armValue(box: box, read: read, onChange: onChange)
+        if emitInitial, let initialValue = box.value {
+            let initialBox = ValueBox<Value>()
+            initialBox.value = initialValue
+            DispatchQueue.main.async { [weak token] in
+                MainActor.assumeIsolated {
+                    guard let token, !token.isCancelled, let value = initialBox.value else { return }
+                    onChange(value)
+                }
+            }
+        }
         return token
     }
 
