@@ -66,8 +66,10 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
     @State private var activeSharePayload: ChannelSharePayload?
     @State private var internalTabMode: PlacesTabMode = .explore
     @State private var internalShowPublicProfileSheet = false
+    @Environment(\.appViewServices) private var viewServices
     @State private var holdsLiveRefresh = false
-    private let profileStore = NostrProfileStore.shared
+
+    private var profileStore: NostrProfileStore { viewServices.nostrProfileStore }
 
     private var tabMode: PlacesTabMode {
         externalTabMode?.wrappedValue ?? internalTabMode
@@ -456,7 +458,7 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                 ThemedCard {
                     HStack(spacing: 12) {
                         Text(suggestion.flag)
-                            .font(.system(size: 22))
+                            .font(.bitchatSystem(size: 22))
                             .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(suggestion.localizedName)
@@ -468,7 +470,7 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                         }
                         Spacer()
                         Image(systemName: "chevron.right")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.bitchatSystem(size: 12, weight: .semibold))
                             .flipsForRightToLeftLayoutDirection(true)
                             .foregroundColor(palette.secondary)
                     }
@@ -535,7 +537,7 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "globe.americas.fill")
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.bitchatSystem(size: 15, weight: .semibold))
                                 .foregroundColor(palette.locationAccent)
                                 .frame(width: 32, height: 32)
                                 .background(palette.locationAccent.opacity(0.14))
@@ -545,7 +547,7 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                                 .foregroundColor(palette.primary)
                             Spacer()
                             Image(systemName: "chevron.right")
-                                .font(.system(size: ChromeMetrics.rowChevronSize, weight: .semibold))
+                                .font(.bitchatSystem(size: ChromeMetrics.rowChevronSize, weight: .semibold))
                                 .flipsForRightToLeftLayoutDirection(true)
                                 .foregroundColor(palette.secondary)
                         }
@@ -678,7 +680,7 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
                 locationChannelsModel.toggleBookmark(geohash)
             } label: {
                 Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.bitchatSystem(size: 15, weight: .medium))
                     .foregroundColor(isBookmarked ? palette.locationAccent : palette.secondary)
                     .frame(width: ChromeMetrics.iconTapSize, height: ChromeMetrics.iconTapSize)
                     .contentShape(Rectangle().inset(by: -4))
@@ -719,8 +721,8 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
             return customGeohash.trimmed.lowercased()
         }()
         let beacons = GlobeActivityBeacon.buildBeacons(
-            chatCounts: GeohashChatActivityTracker.shared.activeGeohashCounts(),
-            noteCounts: LocationNotesPool.shared.activeNoteCounts(),
+            chatCounts: viewServices.geohashChatActivityTracker.activeGeohashCounts(),
+            noteCounts: viewServices.locationNotesPool.activeNoteCounts(),
             bookmarks: locationChannelsModel.bookmarks
         )
         return GeohashPickerView(
@@ -737,8 +739,8 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
 
     private var embeddedGlobePicker: some View {
         let beacons = GlobeActivityBeacon.buildBeacons(
-            chatCounts: GeohashChatActivityTracker.shared.activeGeohashCounts(),
-            noteCounts: LocationNotesPool.shared.activeNoteCounts(),
+            chatCounts: viewServices.geohashChatActivityTracker.activeGeohashCounts(),
+            noteCounts: viewServices.locationNotesPool.activeNoteCounts(),
             bookmarks: locationChannelsModel.bookmarks
         )
         return GeohashPickerView(
