@@ -414,6 +414,7 @@ final class ChatGroupCoordinator {
               keyDelivery.distributeRotation(for: rotated, key: newKey, change: .remove(member)) else {
             return .error(message: String(localized: "system.group.rotate_failed", comment: "Error when rotating the group key fails"))
         }
+        crewRadarStore.retainMembers(Set(rotated.members.map(\.fingerprint)), in: group.groupID)
         return .success(message: String(
             format: String(localized: "system.group.removed_member", comment: "System message after removing a member and rotating the key; placeholder is the nickname"),
             locale: .current,
@@ -715,6 +716,7 @@ private extension ChatGroupCoordinator {
             SecureLogger.error("Failed to store group state for \(trimmedName)", category: .session)
             return
         }
+        crewRadarStore.retainMembers(Set(sanitizedGroup.members.map(\.fingerprint)), in: state.groupID)
 
         if replacedConcurrentKey {
             messages.discardSupersededMessages(forGroupID: state.groupID)

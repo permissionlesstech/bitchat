@@ -2982,6 +2982,16 @@ struct TriBandRadioCoordinatorTests {
         uwbBackend.emitSample(for: carolShort, distance: 3.0)
         #expect(radarStore.activeUWBSample(forFingerprint: bobFP)?.distanceMeters == 1.5)
         #expect(radarStore.activeUWBSample(forFingerprint: carolFP)?.distanceMeters == 3.0)
+        for fingerprint in [bobFP, carolFP] {
+            radarStore.recordTelemetry(
+                groupID: groupID,
+                memberFingerprint: fingerprint,
+                nickname: "crew",
+                location: nil,
+                checkIn: CrewCheckInPayload(status: .sos, batteryPercent: 50),
+                timestamp: fixedNow
+            )
+        }
 
         let filePacket = BitchatFilePacket(
             fileName: "photo.jpg",

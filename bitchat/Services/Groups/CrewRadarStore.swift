@@ -178,6 +178,25 @@ final class CrewRadarStore: ObservableObject {
         }
     }
 
+    /// Drops the pins and check-ins of one member in every group.
+    func removePins(forFingerprint fingerprint: String) {
+        for (groupID, pins) in pinsByGroupID where pins[fingerprint] != nil {
+            pinsByGroupID[groupID]?.removeValue(forKey: fingerprint)
+        }
+        rescheduleExpiryTimerIfNeeded()
+    }
+
+    /// Drops the pins and radio fixes of people who left the roster of `groupID`.
+    func retainMembers(_ fingerprints: Set<String>, in groupID: Data) {
+        guard let pins = pinsByGroupID[groupID] else { return }
+        let departed = pins.keys.filter { !fingerprints.contains($0) }
+        for fingerprint in departed {
+            pinsByGroupID[groupID]?.removeValue(forKey: fingerprint)
+            removeUWBSample(forFingerprint: fingerprint)
+        }
+        if !departed.isEmpty { rescheduleExpiryTimerIfNeeded() }
+    }
+
     func recordTelemetry(
         groupID: Data,
         memberFingerprint: String,

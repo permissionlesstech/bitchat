@@ -876,6 +876,31 @@ struct ChatGroupCoordinatorContextTests {
     }
 
     @Test
+    func removingAMemberDropsTheirCrewRadarPin() throws {
+        let context = MockChatGroupContext(identity: me)
+        let group = myGroup(in: context, others: [creator, member], withNostrKey: true)
+        let radar = CrewRadarStore()
+        let coordinator = ChatGroupCoordinator(context: context, crewRadarStore: radar)
+        context.confirmedStateHandler = { _, _, _, reply in reply(true) }
+        for target in [creator, member] {
+            radar.recordTelemetry(
+                groupID: group.groupID,
+                memberFingerprint: target.fingerprint,
+                nickname: "crew",
+                location: nil,
+                checkIn: CrewCheckInPayload(status: .sos, batteryPercent: 50),
+                timestamp: Date()
+            )
+        }
+
+        guard case .success = coordinator.removeMember(fingerprint: member.fingerprint, from: group.peerID) else {
+            Issue.record("Member removal failed")
+            return
+        }
+        #expect(radar.activePins(for: group.groupID).map(\.memberFingerprint) == [creator.fingerprint])
+    }
+
+    @Test
     func keySyncFromNostrNoiseAliasRepliesViaRelayWhenMeshIsOffline() throws {
         let context = MockChatGroupContext(identity: me)
         let coordinator = ChatGroupCoordinator(context: context)

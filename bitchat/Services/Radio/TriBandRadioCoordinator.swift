@@ -247,6 +247,9 @@ final class TriBandRadioCoordinator: ObservableObject {
             ?? (shortPeer != peerID ? resolveFingerprintForPeer?(shortPeer) : nil)
             ?? peerID.noiseKey?.sha256Fingerprint()
         crewRadarStore.removeUWBSample(forFingerprint: fingerprint, peerID: shortPeer)
+        if let fingerprint {
+            crewRadarStore.removePins(forFingerprint: fingerprint)
+        }
         return cancelledWiFiTransferIDs
     }
 
