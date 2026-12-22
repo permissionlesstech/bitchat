@@ -2,7 +2,7 @@
 // main.swift
 // bitchat-push-gateway
 //
-// Entry point for the BitChat zero-knowledge APNs push gateway.
+// Entry point for the BitChat content-blind APNs push gateway.
 //
 // Usage:
 //   APNS_KEY_PATH=~/Downloads/AuthKey_XXXXXXXXXX.p8 \
@@ -250,6 +250,15 @@ let onUnregisterReplicated: (@Sendable (String, String, Date) -> Void)? = cluste
     }
 }
 
+let maxPubkeysPerSub = env["RELAY_MAX_PUBKEYS_PER_SUB"]
+    .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    .map { max(1, min(RelayWatcher.maxAdaptivePubkeysPerSubscription, $0)) }
+    ?? RelayWatcher.defaultMaxPubkeysPerSubscription
+let minRegisterPoWBits = env["REGISTER_MIN_POW_BITS"]
+    .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    .map { max(0, min(32, $0)) }
+    ?? 0
+
 let watcher = RelayWatcher(
     relayURLs: relays,
     store: store,
@@ -257,6 +266,7 @@ let watcher = RelayWatcher(
     ownedPubkeysFilter: ownedPubkeysFilter,
     topologyGenerationProvider: topologyGenerationProvider,
     onTokenInvalidated: onTokenInvalidated,
+    maxPubkeysPerSubscription: maxPubkeysPerSub,
     incrementalChunkRefresh: true,
     subscriptionRefreshDebounceSeconds: 0.5
 )
@@ -277,12 +287,13 @@ let publicRouter = PushGatewayRouter(
     region: region,
     routeScope: internalPort == nil ? .all : .publicOnly,
     trustFlyClientIP: trustFlyClientIP,
+    minRegisterPoWBits: minRegisterPoWBits,
     onRegisterReplicated: onRegisterReplicated,
     onUnregisterReplicated: onUnregisterReplicated
 )
 
-let internalServer: POSIXHTTPServer? = internalPort.map { iPort in
-    let internalRouter = PushGatewayRouter(
+let internalRouter: PushGatewayRouter? = internalPort.map { _ in
+    PushGatewayRouter(
         store: store,
         apns: apns,
         allowedOrigins: configuredOrigins,
@@ -298,21 +309,45 @@ let internalServer: POSIXHTTPServer? = internalPort.map { iPort in
         onRegisterReplicated: onRegisterReplicated,
         onUnregisterReplicated: onUnregisterReplicated
     )
-    return POSIXHTTPServer(
-        port: iPort,
-        router: internalRouter,
-        bindHost: internalBindHost,
-        maxConcurrentReads: 8,
-        maxConcurrentWrites: 4
-    )
+}
+
+#if os(Linux)
+let internalServer: NIOHTTPServer? = internalPort.flatMap { iPort in
+    internalRouter.map { iRouter in
+        NIOHTTPServer(
+            port: iPort,
+            router: iRouter,
+            bindHost: internalBindHost
+        )
+    }
+}
+
+let server = NIOHTTPServer(
+    port: port,
+    router: publicRouter
+)
+#else
+let internalServer: POSIXHTTPServer? = internalPort.flatMap { iPort in
+    internalRouter.map { iRouter in
+        POSIXHTTPServer(
+            port: iPort,
+            router: iRouter,
+            bindHost: internalBindHost,
+            maxConnectionsPerIP: 2,
+            maxConcurrentReads: 8,
+            maxConcurrentWrites: 4
+        )
+    }
 }
 
 let server = POSIXHTTPServer(
     port: port,
     router: publicRouter,
+    maxConnectionsPerIP: 4,
     maxConcurrentReads: 16,
     maxConcurrentWrites: 8
 )
+#endif
 
 // Synchronize SIGINT/SIGTERM and normal return paths so `store.flush()` ALWAYS completes
 // before the process exits (preventing `server.stop()` from unblocking `startBlocking()`
