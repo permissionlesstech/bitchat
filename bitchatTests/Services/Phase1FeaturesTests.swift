@@ -1278,26 +1278,36 @@ final class FriendInviteTests: XCTestCase {
     func test_universalAndDeepLinkRoundTrip() throws {
         let (invite, _) = try sampleInvite(nickname: "alice & bob #1 = best")
         let universal = try XCTUnwrap(invite.universalURL)
-        let fragmentUniversal = try XCTUnwrap(invite.universalURL(useFragment: true))
+        let legacyQueryUniversal = try XCTUnwrap(invite.universalURL(useFragment: false))
         let deep = try XCTUnwrap(invite.deepLinkURL)
         let qr = try XCTUnwrap(invite.qrCodeURL)
 
-        // Phase 1 emits `?` for compatibility with released v2.1.x query-only clients.
+        // Default Universal Link places all parameters strictly in the client-only `#` fragment and round-trips.
+        let universalComponents = try XCTUnwrap(URLComponents(url: universal, resolvingAgainstBaseURL: false))
+        let encodedFragment = try XCTUnwrap(universalComponents.percentEncodedFragment)
         XCTAssertEqual(universal.scheme, "https")
         XCTAssertEqual(universal.host, "bitchat.free")
         XCTAssertEqual(universal.path, "/invite")
-        XCTAssertTrue(universal.absoluteString.hasPrefix("https://bitchat.free/invite?"))
+        XCTAssertNil(universal.query)
+        XCTAssertNil(universalComponents.percentEncodedQuery)
+        XCTAssertNotNil(universal.fragment)
+        XCTAssertTrue(universal.absoluteString.hasPrefix("https://bitchat.free/invite#"))
+        XCTAssertFalse(universal.absoluteString.contains("?"))
+        XCTAssertTrue(encodedFragment.contains("k=\(Base64URLCoding.encode(invite.noisePublicKey))"))
+        XCTAssertTrue(encodedFragment.contains("s=\(Base64URLCoding.encode(invite.signingPublicKey))"))
+        XCTAssertTrue(encodedFragment.contains("p=\(invite.nostrNpub)"))
+        XCTAssertTrue(encodedFragment.contains("b=\(Base64URLCoding.encode(invite.bindingSignature))"))
         XCTAssertEqual(FriendInvite.parse(url: universal), invite)
+        XCTAssertEqual(FriendInvite.parse(from: "Add me: \(universal.absoluteString)"), invite)
 
-        // Fragment helper places parameters strictly in the client-only `#` fragment and round-trips.
-        XCTAssertEqual(fragmentUniversal.scheme, "https")
-        XCTAssertEqual(fragmentUniversal.host, "bitchat.free")
-        XCTAssertEqual(fragmentUniversal.path, "/invite")
-        XCTAssertNil(fragmentUniversal.query)
-        XCTAssertNotNil(fragmentUniversal.fragment)
-        XCTAssertTrue(fragmentUniversal.absoluteString.hasPrefix("https://bitchat.free/invite#"))
-        XCTAssertEqual(FriendInvite.parse(url: fragmentUniversal), invite)
-        XCTAssertEqual(FriendInvite.parse(from: "Add me: \(fragmentUniversal.absoluteString)"), invite)
+        // Legacy `?` query helper still parses for backward compatibility with older clients.
+        XCTAssertEqual(legacyQueryUniversal.scheme, "https")
+        XCTAssertEqual(legacyQueryUniversal.host, "bitchat.free")
+        XCTAssertEqual(legacyQueryUniversal.path, "/invite")
+        XCTAssertNotNil(legacyQueryUniversal.query)
+        XCTAssertNil(legacyQueryUniversal.fragment)
+        XCTAssertTrue(legacyQueryUniversal.absoluteString.hasPrefix("https://bitchat.free/invite?"))
+        XCTAssertEqual(FriendInvite.parse(url: legacyQueryUniversal), invite)
 
         XCTAssertEqual(deep.scheme, "bitchat")
         XCTAssertEqual(qr, deep, "In-person QR payload should prefer offline bitchat:// deep link")
@@ -1306,24 +1316,29 @@ final class FriendInviteTests: XCTestCase {
 
     func test_parseExtractsInviteFromFullShareMessageUsingDirectDeepLink() throws {
         let (invite, _) = try sampleInvite(nickname: "bob")
-        XCTAssertTrue(invite.sharePayloadText.contains("https://bitchat.free/invite?"))
+        XCTAssertTrue(invite.sharePayloadText.contains("https://bitchat.free/invite#"))
+        XCTAssertFalse(invite.sharePayloadText.contains("https://bitchat.free/invite?"))
         let parsed = FriendInvite.parse(from: invite.sharePayloadText)
         XCTAssertEqual(parsed, invite)
     }
 
     func test_parseAcceptsFragmentAndQueryUniversalLinksAndRejectsCleartextHTTP() throws {
         let (invite, _) = try sampleInvite(nickname: "carol")
-        let fragmentUniversal = try XCTUnwrap(invite.universalURL(useFragment: true))
+        let fragmentUniversal = try XCTUnwrap(invite.universalURL)
+        XCTAssertNil(fragmentUniversal.query)
+        XCTAssertNotNil(fragmentUniversal.fragment)
         let fragmentPayload = try XCTUnwrap(
             URLComponents(url: fragmentUniversal, resolvingAgainstBaseURL: false)?.percentEncodedFragment
         )
 
-        // Both fragment (`#`) and query (`?`) formats parse across apex and www hosts.
+        // Both fragment (`#`) and legacy query (`?`) formats parse across apex and www hosts.
+        let legacyQueryUniversal = try XCTUnwrap(invite.universalURL(useFragment: false))
         let fragmentWWWURL = try XCTUnwrap(URL(string: "https://www.bitchat.free/invite#\(fragmentPayload)"))
         let queryURL = try XCTUnwrap(URL(string: "https://bitchat.free/invite?\(fragmentPayload)"))
         let queryWWWURL = try XCTUnwrap(URL(string: "https://www.bitchat.free/invite?\(fragmentPayload)"))
         let queryWithSectionAnchor = try XCTUnwrap(URL(string: "https://bitchat.free/invite?\(fragmentPayload)#top"))
         XCTAssertEqual(FriendInvite.parse(url: fragmentUniversal), invite)
+        XCTAssertEqual(FriendInvite.parse(url: legacyQueryUniversal), invite)
         XCTAssertEqual(FriendInvite.parse(url: fragmentWWWURL), invite)
         XCTAssertEqual(FriendInvite.parse(url: queryURL), invite)
         XCTAssertEqual(FriendInvite.parse(url: queryWWWURL), invite)
