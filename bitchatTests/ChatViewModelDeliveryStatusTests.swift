@@ -5,6 +5,7 @@
 // Tests for ChatViewModel delivery status state machine.
 //
 
+import Combine
 import Testing
 import Foundation
 import BitFoundation
@@ -736,6 +737,544 @@ struct ChatViewModelDeliveryStatusTests {
             case .read: #expect(index == 7)
             }
         }
+    }
+
+    @Test("Unconfirmed Nostr READ receipt is excluded from persistence until NIP-01 OK and unmarks on failure without touching withheld reads")
+    @MainActor
+    func unconfirmedNostrReadReceiptUnmarksOnFailureAndExcludesPersistenceUntilOK() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let sender = try NostrIdentity.generate()
+        let peer = try NostrIdentity.generate()
+        _ = try idBridge.importNostrIdentity(sender)
+
+        let peerKey = Data(repeating: 0x6B, count: 32)
+        let peerID = PeerID(hexData: peerKey)
+        var pendingConfirmations: [@MainActor (Bool) -> Void] = []
+
+        let nostr = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { _, completion in
+                    pendingConfirmations.append(completion)
+                },
+                scheduleAfter: { _, action in action() },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() }
+            )
+        )
+        let vm = ChatViewModel(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: MockIdentityManager(keychain),
+            transport: MockTransport(),
+            nostrTransport: nostr
+        )
+        _ = vm.nostrPeerRouteStore.upsert(
+            noisePublicKey: peerKey,
+            nostrPubkey: peer.npub,
+            nickname: "lulu",
+            authenticatedOverNoise: true
+        )
+        vm.syncDirectNostrRoutes()
+        #expect(await TestHelpers.waitUntil({ nostr.hasConnectedDMRelay }, timeout: TestConstants.settleTimeout))
+        vm.setAppActive(true)
+        vm.markReadReceiptWithheld("withheld-msg", in: peerID)
+        vm.seedPrivateChat([
+            BitchatMessage(
+                id: "incoming-read-1",
+                sender: "lulu",
+                content: "Hey",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: vm.nickname,
+                senderPeerID: peerID
+            )
+        ], for: peerID)
+
+        // 1. Opening/reading sends READ via Nostr; in-RAM handled is true, but disk persistence excludes it until OK.
+        vm.markPrivateMessagesAsRead(from: peerID)
+        #expect(vm.hasHandledRead("incoming-read-1", in: peerID))
+        #expect(!vm.persistedSentReadReceipts.contains("incoming-read-1"))
+        #expect(vm.persistedSentReadReceipts.contains("withheld-msg"))
+        try #require(await TestHelpers.waitUntil({ pendingConfirmations.count == 1 }, timeout: TestConstants.settleTimeout))
+
+        // 2. Relay disconnects / rejects -> READ unmarks for retry, withheld read stays untouched.
+        pendingConfirmations.removeFirst()(false)
+        #expect(!vm.hasHandledRead("incoming-read-1", in: peerID))
+        #expect(vm.hasHandledRead("withheld-msg", in: peerID))
+
+        // 3. Re-scan retries READ; relay OK commits it into persistedSentReadReceipts.
+        vm.markPrivateMessagesAsRead(from: peerID)
+        try #require(await TestHelpers.waitUntil({ pendingConfirmations.count == 1 }, timeout: TestConstants.settleTimeout))
+        pendingConfirmations.removeFirst()(true)
+        #expect(vm.hasHandledRead("incoming-read-1", in: peerID))
+        #expect(vm.persistedSentReadReceipts.contains("incoming-read-1"))
+    }
+
+    @Test("Purging queued READ receipts in AckPacer settles pending confirmation as withheld so re-enabling receipts never replays them")
+    @MainActor
+    func purgedQueuedReadReceiptsSettlePendingTrackingAndStayPersistedAfterReenable() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let sender = try NostrIdentity.generate()
+        let peer = try NostrIdentity.generate()
+        _ = try idBridge.importNostrIdentity(sender)
+
+        let peerKey = Data(repeating: 0x6E, count: 32)
+        let peerID = PeerID(hexData: peerKey)
+        let suiteName = "ChatViewModelDeliveryStatusTests.purge.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        PrivacyModeSettings.setSendReadReceipts(true, in: defaults)
+
+        // Do not run pacing callbacks so message #2 stays queued inside AckPacer when purged.
+        let pacer = NostrTransport.AckPacer(scheduleAfter: { _, _ in })
+        var pendingConfirmations: [@MainActor (Bool) -> Void] = []
+        var readReceiptsAllowed = true
+
+        let nostr = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { _, completion in
+                    pendingConfirmations.append(completion)
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                ackPacer: pacer,
+                readReceiptsAllowed: { readReceiptsAllowed }
+            )
+        )
+
+        let vm = ChatViewModel(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: MockIdentityManager(keychain),
+            transport: MockTransport(),
+            userDefaults: defaults,
+            readReceiptsDefaults: defaults,
+            nostrTransport: nostr
+        )
+        _ = vm.nostrPeerRouteStore.upsert(
+            noisePublicKey: peerKey,
+            nostrPubkey: peer.npub,
+            nickname: "lulu",
+            authenticatedOverNoise: true
+        )
+        vm.syncDirectNostrRoutes()
+        #expect(await TestHelpers.waitUntil({ nostr.hasConnectedDMRelay }, timeout: TestConstants.settleTimeout))
+
+        vm.setAppActive(true)
+        vm.seedPrivateChat([
+            BitchatMessage(
+                id: "purge-msg-1",
+                sender: "lulu",
+                content: "First",
+                timestamp: Date(timeIntervalSince1970: 100),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: vm.nickname,
+                senderPeerID: peerID
+            ),
+            BitchatMessage(
+                id: "purge-msg-2",
+                sender: "lulu",
+                content: "Second",
+                timestamp: Date(timeIntervalSince1970: 101),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: vm.nickname,
+                senderPeerID: peerID
+            )
+        ], for: peerID)
+
+        // Open chat: msg-1 starts wrapping/sending, msg-2 stays queued in AckPacer.
+        vm.markPrivateMessagesAsRead(from: peerID)
+        try #require(await TestHelpers.waitUntil({ pendingConfirmations.count == 1 }, timeout: TestConstants.settleTimeout))
+        #expect(vm.pendingConfirmedPlainReadReceipts.contains("purge-msg-2"))
+
+        // User disables read receipts while msg-2 is still waiting in AckPacer:
+        // purgeReadReceipts() must synchronously settle msg-2 as suppressed/withheld.
+        readReceiptsAllowed = false
+        PrivacyModeSettings.setSendReadReceipts(false, in: defaults)
+        pacer.purgeReadReceipts()
+        pendingConfirmations.removeFirst()(false)
+
+        #expect(!vm.pendingConfirmedPlainReadReceipts.contains("purge-msg-1"))
+        #expect(!vm.pendingConfirmedPlainReadReceipts.contains("purge-msg-2"))
+        #expect(vm.hasWithheldReadReceipt("purge-msg-1"))
+        #expect(vm.hasWithheldReadReceipt("purge-msg-2"))
+
+        // Re-enabling read receipts must still persist both handled markers so a
+        // subsequent restart/reopen never replays the cancelled READ receipts.
+        readReceiptsAllowed = true
+        PrivacyModeSettings.setSendReadReceipts(true, in: defaults)
+        #expect(vm.persistedSentReadReceipts.contains("purge-msg-1"))
+        #expect(vm.persistedSentReadReceipts.contains("purge-msg-2"))
+
+        // Even a subsequent BLE disconnect unmark cannot clear withheld markers.
+        vm.unmarkReadReceiptsSent(["purge-msg-1", "purge-msg-2"])
+        #expect(vm.hasHandledRead("purge-msg-1", in: peerID))
+        #expect(vm.hasHandledRead("purge-msg-2", in: peerID))
+    }
+
+    @Test("Early Nostr READ receipt arriving before encrypted history restore completes upgrades the restored message")
+    @MainActor
+    func earlyNostrReceiptDuringPendingHistoryRestoreReplaysOnRestore() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let peerIdentity = try NostrIdentity.generate()
+        let peerKey = Data(repeating: 0x6C, count: 32)
+        let stablePeerID = PeerID(hexData: peerKey)
+        let vm = ChatViewModel(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: MockIdentityManager(keychain),
+            transport: MockTransport()
+        )
+        let messageID = "early-receipt-msg-1"
+
+        // Simulate cold launch while async encrypted history load is still in flight.
+        vm.isInitialPrivateHistoryRestorePending = true
+        let readPayload = NoisePayload(type: .readReceipt, data: Data(messageID.utf8))
+        vm.handleReadReceipt(readPayload, senderPubkey: peerIdentity.publicKeyHex, convKey: stablePeerID)
+        #expect(vm.pendingDeliveryReceipts.count == 1)
+
+        // History restore finishes loading the outgoing message at `.sent`, then replays buffered receipts.
+        vm.isInitialPrivateHistoryRestorePending = false
+        vm.seedPrivateChat([
+            BitchatMessage(
+                id: messageID,
+                sender: vm.nickname,
+                content: "Like bad man",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "lulu",
+                senderPeerID: vm.myPeerID,
+                deliveryStatus: .sent
+            )
+        ], for: stablePeerID)
+
+        let applied = vm.replayPendingDeliveryReceiptsAfterHistoryRestore()
+        #expect(applied)
+        #expect(vm.pendingDeliveryReceipts.isEmpty)
+        #expect(isRead(vm.conversations.deliveryStatus(forMessageID: messageID)))
+    }
+
+    @Test("Buffered early receipts with colliding message IDs stay isolated per authenticated peer")
+    @MainActor
+    func bufferedEarlyReceiptsWithCollidingMessageIDsStayIsolatedPerPeer() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let peerAIdentity = try NostrIdentity.generate()
+        let peerBIdentity = try NostrIdentity.generate()
+        let peerA = PeerID(hexData: Data(repeating: 0xA1, count: 32))
+        let peerB = PeerID(hexData: Data(repeating: 0xB2, count: 32))
+        let vm = ChatViewModel(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: MockIdentityManager(keychain),
+            transport: MockTransport()
+        )
+        let collidingID = "colliding-early-receipt-id"
+
+        // Peer A sends READ, Peer B sends DELIVERED for the same message ID while history is restoring.
+        vm.isInitialPrivateHistoryRestorePending = true
+        vm.handleReadReceipt(
+            NoisePayload(type: .readReceipt, data: Data(collidingID.utf8)),
+            senderPubkey: peerAIdentity.publicKeyHex,
+            convKey: peerA
+        )
+        vm.handleDelivered(
+            NoisePayload(type: .delivered, data: Data(collidingID.utf8)),
+            senderPubkey: peerBIdentity.publicKeyHex,
+            convKey: peerB
+        )
+        #expect(vm.pendingDeliveryReceipts.count == 2)
+
+        vm.isInitialPrivateHistoryRestorePending = false
+        vm.seedPrivateChat([
+            BitchatMessage(
+                id: collidingID,
+                sender: vm.nickname,
+                content: "To A",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "PeerA",
+                senderPeerID: vm.myPeerID,
+                deliveryStatus: .sent
+            )
+        ], for: peerA)
+        vm.seedPrivateChat([
+            BitchatMessage(
+                id: collidingID,
+                sender: vm.nickname,
+                content: "To B",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "PeerB",
+                senderPeerID: vm.myPeerID,
+                deliveryStatus: .sent
+            )
+        ], for: peerB)
+
+        _ = vm.replayPendingDeliveryReceiptsAfterHistoryRestore()
+        #expect(isRead(vm.conversations.conversation(for: .directPeer(peerA)).message(withID: collidingID)?.deliveryStatus))
+        #expect(isDelivered(vm.conversations.conversation(for: .directPeer(peerB)).message(withID: collidingID)?.deliveryStatus))
+    }
+
+    @Test("Buffered location GeoDM receipt preserves location scope and does not bleed into account DM or clear account outbox")
+    @MainActor
+    func bufferedLocationGeoDMReceiptPreservesLocationScope() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let peerIdentity = try NostrIdentity.generate()
+        let peerNoiseKey = Data(repeating: 0xC4, count: 32)
+        let accountPeerID = PeerID(hexData: peerNoiseKey)
+        let locationPeerID = PeerID(nostr_: peerIdentity.publicKeyHex, geohash: "u4pru")
+        let transport = MockTransport()
+        let vm = ChatViewModel(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: MockIdentityManager(keychain),
+            transport: transport
+        )
+        _ = vm.nostrPeerRouteStore.upsert(
+            noisePublicKey: peerNoiseKey,
+            nostrPubkey: peerIdentity.npub,
+            nickname: "lulu",
+            authenticatedOverNoise: true
+        )
+        vm.syncDirectNostrRoutes()
+        vm.registerGeoDMGeohash("u4pru", for: locationPeerID)
+        vm.registerNostrKeyMapping(peerIdentity.publicKeyHex, for: locationPeerID)
+
+        let sharedMessageID = "location-vs-account-shared-id"
+        // Queue an outgoing account DM in the router outbox under the same message ID.
+        vm.messageRouter.sendPrivate("account body", to: accountPeerID, recipientNickname: "lulu", messageID: sharedMessageID)
+
+        // Location-DM READ arrives before history finishes restoring.
+        vm.isInitialPrivateHistoryRestorePending = true
+        vm.handleReadReceipt(
+            NoisePayload(type: .readReceipt, data: Data(sharedMessageID.utf8)),
+            senderPubkey: peerIdentity.publicKeyHex,
+            convKey: locationPeerID
+        )
+        #expect(vm.pendingDeliveryReceipts.count == 1)
+
+        // History finishes restoring both the location GeoDM and the account DM at `.sent`.
+        vm.isInitialPrivateHistoryRestorePending = false
+        vm.seedPrivateChat([
+            BitchatMessage(
+                id: sharedMessageID,
+                sender: vm.nickname,
+                content: "location body",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "lulu",
+                senderPeerID: vm.myPeerID,
+                deliveryStatus: .sent
+            )
+        ], for: locationPeerID)
+        vm.seedPrivateChat([
+            BitchatMessage(
+                id: sharedMessageID,
+                sender: vm.nickname,
+                content: "account body",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: "lulu",
+                senderPeerID: vm.myPeerID,
+                deliveryStatus: .sent
+            )
+        ], for: accountPeerID)
+
+        _ = vm.replayPendingDeliveryReceiptsAfterHistoryRestore()
+
+        // Location thread upgrades to `.read`; account thread stays `.sent`.
+        #expect(isRead(vm.conversations.conversation(for: .directPeer(locationPeerID)).message(withID: sharedMessageID)?.deliveryStatus))
+        #expect(isSent(vm.conversations.conversation(for: .directPeer(accountPeerID)).message(withID: sharedMessageID)?.deliveryStatus))
+
+        // Account router outbox entry must NOT have been cleared by the location receipt.
+        transport.connectedPeers = [accountPeerID]
+        transport.securePeers = [accountPeerID]
+        vm.messageRouter.flushOutbox(for: accountPeerID)
+        #expect(transport.sentPrivateMessages.contains { $0.messageID == sharedMessageID && $0.peerID == accountPeerID })
+    }
+
+    @Test("Migrating a nostr_ account alias while a READ awaits confirmation carries pending state and unmarks both scopes on failure")
+    @MainActor
+    func migratingAccountNostrAliasDuringPendingReadReconcilesPendingPersistenceAndFailure() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let myIdentity = try NostrIdentity.generate()
+        let peerIdentity = try NostrIdentity.generate()
+        _ = try idBridge.importNostrIdentity(myIdentity)
+
+        let peerKey = Data(repeating: 0x7E, count: 32)
+        let stablePeerID = PeerID(hexData: peerKey)
+        let nostrAlias = PeerID(nostr_: peerIdentity.publicKeyHex)
+        var pendingConfirmations: [@MainActor (Bool) -> Void] = []
+
+        let geoTransport = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { myIdentity },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { _, completion in
+                    pendingConfirmations.append(completion)
+                },
+                scheduleAfter: { _, action in action() },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() }
+            )
+        )
+
+        let vm = ChatViewModel(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: MockIdentityManager(keychain),
+            transport: MockTransport()
+        )
+        vm.configureNostrAckCallbacks(on: geoTransport)
+        vm.geohashNostrTransportStorage = geoTransport
+        #expect(await TestHelpers.waitUntil({ geoTransport.hasConnectedDMRelay }, timeout: TestConstants.settleTimeout))
+
+        let messageID = "migrate-pending-read-1"
+        vm.seedPrivateChat([
+            BitchatMessage(
+                id: messageID,
+                sender: "lulu",
+                content: "Hey",
+                timestamp: Date(),
+                isRelay: false,
+                isPrivate: true,
+                recipientNickname: vm.nickname,
+                senderPeerID: nostrAlias
+            )
+        ], for: nostrAlias)
+
+        // 1. Send confirmed READ on the `nostr_` account alias thread (awaiting NIP-01 OK).
+        vm.privateConversationCoordinator.sendReadReceiptIfNeeded(
+            to: messageID,
+            senderPubKey: peerIdentity.publicKeyHex,
+            from: myIdentity,
+            in: nostrAlias
+        )
+        try #require(await TestHelpers.waitUntil({ pendingConfirmations.count == 1 }, timeout: TestConstants.settleTimeout))
+        #expect(vm.hasHandledRead(messageID, in: nostrAlias))
+
+        // 2. While in-flight, alias consolidates into the Noise-key thread via `carryReadRecords`.
+        //    The migrated plain marker must stay excluded from persistence while still awaiting OK.
+        vm.carryReadRecords(from: nostrAlias, to: stablePeerID)
+        #expect(vm.hasHandledRead(messageID, in: stablePeerID))
+        #expect(!vm.persistedSentReadReceipts.contains(messageID))
+
+        // 3. Relay rejects -> BOTH the original scoped alias AND the migrated plain scope unmark cleanly.
+        pendingConfirmations.removeFirst()(false)
+        #expect(!vm.hasHandledRead(messageID, in: nostrAlias))
+        #expect(!vm.hasHandledRead(messageID, in: stablePeerID))
+        #expect(!vm.pendingConfirmedPlainReadReceipts.contains(messageID))
+    }
+
+    @Test("Courier private message routes DELIVERED ACK via live Nostr when off-mesh and records pending ACK when offline")
+    @MainActor
+    func courierPrivateMessageRoutesDeliveredAckViaNostrOrTracksPendingAck() async throws {
+        let keychain = MockKeychain()
+        let idBridge = NostrIdentityBridge(keychain: keychain)
+        let myIdentity = try NostrIdentity.generate()
+        let peerIdentity = try NostrIdentity.generate()
+        _ = try idBridge.importNostrIdentity(myIdentity)
+
+        let peerKey = Data(repeating: 0x6D, count: 32)
+        let stablePeerID = PeerID(hexData: peerKey)
+        let relaySubject = CurrentValueSubject<Bool, Never>(true)
+        var nostrAckCount = 0
+
+        let nostr = NostrTransport(
+            keychain: keychain,
+            idBridge: idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { myIdentity },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { _, completion in
+                    nostrAckCount += 1
+                    completion(true)
+                },
+                scheduleAfter: { _, action in action() },
+                relayConnectivity: { relaySubject.eraseToAnyPublisher() }
+            )
+        )
+        let vm = ChatViewModel(
+            keychain: keychain,
+            idBridge: idBridge,
+            identityManager: MockIdentityManager(keychain),
+            transport: MockTransport(),
+            nostrTransport: nostr
+        )
+        _ = vm.nostrPeerRouteStore.upsert(
+            noisePublicKey: peerKey,
+            nostrPubkey: peerIdentity.npub,
+            nickname: "lulu",
+            authenticatedOverNoise: true
+        )
+        vm.syncDirectNostrRoutes()
+        #expect(await TestHelpers.waitUntil({ nostr.hasConnectedDMRelay }, timeout: TestConstants.settleTimeout))
+
+        // 1. Courier envelope opens while off-mesh with Nostr live -> DELIVERED ACK goes over Nostr.
+        let payload1 = try #require(PrivateMessagePacket(messageID: "courier-online-1", content: "hi via courier").encode())
+        vm.didReceiveTransportEvent(.noisePayloadReceived(
+            peerID: stablePeerID,
+            type: .privateMessage,
+            payload: payload1,
+            timestamp: Date()
+        ))
+        #expect(await TestHelpers.waitUntil({ nostrAckCount == 1 }, timeout: TestConstants.settleTimeout))
+        #expect(!vm.hasPendingPushHandoffAck("courier-online-1"))
+
+        // 2. Courier envelope opens while completely offline -> records pending ACK for later NIP-17 replay.
+        relaySubject.send(false)
+        #expect(await TestHelpers.waitUntil({ !nostr.hasConnectedDMRelay }, timeout: TestConstants.settleTimeout))
+        let payload2 = try #require(PrivateMessagePacket(messageID: "courier-offline-2", content: "hi offline").encode())
+        vm.didReceiveTransportEvent(.noisePayloadReceived(
+            peerID: stablePeerID,
+            type: .privateMessage,
+            payload: payload2,
+            timestamp: Date()
+        ))
+        #expect(vm.hasPendingPushHandoffAck("courier-offline-2"))
     }
 }
 
