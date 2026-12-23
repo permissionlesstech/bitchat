@@ -367,7 +367,12 @@ public final class RegistrationStore: @unchecked Sendable {
             guard existed || devicesByPubkey.count < maxPubkeys else {
                 return .capacityReached
             }
-            if !existed {
+            // The limit counts every pubkey that takes the token, also a pubkey that is
+            // already registered and adds it as a further device.
+            let holdsToken = devicesByPubkey[key]?.contains(where: {
+                $0.token.caseInsensitiveCompare(device.token) == .orderedSame
+            }) ?? false
+            if !holdsToken {
                 let normalizedToken = device.token.lowercased()
                 var distinctPubkeysForToken = 0
                 for (existingPubkey, existingDevices) in devicesByPubkey where existingPubkey != key {

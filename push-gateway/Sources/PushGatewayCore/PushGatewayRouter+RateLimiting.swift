@@ -128,6 +128,17 @@ extension PushGatewayRouter {
         }
     }
 
+    /// Gives back the global token of a new pubkey that was not stored because APNs
+    /// rejected its device token. The client's own hourly bucket stays charged, so
+    /// made-up tokens use up the sender's sign-ups and nobody else's.
+    internal func refundNewPubkeyGlobalToken() {
+        guardLock.withLock {
+            guard var bucket = newPubkeyGlobalBucket else { return }
+            bucket.tokens = min(newPubkeyGlobalPerHourCapacity, bucket.tokens + 1.0)
+            newPubkeyGlobalBucket = bucket
+        }
+    }
+
     /// Counts leading zero bits in a lowercase 64-hex NIP-01 event ID (NIP-13 PoW).
     public static func leadingZeroBits(hex: String) -> Int {
         var bits = 0
