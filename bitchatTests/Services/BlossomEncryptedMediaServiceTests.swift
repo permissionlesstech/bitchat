@@ -1085,6 +1085,52 @@ struct BlossomEncryptedMediaServiceTests {
         }
     }
 
+    @Test("A download still returns the media when it cannot be written to the cache")
+    func downloadReturnsMediaWhenTheCacheWriteFails() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let parent = FileManager.default.temporaryDirectory
+                .appendingPathComponent("blossom-unwritable-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: parent) }
+            // A file where the cache folder should be makes every write fail.
+            let blockedCache = parent.appendingPathComponent("cache")
+            try Data().write(to: blockedCache)
+
+            try await BlossomMediaCacheTestScope.$directoryOverride.withValue(blockedCache) {
+                let (defaults, suiteName) = try makeIsolatedDefaults()
+                defer { defaults.removePersistentDomain(forName: suiteName) }
+                let image = makeMinimalValidPNG()
+                let sealed = try EncryptedRemoteMedia.seal(plaintext: image)
+                let descriptor = EncryptedRemoteMediaDescriptor(
+                    v: 1,
+                    u: "https://nostr.download/\(sealed.cipherSha256Hex).bin",
+                    k: Base64URLCoding.encode(sealed.keyData),
+                    h: sealed.cipherSha256Hex,
+                    p: sealed.plainSha256Hex,
+                    m: "image/png",
+                    n: "photo.png",
+                    s: image.count
+                )
+                defer { BlossomMediaService.clearEphemeralPlaintext(for: descriptor) }
+                let service = BlossomMediaService(
+                    defaults: defaults,
+                    dependencies: BlossomMediaDependencies(
+                        awaitTorReady: { true },
+                        isNetworkActivationAllowed: { true },
+                        performRequest: { _, _ in (sealed.ciphertext, 200) },
+                        now: { Date() }
+                    )
+                )
+
+                let result = try await service.downloadAndDecryptData(descriptor)
+                #expect(result.plaintext == image)
+                #expect(result.cachedFileURL == nil)
+                // Kept in RAM, so showing it again needs no new download.
+                #expect(BlossomMediaService.cachedEphemeralPlaintext(for: descriptor) == image)
+            }
+        }
+    }
+
     @Test("BlossomMediaService assigns distinct TorURLSession isolation contexts across public and encrypted DM uploads and downloads")
     func blossomTrafficRoutesThroughDistinctIsolationContexts() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
