@@ -116,9 +116,9 @@ extension BLEMeshEngine {
             trackPacketSeen: { [weak self] packet in
                 self?.gossipSyncManager?.onPublicPacketSeen(packet)
             },
-            takeSelfBroadcastMessageID: { [weak self] packet in
+            selfBroadcastMessageID: { [weak self] packet in
                 // Caller is on messageQueue, where the tracker is owned.
-                self?.selfBroadcastTracker.takeMessageID(for: packet)
+                self?.selfBroadcastTracker.messageID(for: packet)
             },
             deliverPublicMessage: { [weak self] peerID, nickname, content, timestamp, messageID in
                 // Single main-actor hop delivering `.publicMessageReceived`.
