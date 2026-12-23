@@ -168,7 +168,7 @@ final class BLEService: NSObject, @unchecked Sendable {
     var _test_beforeHandshakeRecoveryEnqueued: ((PeerID) -> Void)?
     /// Simulates connected peripheral metadata (`isWritable`, `lastConnectedAt`)
     /// for engine binding and link-auth tests that run without `CBPeripheral`.
-    var _test_connectedPeripheralSnapshot: ((String) -> (isWritable: Bool, lastConnectedAt: Date?)?)?
+    var _test_connectedPeripheralSnapshot: (@Sendable (String) -> (isWritable: Bool, lastConnectedAt: Date?)?)?
     #endif
     var selfBroadcastTracker = BLESelfBroadcastTracker()
     let meshTopology = MeshTopologyTracker()
@@ -369,6 +369,14 @@ final class BLEService: NSObject, @unchecked Sendable {
     var pendingDirectedRelays = BLEDirectedRelaySpool()
     // Debounce for 'reconnected' logs
     var reconnectLogDebouncer = BLEPeerEventDebouncer()
+    // Duplicate peripheral UUIDs retired for a peer within the redundant-link
+    // cooldown window so their suppression lifts immediately if the peer's
+    // last live peripheral link later drops (e.g. supervision timeout).
+    // Engine-confined.
+    var retiredDuplicatePeripheralsByPeer = BoundedCache<PeerID, Set<String>>(
+        capacity: 64,
+        ttl: TransportConfig.bleRedundantLinkCooldownSeconds
+    )
     // Announce-packet orchestration (queue hops stay in the environment closures)
     lazy var announceHandler = BLEAnnounceHandler(environment: makeAnnounceHandlerEnvironment())
     // Public-message orchestration (queue hops stay in the environment closures)
@@ -819,6 +827,7 @@ final class BLEService: NSObject, @unchecked Sendable {
             ingressLinks.removeAll()
             verifiedDirectAnnounceOwners.removeAll()
             authenticatedHandshakePacketOwners.removeAll()
+            retiredDuplicatePeripheralsByPeer.removeAll()
             linkAuth.removeAll()
             privateMediaSessions.panicReset()
             lastPrekeyBundleSentAt = nil
@@ -876,6 +885,7 @@ final class BLEService: NSObject, @unchecked Sendable {
             ingressLinks.removeAll()
             verifiedDirectAnnounceOwners.removeAll()
             authenticatedHandshakePacketOwners.removeAll()
+            retiredDuplicatePeripheralsByPeer.removeAll()
             // Bundles deferred before the wipe name pre-panic peers. A later
             // Noise authentication must not ingest them into the fresh store.
             pendingPrekeyBundles.removeAll()

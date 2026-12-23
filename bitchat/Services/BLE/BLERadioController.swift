@@ -646,6 +646,15 @@ final class BLERadioController: @unchecked Sendable {
         scheduler.isInRedundantLinkCooldown(peripheralID: peripheralID, now: date)
     }
 
+    func clearRedundantLinkCooldowns(for peripheralIDs: Set<String>) {
+        guard !peripheralIDs.isEmpty else { return }
+        scheduler.clearRedundantLinkCooldowns(for: peripheralIDs)
+        if central?.state == .poweredOn {
+            restartScanning()
+        }
+        tryConnectFromQueue()
+    }
+
     func recordRecentPeripheral(_ peripheral: CBPeripheral, peripheralID: String, at date: Date) {
         recentPeripheralCache.record(peripheral, peripheralID: peripheralID, at: date)
     }

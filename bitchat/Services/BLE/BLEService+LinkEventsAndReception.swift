@@ -758,6 +758,9 @@ extension BLEService {
 
         case let .peripheralLinkEnded(peripheralID, runPeerBookkeeping):
             let peerID = retirePeripheralLinkIdentity(peripheralID)
+            if let peerID {
+                clearRetiredDuplicatePeripheralCooldownsIfNoPeripheralRemains(for: peerID)
+            }
             guard runPeerBookkeeping else { return }
             // Peer-disconnect bookkeeping only runs once the peer's last live
             // link is gone; retirement above already repaired the reverse map.
@@ -790,6 +793,7 @@ extension BLEService {
             publishPeerDisconnectToUI(peerID)
 
         case let .allPeripheralLinksEnded(peripheralIDs, retireProofsAndNotify):
+            retiredDuplicatePeripheralsByPeer.removeAll()
             handleAllLinksEnded(
                 retireProofsAndNotify: retireProofsAndNotify,
                 retireLinks: { peripheralIDs.forEach { linkAuth.retireLink(.peripheral($0)) } },

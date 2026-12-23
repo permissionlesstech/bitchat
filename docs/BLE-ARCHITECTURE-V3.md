@@ -91,14 +91,17 @@ unsigned so relays can decrement it). Only a Noise `XX` handshake completed on a
 specific `BLEIngressLinkID` (`BLELinkAuthState`) proves physical link ownership:
 
 - **Unbound peripheral binds and rotated BLE addresses.** Once `peerID` holds a
-  Noise-authenticated peripheral link, `bindUnboundLinkAfterVerifiedDirectAnnounce`
-  refuses to bind another unbound peripheral link to `peerID` and cancels that
-  connection on `bleQueue` with the redundant-link discovery cooldown
+  physically connected Noise-authenticated peripheral link,
+  `bindUnboundLinkAfterVerifiedDirectAnnounce` refuses to bind another unbound
+  peripheral link to `peerID` and cancels that connection on `bleQueue` (after
+  re-verifying a live survivor) with the redundant-link discovery cooldown
   (`recordRedundantLinkRetirement`). Disconnecting the rejected duplicate frees
   the central slot and prevents `BLEFanoutSelector` from spraying uncollapsed
   broadcasts over a second connection after BLE privacy-address rotation or an
-  announce replay. Unbound central subscriptions still bind so broadcast fanout
-  collapses and gossip `RSR` attributes neighbor responses.
+  announce replay, while `clearRetiredDuplicatePeripheralCooldownsIfNoPeripheralRemains`
+  lifts that per-peer cooldown early if the kept peripheral later drops.
+  Unbound central subscriptions still bind so broadcast fanout collapses and
+  gossip `RSR` attributes neighbor responses.
 - **Preferred outbound peripheral.** Recording a link proof
   (`markNoiseAuthenticatedIngressLink`, `markLinkNoiseAuthenticated`) or
   retiring a peripheral binding (`retirePeripheralLinkIdentity`) repairs
