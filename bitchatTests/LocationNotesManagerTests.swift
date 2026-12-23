@@ -844,10 +844,15 @@ struct LocationNotesManagerTests {
         pool.retractEvent(id: deleted.id, geohash: "u4pruydq")
         // Relays send stored posts newest first, and more of them than are kept.
         _ = try receive("before")
-        for hour in 1...40 {
-            _ = try receive("history \(hour)", secondsAgo: TimeInterval(hour) * 3_600)
+        for index in 1...40 {
+            _ = try receive("history \(index)", secondsAgo: TimeInterval(index) * 20)
         }
-        #expect(homeFeed.notes.count == 41)
+        // The gateway does not pass these on, so they must not push out the others.
+        for index in 1...33 {
+            _ = try receive("future \(index)", secondsAgo: -3_600)
+            _ = try receive("old \(index)", secondsAgo: 3_600)
+        }
+        #expect(homeFeed.notes.count == 107)
         #expect(passedToMesh.isEmpty)
 
         // Opening the place passes on the newest of what arrived before, once:

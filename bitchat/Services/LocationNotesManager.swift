@@ -449,9 +449,13 @@ final class LocationNotesManager {
             dependencies.rebroadcastToMesh(event, geohash)
             return
         }
+        // The gateway passes on only posts dated close to now. The author picks the
+        // date, so one far in the past or future must not take a place here.
+        let age = dependencies.now().timeIntervalSince1970 - TimeInterval(event.created_at)
+        guard abs(age) <= GatewayService.Limits.maxEventAgeSeconds else { return }
         deferredRelayEvents.append((event, geohash))
         // Drop the oldest post, not the first to arrive: relays send stored posts
-        // newest first, and the gateway passes on only recent ones.
+        // newest first.
         if deferredRelayEvents.count > Self.maxDeferredRelayEvents,
            let oldest = deferredRelayEvents.indices.min(by: {
                deferredRelayEvents[$0].event.created_at < deferredRelayEvents[$1].event.created_at
