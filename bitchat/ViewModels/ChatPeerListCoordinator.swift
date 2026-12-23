@@ -151,7 +151,8 @@ private extension ChatPeerListCoordinator {
                 && !context.isNearbyAlertSuppressed(for: peerID)
         }
 
-        handleNetworkAvailability(meshPeers)
+        // A suppressed neighbor still carries the mesh, so it counts as a connection.
+        handleNetworkAvailability(meshPeers, hasConnectedPeer: peers.contains { context.isPeerConnected($0) })
 
         context.updateEncryptionStatusForPeers()
 
@@ -161,7 +162,7 @@ private extension ChatPeerListCoordinator {
     }
 
     @MainActor
-    func handleNetworkAvailability(_ meshPeers: [PeerID]) {
+    func handleNetworkAvailability(_ meshPeers: [PeerID], hasConnectedPeer: Bool) {
         guard let context else { return }
         let currentTime = now()
         let meshPeerSet = Set(meshPeers)
@@ -188,7 +189,6 @@ private extension ChatPeerListCoordinator {
         meshEmptySince = nil
         invalidateNetworkEmptyTimer()
 
-        let hasConnectedPeer = meshPeers.contains { context.isPeerConnected($0) }
         if hasConnectedPeer {
             noConnectedPeersSince = nil
         } else {

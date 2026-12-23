@@ -318,6 +318,33 @@ struct ChatPeerListCoordinatorContextTests {
         #expect(context.networkAvailableNotifications == [1, 1])
     }
 
+    /// A stranger who stays behind a muted neighbor never left the mesh. The
+    /// neighbor counts as a connection, so the stranger must not notify again.
+    @Test(arguments: [(true, [1]), (false, [1, 1])]) @MainActor
+    func didUpdatePeerList_suppressedNeighborKeepsMeshConnected(
+        isNeighborConnected: Bool,
+        expectedNotifications: [Int]
+    ) {
+        let context = MockChatPeerListContext()
+        var currentDate = Date(timeIntervalSince1970: 8_000)
+        let coordinator = ChatPeerListCoordinator(
+            context: context,
+            now: { currentDate }
+        )
+        let neighbor = PeerID(str: "0011223344556677")
+        let stranger = PeerID(str: "8899aabbccddeeff")
+        context.suppressedPeers = [neighbor]
+        context.connectedMeshPeers = isNeighborConnected ? [neighbor] : []
+        context.reachableMeshPeers = [neighbor, stranger]
+
+        coordinator.didUpdatePeerListSynchronously([neighbor, stranger])
+        #expect(context.networkAvailableNotifications == [1])
+
+        currentDate = currentDate.addingTimeInterval(TransportConfig.networkNotificationCooldownSeconds)
+        coordinator.didUpdatePeerListSynchronously([neighbor, stranger])
+        #expect(context.networkAvailableNotifications == expectedNotifications)
+    }
+
     @Test @MainActor
     func didUpdatePeerList_suspendedAfterEmptyMeshResetsByWallClockAndRenotifies() {
         let context = MockChatPeerListContext()
