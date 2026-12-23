@@ -23,13 +23,18 @@ final class QuotedReplyVerifier {
     /// What a quote shows of a message, without the `#abcd` suffix of the name.
     private struct Source: Hashable {
         let name: String
+        // periphery:ignore - read only via the synthesized Hashable
         let snippet: String
     }
 
     private struct TimelineMark: Equatable {
+        // periphery:ignore - read only via the synthesized Equatable
         let revision: UInt64
+        // periphery:ignore - see `revision`.
         let count: Int
+        // periphery:ignore - see `revision`.
         let firstID: String?
+        // periphery:ignore - see `revision`.
         let lastID: String?
     }
 
@@ -96,18 +101,20 @@ final class QuotedReplyVerifier {
     private func repliesWithSource(_ quotes: [String: Quote], in messages: [BitchatMessage]) -> [String: String] {
         // Snippets are built only for people whom someone quoted.
         let quotedNames = Set(quotes.values.map(\.source.name))
-        var authors: [String: (name: String, suffix: String)] = [:]
+        var authors: [String: (name: String, suffix: String)?] = [:]
         var suffixes: [Source: Set<String>] = [:]
         var usedSnippets: [String: (content: String, snippet: String)] = [:]
         for message in messages where message.sender != "system" {
-            let author: (name: String, suffix: String)
+            let author: (name: String, suffix: String)?
             if let known = authors[message.sender] {
                 author = known
             } else {
-                author = MessageInteractionCodec.splitQuotedName(MessageInteractionCodec.quotedName(for: message.sender))
-                authors[message.sender] = author
+                author = MessageInteractionCodec.isUnchangedInQuote(message.sender)
+                    ? MessageInteractionCodec.splitQuotedName(message.sender)
+                    : nil
+                authors[message.sender] = .some(author)
             }
-            guard quotedNames.contains(author.name),
+            guard let author, quotedNames.contains(author.name),
                   MessageInteractionCodec.parseReaction(from: message.content) == nil else { continue }
             let entry: (content: String, snippet: String)
             if let last = snippets[message.id], last.content == message.content {

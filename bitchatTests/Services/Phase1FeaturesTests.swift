@@ -2083,7 +2083,7 @@ final class InboxPinnedChatsTests: XCTestCase {
             "[file] itinerary.pdf",
             "> @bob: earlier\nSee you at noon"
         ] {
-            for sender in ["alice", "al: ice", "> alice", "alice#12ab"] {
+            for sender in ["alice", "al ice", "al@ice", "alice#12ab"] {
                 let target = MessageReplyTarget(messageID: "m", sender: sender, content: content)
                 let reply = try XCTUnwrap(MessageInteractionCodec.parseReply(
                     from: MessageInteractionCodec.encodeReply(to: target, body: "ok")
@@ -2098,6 +2098,10 @@ final class InboxPinnedChatsTests: XCTestCase {
         XCTAssertFalse(isSource(message("I agree"), "bob", "I agree"))
         XCTAssertFalse(isSource(message("I agree", from: "al@ice"), "alice", "I agree"))
         XCTAssertFalse(isSource(message("I agree", from: "system"), "system", "I agree"))
+
+        // A quote shows these names as "alice" and "al ice", so it proves nothing.
+        XCTAssertFalse(isSource(message("I agree", from: "> alice"), "alice", "I agree"))
+        XCTAssertFalse(isSource(message("I agree", from: "al: ice"), "al ice", "I agree"))
 
         // A phone adds the suffix only while it sees two people with one name.
         XCTAssertTrue(isSource(message("I agree", from: "alice#12ab"), "alice", "I agree"))

@@ -213,7 +213,8 @@ enum MessageInteractionCodec {
     /// who uses the app in another language does not match.
     static func isQuoteSource(_ message: BitchatMessage, sender: String, snippet: String) -> Bool {
         message.sender != "system"
-            && isSameName(quotedName(for: message.sender), sender)
+            && isUnchangedInQuote(message.sender)
+            && isSameName(message.sender, sender)
             && parseReaction(from: message.content) == nil
             && makeSnippet(from: message.content) == snippet
     }
@@ -231,6 +232,12 @@ enum MessageInteractionCodec {
         let suffix = name.splitSuffix().1
         guard !suffix.isEmpty, name.hasSuffix(suffix) else { return (name, "") }
         return (String(name.dropLast(suffix.count)), suffix.lowercased())
+    }
+
+    /// Whether a quote shows `sender` as it is. `> alice` is shown as `alice`, so a
+    /// quote of that person cannot be told from a quote of the real alice.
+    static func isUnchangedInQuote(_ sender: String) -> Bool {
+        quotedName(for: sender) == sender
     }
 
     /// `sender` as a quoted reply header shows it: on one line, without the
