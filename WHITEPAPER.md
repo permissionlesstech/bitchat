@@ -46,6 +46,8 @@ A compact binary header (version, type, TTL, timestamp, flags) is followed by an
 
 Only `noiseEncrypted` and `noiseHandshake` packets are padded, toward a 256-byte stride of buckets `[256, 512, 768, 1024, 1280, 1536, 1792, 2048]` (`MessagePadding`); every other type — public messages, announcements, board posts, group messages, fragments, files, and voice frames — goes out at its natural length. Padding is PKCS#7-style with pad bytes equal to the pad length (1–255 bytes), covering every frame length up to 2,048 bytes without gaps. Frames larger than 2,048 bytes and non-Noise packet types are emitted at their natural length.
 
+The copy of a `noiseEncrypted` packet that an attached LoRa bridge transmits is not padded (see [docs/TRI-BAND-RADIO.md](docs/TRI-BAND-RADIO.md)).
+
 ### 4.2 Flood Control
 
 Relaying is a deterministic controlled flood tuned by local connection degree:
