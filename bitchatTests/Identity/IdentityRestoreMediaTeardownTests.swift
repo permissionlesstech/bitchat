@@ -612,11 +612,11 @@ struct IdentityRestoreMediaTeardownTests {
                 #expect(cachedBlossomURL != nil)
                 #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) != nil)
 
-                // 2. Seed ImageDownsampler cache.
+                // 2. Seed ImageDownsampler cache. `ImageUtilsTests` resets this shared
+                // cache in parallel without the gate, so do not expect a cache hit.
                 let pngURL = tempDir.appendingPathComponent("sample.png")
                 try makeTiny1x1PNGData().write(to: pngURL)
                 #expect(ImageDownsampler.loadDownsampledImage(from: pngURL, maxPixelSize: 64) != nil)
-                #expect(ImageDownsampler.cachedImage(for: pngURL, maxPixelSize: 64) != nil)
 
                 // 3. Seed WaveformCache.shared cache.
                 let wavURL = tempDir.appendingPathComponent("sample.wav")
@@ -642,7 +642,6 @@ struct IdentityRestoreMediaTeardownTests {
                 // Same-identity reload preserves all media caches and active playback.
                 model.reloadIdentityAfterRestore(previousNostrIdentity: identityA)
                 #expect(BlossomMediaService.cachedDecryptedFileURL(for: descriptor) != nil)
-                #expect(ImageDownsampler.cachedImage(for: pngURL, maxPixelSize: 64) != nil)
                 #expect(WaveformCache.shared.cachedWaveform(for: wavURL) != nil)
                 #expect(TransferProgressManager.shared.snapshot(id: "progress-persona-a") != nil)
                 #expect(mockPlayer.pauseCount == 0)
