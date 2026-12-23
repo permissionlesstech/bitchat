@@ -664,19 +664,22 @@ extension ChatViewModelBootstrapper {
             )
         }
         bridge.openSubscription = { [weak bridge] cells in
+            guard let bridge else { return }
             Self.subscribeBridgeRendezvous(
                 cells: cells,
                 closestRelays: closestRelays,
-                relayManager: relayManager
-            ) { event in
-                bridge?.handleRendezvousEvent(event, signatureAlreadyVerified: true)
-            }
+                relayManager: relayManager,
+                bridge: bridge
+            )
         }
         bridge.closeSubscription = {
             relayManager.unsubscribe(id: Self.bridgeSubscriptionID)
         }
         bridge.isSubscriptionRegistered = {
             relayManager.hasRegisteredSubscription(id: Self.bridgeSubscriptionID)
+        }
+        bridge.isSubscriptionConnected = {
+            relayManager.isSubscriptionConnected(id: Self.bridgeSubscriptionID)
         }
         bridge.relaysConnected = { relayManager.isConnected }
         bridge.locationCell = { [weak viewModel] in
@@ -1070,11 +1073,33 @@ private extension ChatViewModelBootstrapper {
 
 @MainActor
 extension ChatViewModelBootstrapper {
+    /// Opens the bridge's rendezvous subscription. Its sockets are not open
+    /// yet when this returns, so the first heartbeat goes out on EOSE.
     static func subscribeBridgeRendezvous(
         cells: [String],
         closestRelays: (String, Int) -> [String] = { GeoRelayDirectory.shared.closestRelays(toGeohash: $0, count: $1) },
         relayManager: NostrRelayManager = .shared,
-        onEvent: @escaping (NostrEvent) -> Void
+        bridge: BridgeService
+    ) {
+        subscribeBridgeRendezvous(
+            cells: cells,
+            closestRelays: closestRelays,
+            relayManager: relayManager,
+            onEvent: { [weak bridge] event in
+                bridge?.handleRendezvousEvent(event, signatureAlreadyVerified: true)
+            },
+            onEOSE: { [weak bridge] in
+                bridge?.publishPresence()
+            }
+        )
+    }
+
+    static func subscribeBridgeRendezvous(
+        cells: [String],
+        closestRelays: (String, Int) -> [String] = { GeoRelayDirectory.shared.closestRelays(toGeohash: $0, count: $1) },
+        relayManager: NostrRelayManager = .shared,
+        onEvent: @escaping (NostrEvent) -> Void,
+        onEOSE: (() -> Void)? = nil
     ) {
         guard let cell = cells.first else { return }
         let relays = closestRelays(cell, TransportConfig.nostrGeoRelayCount)
@@ -1088,7 +1113,9 @@ extension ChatViewModelBootstrapper {
             filter: .bridgeRendezvous(cells, since: Date().addingTimeInterval(-BridgeService.Limits.maxEventAgeSeconds)),
             id: Self.bridgeSubscriptionID,
             relayUrls: relays,
-            handler: onEvent
+            allowsEOSEGrace: true,
+            handler: onEvent,
+            onEOSE: onEOSE
         )
     }
 }

@@ -4294,6 +4294,59 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(reconnected)
     }
 
+    func test_bridgeHeartbeat_goesOutWhenTheCellRelayAnswers() async throws {
+        let geoRelay = "wss://bridge-heartbeat.example"
+        let context = makeContext(permission: .authorized)
+        let manager = context.manager
+
+        // Usual state of a running app: the default relays are already up, so
+        // `isConnected` gives no new edge when the cell's own socket opens.
+        manager.connect()
+        let defaultsUp = await waitUntil { manager.isConnected }
+        XCTAssertTrue(defaultsUp)
+
+        let suite = "bridge-heartbeat-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let bridge = BridgeService(defaults: defaults, notificationCenter: NotificationCenter())
+        let identity = try NostrIdentity.generate()
+        bridge.locationCell = { "u4pruy" }
+        bridge.deriveIdentity = { _ in identity }
+        bridge.scheduleTimer = { _, _ in }
+        bridge.relaysConnected = { manager.isConnected }
+        bridge.isSubscriptionConnected = { manager.isSubscriptionConnected(id: "bridge-rendezvous") }
+        bridge.publishToRelays = { event, _, _ in
+            manager.sendEvent(event, to: [geoRelay], queueIfDisconnected: false)
+        }
+        bridge.openSubscription = { [weak bridge] cells in
+            guard let bridge else { return }
+            ChatViewModelBootstrapper.subscribeBridgeRendezvous(
+                cells: cells,
+                closestRelays: { _, _ in [geoRelay] },
+                relayManager: manager,
+                bridge: bridge
+            )
+        }
+        let heartbeats = {
+            context.sessionFactory.latestConnection(for: geoRelay)?.sentStrings.filter { $0.contains("\"EVENT\"") }.count ?? 0
+        }
+
+        bridge.setEnabled(true)
+        let subscribed = await waitUntil {
+            context.sessionFactory.latestConnection(for: geoRelay)?.sentStrings.contains { $0.contains("\"REQ\"") } == true
+        }
+        XCTAssertTrue(subscribed)
+        XCTAssertEqual(heartbeats(), 0)
+
+        try context.sessionFactory.latestConnection(for: geoRelay)?.emitEOSE(subscriptionID: "bridge-rendezvous")
+        let sent = await waitUntil { heartbeats() == 1 }
+        XCTAssertTrue(sent)
+
+        // The throttle still holds after a heartbeat that went out.
+        bridge.publishPresence()
+        XCTAssertEqual(heartbeats(), 1)
+    }
+
     func test_feedPoolWithFollowSubscription_schedulesCooldownRecoveryAfterPermanentDNSFailure() async {
         let context = makeContext(permission: .authorized)
         context.manager.connect()
