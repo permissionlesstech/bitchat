@@ -798,6 +798,57 @@ struct BridgeCourierServiceTests {
         #expect(fixture.markedHeldEnvelopes == fixture.held)
     }
 
+    @Test func failedHeldPublishGetsOneMoreTryWithoutARefresh() throws {
+        let fixture = Fixture()
+        fixture.automaticPublishResult = false
+        let failed = makeEnvelope(recipientKey: Fixture.randomKey())
+        fixture.held = [failed]
+
+        fixture.service.publishHeldEnvelopes()
+        #expect(fixture.publishedEvents.count == 1)
+        let retry = try #require(fixture.scheduledTimers.last)
+        #expect(retry.delay == BridgeCourierService.Limits.heldDropRetrySeconds)
+
+        // The second try sends only the envelope that failed.
+        fixture.held.append(makeEnvelope(
+            recipientKey: Fixture.randomKey(),
+            ciphertext: Data(repeating: 8, count: 64)
+        ))
+        retry.fire()
+        #expect(fixture.publishedEvents.count == 2)
+        #expect(fixture.publishedEvents.last?.content == failed.encode()?.base64EncodedString())
+        // It opens no watch, and its own failure plans no third try.
+        #expect(fixture.openedWatches.isEmpty)
+        #expect(fixture.scheduledTimers.count == 1)
+    }
+
+    @Test func heldRetrySendsNothingWhileRelaysAreDown() throws {
+        let fixture = Fixture()
+        fixture.automaticPublishResult = false
+        fixture.held = [makeEnvelope(recipientKey: Fixture.randomKey())]
+        fixture.service.publishHeldEnvelopes()
+        let retry = try #require(fixture.scheduledTimers.last)
+
+        fixture.relaysConnected = false
+        retry.fire()
+        #expect(fixture.publishedEvents.count == 1)
+        #expect(fixture.scheduledTimers.count == 1)
+    }
+
+    @Test func bridgeDisableCancelsTheHeldRetry() throws {
+        let fixture = Fixture()
+        fixture.automaticPublishResult = false
+        fixture.held = [makeEnvelope(recipientKey: Fixture.randomKey())]
+        fixture.service.publishHeldEnvelopes()
+        let retry = try #require(fixture.scheduledTimers.last)
+
+        fixture.bridgeOn = false
+        fixture.service.refresh()
+        fixture.bridgeOn = true
+        retry.fire()
+        #expect(fixture.publishedEvents.count == 1)
+    }
+
     @Test func bridgeDisableInvalidatesHeldPublishOperation() throws {
         let fixture = Fixture()
         fixture.automaticPublishResult = nil

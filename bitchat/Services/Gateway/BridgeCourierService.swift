@@ -73,6 +73,9 @@ final class BridgeCourierService {
         /// failure was a relay that took too long to connect, the retry must
         /// find the connection open, or it would time out the same way.
         static let failedDropRetryWindowSeconds: TimeInterval = 150
+        /// A held drop that no relay accepted is tried once more after this
+        /// time, while the connections of the failed try are still open.
+        static let heldDropRetrySeconds: TimeInterval = 60
         /// Minimum spacing for announce-driven refreshes.
         static let announceRefreshDebounceSeconds: TimeInterval = 60
         /// Encoded envelope cap for a drop (16 KiB ciphertext + TLV slack).
@@ -263,6 +266,9 @@ final class BridgeCourierService {
     /// in-flight identity: repeated refreshes inside the relay-OK wait window
     /// must not mint duplicate relay events for the same opaque envelope.
     private var heldDropOperations: [Data: UUID] = [:]
+    /// Held envelopes whose publish failed and that wait for their one extra
+    /// try. A timer is pending while this is not empty.
+    private var heldDropRetryKeys: Set<Data> = []
     /// Deterministically invalid envelopes are suppressed for this process,
     /// but never persisted as if a relay accepted them. Bound and age them so
     /// rotating oversize IDs cannot grow process memory forever.
@@ -520,12 +526,14 @@ final class BridgeCourierService {
     }
 
     /// Publishes held envelopes (mail we carry for others) as drops,
-    /// honoring the per-envelope cooldown.
-    func publishHeldEnvelopes() {
+    /// honoring the per-envelope cooldown. `failedKeys` limits the pass to
+    /// envelopes that just failed. A failure in such a pass plans no further
+    /// try: the next refresh offers the envelope again.
+    func publishHeldEnvelopes(retrying failedKeys: Set<Data>? = nil) {
         guard bridgeEnabled?() ?? false, relaysConnected?() ?? false else { return }
         for envelope in heldEnvelopes?(Limits.heldEnvelopePublishCooldown) ?? [] {
             let key = envelope.ciphertext
-            guard heldDropOperations[key] == nil else { continue }
+            guard failedKeys?.contains(key) ?? true, heldDropOperations[key] == nil else { continue }
             let operationID = UUID()
             heldDropOperations[key] = operationID
             publishDrop(envelope) { [weak self] succeeded in
@@ -533,7 +541,32 @@ final class BridgeCourierService {
                 self.heldDropOperations.removeValue(forKey: key)
                 if succeeded {
                     self.markHeldEnvelopePublished?(envelope)
+                } else if failedKeys == nil {
+                    self.retryHeldDropOnce(key)
                 }
+            }
+        }
+    }
+
+    /// Plans one more publish of a held envelope. It only publishes, on the
+    /// connections for drops. A full refresh could open a watch or send this
+    /// device's own drops at the same moment, and a relay could relate them.
+    private func retryHeldDropOnce(_ key: Data) {
+        let timerPending = !heldDropRetryKeys.isEmpty
+        heldDropRetryKeys.insert(key)
+        guard !timerPending else { return }
+        let fire: @MainActor () -> Void = { [weak self] in
+            guard let self, !self.heldDropRetryKeys.isEmpty else { return }
+            let failedKeys = self.heldDropRetryKeys
+            self.heldDropRetryKeys.removeAll()
+            self.publishHeldEnvelopes(retrying: failedKeys)
+        }
+        if let scheduleTimer {
+            scheduleTimer(Limits.heldDropRetrySeconds, fire)
+        } else {
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(Limits.heldDropRetrySeconds * 1_000_000_000))
+                fire()
             }
         }
     }
@@ -880,6 +913,7 @@ final class BridgeCourierService {
         // Untracked held publishes are invalidated too. Their late relay
         // callbacks compare operation IDs and no-op after this reset.
         heldDropOperations.removeAll()
+        heldDropRetryKeys.removeAll()
         // The lines below cancel the planned close, so close now. The close
         // reports the sends in flight, so it comes after the operations are
         // invalidated and before the count starts over.
