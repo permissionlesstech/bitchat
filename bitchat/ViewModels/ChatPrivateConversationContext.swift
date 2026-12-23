@@ -586,6 +586,14 @@ extension ChatViewModel: ChatPrivateConversationContext {
         return FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: peerID.toShort())?.isFavorite == true
     }
 
+    /// Whether we starred the person behind a group member. A group admin writes
+    /// the roster and could list a favorite's fingerprint with another signing
+    /// key, so the key must be the one we know for that person.
+    func isStarredMember(_ member: GroupMember) -> Bool {
+        FavoritesPersistenceService.shared.favorite(forFingerprint: member.fingerprint)?.relationship.isFavorite == true
+            && identityManager.authenticatedSigningPublicKey(forFingerprint: member.fingerprint) == member.signingKey
+    }
+
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool) {
         guard !isConversationMuted(for: peerID, in: userDefaults) else { return }
         let threadKey = canonicalMuteKey(for: peerID)

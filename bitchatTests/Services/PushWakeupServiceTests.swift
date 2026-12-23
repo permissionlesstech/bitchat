@@ -1423,7 +1423,8 @@ struct PushWakeupServiceTests {
         _ = InboxMutedChats.toggle(charliePeerID.id, in: defaults)
         _ = InboxMutedChats.toggle(daveNoiseKey.sha256Fingerprint(), in: defaults)
 
-        let favorites: [Data: FavoritesPersistenceService.FavoriteRelationship] = [
+        let notificationCenter = NotificationCenter()
+        let favorites = MutableBox<[Data: FavoritesPersistenceService.FavoriteRelationship]>([
             aliceNoiseKey: .init(
                 peerNoisePublicKey: aliceNoiseKey,
                 peerNostrPublicKey: aliceIdentity.npub,
@@ -1442,7 +1443,7 @@ struct PushWakeupServiceTests {
                 favoritedAt: Date(),
                 lastUpdated: Date()
             )
-        ]
+        ])
 
         let stealthFlag = MutableFlag(false)
         let syncedPayloads = MutableBox<[PushWakeupService.ExtensionBridgeSyncPayload]>([])
@@ -1459,7 +1460,7 @@ struct PushWakeupServiceTests {
                 },
                 currentNostrIdentity: { localIdentity },
                 requestSystemPushRegistration: {},
-                favorites: { favorites },
+                favorites: { favorites.value },
                 blockedNostrPubkeys: { [String(repeating: "c", count: 64)] },
                 syncExtensionBridge: { payload in
                     var current = syncedPayloads.value
@@ -1467,7 +1468,8 @@ struct PushWakeupServiceTests {
                     syncedPayloads.value = current
                 },
                 now: { Date() }
-            )
+            ),
+            notificationCenter: notificationCenter
         )
 
         service.configureExtensionSyncProviders(
@@ -1487,6 +1489,14 @@ struct PushWakeupServiceTests {
         #expect(Set(payload.mutedPubkeys).contains(charlieIdentity.publicKeyHex.lowercased()))
         #expect(Set(payload.mutedPubkeys).contains(daveIdentity.publicKeyHex.lowercased()))
         #expect(Set(payload.favoritePubkeys) == [aliceIdentity.publicKeyHex.lowercased(), bobIdentity.publicKeyHex.lowercased()])
+
+        // Removing a favorite reaches the extension without another sync.
+        favorites.value[bobNoiseKey] = nil
+        notificationCenter.post(name: .favoriteStatusChanged, object: nil)
+        let resynced = await TestHelpers.waitUntil {
+            syncedPayloads.value.last.map { $0.favoritePubkeys == [aliceIdentity.publicKeyHex.lowercased()] } == true
+        }
+        #expect(resynced)
 
         // Stealth mode suppresses extension sync completely.
         let countBeforeStealth = syncedPayloads.value.count

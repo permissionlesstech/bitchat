@@ -142,12 +142,12 @@ extension ChatViewModel: ChatLiveVoiceContext {
             let groupName = groupStore.group(for: groupPeerID)?.name ?? groupPeerID.id
             notifyGroupMessage(
                 from: message.sender,
-                senderPeerID: message.senderPeerID,
                 groupName: groupName,
                 message: message.content,
                 groupPeerID: groupPeerID,
                 isCatchUp: false,
-                isCrewEmergency: false
+                // Live voice arrives over the sender's own Noise session.
+                breaksThroughFocus: message.senderPeerID.map(isStarredContact) == true
             )
         }
     }

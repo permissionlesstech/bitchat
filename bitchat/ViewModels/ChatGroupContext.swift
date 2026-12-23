@@ -87,16 +87,17 @@ protocol ChatGroupContext: AnyObject {
     func addSystemMessage(_ content: String)
     func addLocalPrivateSystemMessage(_ content: String, to peerID: PeerID)
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID)
-    /// `isCrewEmergency` marks an SOS from a crew that the user takes part in.
+    /// `breaksThroughFocus` is only for a favorite, or for an SOS from a crew that
+    /// the user takes part in.
     func notifyGroupMessage(
         from senderName: String,
-        senderPeerID: PeerID?,
         groupName: String,
         message: String,
         groupPeerID: PeerID,
         isCatchUp: Bool,
-        isCrewEmergency: Bool
+        breaksThroughFocus: Bool
     )
+    func isStarredMember(_ member: GroupMember) -> Bool
     func notifyGroupInvite(from inviterName: String, groupName: String, notice: String, groupPeerID: PeerID)
     /// Reconciles an inbound group audio marker against an already-streamed
     /// live PTT burst bubble so nearby group listeners never see a duplicate row.
@@ -121,15 +122,15 @@ extension ChatGroupContext {
     func privateMessages(for peerID: PeerID) -> [BitchatMessage] { [] }
     func notifyGroupMessage(
         from senderName: String,
-        senderPeerID _: PeerID?,
         groupName: String,
         message: String,
         groupPeerID: PeerID,
         isCatchUp _: Bool,
-        isCrewEmergency _: Bool
+        breaksThroughFocus _: Bool
     ) {
         notifyPrivateMessage(from: "\(senderName) @ \(groupName)", message: message, peerID: groupPeerID)
     }
+    func isStarredMember(_: GroupMember) -> Bool { false }
     func notifyGroupInvite(from inviterName: String, groupName: String, notice: String, groupPeerID: PeerID) {
         notifyPrivateMessage(from: inviterName, message: notice, peerID: groupPeerID)
     }
@@ -180,12 +181,11 @@ extension ChatViewModel: ChatGroupContext {
 
     func notifyGroupMessage(
         from senderName: String,
-        senderPeerID: PeerID? = nil,
         groupName: String,
         message: String,
         groupPeerID: PeerID,
         isCatchUp: Bool,
-        isCrewEmergency: Bool = false
+        breaksThroughFocus: Bool = false
     ) {
         guard !isConversationMuted(for: groupPeerID, in: userDefaults) else { return }
         notificationService.sendGroupMessageNotification(
@@ -194,7 +194,7 @@ extension ChatViewModel: ChatGroupContext {
             message: message,
             groupPeerID: groupPeerID,
             isCatchUp: isCatchUp,
-            breaksThroughFocus: isCrewEmergency || senderPeerID.map(isStarredContact) == true,
+            breaksThroughFocus: breaksThroughFocus,
             forceRedact: !allowsEncryptedMediaDiskCache(for: groupPeerID)
         )
     }

@@ -283,8 +283,8 @@ final class PushWakeupService {
     @ObservationIgnored private let dependencies: Dependencies
     @ObservationIgnored private var wipeGeneration: UInt64 = 0
     @ObservationIgnored private var inFlightRegistrationGeneration: UInt64?
-    @ObservationIgnored nonisolated(unsafe) private var blockedUsersObserver: NSObjectProtocol?
-    @ObservationIgnored nonisolated(unsafe) private var mutedChatsObserver: NSObjectProtocol?
+    @ObservationIgnored private let notificationCenter: NotificationCenter?
+    @ObservationIgnored nonisolated(unsafe) private var extensionInputObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var blockedNostrPubkeysProvider: (() -> Set<String>)?
     @ObservationIgnored private var isFingerprintBlockedProvider: ((String) -> Bool)?
     @ObservationIgnored private var nostrKeyMappingProvider: (@MainActor () -> [PeerID: String])?
@@ -294,9 +294,11 @@ final class PushWakeupService {
     init(
         keychain: KeychainManagerProtocol = KeychainManager.makeDefault(),
         defaults: UserDefaults = .standard,
-        dependencies: Dependencies = .live
+        dependencies: Dependencies = .live,
+        notificationCenter: NotificationCenter? = TestEnvironment.isRunningTests ? nil : .default
     ) {
         self.keychain = keychain
+        self.notificationCenter = notificationCenter
         self.defaults = defaults
         self.dependencies = dependencies
         self.hasDeviceToken = loadStoredDeviceTokenHex() != nil
@@ -308,21 +310,14 @@ final class PushWakeupService {
                 self.state = .awaitingToken
             }
         }
-        if !TestEnvironment.isRunningTests {
-            blockedUsersObserver = NotificationCenter.default.addObserver(
-                forName: SecureIdentityStateManager.blockedUsersDidChangeNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.syncExtensionBridgeIfAvailable()
-                }
-            }
-            mutedChatsObserver = NotificationCenter.default.addObserver(
-                forName: InboxMutedChats.didChangeNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
+        // The extension works from a copy of these lists, so refresh it on a change.
+        let inputChanges: [Notification.Name] = [
+            SecureIdentityStateManager.blockedUsersDidChangeNotification,
+            InboxMutedChats.didChangeNotification,
+            .favoriteStatusChanged
+        ]
+        extensionInputObservers = inputChanges.compactMap { name in
+            notificationCenter?.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.syncExtensionBridgeIfAvailable()
                 }
@@ -331,12 +326,7 @@ final class PushWakeupService {
     }
 
     deinit {
-        if let blockedUsersObserver {
-            NotificationCenter.default.removeObserver(blockedUsersObserver)
-        }
-        if let mutedChatsObserver {
-            NotificationCenter.default.removeObserver(mutedChatsObserver)
-        }
+        extensionInputObservers.forEach { notificationCenter?.removeObserver($0) }
     }
 
     // MARK: - Blinded Rotating Wake Tag

@@ -169,6 +169,7 @@ enum NotificationServiceProcessor {
         let isBitChatEmbedded: Bool
         let isLegacyV2: Bool
         let isGroupMessage: Bool
+        let isGroupInvite: Bool
 
         init(
             recipientPubkeyHex: String,
@@ -181,7 +182,8 @@ enum NotificationServiceProcessor {
             isSilentControl: Bool,
             isBitChatEmbedded: Bool = false,
             isLegacyV2: Bool = false,
-            isGroupMessage: Bool = false
+            isGroupMessage: Bool = false,
+            isGroupInvite: Bool = false
         ) {
             self.recipientPubkeyHex = recipientPubkeyHex
             self.senderPubkeyHex = senderPubkeyHex
@@ -194,6 +196,7 @@ enum NotificationServiceProcessor {
             self.isBitChatEmbedded = isBitChatEmbedded
             self.isLegacyV2 = isLegacyV2
             self.isGroupMessage = isGroupMessage
+            self.isGroupInvite = isGroupInvite
         }
     }
 
@@ -1079,10 +1082,10 @@ enum NotificationServiceProcessor {
 
         // The gateway marks every push time-sensitive because it cannot tell who
         // sent it. Keep that only for a recent message from a starred sender, so a
-        // stranger's message does not break through Focus.
+        // stranger's message or a group invitation does not break through Focus.
         let isFromFavorite = commitMetadata.favoritePubkeys.contains { $0.lowercased() == senderHex }
         let oldestSentAt = now.timeIntervalSince1970 - maxTimeSensitiveMessageAgeSeconds
-        if !isFromFavorite || TimeInterval(decrypted.createdAt ?? 0) < oldestSentAt {
+        if !isFromFavorite || decrypted.isGroupInvite || TimeInterval(decrypted.createdAt ?? 0) < oldestSentAt {
             mutable.interruptionLevel = .active
         }
 
@@ -1515,7 +1518,8 @@ enum NotificationServiceProcessor {
                 isSilentControl: classified.isSilentControl,
                 isBitChatEmbedded: true,
                 isLegacyV2: outerIsLegacy,
-                isGroupMessage: classified.isGroupMessage
+                isGroupMessage: classified.isGroupMessage,
+                isGroupInvite: classified.isGroupInvite
             )
         }
 
@@ -1825,6 +1829,7 @@ enum NotificationServiceProcessor {
         previewText: String?,
         embeddedMessageID: String?,
         isGroupMessage: Bool,
+        isGroupInvite: Bool,
         isSilentControl: Bool
     ) {
         let encoded = String(raw.dropFirst("bitchat1:".count))
@@ -1832,7 +1837,7 @@ enum NotificationServiceProcessor {
         let rem = b64.count % 4
         if rem != 0 { b64 += String(repeating: "=", count: 4 - rem) }
         guard let packet = Data(base64Encoded: b64), packet.count >= 22 else {
-            return (nil, nil, nil, false, true)
+            return (nil, nil, nil, false, false, true)
         }
 
         let version = packet[packet.startIndex]
@@ -1840,9 +1845,9 @@ enum NotificationServiceProcessor {
         switch version {
         case 1: headerSize = 14
         case 2: headerSize = 16
-        default: return (nil, nil, nil, false, true)
+        default: return (nil, nil, nil, false, false, true)
         }
-        guard packet.count >= headerSize + 8 else { return (nil, nil, nil, false, true) }
+        guard packet.count >= headerSize + 8 else { return (nil, nil, nil, false, false, true) }
 
         let msgType = packet[packet.startIndex + 1]
         let flags = packet[packet.startIndex + 11]
@@ -1862,35 +1867,35 @@ enum NotificationServiceProcessor {
 
         var payloadOffset = headerSize + 8 + (hasRecipient ? 8 : 0)
         if hasRoute {
-            guard payloadOffset < packet.count else { return (nil, nil, nil, false, true) }
+            guard payloadOffset < packet.count else { return (nil, nil, nil, false, false, true) }
             let hopCount = Int(packet[packet.startIndex + payloadOffset])
             payloadOffset += 1 + hopCount * 8
         }
         guard payloadLength > 0, payloadOffset + payloadLength <= packet.count else {
-            return (nil, nil, nil, false, true)
+            return (nil, nil, nil, false, false, true)
         }
         let payload = packet[(packet.startIndex + payloadOffset)..<(packet.startIndex + payloadOffset + payloadLength)]
 
         if msgType == 0x25 {
             if !isCompressed, EmbeddedBitChatCodec.isSilentGroupTelemetryEnvelope(payload) {
-                return (nil, nil, nil, true, true)
+                return (nil, nil, nil, true, false, true)
             }
-            return (nil, localized("push.preview.new_group_message", fallback: "New group message"), nil, true, false)
+            return (nil, localized("push.preview.new_group_message", fallback: "New group message"), nil, true, false, false)
         }
 
         guard msgType == 0x11 else {
-            return (nil, nil, nil, false, true)
+            return (nil, nil, nil, false, false, true)
         }
         let decodedPayload: Data
         if isCompressed {
             guard let inflated = decompressEmbeddedPayload(payload, version: version) else {
-                return (nil, nil, nil, false, false)
+                return (nil, nil, nil, false, false, false)
             }
             decodedPayload = inflated
         } else {
             decodedPayload = Data(payload)
         }
-        guard let noiseType = decodedPayload.first else { return (nil, nil, nil, false, true) }
+        guard let noiseType = decodedPayload.first else { return (nil, nil, nil, false, false, true) }
         switch noiseType {
         case 0x01:
             let tlvBytes = Data(decodedPayload.dropFirst())
@@ -1900,18 +1905,18 @@ enum NotificationServiceProcessor {
                 if trimmed.isEmpty
                     || isFavoriteControlContent(trimmed)
                     || trimmed.hasPrefix("verify:") {
-                    return (nil, nil, decoded.messageID, false, true)
+                    return (nil, nil, decoded.messageID, false, false, true)
                 }
                 let handoffContent = text.utf8.count <= maxPlaintextBytes ? text : nil
-                return (handoffContent, sanitizePreviewText(trimmed), decoded.messageID, false, false)
+                return (handoffContent, sanitizePreviewText(trimmed), decoded.messageID, false, false, false)
             }
-            return (nil, nil, decoded.messageID, false, false)
+            return (nil, nil, decoded.messageID, false, false, false)
         case 0x06:
-            return (nil, localized("push.preview.group_invitation", fallback: "Group invitation"), nil, true, false)
+            return (nil, localized("push.preview.group_invitation", fallback: "Group invitation"), nil, true, true, false)
         case 0x20:
-            return (nil, localized("push.preview.new_media_message", fallback: "New media message"), nil, false, false)
+            return (nil, localized("push.preview.new_media_message", fallback: "New media message"), nil, false, false, false)
         default:
-            return (nil, nil, nil, false, true)
+            return (nil, nil, nil, false, false, true)
         }
     }
 

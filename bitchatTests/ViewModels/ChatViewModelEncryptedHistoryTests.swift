@@ -1512,22 +1512,36 @@ struct ChatViewModelEncryptedHistoryTests {
 
             levels.removeAll()
             let group = PeerID(str: "group_11223344556677889900aabbccddeeff")
-            @MainActor func notifyGroup(from sender: Data, isCrewEmergency: Bool) {
+            for breaksThroughFocus in [true, false] {
                 vm.notifyGroupMessage(
                     from: "friend",
-                    senderPeerID: PeerID(publicKey: sender),
                     groupName: "Crew",
                     message: "hi",
                     groupPeerID: group,
                     isCatchUp: false,
-                    isCrewEmergency: isCrewEmergency
+                    breaksThroughFocus: breaksThroughFocus
                 )
             }
-            notifyGroup(from: friendKey, isCrewEmergency: false)
-            notifyGroup(from: strangerKey, isCrewEmergency: false)
-            notifyGroup(from: strangerKey, isCrewEmergency: true)
             vm.notifyGroupInvite(from: "friend", groupName: "Crew", notice: "Added", groupPeerID: group)
-            #expect(levels == [.timeSensitive, .active, .timeSensitive, .active])
+            #expect(levels == [.timeSensitive, .active, .active])
+
+            // A roster can pair a favorite's fingerprint with someone else's key.
+            let signingKey = TestHelpers.generateRandomData(length: 32)
+            let otherKey = TestHelpers.generateRandomData(length: 32)
+            @MainActor func isStarred(_ noiseKey: Data, _ signingKey: Data) -> Bool {
+                vm.isStarredMember(GroupMember(
+                    fingerprint: noiseKey.sha256Fingerprint(),
+                    signingKey: signingKey,
+                    nickname: "friend"
+                ))
+            }
+            #expect(!isStarred(friendKey, signingKey))
+            for key in [friendKey, strangerKey] {
+                vm.identityManager.bindAuthenticatedSigningPublicKey(signingKey, fingerprint: key.sha256Fingerprint())
+            }
+            #expect(isStarred(friendKey, signingKey))
+            #expect(!isStarred(friendKey, otherKey))
+            #expect(!isStarred(strangerKey, signingKey))
         }
     }
 

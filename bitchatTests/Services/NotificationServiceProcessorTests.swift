@@ -1262,6 +1262,35 @@ struct NotificationServiceProcessorTests {
         #expect(try level(from: friend, processedAt: now) == .timeSensitive)
         #expect(try level(from: stranger, processedAt: now) == .active)
         #expect(try level(from: friend, processedAt: now.addingTimeInterval(3_600)) == .active)
+
+        // A favorite's group message counts as well, but not a group invitation.
+        let peerID = PeerID(str: "0102030405060708")
+        func level(ofEmbedded embedded: String?) throws -> UNNotificationInterruptionLevel {
+            let wrap = try NostrProtocol.createPrivateMessage(
+                content: #require(embedded),
+                recipientPubkey: recipient.publicKeyHex,
+                senderIdentity: friend,
+                rumorCreatedAt: now
+            )
+            let content = UNMutableNotificationContent()
+            content.interruptionLevel = .timeSensitive
+            content.userInfo = ["event_id": wrap.id, "gw": ["p": wrap.pubkey, "c": wrap.content]]
+            let decrypted = try #require(NotificationServiceProcessor.process(
+                content: content,
+                sharedDefaults: defaults,
+                recipientPrivateKey: recipient.privateKey,
+                now: now
+            ))
+            #expect(decrypted.isGroupMessage)
+            return content.interruptionLevel
+        }
+        let payload = Data(repeating: 0xAB, count: 48)
+        #expect(try level(ofEmbedded: NostrEmbeddedBitChat.encodeGroupMessageForNostr(
+            payload: payload, recipientPeerID: peerID, senderPeerID: peerID
+        )) == .timeSensitive)
+        #expect(try level(ofEmbedded: NostrEmbeddedBitChat.encodeGroupStateForNostr(
+            type: .groupInvite, payload: payload, recipientPeerID: peerID, senderPeerID: peerID
+        )) == .active)
     }
 
     /// After an app update the extension can still find a blob that the earlier

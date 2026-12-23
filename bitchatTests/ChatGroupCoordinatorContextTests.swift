@@ -149,18 +149,19 @@ private final class MockChatGroupContext: ChatGroupContext {
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID) {
         notifiedMessages.append((senderName, message, peerID))
     }
-    private(set) var groupAlertEmergencies: [Bool] = []
+    private(set) var groupAlertsThroughFocus: [Bool] = []
+    var starredMembers: [GroupMember] = []
+    func isStarredMember(_ member: GroupMember) -> Bool { starredMembers.contains(member) }
     func notifyGroupMessage(
         from senderName: String,
-        senderPeerID _: PeerID?,
         groupName _: String,
         message: String,
         groupPeerID: PeerID,
         isCatchUp _: Bool,
-        isCrewEmergency: Bool
+        breaksThroughFocus: Bool
     ) {
         notifiedMessages.append((senderName, message, groupPeerID))
-        groupAlertEmergencies.append(isCrewEmergency)
+        groupAlertsThroughFocus.append(breaksThroughFocus)
     }
 
     func clearRecordedEffects() {
@@ -571,7 +572,58 @@ struct ChatGroupCoordinatorContextTests {
         try receive(.sos)
         try receive(.needHelp)
         try receive(.safe)
-        #expect(context.groupAlertEmergencies == [false, true, true, false])
+        context.starredMembers = [member.member]
+        try receive(.safe)
+        #expect(context.groupAlertsThroughFocus == [false, true, true, false, true])
+    }
+
+    /// A co-admin signs an invite that names us as the creator of a group we
+    /// never saw. That alone must not let its members break through Focus.
+    @Test
+    func sosFromAGroupThatOnlyClaimsWeCreatedItDoesNotBreakThroughFocus() throws {
+        let context = MockChatGroupContext(identity: me)
+        let coordinator = ChatGroupCoordinator(context: context, crewRadarStore: CrewRadarStore())
+        context.fingerprintsByPeerID[attacker.peerID] = attacker.fingerprint
+        let group = BitchatGroup(
+            groupID: groupID,
+            name: "trail crew",
+            epoch: joinedEpoch,
+            members: [me.member, attacker.member],
+            creatorFingerprint: me.fingerprint,
+            adminFingerprints: [me.fingerprint, attacker.fingerprint]
+        )
+        let invite = try #require(GroupStatePayload.makeSigned(
+            group: group,
+            key: groupKey,
+            signerFingerprint: attacker.fingerprint,
+            sign: attacker.sign
+        )?.encode())
+        coordinator.handleGroupInvitePayload(from: attacker.peerID, payload: invite)
+        #expect(context.groupStore.group(withID: groupID)?.creatorFingerprint == me.fingerprint)
+        context.selectedPrivateChatPeer = nil
+        context.clearRecordedEffects()
+
+        func receiveSOS(_ id: String) throws {
+            let payload = try GroupCrypto.sealMessage(
+                content: "SOS \(id)",
+                messageID: id,
+                senderNickname: attacker.nickname,
+                senderSigningKey: attacker.member.signingKey,
+                crewCheckIn: CrewCheckInPayload(status: .sos, batteryPercent: 50),
+                timestampMs: UInt64(Date().timeIntervalSince1970 * 1000),
+                groupID: groupID,
+                epoch: joinedEpoch,
+                key: groupKey,
+                sign: attacker.sign
+            )
+            coordinator.handleGroupMessagePayload(payload, timestamp: Date())
+        }
+
+        try receiveSOS("sos-1")
+        // What creating a group, inviting someone or writing in it records.
+        context.groupStore.markLocallyParticipated(groupID: groupID)
+        try receiveSOS("sos-2")
+        #expect(context.groupAlertsThroughFocus == [false, true])
     }
 
     @Test
