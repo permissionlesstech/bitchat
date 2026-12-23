@@ -186,6 +186,9 @@ extension NotificationServiceProcessor {
     /// bearer ecash tokens (`cashuA`/`cashuB`) are never rendered verbatim.
     static func sanitizePreviewText(_ raw: String) -> String {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let emoji = reactionEmoji(in: text) {
+            return String(format: localized("push.preview.reacted", fallback: "Reacted %@"), emoji)
+        }
         // Strip leading reply metadata block (`[reply:<id>|<sender>|<snippet>]\n...`) if present,
         // matching the closing `]` of the header line rather than any `]` inside the quoted snippet.
         if text.hasPrefix("[reply:") {
@@ -234,6 +237,23 @@ extension NotificationServiceProcessor {
             .replacingOccurrences(of: "\r", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return collapsed.count > 240 ? String(collapsed.prefix(240)) + "…" : collapsed
+    }
+
+    /// The emoji of a standalone `[react:<id>:<emoji>]` message, or `nil`.
+    /// The app's parser, `MessageInteractionCodec`, is not in the extension target.
+    /// Only a single emoji passes, so the banner never shows other text as a reaction.
+    private static func reactionEmoji(in text: String) -> String? {
+        guard text.hasPrefix("[react:"), text.hasSuffix("]") else { return nil }
+        let fields = text.dropFirst("[react:".count).dropLast()
+            .split(separator: ":", omittingEmptySubsequences: false)
+        guard fields.count == 2,
+              (1...16).contains(fields[0].count),
+              fields[1].count == 1 else { return nil }
+        let scalars = fields[1].unicodeScalars
+        let isKeycap = scalars.contains("\u{20E3}")
+        guard scalars.count <= 16,
+              isKeycap || scalars.contains(where: { $0.properties.isEmoji && !$0.isASCII }) else { return nil }
+        return String(fields[1])
     }
 
     /// Fast UTF-8 prefilter so plain-text search can skip token scanning when a string
