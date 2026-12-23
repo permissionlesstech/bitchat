@@ -273,6 +273,52 @@ struct BLEServiceMaintenanceAndOutboundTests {
         await ble._test_drainAllPipelines()
     }
 
+    @Test("Private live voice stays off the LoRa bridge and out of the directed spool; private text uses both")
+    func privateLiveVoiceSkipsLoRaBridgeAndSpool() async throws {
+        let ble = makeService()
+        let outbound = OutboundPacketCollector()
+        let bridged = OutboundPacketCollector()
+        ble._test_onOutboundPacket = outbound.record
+        await MainActor.run {
+            ble.onOutboundMeshPacketForBridge = { bridged.record($0) }
+        }
+
+        let peerBLE = makeService()
+        let peerID = peerBLE.myPeerID
+        let m1 = try ble._test_noiseInitiateHandshake(with: peerID)
+        let m2 = try #require(try peerBLE._test_noiseProcessHandshakeMessage(from: ble.myPeerID, message: m1))
+        let m3 = try #require(try ble._test_noiseProcessHandshakeMessage(from: peerID, message: m2))
+        _ = try peerBLE._test_noiseProcessHandshakeMessage(from: ble.myPeerID, message: m3)
+        await ble._test_drainAllPipelines()
+
+        // Both packets are `noiseEncrypted`, so only the sender can tell them apart.
+        ble.sendVoiceFrame(Data(repeating: 0xA5, count: TransportConfig.pttMaxBurstContentBytes), to: peerID)
+        await ble._test_drainAllPipelines()
+        let voice = try #require(outbound.snapshot().last)
+        ble.sendPrivateMessage("hello", to: peerID, recipientNickname: "Peer", messageID: "text-1")
+        await ble._test_drainAllPipelines()
+        let text = try #require(outbound.snapshot().last)
+        #expect(voice.type == MessageType.noiseEncrypted.rawValue)
+        #expect(text.type == MessageType.noiseEncrypted.rawValue)
+        #expect(voice.payload != text.payload)
+
+        // The text goes out after the voice frame. When it arrives, a bridged
+        // voice frame would be here too.
+        #expect(await TestHelpers.waitUntil { bridged.count(of: text) == 1 })
+        #expect(bridged.count(of: voice) == 0)
+
+        // No link exists, so the text waits in the spool. The flush sends it
+        // through the bridge hook again.
+        ble.bleQueue.sync {
+            ble.flushDirectedSpool()
+        }
+        await ble._test_drainAllPipelines()
+        #expect(outbound.count(of: text) == 2)
+        #expect(outbound.count(of: voice) == 1)
+        #expect(await TestHelpers.waitUntil { bridged.count(of: text) == 2 })
+        #expect(bridged.count(of: voice) == 0)
+    }
+
     @Test("collectArchivedPublicMessages returns decoded public messages and skips non-message packets")
     func collectArchivedPublicMessagesDecodesBroadcasts() async {
         let ble = makeService()
@@ -314,6 +360,10 @@ private final class OutboundPacketCollector: @unchecked Sendable {
     private var packets: [BitchatPacket] = []
 
     var count: Int { lock.withLock { packets.count } }
+
+    func count(of packet: BitchatPacket) -> Int {
+        lock.withLock { packets.count { $0.payload == packet.payload } }
+    }
 
     func snapshot() -> [BitchatPacket] {
         lock.withLock { packets }
