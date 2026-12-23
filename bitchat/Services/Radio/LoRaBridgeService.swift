@@ -182,6 +182,11 @@ struct LoRaAuthenticatedGroupMessage: Equatable, Sendable {
 /// who heard a sealed message can send it again under a new sender ID and
 /// timestamp. Priority therefore goes to a message once, and only while its
 /// signed send time is recent.
+///
+/// The record counts a message when it enters the queue, not when it is sent.
+/// If newer critical messages push it out of a full queue, a later copy has
+/// normal priority and can miss the LoRa hop. Giving the priority back would
+/// let anyone use recorded messages in turn to hold the queue.
 struct LoRaGroupPriorityLedger: Sendable {
     /// As long as the longest-lived Crew pin stays live.
     static let maxMessageAgeMs = UInt64(CrewLocationBeacon.maxTTLSeconds) * 1000
