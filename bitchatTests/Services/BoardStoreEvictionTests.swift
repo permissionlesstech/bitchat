@@ -265,7 +265,7 @@ struct BoardTrustedAuthorTests {
         await ble._test_drainAllPipelines()
 
         let fromContact = try makeBoardPost(author: contact, content: "water at the east gate", createdAt: nowMs - 60_000)
-        #expect(ble.handleBoardPost(fromContact.packet, from: neighbor))
+        #expect(ble.engine.handleBoardPost(fromContact.packet, from: neighbor))
 
         // More newer posts than the board holds, each from a key made for it.
         for index in 0..<(BoardStore.Limits.maxPosts + BoardStore.Limits.maxPostsPerAuthor) {
@@ -274,7 +274,7 @@ struct BoardTrustedAuthorTests {
                 content: "filler \(index)",
                 createdAt: nowMs
             )
-            #expect(ble.handleBoardPost(filler.packet, from: neighbor))
+            #expect(ble.engine.handleBoardPost(filler.packet, from: neighbor))
         }
 
         let posts = ble.boardStore.posts(forGeohash: "")
