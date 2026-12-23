@@ -103,9 +103,7 @@ extension BLEService {
                 let pauseToken = self.outboundFragmentTransfers.scanPauseToken(for: id)
                 if self.outboundFragmentTransfers.releaseReservation(id) != nil,
                    let pauseToken {
-                    self.bleQueue.async { [weak self] in
-                        self?.radio.endFragmentScanPause(token: pauseToken)
-                    }
+                    self.linkLayer.apply(.endFragmentScanPause(token: pauseToken))
                 }
             }
             self.messageQueue.async { [weak self] in
@@ -143,9 +141,7 @@ extension BLEService {
                     scanPauseToken: pauseToken
                 )
                 if didActivate, let pauseToken {
-                    self.bleQueue.async { [weak self] in
-                        self?.radio.beginFragmentScanPause(token: pauseToken, duration: pauseDuration)
-                    }
+                    self.linkLayer.apply(.beginFragmentScanPause(token: pauseToken, duration: pauseDuration))
                 }
                 return didActivate
             }
@@ -157,9 +153,7 @@ extension BLEService {
             transferIdentifier = id
         } else {
             if let pauseToken {
-                bleQueue.async { [weak self] in
-                    self?.radio.beginFragmentScanPause(token: pauseToken, duration: pauseDuration)
-                }
+                linkLayer.apply(.beginFragmentScanPause(token: pauseToken, duration: pauseDuration))
             }
             transferIdentifier = nil
         }
@@ -183,9 +177,7 @@ extension BLEService {
 
         let endUntrackedScanPauseIfNeeded: () -> Void = { [weak self] in
             guard transferIdentifier == nil, let pauseToken else { return }
-            self?.bleQueue.async { [weak self] in
-                self?.radio.endFragmentScanPause(token: pauseToken)
-            }
+            self?.linkLayer.apply(.endFragmentScanPause(token: pauseToken))
         }
 
         // Strict courier handoff is transactional at the fragment-admission
@@ -276,9 +268,7 @@ extension BLEService {
 
             if !self.outboundFragmentTransfers.isActive(transferId) {
                 if let pauseToken {
-                    self.bleQueue.async { [weak self] in
-                        self?.radio.endFragmentScanPause(token: pauseToken)
-                    }
+                    self.linkLayer.apply(.endFragmentScanPause(token: pauseToken))
                 }
                 self.messageQueue.async { [weak self] in
                     self?.startNextPendingTransferIfNeeded()

@@ -7,8 +7,14 @@ import Foundation
 extension BLEService {
     /// Queues an event through the same MainActor hop as production receive
     /// handlers so panic-boundary tests can deterministically invalidate it.
+    var bleQueue: DispatchQueue { linkLayer.bleQueue }
+
     func _test_emitTransportEvent(_ event: TransportEvent) {
         emitTransportEvent(event)
+    }
+
+    func nextServiceDiscoveryRetryDelay(forPeripheralID peripheralID: String) -> TimeInterval? {
+        linkLayer.nextServiceDiscoveryRetryDelay(forPeripheralID: peripheralID)
     }
 
     var _test_isPanicIngressOpen: Bool {
@@ -395,7 +401,7 @@ extension BLEService {
         invalidatedServiceUUIDs: [CBUUID],
         cachedServiceUUIDs: [CBUUID]?
     ) -> Bool {
-        shouldRediscoverBitChatService(
+        BLELinkLayer.shouldRediscoverBitChatService(
             invalidatedServiceUUIDs: invalidatedServiceUUIDs,
             cachedServiceUUIDs: cachedServiceUUIDs
         )

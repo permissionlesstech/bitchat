@@ -331,13 +331,7 @@ extension BLEService {
                 "🔗 Retiring redundant link \(uuid.prefix(8))… bound to \(peerID.id.prefix(8))…\(keptUUID.map { " (keeping \($0.prefix(8))…)" } ?? "")",
                 category: .ble
             )
-            bleQueue.async { [weak self] in
-                guard let self,
-                      let state = self.linkStateStore.state(forPeripheralID: uuid) else { return }
-                self.radio.recordRedundantLinkRetirement(peripheralID: uuid)
-                self.discardPeripheralLinkPhysical(uuid)
-                self.cancelPeripheralConnectionIfPoweredOn(state.peripheral, expected: true)
-            }
+            linkLayer.apply(.retireRedundantPeripheral(uuid: uuid))
         }
     }
 

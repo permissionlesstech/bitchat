@@ -29,17 +29,17 @@ struct BLEServiceMaintenanceAndOutboundTests {
     @Test("performMaintenance runs periodic cleanup, advances cycle counter, and skips while panic-suspended")
     func performMaintenanceCadenceAndPanicGuard() async {
         let ble = makeService()
-        let (before, startCount) = ble.bleQueue.sync { (ble.lastMaintenanceAt, ble.maintenanceCounter) }
+        let (before, startCount) = ble.bleQueue.sync { (ble.linkLayer.lastMaintenanceAt, ble.linkLayer.maintenanceCounter) }
 
         // Run 3 maintenance cycles on bleQueue so `plan.shouldRunCleanup` triggers at least once.
         ble.bleQueue.sync {
             for _ in 0..<3 {
-                ble.performMaintenance()
+                ble.linkLayer.performMaintenance()
             }
         }
         await ble._test_drainAllPipelines()
 
-        let (after, afterCount) = ble.bleQueue.sync { (ble.lastMaintenanceAt, ble.maintenanceCounter) }
+        let (after, afterCount) = ble.bleQueue.sync { (ble.linkLayer.lastMaintenanceAt, ble.linkLayer.maintenanceCounter) }
         #expect(afterCount == startCount + 3)
         #expect(after >= before)
 
@@ -47,10 +47,10 @@ struct BLEServiceMaintenanceAndOutboundTests {
         let countBeforePanic = afterCount
         ble.setPanicSuspended(true)
         ble.bleQueue.sync {
-            ble.performMaintenance()
+            ble.linkLayer.performMaintenance()
         }
         await ble._test_drainAllPipelines()
-        let countAfterPanic = ble.bleQueue.sync { ble.maintenanceCounter }
+        let countAfterPanic = ble.bleQueue.sync { ble.linkLayer.maintenanceCounter }
         #expect(countAfterPanic == countBeforePanic)
     }
 

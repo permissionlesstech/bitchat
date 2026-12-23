@@ -38,60 +38,97 @@ extension BLEService: GossipSyncManager.Delegate {
     }
 }
 
-// MARK: - Radio controller integration
+// MARK: - BLELinkLayerDelegate
 
-extension BLEService: BLERadioControllerDelegate {
-    func radioIsPanicSuspended() -> Bool {
+extension BLEService: BLELinkLayerDelegate {
+    func linkLayer(_ linkLayer: BLELinkLayer, didEmit event: BLELinkEvent) {
+        emitLinkEvent(event)
+    }
+
+    func linkLayer(_ linkLayer: BLELinkLayer, didUpdateBluetoothState state: CBManagerState) {
+        emitTransportEvent(.bluetoothStateUpdated(state))
+    }
+
+    func linkLayer(
+        _ linkLayer: BLELinkLayer,
+        didBecomeReadyForPostSubscribeAnnounce sendAnnounce: Bool,
+        afterDelay delay: TimeInterval?
+    ) {
+        if let delay {
+            engineScheduler.schedule(after: delay) { [weak self] in
+                if sendAnnounce {
+                    self?.sendAnnounce(forceSend: true)
+                }
+                self?.flushDirectedSpool()
+            }
+        } else {
+            if sendAnnounce {
+                self.sendAnnounce(forceSend: true)
+            }
+            flushDirectedSpool()
+        }
+    }
+
+    func linkLayer(
+        _ linkLayer: BLELinkLayer,
+        didRunMaintenance plan: BLEMaintenancePlan,
+        hasActiveLinks: Bool,
+        hasNoPeers: Bool,
+        now: Date
+    ) {
+        if plan.shouldSendAnnounce && hasActiveLinks {
+            sendAnnounce(forceSend: true)
+        }
+        if !hasNoPeers || meshTopology.hasRemoteNodes(excluding: myPeerID.routingData) {
+            checkPeerConnectivity()
+        }
+        if plan.shouldRunCleanup {
+            performCleanup(now: now)
+        }
+        if plan.shouldFlushDirectedSpool && hasActiveLinks {
+            flushDirectedSpool()
+        }
+    }
+
+    func linkLayerDidRequestConnectivityCheck(_ linkLayer: BLELinkLayer) {
+        checkPeerConnectivity()
+    }
+
+    func linkLayerIsPanicSuspended(_ linkLayer: BLELinkLayer) -> Bool {
         isPanicSuspended
     }
 
-    func radioIsAppActive() -> Bool {
-        #if os(iOS)
-        return isAppActive
-        #else
-        return true
-        #endif
+    #if os(iOS)
+    func linkLayerIsAppActive(_ linkLayer: BLELinkLayer) -> Bool {
+        isAppActive
     }
 
-    func radioTearDownPeripheralLink(_ peripheralID: String) {
-        // bleQueue (the controller's queue): physical discard now, identity
-        // retirement via the port.
-        discardPeripheralLinkPhysical(peripheralID)
-        emitLinkEvent(.peripheralLinkEnded(peripheralID: peripheralID, runPeerBookkeeping: false))
+    func linkLayer(_ linkLayer: BLELinkLayer, didRequestBluetoothStatusLog context: String) {
+        logBluetoothStatus(context)
+    }
+    #endif
+
+    func linkLayerPeerSummary(_ linkLayer: BLELinkLayer) -> (connected: Int, known: Int, isEmpty: Bool) {
+        peerRegistry.read { (connected: $0.connectedCount, known: $0.count, isEmpty: $0.isEmpty) }
     }
 
-    func radioDidQueueConnectionCandidate() {
-        wakeMaintenanceCadenceIfNeeded()
+    func linkLayerLocalPeerID(_ linkLayer: BLELinkLayer) -> PeerID {
+        myPeerID
     }
 
-    func radioAdoptConnectedPeripheral(_ peripheral: CBPeripheral) {
-        guard !isPanicSuspended else {
-            cancelPeripheralConnectionIfPoweredOn(peripheral, expected: true)
-            return
-        }
-        let peripheralID = peripheral.identifier.uuidString
-        if let existing = linkStateStore.state(forPeripheralID: peripheralID), existing.isConnected {
-            return
-        }
-        extendBackgroundWakeIfNeeded(reason: "adopt-connected")
-        peripheral.delegate = self
-        linkStateStore.markConnected(peripheral)
-        radio.updateScanOptionsIfNeeded()
-        wakeMaintenanceCadenceIfNeeded()
-        serviceDiscoveryRetryCounts.removeValue(forKey: peripheralID)
-        radio.recordConnectionSuccess(peripheralID: peripheralID)
-        SecureLogger.info("♻️ Adopted already-connected peripheral link=p:\(peripheralID.prefix(8))…", category: .ble)
-        peripheral.discoverServices([BLEService.serviceUUID])
+    func linkLayerAnnounceElapsed(_ linkLayer: BLELinkLayer, since now: Date) -> TimeInterval {
+        announceThrottle.elapsed(since: now)
     }
 
-    /// bleQueue half of a peripheral-link teardown: the link's write
-    /// backpressure and its physical link-state entry. Identity retirement
-    /// (proof, epoch, binding repair) rides a separate engine hop —
-    /// `retirePeripheralLinkIdentity`. bleQueue-confined.
-    func discardPeripheralLinkPhysical(_ peripheralID: String) {
-        pendingPeripheralWrites.discardAll(for: peripheralID)
-        linkStateStore.removePeripheral(peripheralID)
+    func linkLayer(_ linkLayer: BLELinkLayer, isCurrentPanicLifecycleGeneration generation: UInt64) -> Bool {
+        isCurrentPanicLifecycleGeneration(generation)
     }
+
+    #if DEBUG && os(iOS)
+    func linkLayerCachedBackgroundTimeRemaining(_ linkLayer: BLELinkLayer) -> TimeInterval {
+        cachedBackgroundTimeRemaining
+    }
+    #endif
 
     /// Engine half of a peripheral-link teardown: retires the link's Noise
     /// proof and revalidation epoch, and its binding — repairing the peer's

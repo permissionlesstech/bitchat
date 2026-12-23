@@ -38,109 +38,19 @@ extension BLEService {
     }
     
     // MARK: Lifecycle
-    
-    /// Creates and starts the periodic maintenance timer if it is not already
-    /// running. Serialized onto `bleQueue` so `maintenanceTimer` and
-    /// `maintenanceIntervalSeconds` stay strictly bleQueue-confined across
-    /// start, cadence updates, and shutdown.
-    func startMaintenanceTimer() {
-        let start = { [weak self] in
-            guard let self,
-                  !self.isPanicSuspended,
-                  self.meshBackgroundEnabled,
-                  self.maintenanceTimer == nil else { return }
-            let timer = DispatchSource.makeTimerSource(queue: self.bleQueue)
-            self.maintenanceIntervalSeconds = TransportConfig.bleMaintenanceInterval
-            timer.schedule(deadline: .now() + TransportConfig.bleMaintenanceInterval,
-                           repeating: TransportConfig.bleMaintenanceInterval,
-                           leeway: .seconds(TransportConfig.bleMaintenanceLeewaySeconds))
-            timer.setEventHandler { [weak self] in
-                self?.performMaintenance()
-            }
-            timer.resume()
-            self.maintenanceTimer = timer
-        }
-        if isOnBLEQueue {
-            start()
-        } else {
-            bleQueue.sync(execute: start)
-        }
-    }
-
-    /// Stretches the maintenance timer when completely idle (no active links,
-    /// no known peers, no queued candidates, no pending buffers) and snaps
-    /// back to the standard active cadence as soon as peers, candidates, or
-    /// traffic return so fragment stall recovery and retries stay unchanged.
-    /// Must run on `bleQueue`.
-    func updateMaintenanceCadence(isIdle: Bool) {
-        guard let timer = maintenanceTimer else { return }
-        let isLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
-        let targetInterval: TimeInterval
-        let targetLeeway: DispatchTimeInterval
-        if isIdle {
-            targetInterval = isLowPower ? 20.0 : 15.0
-            targetLeeway = .seconds(3)
-        } else {
-            targetInterval = TransportConfig.bleMaintenanceInterval
-            targetLeeway = .seconds(TransportConfig.bleMaintenanceLeewaySeconds)
-        }
-        guard targetInterval != maintenanceIntervalSeconds else { return }
-        maintenanceIntervalSeconds = targetInterval
-        timer.schedule(deadline: .now() + targetInterval, repeating: targetInterval, leeway: targetLeeway)
-    }
-
-    /// Shared idle predicate (bleQueue-confined): true only when no physical links,
-    /// known peers, queued candidates, or pending outbound buffers remain.
-    func isCompletelyIdle(hasActiveLinks: Bool, hasNoPeers: Bool) -> Bool {
-        !hasActiveLinks
-            && hasNoPeers
-            && radio.candidateCount == 0
-            && pendingNotifications.isEmpty
-            && pendingPeripheralWrites.isEmpty
-    }
-
-    /// Snaps maintenance cadence back to active when a link comes online on `bleQueue`.
-    func wakeMaintenanceCadenceIfNeeded() {
-        updateMaintenanceCadence(isIdle: false)
-    }
 
     @objc func powerStateDidChange() {
-        bleQueue.async { [weak self] in
-            guard let self, !self.isPanicSuspended else { return }
-            let (connectedCount, hasNoPeers) = self.peerRegistry.read { ($0.connectedCount, $0.isEmpty) }
-            self.radio.updateScanningDutyCycle(connectedCount: connectedCount)
-            let isIdle = self.isCompletelyIdle(
-                hasActiveLinks: self.linkStateStore.hasActiveLinks,
-                hasNoPeers: hasNoPeers
-            )
-            self.updateMaintenanceCadence(isIdle: isIdle)
-        }
+        linkLayer.handlePowerStateChange()
     }
 
     func startServices() {
         guard let lifecycleGeneration =
                 capturePanicLifecycleGeneration() else { return }
         logStartupIdentityBanner()
-        initializeBluetoothManagersIfNeeded()
         if gossipSyncManager == nil {
             restartGossipManager()
         }
-        // Restart the maintenance timer if a prior stopServices() cancelled it
-        // (e.g. the panic flow), otherwise periodic announces, peer reconciliation
-        // and cache cleanup would never resume until app restart.
-        startMaintenanceTimer()
-
-        // Start BLE services on bleQueue to preserve CoreBluetooth queue affinity
-        // and route scanning through radio so scan options and pauses stay consistent.
-        bleQueue.async { [weak self] in
-            guard let self,
-                  self.isCurrentPanicLifecycleGeneration(lifecycleGeneration) else { return }
-            self.radio.startScanning()
-            // Restart peripheral advertising if Bluetooth is already powered on
-            // (e.g. after stopServicesImmediatelyForPanic() stopped advertising
-            // without tearing down the CBPeripheralManager).
-            self.ensurePeripheralAdvertisingIfPoweredOn()
-        }
+        linkLayer.startRadio(lifecycleGeneration: lifecycleGeneration)
         
         // Send initial announce after services are ready
         // Use longer delay to avoid conflicts with other announces
@@ -173,26 +83,7 @@ extension BLEService {
         // Send immediately to all connected peers (synchronized access to BLE state)
         if let data = leavePacket.toBinaryData(padding: false) {
             let leavePriority = BLEOutboundPacketPolicy.priority(for: leavePacket, data: data)
-
-            // Snapshot BLE state under bleQueue to avoid races with delegate callbacks
-            let (peripheralStates, centralsCount, char) = bleQueue.sync {
-                (linkStateStore.peripheralStates, linkStateStore.subscribedCentralCount, characteristic)
-            }
-
-            // Send to peripherals we're connected to as central
-            for state in peripheralStates where state.isConnected {
-                if let characteristic = state.characteristic {
-                    writeOrEnqueue(data, to: state.peripheral, characteristic: characteristic, priority: leavePriority)
-                }
-            }
-
-            // Send to centrals subscribed to us as peripheral (on bleQueue to
-            // stay affine with CBPeripheralManager delegate callbacks).
-            if centralsCount > 0, let ch = char {
-                bleQueue.sync {
-                    _ = self.peripheralManager?.updateValue(data, for: ch, onSubscribedCentrals: nil)
-                }
-            }
+            linkLayer.sendLeaveFrameToActiveLinks(data, priority: leavePriority)
         }
 
         // Give leave message a moment to send (cooperative delay allows BLE callbacks to fire)
@@ -212,29 +103,7 @@ extension BLEService {
     }
 
     func shutdownRadioAndDisconnectPeripherals() {
-        backgroundWakeCoordinator.endWakeWindow()
-        // Clear pending notifications, stop timers/duty-cycle, and tear down
-        // CoreBluetooth radio activity on bleQueue so shutdown cannot race
-        // delegate callbacks or in-flight scan-resume work.
-        bleQueue.sync {
-            postSubscribeAnnouncePendingPeripherals.removeAll()
-            pendingNotifications.removeAll()
-            maintenanceTimer?.cancel()
-            maintenanceTimer = nil
-            radio.stopDutyCycle()
-            radio.cancelFragmentScanPauses()
-            if let central = centralManager, central.state == .poweredOn {
-                if central.isScanning {
-                    central.stopScan()
-                }
-                for state in linkStateStore.peripheralStates {
-                    _ = radio.cancelPeripheralConnection(state.peripheral, using: central, expected: true)
-                }
-            }
-            if let peripheral = peripheralManager, peripheral.state == .poweredOn, peripheral.isAdvertising {
-                peripheral.stopAdvertising()
-            }
-        }
+        linkLayer.shutdownRadioAndDisconnectPeripherals()
     }
 
     // MARK: - Background Lifecycle & State Restoration (MeshBackgroundLifecycleControlling)
@@ -253,17 +122,7 @@ extension BLEService {
     /// preserves state restoration and relaunches the app when peers appear.
     func prepareForSystemTerminationPreservingRestoration() {
         gossipSyncManager?.persistNow()
-        backgroundWakeCoordinator.endWakeWindow()
-        bleQueue.sync {
-            maintenanceTimer?.cancel()
-            maintenanceTimer = nil
-            radio.stopDutyCycle()
-            radio.cancelFragmentScanPauses()
-            if !isPanicSuspended {
-                radio.startScanning()
-                ensurePeripheralAdvertisingIfPoweredOn()
-            }
-        }
+        linkLayer.prepareForSystemTerminationPreservingRestoration()
     }
 
     func noteBackgroundRestorationLaunch(
@@ -275,39 +134,13 @@ extension BLEService {
             category: .ble
         )
         guard !isPanicSuspended else { return }
-        initializeBluetoothManagersIfNeeded()
+        linkLayer.initializeBluetoothManagersIfNeeded()
         extendBackgroundWakeIfNeeded(reason: "launch-restore")
     }
     #endif
 
     func performBackgroundMeshHealthRefresh() {
-        guard !isPanicSuspended else { return }
-        initializeBluetoothManagersIfNeeded()
-        extendBackgroundWakeIfNeeded(reason: "bg-refresh")
-        bleQueue.async { [weak self] in
-            guard let self, !self.isPanicSuspended else { return }
-            self.radio.cancelFragmentScanPauses()
-            self.radio.stopDutyCycle()
-            self.radio.pruneExpiredPendingConnects()
-            if let central = self.centralManager, central.state == .poweredOn {
-                self.radio.reconcileRestoredPendingConnects()
-                self.adoptOSConnectedPeripherals(using: central)
-                // Synchronously restart scanning to clear CoreBluetooth's
-                // background duplicate-suppression filter (`AllowDuplicates: false`)
-                // so stationary nearby peers are rediscovered.
-                self.radio.restartScanning()
-                #if os(iOS)
-                if !self.isAppActive {
-                    self.radio.armPendingBackgroundConnects(runSynchronouslyIfOnQueue: true)
-                }
-                #endif
-            }
-            self.ensurePeripheralAdvertisingIfPoweredOn()
-            self.radio.tryConnectFromQueue()
-            self.checkPeerConnectivity()
-            self.drainPendingNotificationsIfPossible()
-            self.drainAllPendingWrites()
-        }
+        linkLayer.performBackgroundMeshHealthRefresh()
     }
     
     func emergencyDisconnectAll() {
@@ -345,11 +178,7 @@ extension BLEService {
         messageDeduplicator.reset()
 
         // Clear peripheral references (synchronized access to avoid races with BLE callbacks)
-        bleQueue.sync {
-            linkStateStore.clearAll()
-            radio.reset()
-            subscriptionAnnounceLimiter.removeAll()
-        }
+        linkLayer.clearEmergencyPhysicalState()
         meshTopology.reset()
     }
     
@@ -754,7 +583,7 @@ extension BLEService {
     }
 
     func getCurrentBluetoothState() -> CBManagerState {
-        return centralManager?.state ?? .unknown
+        return linkLayer.currentBluetoothState
     }
 
 }

@@ -220,14 +220,19 @@ extension BLEService {
         if let state = directPeripheralState,
            state.isConnected,
            let characteristic = state.characteristic {
-            writeOrEnqueue(data, to: state.peripheral, characteristic: characteristic, priority: outboundPriority)
+            linkLayer.apply(.writePeripheral(
+                data: data,
+                peripheral: state.peripheral,
+                characteristic: characteristic,
+                priority: outboundPriority
+            ))
             sentEncrypted = true
         }
 
         // Notify via central link (dual-role)
         if !sentEncrypted,
            let recipientCentral,
-           let localCharacteristic = readLinkState({ _ in self.characteristic }) {
+           let localCharacteristic = directLinks.characteristic {
             let accepted = notifyOrEnqueueIfAccepted(
                 data: data,
                 centrals: [recipientCentral],
@@ -254,80 +259,11 @@ extension BLEService {
         }
     }
 
-    private func enqueuePendingNotification(data: Data, centrals: [CBCentral]?, context: String) {
-        guard !isPanicSuspended else { return }
-        bleQueue.async { [weak self] in
-            guard let self = self else { return }
-            guard !self.isPanicSuspended else { return }
-            let result = self.pendingNotifications.enqueue(
-                data: data,
-                targets: centrals,
-                capCount: TransportConfig.blePendingNotificationsCapCount
-            )
-
-            if case let .enqueued(count) = result {
-                self.logBackpressureSampled("📋 Queued \(context) packet for retry (pending=\(count))")
-                return
-            }
-
-            // Primary ring is full: stage into the bounded readiness-driven FIFO
-            // overflow backlog (drained by `peripheralManagerIsReady`) instead of
-            // spawning an independent 80-attempt polling timer per packet.
-            let maxAttempts = max(1, TransportConfig.bleNotificationRetryMaxAttempts)
-            let retryWindowSeconds = Double(
-                TransportConfig.bleNotificationRetryDelayMs * maxAttempts * (maxAttempts + 1) / 2
-            ) / 1_000.0
-            let now = Date()
-            let admitted = self.pendingNotifications.enqueueOverflow(
-                data: data,
-                targets: centrals,
-                expiresAt: now.addingTimeInterval(retryWindowSeconds),
-                maxOverflowCount: max(TransportConfig.blePendingNotificationsCapCount * 8, 1024),
-                now: now
-            )
-            if admitted {
-                self.logBackpressureSampled(
-                    "📋 Staged \(context) packet into overflow backlog (pending=\(self.pendingNotifications.count), overflow=\(self.pendingNotifications.overflowCount))"
-                )
-            } else {
-                SecureLogger.error(
-                    "❌ Dropping \(context) packet: notification overflow backlog full (pending=\(self.pendingNotifications.count), overflow=\(self.pendingNotifications.overflowCount))",
-                    category: .ble
-                )
-            }
-        }
-    }
-
-    /// Synchronously admits a notification to the link-specific retry queue.
-    /// Destructive courier handoff uses this result as its commit point, so a
-    /// full process-local queue must be reported as rejection, not success.
-    private func enqueuePendingNotificationIfAccepted(
-        data: Data,
-        centrals: [CBCentral],
-        context: String
-    ) -> Bool {
-        dispatchPrecondition(condition: .onQueue(bleQueue))
-        let result = pendingNotifications.enqueue(
-            data: data,
-            targets: centrals,
-            capCount: TransportConfig.blePendingNotificationsCapCount
-        )
-        switch result {
-        case let .enqueued(count):
-            SecureLogger.debug("📋 Queued \(context) packet for retry (pending=\(count))", category: .ble)
-            return true
-        case let .full(count):
-            SecureLogger.warning("⚠️ Rejecting \(context) packet: notification queue full (pending=\(count))", category: .ble)
-            return false
-        }
-    }
-
     /// The authenticated-link eligibility check runs here on the engine —
     /// the queue that owns bindings and rebinds — so fanout planning and
     /// the final check are serialized against identity changes by
     /// construction. Only the physical admission (updateValue and the
-    /// backpressure queue) hops to `bleQueue`; a central that physically
-    /// departs in between is a harmless no-op delivery.
+    /// backpressure queue) hops into `BLELinkLayer`.
     private func notifyOrEnqueueIfAccepted(
         data: Data,
         centrals: [CBCentral],
@@ -347,40 +283,12 @@ extension BLEService {
         }
         guard !eligible.isEmpty else { return false }
 
-        let accept = { [self] in
-            if peripheralManager?.updateValue(data, for: characteristic, onSubscribedCentrals: eligible) == true {
-                return true
-            }
-            return enqueuePendingNotificationIfAccepted(
-                data: data,
-                centrals: eligible,
-                context: context
-            )
-        }
-        // queue-contract-ok: engine → bleQueue is the sanctioned sync direction.
-        return bleQueue.sync(execute: accept)
-    }
-
-    private func notifyOrEnqueueOnBLEQueue(
-        data: Data,
-        centrals: [CBCentral],
-        characteristic: CBMutableCharacteristic,
-        context: String
-    ) {
-        guard !isPanicSuspended else { return }
-        bleQueue.async { [weak self] in
-            guard let self = self, !self.isPanicSuspended else { return }
-            let success = self.peripheralManager?.updateValue(
-                data,
-                for: characteristic,
-                onSubscribedCentrals: centrals
-            ) ?? false
-            if !success {
-                // Notification queue full - queue for retry to prevent silent packet loss
-                // This is critical for fragment delivery reliability
-                self.enqueuePendingNotification(data: data, centrals: centrals, context: context)
-            }
-        }
+        return linkLayer.notifyOrEnqueueIfAccepted(
+            data: data,
+            centrals: eligible,
+            characteristic: characteristic,
+            context: context
+        )
     }
 
     /// Returns true only when the packet was accepted by at least one current
@@ -535,7 +443,12 @@ extension BLEService {
                         requiredAuthenticatedPeer: requireNoiseAuthenticatedPeerLink ? directedOnlyPeer : nil
                     ) || acceptedByPhysicalLink
                 } else {
-                    writeOrEnqueue(data, to: s.peripheral, characteristic: ch, priority: outboundPriority)
+                    linkLayer.apply(.writePeripheral(
+                        data: data,
+                        peripheral: s.peripheral,
+                        characteristic: ch,
+                        priority: outboundPriority
+                    ))
                 }
             }
         }
@@ -553,12 +466,12 @@ extension BLEService {
                     ) || acceptedByPhysicalLink
                 } else {
                     let context = packet.type == MessageType.fragment.rawValue ? "fragment" : "broadcast"
-                    notifyOrEnqueueOnBLEQueue(
+                    linkLayer.apply(.notifyCentrals(
                         data: data,
                         centrals: targets,
                         characteristic: ch,
                         context: context
-                    )
+                    ))
                 }
             }
         }
