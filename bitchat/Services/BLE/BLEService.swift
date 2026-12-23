@@ -530,13 +530,6 @@ final class BLEService: NSObject, @unchecked Sendable {
         return _isPanicSuspended
     }
 
-    func extendBackgroundWakeIfNeeded(
-        reason: String,
-        duration: TimeInterval = TransportConfig.bleBackgroundWakeLeaseSeconds
-    ) {
-        linkLayer.extendBackgroundWakeIfNeeded(reason: reason, duration: duration)
-    }
-
     func setPanicSuspended(_ suspended: Bool) {
         panicLifecycleLock.lock()
         if suspended {

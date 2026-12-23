@@ -125,21 +125,21 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
     // MARK: - Host Convenience Bridges
 
     var isPanicSuspended: Bool {
-        delegate?.linkLayerIsPanicSuspended(self) ?? false
+        delegate?.linkLayerIsPanicSuspended() ?? false
     }
 
     #if os(iOS)
     var isAppActive: Bool {
-        delegate?.linkLayerIsAppActive(self) ?? true
+        delegate?.linkLayerIsAppActive() ?? true
     }
     #endif
 
     var localPeerID: PeerID {
-        delegate?.linkLayerLocalPeerID(self) ?? PeerID(str: "")
+        delegate?.linkLayerLocalPeerID() ?? PeerID(str: "")
     }
 
     func emitLinkEvent(_ event: BLELinkEvent) {
-        delegate?.linkLayer(self, didEmit: event)
+        delegate?.linkLayerDidEmit(event)
     }
 
     func extendBackgroundWakeIfNeeded(
@@ -599,10 +599,10 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
         lastMaintenanceAt = now
 
         let hasActiveLinks = linkStateStore.hasActiveLinks
-        let peerSummary = delegate?.linkLayerPeerSummary(self) ?? (connected: 0, known: 0, isEmpty: true)
+        let peerSummary = delegate?.linkLayerPeerSummary() ?? (connected: 0, known: 0, isEmpty: true)
         let connectedCount = peerSummary.connected
         let hasNoPeers = peerSummary.isEmpty
-        let elapsed = delegate?.linkLayerAnnounceElapsed(self, since: now) ?? .greatestFiniteMagnitude
+        let elapsed = delegate?.linkLayerAnnounceElapsed(since: now) ?? .greatestFiniteMagnitude
         let recentSeen = recentTrafficTracker.hasTraffic(within: 5.0, now: now)
         let plan = BLEMaintenancePolicy.plan(
             cycle: maintenanceCounter,
@@ -623,9 +623,8 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
             radio.tryConnectFromQueue()
         }
 
-        delegate?.linkLayer(
-            self,
-            didRunMaintenance: plan,
+        delegate?.linkLayerDidRunMaintenance(
+            plan: plan,
             hasActiveLinks: hasActiveLinks,
             hasNoPeers: hasNoPeers,
             now: now
@@ -662,7 +661,7 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
         startMaintenanceTimer()
         bleQueue.async { [weak self] in
             guard let self,
-                  self.delegate?.linkLayer(self, isCurrentPanicLifecycleGeneration: lifecycleGeneration) == true else { return }
+                  self.delegate?.linkLayerIsCurrentPanicLifecycleGeneration(lifecycleGeneration) == true else { return }
             self.radio.startScanning()
             self.ensurePeripheralAdvertisingIfPoweredOn()
         }
@@ -729,7 +728,7 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
     func handlePowerStateChange() {
         bleQueue.async { [weak self] in
             guard let self, !self.isPanicSuspended else { return }
-            let peerSummary = self.delegate?.linkLayerPeerSummary(self) ?? (connected: 0, known: 0, isEmpty: true)
+            let peerSummary = self.delegate?.linkLayerPeerSummary() ?? (connected: 0, known: 0, isEmpty: true)
             self.radio.updateScanningDutyCycle(connectedCount: peerSummary.connected)
             let isIdle = self.isCompletelyIdle(
                 hasActiveLinks: self.linkStateStore.hasActiveLinks,
@@ -778,7 +777,7 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
             self.radio.restartScanning()
             self.ensurePeripheralAdvertisingIfPoweredOn()
             self.radio.armPendingBackgroundConnects(runSynchronouslyIfOnQueue: true)
-            let hasNoPeers = self.delegate?.linkLayerPeerSummary(self).isEmpty ?? true
+            let hasNoPeers = self.delegate?.linkLayerPeerSummary().isEmpty ?? true
             let isIdle = self.isCompletelyIdle(
                 hasActiveLinks: self.linkStateStore.hasActiveLinks,
                 hasNoPeers: hasNoPeers
@@ -809,7 +808,7 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
             }
             self.ensurePeripheralAdvertisingIfPoweredOn()
             self.radio.tryConnectFromQueue()
-            self.delegate?.linkLayerDidRequestConnectivityCheck(self)
+            self.delegate?.linkLayerDidRequestConnectivityCheck()
             self.drainPendingNotificationsIfPossible()
             self.drainAllPendingWrites()
         }
@@ -828,10 +827,10 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
         let isAdvertising = peripheralManager?.isAdvertising ?? false
 
         let candidateCount = radio.candidateCount
-        let peerSummary = delegate?.linkLayerPeerSummary(self) ?? (connected: 0, known: 0, isEmpty: true)
+        let peerSummary = delegate?.linkLayerPeerSummary() ?? (connected: 0, known: 0, isEmpty: true)
 
         #if os(iOS)
-        let backgroundSeconds = delegate?.linkLayerCachedBackgroundTimeRemaining(self) ?? .greatestFiniteMagnitude
+        let backgroundSeconds = delegate?.linkLayerCachedBackgroundTimeRemaining() ?? .greatestFiniteMagnitude
         let backgroundDescriptor: String
         if backgroundSeconds == .greatestFiniteMagnitude {
             backgroundDescriptor = " bgRemaining=∞"

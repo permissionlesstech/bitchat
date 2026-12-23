@@ -41,17 +41,16 @@ extension BLEService: GossipSyncManager.Delegate {
 // MARK: - BLELinkLayerDelegate
 
 extension BLEService: BLELinkLayerDelegate {
-    func linkLayer(_ linkLayer: BLELinkLayer, didEmit event: BLELinkEvent) {
+    func linkLayerDidEmit(_ event: BLELinkEvent) {
         emitLinkEvent(event)
     }
 
-    func linkLayer(_ linkLayer: BLELinkLayer, didUpdateBluetoothState state: CBManagerState) {
+    func linkLayerDidUpdateBluetoothState(_ state: CBManagerState) {
         emitTransportEvent(.bluetoothStateUpdated(state))
     }
 
-    func linkLayer(
-        _ linkLayer: BLELinkLayer,
-        didBecomeReadyForPostSubscribeAnnounce sendAnnounce: Bool,
+    func linkLayerDidBecomeReadyForPostSubscribeAnnounce(
+        sendAnnounce: Bool,
         afterDelay delay: TimeInterval?
     ) {
         if let delay {
@@ -69,9 +68,8 @@ extension BLEService: BLELinkLayerDelegate {
         }
     }
 
-    func linkLayer(
-        _ linkLayer: BLELinkLayer,
-        didRunMaintenance plan: BLEMaintenancePlan,
+    func linkLayerDidRunMaintenance(
+        plan: BLEMaintenancePlan,
         hasActiveLinks: Bool,
         hasNoPeers: Bool,
         now: Date
@@ -90,42 +88,42 @@ extension BLEService: BLELinkLayerDelegate {
         }
     }
 
-    func linkLayerDidRequestConnectivityCheck(_ linkLayer: BLELinkLayer) {
+    func linkLayerDidRequestConnectivityCheck() {
         checkPeerConnectivity()
     }
 
-    func linkLayerIsPanicSuspended(_ linkLayer: BLELinkLayer) -> Bool {
+    func linkLayerIsPanicSuspended() -> Bool {
         isPanicSuspended
     }
 
     #if os(iOS)
-    func linkLayerIsAppActive(_ linkLayer: BLELinkLayer) -> Bool {
+    func linkLayerIsAppActive() -> Bool {
         isAppActive
     }
 
-    func linkLayer(_ linkLayer: BLELinkLayer, didRequestBluetoothStatusLog context: String) {
+    func linkLayerDidRequestBluetoothStatusLog(context: String) {
         logBluetoothStatus(context)
     }
     #endif
 
-    func linkLayerPeerSummary(_ linkLayer: BLELinkLayer) -> (connected: Int, known: Int, isEmpty: Bool) {
+    func linkLayerPeerSummary() -> (connected: Int, known: Int, isEmpty: Bool) {
         peerRegistry.read { (connected: $0.connectedCount, known: $0.count, isEmpty: $0.isEmpty) }
     }
 
-    func linkLayerLocalPeerID(_ linkLayer: BLELinkLayer) -> PeerID {
+    func linkLayerLocalPeerID() -> PeerID {
         myPeerID
     }
 
-    func linkLayerAnnounceElapsed(_ linkLayer: BLELinkLayer, since now: Date) -> TimeInterval {
+    func linkLayerAnnounceElapsed(since now: Date) -> TimeInterval {
         announceThrottle.elapsed(since: now)
     }
 
-    func linkLayer(_ linkLayer: BLELinkLayer, isCurrentPanicLifecycleGeneration generation: UInt64) -> Bool {
+    func linkLayerIsCurrentPanicLifecycleGeneration(_ generation: UInt64) -> Bool {
         isCurrentPanicLifecycleGeneration(generation)
     }
 
     #if DEBUG && os(iOS)
-    func linkLayerCachedBackgroundTimeRemaining(_ linkLayer: BLELinkLayer) -> TimeInterval {
+    func linkLayerCachedBackgroundTimeRemaining() -> TimeInterval {
         cachedBackgroundTimeRemaining
     }
     #endif

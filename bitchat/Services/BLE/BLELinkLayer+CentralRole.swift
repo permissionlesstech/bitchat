@@ -86,7 +86,7 @@ extension BLELinkLayer: CBCentralManagerDelegate {
             }
         }
 
-        delegate?.linkLayer(self, didRequestBluetoothStatusLog: "central-restore")
+        delegate?.linkLayerDidRequestBluetoothStatusLog(context: "central-restore")
 
         if central.state == .poweredOn {
             radio.reconcileRestoredPendingConnects()
@@ -116,7 +116,7 @@ extension BLELinkLayer: CBCentralManagerDelegate {
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        delegate?.linkLayer(self, didUpdateBluetoothState: central.state)
+        delegate?.linkLayerDidUpdateBluetoothState(central.state)
 
         switch central.state {
         case .poweredOn:
@@ -264,7 +264,7 @@ extension BLELinkLayer: CBCentralManagerDelegate {
         emitLinkEvent(.peripheralLinkEnded(peripheralID: peripheralID, runPeerBookkeeping: true))
 
         let remainingDirectLinks = linkStateStore.connectedPeripheralCount + linkStateStore.subscribedCentralCount
-        let connectedPeers = delegate?.linkLayerPeerSummary(self).connected ?? 0
+        let connectedPeers = delegate?.linkLayerPeerSummary().connected ?? 0
         radio.updateRSSIThreshold(connectedCount: min(connectedPeers, remainingDirectLinks))
 
         if centralManager?.state == .poweredOn {
@@ -387,9 +387,8 @@ extension BLELinkLayer: CBPeripheralDelegate {
                       self.linkStateStore.state(forPeripheralID: peripheralID)?.isConnected == true else {
                     return
                 }
-                self.delegate?.linkLayer(
-                    self,
-                    didBecomeReadyForPostSubscribeAnnounce: true,
+                self.delegate?.linkLayerDidBecomeReadyForPostSubscribeAnnounce(
+                    sendAnnounce: true,
                     afterDelay: nil
                 )
             }
@@ -503,9 +502,8 @@ extension BLELinkLayer: CBPeripheralDelegate {
 
             if characteristic.isNotifying {
                 postSubscribeAnnouncePendingPeripherals.remove(peripheral.identifier.uuidString)
-                delegate?.linkLayer(
-                    self,
-                    didBecomeReadyForPostSubscribeAnnounce: true,
+                delegate?.linkLayerDidBecomeReadyForPostSubscribeAnnounce(
+                    sendAnnounce: true,
                     afterDelay: nil
                 )
             }

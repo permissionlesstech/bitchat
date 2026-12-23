@@ -135,7 +135,7 @@ extension BLEService {
         )
         guard !isPanicSuspended else { return }
         linkLayer.initializeBluetoothManagersIfNeeded()
-        extendBackgroundWakeIfNeeded(reason: "launch-restore")
+        linkLayer.extendBackgroundWakeIfNeeded(reason: "launch-restore")
     }
     #endif
 

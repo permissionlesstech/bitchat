@@ -46,9 +46,8 @@ extension BLELinkLayer: CBPeripheralManagerDelegate {
                 )
                 if shouldAnnounceToSubscribedCentrals {
                     wakeMaintenanceCadenceIfNeeded()
-                    delegate?.linkLayer(
-                        self,
-                        didBecomeReadyForPostSubscribeAnnounce: true,
+                    delegate?.linkLayerDidBecomeReadyForPostSubscribeAnnounce(
+                        sendAnnounce: true,
                         afterDelay: TransportConfig.blePostSubscribeAnnounceDelaySeconds
                     )
                 }
@@ -142,7 +141,7 @@ extension BLELinkLayer: CBPeripheralManagerDelegate {
             characteristic = nil
         }
 
-        delegate?.linkLayer(self, didRequestBluetoothStatusLog: "peripheral-restore")
+        delegate?.linkLayerDidRequestBluetoothStatusLog(context: "peripheral-restore")
 
         if characteristic != nil && peripheral.state == .poweredOn && (!peripheral.isAdvertising || peripheralRestoredNeedsAdvertisingRestart) {
             restartPeripheralAdvertising(on: peripheral)
@@ -228,17 +227,15 @@ extension BLELinkLayer: CBPeripheralManagerDelegate {
                 return
             }
 
-            delegate?.linkLayer(
-                self,
-                didBecomeReadyForPostSubscribeAnnounce: false,
+            delegate?.linkLayerDidBecomeReadyForPostSubscribeAnnounce(
+                sendAnnounce: false,
                 afterDelay: announceDelay
             )
             return
         }
 
-        delegate?.linkLayer(
-            self,
-            didBecomeReadyForPostSubscribeAnnounce: true,
+        delegate?.linkLayerDidBecomeReadyForPostSubscribeAnnounce(
+            sendAnnounce: true,
             afterDelay: announceDelay
         )
     }

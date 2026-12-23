@@ -43,31 +43,29 @@ enum BLELinkEffect: @unchecked Sendable {
 /// Implementations must NEVER synchronously block back on the engine queue
 /// (see `BLEQueueContractTests` and `docs/BLE-ARCHITECTURE-V3.md`).
 protocol BLELinkLayerDelegate: AnyObject {
-    func linkLayer(_ linkLayer: BLELinkLayer, didEmit event: BLELinkEvent)
-    func linkLayer(_ linkLayer: BLELinkLayer, didUpdateBluetoothState state: CBManagerState)
-    func linkLayer(
-        _ linkLayer: BLELinkLayer,
-        didBecomeReadyForPostSubscribeAnnounce sendAnnounce: Bool,
+    func linkLayerDidEmit(_ event: BLELinkEvent)
+    func linkLayerDidUpdateBluetoothState(_ state: CBManagerState)
+    func linkLayerDidBecomeReadyForPostSubscribeAnnounce(
+        sendAnnounce: Bool,
         afterDelay delay: TimeInterval?
     )
-    func linkLayer(
-        _ linkLayer: BLELinkLayer,
-        didRunMaintenance plan: BLEMaintenancePlan,
+    func linkLayerDidRunMaintenance(
+        plan: BLEMaintenancePlan,
         hasActiveLinks: Bool,
         hasNoPeers: Bool,
         now: Date
     )
-    func linkLayerDidRequestConnectivityCheck(_ linkLayer: BLELinkLayer)
-    func linkLayerIsPanicSuspended(_ linkLayer: BLELinkLayer) -> Bool
+    func linkLayerDidRequestConnectivityCheck()
+    func linkLayerIsPanicSuspended() -> Bool
     #if os(iOS)
-    func linkLayerIsAppActive(_ linkLayer: BLELinkLayer) -> Bool
-    func linkLayer(_ linkLayer: BLELinkLayer, didRequestBluetoothStatusLog context: String)
+    func linkLayerIsAppActive() -> Bool
+    func linkLayerDidRequestBluetoothStatusLog(context: String)
     #endif
-    func linkLayerPeerSummary(_ linkLayer: BLELinkLayer) -> (connected: Int, known: Int, isEmpty: Bool)
-    func linkLayerLocalPeerID(_ linkLayer: BLELinkLayer) -> PeerID
-    func linkLayerAnnounceElapsed(_ linkLayer: BLELinkLayer, since now: Date) -> TimeInterval
-    func linkLayer(_ linkLayer: BLELinkLayer, isCurrentPanicLifecycleGeneration generation: UInt64) -> Bool
+    func linkLayerPeerSummary() -> (connected: Int, known: Int, isEmpty: Bool)
+    func linkLayerLocalPeerID() -> PeerID
+    func linkLayerAnnounceElapsed(since now: Date) -> TimeInterval
+    func linkLayerIsCurrentPanicLifecycleGeneration(_ generation: UInt64) -> Bool
     #if DEBUG && os(iOS)
-    func linkLayerCachedBackgroundTimeRemaining(_ linkLayer: BLELinkLayer) -> TimeInterval
+    func linkLayerCachedBackgroundTimeRemaining() -> TimeInterval
     #endif
 }
