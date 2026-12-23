@@ -73,7 +73,7 @@ struct BlossomEncryptedMediaServiceTests {
                 dependencies: BlossomMediaDependencies(
                     awaitTorReady: { true },
                     isNetworkActivationAllowed: { true },
-                    performRequest: { request, _ in
+                    performRequest: { request, _, _ in
                         requestCount.withLock { $0 += 1 }
                         if request.httpMethod == "PUT" {
                             #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/octet-stream")
@@ -137,7 +137,7 @@ struct BlossomEncryptedMediaServiceTests {
         let baseDeps = BlossomMediaDependencies(
             awaitTorReady: { true },
             isNetworkActivationAllowed: { true },
-            performRequest: { _, _ in (Data(), 200) },
+            performRequest: { _, _, _ in (Data(), 200) },
             now: { Date() }
         )
 
@@ -165,7 +165,7 @@ struct BlossomEncryptedMediaServiceTests {
 
         // HTTP 503 -> .uploadFailed(503)
         var failDeps = baseDeps
-        failDeps.performRequest = { _, _ in (Data(), 503) }
+        failDeps.performRequest = { _, _, _ in (Data(), 503) }
         let failService = BlossomMediaService(defaults: defaults, dependencies: failDeps)
         await #expect(throws: BlossomMediaError.uploadFailed(503)) {
             _ = try await failService.uploadEncryptedBlob(plaintext: Data("hi".utf8), mimeType: "audio/mp4", fileName: "a.m4a", senderIdentity: sender)
@@ -173,7 +173,7 @@ struct BlossomEncryptedMediaServiceTests {
 
         // Hash mismatch in server JSON -> .hashMismatch
         var hashMismatchDeps = baseDeps
-        hashMismatchDeps.performRequest = { _, _ in
+        hashMismatchDeps.performRequest = { _, _, _ in
             let resp = #"{"url":"https://cdn.example.com/blob","sha256":"\#(String(repeating: "0", count: 64))"}"#
             return (Data(resp.utf8), 200)
         }
@@ -184,7 +184,7 @@ struct BlossomEncryptedMediaServiceTests {
 
         // Non-HTTPS URL returned -> .invalidResponse
         var httpURLDeps = baseDeps
-        httpURLDeps.performRequest = { _, _ in
+        httpURLDeps.performRequest = { _, _, _ in
             (Data(#"{"url":"http://insecure.example.com/blob"}"#.utf8), 200)
         }
         let httpURLService = BlossomMediaService(defaults: defaults, dependencies: httpURLDeps)
@@ -199,7 +199,7 @@ struct BlossomEncryptedMediaServiceTests {
             dependencies: BlossomMediaDependencies(
                 awaitTorReady: { true },
                 isNetworkActivationAllowed: { true },
-                performRequest: { req, _ in
+                performRequest: { req, _, _ in
                     let svc = panicServiceRef.withLock { $0 }
                     await MainActor.run { _ = svc?.resetForPanic() }
                     let hash = Data(SHA256.hash(data: req.httpBody ?? Data())).hexEncodedString()
@@ -246,7 +246,7 @@ struct BlossomEncryptedMediaServiceTests {
                 dependencies: BlossomMediaDependencies(
                     awaitTorReady: { true },
                     isNetworkActivationAllowed: { true },
-                    performRequest: { _, _ in (sealedPNG.ciphertext, 200) },
+                    performRequest: { _, _, _ in (sealedPNG.ciphertext, 200) },
                     now: { Date() }
                 )
             )
@@ -282,7 +282,7 @@ struct BlossomEncryptedMediaServiceTests {
                 dependencies: BlossomMediaDependencies(
                     awaitTorReady: { true },
                     isNetworkActivationAllowed: { true },
-                    performRequest: { _, _ in (sealedBogus.ciphertext, 200) },
+                    performRequest: { _, _, _ in (sealedBogus.ciphertext, 200) },
                     now: { Date() }
                 )
             )
@@ -311,7 +311,7 @@ struct BlossomEncryptedMediaServiceTests {
                 dependencies: BlossomMediaDependencies(
                     awaitTorReady: { true },
                     isNetworkActivationAllowed: { true },
-                    performRequest: { _, _ in
+                    performRequest: { _, _, _ in
                         let svc = cancelServiceRef.withLock { $0 }
                         await MainActor.run { svc?.invalidateEncryptedMediaCache(for: audioDesc) }
                         return (sealedAudio.ciphertext, 200)
@@ -340,7 +340,7 @@ struct BlossomEncryptedMediaServiceTests {
             let baseDeps = BlossomMediaDependencies(
                 awaitTorReady: { true },
                 isNetworkActivationAllowed: { true },
-                performRequest: { _, _ in (Data(), 200) },
+                performRequest: { _, _, _ in (Data(), 200) },
                 now: { currentTime.withLock { $0 } }
             )
 
@@ -357,7 +357,7 @@ struct BlossomEncryptedMediaServiceTests {
             let attemptedURLs = Box<[String]>([])
             let attemptedAuthEvents = Box<[NostrEvent]>([])
             var failoverDeps = baseDeps
-            failoverDeps.performRequest = { request, _ in
+            failoverDeps.performRequest = { request, _, _ in
                 let urlString = request.url?.absoluteString ?? ""
                 let authEvent = try Self.decodeAuthEvent(from: request)
                 attemptedAuthEvents.withLock { $0.append(authEvent) }
@@ -416,7 +416,7 @@ struct BlossomEncryptedMediaServiceTests {
             // `application/octet-stream`, NOT for `image/jpeg`, so `uploadImage` failing over
             // from `blossom.primal.net` still uses `nostr.download`.
             attemptedURLs.withLock { $0.removeAll() }
-            _ = try await failoverService.uploadImage(rawData: pngData, senderIdentity: sender)
+            _ = try await failoverService.uploadImage(rawData: pngData, senderIdentity: sender, identityGeohash: nil)
             #expect(attemptedURLs.withLock { $0 } == [publicPrimaryUploadURL, primaryUploadURL])
 
             // `resetForPanic()` BEFORE 300s elapses wipes `failedHostCooldownUntil`, so server[0]
@@ -485,7 +485,7 @@ struct BlossomEncryptedMediaServiceTests {
             let customAttempts = Box<[String]>([])
             let customPubkeys = Box<[String]>([])
             var customDeps = baseDeps
-            customDeps.performRequest = { request, _ in
+            customDeps.performRequest = { request, _, _ in
                 customAttempts.withLock { $0.append(request.url?.absoluteString ?? "") }
                 let authEvent = try Self.decodeAuthEvent(from: request)
                 customPubkeys.withLock { $0.append(authEvent.pubkey) }
@@ -530,7 +530,7 @@ struct BlossomEncryptedMediaServiceTests {
             let shouldTriggerPanic = Box<Bool>(true)
             let panicServiceRef = Box<BlossomMediaService?>(nil)
             var panicDeps = baseDeps
-            panicDeps.performRequest = { request, _ in
+            panicDeps.performRequest = { request, _, _ in
                 panicAttempts.withLock { $0.append(request.url?.absoluteString ?? "") }
                 if shouldTriggerPanic.withLock({ let v = $0; $0 = false; return v }) {
                     let svc = panicServiceRef.withLock { $0 }
@@ -568,7 +568,7 @@ struct BlossomEncryptedMediaServiceTests {
 
             let netDisabledAttempts = Box<Int>(0)
             var netDisabledDeps = baseDeps
-            netDisabledDeps.performRequest = { _, _ in
+            netDisabledDeps.performRequest = { _, _, _ in
                 netDisabledAttempts.withLock { $0 += 1 }
                 throw BlossomMediaError.networkDisabled
             }
@@ -605,7 +605,7 @@ struct BlossomEncryptedMediaServiceTests {
                 dependencies: BlossomMediaDependencies(
                     awaitTorReady: { true },
                     isNetworkActivationAllowed: { true },
-                    performRequest: { request, _ in
+                    performRequest: { request, _, _ in
                         let authEvent = try Self.decodeAuthEvent(from: request)
                         attemptedEvents.withLock { $0.append(authEvent) }
                         let attempt = attemptedURLs.withLock { list -> Int in
@@ -625,7 +625,7 @@ struct BlossomEncryptedMediaServiceTests {
                 )
             )
 
-            let attachment = try await service.uploadImage(rawData: pngData, senderIdentity: sender)
+            let attachment = try await service.uploadImage(rawData: pngData, senderIdentity: sender, identityGeohash: nil)
             #expect(attemptedURLs.withLock { $0 } == [
                 "\(BlossomMediaService.defaultPublicMediaServerURLStrings[0])/upload",
                 "\(BlossomMediaService.defaultPublicMediaServerURLStrings[1])/upload"
@@ -646,7 +646,7 @@ struct BlossomEncryptedMediaServiceTests {
                 dependencies: BlossomMediaDependencies(
                     awaitTorReady: { true },
                     isNetworkActivationAllowed: { true },
-                    performRequest: { request, _ in
+                    performRequest: { request, _, _ in
                         customAttempts.withLock { $0.append(request.url?.absoluteString ?? "") }
                         let authEvent = try Self.decodeAuthEvent(from: request)
                         customPubkeys.withLock { $0.append(authEvent.pubkey) }
@@ -656,7 +656,7 @@ struct BlossomEncryptedMediaServiceTests {
                 )
             )
             await #expect(throws: BlossomMediaError.uploadFailed(503)) {
-                _ = try await customService.uploadImage(rawData: pngData, senderIdentity: sender)
+                _ = try await customService.uploadImage(rawData: pngData, senderIdentity: sender, identityGeohash: nil)
             }
             #expect(customAttempts.withLock { $0 } == ["https://selfhosted-public.example.com/upload"])
             #expect(customPubkeys.withLock { $0 } == [sender.publicKeyHex])
@@ -698,7 +698,7 @@ struct BlossomEncryptedMediaServiceTests {
                             return true
                         },
                         isNetworkActivationAllowed: { true },
-                        performRequest: { _, _ in
+                        performRequest: { _, _, _ in
                             networkCalls.withLock { $0 += 1 }
                             return (sealed.ciphertext, 200)
                         },
@@ -1111,11 +1111,7 @@ struct BlossomEncryptedMediaServiceTests {
                 let deps = BlossomMediaDependencies(
                     awaitTorReady: { true },
                     isNetworkActivationAllowed: { true },
-                    performRequest: { _, _ in
-                        Issue.record("Legacy 2-arg performRequest should not run when performIsolatedRequest is set")
-                        return (Data(), 500)
-                    },
-                    performIsolatedRequest: { request, _, context in
+                    performRequest: { request, _, context in
                         recordedContexts.withLock { $0.append(context) }
                         switch context {
                         case .blossomPublicUpload:
@@ -1127,13 +1123,13 @@ struct BlossomEncryptedMediaServiceTests {
                         case .blossomPublicDownload:
                             let blob = try #require(uploadedPublicBlob.withLock { $0 })
                             return (blob, 200)
-                        case .blossomDMUpload:
+                        case .blossomEncryptedUpload:
                             let body = try #require(request.httpBody)
                             uploadedEncryptedBlob.withLock { $0 = body }
                             let hash = body.sha256Fingerprint()
                             let json = #"{"url":"https://nostr.download/\#(hash).bin","sha256":"\#(hash)"}"#
                             return (Data(json.utf8), 201)
-                        case .blossomDMDownload:
+                        case .blossomEncryptedDownload:
                             let blob = try #require(uploadedEncryptedBlob.withLock { $0 })
                             return (blob, 200)
                         default:
@@ -1146,7 +1142,7 @@ struct BlossomEncryptedMediaServiceTests {
 
                 let service = BlossomMediaService(defaults: defaults, dependencies: deps)
 
-                let attachment = try await service.uploadImage(rawData: pngData, senderIdentity: sender)
+                let attachment = try await service.uploadImage(rawData: pngData, senderIdentity: sender, identityGeohash: nil)
                 _ = try await service.fetchVerifiedImage(for: attachment)
                 let descriptor = try await service.uploadEncryptedBlob(
                     plaintext: dmPlaintext,
@@ -1169,29 +1165,11 @@ struct BlossomEncryptedMediaServiceTests {
                 let expectedContexts: [TorURLSession.IsolationContext] = [
                     .blossomPublicUpload,
                     .blossomPublicDownload,
-                    .blossomDMUpload,
-                    .blossomDMDownload,
-                    .blossomDMDownload
+                    .blossomEncryptedUpload,
+                    .blossomEncryptedDownload,
+                    .blossomEncryptedDownload
                 ]
                 #expect(recordedContexts.withLock { $0 } == expectedContexts)
-
-                // Overriding `performRequest` clears `performIsolatedRequest` so legacy
-                // test doubles continue intercepting requests cleanly.
-                let legacyOverrideUsed = Box<Bool>(false)
-                var overriddenDeps = deps
-                overriddenDeps.performRequest = { _, _ in
-                    legacyOverrideUsed.withLock { $0 = true }
-                    return (Data(), 204)
-                }
-                #expect(overriddenDeps.performIsolatedRequest == nil)
-                let req = URLRequest(url: try #require(URL(string: "https://nostr.download/test")))
-                let (_, status) = try await overriddenDeps.executeRequest(
-                    req,
-                    maxBytes: 1024,
-                    isolationContext: .blossomDMUpload
-                )
-                #expect(legacyOverrideUsed.withLock { $0 })
-                #expect(status == 204)
             }
         }
     }
@@ -1222,8 +1200,8 @@ struct BlossomEncryptedMediaServiceTests {
             let sessions: [URLSession] = [
                 torURLSession.session(for: .blossomPublicUpload),
                 torURLSession.session(for: .blossomPublicDownload),
-                torURLSession.session(for: .blossomDMUpload),
-                torURLSession.session(for: .blossomDMDownload)
+                torURLSession.session(for: .blossomEncryptedUpload),
+                torURLSession.session(for: .blossomEncryptedDownload)
             ]
             #expect(Set(sessions.map { ObjectIdentifier($0) }).count == 4)
 
@@ -1246,12 +1224,24 @@ struct BlossomEncryptedMediaServiceTests {
                 // 1. Public image upload -> .blossomPublicUpload
                 let publicUploadStart = captured.withLock { $0.count }
                 do {
-                    _ = try await service.uploadImage(rawData: pngData, senderIdentity: sender)
+                    _ = try await service.uploadImage(rawData: pngData, senderIdentity: sender, identityGeohash: nil)
                     Issue.record("Expected loopback SOCKS5 refusal to fail uploadImage")
                 } catch {}
                 let publicUploadAuths = captured.withLock { Array($0.dropFirst(publicUploadStart)) }
                 #expect(!publicUploadAuths.isEmpty)
                 #expect(publicUploadAuths.allSatisfy { $0.username == "blossom-public-upload" && $0.password == epoch })
+
+                // 1b. Uploads with a cell identity -> .blossomGeoUpload(cell)
+                for cell in ["9q8yy", "u4pru"] {
+                    let geoUploadStart = captured.withLock { $0.count }
+                    do {
+                        _ = try await service.uploadImage(rawData: pngData, senderIdentity: sender, identityGeohash: cell)
+                        Issue.record("Expected loopback SOCKS5 refusal to fail uploadImage")
+                    } catch {}
+                    let geoUploadAuths = captured.withLock { Array($0.dropFirst(geoUploadStart)) }
+                    #expect(!geoUploadAuths.isEmpty)
+                    #expect(geoUploadAuths.allSatisfy { $0.username == "blossom-geo-upload:\(cell)" && $0.password == epoch })
+                }
 
                 // 2. Public image download -> .blossomPublicDownload
                 let publicAttachment = NostrProtocol.MediaAttachment(
@@ -1270,7 +1260,7 @@ struct BlossomEncryptedMediaServiceTests {
                 #expect(!publicDownloadAuths.isEmpty)
                 #expect(publicDownloadAuths.allSatisfy { $0.username == "blossom-public-download" && $0.password == epoch })
 
-                // 3. Private DM/group encrypted upload -> .blossomDMUpload
+                // 3. Private DM/group encrypted upload -> .blossomEncryptedUpload
                 let dmPlaintext = Data("wire-dm-payload-\(UUID().uuidString)".utf8)
                 let dmUploadStart = captured.withLock { $0.count }
                 do {
@@ -1284,9 +1274,9 @@ struct BlossomEncryptedMediaServiceTests {
                 } catch {}
                 let dmUploadAuths = captured.withLock { Array($0.dropFirst(dmUploadStart)) }
                 #expect(!dmUploadAuths.isEmpty)
-                #expect(dmUploadAuths.allSatisfy { $0.username == "blossom-dm-upload" && $0.password == epoch })
+                #expect(dmUploadAuths.allSatisfy { $0.username == "blossom-encrypted-upload" && $0.password == epoch })
 
-                // 4. Private DM/group encrypted download -> .blossomDMDownload
+                // 4. Private DM/group encrypted download -> .blossomEncryptedDownload
                 let sealed = try EncryptedRemoteMedia.seal(plaintext: dmPlaintext)
                 let dmDescriptor = EncryptedRemoteMediaDescriptor(
                     v: 1,
@@ -1305,8 +1295,60 @@ struct BlossomEncryptedMediaServiceTests {
                 } catch {}
                 let dmDownloadAuths = captured.withLock { Array($0.dropFirst(dmDownloadStart)) }
                 #expect(!dmDownloadAuths.isEmpty)
-                #expect(dmDownloadAuths.allSatisfy { $0.username == "blossom-dm-download" && $0.password == epoch })
+                #expect(dmDownloadAuths.allSatisfy { $0.username == "blossom-encrypted-download" && $0.password == epoch })
             }
+        }
+    }
+
+    @Test("The geohash session cache does not cancel an upload that is still running")
+    func geohashSessionEvictionDoesNotCancelRunningUpload() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let socksServer = try LoopbackSOCKS5AuthServer(holdsReplies: true)
+            defer { socksServer.cancel() }
+            try #require(await TestHelpers.waitUntil(
+                { socksServer.boundPort.withLock { $0 != nil } },
+                timeout: TestConstants.settleTimeout
+            ))
+            let port = try #require(socksServer.boundPort.withLock { $0 })
+
+            let torURLSession = TorURLSession(socksHost: "127.0.0.1", socksPort: Int(port), maxCachedGeoSessions: 1)
+            defer { torURLSession.rebuild() }
+            torURLSession.setProxyMode(useTor: true)
+
+            let (defaults, suiteName) = try makeIsolatedDefaults()
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            var liveDeps = BlossomMediaDependencies.makeLive(torURLSession: torURLSession)
+            liveDeps.awaitTorReady = { true }
+            liveDeps.isNetworkActivationAllowed = { true }
+            let service = BlossomMediaService(defaults: defaults, dependencies: liveDeps)
+            let sender = try NostrIdentity.generate()
+            let pngData = makeMinimalValidPNG()
+
+            let upload = Task {
+                try await service.uploadImage(rawData: pngData, senderIdentity: sender, identityGeohash: "9q8yy")
+            }
+            try #require(await TestHelpers.waitUntil(
+                { socksServer.heldReplyCount > 0 },
+                timeout: TestConstants.settleTimeout
+            ))
+
+            // Two newer cells push the cache past its limit of one session.
+            _ = torURLSession.session(for: .nostrGeo("u4pru"))
+            _ = torURLSession.session(for: .blossomGeoUpload("dr5ru"))
+
+            // The upload must end with the refusal of the proxy. An evicted
+            // session ends it with `CancellationError` instead.
+            socksServer.releaseReplies()
+            do {
+                _ = try await upload.value
+                Issue.record("Expected loopback SOCKS5 refusal to fail uploadImage")
+            } catch {
+                #expect(!(error is CancellationError))
+            }
+
+            // The finished upload releases its hold.
+            #expect(torURLSession.activeGeohashContextCount == 0)
+            #expect(torURLSession.cachedGeohashSessionCount == 1)
         }
     }
 
@@ -1330,7 +1372,7 @@ struct BlossomEncryptedMediaServiceTests {
                     dependencies: BlossomMediaDependencies(
                         awaitTorReady: { true },
                         isNetworkActivationAllowed: { true },
-                        performRequest: { _, _ in (ciphertext, 200) },
+                        performRequest: { _, _, _ in (ciphertext, 200) },
                         now: { Date() }
                     )
                 )
@@ -1469,7 +1511,7 @@ struct BlossomEncryptedMediaServiceTests {
                     dependencies: BlossomMediaDependencies(
                         awaitTorReady: { true },
                         isNetworkActivationAllowed: { true },
-                        performRequest: { _, _ in
+                        performRequest: { _, _, _ in
                             networkHits.withLock { $0 += 1 }
                             return (sealed.ciphertext, 200)
                         },
@@ -1533,8 +1575,22 @@ private final class LoopbackSOCKS5AuthServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "blossom.tor.socks5.test.server")
     let boundPort = OSAllocatedUnfairLock<UInt16?>(initialState: nil)
     let captured = OSAllocatedUnfairLock(initialState: [CapturedSocksAuth]())
+    /// Refusals that wait for `releaseReplies()`; `nil` sends them at once.
+    private let heldReplies: OSAllocatedUnfairLock<[@Sendable () -> Void]?>
 
-    init() throws {
+    var heldReplyCount: Int { heldReplies.withLock { $0?.count ?? 0 } }
+
+    func releaseReplies() {
+        let replies = heldReplies.withLock { held -> [@Sendable () -> Void] in
+            defer { held = nil }
+            return held ?? []
+        }
+        replies.forEach { $0() }
+    }
+
+    init(holdsReplies: Bool = false) throws {
+        let heldReplies = OSAllocatedUnfairLock<[@Sendable () -> Void]?>(initialState: holdsReplies ? [] : nil)
+        self.heldReplies = heldReplies
         let params = NWParameters.tcp
         params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
         let listener = try NWListener(using: params)
@@ -1589,10 +1645,17 @@ private final class LoopbackSOCKS5AuthServer: @unchecked Sendable {
                             captured.withLock { $0.append(CapturedSocksAuth(username: user, password: pass)) }
                             conn.send(content: Data([0x01, 0x00]), completion: .contentProcessed { _ in
                                 conn.receive(minimumIncompleteLength: 4, maximumLength: 520) { _, _, _, _ in
-                                    conn.send(
-                                        content: Data([0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]),
-                                        completion: .contentProcessed { _ in conn.cancel() }
-                                    )
+                                    let refuse: @Sendable () -> Void = {
+                                        conn.send(
+                                            content: Data([0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]),
+                                            completion: .contentProcessed { _ in conn.cancel() }
+                                        )
+                                    }
+                                    let isHeld = heldReplies.withLock { held in
+                                        held?.append(refuse)
+                                        return held != nil
+                                    }
+                                    if !isHeld { refuse() }
                                 }
                             })
                         }

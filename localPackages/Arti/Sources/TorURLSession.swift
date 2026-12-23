@@ -4,7 +4,7 @@ import Network
 /// Provides shared URLSessions that route traffic via Tor's SOCKS5 proxy
 /// when Tor is enforced/ready, with RFC 1929 per-context stream isolation so
 /// Nostr account DMs, per-geohash location channels, courier drops, relay
-/// directories, public vs. private DM Blossom media, Cashu mints, and Push
+/// directories, public vs. encrypted Blossom media, Cashu mints, and Push
 /// Gateway requests never share Tor circuits.
 public final class TorURLSession: @unchecked Sendable {
     public enum IsolationContext: Hashable, Sendable {
@@ -20,13 +20,19 @@ public final class TorURLSession: @unchecked Sendable {
         case nostrCourier
         case directory
         /// Legacy general Blossom context kept for backward compatibility.
-        /// Prefer `.blossomPublicUpload`, `.blossomPublicDownload`,
-        /// `.blossomDMUpload`, or `.blossomDMDownload` for stream separation.
+        /// Prefer `.blossomPublicUpload`, `.blossomGeoUpload`, `.blossomPublicDownload`,
+        /// `.blossomEncryptedUpload`, or `.blossomEncryptedDownload` for stream separation.
         case blossom
+        /// Public uploads signed with the account identity (the public handle).
         case blossomPublicUpload
+        /// Public uploads signed with the identity of one geohash cell. Each
+        /// cell has its own circuit, so a server cannot link the identities of
+        /// two cells by exit node.
+        case blossomGeoUpload(String)
         case blossomPublicDownload
-        case blossomDMUpload
-        case blossomDMDownload
+        /// Encrypted media of private chats: direct messages and private groups.
+        case blossomEncryptedUpload
+        case blossomEncryptedDownload
         case cashu
         case push
 
@@ -42,8 +48,8 @@ public final class TorURLSession: @unchecked Sendable {
             .blossom,
             .blossomPublicUpload,
             .blossomPublicDownload,
-            .blossomDMUpload,
-            .blossomDMDownload,
+            .blossomEncryptedUpload,
+            .blossomEncryptedDownload,
             .cashu,
             .push
         ]
@@ -70,12 +76,15 @@ public final class TorURLSession: @unchecked Sendable {
                 return "blossom"
             case .blossomPublicUpload:
                 return "blossom-public-upload"
+            case .blossomGeoUpload(let geohash):
+                let normalized = Self.normalizedGeohashToken(geohash)
+                return normalized.isEmpty ? "blossom-geo-upload" : "blossom-geo-upload:\(normalized)"
             case .blossomPublicDownload:
                 return "blossom-public-download"
-            case .blossomDMUpload:
-                return "blossom-dm-upload"
-            case .blossomDMDownload:
-                return "blossom-dm-download"
+            case .blossomEncryptedUpload:
+                return "blossom-encrypted-upload"
+            case .blossomEncryptedDownload:
+                return "blossom-encrypted-download"
             case .cashu:
                 return "cashu"
             case .push:
@@ -87,8 +96,10 @@ public final class TorURLSession: @unchecked Sendable {
         public var socksUsername: String { rawValue }
 
         public var isDynamicGeohash: Bool {
-            if case .nostrGeo = self { return true }
-            return false
+            switch self {
+            case .nostrGeo, .blossomGeoUpload: return true
+            default: return false
+            }
         }
 
         public static func == (lhs: IsolationContext, rhs: IsolationContext) -> Bool {
@@ -102,12 +113,13 @@ public final class TorURLSession: @unchecked Sendable {
                  (.blossom, .blossom),
                  (.blossomPublicUpload, .blossomPublicUpload),
                  (.blossomPublicDownload, .blossomPublicDownload),
-                 (.blossomDMUpload, .blossomDMUpload),
-                 (.blossomDMDownload, .blossomDMDownload),
+                 (.blossomEncryptedUpload, .blossomEncryptedUpload),
+                 (.blossomEncryptedDownload, .blossomEncryptedDownload),
                  (.cashu, .cashu),
                  (.push, .push):
                 return true
-            case (.nostrGeo(let a), .nostrGeo(let b)):
+            case (.nostrGeo(let a), .nostrGeo(let b)),
+                 (.blossomGeoUpload(let a), .blossomGeoUpload(let b)):
                 if a == b { return true }
                 return normalizedGeohashToken(a) == normalizedGeohashToken(b)
             default:
@@ -131,8 +143,11 @@ public final class TorURLSession: @unchecked Sendable {
             case .nostrFeed: hasher.combine(9 as UInt8)
             case .blossomPublicUpload: hasher.combine(10 as UInt8)
             case .blossomPublicDownload: hasher.combine(11 as UInt8)
-            case .blossomDMUpload: hasher.combine(12 as UInt8)
-            case .blossomDMDownload: hasher.combine(13 as UInt8)
+            case .blossomEncryptedUpload: hasher.combine(12 as UInt8)
+            case .blossomEncryptedDownload: hasher.combine(13 as UInt8)
+            case .blossomGeoUpload(let geohash):
+                hasher.combine(14 as UInt8)
+                hasher.combine(Self.normalizedGeohashToken(geohash))
             }
         }
 
@@ -199,13 +214,14 @@ public final class TorURLSession: @unchecked Sendable {
     // allocated until that mode is actually active.
     private var defaultSession: URLSession?
     private var torSessions: [IsolationContext: URLSession] = [:]
-    // Bounded LRU of dynamic `.nostrGeo` sessions so hopping across many
-    // geohashes cannot accumulate ephemeral URLSession instances unboundedly.
+    // Bounded LRU of dynamic geohash sessions (`.nostrGeo`, `.blossomGeoUpload`)
+    // so hopping across many geohashes cannot accumulate ephemeral URLSession
+    // instances unboundedly.
     private var geoTorSessions: [IsolationContext: URLSession] = [:]
     private var geoLRUOrder: [IsolationContext] = []
-    // Reference counts of dynamic `.nostrGeo` contexts with active live
-    // WebSocket pools so the LRU cap evicts only idle sessions and never tears
-    // down live subscriptions when >`maxCachedGeoSessions` geohashes are open.
+    // Reference counts of dynamic geohash contexts with live WebSocket pools or
+    // running uploads so the LRU cap evicts only idle sessions and never tears
+    // down live work when >`maxCachedGeoSessions` geohashes are open.
     private var activeGeoContextCounts: [IsolationContext: Int] = [:]
     private var isolationEpochNonce: String = UUID().uuidString
     private var contextCircuitGenerations: [IsolationContext: UInt64] = [:]
@@ -277,23 +293,24 @@ public final class TorURLSession: @unchecked Sendable {
         return isolationToken
     }
 
-    /// Number of dynamic `.nostrGeo` Tor sessions currently cached.
+    /// Number of dynamic geohash Tor sessions currently cached.
     public var cachedGeohashSessionCount: Int {
         lock.lock()
         defer { lock.unlock() }
         return geoTorSessions.count
     }
 
-    /// Number of distinct dynamic `.nostrGeo` contexts currently marked active.
+    /// Number of distinct dynamic geohash contexts currently marked active.
     public var activeGeohashContextCount: Int {
         lock.lock()
         defer { lock.unlock() }
         return activeGeoContextCounts.count
     }
 
-    /// Marks a dynamic `.nostrGeo` isolation context as actively holding live
+    /// Marks a dynamic geohash isolation context as actively holding live
     /// connections (refcounted) so LRU eviction never invalidates its `URLSession`
-    /// while subscriptions or WebSockets remain open.
+    /// while subscriptions, WebSockets, or uploads remain open. Call it before
+    /// `session(for:)`.
     public func markContextActive(_ context: IsolationContext) {
         guard context.isDynamicGeohash else { return }
         lock.lock()
@@ -301,8 +318,8 @@ public final class TorURLSession: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Releases one active-use hold on a dynamic `.nostrGeo` isolation context.
-    /// If the cache exceeds `maxCachedGeoSessions`, oldest idle `.nostrGeo`
+    /// Releases one active-use hold on a dynamic geohash isolation context.
+    /// If the cache exceeds `maxCachedGeoSessions`, oldest idle geohash
     /// sessions are evicted and invalidated immediately.
     public func markContextIdle(_ context: IsolationContext) {
         guard context.isDynamicGeohash else { return }
@@ -483,10 +500,12 @@ public final class TorURLSession: @unchecked Sendable {
         evicted?.invalidateAndCancel()
     }
 
-    // Evicts all cached `.nostrGeo` sessions except those in `retainedGeohashes`.
+    // Evicts all cached geohash sessions except those in `retainedGeohashes`.
     // periphery:ignore - public API on Tor package exercised by TorTests
     public func evictGeohashSessions(keeping retainedGeohashes: Set<String> = []) {
-        let retainedContexts = Set(retainedGeohashes.map { IsolationContext.nostrGeo($0) })
+        let retainedContexts = Set(retainedGeohashes.flatMap { geohash -> [IsolationContext] in
+            [.nostrGeo(geohash), .blossomGeoUpload(geohash)]
+        })
         let evicted: [URLSession] = {
             lock.lock()
             defer { lock.unlock() }

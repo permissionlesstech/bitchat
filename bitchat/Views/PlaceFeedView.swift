@@ -248,6 +248,19 @@ struct PlaceFeedView: View {
         pendingAttachments.removeAll()
     }
 
+    /// Returns the upload identity together with the geohash it was derived for
+    /// (`nil` for the public handle), so the Tor circuit always matches the key.
+    static func uploadSigner(
+        usePublicHandle: Bool,
+        geohash: String,
+        idBridge: NostrIdentityBridge
+    ) throws -> (identity: NostrIdentity, geohash: String?) {
+        if usePublicHandle, let persistent = try idBridge.getCurrentNostrIdentity() {
+            return (persistent, nil)
+        }
+        return (try idBridge.deriveIdentity(forGeohash: geohash), geohash)
+    }
+
     private func startMediaUpload(prepareData: @escaping @Sendable () async -> Data?) {
         let targetIdentityMode = identityMode
         let usePublicHandle = targetIdentityMode == .publicHandle && viewServices.nostrProfileStore.isPublicHandleEnabled
@@ -271,15 +284,15 @@ struct PlaceFeedView: View {
                 return
             }
             do {
-                let identity: NostrIdentity
-                if usePublicHandle, let persistent = try identityBridge.getCurrentNostrIdentity() {
-                    identity = persistent
-                } else {
-                    identity = try identityBridge.deriveIdentity(forGeohash: targetGeohash)
-                }
+                let signer = try Self.uploadSigner(
+                    usePublicHandle: usePublicHandle,
+                    geohash: targetGeohash,
+                    idBridge: identityBridge
+                )
                 let attachment = try await blossomService.uploadImage(
                     rawData: rawData,
-                    senderIdentity: identity
+                    senderIdentity: signer.identity,
+                    identityGeohash: signer.geohash
                 )
                 guard !Task.isCancelled else {
                     await MainActor.run {

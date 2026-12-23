@@ -68,68 +68,18 @@ enum BlossomMediaError: Error, LocalizedError, Equatable {
 }
 
 struct BlossomMediaDependencies: Sendable {
-    typealias PerformRequest = @Sendable (URLRequest, Int) async throws -> (Data, Int)
-    typealias PerformIsolatedRequest = @Sendable (URLRequest, Int, TorURLSession.IsolationContext) async throws -> (Data, Int)
-
     var awaitTorReady: @Sendable () async -> Bool
     var isNetworkActivationAllowed: @MainActor @Sendable () -> Bool
-    var performRequest: PerformRequest {
-        didSet {
-            // Keep legacy 2-arg test overrides working even if copied from a base
-            // dependency value that previously set `performIsolatedRequest`.
-            performIsolatedRequest = nil
-        }
-    }
-    var performIsolatedRequest: PerformIsolatedRequest?
+    /// Sends a request with a response size limit on the Tor circuit of the
+    /// given context. Every caller names the context, so encrypted media cannot
+    /// use a public circuit by default.
+    var performRequest: @Sendable (URLRequest, Int, TorURLSession.IsolationContext) async throws -> (Data, Int)
     var now: @Sendable () -> Date
-
-    init(
-        awaitTorReady: @escaping @Sendable () async -> Bool,
-        isNetworkActivationAllowed: @escaping @MainActor @Sendable () -> Bool,
-        performRequest: @escaping PerformRequest,
-        performIsolatedRequest: PerformIsolatedRequest? = nil,
-        now: @escaping @Sendable () -> Date
-    ) {
-        self.awaitTorReady = awaitTorReady
-        self.isNetworkActivationAllowed = isNetworkActivationAllowed
-        self.performRequest = performRequest
-        self.performIsolatedRequest = performIsolatedRequest
-        self.now = now
-    }
-
-    func executeRequest(
-        _ request: URLRequest,
-        maxBytes: Int,
-        isolationContext: TorURLSession.IsolationContext
-    ) async throws -> (Data, Int) {
-        if let performIsolatedRequest {
-            return try await performIsolatedRequest(request, maxBytes, isolationContext)
-        }
-        return try await performRequest(request, maxBytes)
-    }
 
     static let live = makeLive(torURLSession: .shared)
 
     static func makeLive(torURLSession: TorURLSession) -> BlossomMediaDependencies {
-        let performWithContext: PerformIsolatedRequest = { request, maxBytes, isolationContext in
-            let isUnauthenticatedGet = (request.httpMethod ?? "GET").uppercased() == "GET"
-                && request.value(forHTTPHeaderField: "Authorization") == nil
-            do {
-                let (data, http) = try await BoundedHTTPDataReader.fetchResponse(
-                    request: request,
-                    using: torURLSession,
-                    context: isolationContext,
-                    maximumBytes: maxBytes,
-                    allowValidatedHTTPSRedirects: isUnauthenticatedGet
-                )
-                return (data, http.statusCode)
-            } catch let error as URLError where error.code == .dataLengthExceedsMaximum {
-                throw BlossomMediaError.payloadTooLarge
-            } catch let error as URLError where error.code == .badServerResponse {
-                throw BlossomMediaError.invalidResponse
-            }
-        }
-        return BlossomMediaDependencies(
+        BlossomMediaDependencies(
             awaitTorReady: {
                 guard NetworkActivationService.persistedTorPreference() else { return true }
                 guard await TorManager.shared.awaitReady() else { return false }
@@ -138,10 +88,29 @@ struct BlossomMediaDependencies: Sendable {
             isNetworkActivationAllowed: {
                 NetworkActivationService.shared.activationAllowed
             },
-            performRequest: { request, maxBytes in
-                try await performWithContext(request, maxBytes, .blossomPublicDownload)
+            performRequest: { request, maxBytes, isolationContext in
+                // Hold a geohash session while the request runs. Without the
+                // hold, the session cache can evict it and cancel the upload.
+                // This does nothing for the other contexts.
+                torURLSession.markContextActive(isolationContext)
+                defer { torURLSession.markContextIdle(isolationContext) }
+                let isUnauthenticatedGet = (request.httpMethod ?? "GET").uppercased() == "GET"
+                    && request.value(forHTTPHeaderField: "Authorization") == nil
+                do {
+                    let (data, http) = try await BoundedHTTPDataReader.fetchResponse(
+                        request: request,
+                        using: torURLSession,
+                        context: isolationContext,
+                        maximumBytes: maxBytes,
+                        allowValidatedHTTPSRedirects: isUnauthenticatedGet
+                    )
+                    return (data, http.statusCode)
+                } catch let error as URLError where error.code == .dataLengthExceedsMaximum {
+                    throw BlossomMediaError.payloadTooLarge
+                } catch let error as URLError where error.code == .badServerResponse {
+                    throw BlossomMediaError.invalidResponse
+                }
             },
-            performIsolatedRequest: performWithContext,
             now: { Date() }
         )
     }
@@ -548,10 +517,10 @@ final class BlossomMediaService {
             request.setValue(authHeader, forHTTPHeaderField: "Authorization")
 
             do {
-                let (responseData, statusCode) = try await dependencies.executeRequest(
+                let (responseData, statusCode) = try await dependencies.performRequest(
                     request,
-                    maxBytes: 64 * 1024,
-                    isolationContext: isolationContext
+                    64 * 1024,
+                    isolationContext
                 )
                 guard panicGeneration == generation, !Task.isCancelled else {
                     throw CancellationError()
@@ -610,9 +579,13 @@ final class BlossomMediaService {
 
     /// Uploads EXIF-stripped JPEG bytes to the configured Blossom server using
     /// a signed BUD-02 kind-24242 auth header over Tor (fail-closed when Tor is on).
+    ///
+    /// `identityGeohash` is the cell that `senderIdentity` was derived for, or
+    /// `nil` for the account identity. Each cell uploads on its own circuit.
     func uploadImage(
         rawData: Data,
-        senderIdentity: NostrIdentity
+        senderIdentity: NostrIdentity,
+        identityGeohash: String?
     ) async throws -> NostrProtocol.MediaAttachment {
         let generation = panicGeneration
         guard dependencies.isNetworkActivationAllowed() else {
@@ -651,7 +624,7 @@ final class BlossomMediaService {
             sha256Hex: sha256Hex,
             contentType: "image/jpeg",
             timeoutInterval: 30,
-            isolationContext: .blossomPublicUpload,
+            isolationContext: identityGeohash.map { .blossomGeoUpload($0) } ?? .blossomPublicUpload,
             makeSenderIdentity: { senderIdentity },
             candidateBaseURLs: target.urls,
             isCustomServer: target.isCustomServer,
@@ -698,10 +671,10 @@ final class BlossomMediaService {
         request.httpMethod = "GET"
         request.timeoutInterval = 30
 
-        let (data, statusCode) = try await dependencies.executeRequest(
+        let (data, statusCode) = try await dependencies.performRequest(
             request,
-            maxBytes: Self.maxDownloadBytes,
-            isolationContext: .blossomPublicDownload
+            Self.maxDownloadBytes,
+            .blossomPublicDownload
         )
         guard panicGeneration == wipeGen else {
             throw CancellationError()
@@ -1502,7 +1475,7 @@ final class BlossomMediaService {
             sha256Hex: sealed.cipherSha256Hex,
             contentType: "application/octet-stream",
             timeoutInterval: 45,
-            isolationContext: .blossomDMUpload,
+            isolationContext: .blossomEncryptedUpload,
             makeSenderIdentity: {
                 target.isCustomServer ? senderIdentity : try NostrIdentity.generate()
             },
@@ -1599,10 +1572,10 @@ final class BlossomMediaService {
         request.httpMethod = "GET"
         request.timeoutInterval = 45
 
-        let (ciphertext, statusCode) = try await dependencies.executeRequest(
+        let (ciphertext, statusCode) = try await dependencies.performRequest(
             request,
-            maxBytes: Self.maxDownloadBytes,
-            isolationContext: .blossomDMDownload
+            Self.maxDownloadBytes,
+            .blossomEncryptedDownload
         )
         guard isDownloadValid(panicGen: generation, token: downloadToken) else {
             throw CancellationError()

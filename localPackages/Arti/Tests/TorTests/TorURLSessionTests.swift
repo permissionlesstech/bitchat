@@ -22,8 +22,8 @@ struct TorURLSessionTests {
         #expect(TorURLSession.IsolationContext.blossom.socksUsername == "blossom")
         #expect(TorURLSession.IsolationContext.blossomPublicUpload.socksUsername == "blossom-public-upload")
         #expect(TorURLSession.IsolationContext.blossomPublicDownload.socksUsername == "blossom-public-download")
-        #expect(TorURLSession.IsolationContext.blossomDMUpload.socksUsername == "blossom-dm-upload")
-        #expect(TorURLSession.IsolationContext.blossomDMDownload.socksUsername == "blossom-dm-download")
+        #expect(TorURLSession.IsolationContext.blossomEncryptedUpload.socksUsername == "blossom-encrypted-upload")
+        #expect(TorURLSession.IsolationContext.blossomEncryptedDownload.socksUsername == "blossom-encrypted-download")
         #expect(TorURLSession.IsolationContext.nostrGeo(" 9Q8YY ") == .nostrGeo("9q8yy"))
 
         var seen: [ObjectIdentifier] = []
@@ -141,6 +141,63 @@ struct TorURLSessionTests {
         #expect(manager.cachedGeohashSessionCount == 3)
     }
 
+    @Test func blossomGeoUploadsUseOneCircuitPerCell() {
+        let manager = TorURLSession(socksHost: "127.0.0.1", socksPort: 39050)
+        manager.setProxyMode(useTor: true)
+        typealias Context = TorURLSession.IsolationContext
+
+        #expect(Context.blossomGeoUpload("9q8yy").socksUsername == "blossom-geo-upload:9q8yy")
+        #expect(Context.blossomGeoUpload("u4pru").socksUsername == "blossom-geo-upload:u4pru")
+        #expect(Context.blossomGeoUpload("").socksUsername == "blossom-geo-upload")
+
+        // The same cell reuses its session, also when the case differs.
+        let cell = manager.session(for: .blossomGeoUpload("9q8yy"))
+        #expect(manager.session(for: .blossomGeoUpload(" 9Q8YY ")) === cell)
+
+        // Another cell, the public handle and the Nostr traffic of the same
+        // cell never share that session.
+        #expect(manager.session(for: .blossomGeoUpload("u4pru")) !== cell)
+        #expect(manager.session(for: .blossomPublicUpload) !== cell)
+        #expect(manager.session(for: .nostrGeo("9q8yy")) !== cell)
+
+        // Leaving a Nostr channel does not touch the upload session of its cell.
+        manager.evictSession(for: .nostrGeo("9q8yy"))
+        #expect(manager.session(for: .blossomGeoUpload("9q8yy")) === cell)
+        manager.evictGeohashSessions(keeping: ["9q8yy"])
+        #expect(manager.session(for: .blossomGeoUpload("9q8yy")) === cell)
+        #expect(manager.cachedGeohashSessionCount == 1)
+    }
+
+    @Test func blossomGeoUploadsAndLiveNostrSessionsDoNotEvictEachOther() {
+        let manager = TorURLSession(
+            socksHost: "127.0.0.1",
+            socksPort: 39050,
+            maxCachedGeoSessions: 2
+        )
+        manager.setProxyMode(useTor: true)
+
+        let liveGeohashes = ["9q8y0", "9q8y1"]
+        var liveSessions: [String: URLSession] = [:]
+        for geohash in liveGeohashes {
+            manager.markContextActive(.nostrGeo(geohash))
+            liveSessions[geohash] = manager.session(for: .nostrGeo(geohash))
+        }
+
+        // Uploads from many cells fill the cache past its limit.
+        for geohash in ["u4pr0", "u4pr1", "u4pr2"] {
+            manager.markContextActive(.blossomGeoUpload(geohash))
+            let upload = manager.session(for: .blossomGeoUpload(geohash))
+            _ = manager.session(for: .nostrGeo("dr5ru"))
+            #expect(manager.session(for: .blossomGeoUpload(geohash)) === upload)
+            manager.markContextIdle(.blossomGeoUpload(geohash))
+        }
+
+        for geohash in liveGeohashes {
+            #expect(manager.session(for: .nostrGeo(geohash)) === liveSessions[geohash])
+        }
+        #expect(manager.cachedGeohashSessionCount == 2)
+    }
+
     @Test func rebuildRotatesEpochNonceAndInvalidatesCachedSessions() {
         let manager = TorURLSession(socksHost: "127.0.0.1", socksPort: 39050)
         manager.setProxyMode(useTor: true)
@@ -152,8 +209,8 @@ struct TorURLSessionTests {
         let initialBlossom = manager.session(for: .blossom)
         let initialBlossomPublicUpload = manager.session(for: .blossomPublicUpload)
         let initialBlossomPublicDownload = manager.session(for: .blossomPublicDownload)
-        let initialBlossomDMUpload = manager.session(for: .blossomDMUpload)
-        let initialBlossomDMDownload = manager.session(for: .blossomDMDownload)
+        let initialBlossomEncryptedUpload = manager.session(for: .blossomEncryptedUpload)
+        let initialBlossomEncryptedDownload = manager.session(for: .blossomEncryptedDownload)
         #expect(manager.cachedGeohashSessionCount == 1)
 
         manager.rebuild()
@@ -166,8 +223,8 @@ struct TorURLSessionTests {
         let rebuiltBlossom = manager.session(for: .blossom)
         let rebuiltBlossomPublicUpload = manager.session(for: .blossomPublicUpload)
         let rebuiltBlossomPublicDownload = manager.session(for: .blossomPublicDownload)
-        let rebuiltBlossomDMUpload = manager.session(for: .blossomDMUpload)
-        let rebuiltBlossomDMDownload = manager.session(for: .blossomDMDownload)
+        let rebuiltBlossomEncryptedUpload = manager.session(for: .blossomEncryptedUpload)
+        let rebuiltBlossomEncryptedDownload = manager.session(for: .blossomEncryptedDownload)
 
         #expect(rotatedEpoch != initialEpoch)
         #expect(rebuiltDM !== initialDM)
@@ -176,8 +233,8 @@ struct TorURLSessionTests {
         #expect(rebuiltBlossom !== initialBlossom)
         #expect(rebuiltBlossomPublicUpload !== initialBlossomPublicUpload)
         #expect(rebuiltBlossomPublicDownload !== initialBlossomPublicDownload)
-        #expect(rebuiltBlossomDMUpload !== initialBlossomDMUpload)
-        #expect(rebuiltBlossomDMDownload !== initialBlossomDMDownload)
+        #expect(rebuiltBlossomEncryptedUpload !== initialBlossomEncryptedUpload)
+        #expect(rebuiltBlossomEncryptedDownload !== initialBlossomEncryptedDownload)
     }
 
     @Test func rebuildPreservesActiveGeohashContextHoldsAcrossSessionInvalidation() {

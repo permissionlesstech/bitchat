@@ -550,7 +550,7 @@ struct ProductPolishTests {
             dependencies: BlossomMediaDependencies(
                 awaitTorReady: { true },
                 isNetworkActivationAllowed: { true },
-                performRequest: { request, _ in
+                performRequest: { request, _, _ in
                     let body = try #require(request.httpBody)
                     let hash = body.sha256Fingerprint()
                     let payload = #"{"url":"https://nostr.download/\#(hash)","sha256":"\#(hash)"}"#
@@ -644,7 +644,7 @@ struct ProductPolishTests {
                     dependencies: BlossomMediaDependencies(
                         awaitTorReady: { true },
                         isNetworkActivationAllowed: { true },
-                        performRequest: { _, _ in
+                        performRequest: { _, _, _ in
                             await MainActor.run {
                                 _ = serviceRef?.resetForPanic()
                             }
@@ -696,7 +696,7 @@ struct ProductPolishTests {
                 dependencies: BlossomMediaDependencies(
                     awaitTorReady: { true },
                     isNetworkActivationAllowed: { true },
-                    performRequest: { _, _ in
+                    performRequest: { _, _, _ in
                         await MainActor.run {
                             serviceRef?.invalidateEncryptedMediaCache(for: descriptor)
                         }
@@ -767,7 +767,7 @@ struct ProductPolishTests {
                     dependencies: BlossomMediaDependencies(
                         awaitTorReady: { true },
                         isNetworkActivationAllowed: { true },
-                        performRequest: { _, _ in
+                        performRequest: { _, _, _ in
                             await MainActor.run {
                                 _ = serviceRef?.invalidateAndClearEncryptedRemoteMediaCache()
                             }
@@ -823,7 +823,7 @@ struct ProductPolishTests {
                         dependencies: BlossomMediaDependencies(
                             awaitTorReady: { true },
                             isNetworkActivationAllowed: { true },
-                            performRequest: { _, _ in
+                            performRequest: { _, _, _ in
                                 BlossomMediaService.clearEncryptedRemoteMediaCache()
                                 return (sealed.ciphertext, 200)
                             },
@@ -874,7 +874,7 @@ struct ProductPolishTests {
                     dependencies: BlossomMediaDependencies(
                         awaitTorReady: { true },
                         isNetworkActivationAllowed: { true },
-                        performRequest: { _, _ in
+                        performRequest: { _, _, _ in
                             BlossomMediaService.removeCachedDecryptedFile(for: descriptor)
                             return (sealed.ciphertext, 200)
                         },
@@ -1008,7 +1008,7 @@ struct ProductPolishTests {
                     dependencies: BlossomMediaDependencies(
                         awaitTorReady: { true },
                         isNetworkActivationAllowed: { true },
-                        performRequest: { _, _ in
+                        performRequest: { _, _, _ in
                             BlossomMediaService.pruneEncryptedRemoteMediaCache(
                                 retaining: [keptDesc]
                             )
@@ -1041,7 +1041,7 @@ struct ProductPolishTests {
                     dependencies: BlossomMediaDependencies(
                         awaitTorReady: { true },
                         isNetworkActivationAllowed: { true },
-                        performRequest: { _, _ in
+                        performRequest: { _, _, _ in
                             BlossomMediaService.pruneEncryptedRemoteMediaCache(
                                 retaining: [keptDesc]
                             )
@@ -1078,7 +1078,7 @@ struct ProductPolishTests {
                     dependencies: BlossomMediaDependencies(
                         awaitTorReady: { true },
                         isNetworkActivationAllowed: { true },
-                        performRequest: { _, _ in
+                        performRequest: { _, _, _ in
                             BlossomMediaService.removeCachedDecryptedFileOnly(for: collidingPNGDesc)
                             return (keptSealed.ciphertext, 200)
                         },
@@ -1097,7 +1097,7 @@ struct ProductPolishTests {
                     dependencies: BlossomMediaDependencies(
                         awaitTorReady: { true },
                         isNetworkActivationAllowed: { true },
-                        performRequest: { _, _ in
+                        performRequest: { _, _, _ in
                             BlossomMediaService.removeCachedDecryptedFileOnly(for: collidingPNGDesc)
                             return (keptSealed.ciphertext, 200)
                         },

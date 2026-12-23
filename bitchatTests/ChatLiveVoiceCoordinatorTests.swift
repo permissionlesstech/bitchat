@@ -1823,7 +1823,7 @@ struct ChatLiveVoiceCoordinatorTests {
                     dependencies: BlossomMediaDependencies(
                         awaitTorReady: { true },
                         isNetworkActivationAllowed: { true },
-                        performRequest: { _, _ in
+                        performRequest: { _, _, _ in
                             fetchCount.increment()
                             return (sealed.ciphertext, 200)
                         },
@@ -1975,7 +1975,7 @@ struct ChatLiveVoiceCoordinatorTests {
                     dependencies: BlossomMediaDependencies(
                         awaitTorReady: { true },
                         isNetworkActivationAllowed: { true },
-                        performRequest: { _, _ in
+                        performRequest: { _, _, _ in
                             try await withCheckedThrowingContinuation { gate.pause($0) }
                         },
                         now: { Date() }
@@ -2093,7 +2093,7 @@ struct ChatLiveVoiceCoordinatorTests {
                     dependencies: BlossomMediaDependencies(
                         awaitTorReady: { true },
                         isNetworkActivationAllowed: { true },
-                        performRequest: { _, _ in
+                        performRequest: { _, _, _ in
                             try await withCheckedThrowingContinuation { cont in
                                 gate.pause(cont)
                             }

@@ -346,7 +346,7 @@ struct GroupNoiseBlossomFixTests {
                     dependencies: BlossomMediaDependencies(
                         awaitTorReady: { true },
                         isNetworkActivationAllowed: { true },
-                        performRequest: { _, _ in (sealed.ciphertext, 200) },
+                        performRequest: { _, _, _ in (sealed.ciphertext, 200) },
                         now: { Date() }
                     )
                 )
