@@ -77,14 +77,13 @@ final class ChatMessageFormatter {
         let isSelf = isSelfMessage(message)
 
         let isDark = colorScheme == .dark
-        let isVerifiedSender = !isSelf && isVerifiedSender(of: message)
         let selfColor = PeerColorContrast.selfColor(isDark: isDark)
         let baseColor: Color = isSelf ? selfColor : peerColor(for: message, isDark: isDark)
         // The text shows the sender's color and highlights mentions of my
         // nickname. Both can change after the first draw (a geochat sender
         // joins the roster; a rename), so both are part of the key. The
         // cache lives in memory only, so the color's hash can stand for it.
-        let cacheVariant = theme.formatCacheVariant + (isVerifiedSender ? "-vf" : "")
+        let cacheVariant = theme.formatCacheVariant
             + "|\(baseColor.hashValue)|" + viewModel.nickname
         if let cachedText = MessageRenderCache.shared.formattedText(for: message, isDark: isDark, isSelf: isSelf, variant: cacheVariant) {
             return cachedText
@@ -109,12 +108,9 @@ final class ChatMessageFormatter {
                 suffixStyle[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = baseColor.opacity(0.6)
                 result.append(AttributedString(suffix).mergingAttributes(suffixStyle))
             }
-            // Private rows never get the inline ✓: a 1:1 DM shows verification
-            // in its header, and a group row shows a seal before the name
-            // (`MessageLeadingBadges`).
-            if isVerifiedSender, !message.isPrivate {
-                appendVerifiedSeal(to: &result, baseColor: baseColor, design: design)
-            }
+            // The verified mark is never text here: a nickname is text a
+            // stranger chose, so it could spell the mark out. The row draws
+            // the seal as an image before the name (`MessageLeadingBadges`).
             result.append(AttributedString("> ").mergingAttributes(senderStyle))
 
             let content = MessageInteractionCodec.parseReply(from: message.content)?.body ?? message.content
@@ -404,14 +400,13 @@ final class ChatMessageFormatter {
     static let modernHeaderCacheNamespace = "mhdr:"
 
     /// Formats a sender label without IRC `<@` / `>` brackets for modern
-    /// Liquid Glass chat bubbles (clean display name + muted `#suffix` + verified seal).
+    /// Liquid Glass chat bubbles (clean display name + muted `#suffix`).
     func formatModernSenderName(_ message: BitchatMessage, colorScheme: ColorScheme, theme: AppTheme = .liquidGlass) -> AttributedString {
         let design = theme.bodyFontDesign
         let isSelf = isSelfMessage(message)
         let isDark = colorScheme == .dark
-        let isVerifiedSender = !isSelf && isVerifiedSender(of: message)
         let baseColor: Color = isSelf ? PeerColorContrast.selfColor(isDark: isDark) : peerColor(for: message, isDark: isDark)
-        let cacheVariant = Self.modernHeaderCacheNamespace + theme.formatCacheVariant + (isVerifiedSender ? "-vf" : "")
+        let cacheVariant = Self.modernHeaderCacheNamespace + theme.formatCacheVariant
             + "|\(baseColor.hashValue)"
         if let cached = MessageRenderCache.shared.formattedText(for: message, isDark: isDark, isSelf: isSelf, variant: cacheVariant) {
             return cached
@@ -432,9 +427,6 @@ final class ChatMessageFormatter {
             suffixStyle[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = baseColor.opacity(0.6)
             suffixStyle[AttributeScopes.SwiftUIAttributes.FontAttribute.self] = .bitchatSystem(size: 11, weight: .medium, design: design)
             result.append(AttributedString(suffix).mergingAttributes(suffixStyle))
-        }
-        if isVerifiedSender, !message.isPrivate {
-            appendVerifiedSeal(to: &result, baseColor: baseColor, design: design)
         }
         MessageRenderCache.shared.setFormattedText(result, for: message, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
         return result
@@ -674,12 +666,11 @@ final class ChatMessageFormatter {
         let isSelf = isSelfMessage(message)
 
         let isDark = colorScheme == .dark
-        let isVerifiedSender = !isSelf && isVerifiedSender(of: message)
         let baseColor: Color = isSelf ? PeerColorContrast.selfColor(isDark: isDark) : peerColor(for: message, isDark: isDark)
         // Same key ingredients as the full-text cache, minus my nickname (a
         // header has no mentions), in a namespace of its own so a header and
         // a full text never answer each other's lookups.
-        let cacheVariant = Self.headerCacheNamespace + theme.formatCacheVariant + (isVerifiedSender ? "-vf" : "")
+        let cacheVariant = Self.headerCacheNamespace + theme.formatCacheVariant
             + "|\(baseColor.hashValue)"
         if let cachedHeader = MessageRenderCache.shared.formattedText(for: message, isDark: isDark, isSelf: isSelf, variant: cacheVariant) {
             return cachedHeader
@@ -710,9 +701,6 @@ final class ChatMessageFormatter {
             var suffixStyle = senderStyle
             suffixStyle[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = baseColor.opacity(0.6)
             result.append(AttributedString(suffix).mergingAttributes(suffixStyle))
-        }
-        if isVerifiedSender, !message.isPrivate {
-            appendVerifiedSeal(to: &result, baseColor: baseColor, design: design)
         }
         result.append(AttributedString("> ").mergingAttributes(senderStyle))
         MessageRenderCache.shared.setFormattedText(result, for: message, isDark: isDark, isSelf: isSelf, variant: cacheVariant)
@@ -826,31 +814,6 @@ final class ChatMessageFormatter {
 }
 
 private extension ChatMessageFormatter {
-    /// Whether the message sender has a fingerprint the user has verified.
-    /// Used for the in-chat seal next to `<@name>` so verification is visible
-    /// without opening the fingerprint sheet (#1439).
-    func isVerifiedSender(of message: BitchatMessage) -> Bool {
-        guard let viewModel,
-              let peerID = message.senderPeerID,
-              let fingerprint = viewModel.getFingerprint(for: peerID) else {
-            return false
-        }
-        return viewModel.peerIdentityStore.isVerified(fingerprint)
-    }
-
-    func appendVerifiedSeal(
-        to result: inout AttributedString,
-        baseColor: Color,
-        design: Font.Design
-    ) {
-        // Match the peer-list verified seal: filled checkmark in the sender tint.
-        let sealStyle = AttributeContainer.chatStyle(
-            foregroundColor: baseColor,
-            font: .bitchatSystem(size: 11, weight: .semibold, design: design)
-        )
-        result.append(AttributedString(" ✓").mergingAttributes(sealStyle))
-    }
-
     func peerColor(for message: BitchatMessage, isDark: Bool) -> Color {
         if let spid = message.senderPeerID {
             if spid.isGeoChat || spid.isGeoDM {

@@ -280,19 +280,56 @@ struct ConversationUIModelTests {
         transport.peerFingerprints[Self.peerID] = "namesake-fingerprint"
         viewModel.peerIdentityStore.setVerified("namesake-fingerprint", verified: true)
 
-        // Public mesh rows mark a verified namesake with ✓ so they stay
-        // distinct from an impersonator; private rows omit per-row badges
+        // Public mesh rows mark a verified namesake with the seal so they
+        // stay distinct from an impersonator; 1:1 rows omit per-row badges
         // since verification is shown in the chat header.
-        let publicFromNamesake = String(uiModel.formatMessage(row("alice", Self.peerID, isPrivate: false), colorScheme: .dark, theme: .matrix).characters)
-        let publicFromMe = String(uiModel.formatMessage(row("alice", Self.myPeerID, isPrivate: false), colorScheme: .dark, theme: .matrix).characters)
-        let privateFromNamesake = String(uiModel.formatMessage(row("alice", Self.peerID, isPrivate: true), colorScheme: .dark, theme: .matrix).characters)
-        #expect(publicFromNamesake.contains("✓"))
-        #expect(!publicFromMe.contains("✓"))
-        #expect(!privateFromNamesake.contains("✓"))
+        #expect(uiModel.showsVerifiedSeal(for: row("alice", Self.peerID), in: nil))
+        #expect(!uiModel.showsVerifiedSeal(for: row("alice", Self.myPeerID), in: nil))
+        #expect(!uiModel.showsVerifiedSeal(for: row("alice", Self.peerID, isPrivate: true), in: nil))
+        #expect(!uiModel.showsVerifiedSeal(for: row("alice", Self.peerID, isPrivate: true), in: Self.peerID))
     }
 
     @Test @MainActor
-    func verifiedSealShowsOnGroupRowsOnly() {
+    func publicVerifiedMarkIsNotTextANicknameCanCarry() {
+        let (viewModel, transport) = makeChatViewModel(nickname: "me")
+        let uiModel = makeUIModel(for: viewModel)
+        let stranger = PeerID(str: "1122334455667788")
+        transport.peerFingerprints[Self.peerID] = "alice-fingerprint"
+        transport.peerFingerprints[stranger] = "stranger-fingerprint"
+        viewModel.peerIdentityStore.setVerified("alice-fingerprint", verified: true)
+
+        let fromVerified = row("alice", Self.peerID)
+        // A stranger types a check mark into the nickname.
+        let fromLookalike = row("alice \u{2713}", stranger)
+
+        for theme in AppTheme.allCases {
+            let line = { (message: BitchatMessage) in
+                String(uiModel.formatMessage(message, colorScheme: .dark, theme: theme).characters)
+            }
+            let header = { (message: BitchatMessage) in
+                String(uiModel.formatMessageHeader(message, colorScheme: .dark, theme: theme).characters)
+            }
+            let name = { (message: BitchatMessage) in
+                String(uiModel.formatModernSenderName(message, colorScheme: .dark, theme: theme).characters)
+            }
+
+            // The sender text of a verified row is the plain name, so no
+            // nickname can spell out a verified row.
+            #expect(line(fromVerified).hasPrefix("<@alice> "))
+            #expect(header(fromVerified) == "<@alice> ")
+            #expect(name(fromVerified) == "alice")
+            #expect(header(fromVerified) != header(fromLookalike))
+            #expect(name(fromVerified) != name(fromLookalike))
+        }
+
+        // The mark is the seal image beside the name. It follows the
+        // sender's verified fingerprint, whatever the nickname says.
+        #expect(uiModel.showsVerifiedSeal(for: fromVerified, in: nil))
+        #expect(!uiModel.showsVerifiedSeal(for: fromLookalike, in: nil))
+    }
+
+    @Test @MainActor
+    func verifiedSealShowsOnGroupAndPublicRowsOnly() {
         let (viewModel, transport) = makeChatViewModel(nickname: "alice")
         let uiModel = makeUIModel(for: viewModel)
         let group = PeerID(groupID: Data(repeating: 0x42, count: 16))
@@ -302,9 +339,10 @@ struct ConversationUIModelTests {
 
         // A group holds many senders, so the row says who is verified.
         #expect(uiModel.showsVerifiedSeal(for: fromMember, in: group))
-        // A 1:1 chat shows it in the header; a public row gets the inline ✓.
+        // So does the public timeline.
+        #expect(uiModel.showsVerifiedSeal(for: row("bob", Self.peerID), in: nil))
+        // A 1:1 chat shows it in the header.
         #expect(!uiModel.showsVerifiedSeal(for: fromMember, in: Self.peerID))
-        #expect(!uiModel.showsVerifiedSeal(for: row("bob", Self.peerID), in: nil))
     }
 
     @Test @MainActor
