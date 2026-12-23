@@ -14,13 +14,69 @@ struct BLEReceivePipelineTests {
         let context = BLEReceivePipeline.context(for: packet, localPeerID: local)
 
         #expect(context.senderID == sender)
-        // The message ID includes a payload digest so distinct packets sharing a
+        // The message ID includes a content digest so distinct packets sharing a
         // sender/timestamp(ms)/type are not collapsed as duplicates.
-        let digest = packet.payload.sha256Hash().prefix(4).hexEncodedString()
+        let digest = packet.relayInvariantDigestHex(bytes: 8)
+        #expect(digest.count == 16)
         #expect(context.messageID == "\(sender)-1234-\(MessageType.message.rawValue)-\(digest)")
         #expect(context.messageType == .message)
         #expect(context.shouldDeduplicate)
         #expect(context.logsHandlingDetails)
+    }
+
+    @Test("a copy that changes an authenticated field is not a duplicate")
+    func copyWithAChangedAuthenticatedFieldGetsItsOwnMessageID() {
+        let sender = Data(hexString: "1122334455667788") ?? Data()
+        let recipient = Data(hexString: "8877665544332211") ?? Data()
+        let hop = Data(hexString: "0102030405060708") ?? Data()
+        func packet(
+            recipientID: Data? = recipient,
+            payload: Data = Data("payload".utf8),
+            signature: Data? = Data(repeating: 0x5A, count: 64),
+            ttl: UInt8 = 7,
+            version: UInt8 = 2,
+            route: [Data]? = [hop],
+            isRSR: Bool = false
+        ) -> BitchatPacket {
+            BitchatPacket(
+                type: MessageType.message.rawValue,
+                senderID: sender,
+                recipientID: recipientID,
+                timestamp: 1234,
+                payload: payload,
+                signature: signature,
+                ttl: ttl,
+                version: version,
+                route: route,
+                isRSR: isRSR
+            )
+        }
+        let original = BLEIngressLinkRegistry.messageID(for: packet())
+
+        var lastSignatureByteFlipped = Data(repeating: 0x5A, count: 64)
+        lastSignatureByteFlipped[63] ^= 0x01
+        let forgeries = [
+            packet(signature: nil),
+            packet(signature: lastSignatureByteFlipped),
+            packet(recipientID: nil),
+            packet(recipientID: Data(repeating: 0xFF, count: 8)),
+            packet(recipientID: hop),
+            packet(payload: Data("payloae".utf8)),
+            packet(version: 1),
+            packet(route: nil),
+            packet(route: []),
+            packet(route: [recipient]),
+            // The same bytes split differently across two fields.
+            packet(recipientID: nil, payload: recipient + Data("payload".utf8))
+        ]
+        for forgery in forgeries {
+            #expect(BLEIngressLinkRegistry.messageID(for: forgery) != original)
+        }
+        #expect(Set(forgeries.map { BLEIngressLinkRegistry.messageID(for: $0) }).count == forgeries.count)
+
+        // Relays change the hop count and the sync-replay flag; nothing signs them.
+        #expect(BLEIngressLinkRegistry.messageID(for: packet(ttl: 1)) == original)
+        #expect(BLEIngressLinkRegistry.messageID(for: packet(isRSR: true)) == original)
     }
 
     @Test("fragments and self sync replays bypass global deduplication")

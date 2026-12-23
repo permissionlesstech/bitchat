@@ -209,6 +209,16 @@ final class BLEFragmentHandler {
             }) else {
                 return false
             }
+            // A reassembled packet for another peer is not this node's to
+            // process. The fragments relay on their own; the inner packet
+            // has no hops left from here. Taking it into the receive path
+            // would only mark it as seen, and this node would then drop the
+            // same packet arriving whole, without relaying it.
+            if let innerRecipient = originalPacket.recipientID,
+               !BLEPacketFreshnessPolicy.isBroadcastRecipient(innerRecipient),
+               PeerID(hexData: innerRecipient) != env.localPeerID() {
+                return true
+            }
             SecureLogger.debug("✅ Reassembled packet id=\(completedHeader.idLogString) type=\(BLEService.packetTypeLabel(originalPacket.type)) bytes=\(reassembled.count)", category: .ble)
             originalPacket.ttl = 0
             env.processReassembledPacket(originalPacket, linkPeerID)

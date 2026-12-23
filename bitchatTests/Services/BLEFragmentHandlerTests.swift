@@ -150,6 +150,72 @@ struct BLEFragmentHandlerTests {
     }
 
     @Test
+    func reassembledPacketForAnotherPeerIsLeftToItsFragments() throws {
+        let thirdPeer = PeerID(str: "99AABBCCDDEEFF00")
+        let innerPacket = BitchatPacket(
+            type: MessageType.noiseEncrypted.rawValue,
+            senderID: Data(hexString: remotePeerID.id) ?? Data(),
+            recipientID: thirdPeer.routingData,
+            timestamp: 900_000,
+            payload: Data("ciphertext".utf8),
+            signature: nil,
+            ttl: 5
+        )
+        let reassembled = try #require(innerPacket.toBinaryData(padding: false))
+
+        // In a broadcast train, or in one addressed to this node.
+        for outerRecipient in [nil, localPeerID.routingData] as [Data?] {
+            let recorder = Recorder()
+            recorder.appendResult = { header in
+                .complete(header: header, reassembledData: reassembled, started: false)
+            }
+            let handler = makeHandler(recorder: recorder)
+            let fragment = makeFragmentPacket(
+                sender: remotePeerID,
+                index: 0,
+                total: 1,
+                originalType: MessageType.noiseEncrypted.rawValue,
+                recipientID: outerRecipient
+            )
+
+            // The fragment keeps relaying; the inner packet stays out of the
+            // receive path, where it would be marked as seen with no hops left.
+            #expect(handler.handle(fragment, from: remotePeerID))
+            #expect(recorder.reinjectedPackets.isEmpty)
+        }
+    }
+
+    @Test
+    func reassembledPacketForThisPeerIsReinjected() throws {
+        let innerPacket = BitchatPacket(
+            type: MessageType.noiseEncrypted.rawValue,
+            senderID: Data(hexString: remotePeerID.id) ?? Data(),
+            recipientID: localPeerID.routingData,
+            timestamp: 900_000,
+            payload: Data("ciphertext".utf8),
+            signature: nil,
+            ttl: 5
+        )
+        let reassembled = try #require(innerPacket.toBinaryData(padding: false))
+
+        let recorder = Recorder()
+        recorder.appendResult = { header in
+            .complete(header: header, reassembledData: reassembled, started: false)
+        }
+        let handler = makeHandler(recorder: recorder)
+        let fragment = makeFragmentPacket(
+            sender: remotePeerID,
+            index: 0,
+            total: 1,
+            originalType: MessageType.noiseEncrypted.rawValue,
+            recipientID: localPeerID.routingData
+        )
+
+        #expect(handler.handle(fragment, from: remotePeerID))
+        #expect(recorder.reinjectedPackets.count == 1)
+    }
+
+    @Test
     func rejectedReassembledPacketIsNotReinjected() throws {
         let innerPacket = BitchatPacket(
             type: MessageType.message.rawValue,
