@@ -52,7 +52,6 @@ struct MacImagePickerView: View {
     }
 }
 
-@available(OSX 14, *)
 #Preview {
     @Previewable @State var isPresented = true
     @Previewable @State var selectedImage: NSImage?

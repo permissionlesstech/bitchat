@@ -534,4 +534,107 @@ struct ObservableStoresAndViewDITests {
             #expect(match == nil, "\(relativePath) must not bind @ObservedObject singletons directly")
         }
     }
+
+    @Test("App target uses @Observable with zero ObservableObject, @Published, or Combine view wrappers")
+    func appTargetHasZeroObservableObjectConformancesOrLegacyViewWrappers() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // App
+            .deletingLastPathComponent() // bitchatTests
+            .deletingLastPathComponent() // repo root
+        let appRoot = repoRoot.appendingPathComponent("bitchat")
+        let viewsRoot = appRoot.appendingPathComponent("Views")
+
+        let observableObjectPattern = try NSRegularExpression(pattern: #"\bObservableObject\b"#)
+        let publishedPattern = try NSRegularExpression(pattern: #"(?m)^\s*(?:private\s+|fileprivate\s+|internal\s+|public\s+)?@Published\b"#)
+        let legacyWrapperPattern = try NSRegularExpression(pattern: #"@(?:ObservedObject|StateObject|EnvironmentObject)\b"#)
+        let inlinePeerStatusPattern = try NSRegularExpression(pattern: #"Notification\.Name\("peerStatusUpdated"\)"#)
+
+        let enumerator = try #require(FileManager.default.enumerator(at: appRoot, includingPropertiesForKeys: nil))
+        for case let fileURL as URL in enumerator where fileURL.pathExtension == "swift" {
+            let source = try String(contentsOf: fileURL, encoding: .utf8)
+            let range = NSRange(source.startIndex..., in: source)
+            let relativePath = fileURL.path.replacingOccurrences(of: repoRoot.path + "/", with: "")
+            #expect(
+                observableObjectPattern.firstMatch(in: source, range: range) == nil,
+                "\(relativePath) must use @Observable instead of ObservableObject"
+            )
+            #expect(
+                publishedPattern.firstMatch(in: source, range: range) == nil,
+                "\(relativePath) must not declare @Published properties"
+            )
+            if relativePath != "bitchat/Services/FavoritesPersistenceService.swift" {
+                #expect(
+                    inlinePeerStatusPattern.firstMatch(in: source, range: range) == nil,
+                    "\(relativePath) must use typed .peerStatusUpdated instead of raw Notification.Name string"
+                )
+            }
+            if fileURL.path.hasPrefix(viewsRoot.path + "/") {
+                #expect(
+                    legacyWrapperPattern.firstMatch(in: source, range: range) == nil,
+                    "\(relativePath) must not use @ObservedObject, @StateObject, or @EnvironmentObject"
+                )
+            }
+        }
+    }
+
+    @Test("LocalWebOfTrustService invalidates @Observable readers on block/unblock and notification")
+    func localWebOfTrustServiceObservableBlockedPubkeysTracking() async {
+        let keychain = MockKeychain()
+        let identityManager = MockIdentityManager(keychain)
+        let center = NotificationCenter()
+        let service = LocalWebOfTrustService(
+            identityManager: identityManager,
+            notificationCenter: center
+        )
+        let pubkey = String(repeating: "a", count: 64)
+
+        let invalidations = ObservationCounter()
+        withObservationTracking {
+            _ = service.blockedNostrPubkeys()
+        } onChange: {
+            invalidations.increment()
+        }
+
+        service.blockNostrAuthor(pubkey)
+        #expect(invalidations.value == 1)
+        #expect(service.blockedNostrPubkeys().contains(pubkey))
+
+        withObservationTracking {
+            _ = service.blockedNostrPubkeys()
+        } onChange: {
+            invalidations.increment()
+        }
+        center.post(name: SecureIdentityStateManager.blockedUsersDidChangeNotification, object: nil)
+        #expect(await TestHelpers.waitUntil { invalidations.value == 2 })
+
+        service.unblockNostrAuthor(pubkey)
+        #expect(!service.blockedNostrPubkeys().contains(pubkey))
+    }
+
+    @Test("PTTPreferences uses injected UserDefaults without touching UserDefaults.standard")
+    func pttPreferencesUsesInjectedDefaults() {
+        let defaults = makeIsolatedDefaults()
+        let center = NotificationCenter()
+        let prefs = PTTPreferences(userDefaults: defaults, notificationCenter: center)
+
+        #expect(!prefs.liveVoiceEnabled)
+        prefs.setLiveVoiceEnabled(true)
+        #expect(prefs.liveVoiceEnabled)
+        #expect(PTTSettings.liveVoiceEnabled(in: defaults))
+
+        prefs.setChatAutoListenPolicy(.always, for: "peer:test")
+        #expect(prefs.chatAutoListenPolicy(for: "peer:test") == .always)
+        #expect(PTTSettings.chatAutoListenPolicy(for: "peer:test", in: defaults) == .always)
+    }
+
+    @Test("MeshEchoSettings supports injected UserDefaults")
+    func meshEchoSettingsSupportsInjectedDefaults() {
+        let defaults = makeIsolatedDefaults()
+        let stamp = Date(timeIntervalSince1970: 1_700_000_000)
+        #expect(MeshEchoSettings.clearedThrough(in: defaults) == nil)
+        MeshEchoSettings.setClearedThrough(stamp, in: defaults)
+        #expect(MeshEchoSettings.clearedThrough(in: defaults) == stamp)
+        MeshEchoSettings.reset(in: defaults)
+        #expect(MeshEchoSettings.clearedThrough(in: defaults) == nil)
+    }
 }
