@@ -5541,7 +5541,7 @@ struct PushGatewayTests {
         for sub in subs {
             watcher.handleRelayMessage(#"["CLOSED","\#(sub)","\#(reason)"]"#, fromRelay: relayKey)
         }
-        let recoveryREQs = { frames.snapshot.dropFirst(sentBefore).filter { $0.hasPrefix(#"["REQ""#) } }
+        let recoveryREQs = { @Sendable in frames.snapshot.dropFirst(sentBefore).filter { $0.hasPrefix(#"["REQ""#) } }
         try await waitUntil(timeout: 5.0) { !recoveryREQs().isEmpty }
         // A simulated relay gets the frames one by one, so wait for the last one:
         // together the REQs name every pubkey.
@@ -5606,7 +5606,7 @@ struct PushGatewayTests {
         // The relay asks for fewer subscriptions: chunks of two become [1-4] and [5].
         mark = frames.snapshot.count
         watcher.handleRelayMessage(#"["CLOSED","\#(initial[0].subID)","error: too many subscriptions"]"#, fromRelay: relayKey)
-        try await waitUntil(timeout: 5.0) { self.parseREQs(frames.snapshot.dropFirst(mark)).count == 2 }
+        try await waitUntil(timeout: 5.0) { [mark] in self.parseREQs(frames.snapshot.dropFirst(mark)).count == 2 }
         let grown = parseREQs(frames.snapshot.dropFirst(mark))
         let large = try #require(grown.first { $0.pubkeys.count == 4 })
         let small = try #require(grown.first { $0.pubkeys == [pubkeys[4]] })
@@ -5619,7 +5619,7 @@ struct PushGatewayTests {
         watcher.refreshSubscriptionsIfNeeded()
 
         let remaining = Set(pubkeys).subtracting([pubkeys[2]])
-        try await waitUntil(timeout: 5.0) {
+        try await waitUntil(timeout: 5.0) { [mark] in
             self.parseREQs(frames.snapshot.dropFirst(mark)).reduce(into: Set()) { $0.formUnion($1.pubkeys) }
                 .isSuperset(of: remaining)
         }
