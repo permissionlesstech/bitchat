@@ -107,4 +107,3 @@ public struct HTTPResponse: Equatable, Sendable {
         }
     }
 }
-
