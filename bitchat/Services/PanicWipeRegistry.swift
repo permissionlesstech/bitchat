@@ -11,6 +11,7 @@
 
 import BitLogger
 import Foundation
+import Synchronization
 
 /// Ordered execution phases drained synchronously during a panic wipe.
 enum PanicWipePhase: Int, Comparable, Sendable {
@@ -56,16 +57,23 @@ final class PanicWipeRegistry: @unchecked Sendable {
         defaultParticipantsProvider: PanicWipeRegistry.builtInParticipants
     )
 
-    private struct WeakEntry {
+    private struct ParticipantBox: @unchecked Sendable {
+        let participant: any PanicWipeable
+    }
+
+    private struct WeakEntry: @unchecked Sendable {
         let id: String
         let phase: PanicWipePhase
         let order: UInt64
         weak var participant: (any PanicWipeable)?
     }
 
-    private let lock = NSLock()
-    private var entriesByID: [String: WeakEntry] = [:]
-    private var nextOrder: UInt64 = 0
+    private struct State: Sendable {
+        var entriesByID: [String: WeakEntry] = [:]
+        var nextOrder: UInt64 = 0
+    }
+
+    private let state = Mutex(State())
     private let defaultParticipantsProvider: (@MainActor () -> [any PanicWipeable])?
 
     init(defaultParticipantsProvider: (@MainActor () -> [any PanicWipeable])? = nil) {
@@ -78,20 +86,21 @@ final class PanicWipeRegistry: @unchecked Sendable {
     func register(_ participant: any PanicWipeable) {
         let id = participant.panicWipeID
         let phase = participant.panicWipePhase
-        lock.lock()
-        defer { lock.unlock() }
-        entriesByID = entriesByID.filter { $0.value.participant != nil }
-        if let existing = entriesByID[id], existing.participant != nil {
-            return
+        let box = ParticipantBox(participant: participant)
+        state.withLock { state in
+            state.entriesByID = state.entriesByID.filter { $0.value.participant != nil }
+            if let existing = state.entriesByID[id], existing.participant != nil {
+                return
+            }
+            let order = state.nextOrder
+            state.nextOrder &+= 1
+            state.entriesByID[id] = WeakEntry(
+                id: id,
+                phase: phase,
+                order: order,
+                participant: box.participant
+            )
         }
-        let order = nextOrder
-        nextOrder &+= 1
-        entriesByID[id] = WeakEntry(
-            id: id,
-            phase: phase,
-            order: order,
-            participant: participant
-        )
     }
 
     /// Drains all registered participants deterministically by `PanicWipePhase`
@@ -106,16 +115,14 @@ final class PanicWipeRegistry: @unchecked Sendable {
                 register(participant)
             }
         }
-        let orderedParticipants: [any PanicWipeable] = {
-            lock.lock()
-            defer { lock.unlock() }
+        let orderedParticipants: [ParticipantBox] = state.withLock { state in
             var live: [WeakEntry] = []
-            live.reserveCapacity(entriesByID.count)
-            for (id, entry) in entriesByID {
+            live.reserveCapacity(state.entriesByID.count)
+            for (id, entry) in state.entriesByID {
                 if entry.participant != nil {
                     live.append(entry)
                 } else {
-                    entriesByID.removeValue(forKey: id)
+                    state.entriesByID.removeValue(forKey: id)
                 }
             }
             live.sort { lhs, rhs in
@@ -127,10 +134,11 @@ final class PanicWipeRegistry: @unchecked Sendable {
                 }
                 return lhs.id < rhs.id
             }
-            return live.compactMap(\.participant)
-        }()
+            return live.compactMap { $0.participant.map(ParticipantBox.init(participant:)) }
+        }
         var allSucceeded = true
-        for participant in orderedParticipants {
+        for entry in orderedParticipants {
+            let participant = entry.participant
             if !participant.wipeForPanicVerified() {
                 allSucceeded = false
                 SecureLogger.error(
