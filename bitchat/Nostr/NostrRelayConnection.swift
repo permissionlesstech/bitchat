@@ -1,7 +1,7 @@
 import BitLogger
 import Combine
 import Foundation
-import os
+import Synchronization
 import Tor
 
 protocol NostrRelayConnectionProtocol: AnyObject, Sendable {
@@ -47,6 +47,20 @@ final class URLSessionWebSocketTaskAdapter: NostrRelayConnectionProtocol, @unche
         case completed(hadError: Bool)
     }
 
+    private final class OneShotPingState: Sendable {
+        private let state = Mutex<PingCallbackState>(.pending)
+
+        func transition(hadError: Bool) -> PingCallbackState {
+            state.withLock { current in
+                let prior = current
+                if case .pending = current {
+                    current = .completed(hadError: hadError)
+                }
+                return prior
+            }
+        }
+    }
+
     /// Wraps `pongReceiveHandler` in a one-shot lock so duplicate CFNetwork
     /// callbacks (e.g. concurrent pong and socket teardown/cancellation) invoke
     /// the downstream handler at most once, logging if a non-nil teardown error
@@ -54,15 +68,9 @@ final class URLSessionWebSocketTaskAdapter: NostrRelayConnectionProtocol, @unche
     static func makeOneShotPingHandler(
         _ pongReceiveHandler: @escaping @Sendable (Error?) -> Void
     ) -> @Sendable (Error?) -> Void {
-        let state = OSAllocatedUnfairLock(initialState: PingCallbackState.pending)
+        let state = OneShotPingState()
         return { error in
-            let previous = state.withLock { current -> PingCallbackState in
-                let prior = current
-                if case .pending = current {
-                    current = .completed(hadError: error != nil)
-                }
-                return prior
-            }
+            let previous = state.transition(hadError: error != nil)
             switch previous {
             case .pending:
                 pongReceiveHandler(error)
