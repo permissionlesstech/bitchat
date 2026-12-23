@@ -686,7 +686,7 @@ struct BLEServiceCoreTests {
         #expect(!ble.canDeliverSecurely(to: victimPeerID))
 
         let outbound = OutboundPacketTap()
-        ble._test_onOutboundPacket = { outbound.record($0) }
+        ble._test_onOutboundPacket = outbound.record
         let envelope = CourierEnvelope(
             recipientTag: CourierEnvelope.recipientTag(
                 noiseStaticKey: announcement.noisePublicKey,
@@ -1323,11 +1323,11 @@ struct BLEServiceCoreTests {
         )
 
         ble.suspendForPanicReset()
-        ble.sendPacket(packet)
+        ble.engine.sendPacket(packet)
         #expect(outbound.count(ofType: .message) == 0)
 
         ble.completePanicReset(restartServices: false)
-        ble.sendPacket(packet)
+        ble.engine.sendPacket(packet)
         #expect(outbound.count(ofType: .message) == 1)
     }
 
@@ -1522,14 +1522,14 @@ struct BLEServiceCoreTests {
     func restoredPeripheralService_reusesExactBitChatServiceAndCharacteristic() {
         let characteristic = CBMutableCharacteristic(
             type: BLEService.characteristicUUID,
-            properties: BLEService.peripheralCharacteristicProperties,
+            properties: BLELinkLayer.peripheralCharacteristicProperties,
             value: nil,
-            permissions: BLEService.peripheralCharacteristicPermissions
+            permissions: BLELinkLayer.peripheralCharacteristicPermissions
         )
         let service = CBMutableService(type: BLEService.serviceUUID, primary: true)
         service.characteristics = [characteristic]
 
-        let restored = BLEService.restoredBitChatCharacteristic(from: [service])
+        let restored = BLELinkLayer.restoredBitChatCharacteristic(from: [service])
         #expect(restored === characteristic)
     }
 
@@ -1537,37 +1537,37 @@ struct BLEServiceCoreTests {
     func restoredPeripheralService_rejectsMismatchedSecondaryOrExtraServices() {
         let validCharacteristic = CBMutableCharacteristic(
             type: BLEService.characteristicUUID,
-            properties: BLEService.peripheralCharacteristicProperties,
+            properties: BLELinkLayer.peripheralCharacteristicProperties,
             value: nil,
-            permissions: BLEService.peripheralCharacteristicPermissions
+            permissions: BLELinkLayer.peripheralCharacteristicPermissions
         )
 
         // Secondary service instead of primary
         let secondaryService = CBMutableService(type: BLEService.serviceUUID, primary: false)
         secondaryService.characteristics = [validCharacteristic]
-        #expect(BLEService.restoredBitChatCharacteristic(from: [secondaryService]) == nil)
+        #expect(BLELinkLayer.restoredBitChatCharacteristic(from: [secondaryService]) == nil)
 
         // Missing required characteristic properties
         let notifyOnly = CBMutableCharacteristic(
             type: BLEService.characteristicUUID,
             properties: [.notify],
             value: nil,
-            permissions: BLEService.peripheralCharacteristicPermissions
+            permissions: BLELinkLayer.peripheralCharacteristicPermissions
         )
         let partialPropsService = CBMutableService(type: BLEService.serviceUUID, primary: true)
         partialPropsService.characteristics = [notifyOnly]
-        #expect(BLEService.restoredBitChatCharacteristic(from: [partialPropsService]) == nil)
+        #expect(BLELinkLayer.restoredBitChatCharacteristic(from: [partialPropsService]) == nil)
 
         // Missing writeable permission
         let readOnly = CBMutableCharacteristic(
             type: BLEService.characteristicUUID,
-            properties: BLEService.peripheralCharacteristicProperties,
+            properties: BLELinkLayer.peripheralCharacteristicProperties,
             value: nil,
             permissions: [.readable]
         )
         let readOnlyService = CBMutableService(type: BLEService.serviceUUID, primary: true)
         readOnlyService.characteristics = [readOnly]
-        #expect(BLEService.restoredBitChatCharacteristic(from: [readOnlyService]) == nil)
+        #expect(BLELinkLayer.restoredBitChatCharacteristic(from: [readOnlyService]) == nil)
 
         // Extra stale service alongside the BitChat service
         let validService = CBMutableService(type: BLEService.serviceUUID, primary: true)
@@ -1576,18 +1576,18 @@ struct BLEServiceCoreTests {
             type: CBUUID(string: "0000180F-0000-1000-8000-00805F9B34FB"),
             primary: true
         )
-        #expect(BLEService.restoredBitChatCharacteristic(from: [validService, extraService]) == nil)
+        #expect(BLELinkLayer.restoredBitChatCharacteristic(from: [validService, extraService]) == nil)
     }
 
     @Test
     func peripheralPoweredOnAction_reusesRestoredServiceOrRebuildsWhenMissing() {
-        #expect(BLEService.peripheralPoweredOnAction(
+        #expect(BLELinkLayer.peripheralPoweredOnAction(
             hasPublishedCharacteristic: false,
             isAdvertising: false,
             subscribedCentralCount: 0
         ) == .rebuildAndAddService)
 
-        #expect(BLEService.peripheralPoweredOnAction(
+        #expect(BLELinkLayer.peripheralPoweredOnAction(
             hasPublishedCharacteristic: true,
             isAdvertising: true,
             subscribedCentralCount: 0
@@ -1596,7 +1596,7 @@ struct BLEServiceCoreTests {
             shouldAnnounceToSubscribedCentrals: false
         ))
 
-        #expect(BLEService.peripheralPoweredOnAction(
+        #expect(BLELinkLayer.peripheralPoweredOnAction(
             hasPublishedCharacteristic: true,
             isAdvertising: false,
             subscribedCentralCount: 2
@@ -1611,36 +1611,36 @@ struct BLEServiceCoreTests {
         let uuidString = BLEService.serviceUUID.uuidString
         let foundationUUID = try #require(UUID(uuidString: uuidString))
 
-        #expect(BLEService.restoredAdvertisementMatchesBitChat([
+        #expect(BLELinkLayer.restoredAdvertisementMatchesBitChat([
             CBAdvertisementDataServiceUUIDsKey: [BLEService.serviceUUID]
         ]))
-        #expect(BLEService.restoredAdvertisementMatchesBitChat([
+        #expect(BLELinkLayer.restoredAdvertisementMatchesBitChat([
             CBAdvertisementDataServiceUUIDsKey: [uuidString]
         ]))
-        #expect(BLEService.restoredAdvertisementMatchesBitChat([
+        #expect(BLELinkLayer.restoredAdvertisementMatchesBitChat([
             CBAdvertisementDataServiceUUIDsKey: [uuidString.lowercased()]
         ]))
-        #expect(BLEService.restoredAdvertisementMatchesBitChat([
+        #expect(BLELinkLayer.restoredAdvertisementMatchesBitChat([
             CBAdvertisementDataServiceUUIDsKey: [foundationUUID]
         ]))
-        #expect(BLEService.restoredAdvertisementMatchesBitChat([
+        #expect(BLELinkLayer.restoredAdvertisementMatchesBitChat([
             CBAdvertisementDataServiceUUIDsKey: [BLEService.serviceUUID.data]
         ]))
 
         // Privacy rule: restored adverts carrying a Local Name must be restarted.
-        #expect(!BLEService.restoredAdvertisementMatchesBitChat([
+        #expect(!BLELinkLayer.restoredAdvertisementMatchesBitChat([
             CBAdvertisementDataServiceUUIDsKey: [BLEService.serviceUUID],
             CBAdvertisementDataLocalNameKey: "leaked-name"
         ]))
         // Empty, malformed, or foreign UUIDs must trigger a restart.
-        #expect(!BLEService.restoredAdvertisementMatchesBitChat([:]))
-        #expect(!BLEService.restoredAdvertisementMatchesBitChat([
+        #expect(!BLELinkLayer.restoredAdvertisementMatchesBitChat([:]))
+        #expect(!BLELinkLayer.restoredAdvertisementMatchesBitChat([
             CBAdvertisementDataServiceUUIDsKey: []
         ]))
-        #expect(!BLEService.restoredAdvertisementMatchesBitChat([
+        #expect(!BLELinkLayer.restoredAdvertisementMatchesBitChat([
             CBAdvertisementDataServiceUUIDsKey: ["not-a-valid-uuid"]
         ]))
-        #expect(!BLEService.restoredAdvertisementMatchesBitChat([
+        #expect(!BLELinkLayer.restoredAdvertisementMatchesBitChat([
             CBAdvertisementDataServiceUUIDsKey: [
                 BLEService.serviceUUID,
                 CBUUID(string: "0000180F-0000-1000-8000-00805F9B34FB")
@@ -1724,7 +1724,7 @@ struct BLEServiceCoreTests {
         // Even after the short 3s ingress dedup window expires, a late direct
         // duplicate of the exact completing handshake packet still promotes a
         // bound direct link before `messageDeduplicator` drops it.
-        ble.onEngine { ble.ingressLinks.removeAll() }
+        ble.onEngine { ble.engine.ingressLinks.removeAll() }
         ble._test_ingestFrame(directMsg2, link: .central(lateDirectLink))
         ble._test_fenceEngine()
         #expect(ble._test_isNoiseAuthenticatedCentral(lateDirectLink, for: remotePeerID))
@@ -1878,7 +1878,7 @@ struct BLEServiceCoreTests {
         #expect(alice.noiseSessionPublicKeyData(for: bobFull64Hex) == bob.noiseStaticPublicKeyData())
 
         alice.triggerHandshake(with: bobFull64Hex)
-        alice.initiateNoiseHandshake(with: bobFull64Hex)
+        alice.engine.initiateNoiseHandshake(with: bobFull64Hex)
         await alice._test_drainAllPipelines()
 
         // Must NOT fire a duplicate Message 1 or disturb the established session.
@@ -1955,7 +1955,7 @@ struct BLEServiceCoreTests {
         ble._test_ingestFrame(directAnnounce, link: .peripheral("periph-1"))
         ble._test_ingestFrame(directAnnounce, link: .peripheral("periph-2"))
         ble._test_fenceEngine()
-        #expect(ble.onEngine { ble.linkBindings.preferredPeripheralUUID(for: remotePeerID) } == "periph-2")
+        #expect(ble.onEngine { ble.engine.linkBindings.preferredPeripheralUUID(for: remotePeerID) } == "periph-2")
 
         // Noise XX completes on `periph-1` alone; `preferredPeripheral` must
         // move back onto `periph-1` immediately without waiting for a later announce.
@@ -1975,9 +1975,9 @@ struct BLEServiceCoreTests {
         ble._test_ingestFrame(handshakeMsg2, link: .peripheral("periph-1"))
         await ble._test_drainAllPipelines()
 
-        #expect(ble.onEngine { ble.linkAuth.isAuthenticated(.peripheral("periph-1"), for: remotePeerID) })
-        #expect(!ble.onEngine { ble.linkAuth.isAuthenticated(.peripheral("periph-2"), for: remotePeerID) })
-        #expect(ble.onEngine { ble.linkBindings.preferredPeripheralUUID(for: remotePeerID) } == "periph-1")
+        #expect(ble.onEngine { ble.engine.linkAuth.isAuthenticated(.peripheral("periph-1"), for: remotePeerID) })
+        #expect(!ble.onEngine { ble.engine.linkAuth.isAuthenticated(.peripheral("periph-2"), for: remotePeerID) })
+        #expect(ble.onEngine { ble.engine.linkBindings.preferredPeripheralUUID(for: remotePeerID) } == "periph-1")
     }
 
     @Test
@@ -2039,7 +2039,7 @@ struct BLEServiceCoreTests {
             ttl: 7
         ), link: .peripheral("periph-auth"))
         await ble._test_drainAllPipelines()
-        try #require(ble.onEngine { ble.linkAuth.isAuthenticated(.peripheral("periph-auth"), for: remotePeerID) })
+        try #require(ble.onEngine { ble.engine.linkAuth.isAuthenticated(.peripheral("periph-auth"), for: remotePeerID) })
 
         // 1. Back-to-back duplicate copy of a fresh post-auth direct announce on an
         // unbound duplicate peripheral (avoids crossing the 3s ingress TTL under heavy CI load):
@@ -2056,8 +2056,8 @@ struct BLEServiceCoreTests {
         ble._test_ingestFrame(postAuthAnnounce, link: .peripheral("periph-auth"))
         ble._test_ingestFrame(postAuthAnnounce, link: .peripheral("periph-dup-cached"))
         await ble._test_drainAllPipelines()
-        #expect(ble.onEngine { ble.linkBindings.peer(forPeripheralID: "periph-dup-cached") } == nil)
-        #expect(ble.bleQueue.sync { ble.radio.isInRedundantLinkCooldown(peripheralID: "periph-dup-cached") })
+        #expect(ble.onEngine { ble.engine.linkBindings.peer(forPeripheralID: "periph-dup-cached") } == nil)
+        #expect(ble.bleQueue.sync { ble.linkLayer.radio.isInRedundantLinkCooldown(peripheralID: "periph-dup-cached") })
 
         // 2. Fresh verified direct announce (e.g. reconnected rotated BLE address or replay):
         // refused bind AND retired into redundant-link cooldown.
@@ -2072,9 +2072,9 @@ struct BLEServiceCoreTests {
         )))
         ble._test_ingestFrame(freshDirectAnnounce, link: .peripheral("periph-dup-fresh"))
         await ble._test_drainAllPipelines()
-        #expect(ble.onEngine { ble.linkBindings.peer(forPeripheralID: "periph-dup-fresh") } == nil)
-        #expect(ble.onEngine { ble.linkBindings.preferredPeripheralUUID(for: remotePeerID) } == "periph-auth")
-        #expect(ble.bleQueue.sync { ble.radio.isInRedundantLinkCooldown(peripheralID: "periph-dup-fresh") })
+        #expect(ble.onEngine { ble.engine.linkBindings.peer(forPeripheralID: "periph-dup-fresh") } == nil)
+        #expect(ble.onEngine { ble.engine.linkBindings.preferredPeripheralUUID(for: remotePeerID) } == "periph-auth")
+        #expect(ble.bleQueue.sync { ble.linkLayer.radio.isInRedundantLinkCooldown(peripheralID: "periph-dup-fresh") })
 
         // 3. Relayed announce (TTL < messageTTL) and unverified direct announce on
         // honest unbound neighbors must never retire those connections.
@@ -2100,16 +2100,16 @@ struct BLEServiceCoreTests {
         ble._test_ingestFrame(relayedAnnounce, link: .peripheral("periph-honest-relay"))
         ble._test_ingestFrame(unverifiedDirectAnnounce, link: .peripheral("periph-bad-sig"))
         await ble._test_drainAllPipelines()
-        #expect(!ble.bleQueue.sync { ble.radio.isInRedundantLinkCooldown(peripheralID: "periph-honest-relay") })
-        #expect(!ble.bleQueue.sync { ble.radio.isInRedundantLinkCooldown(peripheralID: "periph-bad-sig") })
+        #expect(!ble.bleQueue.sync { ble.linkLayer.radio.isInRedundantLinkCooldown(peripheralID: "periph-honest-relay") })
+        #expect(!ble.bleQueue.sync { ble.linkLayer.radio.isInRedundantLinkCooldown(peripheralID: "periph-bad-sig") })
 
         // 4. When `periph-auth` finally disconnects (e.g. BLE supervision timeout) while
         // other mesh peers remain connected, `remotePeerID`'s retired duplicate cooldowns lift immediately.
         connectedPeripherals.remove("periph-auth")
         ble.emitLinkEvent(.peripheralLinkEnded(peripheralID: "periph-auth", runPeerBookkeeping: true))
         await ble._test_drainAllPipelines()
-        #expect(!ble.bleQueue.sync { ble.radio.isInRedundantLinkCooldown(peripheralID: "periph-dup-cached") })
-        #expect(!ble.bleQueue.sync { ble.radio.isInRedundantLinkCooldown(peripheralID: "periph-dup-fresh") })
+        #expect(!ble.bleQueue.sync { ble.linkLayer.radio.isInRedundantLinkCooldown(peripheralID: "periph-dup-cached") })
+        #expect(!ble.bleQueue.sync { ble.linkLayer.radio.isInRedundantLinkCooldown(peripheralID: "periph-dup-fresh") })
     }
 
     @Test
@@ -2160,7 +2160,7 @@ struct BLEServiceCoreTests {
             ttl: 7
         ), link: .peripheral("periph-old"))
         await ble._test_drainAllPipelines()
-        try #require(ble.onEngine { ble.linkAuth.isAuthenticated(.peripheral("periph-old"), for: remotePeerID) })
+        try #require(ble.onEngine { ble.engine.linkAuth.isAuthenticated(.peripheral("periph-old"), for: remotePeerID) })
 
         // `didDisconnectPeripheral` removes `periph-old` from the physical store on `bleQueue`
         // before `.peripheralLinkEnded` runs on `engine`, while `periph-replacement`'s announce arrives first.
@@ -2178,9 +2178,9 @@ struct BLEServiceCoreTests {
         ble.emitLinkEvent(.peripheralLinkEnded(peripheralID: "periph-old", runPeerBookkeeping: true))
         await ble._test_drainAllPipelines()
 
-        #expect(ble.onEngine { ble.linkBindings.peer(forPeripheralID: "periph-replacement") } == remotePeerID)
-        #expect(ble.onEngine { ble.linkBindings.preferredPeripheralUUID(for: remotePeerID) } == "periph-replacement")
-        #expect(!ble.bleQueue.sync { ble.radio.isInRedundantLinkCooldown(peripheralID: "periph-replacement") })
+        #expect(ble.onEngine { ble.engine.linkBindings.peer(forPeripheralID: "periph-replacement") } == remotePeerID)
+        #expect(ble.onEngine { ble.engine.linkBindings.preferredPeripheralUUID(for: remotePeerID) } == "periph-replacement")
+        #expect(!ble.bleQueue.sync { ble.linkLayer.radio.isInRedundantLinkCooldown(peripheralID: "periph-replacement") })
     }
 }
 

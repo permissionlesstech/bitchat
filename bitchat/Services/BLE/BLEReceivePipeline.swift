@@ -1,5 +1,6 @@
 import BitFoundation
 import Foundation
+import Synchronization
 
 struct BLEReceivedPacketContext: Equatable {
     let senderID: PeerID
@@ -104,24 +105,23 @@ struct BLEReceivePipeline {
 /// Lock-backed traffic-level signal: the receive pipeline records packets,
 /// and the radio layer (maintenance and scan-duty adaptation on bleQueue)
 /// reads the level without crossing onto a transport queue.
-final class BLERecentTrafficMonitor: @unchecked Sendable {
-    private let lock = NSLock()
-    private var tracker = BLERecentTrafficTracker()
+final class BLERecentTrafficMonitor: Sendable {
+    private let tracker = Mutex(BLERecentTrafficTracker())
 
     func recordPacket(at now: Date) {
-        lock.withLock { tracker.recordPacket(at: now) }
+        tracker.withLock { $0.recordPacket(at: now) }
     }
 
     func hasTraffic(within seconds: TimeInterval, now: Date) -> Bool {
-        lock.withLock { tracker.hasTraffic(within: seconds, now: now) }
+        tracker.withLock { $0.hasTraffic(within: seconds, now: now) }
     }
 
     func removeAll() {
-        lock.withLock { tracker.removeAll() }
+        tracker.withLock { $0.removeAll() }
     }
 }
 
-struct BLERecentTrafficTracker: Equatable {
+struct BLERecentTrafficTracker: Equatable, Sendable {
     private var packetTimestamps: [Date] = []
     private var head: Int = 0
 
