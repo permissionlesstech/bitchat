@@ -314,6 +314,7 @@ extension ChatViewModel {
 
     @objc func handleFavoriteStatusChanged(_ notification: Notification) {
         peerIdentityCoordinator.handleFavoriteStatusChanged(notification)
+        privateConversationCoordinator.applyHeldFavoriteNotices()
         groupCoordinator.refreshMemberNostrRoutingFromFavorites()
         syncDirectNostrRoutes()
     }

@@ -55,6 +55,20 @@ final class ChatPrivateConversationCoordinator {
         let messageTimestamp: Date?
         let isGeohashDM: Bool
     }
+    /// A `[FAVORITED]` notice that Stealth Mode did not record, because the
+    /// user has not favorited its sender.
+    struct HeldFavoriteNotice {
+        let noiseKey: Data
+        let content: String
+        let peerID: PeerID
+        /// The Nostr key that sent the notice, or nil over the mesh.
+        let senderNostrPubkeyHex: String?
+        /// False when only the invite inside the notice names the Noise key.
+        /// Anyone can sign such an invite with a new Nostr key.
+        let isFromKnownPeer: Bool
+    }
+    static let heldFavoriteNoticeCap = 64
+    static let heldFavoriteNoticeMaxBytes = 1024
     static let pendingDeliveryAckCap = 256
     static let maxDeliveryAckRetryAttempts = 4
     private var pendingGeohashDMs: [PendingGeoDM] = []
@@ -70,6 +84,8 @@ final class ChatPrivateConversationCoordinator {
     var sentNostrRouteExchanges: Set<Data> = []
     var routeRefreshPeers: Set<Data> = []
     var lastRouteRefreshReply: [Data: Date] = [:]
+    /// Notices that wait in memory only, oldest first.
+    var heldFavoriteNotices: [HeldFavoriteNotice] = []
     static let routeRefreshRequest = ":route-refresh-v1"
     static let routeRefreshReplyInterval: TimeInterval = 10
 
@@ -96,6 +112,7 @@ final class ChatPrivateConversationCoordinator {
         sentNostrRouteExchanges.removeAll()
         routeRefreshPeers.removeAll()
         lastRouteRefreshReply.removeAll()
+        heldFavoriteNotices.removeAll()
         seenInboundGeoDMs.removeAll()
     }
 

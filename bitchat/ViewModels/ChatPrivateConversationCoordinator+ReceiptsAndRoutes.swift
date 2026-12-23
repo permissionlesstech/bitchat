@@ -514,9 +514,11 @@ extension ChatPrivateConversationCoordinator {
 
         let myNoiseKey = context.myNoisePublicKey()
         var resolvedNoiseKey = peerID.noiseKey ?? context.noisePublicKey(for: peerID)
-        // In Stealth Mode a sender this device does not know leaves no record.
-        if resolvedNoiseKey == nil, context.isStealthMode {
-            return
+        if !isFavorite {
+            heldFavoriteNotices.removeAll {
+                $0.noiseKey == resolvedNoiseKey
+                    || (isAuthenticatedNostrSender && $0.senderNostrPubkeyHex == expectedSenderHex)
+            }
         }
         if resolvedNoiseKey == nil,
            isFavorite,
@@ -545,6 +547,19 @@ extension ChatPrivateConversationCoordinator {
                 hasVerifiedEd25519Binding: verifiedInvite.hasVerifiedEd25519Binding
             ) else {
                 SecureLogger.warning("🚫 Rejecting invite acceptance with conflicting or unverified binding for a known Noise key", category: .security)
+                return
+            }
+            // In Stealth Mode a person whom the user has not favorited leaves
+            // no record on disk.
+            if context.isStealthMode,
+               context.favoriteRelationship(forNoiseKey: verifiedInvite.noisePublicKey)?.isFavorite != true {
+                holdFavoriteNotice(HeldFavoriteNotice(
+                    noiseKey: verifiedInvite.noisePublicKey,
+                    content: content,
+                    peerID: peerID,
+                    senderNostrPubkeyHex: expectedSenderHex,
+                    isFromKnownPeer: false
+                ))
                 return
             }
             context.registerVerifiedFriendInviteIdentity(
@@ -619,6 +634,13 @@ extension ChatPrivateConversationCoordinator {
         // In Stealth Mode only a peer the user favorited is recorded.
         if isFavorite, context.isStealthMode,
            context.favoriteRelationship(forNoiseKey: finalNoiseKey)?.isFavorite != true {
+            holdFavoriteNotice(HeldFavoriteNotice(
+                noiseKey: finalNoiseKey,
+                content: content,
+                peerID: stablePeerID,
+                senderNostrPubkeyHex: expectedSenderHex,
+                isFromKnownPeer: true
+            ))
             return
         }
 
@@ -643,6 +665,55 @@ extension ChatPrivateConversationCoordinator {
         }
     }
 
+    /// Keeps a notice in memory until the user favorites its sender. New
+    /// Nostr keys cost nothing, so notices that only an invite ties to a
+    /// Noise key have their own room and never push out a known peer's.
+    private func holdFavoriteNotice(_ notice: HeldFavoriteNotice) {
+        guard notice.content.utf8.count <= Self.heldFavoriteNoticeMaxBytes else { return }
+        heldFavoriteNotices.removeAll { held in
+            guard held.isFromKnownPeer == notice.isFromKnownPeer else { return false }
+            // Anyone can name another person's Noise key in an invite.
+            return notice.isFromKnownPeer
+                ? held.noiseKey == notice.noiseKey
+                : held.senderNostrPubkeyHex == notice.senderNostrPubkeyHex
+        }
+        heldFavoriteNotices.append(notice)
+        let sameRoom = heldFavoriteNotices.indices.filter {
+            heldFavoriteNotices[$0].isFromKnownPeer == notice.isFromKnownPeer
+        }
+        if sameRoom.count > Self.heldFavoriteNoticeCap {
+            heldFavoriteNotices.remove(at: sameRoom[0])
+        }
+    }
+
+    /// Handles the held notices of people whom the user has favorited since,
+    /// with the same checks as a notice that arrives now.
+    func applyHeldFavoriteNotices() {
+        guard !heldFavoriteNotices.isEmpty, let context else { return }
+        let ready = heldFavoriteNotices.filter {
+            context.favoriteRelationship(forNoiseKey: $0.noiseKey)?.isFavorite == true
+        }
+        guard !ready.isEmpty else { return }
+        // Remove them first: a recorded notice changes the favorite again.
+        let readyKeys = Set(ready.map(\.noiseKey))
+        heldFavoriteNotices.removeAll { readyKeys.contains($0.noiseKey) }
+        for notice in ready {
+            if let sender = notice.senderNostrPubkeyHex,
+               context.isNostrBlocked(pubkeyHexLowercased: sender) {
+                continue
+            }
+            // The favorite has a newer name than the notice.
+            guard let nickname = context.favoriteRelationship(forNoiseKey: notice.noiseKey)?.peerNickname else {
+                continue
+            }
+            handleFavoriteNotification(
+                notice.content,
+                from: notice.peerID,
+                senderNickname: nickname,
+                senderNostrPubkeyHex: notice.senderNostrPubkeyHex
+            )
+        }
+    }
 
     // Nicknames are self-chosen and not unique, so only a fingerprint match
     // migrates here. handlePrivateMessage joins key-derived aliases around

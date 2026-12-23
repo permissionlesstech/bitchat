@@ -103,6 +103,37 @@ struct ChatViewModelFriendInviteTests {
         }
     }
 
+    @Test("In Stealth Mode a favorite becomes mutual when its notice came before the star")
+    func stealthNoticeBeforeTheStarMakesAMutualFavorite() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let noiseKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let nostr = try NostrIdentity.generate()
+            let invite = try #require(FriendInvite.makeSigned(
+                nickname: "StealthDave",
+                noisePublicKey: noiseKey,
+                signingPublicKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
+                nostrIdentity: nostr
+            ))
+            let favorites = FavoritesPersistenceService.shared
+            defer { favorites.clearFavoriteRelationship(peerNoisePublicKey: noiseKey) }
+            let (vm, _) = makeViewModel(transport: MockTransport())
+            PrivacyModeSettings.setMode(.stealth, in: vm.userDefaults, notificationCenter: NotificationCenter())
+
+            vm.privateConversationCoordinator.handleFavoriteNotification(
+                invite.favoriteAcceptancePayload(),
+                from: PeerID(hexData: noiseKey),
+                senderNickname: "StealthDave"
+            )
+            #expect(favorites.getFavoriteStatus(for: noiseKey) == nil)
+
+            #expect(favorites.addFavorite(peerNoisePublicKey: noiseKey, peerNickname: "Dave"))
+            let status = try #require(favorites.getFavoriteStatus(for: noiseKey))
+            #expect(status.isMutual)
+            #expect(status.peerNostrPublicKey == nostr.npub)
+            #expect(status.peerNickname == "Dave")
+        }
+    }
+
     @Test("Direct Nostr media, group, and friend-invite egress helpers honor injected nostrActivationAllowed and queue offline invite acceptance")
     func directNostrEgressAndFriendInviteRespectActivationGates() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {

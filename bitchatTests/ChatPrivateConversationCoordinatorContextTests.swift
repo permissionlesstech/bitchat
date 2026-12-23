@@ -332,7 +332,7 @@ private final class MockChatPrivateConversationContext: ChatPrivateConversationC
     private(set) var peerFavoritedUsUpdates: [(noiseKey: Data, favorited: Bool, nickname: String, nostrPublicKey: String?)] = []
     private(set) var privateMessageNotifications: [(senderName: String, message: String, peerID: PeerID)] = []
 
-    func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite) {
+    func registerVerifiedFriendInviteIdentity(_ invite: FriendInvite, pinSigningKey _: Bool) {
         registeredFriendInvites.append(invite)
     }
 
@@ -1931,6 +1931,228 @@ struct ChatPrivateConversationCoordinatorContextTests {
         )
         #expect(context.peerFavoritedUsUpdates.count == 1)
         #expect(context.peerFavoritedUsUpdates.first?.noiseKey == favoriteNoiseKey)
+    }
+
+    /// A signed `[FAVORITED]` notice, as a friend sends it after an invite.
+    private func makeSignedFavoriteNotice(noiseKey: Data, identity: NostrIdentity) throws -> String {
+        try #require(FriendInvite.makeSigned(
+            nickname: "friend",
+            noisePublicKey: noiseKey,
+            signingPublicKey: Data(repeating: 0x88, count: 32),
+            nostrIdentity: identity
+        )).favoriteAcceptancePayload()
+    }
+
+    @Test @MainActor
+    func stealthNoticeCountsWhenTheUserFavoritesItsSenderLater() async throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let noiseKey = Data(repeating: 0x23, count: 32)
+        let identity = try NostrIdentity.generate()
+        context.isStealthMode = true
+
+        coordinator.handleFavoriteNotification(
+            "[FAVORITED]:\(identity.npub)",
+            from: PeerID(hexData: noiseKey),
+            senderNickname: "old name",
+            senderNostrPubkeyHex: identity.publicKeyHex
+        )
+        coordinator.applyHeldFavoriteNotices()
+        #expect(context.peerFavoritedUsUpdates.isEmpty)
+        #expect(context.storedNostrPeerRoutes.isEmpty)
+
+        context.favoriteRelationshipsByNoiseKey[noiseKey] = makeFavoriteRelationship(
+            noiseKey: noiseKey,
+            nickname: "new name",
+            isFavorite: true
+        )
+        coordinator.applyHeldFavoriteNotices()
+        coordinator.applyHeldFavoriteNotices()
+
+        #expect(context.peerFavoritedUsUpdates.count == 1)
+        #expect(context.peerFavoritedUsUpdates.first?.noiseKey == noiseKey)
+        #expect(context.peerFavoritedUsUpdates.first?.favorited == true)
+        #expect(context.peerFavoritedUsUpdates.first?.nickname == "new name")
+        #expect(context.peerFavoritedUsUpdates.first?.nostrPublicKey == identity.npub)
+        #expect(context.storedNostrPeerRoutes.count == 1)
+    }
+
+    @Test @MainActor
+    func heldNoticeIsCheckedAgainWhenItIsUsed() async throws {
+        let noiseKey = Data(repeating: 0x24, count: 32)
+        let identity = try NostrIdentity.generate()
+        func contextAfterUse(
+            change: (MockChatPrivateConversationContext) -> Void
+        ) -> MockChatPrivateConversationContext {
+            let context = MockChatPrivateConversationContext()
+            let coordinator = ChatPrivateConversationCoordinator(context: context)
+            context.isStealthMode = true
+            coordinator.handleFavoriteNotification(
+                "[FAVORITED]:\(identity.npub)",
+                from: PeerID(hexData: noiseKey),
+                senderNickname: "friend",
+                senderNostrPubkeyHex: identity.publicKeyHex
+            )
+            change(context)
+            context.favoriteRelationshipsByNoiseKey[noiseKey] = makeFavoriteRelationship(
+                noiseKey: noiseKey,
+                isFavorite: true
+            )
+            coordinator.applyHeldFavoriteNotices()
+            return context
+        }
+
+        // Another peer owns the Nostr key by now.
+        let takenKey = contextAfterUse {
+            $0.favoriteNoiseKeysByNostrKey[identity.npub] = Data(repeating: 0x25, count: 32)
+        }
+        #expect(takenKey.peerFavoritedUsUpdates.count == 1)
+        #expect(takenKey.peerFavoritedUsUpdates.first?.nostrPublicKey == nil)
+        #expect(takenKey.storedNostrPeerRoutes.isEmpty)
+
+        let blockedNostrKey = contextAfterUse { $0.blockedNostrPubkeys = [identity.publicKeyHex] }
+        #expect(blockedNostrKey.peerFavoritedUsUpdates.isEmpty)
+
+        let blockedPeer = contextAfterUse { $0.blockedPeers = [PeerID(hexData: noiseKey)] }
+        #expect(blockedPeer.peerFavoritedUsUpdates.isEmpty)
+    }
+
+    @Test @MainActor
+    func newNostrKeysCannotPushOutAKnownPeersHeldNotice() async throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let cap = ChatPrivateConversationCoordinator.heldFavoriteNoticeCap
+        let knownNoiseKey = Data(repeating: 0x26, count: 32)
+        let strangerNoiseKey = Data(repeating: 0x27, count: 32)
+        context.isStealthMode = true
+        func receiveInvite(from identity: NostrIdentity) throws {
+            coordinator.handleFavoriteNotification(
+                try makeSignedFavoriteNotice(noiseKey: strangerNoiseKey, identity: identity),
+                from: PeerID(nostr_: identity.publicKeyHex),
+                senderNickname: "stranger",
+                senderNostrPubkeyHex: identity.publicKeyHex
+            )
+        }
+
+        coordinator.handleFavoriteNotification(
+            "[FAVORITED]",
+            from: PeerID(hexData: knownNoiseKey),
+            senderNickname: "friend"
+        )
+        let senders = try (0...cap).map { _ in try NostrIdentity.generate() }
+        for sender in senders {
+            try receiveInvite(from: sender)
+        }
+        // A sender that repeats itself takes only one place.
+        try receiveInvite(from: senders[cap])
+
+        let held = coordinator.heldFavoriteNotices
+        #expect(held.filter { !$0.isFromKnownPeer }.map(\.senderNostrPubkeyHex) == senders.dropFirst().map(\.publicKeyHex))
+        #expect(held.filter(\.isFromKnownPeer).map(\.noiseKey) == [knownNoiseKey])
+
+        // Known peers have the same limit, and a very long notice is not kept.
+        for index in 0..<cap {
+            coordinator.handleFavoriteNotification(
+                "[FAVORITED]",
+                from: PeerID(hexData: Data(repeating: 0x40 + UInt8(index), count: 32)),
+                senderNickname: "peer"
+            )
+        }
+        coordinator.handleFavoriteNotification(
+            "[FAVORITED]:" + String(repeating: "x", count: ChatPrivateConversationCoordinator.heldFavoriteNoticeMaxBytes),
+            from: PeerID(hexData: strangerNoiseKey),
+            senderNickname: "stranger"
+        )
+        let heldKnown = coordinator.heldFavoriteNotices.filter(\.isFromKnownPeer).map(\.noiseKey)
+        #expect(heldKnown.count == cap)
+        #expect(!heldKnown.contains(knownNoiseKey))
+        #expect(!heldKnown.contains(strangerNoiseKey))
+        #expect(coordinator.heldFavoriteNotices.count == 2 * cap)
+    }
+
+    @Test @MainActor
+    func unfavoriteOrPanicRemovesAHeldNotice() async throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let knownNoiseKey = Data(repeating: 0x28, count: 32)
+        let strangerNoiseKey = Data(repeating: 0x29, count: 32)
+        let stranger = try NostrIdentity.generate()
+        let strangerPeerID = PeerID(nostr_: stranger.publicKeyHex)
+        let invite = try makeSignedFavoriteNotice(noiseKey: strangerNoiseKey, identity: stranger)
+        context.isStealthMode = true
+        func receiveBoth() {
+            coordinator.handleFavoriteNotification(
+                "[FAVORITED]",
+                from: PeerID(hexData: knownNoiseKey),
+                senderNickname: "friend"
+            )
+            coordinator.handleFavoriteNotification(
+                invite,
+                from: strangerPeerID,
+                senderNickname: "stranger",
+                senderNostrPubkeyHex: stranger.publicKeyHex
+            )
+        }
+
+        receiveBoth()
+        #expect(coordinator.heldFavoriteNotices.map(\.noiseKey) == [knownNoiseKey, strangerNoiseKey])
+
+        coordinator.handleFavoriteNotification(
+            "[UNFAVORITED]",
+            from: PeerID(hexData: knownNoiseKey),
+            senderNickname: "friend"
+        )
+        #expect(coordinator.heldFavoriteNotices.map(\.noiseKey) == [strangerNoiseKey])
+        coordinator.handleFavoriteNotification(
+            "[UNFAVORITED]",
+            from: strangerPeerID,
+            senderNickname: "stranger",
+            senderNostrPubkeyHex: stranger.publicKeyHex
+        )
+        #expect(coordinator.heldFavoriteNotices.isEmpty)
+
+        receiveBoth()
+        coordinator.resetForPanic()
+        #expect(coordinator.heldFavoriteNotices.isEmpty)
+    }
+
+    @Test @MainActor
+    func signedInviteInStealthModeCountsForAFavoriteAndWaitsForAStranger() async throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let favoriteNoiseKey = Data(repeating: 0x2A, count: 32)
+        let strangerNoiseKey = Data(repeating: 0x2B, count: 32)
+        let favorite = try NostrIdentity.generate()
+        let stranger = try NostrIdentity.generate()
+        context.favoriteRelationshipsByNoiseKey[favoriteNoiseKey] = makeFavoriteRelationship(
+            noiseKey: favoriteNoiseKey,
+            isFavorite: true
+        )
+        context.isStealthMode = true
+        // Only the invite names the Noise key of these Nostr senders.
+        for (noiseKey, identity) in [(favoriteNoiseKey, favorite), (strangerNoiseKey, stranger)] {
+            coordinator.handleFavoriteNotification(
+                try makeSignedFavoriteNotice(noiseKey: noiseKey, identity: identity),
+                from: PeerID(nostr_: identity.publicKeyHex),
+                senderNickname: "friend",
+                senderNostrPubkeyHex: identity.publicKeyHex
+            )
+        }
+
+        #expect(context.registeredFriendInvites.map(\.noisePublicKey) == [favoriteNoiseKey])
+        #expect(context.peerFavoritedUsUpdates.map(\.noiseKey) == [favoriteNoiseKey])
+        #expect(context.peerFavoritedUsUpdates.first?.nostrPublicKey == favorite.npub)
+        #expect(context.storedNostrPeerRoutes.map(\.noiseKey) == [favoriteNoiseKey])
+
+        context.favoriteRelationshipsByNoiseKey[strangerNoiseKey] = makeFavoriteRelationship(
+            noiseKey: strangerNoiseKey,
+            isFavorite: true
+        )
+        coordinator.applyHeldFavoriteNotices()
+
+        #expect(context.registeredFriendInvites.map(\.noisePublicKey) == [favoriteNoiseKey, strangerNoiseKey])
+        #expect(context.peerFavoritedUsUpdates.last?.noiseKey == strangerNoiseKey)
+        #expect(context.peerFavoritedUsUpdates.last?.nostrPublicKey == stranger.npub)
     }
 
     @Test @MainActor
