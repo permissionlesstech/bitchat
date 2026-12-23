@@ -150,10 +150,10 @@ extension BLEService: Transport {
         recipientNickname: String,
         messageID: String
     ) {
+        _ = recipientNickname
         engine.sendPrivateMessage(
             content,
             to: peerID,
-            recipientNickname: recipientNickname,
             messageID: messageID
         )
     }

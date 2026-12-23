@@ -13,7 +13,6 @@
 //
 
 import BitFoundation
-import BitLogger
 @preconcurrency import CoreBluetooth
 import Foundation
 #if os(iOS)
