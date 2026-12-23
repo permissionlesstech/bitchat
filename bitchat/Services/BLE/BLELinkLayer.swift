@@ -244,6 +244,12 @@ final class BLELinkLayer: NSObject, @unchecked Sendable {
 
     // MARK: - Downward Effect Execution (Engine → bleQueue)
 
+    func apply(_ effects: [BLELinkEffect]) {
+        for effect in effects {
+            apply(effect)
+        }
+    }
+
     func apply(_ effect: BLELinkEffect) {
         switch effect {
         case let .writePeripheral(data, peripheral, characteristic, priority):

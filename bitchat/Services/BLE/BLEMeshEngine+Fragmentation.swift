@@ -4,7 +4,7 @@ import CoreBluetooth
 @preconcurrency import Dispatch
 import Foundation
 
-extension BLEService {
+extension BLEMeshEngine {
     // MARK: Fragmentation (Required for messages > BLE MTU)
     
     @discardableResult
@@ -103,7 +103,7 @@ extension BLEService {
                 let pauseToken = self.outboundFragmentTransfers.scanPauseToken(for: id)
                 if self.outboundFragmentTransfers.releaseReservation(id) != nil,
                    let pauseToken {
-                    self.linkLayer.apply(.endFragmentScanPause(token: pauseToken))
+                    self.emitEffect(.endFragmentScanPause(token: pauseToken))
                 }
             }
             self.messageQueue.async { [weak self] in
@@ -141,7 +141,7 @@ extension BLEService {
                     scanPauseToken: pauseToken
                 )
                 if didActivate, let pauseToken {
-                    self.linkLayer.apply(.beginFragmentScanPause(token: pauseToken, duration: pauseDuration))
+                    self.emitEffect(.beginFragmentScanPause(token: pauseToken, duration: pauseDuration))
                 }
                 return didActivate
             }
@@ -153,7 +153,7 @@ extension BLEService {
             transferIdentifier = id
         } else {
             if let pauseToken {
-                linkLayer.apply(.beginFragmentScanPause(token: pauseToken, duration: pauseDuration))
+                emitEffect(.beginFragmentScanPause(token: pauseToken, duration: pauseDuration))
             }
             transferIdentifier = nil
         }
@@ -177,7 +177,7 @@ extension BLEService {
 
         let endUntrackedScanPauseIfNeeded: () -> Void = { [weak self] in
             guard transferIdentifier == nil, let pauseToken else { return }
-            self?.linkLayer.apply(.endFragmentScanPause(token: pauseToken))
+            self?.emitEffect(.endFragmentScanPause(token: pauseToken))
         }
 
         // Strict courier handoff is transactional at the fragment-admission
@@ -268,7 +268,7 @@ extension BLEService {
 
             if !self.outboundFragmentTransfers.isActive(transferId) {
                 if let pauseToken {
-                    self.linkLayer.apply(.endFragmentScanPause(token: pauseToken))
+                    self.emitEffect(.endFragmentScanPause(token: pauseToken))
                 }
                 self.messageQueue.async { [weak self] in
                     self?.startNextPendingTransferIfNeeded()

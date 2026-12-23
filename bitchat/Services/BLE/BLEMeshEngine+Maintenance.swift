@@ -2,7 +2,7 @@ import BitFoundation
 import BitLogger
 import Foundation
 
-extension BLEService {
+extension BLEMeshEngine {
     // MARK: Engine Maintenance & Cleanup
 
     func checkPeerConnectivity() {

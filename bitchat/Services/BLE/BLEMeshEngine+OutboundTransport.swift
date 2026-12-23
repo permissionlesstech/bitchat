@@ -3,7 +3,7 @@ import BitLogger
 @preconcurrency import CoreBluetooth
 import Foundation
 
-extension BLEService {
+extension BLEMeshEngine {
     // MARK: - Packet Broadcasting
 
     func broadcastPacket(
@@ -220,7 +220,7 @@ extension BLEService {
         if let state = directPeripheralState,
            state.isConnected,
            let characteristic = state.characteristic {
-            linkLayer.apply(.writePeripheral(
+            emitEffect(.writePeripheral(
                 data: data,
                 peripheral: state.peripheral,
                 characteristic: characteristic,
@@ -443,7 +443,7 @@ extension BLEService {
                         requiredAuthenticatedPeer: requireNoiseAuthenticatedPeerLink ? directedOnlyPeer : nil
                     ) || acceptedByPhysicalLink
                 } else {
-                    linkLayer.apply(.writePeripheral(
+                    emitEffect(.writePeripheral(
                         data: data,
                         peripheral: s.peripheral,
                         characteristic: ch,
@@ -466,7 +466,7 @@ extension BLEService {
                     ) || acceptedByPhysicalLink
                 } else {
                     let context = packet.type == MessageType.fragment.rawValue ? "fragment" : "broadcast"
-                    linkLayer.apply(.notifyCentrals(
+                    emitEffect(.notifyCentrals(
                         data: data,
                         centrals: targets,
                         characteristic: ch,
