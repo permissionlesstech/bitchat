@@ -1859,7 +1859,7 @@ final class InboxPinnedChatsTests: XCTestCase {
 
     func test_inChatSearchSkipsSystemAndReactionControlMessages() {
         let m1 = BitchatMessage(id: "m1", sender: "alice", content: "Coffee at Blue Bottle", timestamp: Date(), isRelay: false, isPrivate: true)
-        let sys = BitchatMessage(id: "sys", sender: "system", content: "Coffee system line", timestamp: Date(), isRelay: false, isPrivate: false)
+        let sys = BitchatMessage(id: "sys", sender: "system", content: "Coffee system line", timestamp: Date(), isRelay: false, isPrivate: false, isSystemNotice: true)
         let react = BitchatMessage(id: "r1", sender: "bob", content: "[react:m1:☕️]", timestamp: Date(), isRelay: false, isPrivate: true)
         let m2 = BitchatMessage(
             id: "m2",
@@ -1885,7 +1885,7 @@ final class InboxPinnedChatsTests: XCTestCase {
 
         // System lines, own messages, and reactions do not bump unread count.
         store.append(
-            BitchatMessage(id: "sys1", sender: "system", content: "joined", timestamp: Date(), isRelay: false, isPrivate: false),
+            BitchatMessage(id: "sys1", sender: "system", content: "joined", timestamp: Date(), isRelay: false, isPrivate: false, isSystemNotice: true),
             to: .mesh
         )
         store.append(

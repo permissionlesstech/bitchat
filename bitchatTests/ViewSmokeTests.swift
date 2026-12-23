@@ -1112,14 +1112,16 @@ struct ViewSmokeTests {
             sender: "system",
             content: "tor is restarting to restore connectivity...",
             timestamp: Date(timeIntervalSince1970: 1_700_001_000),
-            isRelay: false
+            isRelay: false,
+            isSystemNotice: true
         )
         let second = BitchatMessage(
             id: "sys-2",
             sender: "system",
             content: "tor restarted. network routing restored.",
             timestamp: Date(timeIntervalSince1970: 1_700_001_001),
-            isRelay: false
+            isRelay: false,
+            isSystemNotice: true
         )
         viewModel.conversations.append(first, to: .geohash("ez"))
         #expect(await TestHelpers.waitUntil {
@@ -1233,7 +1235,8 @@ struct ViewSmokeTests {
                 sender: "system",
                 content: "Heard here earlier · last 6h",
                 timestamp: Date(timeIntervalSince1970: 1_700_000_000),
-                isRelay: false
+                isRelay: false,
+                isSystemNotice: true
             )
         ]
         for i in 0..<3 {

@@ -110,7 +110,7 @@ struct MessageRowView: View, Equatable {
             .opacity(message.isArchivedEcho ? 0.55 : 1)
             .contentShape(Rectangle())
             .contextMenu {
-                let isRegularMessage = message.sender != "system"
+                let isRegularMessage = !message.isSystemNotice
                 let showsUserActions = isRegularMessage && !conversationUIModel.isSentByCurrentUser(message)
                 let allowComposerActions = Self.showsComposerTargetedActions(
                     isRegularMessage: isRegularMessage,
@@ -207,7 +207,7 @@ struct MessageRowView: View, Equatable {
 
     @ViewBuilder
     private var rowContent: some View {
-        if message.sender == "system" {
+        if message.isSystemNotice {
             if theme.usesGlassChrome {
                 Text(verbatim: message.content)
                     .bitchatFont(size: 12, weight: .medium)
@@ -283,7 +283,7 @@ struct MessageRowView: View, Equatable {
     /// `MessageGroupingPolicy.hiddenMetadataAccessibilityLabel`). Nil for
     /// Matrix rows, which always show the sender and the time inline.
     private var hiddenMetadataAccessibilityLabel: String? {
-        guard theme.usesGlassChrome, message.sender != "system" else { return nil }
+        guard theme.usesGlassChrome, !message.isSystemNotice else { return nil }
         return MessageGroupingPolicy.hiddenMetadataAccessibilityLabel(
             sender: message.sender,
             timestamp: message.formattedTimestamp,

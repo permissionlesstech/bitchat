@@ -606,7 +606,7 @@ extension MessageListContentView {
         let searchLimit = all.firstIndex(where: { $0.id == beforeMessageID }) ?? all.count
         let prefix = all.prefix(searchLimit)
         guard let match = prefix.last(where: { candidate in
-            guard candidate.sender != "system",
+            guard !candidate.isSystemNotice,
                   MessageInteractionCodec.parseReaction(from: candidate.content) == nil else {
                 return false
             }

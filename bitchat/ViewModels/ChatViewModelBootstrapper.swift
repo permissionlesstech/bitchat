@@ -436,7 +436,8 @@ extension ChatViewModelBootstrapper {
                         sender: "system",
                         content: String(localized: "content.echoes.divider", comment: "System line shown above dimmed archived messages replayed on the mesh timeline at launch"),
                         timestamp: firstTimestamp.addingTimeInterval(-1),
-                        isRelay: false
+                        isRelay: false,
+                        isSystemNotice: true
                     )
                     _ = viewModel.appendPublicMessage(divider, to: .mesh)
                 }

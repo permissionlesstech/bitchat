@@ -26,6 +26,7 @@ final class MessageRenderCache {
         let senderPeerID: PeerID?
         let mentions: [String]?
         let isPrivate: Bool
+        let isSystemNotice: Bool
         let isDark: Bool
         let isSelf: Bool
         let variant: String
@@ -36,6 +37,7 @@ final class MessageRenderCache {
                 && lhs.isDark == rhs.isDark
                 && lhs.isSelf == rhs.isSelf
                 && lhs.isPrivate == rhs.isPrivate
+                && lhs.isSystemNotice == rhs.isSystemNotice
                 && lhs.timestamp == rhs.timestamp
                 && lhs.senderPeerID == rhs.senderPeerID
                 && lhs.sender == rhs.sender
@@ -49,6 +51,7 @@ final class MessageRenderCache {
             hasher.combine(isDark)
             hasher.combine(isSelf)
             hasher.combine(isPrivate)
+            hasher.combine(isSystemNotice)
             hasher.combine(timestamp)
             hasher.combine(senderPeerID)
             hasher.combine(sender)
@@ -140,6 +143,7 @@ final class MessageRenderCache {
             senderPeerID: message.senderPeerID,
             mentions: message.mentions,
             isPrivate: message.isPrivate,
+            isSystemNotice: message.isSystemNotice,
             isDark: isDark,
             isSelf: isSelf,
             variant: variant

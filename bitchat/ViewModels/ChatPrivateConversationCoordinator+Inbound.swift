@@ -537,7 +537,8 @@ extension ChatPrivateConversationCoordinator {
             senderPeerID: message.senderPeerID,
             mentions: message.mentions,
             deliveryStatus: message.deliveryStatus,
-            isBridged: message.isBridged
+            isBridged: message.isBridged,
+            isSystemNotice: true
         )
     }
 

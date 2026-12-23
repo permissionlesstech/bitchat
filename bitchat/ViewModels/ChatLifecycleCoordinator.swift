@@ -496,7 +496,8 @@ private extension ChatLifecycleCoordinator {
             originalSender: nil,
             isPrivate: true,
             recipientNickname: context.peerNickname(for: peerID),
-            senderPeerID: context.myPeerID
+            senderPeerID: context.myPeerID,
+            isSystemNotice: true
         )
 
         context.appendPrivateMessage(notice, to: peerID)

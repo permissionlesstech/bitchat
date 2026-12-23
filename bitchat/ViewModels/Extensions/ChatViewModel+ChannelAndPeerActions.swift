@@ -273,7 +273,8 @@ extension ChatViewModel {
             originalSender: nil,
             isPrivate: true,
             recipientNickname: meshService.peerNickname(peerID: peerID),
-            senderPeerID: meshService.myPeerID
+            senderPeerID: meshService.myPeerID,
+            isSystemNotice: true
         )
         appendPrivateMessage(systemMessage, to: peerID)
     }

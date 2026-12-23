@@ -386,7 +386,8 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
             sender: "system",
             content: content,
             timestamp: timestamp,
-            isRelay: false
+            isRelay: false,
+            isSystemNotice: true
         )
         context.appendPublicMessage(systemMessage, to: conversation)
     }
@@ -397,7 +398,8 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
             sender: "system",
             content: content,
             timestamp: Date(),
-            isRelay: false
+            isRelay: false,
+            isSystemNotice: true
         )
         context.appendPublicMessage(systemMessage, to: .mesh)
     }
@@ -408,7 +410,8 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
             sender: "system",
             content: content,
             timestamp: Date(),
-            isRelay: false
+            isRelay: false,
+            isSystemNotice: true
         )
         context.appendPublicMessage(systemMessage, to: ConversationID(channelID: context.activeChannel))
         let contentKey = context.normalizedContentKey(systemMessage.content)
@@ -492,7 +495,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
         if context.isMessageBlocked(message) { return false }
 
         let isGeo = message.senderPeerID?.isGeoChat == true
-        let isSystem = message.sender == "system"
+        let isSystem = message.isSystemNotice
         let shouldRateLimit = !isSystem || message.senderPeerID != nil
         if shouldRateLimit {
             let senderKey = normalizedSenderKey(for: message)
@@ -578,7 +581,7 @@ final class ChatPublicConversationCoordinator: PublicMessagePipelineDelegate {
     }
 
     private static func isHiddenReactionControl(_ message: BitchatMessage) -> Bool {
-        message.sender != "system" && MessageInteractionCodec.parseReaction(from: message.content) != nil
+        !message.isSystemNotice && MessageInteractionCodec.parseReaction(from: message.content) != nil
     }
 
     func checkForMentions(_ message: BitchatMessage) {

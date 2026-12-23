@@ -14,7 +14,8 @@ extension BitchatMessage {
             id: id, sender: sender, content: content, timestamp: timestamp,
             isRelay: isRelay, originalSender: originalSender, isPrivate: isPrivate,
             recipientNickname: recipientNickname, senderPeerID: peerID,
-            mentions: mentions, deliveryStatus: deliveryStatus, isBridged: isBridged
+            mentions: mentions, deliveryStatus: deliveryStatus, isBridged: isBridged,
+            isSystemNotice: isSystemNotice
         )
     }
 
@@ -24,7 +25,7 @@ extension BitchatMessage {
     /// stranger without a nickname tag reads `anon#xxxx`, while mesh peers,
     /// group members and bridged senders can carry my exact name.
     ///
-    /// - A `system` row is never mine, although local DM system lines carry
+    /// - A system notice is never mine, although local DM system lines carry
     ///   my mesh peer ID.
     /// - A row without a sender ID (public system lines) is not mine.
     /// - A geochat row (`nostr:` + 8 hex) is mine when it carries the ID of my
@@ -37,7 +38,7 @@ extension BitchatMessage {
         myPeerID: @autoclosure () -> PeerID,
         myGeoChatPeerID: @autoclosure () -> PeerID?
     ) -> Bool {
-        guard sender != "system", let senderPeerID else { return false }
+        guard !isSystemNotice, let senderPeerID else { return false }
         if senderPeerID.isGeoChat {
             return senderPeerID == myGeoChatPeerID()
         }

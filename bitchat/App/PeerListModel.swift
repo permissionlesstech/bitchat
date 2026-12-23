@@ -377,7 +377,7 @@ final class PeerListModel {
         var bestMessage: BitchatMessage?
         for conversation in candidates {
             if let hit = conversation.messages.last(where: { message in
-                guard message.sender != "system",
+                guard !message.isSystemNotice,
                       MessageInteractionCodec.parseReaction(from: message.content) == nil else {
                     return false
                 }
