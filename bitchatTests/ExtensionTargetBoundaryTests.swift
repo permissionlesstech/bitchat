@@ -17,6 +17,7 @@ struct ExtensionTargetBoundaryTests {
     private static let workspaceLocalPackageModules: Set<String> = [
         "BitFoundation",
         "BitLogger",
+        "BitNostrCore",
         "BitSecp256k1",
         "Tor"
     ]
@@ -36,7 +37,7 @@ struct ExtensionTargetBoundaryTests {
         let byName = Dictionary(uniqueKeysWithValues: specs.map { ($0.name, $0) })
 
         let nse = try #require(byName["bitchatNotificationServiceExtension"])
-        #expect(nse.allowedLocalModules == ["BitSecp256k1"])
+        #expect(nse.allowedLocalModules == ["BitNostrCore", "BitSecp256k1"])
         #expect(nse.swiftFileRelativePaths.contains("bitchatNotificationServiceExtension/NotificationService.swift"))
         #expect(nse.swiftFileRelativePaths.contains("bitchat/Services/Push/NotificationServiceProcessor.swift"))
 
