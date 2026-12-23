@@ -125,6 +125,11 @@ final class MessageRouter {
     /// Per-conversation persistence predicate. When `false` (e.g., `.ephemeral`
     /// RAM-only chat), queued messages stay in RAM and are excluded from disk persistence.
     var shouldPersistOutboxForPeer: (@MainActor (PeerID) -> Bool)?
+    /// Queued messages that a save has once found under a RAM-only chat. They
+    /// stay out of the file for as long as they are queued, because a chat
+    /// that moves to another peer ID takes its timer along and leaves its
+    /// queue here under the old one.
+    private var memoryOnlyMessages: Set<PeerMessageKey> = []
 
     private nonisolated(unsafe) var favoritesObserver: NSObjectProtocol?
 
@@ -583,12 +588,30 @@ final class MessageRouter {
 
     private func persistOutbox() {
         guard let outboxStore else { return }
-        if let predicate = shouldPersistOutboxForPeer {
-            let filtered = outbox.snapshot.filter { peerID, _ in predicate(peerID) }
-            outboxStore.save(filtered)
-        } else {
+        guard let predicate = shouldPersistOutboxForPeer else {
             outboxStore.save(outbox.snapshot)
+            return
         }
+        var persisted: MessageOutboxStore.Snapshot = [:]
+        var heldInMemory = Set<PeerMessageKey>()
+        for (peerID, queue) in outbox.snapshot {
+            let chatPersists = predicate(peerID)
+            var kept: [QueuedMessage] = []
+            for message in queue {
+                let key = PeerMessageKey(peerID: peerID, messageID: message.messageID)
+                if chatPersists && !memoryOnlyMessages.contains(key) {
+                    kept.append(message)
+                } else {
+                    heldInMemory.insert(key)
+                }
+            }
+            if !kept.isEmpty {
+                persisted[peerID] = kept
+            }
+        }
+        // Rebuilt on every save, so it forgets messages that left the queue.
+        memoryOnlyMessages = heldInMemory
+        outboxStore.save(persisted)
     }
 
     /// A cold BLE restoration can launch before protected files are readable.
@@ -619,6 +642,7 @@ final class MessageRouter {
             }
         }
         outbox = PrivateMessageOutbox()
+        memoryOnlyMessages.removeAll()
         favorites.removeAll()
         outboxStore?.wipe()
     }

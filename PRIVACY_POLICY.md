@@ -40,7 +40,7 @@ bitchat is designed for private, account-free communication. This policy describ
    - Panic wipe deletes both encrypted files and their keychain keys immediately.
 
 5. **Queued and carried private messages**
-   - An outgoing private message that has not been acknowledged may remain for up to 24 hours in a bounded, encrypted outbox sealed with ChaCha20-Poly1305 using a keychain key. For private groups, the queued relay-delivery outbox stays in RAM only whenever Stealth Mode is active or local history is turned off, removing any saved group outbox file and deleting its previously saved keychain key (retrying automatically when protected data becomes available or on a later store write if keychain deletion is temporarily unavailable).
+   - An outgoing private message that has not been acknowledged may remain for up to 24 hours in a bounded, encrypted outbox sealed with ChaCha20-Poly1305 using a keychain key. For private groups, the queued relay-delivery outbox stays in RAM only whenever Stealth Mode is active or local history is turned off, removing any saved group outbox file and deleting its previously saved keychain key (retrying automatically when protected data becomes available or on a later store write if keychain deletion is temporarily unavailable). Messages queued in a conversation that you set to RAM-only (private or group) are also held in memory only and are not saved to either outbox; if the app closes before they are delivered, this device does not retry them.
    - A device acting as a courier may store a bounded opaque end-to-end encrypted envelope for another user for up to 24 hours. The courier cannot read its message content.
    - A panic wipe deletes all outbox and courier stores.
 
@@ -191,7 +191,7 @@ No cryptographic system can protect content after a recipient reads, copies, scr
 - **Encrypted private chat history and learned 1:1 Nostr peer routes (Everyday Mode, optional):** until cleared, expired by a per-chat disappearing timer (24 hours, 7 days, or RAM-only, for chat history), disabled in Settings, switched to Stealth Mode, panic-wiped, or the app is removed.
 - **Push gateway registration (`bitchat-push.fly.dev`, opt-in):** until unregistered (disabling push, Stealth Mode, identity replacement, or panic wipe), rejected by Apple APNs (`410`/`Unregistered`), or **30 days of inactivity**, whichever comes first.
 - **Notification extension handoffs (App Group, opt-in):** ChaCha20-Poly1305 encrypted; retained until opened/consumed, 24 hours, local history disabled, push disabled, Stealth Mode, or panic wipe.
-- **Queued outgoing private messages:** until acknowledged, dropped by bounded policy, or 24 hours, whichever comes first (for queued group relay deliveries, RAM-only in Stealth Mode or when local history is off, with any saved file removed and its keychain key scrubbed—or retried once the keychain becomes available).
+- **Queued outgoing private messages:** until acknowledged, dropped by bounded policy, or 24 hours, whichever comes first (for queued group relay deliveries, RAM-only in Stealth Mode or when local history is off, with any saved file removed and its keychain key scrubbed—or retried once the keychain becomes available; for a conversation set to RAM-only, held in memory only and gone when the app closes).
 - **Opaque courier envelopes:** until handed off, evicted by bounded policy, or 24 hours, whichever comes first.
 - **Recent public mesh gossip:** up to 6 hours.
 - **Public board posts and tombstones:** until expiry, at most seven days.
