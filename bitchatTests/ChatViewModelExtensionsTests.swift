@@ -47,6 +47,30 @@ private func makeTestableViewModel(
     return (viewModel, transport)
 }
 
+@MainActor
+private func makeConnectedGeohashNostrTransport(
+    for viewModel: ChatViewModel
+) -> NostrTransport {
+    let transport = NostrTransport(
+        keychain: viewModel.keychain,
+        idBridge: viewModel.idBridge,
+        dependencies: NostrTransport.Dependencies(
+            notificationCenter: NotificationCenter(),
+            loadFavorites: { [:] },
+            favoriteStatusForNoiseKey: { _ in nil },
+            favoriteStatusForPeerID: { _ in nil },
+            currentIdentity: { try viewModel.idBridge.getCurrentNostrIdentity() },
+            registerPendingGiftWrap: { _ in },
+            sendEvent: { _ in },
+            sendEventImmediately: { _, completion in completion(true) },
+            scheduleAfter: { _, action in action() },
+            relayConnectivity: { Just(true).eraseToAnyPublisher() }
+        )
+    )
+    viewModel.configureNostrAckCallbacks(on: transport)
+    return transport
+}
+
 // MARK: - Private Chat Extension Tests
 
 struct ChatViewModelPrivateChatExtensionTests {
@@ -663,6 +687,7 @@ struct ChatViewModelNostrExtensionTests {
     @Test @MainActor
     func handleGiftWrap_privateMessageStoresConversationAndMapping() async throws {
         let (viewModel, _) = makeTestableViewModel()
+        viewModel.geohashNostrTransportStorage = makeConnectedGeohashNostrTransport(for: viewModel)
         let sender = try NostrIdentity.generate()
         let recipient = try NostrIdentity.generate()
         let messageID = "gift-private"
@@ -864,6 +889,7 @@ struct ChatViewModelGeoDMTests {
     @Test @MainActor
     func handlePrivateMessage_geohash_dedupsAndTracksAck() async throws {
         let (viewModel, _) = makeTestableViewModel()
+        viewModel.geohashNostrTransportStorage = makeConnectedGeohashNostrTransport(for: viewModel)
         let geohash = "u4pruydq"
         let senderPubkey = "0000000000000000000000000000000000000000000000000000000000000001"
         let messageID = "pm-1"
@@ -944,6 +970,7 @@ struct ChatViewModelGeoDMTests {
     @Test @MainActor
     func handlePrivateMessage_geohashViewingConversationRecordsReadReceipt() async throws {
         let (viewModel, _) = makeTestableViewModel()
+        viewModel.geohashNostrTransportStorage = makeConnectedGeohashNostrTransport(for: viewModel)
         let geohash = "u4pruydq"
         let senderPubkey = "0000000000000000000000000000000000000000000000000000000000000004"
         let convKey = PeerID(nostr_: senderPubkey)
