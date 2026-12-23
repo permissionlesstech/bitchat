@@ -265,6 +265,12 @@ extension ChatViewModel {
         // Replay any authenticated DELIVERED/READ receipts that arrived before
         // encrypted history finished loading (cold launch or locked-screen wake).
         didApplyDeferredReceipts = replayPendingDeliveryReceiptsAfterHistoryRestore()
+
+        // Messages that expired while the app was not running were dropped by
+        // the load and never reach a timeline, so the expiry sweep cannot
+        // delete their local media files. Do it here, after the kept messages
+        // are in place, so a file that a kept message still names survives.
+        cleanupLocalBLEMedia(in: encryptedHistoryStore.consumeMessagesDroppedAtLoad())
     }
 
     func persistPrivateHistoryImmediately() {
