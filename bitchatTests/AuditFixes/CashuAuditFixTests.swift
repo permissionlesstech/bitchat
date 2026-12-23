@@ -1247,14 +1247,14 @@ struct CashuAuditFixTests {
             #expect(persisted.cachedKeysets[mintURL] != nil)
             #expect(!persisted.claimedInputProofIDs.isEmpty)
 
-            // Reloading in Stealth Mode preserves funds with empty transaction history.
+            // Reloading in Stealth Mode preserves funds. Only the unclaimed send has a row.
             let reloaded = CashuWalletStore(
                 keychain: keychain,
                 fileStore: fileStore,
                 mintClient: mint,
                 shouldPersistTransactionMetadata: { false }
             )
-            #expect(reloaded.transactions.isEmpty)
+            #expect(reloaded.transactions.map(\.isReclaimablePendingSend) == [true])
             #expect(reloaded.pendingClaimBalancesByUnit["sat"] == 8)
             #expect(reloaded.proofs.contains { $0.status == .pendingSend && $0.proof.amount == 32 })
         }
@@ -1388,6 +1388,72 @@ struct CashuAuditFixTests {
             emptyStore.scrubPersistedTransactionMetadataForStealth()
             #expect(!FileManager.default.fileExists(atPath: walletURL.path))
         }
+    }
+
+    enum StealthEntry: CaseIterable {
+        case sentInStealthThenRelaunched
+        case sentInEverydayThenSwitched
+        case sentInEverydayThenLaunchedInStealth
+    }
+
+    @Test("An unclaimed send stays reclaimable in Stealth Mode, without its memo, nickname or token", arguments: StealthEntry.allCases)
+    @MainActor
+    func unclaimedSendStaysReclaimableInStealthMode(entry: StealthEntry) async throws {
+        let mint = try AuditTestMint()
+        let keychain = LockableKeychainMock()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-stealth-reclaim-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        func openWallet(stealth: Bool) -> CashuWalletStore {
+            CashuWalletStore(
+                keychain: keychain,
+                fileStore: makeFileStore(in: tempDir),
+                mintClient: mint,
+                shouldPersistTransactionMetadata: { !stealth }
+            )
+        }
+
+        let sender = openWallet(stealth: entry == .sentInStealthThenRelaunched)
+        let received = CashuToken(
+            mintURL: "https://mint.example.com",
+            unit: "sat",
+            memo: nil,
+            proofs: [try mint.mintProof(amount: 32), try mint.mintProof(amount: 8)]
+        )
+        _ = try await sender.claimToken(try CashuProtocol.encodeV4Token(received), allowUntrustedMint: true)
+        _ = try await sender.prepareSendToken(
+            amount: 40,
+            unit: "sat",
+            memo: "outbound-memo",
+            peerNickname: "RecipientPeer",
+            allowOnlineSplit: false
+        )
+        let sentID = try #require(sender.transactions.first(where: \.isReclaimablePendingSend)?.id)
+
+        let wallet: CashuWalletStore
+        switch entry {
+        case .sentInEverydayThenSwitched:
+            sender.scrubPersistedTransactionMetadataForStealth()
+            wallet = sender
+        case .sentInStealthThenRelaunched, .sentInEverydayThenLaunchedInStealth:
+            wallet = openWallet(stealth: true)
+        }
+
+        // The second wallet reads what Stealth Mode left on disk.
+        for store in [wallet, openWallet(stealth: false)] {
+            let row = try #require(CashuWalletSheetView.historyRows(store.transactions).first)
+            #expect(store.transactions.count == 1)
+            #expect(row.id == sentID)
+            #expect(row.isReclaimablePendingSend)
+            #expect(row.amount == 40)
+            #expect(row.memo == nil)
+            #expect(row.peerNickname == nil)
+            #expect(row.tokenString == nil)
+        }
+
+        #expect(try await wallet.reclaimSentTransaction(id: sentID) == 40)
+        #expect(wallet.spendableBalance(unit: "sat") == 40)
+        #expect(wallet.transactions.filter(\.isReclaimablePendingSend).isEmpty)
+        #expect(openWallet(stealth: true).transactions.isEmpty)
     }
 
     // MARK: - 10. Untrusted Mint Trust Gate (Store + Wallet Sheet Coordinator)

@@ -2579,6 +2579,38 @@ struct CashuWalletTests {
         #expect(!history.contains { $0.id == "old-received" })
     }
 
+    @Test @MainActor func missingReclaimRowsComeFromUnclaimedProofsOnly() {
+        func proof(_ amount: Int, _ status: StoredProofStatus, sentID: String?, addedAt: TimeInterval) -> StoredCashuProof {
+            StoredCashuProof(
+                mintURL: "https://mint.example.com",
+                unit: "usd",
+                proof: CashuProof(id: "00aa00aa00aa00aa", amount: amount, secret: UUID().uuidString, C: "02"),
+                status: status,
+                dleqVerifiedOffline: false,
+                addedAt: Date(timeIntervalSince1970: addedAt),
+                sentTokenID: sentID
+            )
+        }
+        let known = Self.historyEntry(id: "known-send", direction: .sent, state: .pendingRecipient)
+
+        let history = CashuWalletStore.addingMissingReclaimRows(to: [known], proofs: [
+            proof(1, .pendingSend, sentID: "known-send", addedAt: 3),
+            proof(2, .pendingSend, sentID: "older-send", addedAt: 1),
+            proof(4, .pendingSend, sentID: "newer-send", addedAt: 2),
+            proof(8, .pendingSend, sentID: "newer-send", addedAt: 2),
+            // The recipient claimed this part, so it can not come back.
+            proof(16, .spent, sentID: "newer-send", addedAt: 2),
+            proof(32, .spent, sentID: "claimed-send", addedAt: 2),
+            proof(64, .unspent, sentID: nil, addedAt: 2),
+            proof(128, .pendingClaim, sentID: nil, addedAt: 2)
+        ])
+
+        #expect(history.map(\.id) == ["known-send", "newer-send", "older-send"])
+        #expect(history.first == known)
+        #expect(history.map(\.amount) == [1, 12, 2])
+        #expect(history.dropFirst().allSatisfy { $0.isReclaimablePendingSend && $0.unit == "usd" })
+    }
+
     @Test @MainActor func walletHistoryListsOlderUnclaimedSends() {
         var history = (0..<25).map { Self.historyEntry(id: "received-\($0)", direction: .received, state: .confirmed) }
         history.append(Self.historyEntry(id: "unclaimed-send", direction: .sent, state: .pendingRecipient))
