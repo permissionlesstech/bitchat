@@ -9,8 +9,8 @@ import Foundation
 extension ChatViewModel {
     // MARK: - Single-Writer Intent Operations
     // Owner-side mutation paths for state the coordinator contexts may read
-    // but not write directly. Each op is the sole way to mutate its backing
-    // state, so check-then-mutate races between coordinators cannot occur.
+    // but not write directly. Write this state only here. The compiler does not
+    // check that, because the properties are declared in `ChatViewModel.swift`.
 
     /// Records the Nostr pubkey behind a (possibly virtual) peer ID.
     @MainActor

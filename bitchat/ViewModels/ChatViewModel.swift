@@ -398,7 +398,8 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
             visibleMessagesCache = nil
         }
     }
-    // Single-writer: mutate only via `setGeoChatSubscriptionID(_:)` / `setGeoDmSubscriptionID(_:)` below.
+    // Single-writer by convention, not checked by the compiler: mutate only via
+    // `setGeoChatSubscriptionID(_:)` / `setGeoDmSubscriptionID(_:)` in `ChatViewModel+RoutingState.swift`.
     @ObservationIgnored var geoSubscriptionID: String? = nil
     @ObservationIgnored var geoDmSubscriptionID: String? = nil
     var currentGeohash: String? {
@@ -479,7 +480,8 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
         set { locationPresenceStore.replaceTeleportedGeo(newValue) }
     }  // lowercased pubkey hex
     // Sampling subscriptions for multiple geohashes (when channel sheet is open)
-    // Single-writer: mutate only via `addGeoSamplingSub` / `removeGeoSamplingSub` / `clearGeoSamplingSubs` below.
+    // Single-writer by convention, not checked by the compiler: mutate only via
+    // `addGeoSamplingSub` / `removeGeoSamplingSub` / `clearGeoSamplingSubs` in `ChatViewModel+RoutingState.swift`.
     @ObservationIgnored var geoSamplingSubs: [String: String] = [:] // subID -> geohash
     @ObservationIgnored var lastGeoNotificationAt: [String: Date] = [:] // geohash -> last notify time
 
@@ -587,7 +589,6 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
         var senderPubkey: String?
         let isAccountScoped: Bool
     }
-    static let pendingDeliveryReceiptCap = 256
     @ObservationIgnored var pendingDeliveryReceipts: [PendingDeliveryReceipt] = []
 
     var persistedSentReadReceipts: Set<String> {
@@ -614,7 +615,8 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
     }
 
     // Nostr DMs we already sent a DELIVERED ack for, per receiving identity.
-    // Single-writer: mutate only via `markGeoDeliveryAckSent(_:fromIdentity:)` below.
+    // Single-writer by convention, not checked by the compiler: mutate only via
+    // the functions in `ChatViewModel+ReadReceipts.swift`.
     @ObservationIgnored var sentGeoDeliveryAcks: Set<NostrInboundDMKey> = []
 
     // BitChat message IDs pre-inserted via NSE push handoff that still owe
@@ -635,7 +637,8 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
     @ObservationIgnored var storeAuditLastConversationCount = -1
 
     // Track Nostr pubkey mappings for unknown senders
-    // Single-writer: mutate only via `registerNostrKeyMapping` / `removeNostrKeyMappings` below.
+    // Single-writer by convention, not checked by the compiler: mutate only via
+    // the functions in `ChatViewModel+RoutingState.swift`, which also update the reverse index.
     @ObservationIgnored var nostrKeyMapping: [PeerID: String] = [:]  // senderPeerID -> nostrPubkey
     /// Reverse index (`lowercasedPubkeyHex -> peerIDs`) kept in sync with
     /// `nostrKeyMapping` for O(1) lookup and removal without scanning geohash speakers.

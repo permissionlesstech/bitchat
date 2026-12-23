@@ -7,6 +7,8 @@ import BitFoundation
 import Foundation
 
 extension ChatViewModel {
+    private static let pendingDeliveryReceiptCap = 256
+
     /// Scrubs any legacy plaintext `UserDefaults["sentReadReceipts"]` key and
     /// flushes the sealed history store synchronously (used on backgrounding,
     /// termination, and panic wipe).

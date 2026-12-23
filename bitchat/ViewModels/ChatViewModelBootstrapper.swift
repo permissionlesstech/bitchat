@@ -79,7 +79,7 @@ struct ChatViewModelServiceBundle {
 
 @MainActor
 final class ChatViewModelBootstrapper {
-    weak var viewModel: ChatViewModel?
+    private(set) weak var viewModel: ChatViewModel?
 
     init(viewModel: ChatViewModel) {
         self.viewModel = viewModel
@@ -138,7 +138,7 @@ final class ChatViewModelBootstrapper {
     }
 }
 
-extension ChatViewModelBootstrapper {
+private extension ChatViewModelBootstrapper {
     func wireServiceGraph() {
         guard let viewModel else { return }
         LocalWebOfTrustService.shared.configure(
@@ -514,7 +514,9 @@ extension ChatViewModelBootstrapper {
             }
             .store(in: &viewModel.cancellables)
     }
+}
 
+extension ChatViewModelBootstrapper {
     static func publishToGeoRelays(
         event: NostrEvent,
         geohash: String,
@@ -537,7 +539,9 @@ extension ChatViewModelBootstrapper {
             requiresLocationAuthorization: requiresLocationAuthorization
         )
     }
+}
 
+private extension ChatViewModelBootstrapper {
     /// Wires the gateway-mode policy layer (`GatewayService`) to the mesh
     /// transport, the relay manager, and the inbound Nostr pipeline. All
     /// dependencies are closures so the service stays unit-testable with

@@ -2,8 +2,7 @@
 // ChatViewModel+EncryptedHistory.swift
 // bitchat
 //
-// Encrypted local private-chat history persistence, disappearing message
-// timers, expiration sweeps, and Chats inbox conversation management.
+// Encrypted local private-chat history: restore, persist and wipe.
 //
 // This is free and unencumbered software released into the public domain.
 // For more information, see <https://unlicense.org>

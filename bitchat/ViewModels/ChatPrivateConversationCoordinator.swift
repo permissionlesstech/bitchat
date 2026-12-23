@@ -3,32 +3,15 @@ import BitLogger
 import Foundation
 
 @MainActor
-protocol ChatPrivateMediaDeliveryConfirming: AnyObject {
-    func confirmPrivateMediaDelivery(_ messageID: String)
-}
-
-extension ChatViewModel: ChatPrivateMediaDeliveryConfirming {}
-
-extension ChatPrivateConversationContext {
-    func confirmPrivateMediaDelivery(_ messageID: String) {
-        if let confirming = self as? any ChatPrivateMediaDeliveryConfirming {
-            confirming.confirmPrivateMediaDelivery(messageID)
-        } else if let delivery = self as? any ChatDeliveryContext {
-            delivery.confirmPrivateMediaDelivery(messageID)
-        }
-    }
-}
-
-@MainActor
 final class ChatPrivateConversationCoordinator {
-    weak var context: (any ChatPrivateConversationContext)?
+    private(set) weak var context: (any ChatPrivateConversationContext)?
 
     // Outbox retries re-wrap the same message in fresh gift-wrap events, so
     // relay-level event-ID dedup can't catch them; track inbound Nostr DM
     // message IDs per receiving identity so each copy past the first costs
     // one (already-deduped) ack check and nothing else.
     private static let seenInboundGeoDMCap = 512
-    var seenInboundGeoDMs = BoundedCache<NostrInboundDMKey, Void>(capacity: seenInboundGeoDMCap)
+    private var seenInboundGeoDMs = BoundedCache<NostrInboundDMKey, Void>(capacity: seenInboundGeoDMCap)
 
     private struct PendingGeoDM {
         let messageID: String
@@ -56,7 +39,6 @@ final class ChatPrivateConversationCoordinator {
         let isGeohashDM: Bool
     }
     static let pendingDeliveryAckCap = 256
-    static let maxDeliveryAckRetryAttempts = 4
     private var pendingGeohashDMs: [PendingGeoDM] = []
     var pendingDeliveryAcks: [PendingDeliveryAck] = []
     var deliveryAckMetadataByKey = BoundedCache<NostrInboundDMKey, DeliveryAckMetadata>(capacity: pendingDeliveryAckCap)
@@ -64,14 +46,12 @@ final class ChatPrivateConversationCoordinator {
     private var inFlightGeoDMIDs: Set<String> = []
     private var geoDMRetryTask: Task<Void, Never>?
     var deliveryAckRetryTask: Task<Void, Never>?
-    var wipeGeneration: UInt64 = 0
+    private(set) var wipeGeneration: UInt64 = 0
     /// Noise keys to which we already sent our signed `nostrRouteExchange`
     /// this session, preventing repeated sends on every message.
     var sentNostrRouteExchanges: Set<Data> = []
     var routeRefreshPeers: Set<Data> = []
     var lastRouteRefreshReply: [Data: Date] = [:]
-    static let routeRefreshRequest = ":route-refresh-v1"
-    static let routeRefreshReplyInterval: TimeInterval = 10
 
     init(context: any ChatPrivateConversationContext) {
         self.context = context

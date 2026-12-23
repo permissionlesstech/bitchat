@@ -9,6 +9,10 @@ import Combine
 import Foundation
 
 extension ChatLiveVoiceCoordinator {
+    /// How long a missing packet stalls delivery before being skipped.
+    private static let gapSkipSeconds: TimeInterval = 0.5
+    private static let finishedBurstsCap = 32
+
     // MARK: - Assembly lifecycle
 
     func makeAssembly(burstID: Data, peerID: PeerID, scope: VoiceBurstScope, nickname: String, timestamp: Date) -> Assembly? {
@@ -493,16 +497,6 @@ extension ChatLiveVoiceCoordinator {
             guard let oldest = finishedBursts.min(by: { $0.value.expiresAt < $1.value.expiresAt }) else { break }
             finishedBursts.removeValue(forKey: oldest.key)
         }
-    }
-
-    static func senderMatches(_ assemblyPeerID: PeerID, messageSender: PeerID?) -> Bool {
-        guard let messageSender else { return true }
-        if assemblyPeerID == messageSender { return true }
-        guard !assemblyPeerID.isGeoDM, !assemblyPeerID.isGeoChat, !assemblyPeerID.isGroup,
-              !messageSender.isGeoDM, !messageSender.isGeoChat, !messageSender.isGroup else {
-            return false
-        }
-        return assemblyPeerID.toShort() == messageSender.toShort()
     }
 
     /// Extracts the 8-byte burst ID from a finalized note's file name

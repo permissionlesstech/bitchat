@@ -7,7 +7,28 @@ import BitFoundation
 import BitLogger
 import Foundation
 
+@MainActor
+protocol ChatPrivateMediaDeliveryConfirming: AnyObject {
+    func confirmPrivateMediaDelivery(_ messageID: String)
+}
+
+extension ChatViewModel: ChatPrivateMediaDeliveryConfirming {}
+
+private extension ChatPrivateConversationContext {
+    func confirmPrivateMediaDelivery(_ messageID: String) {
+        if let confirming = self as? any ChatPrivateMediaDeliveryConfirming {
+            confirming.confirmPrivateMediaDelivery(messageID)
+        } else if let delivery = self as? any ChatDeliveryContext {
+            delivery.confirmPrivateMediaDelivery(messageID)
+        }
+    }
+}
+
 extension ChatPrivateConversationCoordinator {
+    private static let maxDeliveryAckRetryAttempts = 4
+    private static let routeRefreshRequest = ":route-refresh-v1"
+    private static let routeRefreshReplyInterval: TimeInterval = 10
+
     func handleDelivered(_ payload: NoisePayload, senderPubkey: String, convKey: PeerID) {
         handleDeliveryReceipt(payload, senderPubkey: senderPubkey, convKey: convKey, isRead: false)
     }

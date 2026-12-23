@@ -342,7 +342,7 @@ extension ChatMediaTransferCoordinator {
         }
     }
 
-    func cancelAllMediaSendOwners(messageID: String) {
+    private func cancelAllMediaSendOwners(messageID: String) {
         pendingInitialCapabilityReprobes.removeValue(forKey: messageID)
         reprobedInitialCapabilityMessageIDs.remove(messageID)
         // This releases the retained packet and expiry/retry owner. When its

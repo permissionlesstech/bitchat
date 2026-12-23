@@ -144,11 +144,7 @@ final class ChatLiveVoiceCoordinator {
         }
     }
 
-    /// How long a missing packet stalls delivery before being skipped.
-    static let gapSkipSeconds: TimeInterval = 0.5
-    static let finishedBurstsCap = 32
-
-    weak var context: (any ChatLiveVoiceContext)?
+    private(set) weak var context: (any ChatLiveVoiceContext)?
     let fileStore: BLEIncomingFileStore
     private let blossomMediaService: BlossomMediaService
     let idleTimeoutSeconds: TimeInterval
@@ -560,6 +556,16 @@ final class ChatLiveVoiceCoordinator {
 
         SecureLogger.debug("PTT: absorbed finalized note for burst \(burstID.hexEncodedString())", category: .voice)
         return true
+    }
+
+    private static func senderMatches(_ assemblyPeerID: PeerID, messageSender: PeerID?) -> Bool {
+        guard let messageSender else { return true }
+        if assemblyPeerID == messageSender { return true }
+        guard !assemblyPeerID.isGeoDM, !assemblyPeerID.isGeoChat, !assemblyPeerID.isGroup,
+              !messageSender.isGeoDM, !messageSender.isGeoChat, !messageSender.isGroup else {
+            return false
+        }
+        return assemblyPeerID.toShort() == messageSender.toShort()
     }
 
     /// Whether the app may download this row's remote voice note without a tap.
