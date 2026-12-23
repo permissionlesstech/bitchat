@@ -1512,6 +1512,8 @@ private final class IdentityBackedVouchContext: ChatVouchContext {
     func markVouchBatchSent(to fingerprint: String, at date: Date) {
         identityManager.markVouchBatchSent(to: fingerprint, at: date)
     }
+    var isVouchingEnabled: Bool { true }
+    func isBlockedFingerprint(_ fingerprint: String) -> Bool { identityManager.isBlocked(fingerprint: fingerprint) }
     func peerCapabilities(for peerID: PeerID) -> PeerCapabilities { [.vouch] }
     func connectedPeerIDs() -> [PeerID] { Array(fingerprintsByPeerID.keys) }
     func addPeerAuthenticatedObserver(_ handler: @escaping (PeerID, String) -> Void) {}
