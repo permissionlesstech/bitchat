@@ -214,7 +214,8 @@ public enum ClusterDNS {
         guard inet_ntop(AF_INET6, &addr, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
             return nil
         }
-        return String(decoding: buffer.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self).lowercased()
+        let utf8Bytes = buffer.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:))
+        return String(bytes: utf8Bytes, encoding: .utf8)?.lowercased()
     }
 
     /// Resolves all IPv6 (AAAA) addresses for `hostname` via POSIX `getaddrinfo`.
@@ -247,7 +248,10 @@ public enum ClusterDNS {
                 var sin6 = UnsafeRawPointer(aiAddr).assumingMemoryBound(to: sockaddr_in6.self).pointee
                 var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
                 if inet_ntop(AF_INET6, &sin6.sin6_addr, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil {
-                    addresses.insert(String(decoding: buffer.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self).lowercased())
+                    let utf8Bytes = buffer.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:))
+                    if let ip = String(bytes: utf8Bytes, encoding: .utf8) {
+                        addresses.insert(ip.lowercased())
+                    }
                 }
             }
             current = info.ai_next
@@ -1224,7 +1228,7 @@ public final class ClusterCoordinator: @unchecked Sendable {
     }
 
     private static func logError(_ message: String) {
-        fputs("ClusterCoordinator warning: \(message)\n", stderr)
+        PushGatewayIO.writeStderr("ClusterCoordinator warning: \(message)")
     }
 
     private static func scrubbedErrorSummary(_ error: Error) -> String {

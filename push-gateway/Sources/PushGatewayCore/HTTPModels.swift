@@ -7,9 +7,50 @@
 // This is free and unencumbered software released into the public domain.
 //
 
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import Dispatch
 import Foundation
 import Synchronization
+
+/// Concurrency-safe, unbuffered standard I/O helpers that write directly to
+/// `STDOUT_FILENO` / `STDERR_FILENO` without referencing non-Sendable C global
+/// `stdout` / `stderr` pointers on Linux Swift 6.
+public enum PushGatewayIO {
+    public static func writeStderr(_ line: String) {
+        writeAll(fd: STDERR_FILENO, text: "\(line)\n")
+    }
+
+    public static func writeStdout(_ line: String) {
+        writeAll(fd: STDOUT_FILENO, text: "\(line)\n")
+    }
+
+    private static func writeAll(fd: Int32, text: String) {
+        let bytes = Array(text.utf8)
+        var written = 0
+        while written < bytes.count {
+            let n = bytes.withUnsafeBytes { ptr -> Int in
+                guard let base = ptr.baseAddress else { return 0 }
+                #if canImport(Darwin)
+                return Darwin.write(fd, base.advanced(by: written), bytes.count - written)
+                #elseif canImport(Glibc)
+                return Glibc.write(fd, base.advanced(by: written), bytes.count - written)
+                #else
+                return bytes.count - written
+                #endif
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if n == 0 { break }
+            written += n
+        }
+    }
+}
 
 /// Synchronizes signal-driven and normal-return shutdown paths so `store.flush()`
 /// always executes exactly once and completes before the process exits.

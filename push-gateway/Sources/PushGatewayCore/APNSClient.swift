@@ -362,7 +362,7 @@ public final class APNSClient: @unchecked Sendable {
             }
 
             if response.statusCode == 403 || response.statusCode == 429 || (500...599).contains(response.statusCode) {
-                fputs("APNSClient warning: HTTP \(response.statusCode) reason=\(reason) sandbox=\(sandbox)\n", stderr)
+                PushGatewayIO.writeStderr("APNSClient warning: HTTP \(response.statusCode) reason=\(reason) sandbox=\(sandbox)")
             }
 
             if response.statusCode == 403 && reason == "ExpiredProviderToken" {
