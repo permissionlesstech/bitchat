@@ -6,6 +6,7 @@
 // privacy, and BFU persistence hardening fixes from the full-stack audit.
 //
 
+import BitNostrCore
 import BitFoundation
 import Combine
 import CryptoKit

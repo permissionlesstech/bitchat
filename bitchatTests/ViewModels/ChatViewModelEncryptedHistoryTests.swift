@@ -1865,6 +1865,24 @@ struct ChatViewModelEncryptedHistoryTests {
 
         // Relay replay arrives on vm2 with read receipts disabled: must emit DELIVERED once
         // without duplicating the bubble, and clear the persisted pending ACK marker.
+        let connectedGeoAckTransport = NostrTransport(
+            keychain: keychain,
+            idBridge: vm2.idBridge,
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [:] },
+                favoriteStatusForNoiseKey: { _ in nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { recipientIdentity },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { _ in },
+                sendEventImmediately: { _, completion in completion(true) },
+                scheduleAfter: { _, action in action() },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() }
+            )
+        )
+        vm2.configureNostrAckCallbacks(on: connectedGeoAckTransport)
+        vm2.geohashNostrTransportStorage = connectedGeoAckTransport
         let packet = PrivateMessagePacket(messageID: "push-restart-1", content: "arrived via push")
         let payload = NoisePayload(type: .privateMessage, data: try #require(packet.encode()))
         vm2.privateConversationCoordinator.handlePrivateMessage(

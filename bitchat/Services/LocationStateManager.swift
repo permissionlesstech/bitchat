@@ -1,7 +1,7 @@
 import BitLogger
 import Foundation
-import Combine
-import os
+import Observation
+import Synchronization
 
 #if os(iOS) || os(macOS)
 @preconcurrency import CoreLocation
@@ -45,8 +45,9 @@ private final class CLGeocoderAdapter: LocationStateGeocoding {
 /// - Bookmark persistence and friendly name resolution
 ///
 /// Consolidates LocationChannelManager + GeohashBookmarksStore into a single source of truth.
+@Observable
 @MainActor
-final class LocationStateManager: NSObject, CLLocationManagerDelegate, ObservableObject {
+final class LocationStateManager: NSObject, CLLocationManagerDelegate {
     static let shared = LocationStateManager()
 
     // MARK: - Permission State
@@ -60,36 +61,36 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
 
     // MARK: - Private Properties (CoreLocation)
 
-    private let cl: LocationStateManaging
-    private let geocoder: LocationStateGeocoding
+    @ObservationIgnored private let cl: LocationStateManaging
+    @ObservationIgnored private let geocoder: LocationStateGeocoding
     /// Dedicated geocoder for bookmark names so live GPS reverse-geocoding
     /// (`geocoder.cancelGeocode()`) never cancels in-flight bookmark lookups.
-    private let bookmarkGeocoder: LocationStateGeocoding
+    @ObservationIgnored private let bookmarkGeocoder: LocationStateGeocoding
     /// Active owner tokens holding `beginLiveRefresh(owner:)` leases so
     /// repeated calls from the same owner (e.g., Crew Radar "Update Pin")
     /// remain idempotent while independent surfaces (`PlacesTabView`,
     /// `CrewRadarSheetView`) cannot stop each other's GPS.
-    private var liveRefreshOwners: Set<String> = []
+    @ObservationIgnored private var liveRefreshOwners: Set<String> = []
 
     // MARK: - Persistence Keys
 
-    private let selectedChannelKey = "locationChannel.selected"
-    private let teleportedStoreKey = "locationChannel.teleportedSet"
-    private let bookmarksKey = "locationChannel.bookmarks"
-    private let bookmarkNamesKey = "locationChannel.bookmarkNames"
-    private let bookmarkNamesSchemaVersionKey = "locationChannel.bookmarkNamesSchemaVersion"
-    private let bookmarkNamesCurrentSchemaVersion = 1
+    @ObservationIgnored private let selectedChannelKey = "locationChannel.selected"
+    @ObservationIgnored private let teleportedStoreKey = "locationChannel.teleportedSet"
+    @ObservationIgnored private let bookmarksKey = "locationChannel.bookmarks"
+    @ObservationIgnored private let bookmarkNamesKey = "locationChannel.bookmarkNames"
+    @ObservationIgnored private let bookmarkNamesSchemaVersionKey = "locationChannel.bookmarkNamesSchemaVersion"
+    @ObservationIgnored private let bookmarkNamesCurrentSchemaVersion = 1
 
-    // MARK: - Published State (Channel)
+    // MARK: - Observable State (Channel)
 
-    @Published private(set) var permissionState: PermissionState = .notDetermined
+    private(set) var permissionState: PermissionState = .notDetermined
     /// Opt-in coordinate, accuracy, and fix timestamp published ONLY while Offline Crew
     /// Mode location sharing is active. Always nil by default and cleared on
     /// stop, revocation, Stealth Mode, or panic wipe.
     nonisolated static let maxCrewFixAgeSeconds: TimeInterval = 120
-    @Published private(set) var latestCrewCoordinate: CLLocationCoordinate2D?
-    @Published private(set) var latestCrewAccuracyMeters: Double?
-    @Published private(set) var latestCrewFixTimestamp: Date?
+    private(set) var latestCrewCoordinate: CLLocationCoordinate2D?
+    private(set) var latestCrewAccuracyMeters: Double?
+    private(set) var latestCrewFixTimestamp: Date?
 
     /// Whether Offline Crew Mode coordinate capture is currently enabled.
     var isCrewCoordinateCaptureEnabled: Bool {
@@ -125,32 +126,32 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
         }
         return (coord, latestCrewAccuracyMeters ?? 15)
     }
-    @Published private(set) var availableChannels: [GeohashChannel] = []
-    @Published private(set) var selectedChannel: ChannelID = .mesh
-    @Published var teleported: Bool = false
-    @Published private(set) var locationNames: [GeohashChannelLevel: String] = [:]
+    private(set) var availableChannels: [GeohashChannel] = []
+    private(set) var selectedChannel: ChannelID = .mesh
+    var teleported: Bool = false
+    private(set) var locationNames: [GeohashChannelLevel: String] = [:]
 
-    // MARK: - Published State (Bookmarks)
+    // MARK: - Observable State (Bookmarks)
 
-    @Published private(set) var bookmarks: [String] = []
-    @Published private(set) var bookmarkNames: [String: String] = [:]
+    private(set) var bookmarks: [String] = []
+    private(set) var bookmarkNames: [String: String] = [:]
 
     // MARK: - Private State
 
-    private var teleportedSet: Set<String> = []
-    private var bookmarkMembership: Set<String> = []
-    private var resolvingNames: Set<String> = []
+    @ObservationIgnored private var teleportedSet: Set<String> = []
+    @ObservationIgnored private var bookmarkMembership: Set<String> = []
+    @ObservationIgnored private var resolvingNames: Set<String> = []
     /// Geohashes whose resolved names were populated in-memory for an active,
     /// unbookmarked remote destination (teleport/invite) and must not be
     /// persisted to `bookmarkNamesKey` unless explicitly bookmarked.
-    private var transientDestinationGeohashes: Set<String> = []
+    @ObservationIgnored private var transientDestinationGeohashes: Set<String> = []
     /// Tracks the latest channel requested via `select(_:)` synchronously so
     /// fast geocoder completions before the main-actor selection Task finishes
     /// still recognize the active destination.
-    private var pendingSelectedChannel: ChannelID?
-    private var bookmarkGeocodeQueue: [(geohash: String, generation: UInt64)] = []
-    private var isBookmarkGeocodeRunning = false
-    private let storage: UserDefaults
+    @ObservationIgnored private var pendingSelectedChannel: ChannelID?
+    @ObservationIgnored private var bookmarkGeocodeQueue: [(geohash: String, generation: UInt64)] = []
+    @ObservationIgnored private var isBookmarkGeocodeRunning = false
+    @ObservationIgnored private let storage: UserDefaults
 
     /// Monotonic counters fencing async fix, reverse-geocode, and Crew capture
     /// commits across permission revocations, sharing stops, panic wipes, and
@@ -195,9 +196,9 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
         let longitude: Double
     }
 
-    private let delegateFenceLock = OSAllocatedUnfairLock(initialState: DelegateFence())
-    private var geocodeGeneration: UInt64 = 0
-    private var panicGeneration: UInt64 = 0
+    @ObservationIgnored private let delegateFenceLock = Mutex(DelegateFence())
+    @ObservationIgnored private var geocodeGeneration: UInt64 = 0
+    @ObservationIgnored private var panicGeneration: UInt64 = 0
     private var crewCoordinateCaptureEnabled = false
 
     private var currentAuthorizationEpoch: UInt64 {
@@ -477,7 +478,6 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate, Observabl
         }
     }
 
-    @available(iOS 14.0, macOS 11.0, *)
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         let status = manager.authorizationStatus
         if Thread.isMainThread {
