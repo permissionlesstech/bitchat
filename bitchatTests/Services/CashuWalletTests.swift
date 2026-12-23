@@ -2987,6 +2987,141 @@ struct CashuWalletTests {
         #expect(!store.isTokenClaimed(incomingToken))
     }
 
+    enum SyncFailure: CaseIterable, Sendable {
+        case mintOffline
+        case claimRejected
+        case sentTokenCheckFailed
+        case walletLocked
+    }
+
+    @Test(arguments: SyncFailure.allCases)
+    @MainActor func walletSheetManualSyncShowsWhyItFailed(_ failure: SyncFailure) async throws {
+        let mint = try MockCashuMint()
+        let (store, cleanup) = Self.makeSheetTestStore(mint: mint)
+        defer { cleanup() }
+        let expected: String
+        switch failure {
+        case .mintOffline:
+            try await Self.claimTestToken(8, secret: "sync-offline-8", from: mint, into: store)
+            mint.isOffline = true
+            expected = CashuMintError.torUnavailable.localizedDescription
+        case .claimRejected:
+            try await Self.claimTestToken(8, secret: "sync-rejected-8", from: mint, into: store)
+            mint.swapOverrideError = .mintRejected("Keyset is not known.")
+            expected = "Keyset is not known."
+        case .sentTokenCheckFailed:
+            try await Self.claimTestToken(8, secret: "sync-sent-8", online: true, from: mint, into: store)
+            _ = try await store.prepareSendToken(amount: 8, unit: "sat", allowOnlineSplit: false)
+            mint.checkStatesOverrideError = .httpError(503)
+            expected = CashuMintError.httpError(503).localizedDescription
+        case .walletLocked:
+            store.loadUnavailable = true
+            expected = CashuWalletError.storageUnavailable.localizedDescription
+        }
+
+        let coordinator = CashuWalletSheetView.ActionCoordinator()
+        await coordinator.syncNow(wallet: store)
+        #expect(coordinator.errorBanner == expected)
+
+        // The next sync that works removes the old error.
+        mint.isOffline = false
+        mint.swapOverrideError = nil
+        mint.checkStatesOverrideError = nil
+        store.loadUnavailable = false
+        await coordinator.syncNow(wallet: store)
+        #expect(coordinator.errorBanner == nil)
+    }
+
+    @Test @MainActor func walletSheetStaysSilentWhenAnAutomaticSyncFails() async throws {
+        let mint = try MockCashuMint()
+        let (store, cleanup) = Self.makeSheetTestStore(mint: mint)
+        defer { cleanup() }
+        try await Self.claimTestToken(8, secret: "sync-automatic-8", from: mint, into: store)
+        mint.isOffline = true
+
+        let coordinator = CashuWalletSheetView.ActionCoordinator()
+        await store.syncPendingWithMints(respectingRecoveryBackoff: true)
+
+        #expect(store.lastSyncError != nil)
+        #expect(coordinator.errorBanner == nil)
+    }
+
+    /// The mint refuses the batch, then takes each token alone, so nothing is left to report.
+    @Test @MainActor func walletSheetManualSyncHidesABatchErrorThatTheRetrySolved() async throws {
+        let mint = try MockCashuMint()
+        let (store, cleanup) = Self.makeSheetTestStore(mint: mint)
+        defer { cleanup() }
+        try await Self.claimTestToken(8, secret: "sync-batch-8", from: mint, into: store)
+        try await Self.claimTestToken(16, secret: "sync-batch-16", from: mint, into: store)
+        mint.rejectSwapOnceForMintURL = "https://mint.example.com"
+
+        let coordinator = CashuWalletSheetView.ActionCoordinator()
+        await coordinator.syncNow(wallet: store)
+
+        #expect(mint.rejectSwapOnceForMintURL == nil)
+        #expect(store.spendableBalance(unit: "sat") == 24)
+        #expect(coordinator.errorBanner == nil)
+    }
+
+    @Test @MainActor func walletSheetManualSyncKeepsAClaimErrorFromTheSameTime() async throws {
+        let mint = try MockCashuMint()
+        let (store, cleanup) = Self.makeSheetTestStore(mint: mint)
+        defer { cleanup() }
+        try await Self.claimTestToken(8, secret: "sync-claim-error-8", from: mint, into: store)
+        let gate = CashuAsyncGate()
+        mint.onCheckStates = { await gate.wait() }
+
+        let coordinator = CashuWalletSheetView.ActionCoordinator()
+        let sync = Task { await coordinator.syncNow(wallet: store) }
+        await gate.waitUntilWaiting()
+        coordinator.receiveTokenInput = "not a token"
+        coordinator.claimInputToken(wallet: store)
+        #expect(await TestHelpers.waitUntil { coordinator.errorBanner != nil })
+        await gate.open()
+        await sync.value
+
+        #expect(store.spendableBalance(unit: "sat") == 8)
+        #expect(coordinator.errorBanner == CashuWalletError.invalidToken.localizedDescription)
+    }
+
+    @Test @MainActor func walletSheetClosedDuringAManualSyncShowsNoError() async throws {
+        let mint = try MockCashuMint()
+        let (store, cleanup) = Self.makeSheetTestStore(mint: mint)
+        defer { cleanup() }
+        try await Self.claimTestToken(8, secret: "sync-closed-8", from: mint, into: store)
+        mint.swapOverrideError = .mintRejected("Keyset is not known.")
+        let gate = CashuAsyncGate()
+        mint.onCheckStates = { await gate.wait() }
+
+        let coordinator = CashuWalletSheetView.ActionCoordinator()
+        let sync = Task { await coordinator.syncNow(wallet: store) }
+        await gate.waitUntilWaiting()
+        coordinator.onDisappear()
+        await gate.open()
+        await sync.value
+
+        #expect(store.lastSyncError == "Keyset is not known.")
+        #expect(coordinator.errorBanner == nil)
+    }
+
+    /// Claims a new token. Without `online` it stays a pending claim for the next sync.
+    @MainActor
+    private static func claimTestToken(
+        _ amount: Int,
+        secret: String,
+        online: Bool = false,
+        from mint: MockCashuMint,
+        into store: CashuWalletStore
+    ) async throws {
+        let token = try CashuProtocol.encodeV4Token(CashuToken(
+            mintURL: "https://mint.example.com",
+            unit: "sat",
+            memo: nil,
+            proofs: [try mint.mintProof(amount: amount, secret: secret)]
+        ))
+        _ = try await store.claimToken(token, attemptOnlineSwap: online, allowUntrustedMint: true)
+    }
+
     @MainActor
     private static func makeSheetTestStore(mint: MockCashuMint) -> (CashuWalletStore, () -> Void) {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-sheet-tests-\(UUID().uuidString)")

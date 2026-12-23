@@ -195,7 +195,7 @@ struct CashuWalletSheetView: View {
                     }
                     Spacer()
                     Button {
-                        Task { await wallet.syncPendingWithMints() }
+                        Task { await controller.syncNow(wallet: wallet) }
                     } label: {
                         HStack(spacing: 6) {
                             if wallet.isSyncing {
@@ -505,6 +505,18 @@ struct CashuWalletSheetView: View {
             guard let generatedToken else { return }
             copyToClipboard(generatedToken)
             statusBanner = Self.copiedBannerText
+        }
+
+        /// Runs the sync that the user asked for and shows why it failed.
+        /// Automatic syncs do not come through here, so they stay silent.
+        func syncNow(wallet: CashuWalletStore) async {
+            guard isPresented, !wallet.isSyncing else { return }
+            errorBanner = nil
+            statusBanner = nil
+            await wallet.syncPendingWithMints()
+            // Without a sync error, keep the banner: a claim or send can set it during the sync.
+            guard isPresented, let syncError = wallet.lastSyncError else { return }
+            errorBanner = syncError
         }
 
         func claimInputToken(wallet: CashuWalletStore) {
