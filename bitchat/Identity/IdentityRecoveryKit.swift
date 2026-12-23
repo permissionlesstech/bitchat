@@ -101,6 +101,7 @@ enum IdentityRecoveryError: Error, Equatable, LocalizedError {
     case corruptedKeyMaterial
     case persistenceFailed
     case randomGenerationFailed
+    case backupTooLarge
 
     var errorDescription: String? {
         switch self {
@@ -118,6 +119,8 @@ enum IdentityRecoveryError: Error, Equatable, LocalizedError {
             return "Could not save restored keys to Keychain."
         case .randomGenerationFailed:
             return "Secure random generation failed."
+        case .backupTooLarge:
+            return "This backup would be too large to restore. Remove some contacts or groups and try again."
         }
     }
 }
@@ -229,7 +232,7 @@ enum IdentityRecoveryKit {
         withUnsafeBytes(of: &parallelPBE) { body.append(contentsOf: $0) }
         body.append(sealed.combined)
 
-        return wirePrefixV2 + Base64URLCoding.encode(body)
+        return try withinImportLimit(wirePrefixV2 + Base64URLCoding.encode(body))
     }
 
     /// Seals an identity backup in the legacy v1 PBKDF2-HMAC-SHA256 format.
@@ -267,7 +270,17 @@ enum IdentityRecoveryKit {
         withUnsafeBytes(of: &iterBE) { body.append(contentsOf: $0) }
         body.append(sealed.combined)
 
-        return wirePrefixV1 + Base64URLCoding.encode(body)
+        return try withinImportLimit(wirePrefixV1 + Base64URLCoding.encode(body))
+    }
+
+    /// `open` refuses anything above `maxEncodedBytes`, in this build and in
+    /// every build already installed, so a larger backup could never be
+    /// restored. Refuse to produce one.
+    private static func withinImportLimit(_ encoded: String) throws -> String {
+        guard encoded.utf8.count <= maxEncodedBytes else {
+            throw IdentityRecoveryError.backupTooLarge
+        }
+        return encoded
     }
 
     static func open(

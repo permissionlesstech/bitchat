@@ -514,6 +514,10 @@ extension ChatPrivateConversationCoordinator {
 
         let myNoiseKey = context.myNoisePublicKey()
         var resolvedNoiseKey = peerID.noiseKey ?? context.noisePublicKey(for: peerID)
+        // In Stealth Mode a sender this device does not know leaves no record.
+        if resolvedNoiseKey == nil, context.isStealthMode {
+            return
+        }
         if resolvedNoiseKey == nil,
            isFavorite,
            let expectedHex = expectedSenderHex, !expectedHex.isEmpty,
@@ -610,6 +614,12 @@ extension ChatPrivateConversationCoordinator {
                 category: .security
             )
             nostrPubkey = nil
+        }
+
+        // In Stealth Mode only a peer the user favorited is recorded.
+        if isFavorite, context.isStealthMode,
+           context.favoriteRelationship(forNoiseKey: finalNoiseKey)?.isFavorite != true {
+            return
         }
 
         context.updatePeerFavoritedUs(

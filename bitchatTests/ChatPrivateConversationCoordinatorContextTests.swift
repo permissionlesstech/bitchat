@@ -1856,6 +1856,84 @@ struct ChatPrivateConversationCoordinatorContextTests {
     }
 
     @Test @MainActor
+    func nostrPrivateMessage_unknownSenderLeavesNoRecordInStealthMode() async throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let strangerIdentity = try NostrIdentity.generate()
+        let invite = try #require(FriendInvite.makeSigned(
+            nickname: "stranger",
+            noisePublicKey: Data(repeating: 0x77, count: 32),
+            signingPublicKey: Data(repeating: 0x88, count: 32),
+            nostrIdentity: strangerIdentity
+        ))
+        func receive(messageID: String) {
+            let payloadData = PrivateMessagePacket(
+                messageID: messageID,
+                content: invite.favoriteAcceptancePayload()
+            ).encode()!
+            coordinator.handlePrivateMessage(
+                NoisePayload(type: .privateMessage, data: payloadData),
+                senderPubkey: strangerIdentity.publicKeyHex,
+                convKey: PeerID(nostr_: strangerIdentity.publicKeyHex),
+                id: MockChatPrivateConversationContext.dummyIdentity,
+                messageTimestamp: Date()
+            )
+        }
+
+        context.isStealthMode = true
+        receive(messageID: "stealth-fav")
+
+        #expect(context.peerFavoritedUsUpdates.isEmpty)
+        #expect(context.storedNostrPeerRoutes.isEmpty)
+
+        // Everyday Mode still records the sender.
+        context.isStealthMode = false
+        receive(messageID: "everyday-fav")
+
+        #expect(context.peerFavoritedUsUpdates.count == 1)
+        #expect(context.storedNostrPeerRoutes.count == 1)
+    }
+
+    @Test @MainActor
+    func favoriteNotification_inStealthModeRecordsOnlyPeersTheUserFavorited() async throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let strangerNoiseKey = Data(repeating: 0x21, count: 32)
+        let favoriteNoiseKey = Data(repeating: 0x22, count: 32)
+        context.favoriteRelationshipsByNoiseKey[favoriteNoiseKey] = .init(
+            peerNoisePublicKey: favoriteNoiseKey,
+            peerNostrPublicKey: nil,
+            peerNickname: "friend",
+            isFavorite: true,
+            theyFavoritedUs: false,
+            favoritedAt: Date(),
+            lastUpdated: Date()
+        )
+        context.isStealthMode = true
+        let strangerIdentity = try NostrIdentity.generate()
+        let favoriteIdentity = try NostrIdentity.generate()
+
+        // A sender whose Noise key is known, but whom the user has not favorited.
+        coordinator.handleFavoriteNotification(
+            "[FAVORITED]:\(strangerIdentity.npub)",
+            from: PeerID(hexData: strangerNoiseKey),
+            senderNickname: "stranger",
+            senderNostrPubkeyHex: strangerIdentity.publicKeyHex
+        )
+        #expect(context.peerFavoritedUsUpdates.isEmpty)
+        #expect(context.storedNostrPeerRoutes.isEmpty)
+
+        coordinator.handleFavoriteNotification(
+            "[FAVORITED]:\(favoriteIdentity.npub)",
+            from: PeerID(hexData: favoriteNoiseKey),
+            senderNickname: "friend",
+            senderNostrPubkeyHex: favoriteIdentity.publicKeyHex
+        )
+        #expect(context.peerFavoritedUsUpdates.count == 1)
+        #expect(context.peerFavoritedUsUpdates.first?.noiseKey == favoriteNoiseKey)
+    }
+
+    @Test @MainActor
     func nostrPrivateMessage_blockedNoisePeerIsDroppedWithoutNostrBlockEntry() async throws {
         let context = MockChatPrivateConversationContext()
         let coordinator = ChatPrivateConversationCoordinator(context: context)

@@ -14,6 +14,10 @@ import UIKit
 final class FavoritesPersistenceService {
 
     static let expectedNoiseKeyLength = 32
+    /// Most records kept for peers that favorited this user while the user
+    /// has not favorited them. Any sender can cause such a record, so only
+    /// the most recently updated ones are kept.
+    static let maxInboundOnlyRelationships = 64
     private nonisolated static let peerPublicKeyUserInfoKey = "peerPublicKey"
 
     nonisolated static func peerPublicKey(from notification: Notification) -> Data? {
@@ -518,6 +522,7 @@ final class FavoritesPersistenceService {
                 favoritedAt: existing.favoritedAt,
                 lastUpdated: now
             )
+            dropExcessInboundOnly(from: &map)
         } else {
             map.removeValue(forKey: peerNoisePublicKey)
         }
@@ -550,7 +555,29 @@ final class FavoritesPersistenceService {
             return nil
         }
         map[peerNoisePublicKey] = relationship
+        dropExcessInboundOnly(from: &map)
         return relationship
+    }
+
+    /// Removes the least recently updated records of peers the user has not
+    /// favorited until `maxInboundOnlyRelationships` of them remain.
+    /// Returns `true` when it removed any.
+    @discardableResult
+    private static func dropExcessInboundOnly(from map: inout [Data: FavoriteRelationship]) -> Bool {
+        let inboundOnly = map.values.filter { $0.theyFavoritedUs && !$0.isFavorite }
+        let excess = inboundOnly.count - maxInboundOnlyRelationships
+        guard excess > 0 else { return false }
+        let oldestFirst = inboundOnly
+            .map { (updated: $0.lastUpdated, noiseKey: $0.peerNoisePublicKey) }
+            .sorted {
+                $0.updated != $1.updated
+                    ? $0.updated < $1.updated
+                    : $0.noiseKey.lexicographicallyPrecedes($1.noiseKey)
+            }
+        for record in oldestFirst.prefix(excess) {
+            map.removeValue(forKey: record.noiseKey)
+        }
+        return true
     }
     
     /// Check if a peer is favorited by us
@@ -774,8 +801,10 @@ final class FavoritesPersistenceService {
                     loaded[cleaned.peerNoisePublicKey] = cleaned
                 }
             }
+            // A build without the bound may have saved more.
+            let droppedExcess = Self.dropExcessInboundOnly(from: &loaded)
 
-            return (loaded, droppedInvalid || hadDuplicates)
+            return (loaded, droppedInvalid || hadDuplicates || droppedExcess)
         } catch {
             SecureLogger.error("Failed to load favorites: \(error)", category: .session)
             return nil
