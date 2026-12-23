@@ -193,6 +193,8 @@ extension ChatViewModel {
         NotificationPrivacySettings.reset(in: userDefaults)
         // The spam filter keeps recent message text and sender keys for its repeat checks
         SpamFilterSettings.reset(in: userDefaults, filter: spamFilter)
+        // Vouching that was turned off stays off for the contacts verified next.
+        VouchSettings.resetForPanic(in: userDefaults)
         ComposerDraftStore.reset()
         // A hand-added relay names an operator someone chose to route through,
         // which is the kind of trace a wipe should not leave behind.

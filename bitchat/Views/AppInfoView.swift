@@ -72,6 +72,7 @@ struct AppInfoView: View {
     @State var privacyMode = PrivacyModeSettings.mode
     @State var persistPrivateHistory = PrivacyModeSettings.persistPrivateHistory
     @State var sendReadReceipts = PrivacyModeSettings.sendReadReceipts
+    @State var vouchForVerifiedContacts = VouchSettings.storedEnabled()
     #if os(iOS)
     @State var hideAppSwitcherScreen = PrivacyModeSettings.hideAppSwitcherScreen
     #endif
