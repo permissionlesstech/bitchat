@@ -117,7 +117,7 @@ extension NostrRelayManager {
     func recoverGiftWrapSendPoolsIfBackedOff(in context: TorURLSession.IsolationContext) {
         guard context.isGiftWrapSend,
               context != .contactListedGiftWrapSend,
-              isDMRelayConnected,
+              isInboxConnected(forSendsIn: context),
               !connections.keys.contains(where: { $0.context == context }),
               relayStates.contains(where: {
                   $0.isolationContext == context && ($0.reconnectAttempts > 0 || $0.lastError != nil)
@@ -131,6 +131,20 @@ extension NostrRelayManager {
         }
         lastSendTriggeredRecoveryAt = now
         recoverFailedRelays(in: context)
+    }
+
+    /// Whether a connected inbox shows that relays can be reached, so a pool
+    /// for sends in `context` may open while a message waits for it. The
+    /// account's inbox counts for every pool. The inbox of a place also counts
+    /// for the wraps of that place: it can stay connected while the account's
+    /// relays are down.
+    func isInboxConnected(forSendsIn context: TorURLSession.IsolationContext) -> Bool {
+        if isDMRelayConnected { return true }
+        guard context.isGiftWrapSend, !context.carriesAccountDMs else { return false }
+        return relayStates.contains {
+            $0.isConnected
+                && ($0.isolationContext.giftWrapSend == context || $0.isolationContext.ownKeyGiftWrapSend == context)
+        }
     }
 
     static let maxContactListedRelays = 4

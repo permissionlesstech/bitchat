@@ -423,6 +423,68 @@ struct GiftWrapSendCircuitTests {
         harness.expectNoWrapOnAConnectionThatAskedForWraps(to: account)
     }
 
+    @Test("A location DM wrap goes out while only that location's inbox is connected")
+    @MainActor
+    func geohashWrapNeedsOnlyItsOwnInbox() async throws {
+        let harness = WrapRelayHarness()
+        let account = try NostrIdentity.generate()
+        let geoIdentity = try NostrIdentity.generate()
+        let peer = try NostrIdentity.generate()
+        let geoContext = TorURLSession.IsolationContext.nostrGeo("9q8yy")
+        try await harness.openInbox(for: account, id: "chat-messages", context: .nostrDM)
+        try await harness.openInbox(for: geoIdentity, id: "dm-geo", context: geoContext)
+        let relayCount = harness.manager.defaultRelays.count
+
+        harness.registry.allConnections()
+            .filter { $0.context == .nostrDM }
+            .forEach { $0.failReceive(URLError(.networkConnectionLost)) }
+        let accountIsDown = await TestHelpers.waitUntil(
+            { !harness.manager.isDMRelayConnected },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(accountIsDown)
+
+        // The inbox of one place says nothing about the relays of another.
+        let elsewhere = try NostrProtocol.createPrivateMessage(
+            content: "elsewhere", recipientPubkey: peer.publicKeyHex, senderIdentity: geoIdentity
+        )
+        var acceptedElsewhere: Bool?
+        harness.manager.sendEventImmediately(elsewhere, isolationContext: .nostrGeo("u4pru")) { acceptedElsewhere = $0 }
+        #expect(acceptedElsewhere == false)
+
+        // The first wrap opens the pool. The second one finds it backed off.
+        for content in ["first", "second"] {
+            let wrap = try NostrProtocol.createPrivateMessage(
+                content: content, recipientPubkey: peer.publicKeyHex, senderIdentity: geoIdentity
+            )
+            var accepted: Bool?
+            harness.manager.lastSendTriggeredRecoveryAt = nil
+            harness.manager.sendEventImmediately(wrap, isolationContext: geoContext) { accepted = $0 }
+            let published = await TestHelpers.waitUntil(
+                { harness.registry.connections(publishing: wrap.id).count == relayCount },
+                timeout: TestConstants.settleTimeout
+            )
+            try #require(published)
+            let used = harness.registry.connections(publishing: wrap.id)
+            #expect(used.allSatisfy { $0.context == geoContext.giftWrapSend })
+            try #require(used.first).emitOK(eventID: wrap.id, accepted: true)
+            let confirmed = await TestHelpers.waitUntil({ accepted == true }, timeout: TestConstants.settleTimeout)
+            #expect(confirmed)
+
+            used.forEach { $0.failReceive(URLError(.networkConnectionLost)) }
+            let backedOff = await TestHelpers.waitUntil(
+                {
+                    let pools = harness.manager.relays.filter { $0.isolationContext == geoContext.giftWrapSend }
+                    return pools.count == relayCount && pools.allSatisfy { $0.reconnectAttempts > 0 && !$0.isConnected }
+                },
+                timeout: TestConstants.settleTimeout
+            )
+            try #require(backedOff)
+        }
+        #expect(!harness.manager.isDMRelayConnected)
+        harness.expectNoWrapOnAConnectionThatAskedForWraps(to: geoIdentity)
+    }
+
     @Test("Leaving a location closes the pool that published its wraps and leaves the account's pool open")
     @MainActor
     func leavingALocationClosesItsWrapPool() async throws {
