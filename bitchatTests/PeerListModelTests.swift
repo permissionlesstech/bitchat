@@ -72,9 +72,12 @@ struct PeerListModelTests {
                 try #require(Mirror(reflecting: model).descendant("fingerprintByNoiseKey") as? [Data: String])
             }
             let registry = PanicWipeRegistry()
-            let models = (0..<2).map { _ in
-                let viewModel = makeViewModel()
-                return PeerListModel(
+            // Nearby, but without a known identity: the model hashes the key itself.
+            let nearbyKey = Data(repeating: 0xD8, count: 32)
+            let nearby = BitchatPeer(peerID: PeerID(publicKey: nearbyKey), noisePublicKey: nearbyKey, nickname: "bob")
+            let viewModels = (0..<2).map { _ in makeViewModel() }
+            let models = viewModels.map { viewModel in
+                PeerListModel(
                     chatViewModel: viewModel,
                     conversations: viewModel.conversations,
                     locationChannelsModel: LocationChannelsModel(manager: makeLocationManager()),
@@ -83,11 +86,16 @@ struct PeerListModelTests {
                 )
             }
             await drainMainQueue()
+            viewModels.forEach { $0.allPeers = [nearby] }
+            await drainMainQueue()
             for model in models {
                 _ = model.groupInviteCandidates()
                 #expect(try remembered(model)[noiseKey] == noiseKey.sha256Fingerprint())
+                #expect(try remembered(model)[nearbyKey] == nearbyKey.sha256Fingerprint())
             }
 
+            // The models still hold their own copy of the nearby peers. A refresh
+            // that is already queued must not fill the cache from it again.
             favorites = [:]
             #expect(registry.wipeAll())
             await drainMainQueue()

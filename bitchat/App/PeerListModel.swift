@@ -1435,8 +1435,11 @@ extension PeerListModel: PanicWipeable {
     nonisolated var panicWipePhase: PanicWipePhase { .runtimeState }
 
     /// Drops everything this model keeps about contacts beyond the published
-    /// rows, which the refresh that follows the wipe rebuilds.
+    /// rows, which the refresh that follows the wipe rebuilds. That includes the
+    /// roster copy: a refresh that is already queued can run before the model
+    /// hears about the empty roster, and would fill the caches from it again.
     func wipeForPanic() {
+        allPeers = []
         fingerprintByNoiseKey.removeAll(keepingCapacity: false)
         cachedGroupInviteCandidates = nil
         groupInviteCandidateRevision &+= 1
