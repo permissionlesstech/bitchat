@@ -199,6 +199,34 @@ struct PacketsTests {
         #expect(PrivateMessagePacket.decode(from: missingID) == nil)
     }
 
+    @Test
+    func privateMessagePacketRejectsAReceivedMediaMessageID() throws {
+        // Each device derives this ID itself from a file it received. It is
+        // never read from the wire.
+        let receivedMediaID = "media-00112233445566778899aabbccddeeff"
+        let encoded = try #require(PrivateMessagePacket(messageID: receivedMediaID, content: "hi").encode())
+        #expect(PrivateMessagePacket.decode(from: encoded) == nil)
+    }
+
+    /// The ID formats that deployed clients put on the wire, and near misses
+    /// of the received-media shape, must keep decoding.
+    @Test(arguments: [
+        "6F9619FF-8B86-D011-B42D-00C04FC964FF",
+        "6f9619ff-8b86-d011-b42d-00c04fc964ff",
+        "9a3f0c1d5e7b2a4c6d8e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e",
+        "910bd42c65060ab76bb6406f220c4516",
+        "media-nostr-only-1",
+        "media-00112233445566778899AABBCCDDEEFF",
+        "media-00112233445566778899aabbccddeef",
+        "MEDIA-00112233445566778899aabbccddeeff"
+    ])
+    func privateMessagePacketKeepsDecodingOtherMessageIDs(messageID: String) throws {
+        let encoded = try #require(PrivateMessagePacket(messageID: messageID, content: "hi").encode())
+        let decoded = try #require(PrivateMessagePacket.decode(from: encoded))
+        #expect(decoded.messageID == messageID)
+        #expect(decoded.content == "hi")
+    }
+
     // A lone byte after the last TLV is shorter than a TLV header. The
     // announce and private-message decoders stop there; the versioned
     // peer-state decoder rejects the packet.

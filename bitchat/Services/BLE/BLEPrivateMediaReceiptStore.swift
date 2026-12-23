@@ -272,8 +272,17 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
         return true
     }
 
-    /// Atomically commits explicit deletion for every stable ID in `messageIDs`
-    /// in a single snapshot write, then unlinks the associated payloads.
+    /// Commits explicit deletion for the stable IDs in `messageIDs` in a single
+    /// snapshot write, then unlinks the payloads those IDs own.
+    ///
+    /// Each ID is decided on its own, so no ID can hold back another one's
+    /// payload. An ID that owns no payload is still tombstoned: there is
+    /// nothing to unlink, and a sender retry must not bring it back. A path in
+    /// `payloadRelativePaths` comes from the message row; it is unlinked only
+    /// when it is a safe target that no other ID owns.
+    ///
+    /// Returns `false` when any ID could not be tombstoned durably. The IDs
+    /// that could be are committed all the same.
     func recordDeleted(
         messageIDs: [String],
         payloadRelativePaths: [String: String] = [:]
@@ -282,7 +291,18 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
             Set(messageIDs.filter(PrivateMediaMessageIdentity.isStableID))
         ).sorted()
         guard !stableIDs.isEmpty else { return true }
-        guard stableIDs.count <= capacity else { return false }
+        guard stableIDs.count <= capacity else {
+            // One snapshot keeps at most `capacity` new tombstones, so a
+            // larger batch is committed in slices instead of being refused.
+            var committedEverySlice = true
+            for start in stride(from: 0, to: stableIDs.count, by: capacity) {
+                let slice = Array(stableIDs[start..<min(start + capacity, stableIDs.count)])
+                if !recordDeleted(messageIDs: slice, payloadRelativePaths: payloadRelativePaths) {
+                    committedEverySlice = false
+                }
+            }
+            return committedEverySlice
+        }
 
         runtime.lock.lock()
         defer { runtime.lock.unlock() }
@@ -317,41 +337,52 @@ final class BLEPrivateMediaReceiptStore: @unchecked Sendable {
                 otherOwnedPaths.formUnion(pending)
             }
         }
+        func mayUnlink(_ relativePath: String) -> Bool {
+            isSafeDeletionTarget(relativePath: relativePath)
+                && !otherOwnedPaths.contains(relativePath)
+        }
         var updated = snapshot
+        var committedIDs: [String] = []
         for messageID in newIDs {
-            let relativePaths = Array(Set([
-                snapshot.records[messageID]?.relativePath,
-                payloadRelativePaths[messageID]
-            ].compactMap { $0 })).sorted()
-
-            guard !relativePaths.isEmpty,
-                  relativePaths.count <= Self.maximumDeletionPathsPerMessage,
-                  relativePaths.allSatisfy({ isSafeDeletionTarget(relativePath: $0) }),
-                  !relativePaths.contains(where: { otherOwnedPaths.contains($0) }) else {
-                return false
+            let ownPath = snapshot.records[messageID]?.relativePath
+            if let ownPath, !mayUnlink(ownPath) {
+                // The receipt's own payload has to go with its tombstone. Keep
+                // the receipt and report this ID; the others still commit.
+                SecureLogger.warning("⚠️ Cannot delete a private-media payload yet; keeping its receipt", category: .media)
+                continue
+            }
+            var relativePaths = [ownPath].compactMap { $0 }
+            if let rowPath = payloadRelativePaths[messageID], rowPath != ownPath {
+                if mayUnlink(rowPath) {
+                    relativePaths.append(rowPath)
+                } else {
+                    SecureLogger.warning("⚠️ Ignoring a private-media deletion path that its message does not own", category: .media)
+                }
             }
 
             updated.records[messageID] = ReceiptRecord(
                 kind: .tombstone,
                 relativePath: nil,
-                pendingUnlinkPaths: relativePaths,
+                pendingUnlinkPaths: relativePaths.isEmpty ? nil : relativePaths.sorted(),
                 recordedAt: date
             )
             // A committed explicit deletion outranks quarantine.
             updated.quarantined.remove(messageID)
+            committedIDs.append(messageID)
         }
+        guard !committedIDs.isEmpty else { return false }
 
         // Enforce tombstone capacity by evicting oldest tombstones outside this batch.
         enforceTombstoneCapacity(in: &updated, preserving: stableIDSet)
 
-        // Single atomic write commits the entire deletion batch.
+        // Single atomic write commits every deletion decided above.
         guard persist(updated, to: ledgerURL) else {
             return false
         }
         runtime.snapshot = updated
-        runtime.pendingUnlinkMessageIDs.formUnion(newIDs)
+        runtime.pendingUnlinkMessageIDs.formUnion(committedIDs)
         retryPendingUnlinks(in: &updated, ledgerURL: ledgerURL)
-        return true
+        return committedIDs.count == newIDs.count
     }
 
     func recordDeleted(messageID: String) -> Bool {

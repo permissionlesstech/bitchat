@@ -4,6 +4,7 @@
 //
 
 import BitFoundation
+import BitLogger
 import Foundation
 
 /// Pre-indexed alias-aware lookup over `EncryptedHistoryStore.timers`.
@@ -152,9 +153,14 @@ extension ChatViewModel {
         in messages: [BitchatMessage],
         forceUnlinkEvenIfInMemory: Bool = false
     ) {
-        guard !messages.isEmpty else { return }
+        guard !messages.isEmpty || !uncommittedPrivateMediaDeletionIDs.isEmpty else { return }
 
-        var stableIncomingIDs: Set<String> = []
+        // Deletions that an earlier cleanup could not commit go again with
+        // this one. A row that has come back since is left to its own cleanup.
+        uncommittedPrivateMediaDeletionIDs = uncommittedPrivateMediaDeletionIDs.filter {
+            conversations.conversationIDs(forMessageID: $0).isEmpty
+        }
+        var stableIncomingIDs = uncommittedPrivateMediaDeletionIDs
         var legacyIncomingMessages: [BitchatMessage] = []
         for message in messages {
             if !isIncomingPrivateMessage(message) {
@@ -170,7 +176,23 @@ extension ChatViewModel {
             }
         }
         if !stableIncomingIDs.isEmpty {
-            persistDeletedPrivateMedia(messageIDs: Array(stableIncomingIDs).sorted()) { _ in }
+            let batch = stableIncomingIDs
+            let generation = privateChatClearGeneration
+            persistDeletedPrivateMedia(messageIDs: batch.sorted()) { [weak self] committed in
+                // A panic wipe in between has already removed every file.
+                guard let self, self.privateChatClearGeneration == generation else { return }
+                if committed {
+                    self.uncommittedPrivateMediaDeletionIDs.subtract(batch)
+                } else {
+                    // These rows may already be gone, so the receipt ledger is
+                    // the only way left to reach their files. Keep the IDs.
+                    self.uncommittedPrivateMediaDeletionIDs.formUnion(batch)
+                    SecureLogger.error(
+                        "Private media deletion was not committed for \(batch.count) message(s); it stays queued for the next cleanup",
+                        category: .media
+                    )
+                }
+            }
         }
         if !legacyIncomingMessages.isEmpty {
             cleanupLegacyIncomingMediaPayloads(for: legacyIncomingMessages)

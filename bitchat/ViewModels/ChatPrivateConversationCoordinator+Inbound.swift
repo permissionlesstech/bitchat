@@ -313,7 +313,11 @@ extension ChatPrivateConversationCoordinator {
         convKey: PeerID,
         messageTimestamp: Date
     ) -> (conversationPeerID: PeerID, didInsert: Bool) {
-        guard let context else { return (convKey, false) }
+        // Same rule as `PrivateMessagePacket.decode`, which this path skips:
+        // a sender cannot choose a private-media message ID.
+        guard let context, !PrivateMediaMessageIdentity.isStableID(messageID) else {
+            return (convKey, false)
+        }
         let normalizedSender = senderPubkey.lowercased()
         if context.isNostrBlocked(pubkeyHexLowercased: normalizedSender)
             || (convKey.noiseKey != nil && context.isPeerBlocked(convKey)) {

@@ -97,6 +97,7 @@ extension ChatViewModel {
         liveVoiceCoordinator.resetForPanic()
         lifecycleCoordinator.resetForPanic()
         privateChatClearGeneration &+= 1
+        uncommittedPrivateMediaDeletionIDs.removeAll(keepingCapacity: false)
         cachedMyFriendInvite = nil
         queuedPrivateChatClears.removeAll(keepingCapacity: false)
         privateChatClearInFlight = false
