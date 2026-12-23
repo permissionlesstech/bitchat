@@ -2,10 +2,10 @@
 // NostrEventCrypto.swift
 // BitNostrCore
 //
-// Shared zero-allocation NIP-01 canonical JSON hashing, BIP-340 Schnorr
+// Shared streaming NIP-01 canonical JSON hashing, BIP-340 Schnorr
 // verification, NIP-17 / legacy v2 layer decryption, hex utilities, and
-// constant-time secret zeroization shared between the main app and the
-// Notification Service Extension.
+// secret zeroization that the compiler cannot remove, shared between the
+// main app and the Notification Service Extension.
 //
 // This is free and unencumbered software released into the public domain.
 // For more information, see <https://unlicense.org>
@@ -79,6 +79,8 @@ public enum NostrEventCrypto {
     }
 
     /// Returns true iff every byte is lowercase ASCII hex (`0-9`, `a-f`).
+    /// Enforcing NIP-01 lowercase hex prevents case-variant replay bypasses
+    /// against case-sensitive event-ID deduplication caches.
     @inline(__always)
     public static func isLowercaseHex(_ value: String) -> Bool {
         for byte in value.utf8 {
@@ -118,7 +120,7 @@ public enum NostrEventCrypto {
     // MARK: - NIP-01 Event ID Hashing & Schnorr Verification
 
     /// Streams canonical NIP-01 JSON `[0,<pubkey>,<created_at>,<kind>,<tags>,<content>]`
-    /// directly into `CC_SHA256_CTX` via a 512-byte stack buffer (zero ObjC bridging,
+    /// directly into `CC_SHA256_CTX` via one 512-byte buffer (zero ObjC bridging,
     /// zero intermediate `Data` allocation). Matches `JSONSerialization` with
     /// `.withoutEscapingSlashes` byte-for-byte.
     public static func computeEventIDDigest(
