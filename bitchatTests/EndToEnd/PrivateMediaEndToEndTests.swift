@@ -986,6 +986,122 @@ struct PrivateMediaEndToEndTests {
     }
 
     @Test
+    func queuedPrivatePayloadIsRejectedAfterProofTimeoutOnUnpinnedPeer() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("private-media-expiry-queue-unpinned-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let alice = makeService(baseDirectory: root.appendingPathComponent("alice", isDirectory: true))
+        let bob = makeService(baseDirectory: root.appendingPathComponent("bob", isDirectory: true))
+        alice._test_seedConnectedPeer(
+            bob.myPeerID,
+            nickname: "Bob",
+            capabilities: .privateMedia,
+            noisePublicKey: bob.noiseStaticPublicKeyData()
+        )
+        _ = try await establishSessionCapturingPeerState(alice: alice, bob: bob)
+
+        let content = Data("queued-behind-expiry-unpinned".utf8)
+        let file = BitchatFilePacket(
+            fileName: "queued.txt",
+            fileSize: UInt64(content.count),
+            mimeType: "text/plain",
+            content: content
+        )
+        let payload = try #require(BLENoisePayloadFactory.privateFile(file))
+        let transferID = "expiry-unpinned-\(UUID().uuidString)"
+        alice._test_enqueuePendingNoisePayload(payload, transferId: transferID, for: bob.myPeerID)
+        alice._test_sendPendingNoisePayloadsAfterHandshake(for: bob.myPeerID)
+        #expect(alice._test_privateMediaTransferState(transferId: transferID).pendingNoise)
+
+        #expect(!alice._test_hasPendingPrivateMediaPolicyResolution(for: bob.myPeerID))
+        alice._test_forcePrivateMediaProofTimeout(for: bob.myPeerID)
+        await alice._test_drainNoiseMessagePipeline()
+
+        let state = alice._test_privateMediaTransferState(transferId: transferID)
+        #expect(!state.pendingNoise)
+        #expect(!state.admissionActive)
+        alice._test_onOutboundPacket = nil
+        bob._test_onOutboundPacket = nil
+    }
+
+    @Test
+    func queuedPrivatePayloadIsRejectedAfterIdleProofTimeoutOnPinnedPeer() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("private-media-passive-expiry-queue-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let identity = MockIdentityManager(MockKeychain())
+        let bob = makeService(baseDirectory: root.appendingPathComponent("bob", isDirectory: true))
+        let bobKey = bob.noiseStaticPublicKeyData()
+        let bobFingerprint = bobKey.sha256Fingerprint()
+
+        // Session 1 pins Bob as capable of encrypted media.
+        let aliceInitial = makeService(
+            baseDirectory: root.appendingPathComponent("alice-1", isDirectory: true),
+            identityManager: identity
+        )
+        aliceInitial._test_seedConnectedPeer(
+            bob.myPeerID,
+            nickname: "Bob",
+            capabilities: .privateMedia,
+            noisePublicKey: bobKey
+        )
+        try await establishSession(alice: aliceInitial, bob: bob)
+        #expect(await TestHelpers.waitUntil(
+            { identity.hasObservedPrivateMediaCapability(fingerprint: bobFingerprint) },
+            timeout: TestConstants.longTimeout
+        ))
+
+        // Session 2 is a new session. Neither side's initial 0x21 arrives.
+        let alice = makeService(
+            baseDirectory: root.appendingPathComponent("alice-2", isDirectory: true),
+            identityManager: identity
+        )
+        alice._test_seedConnectedPeer(
+            bob.myPeerID,
+            nickname: "Bob",
+            capabilities: .privateMedia,
+            noisePublicKey: bobKey
+        )
+        bob._test_seedConnectedPeer(
+            alice.myPeerID,
+            nickname: "Alice",
+            capabilities: .privateMedia,
+            noisePublicKey: alice.noiseStaticPublicKeyData()
+        )
+        _ = try await establishSessionCapturingPeerState(alice: alice, bob: bob)
+
+        // A private file waits in the transport queue for Bob's proof.
+        let content = Data("queued-behind-passive-expiry".utf8)
+        let file = BitchatFilePacket(
+            fileName: "queued.txt",
+            fileSize: UInt64(content.count),
+            mimeType: "text/plain",
+            content: content
+        )
+        let payload = try #require(BLENoisePayloadFactory.privateFile(file))
+        let transferID = "passive-expiry-\(UUID().uuidString)"
+        alice._test_enqueuePendingNoisePayload(payload, transferId: transferID, for: bob.myPeerID)
+        alice._test_sendPendingNoisePayloadsAfterHandshake(for: bob.myPeerID)
+        #expect(alice._test_privateMediaTransferState(transferId: transferID).pendingNoise)
+
+        // The watchdog expires while no policy resolution waits. The queued
+        // file is the only waiter. It must be rejected: no deadline is left
+        // after this one, so a file that stays queued would wait for the
+        // 60-minute admission expiry.
+        #expect(!alice._test_hasPendingPrivateMediaPolicyResolution(for: bob.myPeerID))
+        alice._test_forcePrivateMediaProofTimeout(for: bob.myPeerID)
+        await alice._test_drainNoiseMessagePipeline()
+
+        let state = alice._test_privateMediaTransferState(transferId: transferID)
+        #expect(!state.pendingNoise)
+        #expect(!state.admissionActive)
+        // A timeout with a waiting transfer fails closed for a pinned peer.
+        #expect(alice.privateMediaSendPolicy(to: bob.myPeerID) == .blockedDowngrade)
+        alice._test_onOutboundPacket = nil
+        bob._test_onOutboundPacket = nil
+    }
+
+    @Test
     func proofTimeoutBeforeHandshakeLeavesParkedAckForTheSession() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("private-media-proof-timeout-parked-\(UUID().uuidString)", isDirectory: true)

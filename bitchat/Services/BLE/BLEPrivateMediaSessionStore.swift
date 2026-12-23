@@ -10,8 +10,9 @@ struct BLEAuthenticatedPeerStateObservation {
 struct BLEPrivateMediaProofTimeoutMarker {
     let fingerprint: String
     let sessionGeneration: UUID?
-    /// True when at least one active media send/retry waiter timed out; false
-    /// when only the idle post-handshake watchdog expired before any media send.
+    /// True when at least one active media send/retry waiter timed out, or a
+    /// private file waited in the transport queue; false when only the idle
+    /// post-handshake watchdog expired before any media send.
     let hadActiveWaiter: Bool
 }
 
@@ -401,11 +402,15 @@ final class BLEPrivateMediaSessionStore: @unchecked Sendable {
     /// marker is pinned and any waiters are returned for completion.
     /// `deferredOutbound` reports whether the peer's parked queues must
     /// stay parked (timeout-restore pending its convergence retry).
+    /// `hasQueuedTransfer` says that a private file waits in the transport
+    /// queue for this proof. It counts as a waiter: the marker then cannot
+    /// be cleared as an idle expiry, so the queued file is rejected.
     func expireProofDeadline(
         for peerID: PeerID,
         fingerprint: String,
         sessionGeneration: UUID?,
-        nonce: UUID
+        nonce: UUID,
+        hasQueuedTransfer: Bool = false
     ) -> (expired: Bool, deferredOutbound: Bool, completions: [@MainActor @Sendable (PrivateMediaSendPolicy) -> Void]) {
         lock.withLock {
             guard var state = peers[peerID] else { return (false, false, []) }
@@ -432,7 +437,7 @@ final class BLEPrivateMediaSessionStore: @unchecked Sendable {
             state.proofTimeoutMarker = BLEPrivateMediaProofTimeoutMarker(
                 fingerprint: fingerprint,
                 sessionGeneration: sessionGeneration,
-                hadActiveWaiter: !completions.isEmpty
+                hadActiveWaiter: !completions.isEmpty || hasQueuedTransfer
             )
             peers[peerID] = state
             return (true, state.outboundConvergenceDeferred, completions)

@@ -292,4 +292,26 @@ struct BLEPrivateMediaSessionStoreTests {
         ))
         #expect(store.policyInputs(for: peer).timedOut?.hadActiveWaiter == true)
     }
+
+    @Test func idleWatchdogExpiryWithQueuedTransferCountsAsActiveWaiter() {
+        let store = BLEPrivateMediaSessionStore()
+        let generation = UUID()
+        let fresh = store.beginAuthenticatedGeneration(
+            for: peer, fingerprint: fingerprint, generation: generation
+        )
+        #expect(store.markPeerStateSend(for: peer, echo: false, now: Date()))
+
+        // No policy waiter is registered, but a private file waits in the queue.
+        let expired = store.expireProofDeadline(
+            for: peer, fingerprint: fingerprint,
+            sessionGeneration: generation, nonce: fresh?.watchdogNonce ?? UUID(),
+            hasQueuedTransfer: true
+        )
+        #expect(expired.expired)
+        #expect(expired.completions.isEmpty)
+        #expect(store.policyInputs(for: peer).timedOut?.hadActiveWaiter == true)
+        #expect(!store.clearPassiveTimeoutForProbe(
+            for: peer, fingerprint: fingerprint, currentNoiseGeneration: generation
+        ))
+    }
 }
