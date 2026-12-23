@@ -8,6 +8,7 @@
 
 import BitFoundation
 import BitLogger
+import BitNostrCore
 import Combine
 import CryptoKit
 import Foundation
@@ -421,28 +422,14 @@ enum PushNotificationExtensionBridge {
         }
     }
 
-    private static func zeroize(_ data: inout Data) {
-        let count = data.count
-        guard count > 0 else { return }
-        data.withUnsafeMutableBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            _ = memset_s(base, count, 0, count)
-        }
-    }
-
     private static func pruneContentBearingHandoffs(in store: UserDefaults, nostrPrivateKey: Data) {
         guard let raw = store.data(forKey: pendingHandoffsKey) else { return }
         guard nostrPrivateKey.count == 32,
-              let box = try? ChaChaPoly.SealedBox(combined: raw),
-              var plaintext = try? ChaChaPoly.open(
-                  box,
+              let handoffs = try? SealedEnvelopeCodec.openJSON(
+                  [PushAuthenticatedHandoff].self,
+                  from: raw,
                   using: handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
               ) else {
-            store.removeObject(forKey: pendingHandoffsKey)
-            return
-        }
-        defer { zeroize(&plaintext) }
-        guard let handoffs = try? JSONDecoder().decode([PushAuthenticatedHandoff].self, from: plaintext) else {
             store.removeObject(forKey: pendingHandoffsKey)
             return
         }
@@ -622,18 +609,11 @@ enum PushNotificationExtensionBridge {
         _ handoffs: [PushAuthenticatedHandoff],
         nostrPrivateKey: Data
     ) -> Data? {
-        guard nostrPrivateKey.count == 32,
-              var encoded = try? JSONEncoder().encode(handoffs) else {
-            return nil
-        }
-        defer { zeroize(&encoded) }
-        guard let sealed = try? ChaChaPoly.seal(
-            encoded,
+        guard nostrPrivateKey.count == 32 else { return nil }
+        return try? SealedEnvelopeCodec.sealJSON(
+            handoffs,
             using: handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
-        ) else {
-            return nil
-        }
-        return sealed.combined
+        )
     }
 
     /// Consumes a one-time ChaCha20-Poly1305-sealed authenticated push handoff
@@ -667,12 +647,11 @@ enum PushNotificationExtensionBridge {
             }
 
             let sealingKey = handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
-            guard let box = try? ChaChaPoly.SealedBox(combined: raw),
-                  var plaintext = try? ChaChaPoly.open(box, using: sealingKey) else {
-                return nil
-            }
-            defer { zeroize(&plaintext) }
-            guard var handoffs = try? JSONDecoder().decode([PushAuthenticatedHandoff].self, from: plaintext) else {
+            guard var handoffs = try? SealedEnvelopeCodec.openJSON(
+                [PushAuthenticatedHandoff].self,
+                from: raw,
+                using: sealingKey
+            ) else {
                 return nil
             }
 
@@ -741,12 +720,11 @@ enum PushNotificationExtensionBridge {
             }
 
             let sealingKey = handoffSealingKey(nostrPrivateKey: nostrPrivateKey)
-            guard let box = try? ChaChaPoly.SealedBox(combined: raw),
-                  var plaintext = try? ChaChaPoly.open(box, using: sealingKey) else {
-                return []
-            }
-            defer { zeroize(&plaintext) }
-            guard var handoffs = try? JSONDecoder().decode([PushAuthenticatedHandoff].self, from: plaintext) else {
+            guard var handoffs = try? SealedEnvelopeCodec.openJSON(
+                [PushAuthenticatedHandoff].self,
+                from: raw,
+                using: sealingKey
+            ) else {
                 return []
             }
 

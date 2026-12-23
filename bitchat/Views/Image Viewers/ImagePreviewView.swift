@@ -45,15 +45,8 @@ struct OpenImagePreviewAction: Sendable {
     }
 }
 
-private struct OpenImagePreviewActionKey: EnvironmentKey {
-    static let defaultValue = OpenImagePreviewAction()
-}
-
 extension EnvironmentValues {
-    var openImagePreview: OpenImagePreviewAction {
-        get { self[OpenImagePreviewActionKey.self] }
-        set { self[OpenImagePreviewActionKey.self] = newValue }
-    }
+    @Entry var openImagePreview = OpenImagePreviewAction()
 }
 
 private struct ImagePreviewHostModifier: ViewModifier {
