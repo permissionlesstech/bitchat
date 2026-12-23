@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import Synchronization
 #if canImport(os.log)
 import os.log
 #else
@@ -157,32 +158,39 @@ public final class SecureLogger {
     private static let persistedLevelDefaultsKey = "bitchat.debug.minimumLogLevel"
     private static let maxBufferedEntries = 3_000
 
-    private static let timestampFormatterLock = NSLock()
-    private static let timestampFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss.SSS"
-        formatter.timeZone = TimeZone.current
-        return formatter
-    }()
+    private final class TimestampFormatters: @unchecked Sendable {
+        let log: DateFormatter = {
+            let formatter = DateFormatter()
+            formatter.dateFormat = "HH:mm:ss.SSS"
+            formatter.timeZone = TimeZone.current
+            return formatter
+        }()
 
-    nonisolated(unsafe) private static let exportTimestampFormatter: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        return formatter
-    }()
+        let export: ISO8601DateFormatter = {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            return formatter
+        }()
+    }
 
-    private final class RingBuffer: @unchecked Sendable {
-        private let lock = NSLock()
+    private static let timestampFormatters = Mutex(TimestampFormatters())
+
+    private final class RingBuffer: Sendable {
+        private struct State {
+            var storage: [LogEntry?]
+            var writeIndex: Int = 0
+            var count: Int = 0
+            var nextID: UInt64 = 1
+        }
+
         private let capacity: Int
-        private var storage: [LogEntry?]
-        private var writeIndex: Int = 0
-        private var count: Int = 0
-        private var nextID: UInt64 = 1
+        private let state: Mutex<State>
 
         init(capacity: Int) {
-            self.capacity = max(1, capacity)
-            self.storage = Array(repeating: nil, count: max(1, capacity))
+            let bounded = max(1, capacity)
+            self.capacity = bounded
+            self.state = Mutex(State(storage: Array(repeating: nil, count: bounded)))
         }
 
         func append(
@@ -194,50 +202,48 @@ public final class SecureLogger {
             function: String,
             message: String
         ) {
-            lock.lock()
-            let entry = LogEntry(
-                id: nextID,
-                timestamp: timestamp,
-                level: level,
-                category: category,
-                fileName: fileName,
-                line: line,
-                function: function,
-                message: message
-            )
-            nextID &+= 1
-            storage[writeIndex] = entry
-            writeIndex = (writeIndex + 1) % capacity
-            if count < capacity {
-                count += 1
+            let capacity = self.capacity
+            state.withLock { state in
+                let entry = LogEntry(
+                    id: state.nextID,
+                    timestamp: timestamp,
+                    level: level,
+                    category: category,
+                    fileName: fileName,
+                    line: line,
+                    function: function,
+                    message: message
+                )
+                state.nextID &+= 1
+                state.storage[state.writeIndex] = entry
+                state.writeIndex = (state.writeIndex + 1) % capacity
+                if state.count < capacity {
+                    state.count += 1
+                }
             }
-            lock.unlock()
         }
 
         var entryCount: Int {
-            lock.lock()
-            defer { lock.unlock() }
-            return count
+            state.withLock { $0.count }
         }
 
         func snapshot(minLevel: LogLevel, category: String?, limit: Int?) -> [LogEntry] {
-            lock.lock()
-            let currentCount = count
-            guard currentCount > 0 else {
-                lock.unlock()
-                return []
-            }
-            let start = (writeIndex - currentCount + capacity) % capacity
-            var result: [LogEntry] = []
-            result.reserveCapacity(min(currentCount, limit ?? currentCount))
-            for offset in 0..<currentCount {
-                if let entry = storage[(start + offset) % capacity] {
-                    if entry.level >= minLevel && (category == nil || entry.category == category) {
-                        result.append(entry)
+            let capacity = self.capacity
+            let result: [LogEntry] = state.withLock { state in
+                let currentCount = state.count
+                guard currentCount > 0 else { return [] }
+                let start = (state.writeIndex - currentCount + capacity) % capacity
+                var entries: [LogEntry] = []
+                entries.reserveCapacity(min(currentCount, limit ?? currentCount))
+                for offset in 0..<currentCount {
+                    if let entry = state.storage[(start + offset) % capacity] {
+                        if entry.level >= minLevel && (category == nil || entry.category == category) {
+                            entries.append(entry)
+                        }
                     }
                 }
+                return entries
             }
-            lock.unlock()
             if let limit, limit >= 0, result.count > limit {
                 return Array(result.suffix(limit))
             }
@@ -245,13 +251,14 @@ public final class SecureLogger {
         }
 
         func clear() {
-            lock.lock()
-            for i in 0..<capacity {
-                storage[i] = nil
+            let capacity = self.capacity
+            state.withLock { state in
+                for i in 0..<capacity {
+                    state.storage[i] = nil
+                }
+                state.writeIndex = 0
+                state.count = 0
             }
-            writeIndex = 0
-            count = 0
-            lock.unlock()
         }
     }
 
@@ -260,8 +267,7 @@ public final class SecureLogger {
 
     // MARK: - Global Threshold
 
-    private static let minimumLevelLock = NSLock()
-    private nonisolated(unsafe) static var minimumLevelStorage: LogLevel = {
+    private static let minimumLevelState = Mutex<LogLevel>({
         #if DEBUG
         if let envLevel = LogLevel.parse(ProcessInfo.processInfo.environment["BITCHAT_LOG_LEVEL"]) {
             return envLevel
@@ -273,21 +279,13 @@ public final class SecureLogger {
         #else
         return .fault
         #endif
-    }()
+    }())
 
     /// Minimum level that will be logged.
     /// Precedence on startup: `BITCHAT_LOG_LEVEL` env var > persisted `#if DEBUG` override > `.info`.
     public static var minimumLevel: LogLevel {
-        get {
-            minimumLevelLock.lock()
-            defer { minimumLevelLock.unlock() }
-            return minimumLevelStorage
-        }
-        set {
-            minimumLevelLock.lock()
-            minimumLevelStorage = newValue
-            minimumLevelLock.unlock()
-        }
+        get { minimumLevelState.withLock { $0 } }
+        set { minimumLevelState.withLock { $0 = newValue } }
     }
 
     /// Updates `minimumLevel` immediately and persists the choice across untethered Debug launches.
@@ -347,14 +345,15 @@ public extension SecureLogger {
         if let header, !header.isEmpty {
             lines.append(header)
         }
-        timestampFormatterLock.lock()
-        let exportedAt = exportTimestampFormatter.string(from: Date())
-        lines.append("# exported_utc=\(exportedAt) entries=\(entries.count) active_level=\(minimumLevel.rawValue)")
-        for entry in entries {
-            let ts = exportTimestampFormatter.string(from: entry.timestamp)
-            lines.append("\(ts) [\(entry.level.shortLabel)] [\(entry.category)] [\(entry.fileName):\(entry.line) \(entry.function)] \(entry.message)")
+        let activeLevel = minimumLevel.rawValue
+        timestampFormatters.withLock { formatters in
+            let exportedAt = formatters.export.string(from: Date())
+            lines.append("# exported_utc=\(exportedAt) entries=\(entries.count) active_level=\(activeLevel)")
+            for entry in entries {
+                let ts = formatters.export.string(from: entry.timestamp)
+                lines.append("\(ts) [\(entry.level.shortLabel)] [\(entry.category)] [\(entry.fileName):\(entry.line) \(entry.function)] \(entry.message)")
+            }
         }
-        timestampFormatterLock.unlock()
         return lines.joined(separator: "\n") + "\n"
         #else
         return ""
@@ -557,9 +556,7 @@ private extension SecureLogger {
     ) {
         let now = Date()
         let fileName = (file as NSString).lastPathComponent
-        timestampFormatterLock.lock()
-        let timestamp = timestampFormatter.string(from: now)
-        timestampFormatterLock.unlock()
+        let timestamp = timestampFormatters.withLock { $0.log.string(from: now) }
 
         let formatted = "[\(timestamp)] [\(fileName):\(line) \(function)] \(sanitizedMessage)"
         os_log("%{public}@", log: category, type: level.osLogType, formatted)
