@@ -173,7 +173,11 @@ final class BridgeCourierService {
             )
         }
         closeSubscription = { [weak relayManager] watch in
-            relayManager?.unsubscribe(id: "\(subscriptionID)-\(watch.token)")
+            guard let relayManager else { return }
+            relayManager.unsubscribe(id: "\(subscriptionID)-\(watch.token)")
+            // The idle cleanup skips a pool that is not connected. Such a pool
+            // would keep reconnecting for a day that nobody watches any more.
+            relayManager.disconnectIsolationContext(Self.watchIsolationContext(watch.key))
         }
     }
 
@@ -188,7 +192,7 @@ final class BridgeCourierService {
     var publishEvent: (@MainActor (NostrEvent, @escaping @MainActor (Bool) -> Void) -> Void)?
     /// (Re)opens the drop subscription of one watch.
     var openSubscription: (@MainActor (DropWatch) -> Void)?
-    /// Closes the drop subscription of one watch.
+    /// Closes the drop subscription of one watch, and its connections.
     var closeSubscription: (@MainActor (DropWatch) -> Void)?
     /// Closes the connections that published drops. Called when no publish is
     /// in flight any more, so that later drops use other connections and a

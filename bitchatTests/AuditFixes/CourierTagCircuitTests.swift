@@ -186,6 +186,43 @@ struct CourierTagCircuitTests {
         #expect(harness.registry.dropConnections().allSatisfy { $0.sentDropIDs().count == 1 })
     }
 
+    @Test("A watch that ends also ends its relay pool, even when that pool has lost its connections")
+    @MainActor
+    func endedWatchLeavesNoRelayPoolBehind() async throws {
+        let clock = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 20_000 * 86_400 + 12 * 3_600))
+        let harness = CourierRelayHarness(now: { clock.withLock { $0 } })
+        let myKey = Data(repeating: 0x77, count: 32)
+        harness.courier.myNoiseKey = { myKey }
+        harness.courier.localVerifiedPeers = { [] }
+        try await harness.waitForDMRelays()
+
+        let today = CourierEnvelope.epochDay(for: clock.withLock { $0 })
+        harness.courier.refresh()
+        try await harness.waitUntilRequested(days: [today - 1, today], of: [myKey])
+        let ended = BridgeCourierService.watchIsolationContext("own-\(today - 1)")
+        let kept = BridgeCourierService.watchIsolationContext("own-\(today)")
+
+        // Yesterday's relays drop their connections. The pool now waits for
+        // its reconnect timer, which never fires here.
+        for connection in harness.registry.allConnections() where connection.context == ended {
+            connection.failReceive(URLError(.networkConnectionLost))
+        }
+        let disconnected = await TestHelpers.waitUntil(
+            { [manager = harness.manager] in
+                manager.relays.filter { $0.isolationContext == ended }.allSatisfy { !$0.isConnected }
+            },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(disconnected)
+        try #require(harness.manager.relays.contains { $0.isolationContext == ended })
+
+        // The day changes, so nobody asks for that tag any more.
+        clock.withLock { $0 = $0.addingTimeInterval(86_400) }
+        harness.courier.refresh()
+        #expect(!harness.manager.relays.contains { $0.isolationContext == ended })
+        #expect(harness.manager.relays.contains { $0.isolationContext == kept && $0.isConnected })
+    }
+
     @Test("A drop subscription that names no context stays off the connection that publishes drops")
     @MainActor
     func dropSubscriptionWithoutAContextStaysOffTheDropConnection() async throws {
@@ -448,6 +485,19 @@ private final class CourierMockConnection: NostrRelayConnectionProtocol, @unchec
             return nil
         }
         handler?(.success(.data(data)))
+    }
+
+    /// Ends the connection from the relay's side.
+    func failReceive(_ error: Error) {
+        let handler = lock.withLock { () -> (@Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void)? in
+            if let current = receiveHandler {
+                receiveHandler = nil
+                return current
+            }
+            queuedInbound.append(.failure(error))
+            return nil
+        }
+        handler?(.failure(error))
     }
 
     private func frames() -> [[Any]] {
