@@ -1648,8 +1648,10 @@ struct BLEServiceCoreTests {
         ]))
     }
 
-    @Test
-    func noiseHandshakeCompletingViaRelayBeforeDirectCopyKeepsSessionUntilAFreshMessageProvesLink() async throws {
+    @Test(arguments: [false, true])
+    func noiseHandshakeCompletingViaRelayBeforeDirectCopyKeepsSessionUntilAFreshMessageProvesLink(
+        copyArrivesBeforeHandshakeStep: Bool
+    ) async throws {
         let ble = makeService()
         let outbound = OutboundPacketTap()
         ble._test_onOutboundPacket = outbound.record
@@ -1702,8 +1704,14 @@ struct BLEServiceCoreTests {
         )
 
         // Relayed copy wins the race first and completes the Noise session;
-        // direct copy on `remotePeerID`'s bound link arrives right afterward.
-        ble._test_ingestFrame(relayedMsg2, link: .central(relayLink))
+        // direct copy on `remotePeerID`'s bound link arrives right afterward,
+        // or while the engine still has to process the relayed one.
+        ble.onEngine {
+            ble._test_ingestFrame(relayedMsg2, link: .central(relayLink))
+            if copyArrivesBeforeHandshakeStep {
+                ble._test_ingestFrame(directMsg2, link: .central(directLink))
+            }
+        }
         ble._test_fenceEngine()
         let established = await TestHelpers.waitUntil(
             { ble.canDeliverSecurely(to: remotePeerID) },
@@ -1724,7 +1732,9 @@ struct BLEServiceCoreTests {
         // A direct duplicate of the exact completing handshake packet is no
         // proof, within the short 3s ingress dedup window or after it: any
         // device can repeat the packet.
-        ble._test_ingestFrame(directMsg2, link: .central(directLink))
+        if !copyArrivesBeforeHandshakeStep {
+            ble._test_ingestFrame(directMsg2, link: .central(directLink))
+        }
         ble._test_fenceEngine()
         ble.onEngine { ble.engine.ingressLinks.removeAll() }
         ble._test_ingestFrame(directMsg2, link: .central(lateDirectLink))

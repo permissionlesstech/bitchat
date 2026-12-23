@@ -17,10 +17,19 @@ extension BLEMeshEngine {
     /// Engine-confined.
     func markNoiseAuthenticatedIngressLink(for packet: BitchatPacket, peerID: PeerID) {
         let messageID = BLEIngressLinkRegistry.messageID(for: packet)
-        authenticatedHandshakePacketOwners.set(peerID.toShort(), value: messageID, now: Date())
-        guard let link = activePacketIngressLink,
-              linkBindings.boundPeer(for: link) == peerID else { return }
-        linkAuth.markAuthenticated(link, owner: peerID)
+        let now = Date()
+        authenticatedHandshakePacketOwners.set(peerID.toShort(), value: messageID, now: now)
+        if let link = activePacketIngressLink, linkBindings.boundPeer(for: link) == peerID {
+            linkAuth.markAuthenticated(link, owner: peerID)
+            return
+        }
+        // A copy on the peer's own link can arrive before this step runs.
+        // Deduplication dropped it then, so note its link here.
+        guard !hasCurrentNoiseAuthenticatedLink(to: peerID) else { return }
+        for link in ingressLinks.allLinks(forMessageID: messageID)
+        where linkBindings.boundPeer(for: link) == peerID {
+            linkAuth.noteHandshakeCopy(on: link, from: peerID, now: now)
+        }
     }
 
     func isNoiseAuthenticatedIngressLink(for packet: BitchatPacket, peerID: PeerID) -> Bool {
