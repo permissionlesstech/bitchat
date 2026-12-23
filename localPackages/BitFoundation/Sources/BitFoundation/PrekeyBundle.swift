@@ -39,7 +39,13 @@ public struct PrekeyBundle: Equatable {
     /// Ed25519 signature over `signableBytes()` by the owner's announce-bound
     /// signing key.
     public let signature: Data
+    /// Envelope format the owner can open: the number in the `bitchat-prekey-vN`
+    /// Noise prologue. Builds that omit the field open only v1. `signature` does
+    /// not cover it, because older builds could not verify that; the owner's
+    /// outer packet signature does.
+    public let sealVersion: UInt8
 
+    public static let currentSealVersion: UInt8 = 2
     public static let keyLength = 32
     public static let signatureLength = 64
     public static let maxPrekeys = 8
@@ -54,13 +60,21 @@ public struct PrekeyBundle: Equatable {
         case prekeys = 0x02
         case generatedAt = 0x03
         case signature = 0x04
+        case sealVersion = 0x05
     }
 
-    public init(noiseStaticPublicKey: Data, prekeys: [Prekey], generatedAt: UInt64, signature: Data) {
+    public init(
+        noiseStaticPublicKey: Data,
+        prekeys: [Prekey],
+        generatedAt: UInt64,
+        signature: Data,
+        sealVersion: UInt8 = PrekeyBundle.currentSealVersion
+    ) {
         self.noiseStaticPublicKey = noiseStaticPublicKey
         self.prekeys = prekeys
         self.generatedAt = generatedAt
         self.signature = signature
+        self.sealVersion = sealVersion
     }
 
     /// Canonical bytes covered by the Ed25519 signature: domain context,
@@ -99,12 +113,15 @@ public struct PrekeyBundle: Equatable {
 
         var writer = TLVWriter(
             lengthWidth: .twoBytes,
-            capacity: 4 * 3 + Self.keyLength + entries.count + 8 + Self.signatureLength
+            capacity: 3 * 5 + Self.keyLength + entries.count + 8 + Self.signatureLength + 1
         )
         writer.append(TLVType.noiseStaticPublicKey.rawValue, noiseStaticPublicKey)
         writer.append(TLVType.prekeys.rawValue, entries)
         writer.append(TLVType.generatedAt.rawValue, bigEndian: generatedAt)
         writer.append(TLVType.signature.rawValue, signature)
+        if sealVersion > 1 {
+            writer.append(TLVType.sealVersion.rawValue, Data([sealVersion]))
+        }
         return writer.data
     }
 
@@ -114,6 +131,7 @@ public struct PrekeyBundle: Equatable {
         var prekeys: [Prekey]?
         var generatedAt: UInt64?
         var signature: Data?
+        var sealVersion: UInt8 = 1
 
         loop: while true {
             switch reader.next() {
@@ -145,6 +163,9 @@ public struct PrekeyBundle: Equatable {
                 case .signature:
                     guard value.count == signatureLength else { return nil }
                     signature = Data(value)
+                case .sealVersion:
+                    guard value.count == 1, let version = value.first else { return nil }
+                    sealVersion = version
                 case nil:
                     // Unknown TLV: skip for forward compatibility.
                     continue
@@ -160,7 +181,8 @@ public struct PrekeyBundle: Equatable {
             noiseStaticPublicKey: noiseStaticPublicKey,
             prekeys: prekeys,
             generatedAt: generatedAt,
-            signature: signature
+            signature: signature,
+            sealVersion: sealVersion
         )
     }
 

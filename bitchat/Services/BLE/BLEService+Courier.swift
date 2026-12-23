@@ -137,8 +137,8 @@ extension BLEService {
 
     /// The prekey to seal a courier message with, or nil to fall back to
     /// static sealing. The real signal is a verified, unexpired bundle with a
-    /// spare prekey; the advertised `.prekeys` capability only acts as a veto
-    /// for peers we currently see on the mesh (a cached bundle can outlive a
+    /// spare prekey and our envelope format; the advertised `.prekeys`
+    /// capability only acts as a veto for peers we currently see on the mesh (a cached bundle can outlive a
     /// peer's downgrade to a build that no longer holds the privates).
     /// Re-deposits of the same message reuse its assigned prekey, so one
     /// message consumes exactly one prekey ID regardless of courier count.
