@@ -284,6 +284,85 @@ final class NotificationServiceTests: XCTestCase {
         XCTAssertEqual(center.removedPending, ["dm-1"])
     }
 
+    func test_deliver_takesBackARequestAClearOfItsConversationOvertakesInFlight() async {
+        let peerID = PeerID(str: "0011223344556677")
+        let ownThread = NotificationService.directThreadID(for: peerID.id)
+        let shown = UNMutableNotificationContent()
+        shown.threadIdentifier = ownThread
+        let redacted = UNMutableNotificationContent()
+        redacted.threadIdentifier = NotificationService.redactedPrivateThreadID
+        redacted.userInfo = ["peerID": peerID.id]
+
+        for content in [shown, redacted] {
+            let center = FakeNotificationCenter()
+            center.holdAdds()
+            let postsInFlight = NotificationPostsInFlight()
+            let post = postsInFlight.begin(content)
+
+            let delivery = Self.startDelivery(
+                identifier: "dm-1",
+                postedIn: 0,
+                to: center,
+                generation: NotificationPostGeneration(),
+                post: post,
+                postsInFlight: postsInFlight
+            )
+            let held = await center.waitUntilAddHeld(timeout: TestConstants.settleTimeout)
+            XCTAssertTrue(held, "the center started taking the request")
+            postsInFlight.clear(threadIdentifiers: [ownThread])
+            center.releaseHeldAdd()
+            await delivery.value
+
+            XCTAssertEqual(center.added, ["dm-1"])
+            XCTAssertEqual(center.removedDelivered, ["dm-1"])
+            XCTAssertEqual(center.removedPending, ["dm-1"])
+        }
+    }
+
+    func test_deliver_keepsARequestWhenAnotherConversationIsCleared() async {
+        let content = UNMutableNotificationContent()
+        content.threadIdentifier = NotificationService.directThreadID(for: "0011223344556677")
+        let center = FakeNotificationCenter()
+        let postsInFlight = NotificationPostsInFlight()
+        let post = postsInFlight.begin(content)
+        postsInFlight.clear(threadIdentifiers: [NotificationService.directThreadID(for: "8899aabbccddeeff")])
+
+        await Self.startDelivery(
+            identifier: "dm-1",
+            postedIn: 0,
+            to: center,
+            generation: NotificationPostGeneration(),
+            post: post,
+            postsInFlight: postsInFlight
+        ).value
+
+        XCTAssertEqual(center.added, ["dm-1"])
+        XCTAssertEqual(center.removedDelivered, [])
+        // The post left the table, so the table cannot grow.
+        XCTAssertFalse(postsInFlight.contains(post))
+    }
+
+    func test_deliver_dropsARequestPostedBeforeAClearOfItsConversation() async {
+        let ownThread = NotificationService.directThreadID(for: "0011223344556677")
+        let content = UNMutableNotificationContent()
+        content.threadIdentifier = ownThread
+        let center = FakeNotificationCenter()
+        let postsInFlight = NotificationPostsInFlight()
+        let post = postsInFlight.begin(content)
+        postsInFlight.clear(threadIdentifiers: [ownThread])
+
+        await Self.startDelivery(
+            identifier: "dm-1",
+            postedIn: 0,
+            to: center,
+            generation: NotificationPostGeneration(),
+            post: post,
+            postsInFlight: postsInFlight
+        ).value
+
+        XCTAssertEqual(center.added, [])
+    }
+
     func test_clearNearbyNotificationsForStealth_invalidatesGenerationBeforeRemovingFixedID() {
         let nearbyGeneration = NotificationPostGeneration()
         let postedBefore = nearbyGeneration.current
@@ -583,7 +662,9 @@ final class NotificationServiceTests: XCTestCase {
         to center: FakeNotificationCenter,
         generation: NotificationPostGeneration,
         nearbyPostedIn: UInt? = nil,
-        nearbyGeneration: NotificationPostGeneration? = nil
+        nearbyGeneration: NotificationPostGeneration? = nil,
+        post: UUID? = nil,
+        postsInFlight: NotificationPostsInFlight? = nil
     ) -> Task<Void, Never> {
         Task.detached {
             await NotificationService.deliver(
@@ -592,7 +673,9 @@ final class NotificationServiceTests: XCTestCase {
                 to: center,
                 generation: generation,
                 nearbyPostedIn: nearbyPostedIn,
-                nearbyGeneration: nearbyGeneration
+                nearbyGeneration: nearbyGeneration,
+                post: post,
+                postsInFlight: postsInFlight
             )
         }
     }

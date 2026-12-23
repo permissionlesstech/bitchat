@@ -44,6 +44,34 @@ final class NotificationPostGeneration: Sendable {
     }
 }
 
+/// The posts on their way to the center. Clearing a conversation takes its
+/// posts out, so a post that is not delivered yet can detect the clear.
+final class NotificationPostsInFlight: Sendable {
+    private let posts = Mutex<[UUID: UNNotificationContent]>([:])
+
+    func begin(_ content: UNNotificationContent) -> UUID {
+        let id = UUID()
+        posts.withLock { $0[id] = content }
+        return id
+    }
+
+    func contains(_ id: UUID) -> Bool {
+        posts.withLock { $0[id] != nil }
+    }
+
+    func end(_ id: UUID) {
+        posts.withLock { $0[id] = nil }
+    }
+
+    func clear(threadIdentifiers: Set<String>) {
+        posts.withLock { posts in
+            posts = posts.filter {
+                !NotificationService.matchesClearedThreads(content: $0.value, threadIdentifiers: threadIdentifiers)
+            }
+        }
+    }
+}
+
 #if os(iOS)
 /// Brief `UIApplication` background-task assertion protecting an async
 /// `UNUserNotificationCenter.add(_:)` XPC handoff during background BLE wakes
@@ -137,7 +165,8 @@ final class NotificationService: @unchecked Sendable {
         static func system(
             center: UNUserNotificationCenter = .current(),
             generation: NotificationPostGeneration = NotificationPostGeneration(),
-            nearbyGeneration: NotificationPostGeneration = NotificationPostGeneration()
+            nearbyGeneration: NotificationPostGeneration = NotificationPostGeneration(),
+            postsInFlight: NotificationPostsInFlight = NotificationPostsInFlight()
         ) -> Dependencies {
             Dependencies(
                 requestAuthorization: { options, completion in
@@ -147,6 +176,7 @@ final class NotificationService: @unchecked Sendable {
                     let postedIn = generation.current
                     let isNearby = request.identifier == NotificationService.nearbyNotificationID
                     let nearbyPostedIn = isNearby ? nearbyGeneration.current : nil
+                    let post = postsInFlight.begin(request.content)
                     #if os(iOS)
                     let lease = NotificationBackgroundTaskLease()
                     Task {
@@ -157,7 +187,9 @@ final class NotificationService: @unchecked Sendable {
                             to: center,
                             generation: generation,
                             nearbyPostedIn: nearbyPostedIn,
-                            nearbyGeneration: isNearby ? nearbyGeneration : nil
+                            nearbyGeneration: isNearby ? nearbyGeneration : nil,
+                            post: post,
+                            postsInFlight: postsInFlight
                         )
                     }
                     #else
@@ -168,7 +200,9 @@ final class NotificationService: @unchecked Sendable {
                             to: center,
                             generation: generation,
                             nearbyPostedIn: nearbyPostedIn,
-                            nearbyGeneration: isNearby ? nearbyGeneration : nil
+                            nearbyGeneration: isNearby ? nearbyGeneration : nil,
+                            post: post,
+                            postsInFlight: postsInFlight
                         )
                     }
                     #endif
@@ -184,6 +218,8 @@ final class NotificationService: @unchecked Sendable {
                 },
                 removeDeliveredForThreads: { threadIdentifiers in
                     guard !threadIdentifiers.isEmpty else { return }
+                    // Clear first: a post that ends before this line is in the list read below.
+                    postsInFlight.clear(threadIdentifiers: threadIdentifiers)
                     Task {
                         let delivered = await center.deliveredNotifications()
                         let matchingIDs = delivered
@@ -216,19 +252,26 @@ final class NotificationService: @unchecked Sendable {
     }
 
     /// Delivers a notification request while fencing against concurrent panic wipes
-    /// (and, for nearby-peer alerts, concurrent Stealth Mode activation): drops
-    /// the post if invalidated before `add`, and immediately removes it from
-    /// delivered/pending queues if invalidated while `add` was in flight.
+    /// (and, for nearby-peer alerts, concurrent Stealth Mode activation) and
+    /// against a clear of its own conversation: drops the post if invalidated
+    /// before `add`, and immediately removes it from delivered/pending queues if
+    /// invalidated while `add` was in flight.
     static func deliver(
         _ request: UNNotificationRequest,
         postedIn: UInt,
         to center: NotificationCenterPosting,
         generation: NotificationPostGeneration,
         nearbyPostedIn: UInt? = nil,
-        nearbyGeneration: NotificationPostGeneration? = nil
+        nearbyGeneration: NotificationPostGeneration? = nil,
+        post: UUID? = nil,
+        postsInFlight: NotificationPostsInFlight? = nil
     ) async {
+        defer {
+            if let post { postsInFlight?.end(post) }
+        }
         let isStillValid: () -> Bool = {
             guard generation.isCurrent(postedIn) else { return false }
+            if let post, let postsInFlight, !postsInFlight.contains(post) { return false }
             if let nearbyPostedIn, let nearbyGeneration {
                 return nearbyGeneration.isCurrent(nearbyPostedIn)
             }
