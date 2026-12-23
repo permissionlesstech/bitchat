@@ -120,6 +120,47 @@ final class LocationStateManagerTests: XCTestCase {
         XCTAssertFalse(locationManager.isUpdatingLocation)
     }
 
+    func test_locationLookupFailed_setsOnErrorAndClearsOnRetryOrFix() async {
+        let locationManager = MockLocationManager(authorizationStatus: .authorizedAlways)
+        let manager = LocationStateManager(
+            storage: makeStorage(),
+            locationManager: locationManager,
+            geocoder: MockLocationGeocoder(),
+            shouldInitializeCoreLocation: true
+        )
+        let model = LocationChannelsModel(
+            manager: manager,
+            network: .shared,
+            gateway: .shared
+        )
+
+        let authorizedLoaded = await waitUntil { manager.permissionState == .authorized }
+        XCTAssertTrue(authorizedLoaded)
+        XCTAssertFalse(manager.locationLookupFailed)
+        XCTAssertFalse(model.locationLookupFailed)
+
+        manager.locationManager(CLLocationManager(), didFailWithError: CLError(.locationUnknown))
+        let failedMirrored = await waitUntil { manager.locationLookupFailed && model.locationLookupFailed }
+        XCTAssertTrue(failedMirrored)
+
+        manager.refreshChannels()
+        let clearedOnRetry = await waitUntil { !manager.locationLookupFailed && !model.locationLookupFailed }
+        XCTAssertTrue(clearedOnRetry)
+
+        manager.locationManager(CLLocationManager(), didFailWithError: CLError(.locationUnknown))
+        let failedAgain = await waitUntil { manager.locationLookupFailed }
+        XCTAssertTrue(failedAgain)
+
+        manager.locationManager(
+            CLLocationManager(),
+            didUpdateLocations: [CLLocation(latitude: 37.7749, longitude: -122.4194)]
+        )
+        let recoveredOnFix = await waitUntil {
+            !manager.locationLookupFailed && !model.locationLookupFailed && !manager.availableChannels.isEmpty
+        }
+        XCTAssertTrue(recoveredOnFix)
+    }
+
     func test_beginLiveRefresh_whileUpdatesRun_restartsThemForANewFix() async {
         let locationManager = MockLocationManager(authorizationStatus: .authorizedAlways)
         let manager = LocationStateManager(
