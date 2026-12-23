@@ -1185,18 +1185,20 @@ final class BlossomMediaService {
     /// `ImageDownsampler` and `ImagePreviewView` decrypt cached private media in
     /// RAM while passing ordinary local files through untouched.
     nonisolated static func encryptedCachePayload(at url: URL) -> EncryptedCacheReadResult {
-        guard let handle = try? FileHandle(forReadingFrom: url) else {
-            return .notEncryptedCache
-        }
-        defer { try? handle.close() }
-        guard let header = try? handle.read(upToCount: macOSCacheMagic.count),
-              header == macOSCacheMagic else {
+        guard isSealedCacheFile(at: url) else {
             return .notEncryptedCache
         }
         guard let plaintext = readCachedDecryptedData(at: url) else {
             return .unreadable
         }
         return .decrypted(plaintext)
+    }
+
+    /// Reads only the header, so views can call it without decrypting the file.
+    nonisolated static func isSealedCacheFile(at url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        return (try? handle.read(upToCount: macOSCacheMagic.count)) == macOSCacheMagic
     }
     #endif
 
