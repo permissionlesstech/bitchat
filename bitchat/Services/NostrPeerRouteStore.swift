@@ -39,6 +39,7 @@ final class NostrPeerRouteStore {
     @ObservationIgnored private var noiseKeyByNostrHex: [String: Data] = [:]
     @ObservationIgnored private var routeByFingerprint: [String: Route] = [:]
     @ObservationIgnored private var routeByShortPeerID: [PeerID: Route] = [:]
+    @ObservationIgnored private var noiseKeysByShortPeerID: [PeerID: Set<Data>] = [:]
     @ObservationIgnored private let keychain: KeychainManagerProtocol
     @ObservationIgnored private let fileStore: AppSupportFileStore
     @ObservationIgnored private var protectedDataChanges: AnyCancellable?
@@ -173,6 +174,12 @@ final class NostrPeerRouteStore {
         routeByFingerprint[fingerprint]
     }
 
+    /// O(1) collision-aware lookup of all routed 32-byte Noise keys sharing `peerID`'s 16-hex short prefix.
+    func noisePublicKeys(matchingShortPeerID peerID: PeerID) -> Set<Data> {
+        guard peerID.prefix == .empty, peerID.isShort else { return [] }
+        return noiseKeysByShortPeerID[peerID] ?? []
+    }
+
     func noisePublicKey(forNostrPubkey nostrPubkey: String) -> Data? {
         guard let hex = FavoritesPersistenceService.nostrPubkeyHex(from: nostrPubkey) else { return nil }
         return noiseKeyByNostrHex[hex]
@@ -280,18 +287,25 @@ final class NostrPeerRouteStore {
         var index: [String: Data] = [:]
         var byFingerprint: [String: Route] = [:]
         var byShortPeerID: [PeerID: Route] = [:]
+        var keysByShortPeerID: [PeerID: Set<Data>] = [:]
         index.reserveCapacity(routes.count)
         byFingerprint.reserveCapacity(routes.count)
         byShortPeerID.reserveCapacity(routes.count)
+        keysByShortPeerID.reserveCapacity(routes.count)
         for (noiseKey, route) in routes {
             index[route.nostrPubkeyHex] = noiseKey
             let fingerprint = noiseKey.sha256Fingerprint()
             byFingerprint[fingerprint] = route
-            byShortPeerID[PeerID(str: String(fingerprint.prefix(16)))] = route
+            let shortPeerID = PeerID(str: String(fingerprint.prefix(16)))
+            byShortPeerID[shortPeerID] = route
+            if noiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+                keysByShortPeerID[shortPeerID, default: []].insert(noiseKey)
+            }
         }
         noiseKeyByNostrHex = index
         routeByFingerprint = byFingerprint
         routeByShortPeerID = byShortPeerID
+        noiseKeysByShortPeerID = keysByShortPeerID
     }
 
     private func loadOrCreateEncryptionKey() -> SymmetricKey? {

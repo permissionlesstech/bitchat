@@ -433,24 +433,17 @@ extension ChatViewModel {
     }
 
     func canonicalMuteKey(for peerID: PeerID) -> String {
-        if peerID.isGroup {
-            return peerID.id
-        }
-        return getFingerprint(for: peerID) ?? peerID.noiseKey?.sha256Fingerprint() ?? peerID.id
+        peerIdentityCoordinator.conversationPolicyKeys(for: peerID).canonicalKey
     }
 
     func isConversationMuted(for peerID: PeerID, in defaults: UserDefaults = .standard) -> Bool {
         let muted = InboxMutedChats.mutedKeys(in: defaults)
         guard !muted.isEmpty else { return false }
-        if muted.contains(peerID.id) {
+        let keys = peerIdentityCoordinator.conversationPolicyKeys(for: peerID)
+        if muted.contains(keys.canonicalKey) {
             return true
         }
-        if !peerID.isGroup,
-           let fingerprint = getFingerprint(for: peerID) ?? peerID.noiseKey?.sha256Fingerprint(),
-           muted.contains(fingerprint) {
-            return true
-        }
-        return false
+        return keys.legacyAliasKeys.contains { muted.contains($0) }
     }
 
     /// Toggles notification/audio mute using `canonicalMuteKey(for:)` while
@@ -458,29 +451,26 @@ extension ChatViewModel {
     /// always unmute offline non-favorite conversations.
     @discardableResult
     func toggleConversationMute(for peerID: PeerID, in defaults: UserDefaults = .standard) -> Bool {
-        let canonicalKey = canonicalMuteKey(for: peerID)
-        var aliasKeys: Set<String> = [peerID.id]
-        if !peerID.isGroup {
-            if let fp = getFingerprint(for: peerID) {
-                aliasKeys.insert(fp)
-            }
-            if let noiseFP = peerID.noiseKey?.sha256Fingerprint() {
-                aliasKeys.insert(noiseFP)
-            }
-        }
-        aliasKeys.remove(canonicalKey)
-
+        let keys = peerIdentityCoordinator.conversationPolicyKeys(for: peerID)
         let muted = InboxMutedChats.mutedKeys(in: defaults)
-        let wasMuted = muted.contains(canonicalKey) || !muted.isDisjoint(with: aliasKeys)
+        let wasMuted = muted.contains(keys.canonicalKey)
+            || keys.legacyAliasKeys.contains { muted.contains($0) }
         if wasMuted {
-            InboxMutedChats.unmute(canonicalKey, in: defaults)
-            for alias in aliasKeys {
-                InboxMutedChats.unmute(alias, in: defaults)
-            }
+            unmuteConversation(for: peerID, in: defaults)
             return false
         }
-        InboxMutedChats.toggle(canonicalKey, in: defaults)
+        InboxMutedChats.toggle(keys.canonicalKey, in: defaults)
         return true
+    }
+
+    /// Removes every key that `isConversationMuted(for:in:)` reads: the
+    /// canonical key and all legacy alias keys.
+    func unmuteConversation(for peerID: PeerID, in defaults: UserDefaults = .standard) {
+        let keys = peerIdentityCoordinator.conversationPolicyKeys(for: peerID)
+        InboxMutedChats.unmute(keys.canonicalKey, in: defaults)
+        for alias in keys.legacyAliasKeys {
+            InboxMutedChats.unmute(alias, in: defaults)
+        }
     }
 
     func setInboxConversationUnread(_ unread: Bool, for peerID: PeerID, pinKey: String) {
@@ -535,37 +525,61 @@ extension ChatViewModel {
         }
 
         // The sender's pubkey is shared with the account and other location threads.
-        // Delete and tombstone this thread by its own conversation key only.
+        // Delete and tombstone a location thread by its own conversation key only.
         let isLocationThread = peerID.isGeoDM && geoDMGeohashByPeerID[peerID] != nil
-        let targetFingerprint: String? = isLocationThread ? nil : (
-            getFingerprint(for: peerID)
-            ?? peerID.noiseKey?.sha256Fingerprint()
-            ?? (pinKey != peerID.id ? pinKey : nil)
-            ?? (peerID.isShort ? FavoritesPersistenceService.shared.getFavoriteStatus(forPeerID: peerID)?.peerNoisePublicKey.sha256Fingerprint() : nil)
-            ?? nostrPeerRouteStore.route(forPeerID: peerID)?.peerNoisePublicKey.sha256Fingerprint()
-        )
+        let isEligibleNoisePeer = peerIdentityCoordinator.isMeshOrNoisePeerID(peerID)
+        let isAccountDM = peerID.isGeoDM && !isLocationThread
+        let pinKeyFingerprint: String? = {
+            guard pinKey != peerID.id, isEligibleNoisePeer || isAccountDM else { return nil }
+            let candidate = PeerID(str: pinKey)
+            return (candidate.prefix == .empty && candidate.isNoiseKeyHex) ? pinKey.lowercased() : nil
+        }()
+        let policyKeys = peerIdentityCoordinator.conversationPolicyKeys(for: peerID)
+        let resolvedMeshNoiseKey: Data? = {
+            guard isEligibleNoisePeer else { return nil }
+            if peerID.isNoiseKeyHex,
+               let directKey = peerID.noiseKey,
+               directKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+                return directKey
+            }
+            if let liveKey = noisePublicKey(for: peerID),
+               liveKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+                return liveKey
+            }
+            return nil
+        }()
+
+        // An account-DM row covers only its own thread. The contact it is bound to
+        // keeps its chats, settings, favorite, and route.
+        let targetFingerprint: String? = isLocationThread
+            ? nil
+            : (isEligibleNoisePeer && policyKeys.canonicalKey != peerID.id
+                ? policyKeys.canonicalKey
+                : pinKeyFingerprint)
 
         var matchingNoiseKeys: Set<Data> = []
-        if let directNoiseKey = peerID.noiseKey,
-           directNoiseKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
-            matchingNoiseKeys.insert(directNoiseKey)
+        if let resolvedMeshNoiseKey {
+            matchingNoiseKeys.insert(resolvedMeshNoiseKey)
         }
 
         var matchingFavorites: [(noiseKey: Data, relationship: FavoritesPersistenceService.FavoriteRelationship)] = []
         var knownNostrPubkeyHexes: Set<String> = []
 
         if let targetFingerprint {
-            for (noiseKey, rel) in FavoritesPersistenceService.shared.favorites
-            where noiseKey.sha256Fingerprint() == targetFingerprint {
-                matchingNoiseKeys.insert(noiseKey)
-                matchingFavorites.append((noiseKey, rel))
-                if let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: rel.peerNostrPublicKey) {
+            for identity in identityManager.getCryptoIdentitiesByPeerIDPrefix(PeerID(str: String(targetFingerprint.prefix(16))))
+            where identity.fingerprint == targetFingerprint
+                && identity.publicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength {
+                matchingNoiseKeys.insert(identity.publicKey)
+            }
+            if let fav = FavoritesPersistenceService.shared.favorite(forFingerprint: targetFingerprint) {
+                matchingNoiseKeys.insert(fav.noiseKey)
+                matchingFavorites.append(fav)
+                if let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: fav.relationship.peerNostrPublicKey) {
                     knownNostrPubkeyHexes.insert(nostrHex)
                 }
             }
-            for (noiseKey, route) in nostrPeerRouteStore.routes
-            where noiseKey.sha256Fingerprint() == targetFingerprint {
-                matchingNoiseKeys.insert(noiseKey)
+            if let route = nostrPeerRouteStore.route(forFingerprint: targetFingerprint) {
+                matchingNoiseKeys.insert(route.peerNoisePublicKey)
                 if let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: route.nostrPubkeyHex) {
                     knownNostrPubkeyHexes.insert(nostrHex)
                 }
@@ -575,11 +589,19 @@ extension ChatViewModel {
            let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: mapped) {
             knownNostrPubkeyHexes.insert(nostrHex)
         }
+        for noiseKey in matchingNoiseKeys {
+            if let groupNostrHex = verifiedGroupMemberNostrPubkeyHex(forNoiseKey: noiseKey) {
+                knownNostrPubkeyHexes.insert(groupNostrHex)
+            }
+        }
 
         var peerIDsToRemove: Set<PeerID> = [peerID]
         for noiseKey in matchingNoiseKeys {
             peerIDsToRemove.insert(PeerID(hexData: noiseKey))
-            peerIDsToRemove.insert(PeerID(publicKey: noiseKey))
+            let shortID = PeerID(publicKey: noiseKey)
+            if !peerIdentityCoordinator.hasShortPeerIDCollision(for: shortID, excluding: noiseKey) {
+                peerIDsToRemove.insert(shortID)
+            }
         }
         for nostrHex in knownNostrPubkeyHexes {
             let accountPeerID = PeerID(nostr_: nostrHex)
@@ -594,11 +616,18 @@ extension ChatViewModel {
             if candidate == peerID {
                 peerIDsToRemove.insert(candidate)
             } else if let targetFingerprint {
-                let candidateFP = getFingerprint(for: candidate) ?? candidate.noiseKey?.sha256Fingerprint()
-                if candidateFP == targetFingerprint {
-                    peerIDsToRemove.insert(candidate)
-                } else if candidate.isShort && targetFingerprint.lowercased().hasPrefix(candidate.id.lowercased()) {
-                    peerIDsToRemove.insert(candidate)
+                if peerIdentityCoordinator.isMeshOrNoisePeerID(candidate) {
+                    let candidatePolicyKeys = peerIdentityCoordinator.conversationPolicyKeys(for: candidate)
+                    if candidatePolicyKeys.canonicalKey == targetFingerprint {
+                        peerIDsToRemove.insert(candidate)
+                    } else if candidate.prefix == .empty,
+                              candidate.isShort,
+                              targetFingerprint.lowercased().hasPrefix(candidate.id.lowercased()),
+                              (matchingNoiseKeys.isEmpty || matchingNoiseKeys.contains {
+                                  !peerIdentityCoordinator.hasShortPeerIDCollision(for: candidate, excluding: $0)
+                              }) {
+                        peerIDsToRemove.insert(candidate)
+                    }
                 } else if candidate.isGeoDM,
                           geoDMGeohashByPeerID[candidate] == nil,
                           let mapped = nostrKeyMapping[candidate],
@@ -609,9 +638,16 @@ extension ChatViewModel {
             }
         }
 
-        var keysToClearPrefs: Set<String> = [pinKey, peerID.id, canonicalMuteKey(for: peerID)]
+        var keysToClearPrefs: Set<String> = [pinKey, peerID.id, policyKeys.canonicalKey]
+        keysToClearPrefs.formUnion(policyKeys.legacyAliasKeys)
         if let targetFingerprint {
             keysToClearPrefs.insert(targetFingerprint)
+        }
+        for noiseKey in matchingNoiseKeys {
+            let stablePeer = PeerID(hexData: noiseKey)
+            let noisePolicyKeys = peerIdentityCoordinator.conversationPolicyKeys(for: stablePeer)
+            keysToClearPrefs.insert(noisePolicyKeys.canonicalKey)
+            keysToClearPrefs.formUnion(noisePolicyKeys.legacyAliasKeys)
         }
         for id in peerIDsToRemove {
             keysToClearPrefs.insert(id.id)

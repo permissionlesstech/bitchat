@@ -193,6 +193,9 @@ protocol Transport: AnyObject {
     // orchestration) is never exposed outside the transport.
     /// The remote static public key of the Noise session with `peerID`, if established.
     func noiseSessionPublicKeyData(for peerID: PeerID) -> Data?
+    /// Known 32-byte Noise static public key for `peerID` from an active Noise session
+    /// or verified transport peer registry, if available.
+    func noisePublicKeyData(for peerID: PeerID) -> Data?
     /// Fingerprint of our own Noise static identity key.
     func noiseIdentityFingerprint() -> String
     /// Our Noise static public key (Curve25519 key agreement).
@@ -282,6 +285,9 @@ extension Transport {
     // Noise identity hooks default to inert for transports that do not carry
     // Noise sessions (e.g. NostrTransport).
     func noiseSessionPublicKeyData(for peerID: PeerID) -> Data? { nil }
+    func noisePublicKeyData(for peerID: PeerID) -> Data? {
+        noiseSessionPublicKeyData(for: peerID)
+    }
     func noiseIdentityFingerprint() -> String { "" }
     func noiseStaticPublicKeyData() -> Data { Data() }
     func noiseSigningPublicKeyData() -> Data { Data() }
