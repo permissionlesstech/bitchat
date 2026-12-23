@@ -84,6 +84,7 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
     // MARK: - Observable State (Channel)
 
     private(set) var permissionState: PermissionState = .notDetermined
+    private(set) var locationLookupFailed: Bool = false
     /// Opt-in coordinate, accuracy, and fix timestamp published ONLY while Offline Crew
     /// Mode location sharing is active. Always nil by default and cleared on
     /// stop, revocation, Stealth Mode, or panic wipe.
@@ -463,6 +464,7 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
     // MARK: - CLLocationManagerDelegate
 
     private func requestOneShotLocation() {
+        locationLookupFailed = false
         cl.requestLocation()
     }
 
@@ -506,7 +508,23 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        SecureLogger.error("LocationStateManager: location error: \(error.localizedDescription)", category: .session)
+        let description = error.localizedDescription
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                self.handleLocationError(description)
+            }
+        } else {
+            Task { @MainActor in
+                self.handleLocationError(description)
+            }
+        }
+    }
+
+    private func handleLocationError(_ description: String) {
+        SecureLogger.error("LocationStateManager: location error: \(description)", category: .session)
+        if permissionState == .authorized && availableChannels.isEmpty {
+            locationLookupFailed = true
+        }
     }
 
     private func handleAuthorizationChange(_ status: CLAuthorizationStatus) {
@@ -528,6 +546,7 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
             return
         }
         guard isAuthorizedNow, permissionState == .authorized, let loc = locations.last else { return }
+        locationLookupFailed = false
         let crewFenceMatches = expectedFence.map {
             $0.crewCaptureGeneration == currentFence.crewCaptureGeneration
         } ?? true
@@ -576,6 +595,7 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
             // explicit choices and stay.
             if !availableChannels.isEmpty { availableChannels = [] }
             if !locationNames.isEmpty { locationNames = [:] }
+            locationLookupFailed = false
             latestCrewCoordinate = nil
             latestCrewAccuracyMeters = nil
             latestCrewFixTimestamp = nil
@@ -938,6 +958,7 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
         pendingSelectedChannel = nil
         availableChannels = []
         locationNames = [:]
+        locationLookupFailed = false
         latestCrewCoordinate = nil
         latestCrewAccuracyMeters = nil
         latestCrewFixTimestamp = nil

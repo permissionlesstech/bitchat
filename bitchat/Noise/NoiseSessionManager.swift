@@ -365,8 +365,8 @@ final class NoiseSessionManager: @unchecked Sendable {
             // Start before retiring a working transport. If preparation fails,
             // the established session and its generation are untouched.
             mutateSlot(for: peerID) { slot in
-                slot.session?.reset()
-                slot.quarantinedTransport?.session.reset()
+                slot.session?.reset(reason: .replaced)
+                slot.quarantinedTransport?.session.reset(reason: .replaced)
                 slot.quarantinedTransport = nil
                 slot.cancelOrdinaryInitiatorTimeout()
                 slot.cancelOrdinaryResponderTimeout()
@@ -530,6 +530,7 @@ final class NoiseSessionManager: @unchecked Sendable {
     func initiateReconnectHandshake(
         with peerID: PeerID,
         notifyOnTimeout: Bool,
+        resetReason: NoiseSession.ResetReason = .replaced,
         authorize: () throws -> Void
     ) throws -> NoiseHandshakeInitiation {
         let peerID = slotKey(for: peerID)
@@ -572,7 +573,7 @@ final class NoiseSessionManager: @unchecked Sendable {
                 slot.generation = UUID()
                 slot.ordinaryInitiationID = attemptID
             }
-            established.reset()
+            established.reset(reason: resetReason)
             scheduleOrdinaryInitiatorTimeoutLocked(
                 next,
                 for: peerID,
@@ -768,7 +769,7 @@ final class NoiseSessionManager: @unchecked Sendable {
                             slot.generation = UUID()
                             return prior
                         }
-                        priorQuarantined?.session.reset()
+                        priorQuarantined?.session.reset(reason: .replaced)
                     } else {
                         inheritedResponderShouldRetry =
                             slots[peerID]?.ordinaryResponderRetryNotification ?? false
@@ -783,7 +784,7 @@ final class NoiseSessionManager: @unchecked Sendable {
                             slot.session = replacement
                             slot.generation = UUID()
                         }
-                        existing.reset()
+                        existing.reset(reason: .replaced)
                     }
                     session = replacement
                 } else {
@@ -843,7 +844,7 @@ final class NoiseSessionManager: @unchecked Sendable {
                         slot.cancelDelayedHandshakeRecovery()
                         return (quarantined, slot.generation)
                     }
-                    quarantined?.session.reset()
+                    quarantined?.session.reset(reason: .replaced)
                     guard let generation else {
                         throw NoiseEncryptionError.sessionNotEstablished
                     }
@@ -1538,6 +1539,7 @@ final class NoiseSessionManager: @unchecked Sendable {
         try initiateReconnectHandshake(
             with: peerID,
             notifyOnTimeout: true,
+            resetReason: .expired,
             authorize: {}
         )
     }
