@@ -94,7 +94,7 @@ struct GlobeActivityBeacon: Equatable, Sendable, Identifiable {
 /// focus, double tap to zoom in. The selected geohash is always the cell under the
 /// crosshair at the screen center.
 struct GlobeView: View {
-    @ObservedObject var state: GlobeState
+    var state: GlobeState
     let colors: GlobeColors
     let world: GlobeWorldData
     let activityBeacons: [GlobeActivityBeacon]
@@ -171,7 +171,7 @@ struct GlobeView: View {
 }
 
 private struct GlobeCanvasView: View {
-    @ObservedObject var camera: GlobeCameraState
+    var camera: GlobeCameraState
     let baseRadius: Double
     let selectedGeohash: String
     let colors: GlobeColors
@@ -201,7 +201,7 @@ private struct GlobeCanvasView: View {
 }
 
 private struct GlobeCrosshairOverlay: View {
-    @ObservedObject var camera: GlobeCameraState
+    var camera: GlobeCameraState
     let color: Color
 
     var body: some View {

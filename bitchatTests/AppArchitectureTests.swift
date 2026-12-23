@@ -1019,14 +1019,14 @@ struct AppArchitectureTests {
             )
         ]
         viewModel.peerIdentityStore.setEncryptionStatus(.noiseSecured, for: peerID)
-        NotificationCenter.default.post(name: Notification.Name("peerStatusUpdated"), object: nil)
+        NotificationCenter.default.post(name: .peerStatusUpdated, object: nil)
         try? await Task.sleep(nanoseconds: 50_000_000)
 
         // No DM is open, so unrelated peer/status refreshes must not invalidate.
         #expect(publishCount.value == 0)
     }
 
-    @Test("PeerIdentityStore skips redundant publishes for unchanged encryption and verification state")
+    @Test("PeerIdentityStore skips redundant observation notifications for unchanged encryption and verification state")
     @MainActor
     func peerIdentityStoreSkipsNoOpPublishes() {
         let store = PeerIdentityStore()
@@ -1035,18 +1035,23 @@ struct AppArchitectureTests {
         store.setEncryptionStatus(.noiseSecured, for: peerID)
         store.setVerified("fp-1", verified: true)
 
-        var publishCount = 0
-        let cancellable = store.objectWillChange.sink { publishCount += 1 }
-        defer { cancellable.cancel() }
+        let invalidations = ObservationCounter()
+        withObservationTracking {
+            _ = store.encryptionStatuses
+            _ = store.verifiedFingerprints
+            _ = store.verifiedFingerprintsRevision
+        } onChange: {
+            invalidations.increment()
+        }
 
         store.setEncryptionStatus(.noiseSecured, for: peerID)
         store.setVerified("fp-1", verified: true)
         store.setVerifiedFingerprints(["fp-1"])
 
-        #expect(publishCount == 0)
+        #expect(invalidations.value == 0)
 
         store.setEncryptionStatus(.noiseVerified, for: peerID)
-        #expect(publishCount == 1)
+        #expect(invalidations.value == 1)
     }
 
     @Test("ComposerDraftModel manages mentions, sends, and panic reset")
@@ -1211,10 +1216,8 @@ struct AppArchitectureTests {
         let completedInA = autocompleteModel.completeSelectedSuggestion(in: draftA)
         #expect(completedInA)
         #expect(draftA.messageText == "👋 hi @alice and bob")
-        if #available(iOS 18.0, macOS 15.0, *) {
-            let insertionPoint = draftA.messageText.index(draftA.messageText.startIndex, offsetBy: "👋 hi @alice".count)
-            #expect(draftA.textSelection == .init(insertionPoint: insertionPoint))
-        }
+        let insertionPoint = draftA.messageText.index(draftA.messageText.startIndex, offsetBy: "👋 hi @alice".count)
+        #expect(draftA.textSelection == .init(insertionPoint: insertionPoint))
         #expect(autocompleteModel.activeOwnerID == nil)
     }
 
@@ -1451,7 +1454,7 @@ struct AppArchitectureTests {
             refreshes.increment()
         }
 
-        NotificationCenter.default.post(name: Notification.Name("peerStatusUpdated"), object: nil)
+        NotificationCenter.default.post(name: .peerStatusUpdated, object: nil)
         await waitUntil { refreshes.value > 0 }
         #expect(refreshes.value == 1)
     }
@@ -1582,6 +1585,7 @@ struct AppArchitectureTests {
     }
 
     @Test("Message contentScan and hasNonWhitespaceContent fast paths match full parsing")
+    @MainActor
     func contentScanAndWhitespaceFastPathsPreserveSemantics() {
         #expect(!"".hasNonWhitespaceContent)
         #expect(!"   \t\n  ".hasNonWhitespaceContent)
@@ -1720,7 +1724,7 @@ struct AppArchitectureTests {
             invalidations.increment()
         }
 
-        NotificationCenter.default.post(name: Notification.Name("peerStatusUpdated"), object: nil)
+        NotificationCenter.default.post(name: .peerStatusUpdated, object: nil)
         await waitUntil { invalidations.value > 0 }
 
         #expect(invalidations.value == 1)

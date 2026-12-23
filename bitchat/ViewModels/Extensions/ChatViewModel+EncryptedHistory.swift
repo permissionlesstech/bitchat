@@ -379,9 +379,9 @@ extension ChatViewModel {
             nostrKeyMapping: nostrKeyMapping,
             geoDMGeohashByPeerID: geoDMGeohashByPeerID,
             nostrWireModesByPubkey: NostrPeerInteropStore.shared.allModes().mapValues(\.rawValue),
-            sentReadReceipts: sentReadReceipts,
+            sentReadReceipts: persistedSentReadReceipts,
             withheldReadReceipts: withheldReadReceipts,
-            scopedReadReceipts: scopedReadReceipts,
+            scopedReadReceipts: persistedScopedReadReceipts,
             scopedWithheldReadReceipts: scopedWithheldReadReceipts,
             pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
             synchronous: true
@@ -878,11 +878,13 @@ extension ChatViewModel {
         isInitialPrivateHistoryRestorePending = true
         encryptedHistoryStore.loadAsyncWithOutcome { [weak self] snapshot, shouldPruneOrphans in
             guard let self, self.isInitialPrivateHistoryRestorePending else { return }
-            defer { self.isInitialPrivateHistoryRestorePending = false }
+            self.isInitialPrivateHistoryRestorePending = false
             guard !self.isPanicResetting else { return }
             let hadDeferredSave = self.encryptedHistoryStore.consumeDeferredSaveDuringLoad()
             if let snapshot {
                 self.applyRestoredPrivateHistory(snapshot)
+            } else if !self.encryptedHistoryStore.isLoadUnavailable {
+                self.clearPendingDeliveryReceipts()
             }
             if shouldPruneOrphans {
                 self.pruneOrphanEncryptedRemoteMedia()
@@ -904,11 +906,12 @@ extension ChatViewModel {
         }
     }
 
+    /// The stores that a tapped notification needs. The processed-event list is
+    /// not one of them, so a tap opens its chat without waiting for that list.
     var backgroundWakeStoresAreReady: Bool {
         !isInitialPrivateHistoryRestorePending
             && groupStore.isInitialLoadSettled
             && nostrPeerRouteStore.isInitialLoadSettled
-            && deduplicationService.isNostrEventPreloadSettled
     }
 
     /// Bound all four initial loads together. Timing out must not cancel the
@@ -916,7 +919,7 @@ extension ChatViewModel {
     @discardableResult
     func waitForBackgroundWakeStoresReady(timeoutSeconds: TimeInterval = 1.5) async -> Bool {
         let deadline = ContinuousClock.now + .seconds(max(0, timeoutSeconds))
-        while !backgroundWakeStoresAreReady {
+        while !(backgroundWakeStoresAreReady && deduplicationService.isNostrEventPreloadSettled) {
             guard !Task.isCancelled, ContinuousClock.now < deadline else { return false }
             deduplicationService.retryNostrEventPreloadIfNeeded()
             try? await Task.sleep(for: .milliseconds(10))
@@ -936,6 +939,7 @@ extension ChatViewModel {
             return false
         }
         var didConsolidateSelectedPeer = false
+        var didApplyDeferredReceipts = false
         let now = Date()
         isRestoringPersistedHistory = true
         defer {
@@ -943,7 +947,7 @@ extension ChatViewModel {
             scheduleNextExpirationSweep(now: now)
             if persistImmediately {
                 persistPrivateHistoryImmediately()
-            } else if scheduleFollowUpSave && (hadPreexistingDirectMessages || didConsolidateSelectedPeer) {
+            } else if scheduleFollowUpSave && (hadPreexistingDirectMessages || didConsolidateSelectedPeer || didApplyDeferredReceipts) {
                 schedulePersistPrivateHistory()
             }
         }
@@ -1037,6 +1041,10 @@ extension ChatViewModel {
             // restored unread boundary) has merged behind it.
             conversations.requestPrivateLanding()
         }
+
+        // Replay any authenticated DELIVERED/READ receipts that arrived before
+        // encrypted history finished loading (cold launch or locked-screen wake).
+        didApplyDeferredReceipts = replayPendingDeliveryReceiptsAfterHistoryRestore()
     }
 
     func persistPrivateHistoryImmediately() {
@@ -1049,9 +1057,9 @@ extension ChatViewModel {
             nostrKeyMapping: nostrKeyMapping,
             geoDMGeohashByPeerID: geoDMGeohashByPeerID,
             nostrWireModesByPubkey: NostrPeerInteropStore.shared.allModes().mapValues(\.rawValue),
-            sentReadReceipts: sentReadReceipts,
+            sentReadReceipts: persistedSentReadReceipts,
             withheldReadReceipts: withheldReadReceipts,
-            scopedReadReceipts: scopedReadReceipts,
+            scopedReadReceipts: persistedScopedReadReceipts,
             scopedWithheldReadReceipts: scopedWithheldReadReceipts,
             pendingPushHandoffAckIDs: pendingPushHandoffAckIDs
         )
@@ -1072,9 +1080,9 @@ extension ChatViewModel {
                 nostrKeyMapping: self.nostrKeyMapping,
                 geoDMGeohashByPeerID: self.geoDMGeohashByPeerID,
                 nostrWireModesByPubkey: NostrPeerInteropStore.shared.allModes().mapValues(\.rawValue),
-                sentReadReceipts: self.sentReadReceipts,
+                sentReadReceipts: self.persistedSentReadReceipts,
                 withheldReadReceipts: self.withheldReadReceipts,
-                scopedReadReceipts: self.scopedReadReceipts,
+                scopedReadReceipts: self.persistedScopedReadReceipts,
                 scopedWithheldReadReceipts: self.scopedWithheldReadReceipts,
                 pendingPushHandoffAckIDs: self.pendingPushHandoffAckIDs
             )
