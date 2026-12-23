@@ -14,10 +14,14 @@ import Foundation
 extension NostrRelayManager {
     // MARK: - Inbound Pipeline
 
-    func ensureRelayInboundPipeline(for poolKey: RelayPoolKey, connectionID: ObjectIdentifier) {
+    nonisolated func ensureRelayInboundPipeline(for poolKey: RelayPoolKey, connectionID: ObjectIdentifier) {
         let pipelineKey = poolKey.pipelineKey
         let pipelineEpoch = inboundRouter.currentResetEpoch()
-        let started = inboundRouter.startBatchedPipeline(for: pipelineKey, connectionID: connectionID) { [weak self] stream in
+        let started = inboundRouter.startBatchedPipeline(
+            for: pipelineKey,
+            connectionID: connectionID,
+            requireRegisteredConnection: true
+        ) { [weak self] stream in
             Task.detached(priority: .userInitiated) {
                 for await frameBatch in stream {
                     guard !Task.isCancelled else { break }
@@ -163,6 +167,7 @@ extension NostrRelayManager {
 
             switch result {
             case .success(let message):
+                self.ensureRelayInboundPipeline(for: poolKey, connectionID: connectionID)
                 if self.inboundRouter.yield(InboundFrame(message: message), to: pipelineKey, from: connectionID) {
                     self.receiveMessage(from: task, poolKey: poolKey, connectionID: connectionID)
                 }
