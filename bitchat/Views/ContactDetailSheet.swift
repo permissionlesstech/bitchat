@@ -14,11 +14,6 @@
 
 import BitFoundation
 import SwiftUI
-#if os(iOS)
-import UIKit
-#elseif os(macOS)
-import AppKit
-#endif
 
 struct ContactDetailActions {
     var onDirectMessage: (() -> Void)? = nil
@@ -32,11 +27,11 @@ struct ContactDetailActions {
 struct ContactDetailSheet: View {
     @Environment(VerificationModel.self) var verificationModel
     @Environment(PrivateConversationModel.self) var privateConversationModel
-    @Environment(PrivateInboxModel.self) var privateInboxModel
-    @Environment(ConversationUIModel.self) var conversationUIModel
-    @Environment(PeerListModel.self) var peerListModel
+    @Environment(PrivateInboxModel.self) private var privateInboxModel
+    @Environment(ConversationUIModel.self) private var conversationUIModel
+    @Environment(PeerListModel.self) private var peerListModel
     @Environment(\.appViewServices) var viewServices
-    @Environment(\.colorScheme) var colorScheme
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) var dismiss
     @ThemedPalette var palette
 

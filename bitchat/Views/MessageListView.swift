@@ -11,7 +11,7 @@ import SwiftUI
 import UIKit
 #endif
 
-struct MessageDisplayItem: Identifiable {
+private struct MessageDisplayItem: Identifiable {
     let id: String
     let message: BitchatMessage
     let groupPosition: MessageGroupPosition
@@ -145,8 +145,8 @@ struct PrivateMessageListView: View {
 struct MessageListContentView: View {
     @Environment(ConversationUIModel.self) var conversationUIModel
     @Environment(\.appEnvironmentModels) var appEnvironmentModels
-    @Environment(\.composerDraftModel) var composerDraftModel
-    @Environment(\.isSplitLayout) var isSplitLayout
+    @Environment(\.composerDraftModel) private var composerDraftModel
+    @Environment(\.isSplitLayout) private var isSplitLayout
     @Environment(\.reportChildModalPresentation) private var reportChildModalPresentation
     @Environment(\.scenePhase) var scenePhase
 
@@ -222,7 +222,7 @@ struct MessageListContentView: View {
     /// Set when messages arrive while `scenePhase != .active` so returning to
     /// the foreground reconciles any `scrollTo` UIKit skipped while backgrounded.
     @State var didReceiveTimelineChangeWhileInactive = false
-    @State var lastViewportSize: CGSize = .zero
+    @State private var lastViewportSize: CGSize = .zero
     @State var viewportMonitor = ScrollViewportMonitor()
     /// Visible height of the scroll viewport, read non-structurally only while
     /// the empty mesh state needs it to center its radar. No GeometryReader
@@ -418,7 +418,7 @@ struct MessageListContentView: View {
         return appEnvironmentModels?.privateConversationModel.selectedPeerID == nil
     }
 
-    var listConversationTarget: ConversationTarget {
+    private var listConversationTarget: ConversationTarget {
         let channel = selectedPublicChannel ?? .mesh
         if let peer = privatePeer {
             return .privateChat(peerID: peer, channel: channel)
@@ -747,7 +747,7 @@ extension MessageListContentView {
     /// and dropping rows above the bottom moves nothing on screen. Never in
     /// the same update as a scroll: rows changing above the viewport make
     /// SwiftUI hold its position, and a pending scrollTo never lands.
-    func returnWindowToInitialSize(for privatePeer: PeerID?, contextKey: String, messages: [BitchatMessage]) {
+    private func returnWindowToInitialSize(for privatePeer: PeerID?, contextKey: String, messages: [BitchatMessage]) {
         let initialCount = privatePeer == nil
             ? TransportConfig.uiWindowInitialCountPublic
             : TransportConfig.uiWindowInitialCountPrivate
@@ -765,7 +765,7 @@ extension MessageListContentView {
     /// Whether a row belongs to the timeline the list has landed in (the
     /// mark's context: on a switch, the rebuilt subtree's onAppear lands the
     /// list before its rows report in).
-    func isLandedRow(_ rowID: String) -> Bool {
+    private func isLandedRow(_ rowID: String) -> Bool {
         guard let landedContextKey = timelineMark?.contextKey else { return false }
         return MessageListScrollPolicy.isRow(rowID, inContext: landedContextKey)
     }
@@ -773,7 +773,7 @@ extension MessageListContentView {
     /// True when the mesh timeline holds nothing but archived echoes and
     /// system lines — no live conversation yet, so the ambient layer still
     /// applies.
-    func showsAmbientFooter(messageItems: [MessageDisplayItem]) -> Bool {
+    private func showsAmbientFooter(messageItems: [MessageDisplayItem]) -> Bool {
         guard case .mesh = selectedPublicChannel,
               !messageItems.isEmpty else { return false }
         return messageItems.allSatisfy { $0.message.isArchivedEcho || $0.message.sender == "system" }
@@ -784,7 +784,7 @@ extension MessageListContentView {
     /// next. Rendered inside the ScrollView; disappears with the first row.
     /// The mesh case fills the visible chat height so its radar can center
     /// in the space below the text.
-    func publicEmptyState(fillHeight: CGFloat) -> some View {
+    private func publicEmptyState(fillHeight: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             switch selectedPublicChannel {
             case .mesh, .none:
@@ -806,7 +806,7 @@ extension MessageListContentView {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    func emptyStateLine(_ text: String) -> some View {
+    private func emptyStateLine(_ text: String) -> some View {
         let formatted = theme.usesGlassChrome ? text : "* \(text)\u{00A0}*"
         return Text(verbatim: formatted)
             .bitchatFont(size: 13)
@@ -817,7 +817,7 @@ extension MessageListContentView {
     /// Floating pill shown while scrolled up: re-presents the isAtBottom /
     /// unseenCount state the view already tracks, and jumps to the newest
     /// message via the existing scrollToBottom helper.
-    func jumpToLatestPill(proxy: ScrollViewProxy) -> some View {
+    private func jumpToLatestPill(proxy: ScrollViewProxy) -> some View {
         Button {
             scrollToBottom(on: proxy, privatePeer: privatePeer)
         } label: {
@@ -848,7 +848,7 @@ extension MessageListContentView {
         .accessibilityIdentifier("bitchat.messages.scroll_to_bottom")
     }
 
-    var jumpToLatestAccessibilityLabel: String {
+    private var jumpToLatestAccessibilityLabel: String {
         let base = String(localized: "content.accessibility.jump_to_latest", comment: "Accessibility label for the jump to latest messages button")
         guard unseenCount > 0 else { return base }
         let count = String(
@@ -861,7 +861,7 @@ extension MessageListContentView {
 
     /// Appends an @mention to the composer draft (never overwrites what the
     /// user has already typed) and focuses the input field.
-    func insertMention(_ sender: String) {
+    private func insertMention(_ sender: String) {
         composerDraftModel?.insertMention(sender)
         isTextFieldFocused.wrappedValue = true
     }

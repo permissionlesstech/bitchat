@@ -4,9 +4,6 @@
 //
 
 import SwiftUI
-#if os(iOS)
-import UIKit
-#endif
 
 extension WalkieTalkieSheetView {
     // MARK: - Live Mode Card
@@ -569,7 +566,7 @@ extension WalkieTalkieSheetView {
     }
 
     #if os(iOS)
-    var systemPTTControlRow: some View {
+    private var systemPTTControlRow: some View {
         let isConnecting = (systemPTT.status == .connecting)
         return VStack(spacing: 4) {
             Button {

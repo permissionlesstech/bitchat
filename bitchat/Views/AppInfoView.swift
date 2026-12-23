@@ -9,7 +9,7 @@ import BitLogger
 /// privacy, symbols legend).
 struct AppInfoView: View {
     @Environment(\.dismiss) var dismiss
-    @Environment(\.appTheme) var theme
+    @Environment(\.appTheme) private var theme
     @Environment(\.usesVerticalChromeRail) private var usesVerticalChromeRail
     @Environment(\.topCornerClearance) private var cornerClearance
     @ScaledMetric(relativeTo: .body) private var topBarHeight: CGFloat = ChromeMetrics.barHeight
@@ -22,15 +22,15 @@ struct AppInfoView: View {
     let bridgeService: BridgeService
     #if os(iOS)
     let pushWakeupService: PushWakeupService
-    let systemPTTChannelManager: SystemPTTChannelManager
+    private let systemPTTChannelManager: SystemPTTChannelManager
     #else
     let pushWakeupService: PushWakeupService
     #endif
     let cashuWallet: CashuWalletStore
     let triBandRadio: TriBandRadioCoordinator
-    let crewRadarStore: CrewRadarStore
-    let locationStateManager: LocationStateManager
-    let networkActivationService: NetworkActivationService
+    private let crewRadarStore: CrewRadarStore
+    private let locationStateManager: LocationStateManager
+    private let networkActivationService: NetworkActivationService
 
     /// Supplies the mesh topology map data. Nil (previews, missing wiring)
     /// hides the topology row entirely.

@@ -139,7 +139,7 @@ extension MessageListContentView {
         )
     }
 
-    func performLandingScroll(
+    private func performLandingScroll(
         target: MessageListScrollPolicy.LandingTarget,
         contextKey: String,
         privatePeer: PeerID?,
@@ -541,7 +541,7 @@ extension MessageListContentView {
     /// throttled scroll decides when its timer fires: the timer is held back
     /// while a drag is tracking, so by then the reader may have scrolled
     /// away or switched timelines, and newer rows may have landed.
-    func followToBottom(privatePeer: PeerID?, proxy: ScrollViewProxy) {
+    private func followToBottom(privatePeer: PeerID?, proxy: ScrollViewProxy) {
         let now = Date()
         if now.timeIntervalSince(lastScrollTime) > TransportConfig.uiScrollThrottleSeconds {
             // Immediate scroll if enough time has passed
@@ -564,7 +564,7 @@ extension MessageListContentView {
         }
     }
 
-    func scrollToNewestRow(privatePeer: PeerID?, proxy: ScrollViewProxy, at date: Date) {
+    private func scrollToNewestRow(privatePeer: PeerID?, proxy: ScrollViewProxy, at date: Date) {
         lastScrollTime = date
         let currentContextKey = liveContextKey(privatePeer)
         guard newestRowID(for: privatePeer) != nil else { return }

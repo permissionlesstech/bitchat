@@ -459,6 +459,7 @@ final class AccessibilityAndRTLFixTests: XCTestCase {
             "bitchat/Views/ContentHeaderView.swift",
             "bitchat/Views/PrivateChatSheetView.swift",
             "bitchat/Views/AppInfoView.swift",
+            "bitchat/Views/AppInfo/AppInfoNetworkControls.swift",
             "bitchat/Views/AppInfo/AppInfoSettingsPane.swift",
             "bitchat/Views/ChatsInboxView.swift",
             "bitchat/Views/ContactDetailSheet.swift",
@@ -625,7 +626,11 @@ final class AccessibilityAndRTLFixTests: XCTestCase {
             "VoiceNoteView must guard async WaveformCache callbacks with a monotonic loadGeneration"
         )
 
-        for relativePath in ["bitchat/Views/AppInfoView.swift", "bitchat/Views/AppInfo/AppInfoSettingsPane.swift"] {
+        for relativePath in [
+            "bitchat/Views/AppInfoView.swift",
+            "bitchat/Views/AppInfo/AppInfoNetworkControls.swift",
+            "bitchat/Views/AppInfo/AppInfoSettingsPane.swift"
+        ] {
             let appInfoSource = try String(
                 contentsOf: Self.repoRoot.appendingPathComponent(relativePath),
                 encoding: .utf8

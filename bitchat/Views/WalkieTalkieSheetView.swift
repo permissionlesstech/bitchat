@@ -89,7 +89,7 @@ enum WalkiePadSecondaryControl: Equatable, Sendable {
 struct WalkieTalkieSheetView: View {
     @Environment(ConversationUIModel.self) var conversationUIModel
     @Environment(PrivateConversationModel.self) var privateConversationModel
-    @Environment(PeerListModel.self) var peerListModel
+    @Environment(PeerListModel.self) private var peerListModel
     var voiceRecordingVM: VoiceRecordingViewModel
     let pttPreferences: PTTPreferences
     #if os(iOS)

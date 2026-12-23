@@ -7,11 +7,6 @@ import SwiftUI
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import Synchronization
-#if os(iOS)
-import UIKit
-#else
-import AppKit
-#endif
 
 /// Placeholder view to display the user's verification QR payload as text.
 struct MyQRView: View {
