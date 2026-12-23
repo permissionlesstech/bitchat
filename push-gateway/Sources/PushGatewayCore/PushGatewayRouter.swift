@@ -570,7 +570,7 @@ public final class PushGatewayRouter: @unchecked Sendable {
         if isNew {
             onSubscriptionsChanged()
         }
-        print("POST /v1/register -> 200 (sandbox=\(device.sandbox), registered=\(store.pubkeyCount))")
+        PushGatewayIO.writeStdout("POST /v1/register -> 200 (sandbox=\(device.sandbox), registered=\(store.pubkeyCount))")
         return HTTPResponse(statusCode: 200, json: ["ok": true, "sandbox": device.sandbox])
     }
 

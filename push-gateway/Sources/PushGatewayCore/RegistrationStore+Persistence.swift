@@ -23,7 +23,7 @@ import Foundation
 
 extension RegistrationStore {
     internal static func logError(_ message: String) {
-        fputs("RegistrationStore error: \(message)\n", stderr)
+        PushGatewayIO.writeStderr("RegistrationStore error: \(message)")
     }
 
     internal static func sweepStaleTempFiles(near url: URL) {
@@ -40,7 +40,7 @@ extension RegistrationStore {
             }
         }
         if swept > 0 {
-            fputs("RegistrationStore: removed \(swept) stale temp snapshot file(s) on startup\n", stderr)
+            PushGatewayIO.writeStderr("RegistrationStore: removed \(swept) stale temp snapshot file(s) on startup")
         }
     }
 
@@ -346,7 +346,7 @@ extension RegistrationStore {
                 hasUncheckpointedWrites = false
                 pendingLegacyCleanup = false
             }
-            fputs("RegistrationStore: migrated legacy JSON/WAL state into SQLite\n", stderr)
+            PushGatewayIO.writeStderr("RegistrationStore: migrated legacy JSON/WAL state into SQLite")
         } catch {
             Self.logError("failed migrating legacy JSON/WAL into SQLite: \(error)")
             lock.withLock {

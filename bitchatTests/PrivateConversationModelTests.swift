@@ -2578,7 +2578,7 @@ struct PrivateConversationModelTests {
             nostrKeyMapping: { [remoteDMNoisePeer: remotePeerNostr.publicKeyHex] }
         )
 
-        let identityManager = (resolvedTransport as? BLEService)?.identityManager ?? MockIdentityManager(keychain)
+        let identityManager = (resolvedTransport as? BLEService)?.engine.identityManager ?? MockIdentityManager(keychain)
         let vm = ChatViewModel(
             keychain: keychain,
             idBridge: idBridge,

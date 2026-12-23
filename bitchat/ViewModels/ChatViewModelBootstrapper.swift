@@ -302,6 +302,13 @@ extension ChatViewModelBootstrapper {
         }
         .store(in: &viewModel.observations)
 
+        Self.subscribeIdentityStateRecovery(for: viewModel)
+            .store(in: &viewModel.cancellables)
+    }
+
+    private nonisolated static func subscribeIdentityStateRecovery(
+        for viewModel: ChatViewModel
+    ) -> AnyCancellable {
         NotificationCenter.default.publisher(for: SecureIdentityStateManager.identityStateDidRecoverNotification)
             .sink { [weak viewModel] notification in
                 let senderID = notification.userInfo?[SecureIdentityStateManager.managerIDUserInfoKey] as? ObjectIdentifier
@@ -318,7 +325,6 @@ extension ChatViewModelBootstrapper {
                     DispatchQueue.main.async(execute: deliver)
                 }
             }
-            .store(in: &viewModel.cancellables)
     }
 
     func loadPersistedViewState() {
