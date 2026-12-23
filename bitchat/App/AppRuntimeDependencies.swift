@@ -141,10 +141,10 @@ struct AppRuntimeDependencies {
             startNetworkActivation: { NetworkActivationService.shared.start() },
             startGeohashPresence: { GeohashPresenceService.shared.start() },
             activationAllowedPublisher: {
-                NetworkActivationService.shared.$activationAllowed.eraseToAnyPublisher()
+                ObservationToken.publisher { NetworkActivationService.shared.activationAllowed }
             },
             nostrIsConnectedPublisher: {
-                NostrRelayManager.shared.$isConnected.eraseToAnyPublisher()
+                ObservationToken.publisher { NostrRelayManager.shared.isConnected }
             },
             torEnforced: { TorManager.shared.torEnforced },
             torIsAutoStartAllowed: { TorManager.shared.isAutoStartAllowed() },
