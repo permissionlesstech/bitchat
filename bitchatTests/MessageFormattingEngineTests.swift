@@ -163,6 +163,9 @@ struct MessageFormattingEngineTests {
 
     @Test func bareDomainOpensOverHTTPS() {
         #expect(MessageFormattingEngine.linkURL(for: "example.com")?.absoluteString == "https://example.com")
+        let withPort = MessageFormattingEngine.linkURL(for: "example.com:8443/path")
+        #expect(withPort?.absoluteString == "https://example.com:8443/path")
+        #expect(withPort.map(MessageListExternalURLPolicy.isAllowed) == true)
     }
 
     // MARK: - String Extension Tests

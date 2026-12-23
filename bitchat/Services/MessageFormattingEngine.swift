@@ -47,7 +47,8 @@ enum MessageFormattingEngine {
     /// The URL that a tap on a detected link opens. A web link typed without a
     /// scheme (`www.example.com`) gets `https://`; a URL with no scheme cannot open.
     static func linkURL(for matchText: String) -> URL? {
-        if let url = URL(string: matchText), url.scheme != nil {
+        // `example.com:8443` parses with `example.com` as its scheme.
+        if let url = URL(string: matchText), let scheme = url.scheme, !scheme.contains(".") {
             return url
         }
         let range = NSRange(location: 0, length: (matchText as NSString).length)
