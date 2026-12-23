@@ -6,6 +6,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import BitNostrCore
 import Testing
 import Foundation
 @testable import bitchat
