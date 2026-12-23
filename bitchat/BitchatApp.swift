@@ -209,9 +209,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             Self.hasActiveRAMOnlySurface(in: self?.resolvedRuntime)
         }
         PrivacyScreen.shared.install()
+        // The handler inherits the main actor, so it must run on the main queue.
+        // `using: nil` means a background queue, where Swift 6 mode traps.
         BGTaskScheduler.shared.register(
             forTaskWithIdentifier: PushWakeupSettings.bgRefreshTaskIdentifier,
-            using: nil
+            using: .main
         ) { [weak self] task in
             guard let refreshTask = task as? BGAppRefreshTask else {
                 task.setTaskCompleted(success: false)

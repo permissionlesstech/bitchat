@@ -162,7 +162,9 @@ final class PTTCaptureEngine: @unchecked Sendable {
             self.running = true
         }
 
-        engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
+        // `@Sendable`: AVFAudio calls the tap on its own queue. Without it the
+        // block inherits the main actor, and Swift 6 mode traps on the first buffer.
+        engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { @Sendable [weak self] buffer, _ in
             guard let copied = Self.copyPCMBuffer(buffer) else { return }
             self?.queue.async { [weak self] in self?.process(copied, generation: generation) }
         }

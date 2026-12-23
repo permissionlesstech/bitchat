@@ -98,8 +98,10 @@ final class NostrPeerRouteStore {
                 .publisher(for: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification)
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in self?.retryUnavailableLoad() }
+            // `@Sendable`: without it the closure inherits the main actor, and
+            // Swift 6 mode traps on a post from another thread.
             privacySettingsChanges = notificationCenter.publisher(for: PrivacyModeSettings.didChangeNotification)
-                .sink { [weak self] _ in
+                .sink { @Sendable [weak self] _ in
                     if Thread.isMainThread {
                         MainActor.assumeIsolated { self?.syncPersistencePreference() }
                     } else {

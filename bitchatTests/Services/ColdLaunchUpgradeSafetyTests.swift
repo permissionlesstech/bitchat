@@ -267,6 +267,34 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
         XCTAssertEqual(reloaded.noisePublicKey(forNostrPubkey: pubkey), noise)
     }
 
+    func test_nostrPeerRouteStore_privacyChangePostedOffMainRemovesTheFile() async {
+        let center = NotificationCenter()
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("peer_routes.sealed")
+        var persists = true
+        let store = NostrPeerRouteStore(
+            keychain: MockKeychain(), notificationCenter: center, fileURL: url,
+            persistenceEnabledProvider: { persists }
+        )
+        XCTAssertTrue(store.upsert(
+            noisePublicKey: Data(repeating: 0x44, count: 32),
+            nostrPubkey: String(repeating: "d", count: 64),
+            nickname: "alice"
+        ))
+        AppSupportFileStore.drainPendingWrites()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+
+        persists = false
+        await Task.detached {
+            center.post(name: PrivacyModeSettings.didChangeNotification, object: nil)
+        }.value
+        let removed = await TestHelpers.waitUntil { !FileManager.default.fileExists(atPath: url.path) }
+        XCTAssertTrue(removed)
+        // The routes stay in memory. This also keeps the store alive until here.
+        XCTAssertEqual(store.routes.count, 1)
+    }
+
     func test_groupOutboxStore_asyncLoadPreservesDiskEntriesAndBlocksWipeResurrection() async {
         let keychain = MockKeychain()
         let dir = makeTempDir()
