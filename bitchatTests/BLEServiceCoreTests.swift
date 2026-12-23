@@ -2182,6 +2182,59 @@ struct BLEServiceCoreTests {
         #expect(ble.onEngine { ble.engine.linkBindings.preferredPeripheralUUID(for: remotePeerID) } == "periph-replacement")
         #expect(!ble.bleQueue.sync { ble.linkLayer.radio.isInRedundantLinkCooldown(peripheralID: "periph-replacement") })
     }
+
+    /// The survivor can drop after the engine refuses the duplicate and before
+    /// the link layer cancels it. The duplicate is then the only link left.
+    @Test(arguments: [true, false])
+    func refusedDuplicateIsCancelledOnlyWhileTheSurvivorIsStillConnected(survivorStays: Bool) throws {
+        let ble = makeService()
+        let now = Date()
+        let connectedPeripherals = ConnectedPeripheralSet(["periph-old", "periph-replacement"])
+        ble._test_connectedPeripheralSnapshot = { uuid in
+            connectedPeripherals.contains(uuid) ? (isWritable: true, lastConnectedAt: now) : nil
+        }
+
+        let remoteNoise = makeNoiseService()
+        let announcement = AnnouncementPacket(
+            nickname: "peer",
+            noisePublicKey: remoteNoise.getStaticPublicKeyData(),
+            signingPublicKey: remoteNoise.getSigningPublicKeyData(),
+            directNeighbors: nil
+        )
+        let remotePeerID = PeerID(publicKey: announcement.noisePublicKey)
+        let senderData = try #require(Data(hexString: remotePeerID.id))
+        let announcePayload = try #require(announcement.encode())
+        let announce = try #require(remoteNoise.signPacket(BitchatPacket(
+            type: MessageType.announce.rawValue,
+            senderID: senderData,
+            recipientID: nil,
+            timestamp: UInt64(now.timeIntervalSince1970 * 1000),
+            payload: announcePayload,
+            signature: nil,
+            ttl: 7
+        )))
+
+        let effects = ble.onEngine {
+            ble.engine.linkBindings.bindPeripheral("periph-old", to: remotePeerID)
+            ble.engine.linkAuth.markAuthenticated(.peripheral("periph-old"), owner: remotePeerID)
+            return ble.handleLinkEvent(.frameDecoded(
+                announce,
+                link: .peripheral("periph-replacement"),
+                linkDescription: "test"
+            ))
+        }
+        #expect(ble._test_linkBinding(.peripheral("periph-replacement")) == nil)
+
+        if !survivorStays {
+            connectedPeripherals.remove("periph-old")
+        }
+        ble.linkLayer.apply(effects)
+
+        let isCancelled = ble.bleQueue.sync {
+            ble.linkLayer.radio.isInRedundantLinkCooldown(peripheralID: "periph-replacement")
+        }
+        #expect(isCancelled == survivorStays)
+    }
 }
 
 private final class ConnectedPeripheralSet: @unchecked Sendable {
