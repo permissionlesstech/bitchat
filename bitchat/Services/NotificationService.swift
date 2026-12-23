@@ -259,6 +259,9 @@ final class NotificationService: @unchecked Sendable {
     static let redactedGeohashThreadID = "bitchat-geohash"
     static let meshMentionsThreadID = "mesh-mentions"
     static let nearbyThreadID = "mesh-nearby"
+    /// Marks a verification alert in `userInfo`. A redacted one has the same
+    /// thread and routing peer ID as a direct message alert of that peer.
+    private static let verificationAlertKey = "verification"
     private static let maxTrackedSoundThreads = 256
 
     /// Matches both canonical per-conversation thread identifiers and redacted
@@ -276,9 +279,11 @@ final class NotificationService: @unchecked Sendable {
            let peerID = content.userInfo["peerID"] as? String,
            !peerID.isEmpty {
             let parsedPeerID = PeerID(str: peerID)
+            if content.userInfo[verificationAlertKey] != nil {
+                return threadIdentifiers.contains(verificationThreadID(for: parsedPeerID))
+            }
             if threadIdentifiers.contains(directThreadID(for: peerID))
-                || threadIdentifiers.contains(groupThreadID(for: parsedPeerID))
-                || threadIdentifiers.contains(verificationThreadID(for: parsedPeerID)) {
+                || threadIdentifiers.contains(groupThreadID(for: parsedPeerID)) {
                 return true
             }
         }
@@ -705,7 +710,7 @@ final class NotificationService: @unchecked Sendable {
     ) {
         let resolvedTitle = hidePreviews ? Redacted.verificationTitle : title
         let resolvedBody = hidePreviews ? Redacted.body : body
-        let userInfo: [String: Any]? = peerID.map { ["peerID": $0.id] }
+        let userInfo: [String: Any]? = peerID.map { ["peerID": $0.id, Self.verificationAlertKey: true] }
         let threadIdentifier: String? = peerID.map {
             hidePreviews ? Self.redactedPrivateThreadID : Self.verificationThreadID(for: $0)
         }

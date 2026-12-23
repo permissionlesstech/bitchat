@@ -475,6 +475,30 @@ final class NotificationServiceTests: XCTestCase {
         XCTAssertEqual(req?.content.threadIdentifier, NotificationService.verificationThreadID(for: peerID))
     }
 
+    func test_redactedVerificationNotification_isClearedOnlyWithItsOwnThread() {
+        var requests: [UNNotificationRequest] = []
+        var deps = NotificationService.Dependencies.noop
+        deps.deliver = { requests.append($0) }
+        let service = NotificationService(
+            isRunningTestsProvider: { false },
+            dependencies: deps,
+            hidePreviewsProvider: { true }
+        )
+        let peerID = PeerID(str: "0011223344556677")
+        service.sendVerificationNotification(title: "Verified", body: "You verified Alice", identifier: "verify-1", peerID: peerID)
+        service.sendPrivateMessageNotification(from: "Alice", message: "hi", peerID: peerID)
+        XCTAssertEqual(requests.count, 2)
+
+        func areCleared(by threads: Set<String>) -> [Bool] {
+            requests.map { NotificationService.matchesClearedThreads(content: $0.content, threadIdentifiers: threads) }
+        }
+        let messageThread = NotificationService.directThreadID(for: peerID.id)
+        let verificationThread = NotificationService.verificationThreadID(for: peerID)
+        // An expired timer clears only the message thread.
+        XCTAssertEqual(areCleared(by: [messageThread]), [false, true])
+        XCTAssertEqual(areCleared(by: [messageThread, verificationThread]), [true, true])
+    }
+
     func test_sendNetworkAvailableNotification_suppressedInStealthModeWhileMessagesStillNotify() {
         var requests: [UNNotificationRequest] = []
         var deps = NotificationService.Dependencies.noop
