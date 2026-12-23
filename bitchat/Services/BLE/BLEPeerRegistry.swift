@@ -13,8 +13,9 @@ struct BLEPeerInfo: Equatable, Sendable {
     var capabilities: PeerCapabilities = []
     /// Rendezvous cell from the peer's announce when it advertises `.bridge`.
     var bridgeGeohash: String?
-    /// When the last direct link ended. A verified announce clears it.
-    var directLinkEndedAt: Date?
+    /// Last verified announce or decrypted message. `lastSeen` also moves
+    /// on frames that nobody authenticated.
+    var lastAuthenticatedAt: Date?
 }
 
 struct BLEPeerAnnounceUpdate: Equatable {
@@ -58,6 +59,9 @@ struct BLEPeerRegistry: Sendable {
     /// after reconnect so MainActor can observe how long the mesh stayed empty
     /// even if iOS suspended between disconnect and reconnect.
     private(set) var lastCompletedEmptyInterval: MeshEmptyInterval? = nil
+    /// When we last lost a direct link to any peer. A route over several
+    /// hops can have used that link.
+    private(set) var lastDirectLinkEndedAt: Date?
 
     var isEmpty: Bool {
         peers.isEmpty
@@ -82,6 +86,7 @@ struct BLEPeerRegistry: Sendable {
     }
 
     private mutating func updateDisconnectTransitionTimestamp(previousCount: Int, now: Date) {
+        if connectedCount < previousCount { lastDirectLinkEndedAt = now }
         if previousCount == 0 && connectedCount > 0 {
             if let disconnectedAt = lastAllPeersDisconnectedAt {
                 lastCompletedEmptyInterval = MeshEmptyInterval(
@@ -164,11 +169,18 @@ struct BLEPeerRegistry: Sendable {
     }
 
     /// Reachable, and not only because of retention: the peer is connected,
-    /// or the mesh heard from them after their last direct link ended.
+    /// or proved itself over the mesh after we last lost a direct link. The
+    /// proof expires, because forged frames can keep a peer reachable.
     func hasLiveRoute(to peerID: PeerID, now: Date) -> Bool {
         guard isReachable(peerID, now: now), let info = peers[peerID.toShort()] else { return false }
-        guard !info.isConnected, let directLinkEndedAt = info.directLinkEndedAt else { return true }
-        return info.lastSeen > directLinkEndedAt
+        if info.isConnected { return true }
+        guard let provenAt = info.lastAuthenticatedAt,
+              now.timeIntervalSince(provenAt) <= TransportConfig.bleReachabilityRetentionVerifiedSeconds else {
+            return false
+        }
+        // The same time is enough: one relayed announce can both end the
+        // connected state and prove the new route.
+        return lastDirectLinkEndedAt.map { provenAt >= $0 } ?? true
     }
 
     func nickname(for peerID: PeerID, connectedOnly: Bool) -> String? {
@@ -236,7 +248,6 @@ struct BLEPeerRegistry: Sendable {
 
     mutating func markDisconnected(_ peerID: PeerID, now: Date = Date()) {
         guard var info = peers[peerID] else { return }
-        if info.isConnected { info.directLinkEndedAt = now }
         info.isConnected = false
         setPeer(info, for: peerID, now: now)
     }
@@ -255,6 +266,12 @@ struct BLEPeerRegistry: Sendable {
         guard var peer = peers[peerID] else { return }
         peer.lastSeen = date
         peers[peerID] = peer
+    }
+
+    mutating func markAuthenticated(_ peerID: PeerID, at date: Date) {
+        guard var peer = peers[peerID.toShort()] else { return }
+        peer.lastAuthenticatedAt = date
+        peers[peer.peerID] = peer
     }
 
     /// Replaces the announcement signing key only after the surrounding Noise
@@ -325,7 +342,8 @@ struct BLEPeerRegistry: Sendable {
                 isVerifiedNickname: true,
                 lastSeen: now,
                 capabilities: effectiveCapabilities,
-                bridgeGeohash: bridgeGeohash
+                bridgeGeohash: bridgeGeohash,
+                lastAuthenticatedAt: now
             ),
             for: peerID,
             now: now
@@ -351,7 +369,6 @@ struct BLEPeerRegistry: Sendable {
                 if !state.isConnected {
                     var updated = peer
                     updated.isConnected = false
-                    updated.directLinkEndedAt = now
                     setPeer(updated, for: peerID, now: now)
                     changes.disconnectedPeerIDs.append(peerID)
                 }

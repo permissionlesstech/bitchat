@@ -1256,6 +1256,57 @@ struct BLEServiceCoreTests {
     }
 
     @Test
+    func liveRouteNeedsAMessageThatDecrypts() async throws {
+        let ble = makeService()
+        let remote = makeNoiseService()
+        let peerID = PeerID(publicKey: remote.getStaticPublicKeyData())
+        let neighborID = PeerID(str: "1122334455667788")
+        let neighborLink = "central-neighbor"
+
+        let m1 = try ble._test_noiseInitiateHandshake(with: peerID)
+        let m2 = try #require(try remote.processHandshakeMessage(from: ble.myPeerID, message: m1))
+        let m3 = try #require(try ble._test_noiseProcessHandshakeMessage(from: peerID, message: m2))
+        _ = try remote.processHandshakeMessage(from: ble.myPeerID, message: m3)
+        await ble._test_drainAllPipelines()
+
+        // The peer just walked out of range. The neighbor is still here.
+        ble._test_seedConnectedPeer(neighborID, nickname: "neighbor")
+        ble._test_bindCentral(neighborLink, to: neighborID)
+        ble._test_seedConnectedPeer(peerID, nickname: "peer")
+        ble.peerRegistry.mutate { $0.markDisconnected(peerID) }
+        #expect(ble.isPeerReachable(peerID))
+        #expect(!ble.hasLiveRoute(to: peerID))
+
+        func ingest(_ ciphertext: Data) throws {
+            ble._test_ingestFrame(
+                BitchatPacket(
+                    type: MessageType.noiseEncrypted.rawValue,
+                    senderID: try #require(Data(hexString: peerID.id)),
+                    recipientID: try #require(Data(hexString: ble.myPeerID.id)),
+                    timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+                    payload: ciphertext,
+                    signature: nil,
+                    ttl: 6
+                ),
+                link: .central(neighborLink)
+            )
+        }
+
+        // A forged frame moves `lastSeen`, but it proves no route.
+        let lastSeenBefore = try #require(ble.peerRegistry.info(for: peerID)?.lastSeen)
+        try ingest(Data(repeating: 0xA5, count: 64))
+        await ble._test_drainNoiseMessagePipeline()
+        let lastSeenAfter = try #require(ble.peerRegistry.info(for: peerID)?.lastSeen)
+        #expect(lastSeenAfter > lastSeenBefore)
+        #expect(!ble.hasLiveRoute(to: peerID))
+
+        let message = try #require(BLENoisePayloadFactory.privateMessage(content: "hi", messageID: "relayed"))
+        try ingest(try remote.encrypt(message, for: ble.myPeerID))
+        await ble._test_drainNoiseMessagePipeline()
+        #expect(ble.hasLiveRoute(to: peerID))
+    }
+
+    @Test
     func ingressRejectsSelfLoopbackBeforeSpoofChecks() async throws {
         let ble = makeService()
         let packet = makePublicPacket(
