@@ -4,7 +4,7 @@ import Foundation
 
 // MARK: - Courier Store-and-Forward, Prekey Bundles & Gateway Carrier
 
-extension BLEService {
+extension BLEMeshEngine {
     // MARK: Courier Store-and-Forward
 
     /// Seal `content` for the recipient and hand the envelope to the given

@@ -15,7 +15,7 @@ import BitFoundation
 import BitLogger
 import Foundation
 
-extension BLEService {
+extension BLEMeshEngine {
     func peerAdvertisesCapability(_ capability: PeerCapabilities, peerID: PeerID) -> Bool {
         let shortPeer = peerID.toShort()
         return peerRegistry.read { registry in

@@ -4,7 +4,7 @@ import Foundation
 
 // MARK: - Link Auth & Noise Session Coordination
 
-extension BLEService {
+extension BLEMeshEngine {
     func links(to peerID: PeerID?) -> Set<BLEIngressLinkID> {
         linkBindings.links(to: peerID)
     }
