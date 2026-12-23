@@ -83,9 +83,34 @@ struct BLEQueueContractTests {
         #expect(hits.isEmpty, "Engine delays must use BLEEngineScheduling so tests can drive protocol deadlines with a manual clock: \(hits)")
     }
 
+    /// Files that may name the physical types: the link layer, the radio
+    /// controller that it owns, and the file that defines the notification
+    /// buffer. Every other file is scanned, so a new or renamed engine file
+    /// cannot leave the scan by accident.
+    private static func isPhysicalLayerFile(_ name: String) -> Bool {
+        name.hasPrefix("BLELinkLayer")
+            || name == "BLERadioController.swift"
+            || name == "BLEOutboundNotificationBuffer.swift"
+    }
+
     @Test func coreBluetoothDelegatesAndPhysicalBuffersStayConfinedToBLELinkLayer() throws {
-        let lines = try Self.bleLines().filter { $0.file.hasPrefix("BLEService") && !$0.waived }
-        let forbiddenTokens = [
+        let lines = try Self.bleLines().filter { !Self.isPhysicalLayerFile($0.file) && !$0.waived }
+        // Swift cannot make these members private, because the central-role and
+        // peripheral-role extensions live in their own files.
+        let bleQueueOwnedMembers = [
+            "linkStateStore",
+            "centralManager",
+            "peripheralManager",
+            "characteristic",
+            "pendingNotifications",
+            "pendingWriteBuffers",
+            "pendingPeripheralWrites",
+            "subscriptionAnnounceLimiter",
+            "radio"
+        ]
+        let forbiddenTokens = bleQueueOwnedMembers.map { "linkLayer.\($0)" } + [
+            ".writeValue(",
+            "onSubscribedCentrals:",
             "CBCentralManagerDelegate",
             "CBPeripheralDelegate",
             "CBPeripheralManagerDelegate",
