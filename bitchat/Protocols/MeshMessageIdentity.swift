@@ -21,8 +21,14 @@ import Foundation
 /// authenticated dedup slot.
 enum MeshMessageIdentity {
     /// Matches the wire truncation in `BLEService.sendMessage`.
+    ///
+    /// Total on purpose: the date can come from a relay event's `created_at`,
+    /// and converting a negative or out-of-range `Double` to `UInt64` traps.
+    /// A date before 1970 maps to 0 and one past the range to `UInt64.max`.
     static func millisecondTimestamp(_ date: Date) -> UInt64 {
-        UInt64(date.timeIntervalSince1970 * 1000)
+        let milliseconds = (date.timeIntervalSince1970 * 1000).rounded(.towardZero)
+        guard milliseconds > 0 else { return 0 }
+        return UInt64(exactly: milliseconds) ?? .max
     }
 
     static func stableID(senderIDHex: String, timestampMs: UInt64, content: String) -> String {
