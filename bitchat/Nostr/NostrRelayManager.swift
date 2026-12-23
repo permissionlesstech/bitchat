@@ -1360,6 +1360,65 @@ final class NostrRelayManager {
         state.completion?(false)
     }
 
+    /// Cancels `.nostrGeo` confirmed gift wraps that have not yet been written to
+    /// any connected socket (still waiting in `awaitingConnectPools`), strips
+    /// unopened `.nostrGeo` fan-out pools from already-transmitted wraps so no
+    /// additional sockets publish a retired geohash persona, prevents failed
+    /// in-flight `.nostrGeo` fire-and-forget writes from requeuing, and drops
+    /// queued unconfirmed `.nostrGeo` wraps from `messageQueue`.
+    ///
+    /// Only gift wraps are cancelled. On a `.nostrGeo` pool, every gift wrap is
+    /// a geohash DM or ACK of this device: `NostrTransport` sends account-key
+    /// wraps on `.nostrDM`, and the gateway and bridge carry only public kinds
+    /// (`GatewayService.supportedCarriedKinds`). A peer event that they queued
+    /// must stay queued. The carrier already marked it as published, so it
+    /// rejects a new deposit of the same event.
+    func cancelDeferredGeohashSends() {
+        let giftWrapKind = NostrProtocol.EventKind.giftWrap.rawValue
+        var cancelledCompletions: [(Bool) -> Void] = []
+        for (eventID, var state) in Array(confirmedSends) where state.event.kind == giftWrapKind {
+            let hasGeoAwaiting = state.awaitingPools.contains(where: { $0.context.isDynamicGeohash })
+            let hasGeoConnecting = state.awaitingConnectPools.contains(where: { $0.context.isDynamicGeohash })
+            guard hasGeoAwaiting || hasGeoConnecting else { continue }
+
+            state.awaitingConnectPools = state.awaitingConnectPools.filter { !$0.context.isDynamicGeohash }
+            if state.awaitingPools.isEmpty && state.awaitingConnectPools.isEmpty {
+                confirmedSends.removeValue(forKey: eventID)
+                // `nil` means that a relay already accepted the wrap and only
+                // its fan-out was left, so there is nothing to report.
+                if let completion = state.completion {
+                    cancelledCompletions.append(completion)
+                }
+            } else {
+                confirmedSends[eventID] = state
+            }
+        }
+        if !inFlightFireAndForgetWrites.isEmpty {
+            inFlightFireAndForgetWrites = inFlightFireAndForgetWrites.filter { key, entry in
+                !(entry.event.kind == giftWrapKind && key.poolKey.context.isDynamicGeohash)
+            }
+        }
+        if !messageQueue.isEmpty {
+            var remaining: [PendingSend] = []
+            remaining.reserveCapacity(messageQueue.count)
+            for var item in messageQueue {
+                guard item.event.kind == giftWrapKind else {
+                    remaining.append(item)
+                    continue
+                }
+                item.pendingPools = item.pendingPools.filter { !$0.context.isDynamicGeohash }
+                item.retryCountByPool = item.retryCountByPool.filter { !$0.key.context.isDynamicGeohash }
+                if !item.pendingPools.isEmpty {
+                    remaining.append(item)
+                }
+            }
+            messageQueue = remaining
+        }
+        for completion in cancelledCompletions {
+            completion(false)
+        }
+    }
+
     func isPendingSendExpired(enqueuedAt: Date, now: Date) -> Bool {
         now.timeIntervalSince(enqueuedAt) >= TransportConfig.nostrPendingSendTTLSeconds
     }

@@ -2898,6 +2898,36 @@ struct ChatPrivateConversationCoordinatorContextTests {
     }
 
     @Test @MainActor
+    func seedChange_dropsDeferredGeohashAcksAndKeepsAccountAcks() throws {
+        let context = MockChatPrivateConversationContext()
+        let coordinator = ChatPrivateConversationCoordinator(context: context)
+        let senderHex = String(repeating: "c", count: 64)
+        let convKey = PeerID(nostr_: senderHex)
+        let persona = MockChatPrivateConversationContext.dummyIdentity
+        let account = try NostrIdentity.generate()
+
+        context.nostrOutboundAllowed = false
+        for (id, identity, isGeohashDM) in [("geo-in", persona, true), ("account-in", account, false)] {
+            coordinator.handlePrivateMessage(
+                try privateMessagePayload(id: id, content: "hello"),
+                senderPubkey: senderHex,
+                convKey: convKey,
+                id: identity,
+                messageTimestamp: Date(),
+                isGeohashDM: isGeohashDM
+            )
+        }
+        #expect(context.geoDeliveryAcks.isEmpty)
+
+        coordinator.resetGeohashStateForSeedChange(preservingAccountPubkeyHex: account.publicKeyHex)
+
+        context.nostrOutboundAllowed = true
+        context.nostrRelayConnected = true
+        coordinator.flushPendingGeohashDMs()
+        #expect(context.geoDeliveryAcks.map(\.messageID) == ["account-in"])
+    }
+
+    @Test @MainActor
     func flushPendingGeohashDMs_dropsBlockedRecipientsBeforeSendAndSurvivesLaterUnblock() throws {
         let context = MockChatPrivateConversationContext()
         let coordinator = ChatPrivateConversationCoordinator(context: context)

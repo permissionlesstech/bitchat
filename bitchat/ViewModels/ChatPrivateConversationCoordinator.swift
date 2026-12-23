@@ -65,6 +65,7 @@ final class ChatPrivateConversationCoordinator {
     private var geoDMRetryTask: Task<Void, Never>?
     private var deliveryAckRetryTask: Task<Void, Never>?
     private var wipeGeneration: UInt64 = 0
+    private var geoDMWipeGeneration: UInt64 = 0
     /// Noise keys to which we already sent our signed `nostrRouteExchange`
     /// this session, preventing repeated sends on every message.
     private var sentNostrRouteExchanges: Set<Data> = []
@@ -84,6 +85,7 @@ final class ChatPrivateConversationCoordinator {
 
     func resetForPanic() {
         wipeGeneration &+= 1
+        geoDMWipeGeneration &+= 1
         geoDMRetryTask?.cancel()
         geoDMRetryTask = nil
         deliveryAckRetryTask?.cancel()
@@ -97,6 +99,46 @@ final class ChatPrivateConversationCoordinator {
         routeRefreshPeers.removeAll()
         lastRouteRefreshReply.removeAll()
         seenInboundGeoDMs.removeAll()
+    }
+
+    /// Cancels queued and deferred-connect geohash DMs bound to a retired device
+    /// seed, reconciles already-published in-flight wraps when their relay `OK`
+    /// arrives, and clears derived-pubkey deferred acks and inbound dedup slots
+    /// while preserving account DM entries for `preservingAccountPubkeyHex`.
+    func resetGeohashStateForSeedChange(preservingAccountPubkeyHex: String? = nil) {
+        geoDMWipeGeneration &+= 1
+        geoDMRetryTask?.cancel()
+        geoDMRetryTask = nil
+        let failedReason = String(
+            localized: "content.delivery.reason.not_delivered",
+            comment: "Failure reason shown when the router gave up delivering a message"
+        )
+        let wasInFlight = inFlightGeoDMIDs
+        let queuedItems = pendingGeohashDMs
+        pendingGeohashDMs.removeAll()
+        inFlightGeoDMIDs.removeAll()
+        // Cancel any `.nostrGeo` wraps parked in `confirmedSends` awaiting socket
+        // connect before they can publish under the retired persona; their
+        // `completion(false)` callback transitions them to `.failed` immediately,
+        // while sends already transmitted to a connected relay reconcile on `OK`.
+        context?.cancelDeferredGeohashRelaySends()
+        if let context {
+            for item in queuedItems where !wasInFlight.contains(item.messageID) {
+                context.setPrivateDeliveryStatus(
+                    .failed(reason: failedReason),
+                    forMessageID: item.messageID,
+                    peerID: item.peerID
+                )
+            }
+        }
+        let preserved = preservingAccountPubkeyHex?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        // Acks that wait for Nostr to come back must not sign as a retired persona.
+        pendingDeliveryAcks.removeAll { $0.key.recipientPubkeyHex != preserved }
+        for key in Array(seenInboundGeoDMs.allValues.keys) where key.recipientPubkeyHex != preserved {
+            seenInboundGeoDMs.remove(key)
+        }
     }
 
     private static func blockedDeliveryReason() -> String {
@@ -600,6 +642,7 @@ final class ChatPrivateConversationCoordinator {
 
         guard !pendingGeohashDMs.isEmpty, context.isNostrRelayConnected else { return }
         let generation = wipeGeneration
+        let geoGeneration = geoDMWipeGeneration
         let snapshot = pendingGeohashDMs
 
         for item in snapshot {
@@ -631,7 +674,25 @@ final class ChatPrivateConversationCoordinator {
                 from: identity,
                 messageID: item.messageID
             ) { [weak self] accepted in
-                guard let self, let context = self.context, self.wipeGeneration == generation else { return }
+                guard let self,
+                      let context = self.context,
+                      self.wipeGeneration == generation else { return }
+                guard self.geoDMWipeGeneration == geoGeneration else {
+                    // Seed rotated while this send was in flight: reconcile an
+                    // already-published relay acceptance as `.sent`, or mark
+                    // cancelled/fenced/rejected sends `.failed` without retrying
+                    // under the new seed.
+                    if accepted {
+                        context.setPrivateDeliveryStatus(.sent, forMessageID: item.messageID, peerID: item.peerID)
+                    } else {
+                        context.setPrivateDeliveryStatus(
+                            .failed(reason: String(localized: "content.delivery.reason.not_delivered", comment: "Failure reason shown when the router gave up delivering a message")),
+                            forMessageID: item.messageID,
+                            peerID: item.peerID
+                        )
+                    }
+                    return
+                }
                 self.inFlightGeoDMIDs.remove(item.messageID)
                 guard let idx = self.pendingGeohashDMs.firstIndex(where: { $0.messageID == item.messageID }) else {
                     return
@@ -669,9 +730,13 @@ final class ChatPrivateConversationCoordinator {
     private func scheduleGeoDMRetryIfNeeded(delaySeconds: TimeInterval = 15) {
         guard geoDMRetryTask == nil, !pendingGeohashDMs.isEmpty else { return }
         let generation = wipeGeneration
+        let geoGeneration = geoDMWipeGeneration
         geoDMRetryTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
-            guard let self, !Task.isCancelled, self.wipeGeneration == generation else { return }
+            guard let self,
+                  !Task.isCancelled,
+                  self.wipeGeneration == generation,
+                  self.geoDMWipeGeneration == geoGeneration else { return }
             self.geoDMRetryTask = nil
             self.flushPendingGeohashDMs()
         }

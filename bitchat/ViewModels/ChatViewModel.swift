@@ -443,9 +443,49 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
         set { locationPresenceStore.setCurrentGeohash(newValue) }
     }
     @ObservationIgnored var cachedGeohashIdentity: (geohash: String, identity: NostrIdentity)? = nil // Cache current geohash identity
+    @ObservationIgnored var lastObservedDeviceSeedState: NostrIdentityBridge.PersistedDeviceSeedState = .absent
 
     func invalidateCachedGeohashIdentity() {
         cachedGeohashIdentity = nil
+        reconcileGeohashStateWithPersistedDeviceSeed()
+    }
+
+    private func reconcileGeohashStateWithPersistedDeviceSeed() {
+        let currentSeedState = idBridge.persistedDeviceSeedState()
+        guard currentSeedState != .unavailable else { return }
+
+        let effectivePreviousState: NostrIdentityBridge.PersistedDeviceSeedState
+        if case .present = lastObservedDeviceSeedState {
+            effectivePreviousState = lastObservedDeviceSeedState
+        } else if let materialized = idBridge.lastMaterializedDeviceSeedFingerprintSnapshot() {
+            effectivePreviousState = .present(materialized)
+        } else {
+            effectivePreviousState = lastObservedDeviceSeedState
+        }
+
+        let didRotateOrClearExistingSeed: Bool
+        switch (effectivePreviousState, currentSeedState) {
+        case (.present(let previousFingerprint), .present(let currentFingerprint)):
+            didRotateOrClearExistingSeed = previousFingerprint != currentFingerprint
+        case (.present, .absent):
+            didRotateOrClearExistingSeed = true
+        default:
+            didRotateOrClearExistingSeed = false
+        }
+
+        lastObservedDeviceSeedState = currentSeedState
+        if case .present(let currentFingerprint) = currentSeedState {
+            idBridge.recordMaterializedDeviceSeedFingerprint(currentFingerprint)
+        } else {
+            idBridge.recordMaterializedDeviceSeedFingerprint(nil)
+        }
+
+        guard didRotateOrClearExistingSeed else { return }
+        let preservedAccountHex = idBridge.currentPersistedNostrPublicKeyHex()
+        NostrTransport.sharedAckPacer.resetGeohashAcks(preservingAccountPubkeyHex: preservedAccountHex)
+        geohashNostrTransportStorage?.resetGeohashAcks(preservingAccountPubkeyHex: preservedAccountHex)
+        privateConversationCoordinator.resetGeohashStateForSeedChange(preservingAccountPubkeyHex: preservedAccountHex)
+        clearDerivedGeoDeliveryAcks(preservingAccountPubkeyHex: preservedAccountHex)
     }
     var geoNicknames: [String: String] {
         get { locationPresenceStore.geoNicknames }
@@ -782,6 +822,14 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
         if hadPending {
             notifyReadStateMutated()
         }
+    }
+
+    @MainActor
+    func clearDerivedGeoDeliveryAcks(preservingAccountPubkeyHex: String?) {
+        let preserved = preservingAccountPubkeyHex?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        sentGeoDeliveryAcks = sentGeoDeliveryAcks.filter { $0.recipientPubkeyHex == preserved }
     }
 
     @MainActor
@@ -1708,6 +1756,11 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
         )
         self.notificationService = notificationService
         self.idBridge = idBridge
+        let initialSeedState = idBridge.persistedDeviceSeedState()
+        self.lastObservedDeviceSeedState = initialSeedState
+        if case .present(let initialFingerprint) = initialSeedState {
+            idBridge.recordMaterializedDeviceSeedFingerprint(initialFingerprint)
+        }
         self.identityManager = identityManager
         self.conversations = conversations
         self.peerIdentityStore = peerIdentityStore
