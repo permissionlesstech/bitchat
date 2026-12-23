@@ -56,6 +56,8 @@ struct NostrEventIDVectorTests {
             content: "one\u{C}two",
             id: "42c20fdf7e1d7c9d1f4dda35a9e222922c7a1eec7f79a6ada162a6e099dc04bd"
         ),
+        // NIP-01 asks for these verbatim, but that is not valid JSON.
+        // `JSON.stringify` and Python's `json` escape them as `\u00XX` too.
         Vector(
             name: "other control characters",
             content: "\u{0}\u{1}\u{1F}",
