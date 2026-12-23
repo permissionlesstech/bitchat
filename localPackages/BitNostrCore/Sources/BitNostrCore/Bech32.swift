@@ -1,7 +1,7 @@
 import Foundation
 
 /// Bech32 encoding for Nostr (minimal implementation)
-enum Bech32 {
+public enum Bech32 {
     private static let charsetBytes: [UInt8] = Array("qpzry9x8gf2tvdw0s3jn54khce6mua7l".utf8)
     private static let decodeTable: [Int8] = {
         var table = [Int8](repeating: -1, count: 128)
@@ -11,7 +11,7 @@ enum Bech32 {
         return table
     }()
 
-    static func encode(hrp: String, data: Data) throws -> String {
+    public static func encode(hrp: String, data: Data) throws -> String {
         let values = convertBits(from: 8, to: 5, pad: true, data: data)
         let hrpUTF8 = Array(hrp.utf8)
         let checksum = createChecksum(hrpUTF8: hrpUTF8, values: values)
@@ -37,7 +37,7 @@ enum Bech32 {
         }
     }
 
-    static func decode(_ bech32String: String) throws -> (hrp: String, data: Data) {
+    public static func decode(_ bech32String: String) throws -> (hrp: String, data: Data) {
         let utf8 = Array(bech32String.utf8)
         // Find the last occurrence of '1'
         guard let sepIdx = utf8.lastIndex(of: UInt8(ascii: "1")) else {
@@ -92,7 +92,7 @@ enum Bech32 {
         return (hrp: hrp, data: Data(bytes))
     }
 
-    enum Bech32Error: Error {
+    public enum Bech32Error: Error, Sendable, Equatable {
         case invalidFormat
         case invalidCharacter
         case invalidChecksum
