@@ -312,18 +312,11 @@ enum CashuProtocol {
     /// Returns `true` when `secret` is a Cashu NUT-10 structured spending-condition
     /// secret (`["<kind>", { ... }]`, such as NUT-11 P2PK or NUT-14 HTLC).
     /// BitChat only supports plain bearer proofs without witness signing/redemption.
+    ///
+    /// The mint reads the secret with its own JSON parser, so this test must not depend on
+    /// ours accepting the same input: any secret that opens like a JSON array counts.
     static func isNUT10SpendingConditionSecret(_ secret: String) -> Bool {
-        let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.first == "[",
-              let data = trimmed.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [Any],
-              json.count >= 2,
-              let kind = json[0] as? String,
-              !kind.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              json[1] is [String: Any] else {
-            return false
-        }
-        return true
+        secret.unicodeScalars.first { !CharacterSet.whitespacesAndNewlines.contains($0) } == "["
     }
 
     /// - `R2 = s*Y - e*C`

@@ -155,9 +155,24 @@ struct PaymentChipView: View {
     }
 
     /// Whether a tap claims the token into the built-in wallet. Never on the
-    /// sender's own chip, where a claim would silently cancel the payment.
+    /// sender's own chip, where a claim would silently cancel the payment, and
+    /// never for a token the wallet already holds, claimed or still pending.
     static func offersClaim(hasCashuToken: Bool, isOwnMessage: Bool, isAlreadyClaimed: Bool) -> Bool {
         hasCashuToken && !isOwnMessage && !isAlreadyClaimed
+    }
+
+    /// The line a Cashu chip shows for a token the wallet holds. "Claimed" is only for
+    /// value the mint has confirmed. A token that is saved but not yet swapped reads as
+    /// pending, in the same words as its row in the wallet history.
+    static func walletStatusText(_ status: CashuWalletStore.TokenClaimStatus) -> String? {
+        switch status {
+        case .unclaimed:
+            return nil
+        case .pending:
+            return CashuWalletSheetView.historyStatusLabel(.pending)
+        case .claimed:
+            return String(localized: "cashu.chip.claimed", defaultValue: "Claimed in pocket wallet", comment: "Status shown on a Cashu payment chip after claiming into the built-in wallet")
+        }
     }
 }
 
@@ -249,14 +264,9 @@ private struct CashuPaymentChipBody: View {
         }
     }
 
-    private var isAlreadyInWallet: Bool {
-        guard let token = bareCashuToken else { return false }
-        return wallet.isTokenClaimed(token)
-    }
-
-    private var isPendingOfflineInWallet: Bool {
-        guard let token = bareCashuToken else { return false }
-        return wallet.isTokenPendingOffline(token)
+    private var walletStatus: CashuWalletStore.TokenClaimStatus {
+        guard let token = bareCashuToken else { return .unclaimed }
+        return wallet.tokenClaimStatus(token)
     }
 
     private var fgColor: Color { palette.primary }
@@ -278,18 +288,20 @@ private struct CashuPaymentChipBody: View {
     private var memoLabel: String? { cashuInfo?.memo }
 
     var body: some View {
-        let alreadyClaimed = isAlreadyInWallet
-        let pendingOffline = isPendingOfflineInWallet
+        let status = walletStatus
+        let alreadyClaimed = status == .claimed
+        let pendingOffline = status == .pending
+        let inWallet = status != .unclaimed
         let label = primaryLabel
         Button {
-            claimIntoNativeWallet(alreadyClaimed: alreadyClaimed)
+            claimIntoNativeWallet(alreadyInWallet: inWallet)
         } label: {
             HStack(spacing: 6) {
                 Text(paymentType.emoji)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(label)
                         .bitchatFont(size: 12, weight: .semibold)
-                    if let statusLine = claimStatusText ?? claimErrorText ?? (alreadyClaimed ? String(localized: "cashu.chip.claimed", defaultValue: "Claimed in pocket wallet", comment: "Status shown on a Cashu payment chip after claiming into the built-in wallet") : nil) {
+                    if let statusLine = claimStatusText ?? claimErrorText ?? PaymentChipView.walletStatusText(status) {
                         Text(verbatim: statusLine)
                             .bitchatFont(size: 10, weight: .medium)
                             .foregroundColor(claimErrorText != nil ? .orange : palette.accent)
@@ -304,12 +316,16 @@ private struct CashuPaymentChipBody: View {
                 if isClaiming {
                     ProgressView()
                         .controlSize(.mini)
-                } else if PaymentChipView.offersClaim(hasCashuToken: bareCashuToken != nil, isOwnMessage: isOwnMessage, isAlreadyClaimed: alreadyClaimed) {
+                } else if PaymentChipView.offersClaim(hasCashuToken: bareCashuToken != nil, isOwnMessage: isOwnMessage, isAlreadyClaimed: inWallet) {
                     Text(String(localized: "cashu.chip.claim_action", defaultValue: "Claim", comment: "Short button label on a Cashu chip to claim into the built-in pocket wallet"))
                         .bitchatFont(size: 11, weight: .semibold)
                         .foregroundColor(palette.accent)
                 } else if alreadyClaimed {
                     Image(systemName: "checkmark.circle.fill")
+                        .font(.bitchatSystem(size: 12))
+                        .foregroundColor(palette.accent)
+                } else if pendingOffline {
+                    Image(systemName: "clock")
                         .font(.bitchatSystem(size: 12))
                         .foregroundColor(palette.accent)
                 }
@@ -373,7 +389,7 @@ private struct CashuPaymentChipBody: View {
             case .untrustedMint:
                 Button(String(localized: "cashu.chip.claim_action", defaultValue: "Claim", comment: "Short button label on a Cashu chip to claim into the built-in pocket wallet")) {
                     activeAlert = nil
-                    claimIntoNativeWallet(alreadyClaimed: isAlreadyInWallet, allowUntrustedMint: true)
+                    claimIntoNativeWallet(alreadyInWallet: walletStatus != .unclaimed, allowUntrustedMint: true)
                 }
                 Button(String(localized: "common.cancel", comment: "Cancel button"), role: .cancel) {
                     activeAlert = nil
@@ -406,12 +422,12 @@ private struct CashuPaymentChipBody: View {
 
     // MARK: - Actions
 
-    private func claimIntoNativeWallet(alreadyClaimed: Bool, allowUntrustedMint: Bool = false) {
+    private func claimIntoNativeWallet(alreadyInWallet: Bool, allowUntrustedMint: Bool = false) {
         guard let token = bareCashuToken else {
             redeemCashu()
             return
         }
-        guard PaymentChipView.offersClaim(hasCashuToken: true, isOwnMessage: isOwnMessage, isAlreadyClaimed: alreadyClaimed),
+        guard PaymentChipView.offersClaim(hasCashuToken: true, isOwnMessage: isOwnMessage, isAlreadyClaimed: alreadyInWallet),
               !isClaiming else { return }
         isClaiming = true
         claimErrorText = nil
@@ -446,7 +462,9 @@ private struct CashuPaymentChipBody: View {
                             unit
                         )
                 case .alreadyClaimed:
-                    claimStatusText = String(localized: "cashu.chip.claimed", defaultValue: "Claimed in pocket wallet", comment: "Status shown on a Cashu payment chip after claiming into the built-in wallet")
+                    // Every proof is already in the wallet. That is a claim only if the
+                    // mint has swapped them; proofs still saved offline stay pending.
+                    claimStatusText = PaymentChipView.walletStatusText(wallet.isTokenClaimed(token) ? .claimed : .pending)
                 }
             } catch CashuWalletError.untrustedMint(let mintURL) {
                 let untrusted = wallet.untrustedMintURLs(in: token)
