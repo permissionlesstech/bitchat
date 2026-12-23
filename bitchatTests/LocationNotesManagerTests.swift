@@ -859,8 +859,9 @@ struct LocationNotesManagerTests {
         for index in 1...33 {
             _ = try receive("future \(index)", secondsAgo: -3_600)
             _ = try receive("old \(index)", secondsAgo: 3_600)
+            _ = try receive("\(index) " + String(repeating: "😀", count: 5_000), secondsAgo: -1)
         }
-        #expect(homeFeed.notes.filter { !$0.content.hasPrefix("expires") }.count == 107)
+        #expect(homeFeed.notes.filter { !$0.content.hasPrefix("expires") }.count == 140)
         #expect(passedToMesh.isEmpty)
         now = start.addingTimeInterval(120)
 

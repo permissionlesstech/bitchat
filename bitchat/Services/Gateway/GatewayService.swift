@@ -402,6 +402,15 @@ final class GatewayService {
 
     // MARK: - Validation
 
+    /// Whether `rebroadcastRelayEvent` could send `event` at `now`: of a carried
+    /// kind, dated close to now, tagged with the place and small enough.
+    nonisolated static func canRebroadcast(_ event: NostrEvent, geohash: String, now: Date) -> Bool {
+        supportedCarriedKinds.contains(event.kind)
+            && abs(now.timeIntervalSince1970 - TimeInterval(event.created_at)) <= Limits.maxEventAgeSeconds
+            && event.tags.contains(where: { $0.count >= 2 && $0[0] == "g" && $0[1] == geohash })
+            && NostrCarrierPacket(direction: .fromGateway, geohash: geohash, event: event) != nil
+    }
+
     /// Event kinds permitted across the BLE <-> Nostr gateway carrier:
     /// kind 20000 (ephemeral geohash chat), kind 1 (Place Feed posts & NIP-10
     /// replies), and kind 7 (NIP-25 reactions). All other kinds (DMs, profiles,

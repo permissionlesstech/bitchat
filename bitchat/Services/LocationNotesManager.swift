@@ -450,10 +450,9 @@ final class LocationNotesManager {
             dependencies.rebroadcastToMesh(event, geohash)
             return
         }
-        // The gateway passes on only posts dated close to now. The author picks the
-        // date, so one far in the past or future must not take a place here.
-        let age = dependencies.now().timeIntervalSince1970 - TimeInterval(event.created_at)
-        guard abs(age) <= GatewayService.Limits.maxEventAgeSeconds else { return }
+        // The author picks the date and the length, so a post that the gateway would
+        // not pass on must not take a place here.
+        guard GatewayService.canRebroadcast(event, geohash: geohash, now: dependencies.now()) else { return }
         dropExpiredDeferredEvents()
         deferredRelayEvents.append((event, geohash))
         // Drop the oldest post, not the first to arrive: relays send stored posts
