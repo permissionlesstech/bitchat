@@ -69,6 +69,70 @@ struct Tier1BurnDownFixTests {
         await viewModel.nostrCoordinator.inbound.processNostrMessage(giftWrap)
     }
 
+    private func makeRouteCoordinator(
+        viewModel: ChatViewModel,
+        consumeHandoff: @escaping () -> PushAuthenticatedHandoff? = { nil },
+        drainHandoffs: @escaping () -> [PushAuthenticatedHandoff]
+    ) -> AppRouteCoordinator {
+        let locationModel = LocationChannelsModel(manager: viewModel.locationManager)
+        let publicChatModel = PublicChatModel(conversations: viewModel.conversations, myPeerIDProvider: { viewModel.meshService.myPeerID })
+        let privateInboxModel = PrivateInboxModel(conversations: viewModel.conversations)
+        let privateConversationModel = PrivateConversationModel(
+            chatViewModel: viewModel,
+            conversations: viewModel.conversations,
+            locationChannelsModel: locationModel,
+            peerIdentityStore: viewModel.peerIdentityStore,
+            hasLinkedDevicesProvider: { false }
+        )
+        let models = AppEnvironmentModels(
+            publicChatModel: publicChatModel,
+            privateInboxModel: privateInboxModel,
+            privateConversationModel: privateConversationModel,
+            verificationModel: VerificationModel(
+                chatViewModel: viewModel,
+                privateConversationModel: privateConversationModel,
+                peerIdentityStore: viewModel.peerIdentityStore
+            ),
+            conversationUIModel: ConversationUIModel(
+                chatViewModel: viewModel,
+                privateConversationModel: privateConversationModel,
+                conversations: viewModel.conversations
+            ),
+            composerAutocompleteModel: ComposerAutocompleteModel(chatViewModel: viewModel),
+            locationChannelsModel: locationModel,
+            peerListModel: PeerListModel(
+                chatViewModel: viewModel,
+                conversations: viewModel.conversations,
+                locationChannelsModel: locationModel,
+                peerIdentityStore: viewModel.peerIdentityStore,
+                locationPresenceStore: viewModel.locationPresenceStore
+            ),
+            appChromeModel: AppChromeModel(
+                chatViewModel: viewModel,
+                privateInboxModel: privateInboxModel,
+                onPanicWipe: {}
+            ),
+            boardAlertsModel: BoardAlertsModel(
+                arrivals: Empty().eraseToAnyPublisher(),
+                wipes: Empty().eraseToAnyPublisher(),
+                dependencies: .init(isOwnPost: { _ in false }, emitSystemLine: { _, _ in })
+            ),
+            sharedContentImportModel: SharedContentImportModel(store: nil)
+        )
+        return AppRouteCoordinator(
+            chatViewModel: viewModel,
+            models: models,
+            dependencies: .init(
+                clearDeliveredNotifications: { _ in },
+                clearDeliveredNotificationIDs: { _ in },
+                consumePushAuthenticatedHandoff: { _, _, _ in consumeHandoff() },
+                drainPushAuthenticatedHandoffs: { _, _ in drainHandoffs() },
+                addCrewInviteFavorite: { _, _, _ in },
+                pushHandoffStoreWaitTimeout: { 5.0 }
+            )
+        )
+    }
+
     // MARK: - #1: Zero-Click Nostr Identity/Route Hijack & Group Key Exfiltration
 
     @Test("#1: FriendInvite and CrewInvite Ed25519 co-signatures round-trip, coexist with route-refresh, and reject tampering")
@@ -690,65 +754,12 @@ struct Tier1BurnDownFixTests {
                 storedAt: Int(Date().timeIntervalSince1970)
             )
 
-            let locationModel = LocationChannelsModel(manager: viewModel.locationManager)
-            let publicChatModel = PublicChatModel(conversations: viewModel.conversations, myPeerIDProvider: { viewModel.meshService.myPeerID })
-            let privateInboxModel = PrivateInboxModel(conversations: viewModel.conversations)
-            let privateConversationModel = PrivateConversationModel(
-                chatViewModel: viewModel,
-                conversations: viewModel.conversations,
-                locationChannelsModel: locationModel,
-                peerIdentityStore: viewModel.peerIdentityStore,
-                hasLinkedDevicesProvider: { false }
-            )
-            let models = AppEnvironmentModels(
-                publicChatModel: publicChatModel,
-                privateInboxModel: privateInboxModel,
-                privateConversationModel: privateConversationModel,
-                verificationModel: VerificationModel(
-                    chatViewModel: viewModel,
-                    privateConversationModel: privateConversationModel,
-                    peerIdentityStore: viewModel.peerIdentityStore
-                ),
-                conversationUIModel: ConversationUIModel(
-                    chatViewModel: viewModel,
-                    privateConversationModel: privateConversationModel,
-                    conversations: viewModel.conversations
-                ),
-                composerAutocompleteModel: ComposerAutocompleteModel(chatViewModel: viewModel),
-                locationChannelsModel: locationModel,
-                peerListModel: PeerListModel(
-                    chatViewModel: viewModel,
-                    conversations: viewModel.conversations,
-                    locationChannelsModel: locationModel,
-                    peerIdentityStore: viewModel.peerIdentityStore,
-                    locationPresenceStore: viewModel.locationPresenceStore
-                ),
-                appChromeModel: AppChromeModel(
-                    chatViewModel: viewModel,
-                    privateInboxModel: privateInboxModel,
-                    onPanicWipe: {}
-                ),
-                boardAlertsModel: BoardAlertsModel(
-                    arrivals: Empty().eraseToAnyPublisher(),
-                    wipes: Empty().eraseToAnyPublisher(),
-                    dependencies: .init(isOwnPost: { _ in false }, emitSystemLine: { _, _ in })
-                ),
-                sharedContentImportModel: SharedContentImportModel(store: nil)
-            )
-            let coordinator = AppRouteCoordinator(
-                chatViewModel: viewModel,
-                models: models,
-                dependencies: .init(
-                    clearDeliveredNotifications: { _ in },
-                    clearDeliveredNotificationIDs: { _ in },
-                    consumePushAuthenticatedHandoff: { _, _, _ in nil },
-                    drainPushAuthenticatedHandoffs: { _, _ in
-                        drainCallCount += 1
-                        return [pendingHandoff]
-                    },
-                    addCrewInviteFavorite: { _, _, _ in },
-                    pushHandoffStoreWaitTimeout: { 5.0 }
-                )
+            let coordinator = makeRouteCoordinator(
+                viewModel: viewModel,
+                drainHandoffs: {
+                    drainCallCount += 1
+                    return [pendingHandoff]
+                }
             )
 
             // Trigger cold-launch drain while route store is still loading: must NOT drain yet.
@@ -765,6 +776,54 @@ struct Tier1BurnDownFixTests {
                     && viewModel.privateMessages(for: canonicalPeer).contains(where: { $0.content == "hello after cold launch" })
             }, timeout: TestConstants.settleTimeout))
             #expect(viewModel.privateMessages(for: PeerID(nostr_: bobNostr.publicKeyHex)).isEmpty)
+        }
+    }
+
+    @Test("Tapping a NIP-17 push opens the joined chat that got the message", arguments: [false, true])
+    func tappedNIP17PushOpensTheJoinedChat(hasSecondHandoff: Bool) async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let transport = MockTransport()
+            let (viewModel, _, _, suiteName) = try makeViewModel(transport: transport)
+            defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+            #expect(await viewModel.waitForBackgroundWakeStoresReady(timeoutSeconds: TestConstants.settleTimeout))
+
+            // A Bluetooth connection keeps the joined chat on the short ID,
+            // but the handoff names the contact by the Noise-key ID.
+            let noiseKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+            let stablePeerID = PeerID(hexData: noiseKey)
+            let shortPeerID = stablePeerID.toShort()
+            transport.connectedPeers.insert(shortPeerID)
+            transport.peerFingerprints[shortPeerID] = noiseKey.sha256Fingerprint()
+            let me = try #require(viewModel.currentNostrIdentity())
+            let sender = try NostrIdentity.generate()
+            let makeHandoff = { (rumorID: String) in
+                PushAuthenticatedHandoff(
+                    id: "handoff-\(rumorID)",
+                    recipientPubkeyHex: me.publicKeyHex,
+                    senderPubkeyHex: sender.publicKeyHex,
+                    peerID: stablePeerID.id,
+                    rumorID: rumorID,
+                    rumorTimestamp: Int(Date().timeIntervalSince1970),
+                    decryptedContent: "hello from push",
+                    storedAt: Int(Date().timeIntervalSince1970)
+                )
+            }
+            let tapped = makeHandoff("rumor-tapped")
+            let rest = hasSecondHandoff ? [makeHandoff("rumor-rest")] : []
+            let coordinator = makeRouteCoordinator(
+                viewModel: viewModel,
+                consumeHandoff: { tapped },
+                drainHandoffs: { rest }
+            )
+
+            coordinator.handle(.push(handoffID: tapped.id))
+
+            #expect(viewModel.selectedPrivateChatPeer == shortPeerID)
+            #expect(viewModel.privateMessages(for: shortPeerID).count == 1 + rest.count)
+            #expect(viewModel.conversations.unreadConversations.isEmpty)
+            let anchor = viewModel.conversations.activeSessionUnreadAnchor
+            #expect(anchor?.conversationID == .directPeer(shortPeerID))
+            #expect(anchor?.firstUnreadMessageID == "rumor-tapped")
         }
     }
 
