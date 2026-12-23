@@ -232,4 +232,20 @@ struct SharedContentHandoffTests {
         #expect(requestedGroupID == "group.chat.bitchat")
         #expect(available === context.defaults)
     }
+
+    #if os(macOS) || targetEnvironment(simulator)
+    @Test("macOS entitlements omit iOS-prefixed application-groups so cfprefsd never detaches")
+    func macOSEntitlementsOmitIOSPrefixedAppGroups() throws {
+        let entitlementsURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // bitchatTests
+            .deletingLastPathComponent() // repo root
+            .appendingPathComponent("bitchat/bitchat-macOS.entitlements")
+        let data = try Data(contentsOf: entitlementsURL)
+        let plist = try #require(
+            PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        )
+        let appGroups = plist["com.apple.security.application-groups"] as? [String] ?? []
+        #expect(appGroups.isEmpty)
+    }
+    #endif
 }

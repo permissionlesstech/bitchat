@@ -6,8 +6,8 @@
 // For more information, see <https://unlicense.org>
 //
 
-import Combine
 import Foundation
+import Observation
 import QuartzCore
 #if os(iOS)
 import UIKit
@@ -152,8 +152,9 @@ struct GlobeMotionGovernor {
 
 /// High-frequency camera state observed only by `GlobeCanvasView` and `GlobeCrosshairOverlay`,
 /// isolating 120 FPS drags, flings, and zooms from `GlobeView` and `GeohashPickerView`'s chrome overlays.
+@Observable
 @MainActor
-final class GlobeCameraState: ObservableObject {
+final class GlobeCameraState {
     fileprivate(set) var centerLat: Double
     fileprivate(set) var centerLon: Double
     fileprivate(set) var zoom: Double
@@ -184,7 +185,6 @@ final class GlobeCameraState: ObservableObject {
         let nextZoom = newZoom ?? zoom
         guard lat.isFinite, lon.isFinite, nextZoom.isFinite, nextZoom > 0 else { return }
         guard centerLat != lat || centerLon != lon || zoom != nextZoom else { return }
-        objectWillChange.send()
         centerLat = lat
         centerLon = lon
         zoom = nextZoom
@@ -192,25 +192,21 @@ final class GlobeCameraState: ObservableObject {
 
     fileprivate func setZoom(_ newZoom: Double) {
         guard newZoom.isFinite, newZoom > 0, zoom != newZoom else { return }
-        objectWillChange.send()
         zoom = newZoom
     }
 
     fileprivate func setInteracting(_ value: Bool) {
         guard isInteracting != value else { return }
-        objectWillChange.send()
         isInteracting = value
     }
 
     fileprivate func setAnimating(_ value: Bool) {
         guard isAnimating != value else { return }
-        objectWillChange.send()
         isAnimating = value
     }
 
     fileprivate func setMotionDetail(_ value: GlobeMotionDetail) {
         guard motionDetail != value else { return }
-        objectWillChange.send()
         motionDetail = value
     }
 }
@@ -218,25 +214,26 @@ final class GlobeCameraState: ObservableObject {
 /// Hoisted state for the interactive 3D globe: view center, zoom, geohash precision
 /// and the current selection. All mutation funnels through this class so rendering,
 /// gestures and buttons stay in sync.
+@Observable
 @MainActor
-final class GlobeState: ObservableObject {
+final class GlobeState {
     /// Observed by `GlobeCanvasView` and `GlobeCrosshairOverlay` for per-frame rendering
     /// without invalidating outer chrome or touch layers.
     let camera: GlobeCameraState
 
-    @Published private(set) var precision: Int
-    @Published private(set) var selectedGeohash = ""
+    private(set) var precision: Int
+    private(set) var selectedGeohash = ""
 
     private(set) var baseRadius: Double = 0
-    private(set) var screenMin: Double = 0
+    @ObservationIgnored private(set) var screenMin: Double = 0
 
     /// Pending cinematic intro target; consumed once the viewport is known.
-    private var introTarget: (lat: Double, lon: Double, precision: Int)?
+    @ObservationIgnored private var introTarget: (lat: Double, lon: Double, precision: Int)?
 
-    private var motion: Motion?
-    private var lastTick: CFTimeInterval?
-    private var governor = GlobeMotionGovernor()
-    private lazy var clock = GlobeFrameClock { [weak self] timestamp in
+    @ObservationIgnored private var motion: Motion?
+    @ObservationIgnored private var lastTick: CFTimeInterval?
+    @ObservationIgnored private var governor = GlobeMotionGovernor()
+    @ObservationIgnored private lazy var clock = GlobeFrameClock { [weak self] timestamp in
         self?.tick(timestamp)
     }
 
@@ -290,7 +287,6 @@ final class GlobeState: ObservableObject {
         guard baseRadius.isFinite, screenMin.isFinite, baseRadius > 0, screenMin > 0 else { return }
         let firstLayout = self.baseRadius <= 0
         if self.baseRadius != baseRadius {
-            objectWillChange.send()
             self.baseRadius = baseRadius
         }
         self.screenMin = screenMin

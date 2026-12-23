@@ -686,7 +686,7 @@ struct BLEServiceCoreTests {
         #expect(!ble.canDeliverSecurely(to: victimPeerID))
 
         let outbound = OutboundPacketTap()
-        ble._test_onOutboundPacket = { outbound.record($0) }
+        ble._test_onOutboundPacket = outbound.record
         let envelope = CourierEnvelope(
             recipientTag: CourierEnvelope.recipientTag(
                 noiseStaticKey: announcement.noisePublicKey,
@@ -1604,6 +1604,156 @@ struct BLEServiceCoreTests {
             shouldStartAdvertising: true,
             shouldAnnounceToSubscribedCentrals: true
         ))
+    }
+
+    @Test
+    func restoredAdvertisementMatchesBitChat_acceptsCBUUIDStringUUIDAndDataAndRejectsLocalNameOrForeignUUIDs() throws {
+        let uuidString = BLEService.serviceUUID.uuidString
+        let foundationUUID = try #require(UUID(uuidString: uuidString))
+
+        #expect(BLEService.restoredAdvertisementMatchesBitChat([
+            CBAdvertisementDataServiceUUIDsKey: [BLEService.serviceUUID]
+        ]))
+        #expect(BLEService.restoredAdvertisementMatchesBitChat([
+            CBAdvertisementDataServiceUUIDsKey: [uuidString]
+        ]))
+        #expect(BLEService.restoredAdvertisementMatchesBitChat([
+            CBAdvertisementDataServiceUUIDsKey: [uuidString.lowercased()]
+        ]))
+        #expect(BLEService.restoredAdvertisementMatchesBitChat([
+            CBAdvertisementDataServiceUUIDsKey: [foundationUUID]
+        ]))
+        #expect(BLEService.restoredAdvertisementMatchesBitChat([
+            CBAdvertisementDataServiceUUIDsKey: [BLEService.serviceUUID.data]
+        ]))
+
+        // Privacy rule: restored adverts carrying a Local Name must be restarted.
+        #expect(!BLEService.restoredAdvertisementMatchesBitChat([
+            CBAdvertisementDataServiceUUIDsKey: [BLEService.serviceUUID],
+            CBAdvertisementDataLocalNameKey: "leaked-name"
+        ]))
+        // Empty, malformed, or foreign UUIDs must trigger a restart.
+        #expect(!BLEService.restoredAdvertisementMatchesBitChat([:]))
+        #expect(!BLEService.restoredAdvertisementMatchesBitChat([
+            CBAdvertisementDataServiceUUIDsKey: []
+        ]))
+        #expect(!BLEService.restoredAdvertisementMatchesBitChat([
+            CBAdvertisementDataServiceUUIDsKey: ["not-a-valid-uuid"]
+        ]))
+        #expect(!BLEService.restoredAdvertisementMatchesBitChat([
+            CBAdvertisementDataServiceUUIDsKey: [
+                BLEService.serviceUUID,
+                CBUUID(string: "0000180F-0000-1000-8000-00805F9B34FB")
+            ]
+        ]))
+    }
+
+    @Test
+    func noiseHandshakeCompletingViaRelayBeforeDirectCopyStillAuthenticatesBoundDirectLink() async throws {
+        let ble = makeService()
+        let relayPeerID = PeerID(str: "1122334455667788")
+        let relayLink = "central-relay"
+        let directLink = "central-direct-peer"
+        let lateDirectLink = "central-direct-peer-late"
+
+        let remoteNoise = makeNoiseService()
+        let announcement = AnnouncementPacket(
+            nickname: "peer",
+            noisePublicKey: remoteNoise.getStaticPublicKeyData(),
+            signingPublicKey: remoteNoise.getSigningPublicKeyData(),
+            directNeighbors: nil
+        )
+        let remotePeerID = PeerID(publicKey: announcement.noisePublicKey)
+
+        ble._test_seedConnectedPeer(relayPeerID, nickname: "relay")
+        ble._test_bindCentral(relayLink, to: relayPeerID)
+        ble._test_seedConnectedPeer(remotePeerID, nickname: "peer")
+        ble._test_bindCentral(directLink, to: remotePeerID)
+        ble._test_bindCentral(lateDirectLink, to: remotePeerID)
+
+        // Start Noise XX from `ble` toward `remotePeerID`; `remoteNoise` replies with msg 2.
+        let message1 = try ble._test_noiseInitiateHandshake(with: remotePeerID)
+        let message2 = try #require(
+            try remoteNoise.processHandshakeMessage(from: ble.myPeerID, message: message1)
+        )
+        let tsMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        let senderData = try #require(Data(hexString: remotePeerID.id))
+        let recipientData = try #require(Data(hexString: ble.myPeerID.id))
+
+        let relayedMsg2 = BitchatPacket(
+            type: MessageType.noiseHandshake.rawValue,
+            senderID: senderData,
+            recipientID: recipientData,
+            timestamp: tsMs,
+            payload: message2,
+            signature: nil,
+            ttl: 6
+        )
+        let directMsg2 = BitchatPacket(
+            type: MessageType.noiseHandshake.rawValue,
+            senderID: senderData,
+            recipientID: recipientData,
+            timestamp: tsMs,
+            payload: message2,
+            signature: nil,
+            ttl: 7
+        )
+
+        // Relayed copy wins the race first and completes the Noise session;
+        // direct copy on `remotePeerID`'s bound link arrives right afterward.
+        ble._test_ingestFrame(relayedMsg2, link: .central(relayLink))
+        ble._test_fenceEngine()
+        let established = await TestHelpers.waitUntil(
+            { ble.canDeliverSecurely(to: remotePeerID) },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(established)
+        ble._test_fenceEngine()
+        // Relay link must never be marked Noise-authenticated for remotePeerID.
+        #expect(!ble._test_isNoiseAuthenticatedCentral(relayLink, for: remotePeerID))
+        #expect(!ble._test_isNoiseAuthenticatedCentral(directLink, for: remotePeerID))
+        #expect(!ble._test_isNoiseAuthenticatedCentral(lateDirectLink, for: remotePeerID))
+
+        // Direct duplicate of the exact completing handshake packet lands on
+        // remotePeerID's bound direct link and promotes it.
+        ble._test_ingestFrame(directMsg2, link: .central(directLink))
+        ble._test_fenceEngine()
+        #expect(!ble._test_isNoiseAuthenticatedCentral(relayLink, for: remotePeerID))
+        #expect(ble._test_isNoiseAuthenticatedCentral(directLink, for: remotePeerID))
+
+        // Even after the short 3s ingress dedup window expires, a late direct
+        // duplicate of the exact completing handshake packet still promotes a
+        // bound direct link before `messageDeduplicator` drops it.
+        ble.onEngine { ble.ingressLinks.removeAll() }
+        ble._test_ingestFrame(directMsg2, link: .central(lateDirectLink))
+        ble._test_fenceEngine()
+        #expect(ble._test_isNoiseAuthenticatedCentral(lateDirectLink, for: remotePeerID))
+
+        // A follow-up verified direct announce on `directLink` must NOT tear down
+        // the freshly established session.
+        let outbound = OutboundPacketTap()
+        ble._test_onOutboundPacket = outbound.record
+        let payload = try #require(announcement.encode())
+        let unsignedAnnounce = BitchatPacket(
+            type: MessageType.announce.rawValue,
+            senderID: senderData,
+            recipientID: nil,
+            timestamp: tsMs + 72,
+            payload: payload,
+            signature: nil,
+            ttl: 7
+        )
+        let signedAnnounce = try #require(remoteNoise.signPacket(unsignedAnnounce))
+        ble._test_ingestFrame(signedAnnounce, link: .central(directLink))
+        ble._test_fenceEngine()
+
+        let toreDown = await TestHelpers.waitUntil(
+            { !ble.canDeliverSecurely(to: remotePeerID) },
+            timeout: TestConstants.negativeWaitWindow
+        )
+        #expect(!toreDown)
+        #expect(ble.canDeliverSecurely(to: remotePeerID))
+        #expect(outbound.count(ofType: .noiseHandshake) == 0)
     }
 
     /// Pings are unsigned, so their claimed sender is attacker-controlled.
