@@ -35,7 +35,7 @@ struct BLESourceRouteWaitTests {
         ble.meshTopology.updateNeighbors(for: hopData, neighbors: [ble.myPeerIDData, destinationData])
         ble.meshTopology.updateNeighbors(for: destinationData, neighbors: [hopData])
         ble.onEngine {
-            ble.sourceRouteFailures = BLESourceRouteFailureCache(config: .init(
+            ble.engine.sourceRouteFailures = BLESourceRouteFailureCache(config: .init(
                 confirmationWindowSeconds: 0,
                 suppressionSeconds: TestConstants.unlosableInterval
             ))
@@ -88,7 +88,7 @@ struct BLESourceRouteWaitTests {
         let ble = try makeService()
 
         #expect(isRouted(ble.applyRouteIfAvailable(packet(.noiseHandshake, from: ble, timestamp: 1), to: destination)))
-        ble.onEngine { ble.sourceRouteFailures.stopAwaiting(.handshake, from: destination) }
+        ble.onEngine { ble.engine.sourceRouteFailures.stopAwaiting(.handshake, from: destination) }
         #expect(isRouted(ble.applyRouteIfAvailable(packet(.noiseHandshake, from: ble, timestamp: 2), to: destination)))
     }
 

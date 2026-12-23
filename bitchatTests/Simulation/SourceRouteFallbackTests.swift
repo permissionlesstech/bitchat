@@ -115,7 +115,7 @@ private final class RoutedLine {
         // still unconfirmed at the next routing decision counts as failed.
         // Replacing the cache also forgets the warm-up traffic.
         sender.onEngine {
-            sender.sourceRouteFailures = BLESourceRouteFailureCache(config: .init(
+            sender.engine.sourceRouteFailures = BLESourceRouteFailureCache(config: .init(
                 confirmationWindowSeconds: 0,
                 suppressionSeconds: TestConstants.unlosableInterval
             ))
