@@ -1623,6 +1623,59 @@ struct CashuWalletTests {
         #expect(store.spendableBalance(unit: "sat") == 24)
     }
 
+    @Test @MainActor func spentProofMissingFromTheClaimedInputsIsClaimedOnlyByItsConfirmedClaim() throws {
+        let mint = try MockCashuMint()
+        let (store, cleanup) = Self.makeUnconfirmedClaimStore(mint: mint)
+        defer { cleanup() }
+        let proof = try mint.mintProof(amount: 8, secret: "older-than-the-listed-inputs-8")
+        let token = try Self.unconfirmedClaimToken([proof])
+        // The wallet lists only its newest inputs. This one is no longer among them.
+        #expect(store.claimedInputProofIDs.isEmpty)
+
+        func status(
+            sentTokenID: String? = nil,
+            claimTransactionID: String? = nil,
+            entry direction: CashuWalletTransaction.Direction,
+            _ state: CashuWalletTransaction.State
+        ) -> CashuWalletStore.TokenClaimStatus {
+            store.proofs = [
+                StoredCashuProof(
+                    mintURL: Self.unconfirmedClaimMintURL,
+                    unit: "sat",
+                    proof: proof,
+                    status: .spent,
+                    dleqVerifiedOffline: false,
+                    addedAt: Date(timeIntervalSince1970: 1_800_000_000),
+                    sentTokenID: sentTokenID,
+                    claimTransactionID: claimTransactionID
+                )
+            ]
+            store.transactions = [
+                CashuWalletTransaction(
+                    id: "entry",
+                    direction: direction,
+                    amount: 8,
+                    unit: "sat",
+                    mintURL: Self.unconfirmedClaimMintURL,
+                    memo: nil,
+                    peerNickname: nil,
+                    tokenString: token,
+                    timestamp: Date(timeIntervalSince1970: 1_800_000_000),
+                    state: state
+                )
+            ]
+            return store.tokenClaimStatus(token)
+        }
+
+        #expect(status(claimTransactionID: "entry", entry: .received, .confirmed) == .claimed)
+        // The mint said that somebody else spent it first.
+        #expect(status(claimTransactionID: "entry", entry: .received, .failed) == .unclaimed)
+        // The wallet sent it, and the recipient redeemed it.
+        #expect(status(sentTokenID: "entry", entry: .sent, .confirmed) == .unclaimed)
+        // Nothing links the proof to the entry, so the token string alone does not decide.
+        #expect(status(entry: .received, .confirmed) == .unclaimed)
+    }
+
     @Test @MainActor func tokenLockedToAnotherKeyIsNotSavedOffline() async throws {
         let mint = try MockCashuMint()
         let (store, cleanup) = Self.makeUnconfirmedClaimStore(mint: mint)

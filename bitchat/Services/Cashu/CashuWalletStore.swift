@@ -491,6 +491,11 @@ final class CashuWalletStore {
         // Saved offline as received. Nothing says the mint issued them or still honours them.
         var savedUnconfirmed = Set<String>()
         confirmed.reserveCapacity(proofs.count + claimedInputSet.count)
+        // `claimedInputProofIDs` keeps only the newest inputs. For an older one, the confirmed
+        // history entry of its claim says that this wallet took it.
+        let confirmedClaimIDs = Set(
+            transactions.filter { $0.direction == .received && $0.state == .confirmed }.map(\.id)
+        )
         for stored in proofs {
             switch stored.status {
             case .unspent:
@@ -501,7 +506,11 @@ final class CashuWalletStore {
                 // Outbound `.pendingSend` and `.spent` proofs (unless actually claimed inbound
                 // and recorded in `claimedInputProofIDs`) must not mark sender bubbles as claimed.
                 if !claimedInputSet.contains(stored.id) {
-                    outboundOrUnclaimedIDs.insert(stored.id)
+                    if stored.status == .spent, let claimID = stored.claimTransactionID, confirmedClaimIDs.contains(claimID) {
+                        confirmed.insert(stored.id)
+                    } else {
+                        outboundOrUnclaimedIDs.insert(stored.id)
+                    }
                 }
             }
         }
