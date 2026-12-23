@@ -820,6 +820,33 @@ struct BridgeServiceTests {
         #expect(fixture.service.bridgedPeerCount == 0)
     }
 
+    @Test func radioCopyTagIsKnownForAsManyMessagesAsTheTimelineHolds() throws {
+        let fixture = Fixture(enabled: true)
+        fixture.service.refreshRendezvous()
+        func hearRadioPacket(_ index: Int) throws -> (content: String, tag: String) {
+            let content = "busy mesh \(index)"
+            let radioMessageID = stableID(content: content)
+            let tag = try #require(MeshMessageIdentity.radioCopyTag(signature: Data("signature \(index)".utf8)))
+            fixture.radioCopyTags[radioMessageID] = tag
+            fixture.service.handleAuthenticatedRadioMessage(messageID: radioMessageID)
+            return (content, tag)
+        }
+
+        // The oldest message is still the first row of a full timeline.
+        let oldest = try hearRadioPacket(0)
+        for index in 1..<TransportConfig.meshTimelineCap {
+            _ = try hearRadioPacket(index)
+        }
+        fixture.service.handleRendezvousEvent(
+            try makeTaggedEvent(content: oldest.content, radioCopyTag: oldest.tag)
+        )
+        fixture.fireScheduledTimers()
+
+        // The timeline knows message IDs only. It cannot answer for a tag.
+        #expect(fixture.injected.isEmpty)
+        #expect(fixture.broadcasts.isEmpty)
+    }
+
     @Test func taggedBridgedCopyIsReplacedWhenItsRadioPacketArrives() throws {
         let fixture = Fixture(enabled: true)
         fixture.service.refreshRendezvous()

@@ -231,6 +231,9 @@ final class BridgeService {
     /// Authenticated radio IDs observed this session. These close the
     /// bridge-first race even before the UI pipeline flushes its radio row.
     @ObservationIgnored private var observedRadioMessageIDs: BoundedIDSet
+    /// The radio-copy tags of those messages, as hints. The timeline lookup
+    /// knows message IDs only, so this set is as large as the timeline.
+    @ObservationIgnored private var observedRadioCopyTags: BoundedIDSet
     /// event ID -> untrusted radio hint. Event IDs own bridge
     /// dedup; this bounded reverse index is used only to replace bridge rows
     /// after the genuine radio packet has authenticated successfully.
@@ -308,6 +311,7 @@ final class BridgeService {
         self.injectedMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         self.receivedEventIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         self.observedRadioMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
+        self.observedRadioCopyTags = BoundedIDSet(capacity: TransportConfig.meshTimelineCap)
         self.privacyModeCancellable = Self.subscribePrivacyModeChanges(
             center: notificationCenter,
             service: self
@@ -402,6 +406,7 @@ final class BridgeService {
         injectedMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         receivedEventIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
         observedRadioMessageIDs = BoundedIDSet(capacity: Limits.maxTrackedEventIDs)
+        observedRadioCopyTags = BoundedIDSet(capacity: TransportConfig.meshTimelineCap)
         injectedRadioAliases.removeAll(keepingCapacity: false)
         injectedEventIDsByRadioID.removeAll(keepingCapacity: false)
         injectedRadioAliasOrder.removeAll(keepingCapacity: false)
@@ -705,11 +710,14 @@ final class BridgeService {
     /// origin-spoof vulnerability.
     func handleAuthenticatedRadioMessage(messageID: String) {
         guard !messageID.isEmpty else { return }
-        recordAuthenticatedRadioCopy(messageID)
+        observedRadioMessageIDs.insert(messageID)
+        removeBridgedCopies(claiming: messageID)
         // A current sender's bridged copy names the radio packet by its tag,
         // not by the coordinates that derive `messageID`.
         if let tag = radioCopyTag?(messageID).flatMap(MeshMessageIdentity.normalizedRadioCopyTag) {
-            recordAuthenticatedRadioCopy(Self.radioCopyHint(forTag: tag))
+            let hint = Self.radioCopyHint(forTag: tag)
+            observedRadioCopyTags.insert(hint)
+            removeBridgedCopies(claiming: hint)
         }
     }
 
@@ -720,9 +728,7 @@ final class BridgeService {
         "tag:" + tag
     }
 
-    private func recordAuthenticatedRadioCopy(_ hint: String) {
-        observedRadioMessageIDs.insert(hint)
-
+    private func removeBridgedCopies(claiming hint: String) {
         guard let eventIDs = injectedEventIDsByRadioID.removeValue(forKey: hint),
               !eventIDs.isEmpty else { return }
         for eventID in eventIDs {
@@ -930,8 +936,10 @@ final class BridgeService {
         return true
     }
 
-    private func radioCopyAlreadyPresent(_ messageID: String) -> Bool {
-        observedRadioMessageIDs.contains(messageID) || (isMessageSeenLocally?(messageID) ?? false)
+    private func radioCopyAlreadyPresent(_ hint: String) -> Bool {
+        observedRadioMessageIDs.contains(hint)
+            || observedRadioCopyTags.contains(hint)
+            || (isMessageSeenLocally?(hint) ?? false)
     }
 
     private func recordRadioAlias(
