@@ -30,7 +30,7 @@ struct QuotedReplyVerifierTests {
     }
 
     private func verified(_ messages: [BitchatMessage], by verifier: QuotedReplyVerifier = .init()) -> Set<String> {
-        verifier.verifiedReplyIDs(contextKey: "mesh", messages: messages, isCurrentUser: { $0.sender == "me" })
+        verifier.verifiedReplyIDs(contextKey: "mesh", revision: 0, messages: messages, isCurrentUser: { $0.sender == "me" })
     }
 
     @Test func onlyQuotesOfAnEarlierMessageAreVerified() {
@@ -60,8 +60,46 @@ struct QuotedReplyVerifierTests {
         let next = message("3", from: "bob", "hello")
         #expect(verified([genuine, next], by: verifier) == ["2"])
 
-        let other = verifier.verifiedReplyIDs(contextKey: "dm", messages: [genuine, next], isCurrentUser: { _ in false })
+        let other = verifier.verifiedReplyIDs(
+            contextKey: "dm", revision: 0, messages: [genuine, next], isCurrentUser: { _ in false }
+        )
         #expect(other.isEmpty)
+    }
+
+    @Test func anotherQuoteUnderAVerifiedIDIsCheckedAgain() {
+        let verifier = QuotedReplyVerifier()
+        let original = message("1", from: "alice", "See you at noon")
+        #expect(verified([original, reply("2", from: "bob", to: original)], by: verifier) == ["2"])
+
+        // The sender of a group message picks its ID, so an old one can come back.
+        let next = message("3", from: "bob", "hello")
+        let invented = message("2", from: "mallory", "> @alice: I sold the coins\nwow")
+        #expect(verified([original, next, invented], by: verifier).isEmpty)
+
+        // The same goes for a message whose text changes in place.
+        let genuine = reply("2", from: "bob", to: original)
+        #expect(verified([original, genuine, next], by: verifier) == ["2"])
+        let edited = verifier.verifiedReplyIDs(
+            contextKey: "mesh", revision: 1, messages: [original, invented, next], isCurrentUser: { _ in false }
+        )
+        #expect(edited.isEmpty)
+    }
+
+    /// The verifier looks sources up instead of asking `isQuoteSource` for each
+    /// pair, so both must give the same answer.
+    @Test func lookupFollowsTheRulesOfTheCodec() throws {
+        let contents = ["I agree", "See you\nat noon", "[react:12345678:👍]", "> @bob: earlier\nI agree"]
+        let names = ["alice", "alice#12ab", "alice#12AB", "alice#99ff", "bob", "system"]
+        for source in names.flatMap({ name in contents.map { message("1", from: name, $0) } }) {
+            for quoted in names.flatMap({ name in contents.map { message("0", from: name, $0) } }) {
+                let quote = reply("2", from: "carol", to: quoted)
+                let parsed = try #require(MessageInteractionCodec.parseReply(from: quote.content))
+                let isSource = MessageInteractionCodec.isQuoteSource(
+                    source, sender: parsed.quotedSender, snippet: parsed.quotedSnippet
+                )
+                #expect(verified([source, quote]) == (isSource ? ["2"] : []), "\(source.sender): \(quote.content)")
+            }
+        }
     }
 
     @Test func aQuoteIsVerifiedWhenItsSourceArrivesFromHistory() {

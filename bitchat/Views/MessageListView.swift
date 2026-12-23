@@ -248,6 +248,7 @@ private struct MessageListContentView: View {
         )
         let verifiedReplyIDs = quoteVerifier.verifiedReplyIDs(
             contextKey: contextKey,
+            revision: timelineRevision,
             messages: messages,
             isCurrentUser: { conversationUIModel.isSentByCurrentUser($0) }
         )
