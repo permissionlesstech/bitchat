@@ -2317,6 +2317,82 @@ struct PrivateConversationModelTests {
         }
     }
 
+    @Test("Nostr-blocking a contact immediately drops open DM header and ContactDetailSheet availability from Nostr to offline")
+    func nostrBlockDropsOpenConversationAndContactSheetAvailabilityImmediately() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let keychain = MockKeychain()
+            let idBridge = NostrIdentityBridge(keychain: keychain)
+            let identityManager = SecureIdentityStateManager(keychain)
+            let storageSuite = "priv-conv-nostr-block-avail-\(UUID().uuidString)"
+            let storage = UserDefaults(suiteName: storageSuite) ?? .standard
+            storage.removePersistentDomain(forName: storageSuite)
+            defer { storage.removePersistentDomain(forName: storageSuite) }
+
+            let conversations = ConversationStore()
+            let vm = ChatViewModel(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: identityManager,
+                transport: MockTransport(),
+                conversations: conversations,
+                locationManager: LocationChannelManager(storage: storage),
+                userDefaults: storage,
+                panicMediaWipe: {}
+            )
+            let model = PrivateConversationModel(
+                chatViewModel: vm,
+                conversations: conversations,
+                locationChannelsModel: LocationChannelsModel(manager: LocationChannelManager(storage: storage)),
+                peerIdentityStore: PeerIdentityStore()
+            )
+
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            let fullPeerID = PeerID(hexData: noiseKey)
+            let peerNostr = try NostrIdentity.generate()
+            let alternateRouteNostr = try NostrIdentity.generate()
+            #expect(FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: peerNostr.npub,
+                peerNickname: "OpenChatAlice"
+            ))
+            #expect(vm.nostrPeerRouteStore.upsert(
+                noisePublicKey: noiseKey,
+                nostrPubkey: alternateRouteNostr.publicKeyHex,
+                nickname: "OpenChatAlice"
+            ))
+            defer {
+                FavoritesPersistenceService.shared.updatePeerFavoritedUs(peerNoisePublicKey: noiseKey, favorited: false)
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
+            }
+
+            conversations.setSelectedPrivatePeer(fullPeerID)
+            let initialAvailability = await TestHelpers.waitUntil({
+                let avail = model.selectedHeaderState?.availability
+                return avail == .nostrAvailable || avail == .nostrQueued
+            }, timeout: TestConstants.settleTimeout)
+            #expect(initialAvailability)
+
+            let summaryBefore = model.contactProfileSummary(for: fullPeerID, fallbackDisplayName: "OpenChatAlice")
+            #expect(summaryBefore.availability == .nostrAvailable || summaryBefore.availability == .nostrQueued)
+
+            // Nostr-blocking the peer must refresh `selectedHeaderState` and `contactProfileSummary` to `.offline`.
+            identityManager.setNostrBlocked(peerNostr.publicKeyHex, isBlocked: true)
+            let droppedToOffline = await TestHelpers.waitUntil({
+                model.selectedHeaderState?.availability == .offline
+            }, timeout: TestConstants.settleTimeout)
+            #expect(droppedToOffline)
+            #expect(model.contactProfileSummary(for: fullPeerID, fallbackDisplayName: "OpenChatAlice").availability == .offline)
+
+            // Unblocking restores Nostr availability.
+            identityManager.setNostrBlocked(peerNostr.publicKeyHex, isBlocked: false)
+            let restoredNostr = await TestHelpers.waitUntil({
+                let avail = model.selectedHeaderState?.availability
+                return avail == .nostrAvailable || avail == .nostrQueued
+            }, timeout: TestConstants.settleTimeout)
+            #expect(restoredNostr)
+        }
+    }
+
     @Test("auto-listen policy resolves offline favorites/routes and clears on chat delete, group leave, and identity replacement")
     func autoListenPolicyOfflineStoresAndLifecycleCleanup() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {

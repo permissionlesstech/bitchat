@@ -155,10 +155,6 @@ final class NostrPeerRouteStore {
         routes[noiseKey]?.nostrPubkeyHex
     }
 
-    func nostrPubkeyHex(forPeerID peerID: PeerID) -> String? {
-        route(forPeerID: peerID)?.nostrPubkeyHex
-    }
-
     func route(forPeerID peerID: PeerID) -> Route? {
         if (peerID.prefix == .empty || peerID.prefix == .noise),
            peerID.isNoiseKeyHex,

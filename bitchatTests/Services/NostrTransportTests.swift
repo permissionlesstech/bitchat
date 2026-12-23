@@ -2172,6 +2172,193 @@ struct NostrTransportTests {
         #expect(completed.last?.suppressed == true)
         withExtendedLifetime(transport) {}
     }
+
+    @Test("Blocking a mutual favorite by Nostr pubkey or Noise fingerprint immediately drops NostrTransport reachability and recipient resolution")
+    @MainActor
+    func blockNotificationDropsMutualFavoriteReachabilityAndRecipientNpub() async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            let keychain = MockKeychain()
+            let idBridge = NostrIdentityBridge(keychain: keychain)
+            let identityManager = SecureIdentityStateManager(keychain)
+            let sender = try NostrIdentity.generate()
+            _ = try idBridge.importNostrIdentity(sender)
+
+            let recipient = try NostrIdentity.generate()
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            let fullPeerID = PeerID(hexData: noiseKey)
+            let shortPeerID = PeerID(publicKey: noiseKey)
+            let fingerprint = noiseKey.sha256Fingerprint()
+
+            #expect(FavoritesPersistenceService.shared.establishMutualFavorite(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: recipient.npub,
+                peerNickname: "MutualAlice"
+            ))
+            defer {
+                FavoritesPersistenceService.shared.updatePeerFavoritedUs(peerNoisePublicKey: noiseKey, favorited: false)
+                FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey)
+            }
+
+            let storageSuite = "nostr-transport-block-\(UUID().uuidString)"
+            let storage = UserDefaults(suiteName: storageSuite) ?? .standard
+            storage.removePersistentDomain(forName: storageSuite)
+            defer { storage.removePersistentDomain(forName: storageSuite) }
+
+            let vm = ChatViewModel(
+                keychain: keychain,
+                idBridge: idBridge,
+                identityManager: identityManager,
+                transport: MockTransport(),
+                locationManager: LocationChannelManager(storage: storage),
+                userDefaults: storage,
+                panicMediaWipe: {}
+            )
+            let nostr = try #require(vm.messageRouter.nostrTransport)
+
+            let initiallyReachable = await TestHelpers.waitUntil({
+                nostr.isPeerReachable(fullPeerID) && nostr.isPeerReachable(shortPeerID)
+            }, timeout: TestConstants.settleTimeout)
+            #expect(initiallyReachable)
+            #expect(nostr.resolveRecipientNpub(for: fullPeerID) != nil)
+            #expect(vm.hasDirectNostrRoute(for: fullPeerID))
+
+            // 1. Nostr-blocking from a feed drops reachability, recipient npub, and hasDirectNostrRoute immediately.
+            identityManager.setNostrBlocked(recipient.publicKeyHex, isBlocked: true)
+            let droppedOnNostrBlock = await TestHelpers.waitUntil({
+                !nostr.isPeerReachable(fullPeerID) && !nostr.isPeerReachable(shortPeerID)
+            }, timeout: TestConstants.settleTimeout)
+            #expect(droppedOnNostrBlock)
+            #expect(nostr.resolveRecipientNpub(for: fullPeerID) == nil)
+            #expect(nostr.resolveRecipientNpub(for: shortPeerID) == nil)
+            #expect(!vm.hasDirectNostrRoute(for: fullPeerID))
+
+            // Unblocking restores reachability.
+            identityManager.setNostrBlocked(recipient.publicKeyHex, isBlocked: false)
+            let restoredAfterNostrUnblock = await TestHelpers.waitUntil({
+                nostr.isPeerReachable(fullPeerID) && nostr.isPeerReachable(shortPeerID)
+            }, timeout: TestConstants.settleTimeout)
+            #expect(restoredAfterNostrUnblock)
+            #expect(nostr.resolveRecipientNpub(for: fullPeerID) != nil)
+            #expect(vm.hasDirectNostrRoute(for: fullPeerID))
+
+            // 2. Also verify learned NostrPeerRouteStore contact loses hasDirectNostrRoute and NostrTransport reachability on Nostr block.
+            let routeNoiseKey = TestHelpers.generateRandomData(length: 32)
+            let routeFullID = PeerID(hexData: routeNoiseKey)
+            let routeShortID = PeerID(publicKey: routeNoiseKey)
+            let routePeer = try NostrIdentity.generate()
+            #expect(vm.nostrPeerRouteStore.upsert(
+                noisePublicKey: routeNoiseKey,
+                nostrPubkey: routePeer.publicKeyHex,
+                nickname: "LearnedBob"
+            ))
+            let routeReady = await TestHelpers.waitUntil({
+                nostr.isPeerReachable(routeFullID) && vm.hasDirectNostrRoute(for: routeShortID)
+            }, timeout: TestConstants.settleTimeout)
+            #expect(routeReady)
+
+            identityManager.setNostrBlocked(routePeer.publicKeyHex, isBlocked: true)
+            let routeDropped = await TestHelpers.waitUntil({
+                !nostr.isPeerReachable(routeFullID)
+                    && !nostr.isPeerReachable(routeShortID)
+                    && !vm.hasDirectNostrRoute(for: routeFullID)
+                    && !vm.hasDirectNostrRoute(for: routeShortID)
+            }, timeout: TestConstants.settleTimeout)
+            #expect(routeDropped)
+
+            // 3. Fingerprint-blocking the mutual favorite directly on identityManager also drops NostrTransport reachability.
+            identityManager.setBlocked(fingerprint, isBlocked: true)
+            NotificationCenter.default.post(
+                name: SecureIdentityStateManager.blockedUsersDidChangeNotification,
+                object: nil
+            )
+            let droppedOnFPBlock = await TestHelpers.waitUntil({
+                !nostr.isPeerReachable(fullPeerID) && nostr.resolveRecipientNpub(for: fullPeerID) == nil
+            }, timeout: TestConstants.settleTimeout)
+            #expect(droppedOnFPBlock)
+
+            // 4. Multi-key contact (mutual favorite stores npub A, signed route exchange stores npub B,
+            // and shared group binding stores npub C for the same Noise key): blocking npub A terminally
+            // rejects recipient resolution and strips supplemental routes B and C (never falling back to B/C),
+            // and blocking npub B also suppresses Nostr reachability for the favorite.
+            identityManager.setBlocked(fingerprint, isBlocked: false)
+            NotificationCenter.default.post(
+                name: SecureIdentityStateManager.blockedUsersDidChangeNotification,
+                object: nil
+            )
+
+            let signingKey = TestHelpers.generateRandomData(length: 32)
+            let alternateRouteB = try NostrIdentity.generate()
+            let groupRouteC = try NostrIdentity.generate()
+            identityManager.upsertCryptographicIdentity(
+                fingerprint: fingerprint,
+                noisePublicKey: noiseKey,
+                signingPublicKey: signingKey,
+                claimedNickname: "MutualAlice"
+            )
+            #expect(vm.nostrPeerRouteStore.upsert(
+                noisePublicKey: noiseKey,
+                nostrPubkey: alternateRouteB.publicKeyHex,
+                nickname: "MutualAlice"
+            ))
+            let myFP = vm.myNoiseFingerprint()
+            let groupID = Data(repeating: 0x4E, count: 16)
+            let group = BitchatGroup(
+                groupID: groupID,
+                name: "MultiKeyGroup",
+                epoch: 1,
+                members: [
+                    GroupMember(fingerprint: myFP, signingKey: TestHelpers.generateRandomData(length: 32), nickname: "Me"),
+                    GroupMember(fingerprint: fingerprint, signingKey: signingKey, nickname: "MutualAlice")
+                ],
+                creatorFingerprint: myFP
+            )
+            #expect(vm.groupStore.upsert(group, key: Data(repeating: 0xAA, count: BitchatGroup.keyLength)))
+            #expect(vm.groupStore.recordVerifiedMemberNostrPubkey(
+                groupID: groupID,
+                memberFingerprint: fingerprint,
+                signingKey: signingKey,
+                nostrPubkeyHex: groupRouteC.publicKeyHex
+            ))
+
+            let multiKeyReady = await TestHelpers.waitUntil({
+                nostr.isPeerReachable(fullPeerID)
+                    && vm.computedDirectNostrRoutes()[fullPeerID] == alternateRouteB.publicKeyHex.lowercased()
+            }, timeout: TestConstants.settleTimeout)
+            #expect(multiKeyReady)
+
+            // Blocking favorite npub A must reject terminally without rerouting to supplemental B or C.
+            identityManager.setNostrBlocked(recipient.publicKeyHex, isBlocked: true)
+            let rejectedOnBlockedFavorite = await TestHelpers.waitUntil({
+                !nostr.isPeerReachable(fullPeerID)
+                    && !nostr.isPeerReachable(shortPeerID)
+                    && vm.computedDirectNostrRoutes()[fullPeerID] == nil
+                    && vm.computedDirectNostrRoutes()[shortPeerID] == nil
+            }, timeout: TestConstants.settleTimeout)
+            #expect(rejectedOnBlockedFavorite)
+            #expect(nostr.resolveRecipientNpub(for: fullPeerID) == nil)
+            #expect(nostr.resolveRecipientNpub(for: shortPeerID) == nil)
+            #expect(!nostr.canSendFavoriteNotification(to: fullPeerID))
+            #expect(!vm.hasDirectNostrRoute(for: fullPeerID))
+            #expect(!vm.hasDirectNostrRoute(for: shortPeerID))
+
+            // Unblocking A restores reachability; blocking supplemental B also suppresses the contact.
+            identityManager.setNostrBlocked(recipient.publicKeyHex, isBlocked: false)
+            let restoredMultiKey = await TestHelpers.waitUntil({
+                nostr.isPeerReachable(fullPeerID) && nostr.resolveRecipientNpub(for: fullPeerID) == recipient.npub
+            }, timeout: TestConstants.settleTimeout)
+            #expect(restoredMultiKey)
+
+            identityManager.setNostrBlocked(alternateRouteB.publicKeyHex, isBlocked: true)
+            let rejectedOnBlockedSupplemental = await TestHelpers.waitUntil({
+                !nostr.isPeerReachable(fullPeerID)
+                    && !nostr.isPeerReachable(shortPeerID)
+                    && nostr.resolveRecipientNpub(for: fullPeerID) == nil
+                    && nostr.resolveRecipientNpub(for: shortPeerID) == nil
+                    && !vm.hasDirectNostrRoute(for: fullPeerID)
+            }, timeout: TestConstants.settleTimeout)
+            #expect(rejectedOnBlockedSupplemental)
+        }
+    }
 }
 
 private enum NostrTransportTestError: Error {
