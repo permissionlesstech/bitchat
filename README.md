@@ -37,7 +37,7 @@ This project is released into the public domain. See the [LICENSE](LICENSE) file
 - **Lock-Screen Push-to-Talk**: System-integrated hold-to-talk on iOS via Apple's `PushToTalk` framework (`PTChannelManager` / `SystemPTTChannelManager`) with Dynamic Island and headset controls (automatically unpinned and redacted in Stealth Mode)
 - **Cashu Ecash Wallet**: Optional Chaumian ecash wallet (NUT-01/02/03/07/09/12) routed over Tor
 - **Backup & Device Linking**: Passphrase-encrypted portable identity backups (`IdentityRecoveryKit`) and short-lived copy/paste encrypted device-linking codes protected by a 24-character pairing code (`DeviceLinkingService`)
-- **Opt-In Background Push Notifications**: Zero-knowledge APNs wake-ups (Everyday Mode only, off by default) decrypted locally on-device by the Notification Service Extension
+- **Opt-In Background Push Notifications**: Content-blind APNs wake-ups (Everyday Mode only, off by default) decrypted locally on-device by the Notification Service Extension
 - **IRC-Style Commands**: Familiar `/slap`, `/msg`, `/who` style interface
 - **Universal App**: Native support for iOS and macOS (including adaptive two-column master-detail split layout and keyboard shortcuts on wide macOS windows)
 - **Emergency Panic Wipe**: Available in Settings; in Stealth Mode (and 1.x upgrades until changed), triple-tapping the top header bar opens a confirmation alert before wiping all local keys, history, media, wallet data, and active state
