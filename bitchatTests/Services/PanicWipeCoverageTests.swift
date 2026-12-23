@@ -770,7 +770,7 @@ final class PanicWipeCoverageTests: XCTestCase {
         XCTAssertEqual(sentCount, 0)
     }
 
-    func test_panicWipeRegistry_drainsPhasesDeterministicallyDeduplicatesAndPrunesDeallocated() async {
+    func test_panicWipeRegistry_drainsPhasesDeterministicallyWipesEachObjectOnceAndPrunesDeallocated() async {
         final class RecordingParticipant: PanicWipeable, @unchecked Sendable {
             let panicWipeID: String
             let panicWipePhase: PanicWipePhase
@@ -791,7 +791,8 @@ final class PanicWipeCoverageTests: XCTestCase {
         let registry = PanicWipeRegistry()
         var wipedIDs: [String] = []
 
-        // Register out of phase order and include a duplicate ID.
+        // Register out of phase order, with one object twice and one ID shared
+        // by two objects.
         let runtimeA = RecordingParticipant(id: "runtime.a", phase: .runtimeState) { wipedIDs.append($0) }
         let storeA = RecordingParticipant(id: "store.a", phase: .persistentStores) { wipedIDs.append($0) }
         let cacheA = RecordingParticipant(id: "cache.a", phase: .caches) { wipedIDs.append($0) }
@@ -803,6 +804,7 @@ final class PanicWipeCoverageTests: XCTestCase {
         registry.register(storeA)
         registry.register(cacheA)
         registry.register(cacheADup)
+        registry.register(cacheA)
         registry.register(storeB)
         registry.register(cacheB)
 
@@ -827,17 +829,16 @@ final class PanicWipeCoverageTests: XCTestCase {
         registry.wipeAll()
 
         // Strict phase ordering (.caches -> .persistentStores -> .runtimeState),
-        // registration order preserved within each phase, duplicate ignored,
-        // and deallocated participant never invoked.
+        // registration order preserved within each phase, each object wiped once
+        // even when it shares an ID, and deallocated participant never invoked.
         XCTAssertEqual(
-            Array(wipedIDs.prefix(5)),
-            ["cache.a", "cache.b", "store.a", "store.b", "runtime.a"]
+            Array(wipedIDs.prefix(6)),
+            ["cache.a", "dup:cache.a", "cache.b", "store.a", "store.b", "runtime.a"]
         )
-        XCTAssertFalse(wipedIDs.contains("dup:cache.a"))
         XCTAssertFalse(wipedIDs.contains("ephemeral.gone"))
-        XCTAssertEqual(Set(wipedIDs.dropFirst(5)), Set(concurrentParticipants.map(\.panicWipeID)))
+        XCTAssertEqual(wipedIDs.dropFirst(6).sorted(), concurrentParticipants.map(\.panicWipeID).sorted())
 
-        // A new live participant can reclaim an ID previously held by a deallocated instance.
+        // A new live participant is wiped after an earlier one with its ID was deallocated.
         wipedIDs.removeAll()
         let replacement = RecordingParticipant(id: "ephemeral.gone", phase: .caches) { wipedIDs.append($0) }
         registry.register(replacement)
