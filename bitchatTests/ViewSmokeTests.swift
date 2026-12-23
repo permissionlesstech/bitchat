@@ -941,6 +941,20 @@ struct ViewSmokeTests {
         #expect(height(String(repeating: "word ", count: 3_000)) == collapsed)
     }
 
+    /// A notice row holds the state itself, so that its accessibility action can change it.
+    @Test
+    func collapsiblePostText_followsTheStateOfItsRow() {
+        func height(_ expansion: Binding<Bool>?) -> CGFloat {
+            fittingHeight(
+                CollapsiblePostText(content: paddedContent(blankLines: 500), fontSize: 14, expansion: expansion)
+                    .frame(width: 320)
+            )
+        }
+
+        #expect(height(.constant(false)) == height(nil))
+        #expect(height(.constant(true)) > height(nil))
+    }
+
     @Test
     func placeThreadSheet_collapsesReplyPaddedWithBlankLines() async {
         func height(blankLines: Int) async -> CGFloat {

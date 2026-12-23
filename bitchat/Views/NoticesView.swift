@@ -209,6 +209,7 @@ private struct NoticesList: View {
     let board: BoardManager
 
     @ThemedPalette private var palette
+    @State private var expandedIDs: Set<String> = []
 
     private typealias Strings = NoticesView.Strings
 
@@ -257,8 +258,18 @@ private struct NoticesList: View {
         board.deletePost(post, notesManager: nil)
     }
 
+    private func expansion(of id: String) -> Binding<Bool> {
+        Binding(
+            get: { expandedIDs.contains(id) },
+            set: { isExpanded in
+                if isExpanded { expandedIDs.insert(id) } else { expandedIDs.remove(id) }
+            }
+        )
+    }
+
     private func row(_ item: NoticeItem) -> some View {
         let isOwn = canDelete(item)
+        let isExpanded = expansion(of: item.id)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 if item.isUrgent {
@@ -302,7 +313,7 @@ private struct NoticesList: View {
                     .accessibilityLabel(Strings.deleteAction)
                 }
             }
-            CollapsiblePostText(content: item.content, fontSize: 14)
+            CollapsiblePostText(content: item.content, fontSize: 14, expansion: isExpanded)
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -315,6 +326,11 @@ private struct NoticesList: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Strings.rowAccessibilityLabel(author: item.author, content: item.content, urgent: item.isUrgent))
         .accessibilityActions {
+            if item.content.isLongForDisplay() {
+                Button(CollapsiblePostText.buttonTitle(isExpanded: isExpanded.wrappedValue)) {
+                    isExpanded.wrappedValue.toggle()
+                }
+            }
             if isOwn {
                 Button(Strings.deleteAction) { delete(item) }
             }
