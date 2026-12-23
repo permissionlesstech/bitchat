@@ -75,7 +75,7 @@ struct BLEServiceHandlersAndCourierTests {
             signature: nil,
             ttl: 3
         )
-        #expect(!ble.handleBoardPost(malformedPacket, from: sender.myPeerID))
+        #expect(!ble.engine.handleBoardPost(malformedPacket, from: sender.myPeerID))
 
         // 2. Build a signed BoardPostPacket + a tampered copy
         let signingKey = Curve25519.Signing.PrivateKey()
@@ -125,7 +125,7 @@ struct BLEServiceHandlersAndCourierTests {
             signature: nil,
             ttl: 3
         )
-        #expect(!ble.handleBoardPost(tamperedPacket, from: sender.myPeerID))
+        #expect(!ble.engine.handleBoardPost(tamperedPacket, from: sender.myPeerID))
 
         // 3. Valid post accepted and duplicate also accepted for relay
         let validPayload = BoardWire.post(validPost).encode()
@@ -138,8 +138,8 @@ struct BLEServiceHandlersAndCourierTests {
             signature: nil,
             ttl: 3
         )
-        #expect(ble.handleBoardPost(validPacket, from: sender.myPeerID))
-        #expect(ble.handleBoardPost(validPacket, from: sender.myPeerID))
+        #expect(ble.engine.handleBoardPost(validPacket, from: sender.myPeerID))
+        #expect(ble.engine.handleBoardPost(validPacket, from: sender.myPeerID))
 
         // 4. sendBoardPayload ignores invalid payload and ingests valid signed payload
         let localPostID = Data(repeating: 0x77, count: BoardWireConstants.postIDLength)
@@ -189,7 +189,7 @@ struct BLEServiceHandlersAndCourierTests {
             signature: nil,
             ttl: 1
         )
-        receiver.handleRequestSync(nonZeroTTL, from: sender.myPeerID)
+        receiver.engine.handleRequestSync(nonZeroTTL, from: sender.myPeerID)
 
         // 2. TTL=0 but peer has no known signing key / unsigned -> rejected
         let unsignedSync = BitchatPacket(
@@ -201,7 +201,7 @@ struct BLEServiceHandlersAndCourierTests {
             signature: nil,
             ttl: 0
         )
-        receiver.handleRequestSync(unsignedSync, from: sender.myPeerID)
+        receiver.engine.handleRequestSync(unsignedSync, from: sender.myPeerID)
 
         // Register sender's signing key in receiver's peer registry.
         receiver.peerRegistry.mutate { registry in
@@ -226,12 +226,12 @@ struct BLEServiceHandlersAndCourierTests {
             signature: nil,
             ttl: 0
         )) {
-            receiver.handleRequestSync(signedMalformed, from: sender.myPeerID)
+            receiver.engine.handleRequestSync(signedMalformed, from: sender.myPeerID)
         }
 
         // 4. TTL=0 + valid signature + valid RequestSyncPacket -> dispatched cleanly
         if let signedValid = sender.signPacketForTest(unsignedSync) {
-            receiver.handleRequestSync(signedValid, from: sender.myPeerID)
+            receiver.engine.handleRequestSync(signedValid, from: sender.myPeerID)
         }
         #expect(receiver.peerRegistry.info(for: sender.myPeerID)?.signingPublicKey == sender.noiseService.getSigningPublicKeyData())
     }
@@ -262,7 +262,7 @@ struct BLEServiceHandlersAndCourierTests {
             signature: nil,
             ttl: 3
         )
-        #expect(!ble.handleGroupMessage(directed, from: sender.myPeerID))
+        #expect(!ble.engine.handleGroupMessage(directed, from: sender.myPeerID))
 
         // 2. Empty payload -> false
         let empty = BitchatPacket(
@@ -274,7 +274,7 @@ struct BLEServiceHandlersAndCourierTests {
             signature: nil,
             ttl: 3
         )
-        #expect(!ble.handleGroupMessage(empty, from: sender.myPeerID))
+        #expect(!ble.engine.handleGroupMessage(empty, from: sender.myPeerID))
 
         // 3. Stale (> 6 hours old) -> false
         let staleMs = nowMs - (7 * 3_600 * 1000)
@@ -287,7 +287,7 @@ struct BLEServiceHandlersAndCourierTests {
             signature: nil,
             ttl: 3
         )
-        #expect(!ble.handleGroupMessage(stale, from: sender.myPeerID))
+        #expect(!ble.engine.handleGroupMessage(stale, from: sender.myPeerID))
 
         // 4. Short ciphertext (<= 16 bytes) -> false
         let shortEnv = try GroupMessageEnvelope(
@@ -305,7 +305,7 @@ struct BLEServiceHandlersAndCourierTests {
             signature: nil,
             ttl: 3
         )
-        #expect(!ble.handleGroupMessage(shortPkt, from: sender.myPeerID))
+        #expect(!ble.engine.handleGroupMessage(shortPkt, from: sender.myPeerID))
 
         // 5. Valid fresh broadcast -> true & delivers .groupMessageReceived
         let validPkt = BitchatPacket(
@@ -317,7 +317,7 @@ struct BLEServiceHandlersAndCourierTests {
             signature: nil,
             ttl: 3
         )
-        #expect(ble.handleGroupMessage(validPkt, from: sender.myPeerID))
+        #expect(ble.engine.handleGroupMessage(validPkt, from: sender.myPeerID))
         let delivered = await TestHelpers.waitUntil(
             { recorder.groupPayloads == [validEnvelopeData] },
             timeout: TestConstants.longTimeout
@@ -346,7 +346,7 @@ struct BLEServiceHandlersAndCourierTests {
             signature: nil,
             ttl: 3
         )
-        #expect(!receiver.handleVoiceFrame(selfFrame, from: receiver.myPeerID))
+        #expect(!receiver.engine.handleVoiceFrame(selfFrame, from: receiver.myPeerID))
 
         // 2. Non-broadcast -> false
         let directedFrame = BitchatPacket(
@@ -358,7 +358,7 @@ struct BLEServiceHandlersAndCourierTests {
             signature: nil,
             ttl: 3
         )
-        #expect(!receiver.handleVoiceFrame(directedFrame, from: sender.myPeerID))
+        #expect(!receiver.engine.handleVoiceFrame(directedFrame, from: sender.myPeerID))
 
         // 3. Stale -> false
         let staleFrame = BitchatPacket(
@@ -370,7 +370,7 @@ struct BLEServiceHandlersAndCourierTests {
             signature: nil,
             ttl: 3
         )
-        #expect(!receiver.handleVoiceFrame(staleFrame, from: sender.myPeerID))
+        #expect(!receiver.engine.handleVoiceFrame(staleFrame, from: sender.myPeerID))
 
         // 4. Unsigned / unknown peer -> false
         let unsignedFrame = BitchatPacket(
@@ -382,7 +382,7 @@ struct BLEServiceHandlersAndCourierTests {
             signature: nil,
             ttl: 3
         )
-        #expect(!receiver.handleVoiceFrame(unsignedFrame, from: sender.myPeerID))
+        #expect(!receiver.engine.handleVoiceFrame(unsignedFrame, from: sender.myPeerID))
 
         // 5. Known announced peer with valid packet signature -> true & delivers event
         receiver.peerRegistry.mutate { registry in
@@ -397,7 +397,7 @@ struct BLEServiceHandlersAndCourierTests {
             ))
         }
         let signedFrame = try #require(sender.signPacketForTest(unsignedFrame))
-        #expect(receiver.handleVoiceFrame(signedFrame, from: sender.myPeerID))
+        #expect(receiver.engine.handleVoiceFrame(signedFrame, from: sender.myPeerID))
 
         let received = await TestHelpers.waitUntil(
             { recorder.voiceFrames.count == 1 },
@@ -444,7 +444,7 @@ struct BLEServiceHandlersAndCourierTests {
             signature: nil,
             ttl: 3
         )
-        gateway.handleNostrCarrier(forOther, from: client.myPeerID)
+        gateway.engine.handleNostrCarrier(forOther, from: client.myPeerID)
 
         // 3. handleNostrCarrier rejects unsigned uplink directed to us.
         let unsignedUplink = BitchatPacket(
@@ -456,7 +456,7 @@ struct BLEServiceHandlersAndCourierTests {
             signature: nil,
             ttl: 3
         )
-        gateway.handleNostrCarrier(unsignedUplink, from: client.myPeerID)
+        gateway.engine.handleNostrCarrier(unsignedUplink, from: client.myPeerID)
 
         // Register client signing key on gateway and verify signed uplink is delivered with directedToUs == true.
         gateway.peerRegistry.mutate { registry in
@@ -471,7 +471,7 @@ struct BLEServiceHandlersAndCourierTests {
             ))
         }
         let signedUplink = try #require(client.signPacketForTest(unsignedUplink))
-        gateway.handleNostrCarrier(signedUplink, from: client.myPeerID)
+        gateway.engine.handleNostrCarrier(signedUplink, from: client.myPeerID)
 
         // 4. Broadcast junk is rejected, with a nil or an all-0xFF recipient.
         for recipient in [Data(repeating: 0xFF, count: 8), nil] {
@@ -484,7 +484,7 @@ struct BLEServiceHandlersAndCourierTests {
                 signature: nil,
                 ttl: 3
             )
-            #expect(!gateway.handleNostrCarrier(junk, from: client.myPeerID))
+            #expect(!gateway.engine.handleNostrCarrier(junk, from: client.myPeerID))
         }
 
         // 5. A valid broadcast downlink (unsigned packet) is delivered with directedToUs == false.
@@ -498,7 +498,7 @@ struct BLEServiceHandlersAndCourierTests {
             signature: nil,
             ttl: 3
         )
-        #expect(gateway.handleNostrCarrier(broadcastPkt, from: client.myPeerID))
+        #expect(gateway.engine.handleNostrCarrier(broadcastPkt, from: client.myPeerID))
 
         let deliveredBoth = await TestHelpers.waitUntil(
             { received.count == 2 },
@@ -542,7 +542,7 @@ struct BLEServiceHandlersAndCourierTests {
         // 1. Remote speculative handover floods a courier packet toward recipient without deleting stored copy.
         let beforeRemote = mesh.emittedPackets(from: 0).filter { $0.type == MessageType.courierEnvelope.rawValue }.count
         carrier.service.messageQueue.sync {
-            carrier.service.deliverCourierMailRemotely(to: recipient.service.myPeerID, noiseKey: recipientNoiseKey)
+            carrier.service.engine.deliverCourierMailRemotely(to: recipient.service.myPeerID, noiseKey: recipientNoiseKey)
         }
         await carrier.service._test_drainAllPipelines()
         let afterRemote = mesh.emittedPackets(from: 0).filter { $0.type == MessageType.courierEnvelope.rawValue }.count
@@ -561,7 +561,7 @@ struct BLEServiceHandlersAndCourierTests {
         carrier.service.courierDepositPolicy = { _, _ in .favorite }
 
         let beforeSpray = mesh.emittedPackets(from: 0).filter { $0.type == MessageType.courierEnvelope.rawValue }.count
-        carrier.service.sprayCourierMail(
+        carrier.service.engine.sprayCourierMail(
             to: friendCourier.service.myPeerID,
             noiseKey: friendCourier.service.noiseService.getStaticPublicKeyData(),
             isVerifiedPeer: true
@@ -583,7 +583,7 @@ struct BLEServiceHandlersAndCourierTests {
             $0.type == MessageType.courierEnvelope.rawValue && $0.recipientID == recipient.service.myPeerIDData
         }.count
         carrier.service.messageQueue.sync {
-            carrier.service.deliverCourierMail(to: recipient.service.myPeerID, noiseKey: recipientNoiseKey)
+            carrier.service.engine.deliverCourierMail(to: recipient.service.myPeerID, noiseKey: recipientNoiseKey)
         }
         await carrier.service._test_drainAllPipelines()
         let afterHandover = mesh.emittedPackets(from: 0).filter {
@@ -653,8 +653,8 @@ struct BLEServiceHandlersAndCourierTests {
 
         // Flush queued PMs and pending Noise payloads on messageQueue.
         alice.messageQueue.sync {
-            alice.sendPendingMessagesAfterHandshake(for: bob.myPeerID)
-            alice.sendPendingNoisePayloadsAfterHandshake(for: bob.myPeerID)
+            alice.engine.sendPendingMessagesAfterHandshake(for: bob.myPeerID)
+            alice.engine.sendPendingNoisePayloadsAfterHandshake(for: bob.myPeerID)
         }
         let queuedSent = await TestHelpers.waitUntil(
             { recorder.deliveryStatuses.contains { $0.0 == "pm-queued" && $0.1 == .sent } },
@@ -689,7 +689,7 @@ struct BLEServiceHandlersAndCourierTests {
 
         // 1. centralLinkEnded disconnects peerA and publishes peerDisconnected.
         ble.messageQueue.sync {
-            ble.handleLinkEvent(.centralLinkEnded(centralUUID: "central-a"))
+            _ = ble.handleLinkEvent(.centralLinkEnded(centralUUID: "central-a"))
         }
         let disconnectedA = await TestHelpers.waitUntil(
             { recorder.disconnectedPeers.contains(peerA) },
@@ -700,7 +700,7 @@ struct BLEServiceHandlersAndCourierTests {
 
         // 2. allCentralLinksEnded with retireProofsAndNotify: true retires remaining central bindings.
         ble.messageQueue.sync {
-            ble.handleLinkEvent(.allCentralLinksEnded(centralUUIDs: ["central-b"], retireProofsAndNotify: true))
+            _ = ble.handleLinkEvent(.allCentralLinksEnded(centralUUIDs: ["central-b"], retireProofsAndNotify: true))
         }
         let disconnectedB = await TestHelpers.waitUntil(
             { recorder.disconnectedPeers.contains(peerB) },
@@ -795,10 +795,10 @@ struct BLEServiceHandlersAndCourierTests {
         )
 
         receiver.messageQueue.sync {
-            receiver.handleReceivedPacketOnQueue(unknownV2, from: v1Hop.myPeerID)
-            receiver.handleReceivedPacketOnQueue(unsignedMsgV2, from: v1Hop.myPeerID)
-            receiver.handleReceivedPacketOnQueue(pingV2, from: v1Hop.myPeerID, ingressLink: .central("attacker-link"))
-            receiver.handleReceivedPacketOnQueue(noiseV2, from: v1Hop.myPeerID)
+            receiver.engine.handleReceivedPacketOnQueue(unknownV2, from: v1Hop.myPeerID)
+            receiver.engine.handleReceivedPacketOnQueue(unsignedMsgV2, from: v1Hop.myPeerID)
+            receiver.engine.handleReceivedPacketOnQueue(pingV2, from: v1Hop.myPeerID, ingressLink: .central("attacker-link"))
+            receiver.engine.handleReceivedPacketOnQueue(noiseV2, from: v1Hop.myPeerID)
         }
 
         // None of the unauthenticated v2 packets may promote v1Hop to v2.
@@ -816,7 +816,7 @@ struct BLEServiceHandlersAndCourierTests {
             version: 2
         )))
         receiver.messageQueue.sync {
-            receiver.handleReceivedPacketOnQueue(signedMsgV2, from: v1Hop.myPeerID)
+            receiver.engine.handleReceivedPacketOnQueue(signedMsgV2, from: v1Hop.myPeerID)
         }
         #expect(receiver.meshTopology.computeRoute(from: receiver.myPeerIDData, to: v2Dest.myPeerIDData, requiringVersion: 2) == [v1Hop.myPeerIDData])
     }
@@ -849,7 +849,7 @@ struct BLEServiceHandlersAndCourierTests {
             version: 2
         )
         receiver.messageQueue.sync {
-            receiver.handleReceivedPacketOnQueue(
+            receiver.engine.handleReceivedPacketOnQueue(
                 relayedPing1,
                 from: relayPeer.myPeerID,
                 boundPeerID: relayPeer.myPeerID,
@@ -871,7 +871,7 @@ struct BLEServiceHandlersAndCourierTests {
             version: 2
         )
         receiver.messageQueue.sync {
-            receiver.handleReceivedPacketOnQueue(
+            receiver.engine.handleReceivedPacketOnQueue(
                 relayedPing2,
                 from: relayPeer.myPeerID,
                 boundPeerID: relayPeer.myPeerID,
@@ -914,7 +914,7 @@ struct BLEServiceHandlersAndCourierTests {
             version: 2
         )
         receiver.messageQueue.sync {
-            receiver.handleReceivedPacketOnQueue(
+            receiver.engine.handleReceivedPacketOnQueue(
                 relayedTampered,
                 from: relayPeer.myPeerID,
                 ingressLink: .central("relay-link")
@@ -938,7 +938,7 @@ struct BLEServiceHandlersAndCourierTests {
             version: 2
         )
         receiver.messageQueue.sync {
-            receiver.handleReceivedPacketOnQueue(
+            receiver.engine.handleReceivedPacketOnQueue(
                 directV2,
                 from: v1Sender.myPeerID,
                 boundPeerID: v1Sender.myPeerID,
@@ -1019,7 +1019,7 @@ struct BLEServiceHandlersAndCourierTests {
                     version: 1
                 )
                 receiver.messageQueue.sync {
-                    receiver.handleReceivedPacketOnQueue(
+                    receiver.engine.handleReceivedPacketOnQueue(
                         fragment,
                         from: v1Relay.myPeerID,
                         boundPeerID: v1Relay.myPeerID,

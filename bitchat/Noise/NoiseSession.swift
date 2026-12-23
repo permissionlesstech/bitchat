@@ -263,7 +263,13 @@ class NoiseSession: @unchecked Sendable {
         }
     }
 
-    func reset() {
+    enum ResetReason {
+        case expired
+        case replaced
+        case cleared
+    }
+
+    func reset(reason: ResetReason = .cleared) {
         sessionState.withLock { session in
             let wasEstablished = session.state == .established
             session.state = .uninitialized
@@ -280,7 +286,14 @@ class NoiseSession: @unchecked Sendable {
             session.receiveCipher = nil
 
             if wasEstablished {
-                SecureLogger.info(.sessionExpired(peerID: peerID.id))
+                switch reason {
+                case .expired:
+                    SecureLogger.info(.sessionExpired(peerID: peerID.id))
+                case .replaced:
+                    SecureLogger.debug("NoiseSession[\(peerID)]: Replaced established session", category: .session)
+                case .cleared:
+                    SecureLogger.debug("NoiseSession[\(peerID)]: Cleared established session", category: .session)
+                }
             }
         }
     }

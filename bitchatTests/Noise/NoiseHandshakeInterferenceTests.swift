@@ -287,7 +287,7 @@ struct NoiseHandshakeInterferenceTests {
         }
 
         rekeyer.onEngine {
-            rekeyer.initiateNoiseReconnectHandshake(with: waiter.myPeerID)
+            rekeyer.engine.initiateNoiseReconnectHandshake(with: waiter.myPeerID)
         }
         mesh.pump()
         mesh.settleUntil(bothSecure)
