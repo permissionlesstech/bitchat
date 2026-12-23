@@ -114,7 +114,7 @@ extension RelayWatcher {
 
     /// Replaces only the affected chunk slots on a single relay using per-slot make-before-break:
     /// unaffected chunks stay live with zero `REQ`/`CLOSE` churn.
-    internal func applyIncrementalChunkUpdateLocked(
+    private func applyIncrementalChunkUpdateLocked(
         dirtyChunks: [BuiltChunk],
         removedSlotIDs: Set<Int>,
         forRelayKey key: String
@@ -274,7 +274,7 @@ extension RelayWatcher {
         "[\"CLOSE\",\"\(subID)\"]"
     }
 
-    internal static func isSafeHexToken(_ s: String) -> Bool {
+    private static func isSafeHexToken(_ s: String) -> Bool {
         !s.isEmpty && s.utf8.allSatisfy { b in
             (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66)
         }
@@ -313,7 +313,7 @@ extension RelayWatcher {
         return text
     }
 
-    internal func scheduleReconnect(url: URL, epoch: UInt64) {
+    private func scheduleReconnect(url: URL, epoch: UInt64) {
         let scheduled: (delayMs: Int, workItem: DispatchWorkItem)? = lock.withLock {
             guard isRunning, runEpoch == epoch, reconnectTimersByURL[url] == nil else {
                 return nil
@@ -539,7 +539,7 @@ extension RelayWatcher {
     }
 
     #if !os(Linux)
-    internal func startHandshakeTimeoutAndKeepalive(task: URLSessionWebSocketTask, url: URL, epoch: UInt64) {
+    private func startHandshakeTimeoutAndKeepalive(task: URLSessionWebSocketTask, url: URL, epoch: UInt64) {
         let relayKey = url.absoluteString
         let handshakeTimeout = DispatchWorkItem { [weak self] in
             guard let self else { return }
@@ -583,7 +583,7 @@ extension RelayWatcher {
         }
     }
 
-    internal func markMacRelayConnectedAndStartPings(task: URLSessionWebSocketTask, url: URL, epoch: UInt64) {
+    private func markMacRelayConnectedAndStartPings(task: URLSessionWebSocketTask, url: URL, epoch: UInt64) {
         let relayKey = url.absoluteString
         lock.withLock {
             guard tasksByURL[url] === task, isRunning, runEpoch == epoch else { return }
@@ -637,7 +637,7 @@ extension RelayWatcher {
         }
     }
 
-    internal func receiveLoop(
+    private func receiveLoop(
         task: URLSessionWebSocketTask,
         url: URL,
         epoch: UInt64,

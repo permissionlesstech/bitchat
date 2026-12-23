@@ -22,11 +22,11 @@ import Dispatch
 import Foundation
 
 extension RegistrationStore {
-    internal static func logError(_ message: String) {
+    private static func logError(_ message: String) {
         PushGatewayIO.writeStderr("RegistrationStore error: \(message)")
     }
 
-    internal static func sweepStaleTempFiles(near url: URL) {
+    private static func sweepStaleTempFiles(near url: URL) {
         let dir = url.deletingLastPathComponent()
         let prefix = ".\(url.lastPathComponent).tmp."
         guard let entries = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else {
@@ -44,7 +44,7 @@ extension RegistrationStore {
         }
     }
 
-    internal func replayLegacyWALLocked(from walURL: URL, at current: Date) -> Int {
+    private func replayLegacyWALLocked(from walURL: URL, at current: Date) -> Int {
         guard FileManager.default.fileExists(atPath: walURL.path) else {
             return 0
         }
@@ -202,7 +202,7 @@ extension RegistrationStore {
         }
     }
 
-    internal func migrateLegacyFiles(
+    private func migrateLegacyFiles(
         legacyJSONURL: URL,
         legacyWALURL: URL,
         dbURL: URL,
@@ -358,7 +358,7 @@ extension RegistrationStore {
         }
     }
 
-    internal static func removeLegacyFiles(legacyJSONURL: URL, legacyWALURL: URL) {
+    private static func removeLegacyFiles(legacyJSONURL: URL, legacyWALURL: URL) {
         let fm = FileManager.default
         if fm.fileExists(atPath: legacyJSONURL.path) {
             try? fm.removeItem(at: legacyJSONURL)
@@ -398,7 +398,7 @@ extension RegistrationStore {
         pendingMutations.deleteSeenEvent(eventHash: eventHash)
     }
 
-    internal func captureFullSQLiteSnapshotLocked(markMigratedLegacyV1: Bool) -> SQLiteFullSnapshot {
+    private func captureFullSQLiteSnapshotLocked(markMigratedLegacyV1: Bool) -> SQLiteFullSnapshot {
         var deviceRows: [(pubkey: String, device: DeviceRegistration)] = []
         deviceRows.reserveCapacity(deviceOwnerByTombstoneKey.count)
         for (pubkey, devices) in devicesByPubkey {
@@ -563,7 +563,7 @@ extension RegistrationStore {
         }
     }
 
-    internal func ensureSQLiteBackingOpen(at dbURL: URL) -> (backing: SQLiteRegistrationBacking, adoptedDifferentKey: Bool)? {
+    private func ensureSQLiteBackingOpen(at dbURL: URL) -> (backing: SQLiteRegistrationBacking, adoptedDifferentKey: Bool)? {
         if let existing = sqliteBacking {
             return (existing, false)
         }
@@ -589,7 +589,7 @@ extension RegistrationStore {
         }
     }
 
-    internal func markPersistFailedLocked() {
+    private func markPersistFailedLocked() {
         lock.withLock {
             isDirty = true
             needsFullSync = true

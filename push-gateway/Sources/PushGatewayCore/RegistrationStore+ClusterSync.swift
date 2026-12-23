@@ -299,7 +299,7 @@ extension RegistrationStore {
         )
     }
 
-    internal static func firstIndexStrictlyGreater(in sorted: [String], than cursor: String?) -> Int {
+    private static func firstIndexStrictlyGreater(in sorted: [String], than cursor: String?) -> Int {
         guard let cursor else { return 0 }
         var low = 0
         var high = sorted.count

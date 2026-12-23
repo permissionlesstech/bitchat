@@ -34,7 +34,7 @@ public final class RegistrationStore: @unchecked Sendable {
     public static let defaultSyncPageLimit = 1_000
     public static let maxSyncPageLimit = 2_000
     public static let defaultMaxSyncPageBytes = 1_500_000
-    internal static let fullPruneMaxIntervalSeconds: TimeInterval = 300.0
+    private static let fullPruneMaxIntervalSeconds: TimeInterval = 300.0
 
     /// Lazy binary min-heap keyed by `Date` for O(log N) oldest eviction and O(1) non-expired checks.
     internal struct TimestampMinHeap {
@@ -156,7 +156,7 @@ public final class RegistrationStore: @unchecked Sendable {
 
     internal let lock = NSLock()
     internal let ioQueue = DispatchQueue(label: "chat.bitchat.push-gateway.store-io")
-    internal let persistenceURL: URL?
+    private let persistenceURL: URL?
     internal let databaseURL: URL?
     internal let legacyJSONURL: URL?
     internal let legacyWALURL: URL?
@@ -184,7 +184,7 @@ public final class RegistrationStore: @unchecked Sendable {
     internal var unmatchedTombstoneOrderHeap = TimestampMinHeap()
     internal var verifiedTombstoneOrderHeap = TimestampMinHeap()
     internal var seenEventTimestamps: [String: Date] = [:]
-    internal var seenKeysByEventID: [String: Set<String>] = [:]
+    private var seenKeysByEventID: [String: Set<String>] = [:]
     internal var seenOrderHeap = TimestampMinHeap()
     /// Persisted one-way HMAC-SHA256 seen event hashes loaded from SQLite on restart.
     /// Kept separate from replicable `seenEventTimestamps` so restarts retain full local
@@ -192,11 +192,11 @@ public final class RegistrationStore: @unchecked Sendable {
     /// per-database HMAC hashes to cluster peers.
     internal var persistedSeenHashes: [String: Date] = [:]
     internal var persistedBaseHashByEventHash: [String: String] = [:]
-    internal var persistedSeenByBaseHash: [String: Set<String>] = [:]
+    private var persistedSeenByBaseHash: [String: Set<String>] = [:]
     internal var persistedSeenOrderHeap = TimestampMinHeap()
-    internal var inFlightDeliveries: [String: Date] = [:]
-    internal var inFlightKeysByEventID: [String: Set<String>] = [:]
-    internal var inFlightOrderHeap = TimestampMinHeap()
+    private var inFlightDeliveries: [String: Date] = [:]
+    private var inFlightKeysByEventID: [String: Set<String>] = [:]
+    private var inFlightOrderHeap = TimestampMinHeap()
     internal var pubkeySetGeneration: UInt64 = 1
     internal var devicesStateGeneration: UInt64 = 1
     internal var tombstonesStateGeneration: UInt64 = 1
@@ -223,8 +223,8 @@ public final class RegistrationStore: @unchecked Sendable {
     internal var completedDiskWrites = 0
     internal static let maxSeenEvents = 8192
     internal static let maxDevicesPerPubkey = 8
-    internal let maxPubkeysPerDeviceToken: Int
-    internal static let inFlightDeliveryTTL: TimeInterval = 60
+    private let maxPubkeysPerDeviceToken: Int
+    private static let inFlightDeliveryTTL: TimeInterval = 60
 
     /// Resolves the SQLite database path corresponding to a configured `persistenceURL`
     /// (e.g., `/data/registrations.json` -> `/data/registrations.sqlite`, while `.sqlite`/`.db`
@@ -560,7 +560,7 @@ public final class RegistrationStore: @unchecked Sendable {
 
     /// Marks a hashed device part in a delivery key. APNs tokens are hex, so a
     /// stored key without this mark still holds a plain-text token.
-    internal static let hashedDeviceMark = "sha256-"
+    private static let hashedDeviceMark = "sha256-"
 
     /// SHA-256 over a fixed label and the parts. Every input holds an APNs device
     /// token, which nobody can guess, so no secret key is needed.
@@ -584,7 +584,7 @@ public final class RegistrationStore: @unchecked Sendable {
         return deliveryKey(eventID: String(storedKey[..<colon]), deviceToken: String(device))
     }
 
-    internal static func baseEventID(fromSeenKey key: String) -> String {
+    private static func baseEventID(fromSeenKey key: String) -> String {
         if let colon = key.lastIndex(of: ":") {
             return String(key[..<colon]).lowercased()
         }
@@ -830,13 +830,13 @@ public final class RegistrationStore: @unchecked Sendable {
         seenEventsDigestAcc = seenAcc
     }
 
-    internal func insertInFlightKeyLocked(_ key: String, at timestamp: Date) {
+    private func insertInFlightKeyLocked(_ key: String, at timestamp: Date) {
         inFlightDeliveries[key] = timestamp
         inFlightKeysByEventID[Self.baseEventID(fromSeenKey: key), default: []].insert(key)
         inFlightOrderHeap.push(key: key, timestamp: timestamp)
     }
 
-    internal func removeInFlightKeyLocked(_ key: String) {
+    private func removeInFlightKeyLocked(_ key: String) {
         inFlightDeliveries.removeValue(forKey: key)
         let base = Self.baseEventID(fromSeenKey: key)
         if var set = inFlightKeysByEventID[base] {
@@ -849,7 +849,7 @@ public final class RegistrationStore: @unchecked Sendable {
         }
     }
 
-    internal func isInFlightExpired(_ startedAt: Date, at date: Date) -> Bool {
+    private func isInFlightExpired(_ startedAt: Date, at date: Date) -> Bool {
         date.timeIntervalSince(startedAt) >= Self.inFlightDeliveryTTL
     }
 
@@ -883,7 +883,7 @@ public final class RegistrationStore: @unchecked Sendable {
         }
     }
 
-    internal func hasUnexpiredDeliveredLocked(eventID cleanEvent: String, deviceToken cleanToken: String, at current: Date) -> Bool {
+    private func hasUnexpiredDeliveredLocked(eventID cleanEvent: String, deviceToken cleanToken: String, at current: Date) -> Bool {
         let pairKey = Self.deliveryKey(eventID: cleanEvent, deviceToken: cleanToken)
         if let deliveredAt = seenEventTimestamps[pairKey] {
             if !isSeenEventExpired(deliveredAt, at: current) {
@@ -1086,7 +1086,4 @@ public final class RegistrationStore: @unchecked Sendable {
             return false
         }
     }
-
-    /// A relay rejects a whole `#p` filter when one value is not hex, so a peer
-    /// or an older store file must not add such a key.
 }

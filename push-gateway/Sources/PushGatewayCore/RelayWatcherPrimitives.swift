@@ -13,6 +13,8 @@ import Foundation
 import Synchronization
 
 extension RelayWatcher {
+    /// Bounded per-relay ingress byte budget preventing bursty near-128 KiB WebSocket
+    /// frames from accumulating unboundedly in the per-relay serial queue.
     internal final class RelayIngressBudget: Sendable {
         private struct State: Sendable {
             var queuedBytes = 0

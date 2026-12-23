@@ -16,6 +16,8 @@ import Crypto
 import Foundation
 
 extension RegistrationStore {
+    /// A relay rejects a whole `#p` filter when one value is not hex, so a peer
+    /// or an older store file must not add such a key.
     internal static func isHexPubkey(_ key: String) -> Bool {
         NIP98Verifier.isStrictLowercaseHex(key.lowercased(), expectedLength: 64)
     }
@@ -37,7 +39,7 @@ extension RegistrationStore {
         return tombstoneKey(pubkeyHex: pubkey, token: token)
     }
 
-    internal func isExpired(_ timestamp: Date, at date: Date) -> Bool {
+    private func isExpired(_ timestamp: Date, at date: Date) -> Bool {
         date.timeIntervalSince(timestamp) >= registrationTTL
     }
 
@@ -103,7 +105,7 @@ extension RegistrationStore {
     }
 
     @discardableResult
-    internal func pruneTombstonesLocked(at date: Date) -> Int {
+    private func pruneTombstonesLocked(at date: Date) -> Int {
         var removed = 0
         while let top = tombstoneOrderHeap.minEntry {
             guard let currentTS = tombstones[top.key], currentTS == top.timestamp else {
@@ -498,7 +500,7 @@ extension RegistrationStore {
         }
     }
 
-    internal static func canonicalTimestampMicros(_ date: Date) -> Int64 {
+    private static func canonicalTimestampMicros(_ date: Date) -> Int64 {
         let micros = (date.timeIntervalSince1970 * 1_000_000.0).rounded()
         if !micros.isFinite { return 0 }
         if micros >= Double(Int64.max) { return Int64.max }
@@ -506,7 +508,7 @@ extension RegistrationStore {
         return Int64(micros)
     }
 
-    internal static func hashUTF8String(_ s: String) -> SHA256.Digest {
+    private static func hashUTF8String(_ s: String) -> SHA256.Digest {
         var copy = s
         return copy.withUTF8 { buf in
             var hasher = SHA256()

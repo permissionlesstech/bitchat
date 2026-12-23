@@ -22,7 +22,7 @@ import WebSocketKit
 #endif
 
 extension RelayWatcher {
-    internal func allowOutboundPush(forPubkey pubkey: String, now: Date) -> Bool {
+    private func allowOutboundPush(forPubkey pubkey: String, now: Date) -> Bool {
         let capacity = Double(maxPushesPerMinutePerPubkey)
         let refillPerSec = capacity / 60.0
         return lock.withLock {
@@ -288,13 +288,13 @@ extension RelayWatcher {
         }
     }
 
-    internal func removeDeliveryTask(id: UUID) {
+    private func removeDeliveryTask(id: UUID) {
         _ = lock.withLock {
             deliveryTasks.removeValue(forKey: id)
         }
     }
 
-    internal func deliverToDeviceWithBoundedRetry(
+    private func deliverToDeviceWithBoundedRetry(
         pubkey: String,
         initialDevice: DeviceRegistration,
         eventID: String,
@@ -343,7 +343,7 @@ extension RelayWatcher {
         }
     }
 
-    internal func performSingleDeliveryAttempt(
+    private func performSingleDeliveryAttempt(
         pubkey: String,
         device: DeviceRegistration,
         eventID: String,
@@ -423,7 +423,7 @@ extension RelayWatcher {
         }
     }
 
-    internal func applyEOSELocked(subID: String, relayKey: String) -> [String] {
+    private func applyEOSELocked(subID: String, relayKey: String) -> [String] {
         guard var state = subStateByRelay[relayKey], state.pendingSubIDs.contains(subID) else { return [] }
         state.pendingSubIDs.remove(subID)
         state.consecutiveClosedCount = 0
@@ -469,7 +469,7 @@ extension RelayWatcher {
         return closeFrames
     }
 
-    internal func applyClosedLocked(
+    private func applyClosedLocked(
         subID: String,
         reason: String,
         relayKey: String,
@@ -541,7 +541,7 @@ extension RelayWatcher {
         return (closeFrames, shouldForceReconnect)
     }
 
-    internal func applyEOSETimeoutLocked(
+    private func applyEOSETimeoutLocked(
         relayKey: String,
         generation: UInt64,
         hasRealTransport: Bool
@@ -595,7 +595,7 @@ extension RelayWatcher {
         return (closeFrames, stalledCount, shouldForceReconnect)
     }
 
-    internal func handleEOSE(subID: String, relayKey: String?) {
+    private func handleEOSE(subID: String, relayKey: String?) {
         guard let relayKey else { return }
         subscriptionQueue.sync {
             #if os(Linux)
@@ -642,7 +642,7 @@ extension RelayWatcher {
         }
     }
 
-    internal func handleClosed(subID: String, reason: String, relayKey: String?) {
+    private func handleClosed(subID: String, reason: String, relayKey: String?) {
         Self.logWarning("CLOSED sub=\(Self.sanitizeLogFragment(subID)) from \(Self.relayHostLabel(relayKey)): \(Self.sanitizeLogFragment(reason))")
         guard let relayKey else { return }
 
@@ -776,7 +776,7 @@ extension RelayWatcher {
         return URL(string: relayKey)?.host ?? "relay"
     }
 
-    internal static func sanitizeLogFragment(_ raw: String) -> String {
+    private static func sanitizeLogFragment(_ raw: String) -> String {
         let cleaned = raw.unicodeScalars.prefix(160).map { scalar -> Character in
             if scalar.value >= 0x20 && scalar.value < 0x7F {
                 return Character(scalar)

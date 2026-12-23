@@ -5,6 +5,16 @@
 // Persistent Nostr DM relay watcher subscribing to kind-1059 gift wraps for
 // registered pubkeys and forwarding blind APNs wake-ups.
 //
+// Some relays ignore NIP-01 `limit: 0` or send old gift wraps again after a
+// reconnect. These rules keep an old gift wrap from sending a push:
+// - Each `REQ` asks for one chunk of owned pubkeys, with `"limit": 0` and a
+//   `since` bound (`subscriptionSinceLookbackSeconds`).
+// - An `EVENT` that arrives before the `EOSE` of its chunk is dropped.
+// - Old chunks normally stay open until their replacements have an `EOSE`. If a
+//   relay reported a subscription limit, its old chunks close first.
+// - The `created_at` of a live event must be plausible
+//   (`maxGiftWrapLookbackSeconds`, `maxGiftWrapFutureSkewSeconds`).
+//
 // This is free and unencumbered software released into the public domain.
 //
 
@@ -97,16 +107,12 @@ public final class RelayWatcher: @unchecked Sendable {
         var lastRefill: Date
     }
 
-    /// Bounded per-relay ingress byte budget preventing bursty near-128 KiB WebSocket
-    /// frames from accumulating unboundedly in the per-relay serial queue.
-
-
-    internal let relayURLs: [URL]
+    private let relayURLs: [URL]
     internal let store: RegistrationStore
     internal let apns: APNSClient
-    internal let frameSender: (@Sendable (String) -> Void)?
+    private let frameSender: (@Sendable (String) -> Void)?
     internal let ownedPubkeysFilter: (@Sendable ([String]) -> [String])?
-    internal let topologyGenerationProvider: (@Sendable () -> UInt64)?
+    private let topologyGenerationProvider: (@Sendable () -> UInt64)?
     internal let onTokenInvalidated: (@Sendable (String, String, Date) -> Void)?
     internal let clock: @Sendable () -> Date
     public let maxPubkeysPerSubscription: Int
@@ -134,19 +140,19 @@ public final class RelayWatcher: @unchecked Sendable {
     internal var isRunning = false
     internal var isStopped = false
     internal var runEpoch: UInt64 = 0
-    internal var sweepTimer: DispatchSourceTimer?
-    internal var debouncedRefreshWorkItem: DispatchWorkItem?
-    internal var lastSubscribedPubkeys: [String]?
+    private var sweepTimer: DispatchSourceTimer?
+    private var debouncedRefreshWorkItem: DispatchWorkItem?
+    private var lastSubscribedPubkeys: [String]?
     internal var lastSubscribedPubkeySet: Set<String> = []
-    internal var lastSubscribedStoreGen: UInt64?
-    internal var lastSubscribedTopologyGen: UInt64?
-    internal var logicalChunkSlots: [ChunkSlot] = []
-    internal var nextChunkSlotID = 0
-    internal var logicalSlotSubIDs: [Int: String] = [:]
+    private var lastSubscribedStoreGen: UInt64?
+    private var lastSubscribedTopologyGen: UInt64?
+    private var logicalChunkSlots: [ChunkSlot] = []
+    private var nextChunkSlotID = 0
+    private var logicalSlotSubIDs: [Int: String] = [:]
     internal static let oversizedCiphertextSentinel = String(repeating: "x", count: APNSClient.maxAPNSBodyBytes + 1)
-    internal let subscriptionIDPrefix = "gw-sub"
-    internal var subscriptionSequence: UInt64 = 0
-    internal var logicalActiveSubIDs: [String] = []
+    private let subscriptionIDPrefix = "gw-sub"
+    private var subscriptionSequence: UInt64 = 0
+    private var logicalActiveSubIDs: [String] = []
     internal var subStateByRelay: [String: RelaySubscriptionState] = [:]
     internal var simulatedSendersByRelay: [String: @Sendable (String) -> Void] = [:]
     internal var connectedRelayKeys: Set<String> = []
@@ -154,15 +160,15 @@ public final class RelayWatcher: @unchecked Sendable {
     internal var closedRecoveryWorkItemsByRelay: [String: DispatchWorkItem] = [:]
     internal var reconnectAttemptByURL: [URL: Int] = [:]
     internal var reconnectTimersByURL: [URL: DispatchWorkItem] = [:]
-    internal var inboundQueuesByRelay: [String: DispatchQueue] = [:]
-    internal var inboundBudgetsByRelay: [String: RelayIngressBudget] = [:]
+    private var inboundQueuesByRelay: [String: DispatchQueue] = [:]
+    private var inboundBudgetsByRelay: [String: RelayIngressBudget] = [:]
     internal var deliveryTasks: [UUID: Task<Void, Never>] = [:]
     internal var outboundPushBuckets: [String: OutboundPushBucket] = [:]
     internal var signatureVerificationCount: Int = 0
-    internal static let eventProcessingStripeCount = 64
-    internal let eventProcessingLocks: [NSLock] = (0..<RelayWatcher.eventProcessingStripeCount).map { _ in NSLock() }
+    private static let eventProcessingStripeCount = 64
+    private let eventProcessingLocks: [NSLock] = (0..<RelayWatcher.eventProcessingStripeCount).map { _ in NSLock() }
     internal static let maxOutboundPushBuckets = 16_384
-    internal static let expirySweepIntervalSeconds: TimeInterval = 3600
+    private static let expirySweepIntervalSeconds: TimeInterval = 3600
 
     internal var signatureVerificationCountForTesting: Int {
         lock.withLock { signatureVerificationCount }
@@ -397,7 +403,7 @@ public final class RelayWatcher: @unchecked Sendable {
         #endif
     }
 
-    internal func resetSubscriptionsLocked() {
+    private func resetSubscriptionsLocked() {
         // The next start must seed its filters from the current registrations.
         // Keep subscriptionSequence monotonic so late frames cannot match a new subscription.
         lastSubscribedPubkeys = nil
@@ -477,7 +483,7 @@ public final class RelayWatcher: @unchecked Sendable {
         }
     }
 
-    internal static func isSmallControlFrame(_ text: String, utf8Count: Int) -> Bool {
+    private static func isSmallControlFrame(_ text: String, utf8Count: Int) -> Bool {
         guard utf8Count <= 512 else { return false }
         let trimmed = text.drop(while: { $0 == " " || $0 == "\t" || $0 == "\n" || $0 == "\r" })
         return trimmed.hasPrefix("[\"EOSE\"") || trimmed.hasPrefix("[\"CLOSED\"")
@@ -505,7 +511,7 @@ public final class RelayWatcher: @unchecked Sendable {
         return true
     }
 
-    internal func startExpirySweepTimerLocked() {
+    private func startExpirySweepTimerLocked() {
         sweepTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
         let interval = Int(Self.expirySweepIntervalSeconds)
@@ -517,7 +523,7 @@ public final class RelayWatcher: @unchecked Sendable {
         sweepTimer = timer
     }
 
-    internal func currentOwnedPubkeysWithGenerations() -> (pubkeys: [String], storeGen: UInt64, topoGen: UInt64?) {
+    private func currentOwnedPubkeysWithGenerations() -> (pubkeys: [String], storeGen: UInt64, topoGen: UInt64?) {
         let topoBefore = topologyGenerationProvider?()
         let (all, storeGen) = store.sortedRegisteredPubkeysWithGeneration()
         let owned: [String]
@@ -535,7 +541,7 @@ public final class RelayWatcher: @unchecked Sendable {
         currentOwnedPubkeysWithGenerations().pubkeys
     }
 
-    internal func nextSubscriptionIDLocked() -> String {
+    private func nextSubscriptionIDLocked() -> String {
         let id = "\(subscriptionIDPrefix)-\(subscriptionSequence)"
         subscriptionSequence &+= 1
         return id
@@ -551,7 +557,7 @@ public final class RelayWatcher: @unchecked Sendable {
         return ids
     }
 
-    internal func partitionIntoChunkSlots(_ pubkeys: [String], startingSlotID: Int) -> [ChunkSlot] {
+    private func partitionIntoChunkSlots(_ pubkeys: [String], startingSlotID: Int) -> [ChunkSlot] {
         guard !pubkeys.isEmpty else { return [] }
         let chunkSize = maxPubkeysPerSubscription
         var slots: [ChunkSlot] = []
@@ -676,7 +682,7 @@ public final class RelayWatcher: @unchecked Sendable {
         }
     }
 
-    internal func scheduleDebouncedRefresh() {
+    private func scheduleDebouncedRefresh() {
         let workItemToSchedule: DispatchWorkItem? = lock.withLock {
             guard !isStopped, debouncedRefreshWorkItem == nil else { return nil }
             let item = DispatchWorkItem { [weak self] in
@@ -695,7 +701,7 @@ public final class RelayWatcher: @unchecked Sendable {
         }
     }
 
-    internal enum RefreshPlan {
+    private enum RefreshPlan {
         case noOp
         case closeAll
         case fullRebuild(slots: [ChunkSlot], subIDs: [String], nextSlotID: Int)
@@ -710,7 +716,7 @@ public final class RelayWatcher: @unchecked Sendable {
 
     /// Executes inside `subscriptionQueue` so pubkey reads, state mutations, and outbound
     /// `REQ`/`CLOSE` wire dispatch are strictly serialized with zero TOCTOU or wire-order races.
-    internal func performRefreshOnSubscriptionQueue(force: Bool) {
+    private func performRefreshOnSubscriptionQueue(force: Bool) {
         let currentStoreGen = store.currentPubkeyGenerationWithPruneIfDue()
         let currentTopoGen = topologyGenerationProvider?()
 

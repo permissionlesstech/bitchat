@@ -3,7 +3,14 @@
 // PushGatewayCore
 //
 // HTTP endpoint routing, NIP-98 authentication, and cluster sync dispatch for
-// the BitChat Push Gateway.
+// the BitChat Push Gateway:
+// - GET  /health              (status & counts; never exposes pubkeys or tokens)
+// - POST /v1/register         (NIP-98 authenticated device token registration)
+// - POST /v1/unregister       (NIP-98 authenticated removal)
+// - POST /v1/test-push        (NIP-98 authenticated immediate test push via APNs)
+// - POST /internal/register   (cluster-authenticated 6PN peer replication)
+// - POST /internal/unregister (cluster-authenticated 6PN peer tombstone replication)
+// - POST /internal/sync       (cluster-authenticated bidirectional snapshot sync)
 //
 // This is free and unencumbered software released into the public domain.
 //
