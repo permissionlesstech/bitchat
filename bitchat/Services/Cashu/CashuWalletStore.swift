@@ -192,14 +192,26 @@ final class CashuWalletStore {
     @ObservationIgnored var claimedInputProofIDs: [String] = [] {
         didSet { invalidateClaimLookupCache() }
     }
+    /// What the wallet's records say about a token shown in chat.
+    enum TokenClaimStatus: Equatable, Sendable {
+        /// Not in the wallet, or only in part.
+        case unclaimed
+        /// Saved or submitted, but the mint has not swapped it yet. Its value is unconfirmed.
+        case pending
+        /// The mint swapped every proof into this wallet.
+        case claimed
+    }
+
     /// Lazily rebuilt O(1) lookup indexes backing `isTokenClaimed(_:)` so
     /// SwiftUI `PaymentChipView` renders never re-decode CBOR/JSON on scroll.
     var claimLookupVersion: UInt64 = 0
     @ObservationIgnored var claimIndexBuiltVersion: UInt64 = UInt64.max
-    @ObservationIgnored var cachedKnownProofIDs: Set<String> = []
-    @ObservationIgnored var cachedReceivedTokenStrings: Set<String> = []
+    @ObservationIgnored var cachedConfirmedProofIDs: Set<String> = []
+    @ObservationIgnored var cachedUnconfirmedProofIDs: Set<String> = []
+    @ObservationIgnored var cachedOutboundOrUnclaimedProofIDs: Set<String> = []
+    @ObservationIgnored var cachedConfirmedTokenStrings: Set<String> = []
     @ObservationIgnored var cachedPendingOfflineTokenStrings: Set<String> = []
-    @ObservationIgnored var tokenClaimedCache: [String: (version: UInt64, claimed: Bool)] = [:]
+    @ObservationIgnored var tokenClaimedCache: [String: (version: UInt64, status: TokenClaimStatus)] = [:]
     static let maxTokenClaimedCacheEntries = 512
 
     func invalidateClaimLookupCache() {
@@ -463,24 +475,28 @@ final class CashuWalletStore {
         return ordered
     }
 
-    /// Checks whether a given bearer token string has a received `.pendingOffline` transaction.
+    /// Whether the wallet holds a token whose value the mint has not confirmed yet: saved
+    /// offline, or submitted in a swap that has not settled.
     /// Shares the O(1) versioned lookup index with `isTokenClaimed(_:)`.
     func isTokenPendingOffline(_ rawToken: String) -> Bool {
-        ensureClaimLookupIndexCurrent()
-        return cachedPendingOfflineTokenStrings.contains(rawToken)
+        tokenClaimStatus(rawToken) == .pending
     }
 
     private func ensureClaimLookupIndexCurrent() {
         guard claimIndexBuiltVersion != claimLookupVersion else { return }
         let claimedInputSet = Set(claimedInputProofIDs)
         var outboundOrUnclaimedIDs = Set<String>()
-        var known = Set<String>()
-        let pendingIDs = pendingSwapInputIDs
-        known.reserveCapacity(proofs.count + claimedInputSet.count + pendingIDs.count + inFlightClaimProofIDs.count)
+        // Value the mint confirmed: the wallet's own unspent proofs and the inputs it swapped.
+        var confirmed = claimedInputSet
+        // Saved offline as received. Nothing says the mint issued them or still honours them.
+        var savedUnconfirmed = Set<String>()
+        confirmed.reserveCapacity(proofs.count + claimedInputSet.count)
         for stored in proofs {
             switch stored.status {
-            case .unspent, .pendingClaim:
-                known.insert(stored.id)
+            case .unspent:
+                confirmed.insert(stored.id)
+            case .pendingClaim:
+                savedUnconfirmed.insert(stored.id)
             case .pendingSend, .spent:
                 // Outbound `.pendingSend` and `.spent` proofs (unless actually claimed inbound
                 // and recorded in `claimedInputProofIDs`) must not mark sender bubbles as claimed.
@@ -489,53 +505,89 @@ final class CashuWalletStore {
                 }
             }
         }
-        known.formUnion(claimedInputSet)
-        known.formUnion(pendingIDs.subtracting(outboundOrUnclaimedIDs))
-        known.formUnion(inFlightClaimProofIDs)
-        var received = Set<String>()
+        confirmed.subtract(savedUnconfirmed)
+        // Inputs of a claim that is in flight or whose swap did not settle are unconfirmed too.
+        // A swap of the wallet's own unspent proofs leaves them confirmed.
+        let unconfirmed = savedUnconfirmed.union(
+            pendingSwapInputIDs
+                .union(inFlightClaimProofIDs)
+                .subtracting(outboundOrUnclaimedIDs)
+                .subtracting(confirmed)
+        )
+        var confirmedStrings = Set<String>()
         var pendingOffline = Set<String>()
         for tx in transactions {
             guard let tokenString = tx.tokenString else { continue }
-            if (tx.direction == .received || tx.direction == .reclaimed) && tx.state != .failed {
-                received.insert(tokenString)
+            if (tx.direction == .received || tx.direction == .reclaimed) && tx.state == .confirmed {
+                confirmedStrings.insert(tokenString)
             }
             if tx.direction == .received && tx.state == .pendingOffline {
                 pendingOffline.insert(tokenString)
             }
         }
-        cachedKnownProofIDs = known
-        cachedReceivedTokenStrings = received
+        cachedConfirmedProofIDs = confirmed
+        cachedUnconfirmedProofIDs = unconfirmed
+        cachedOutboundOrUnclaimedProofIDs = outboundOrUnclaimedIDs
+        cachedConfirmedTokenStrings = confirmedStrings
         cachedPendingOfflineTokenStrings = pendingOffline
         claimIndexBuiltVersion = claimLookupVersion
     }
 
-    /// Checks whether every proof in a given bearer token string has already been claimed into this wallet.
-    /// Uses O(1) version-indexed memoization so repeated SwiftUI `body` evaluations never re-decode CBOR/JSON.
+    /// Checks whether the mint has swapped every proof in a given bearer token string into this wallet.
+    /// A token that is only saved offline is pending, not claimed.
     func isTokenClaimed(_ rawToken: String) -> Bool {
+        tokenClaimStatus(rawToken) == .claimed
+    }
+
+    /// Uses O(1) version-indexed memoization so repeated SwiftUI `body` evaluations never re-decode CBOR/JSON.
+    func tokenClaimStatus(_ rawToken: String) -> TokenClaimStatus {
         if let cached = tokenClaimedCache[rawToken], cached.version == claimLookupVersion {
-            return cached.claimed
+            return cached.status
         }
         ensureClaimLookupIndexCurrent()
         if tokenClaimedCache.count >= Self.maxTokenClaimedCacheEntries {
             tokenClaimedCache.removeAll(keepingCapacity: true)
         }
-        // Fast O(1) check before touching CBOR/JSON decoding.
-        if cachedReceivedTokenStrings.contains(rawToken) {
-            tokenClaimedCache[rawToken] = (claimLookupVersion, true)
-            return true
-        }
-        guard let decoded = try? CashuProtocol.decodeTokens(from: rawToken), !decoded.isEmpty else {
-            tokenClaimedCache[rawToken] = (claimLookupVersion, false)
-            return false
-        }
-        let knownIDs = cachedKnownProofIDs
-        let allProofsStored = decoded.allSatisfy { token in
-            !token.proofs.isEmpty && token.proofs.allSatisfy { proof in
-                knownIDs.contains(StoredCashuProof.makeID(mintURL: token.mintURL, keysetID: proof.id, secret: proof.secret))
+        let status = resolveTokenClaimStatus(rawToken)
+        tokenClaimedCache[rawToken] = (claimLookupVersion, status)
+        return status
+    }
+
+    private func resolveTokenClaimStatus(_ rawToken: String) -> TokenClaimStatus {
+        var sawUnconfirmedProof = false
+        if let decoded = try? CashuProtocol.decodeTokens(from: rawToken),
+           !decoded.isEmpty,
+           decoded.allSatisfy({ !$0.proofs.isEmpty }) {
+            var everyProofHasARecord = true
+            for token in decoded {
+                for proof in token.proofs {
+                    let proofID = StoredCashuProof.makeID(mintURL: token.mintURL, keysetID: proof.id, secret: proof.secret)
+                    if cachedConfirmedProofIDs.contains(proofID) {
+                        continue
+                    }
+                    if cachedUnconfirmedProofIDs.contains(proofID) {
+                        sawUnconfirmedProof = true
+                    } else if cachedOutboundOrUnclaimedProofIDs.contains(proofID) {
+                        // Sent by this wallet, or found spent elsewhere: never claimed here.
+                        return .unclaimed
+                    } else {
+                        everyProofHasARecord = false
+                    }
+                }
+            }
+            if everyProofHasARecord {
+                return sawUnconfirmedProof ? .pending : .claimed
             }
         }
-        tokenClaimedCache[rawToken] = (claimLookupVersion, allProofsStored)
-        return allProofsStored
+        // Some proof has no record here (an older claim whose inputs are no longer listed):
+        // the history decides, and one unconfirmed proof still keeps the token pending.
+        if cachedPendingOfflineTokenStrings.contains(rawToken) {
+            return .pending
+        }
+        if cachedConfirmedTokenStrings.contains(rawToken) {
+            return sawUnconfirmedProof ? .pending : .claimed
+        }
+        return .unclaimed
     }
 
     /// Pre-caches a mint's keyset public keys for offline NUT-12 DLEQ verification and NUT-03 swaps.
@@ -563,8 +615,10 @@ final class CashuWalletStore {
         cachedKeysets.removeAll(keepingCapacity: false)
         cachedKeysetFees.removeAll(keepingCapacity: false)
         trustedMintURLs.removeAll(keepingCapacity: false)
-        cachedKnownProofIDs.removeAll(keepingCapacity: false)
-        cachedReceivedTokenStrings.removeAll(keepingCapacity: false)
+        cachedConfirmedProofIDs.removeAll(keepingCapacity: false)
+        cachedUnconfirmedProofIDs.removeAll(keepingCapacity: false)
+        cachedOutboundOrUnclaimedProofIDs.removeAll(keepingCapacity: false)
+        cachedConfirmedTokenStrings.removeAll(keepingCapacity: false)
         cachedPendingOfflineTokenStrings.removeAll(keepingCapacity: false)
         tokenClaimedCache.removeAll(keepingCapacity: false)
         claimIndexBuiltVersion = UInt64.max

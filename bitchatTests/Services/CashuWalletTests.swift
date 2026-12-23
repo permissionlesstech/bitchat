@@ -1462,6 +1462,297 @@ struct CashuWalletTests {
         #expect(store.transactions.first { $0.memo == "race-spent" }?.state == .failed)
     }
 
+    // MARK: - A token the mint has not confirmed is pending, never claimed
+
+    @Test @MainActor func forgedTokenSavedWhileTheMintIsUnreachableIsPendingNeverClaimed() async throws {
+        let mint = try MockCashuMint()
+        let (store, cleanup) = Self.makeUnconfirmedClaimStore(mint: mint)
+        defer { cleanup() }
+        store.trustMint(Self.unconfirmedClaimMintURL)
+
+        // Never issued by the mint: the amount and the signature point are made up.
+        let forged = CashuProof(
+            id: mint.keysetID,
+            amount: 512,
+            secret: "never-issued-512",
+            C: try #require(mint.keysetPublicKeys()[1024])
+        )
+        let forgedToken = try Self.unconfirmedClaimToken([forged])
+
+        mint.isOffline = true
+        let outcome = try await store.claimToken(forgedToken, attemptOnlineSwap: true)
+        #expect(outcome == .savedOfflinePendingSwap(amount: 512, unit: "sat", mintHost: "mint.example.com", dleqVerified: false))
+        #expect(!store.isTokenClaimed(forgedToken))
+        #expect(store.isTokenPendingOffline(forgedToken))
+        #expect(store.tokenClaimStatus(forgedToken) == .pending)
+        #expect(store.spendableBalance(unit: "sat") == 0)
+
+        // The chip says so in its visible line, and offers no second claim.
+        let pendingLine = PaymentChipView.walletStatusText(store.tokenClaimStatus(forgedToken))
+        #expect(pendingLine == CashuWalletSheetView.historyStatusLabel(.pending))
+        #expect(pendingLine != PaymentChipView.walletStatusText(.claimed))
+        #expect(!PaymentChipView.offersClaim(hasCashuToken: true, isOwnMessage: false, isAlreadyClaimed: true))
+
+        // A second claim finds every proof in the wallet. That does not make the token claimed.
+        let secondClaim = try await store.claimToken(forgedToken, attemptOnlineSwap: true)
+        #expect(secondClaim == .alreadyClaimed)
+        #expect(store.tokenClaimStatus(forgedToken) == .pending)
+
+        // The mint is back and refuses the swap, but it never reports the proof as spent.
+        mint.isOffline = false
+        await store.syncPendingWithMints()
+        #expect(!store.isTokenClaimed(forgedToken))
+        #expect(store.isTokenPendingOffline(forgedToken))
+        #expect(store.spendableBalance(unit: "sat") == 0)
+        // It stays as it was saved, so a real token refused for a passing reason is retried.
+        #expect(store.proofs.contains { $0.proof.secret == forged.secret && $0.status == .pendingClaim })
+        #expect(store.transactions.first { $0.tokenString == forgedToken }?.state == .pendingOffline)
+    }
+
+    @Test(arguments: [true, false])
+    @MainActor func tokenSavedOfflineIsPendingUntilTheMintSwapsIt(keepsHistory: Bool) async throws {
+        let mint = try MockCashuMint()
+        let keychain = PreviewKeychainManager()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-unconfirmed-\(UUID().uuidString)")
+        let (store, cleanup) = Self.makeUnconfirmedClaimStore(
+            mint: mint,
+            keychain: keychain,
+            directory: directory,
+            keepsHistory: keepsHistory
+        )
+        defer { cleanup() }
+        store.cacheKeyset(mintURL: Self.unconfirmedClaimMintURL, keysetID: mint.keysetID, keys: mint.keysetPublicKeys())
+
+        let token = try Self.unconfirmedClaimToken([try mint.mintProof(amount: 32, secret: "real-saved-offline-32")])
+        mint.isOffline = true
+        let outcome = try await store.claimToken(token, attemptOnlineSwap: true)
+        #expect(outcome == .savedOfflinePendingSwap(amount: 32, unit: "sat", mintHost: "mint.example.com", dleqVerified: true))
+        // The mint's signature checks out, yet only a swap shows the proof is still unspent.
+        #expect(store.tokenClaimStatus(token) == .pending)
+
+        // Pending survives a restart, with or without a saved history.
+        let (restarted, _) = Self.makeUnconfirmedClaimStore(
+            mint: mint,
+            keychain: keychain,
+            directory: directory,
+            keepsHistory: keepsHistory
+        )
+        #expect(restarted.transactions.isEmpty == !keepsHistory)
+        #expect(restarted.tokenClaimStatus(token) == .pending)
+        #expect(restarted.spendableBalance(unit: "sat") == 0)
+
+        mint.isOffline = false
+        await restarted.syncPendingWithMints()
+        #expect(restarted.tokenClaimStatus(token) == .claimed)
+        #expect(restarted.spendableBalance(unit: "sat") == 32)
+    }
+
+    @Test @MainActor func pendingClaimsSavedByAnOlderBuildStayPendingAndRedeemable() async throws {
+        let mint = try MockCashuMint()
+        let mintURL = Self.unconfirmedClaimMintURL
+        let plain = try mint.mintProof(amount: 16, secret: "saved-before-update-16")
+        let locked = try mint.mintProof(amount: 8, secret: Self.p2pkLockedSecret)
+        let plainToken = try Self.unconfirmedClaimToken([plain], memo: "plain")
+        let lockedToken = try Self.unconfirmedClaimToken([locked], memo: "locked")
+
+        func pendingClaim(_ proof: CashuProof, txID: String) -> StoredCashuProof {
+            StoredCashuProof(
+                mintURL: mintURL,
+                unit: "sat",
+                proof: proof,
+                status: .pendingClaim,
+                dleqVerifiedOffline: true,
+                addedAt: Date(timeIntervalSince1970: 1_800_000_000),
+                sentTokenID: nil,
+                claimTransactionID: txID
+            )
+        }
+        func pendingEntry(_ id: String, amount: Int, token: String) -> CashuWalletTransaction {
+            CashuWalletTransaction(
+                id: id,
+                direction: .received,
+                amount: amount,
+                unit: "sat",
+                mintURL: mintURL,
+                memo: nil,
+                peerNickname: nil,
+                tokenString: token,
+                timestamp: Date(timeIntervalSince1970: 1_800_000_000),
+                state: .pendingOffline
+            )
+        }
+        // Written in the format older builds used: plain JSON sealed without associated data.
+        let olderSnapshot = CashuWalletStore.Snapshot(
+            proofs: [pendingClaim(plain, txID: "plain"), pendingClaim(locked, txID: "locked")],
+            transactions: [
+                pendingEntry("plain", amount: 16, token: plainToken),
+                pendingEntry("locked", amount: 8, token: lockedToken)
+            ],
+            trustedMintURLs: [mintURL]
+        )
+        let keychain = PreviewKeychainManager()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-unconfirmed-older-\(UUID().uuidString)")
+        let key = SymmetricKey(size: .bits256)
+        #expect(keychain.saveIdentityKey(key.withUnsafeBytes { Data($0) }, forKey: CashuWalletStore.keyAccount))
+        let sealed = try ChaChaPoly.seal(try JSONEncoder().encode(olderSnapshot), using: key)
+        try AppSupportFileStore(
+            fileURL: directory.appendingPathComponent("wallet.sealed"),
+            subdirectory: "cashu",
+            fileName: "wallet.sealed",
+            protection: .untilFirstUserAuthentication
+        ).writeRaw(sealed.combined)
+
+        let (store, cleanup) = Self.makeUnconfirmedClaimStore(mint: mint, keychain: keychain, directory: directory)
+        defer { cleanup() }
+        #expect(store.pendingClaimBalancesByUnit["sat"] == 24)
+        #expect(store.tokenClaimStatus(plainToken) == .pending)
+        #expect(store.tokenClaimStatus(lockedToken) == .pending)
+
+        // The mint enforces the lock: the plain proof settles, the locked one is kept and stays pending.
+        mint.swapErrorByInputSecret[locked.secret] = .mintRejected("Witness is missing for p2pk signature")
+        await store.syncPendingWithMints()
+        #expect(store.tokenClaimStatus(plainToken) == .claimed)
+        #expect(store.spendableBalance(unit: "sat") == 16)
+        #expect(store.tokenClaimStatus(lockedToken) == .pending)
+        #expect(store.proofs.contains { $0.proof.secret == locked.secret && $0.status == .pendingClaim })
+
+        // Only the mint decides. Once it accepts the proof, it is claimed like any other.
+        mint.swapErrorByInputSecret.removeAll()
+        await store.syncPendingWithMints()
+        #expect(store.tokenClaimStatus(lockedToken) == .claimed)
+        #expect(store.spendableBalance(unit: "sat") == 24)
+    }
+
+    @Test @MainActor func tokenLockedToAnotherKeyIsNotSavedOffline() async throws {
+        let mint = try MockCashuMint()
+        let (store, cleanup) = Self.makeUnconfirmedClaimStore(mint: mint)
+        defer { cleanup() }
+        // With the mint's keys cached, the offline signature check passes for any proof the mint signed.
+        store.cacheKeyset(mintURL: Self.unconfirmedClaimMintURL, keysetID: mint.keysetID, keys: mint.keysetPublicKeys())
+
+        // Signed by the mint, but spendable only with a signature from the sender's key (NUT-11).
+        let locked = try mint.mintProof(amount: 64, secret: Self.p2pkLockedSecret)
+        let lockedToken = try Self.unconfirmedClaimToken([locked])
+        #expect(CashuProtocol.verifyDLEQ(proof: locked, mintPublicKey: try mint.publicKeyData(for: 64)))
+
+        mint.isOffline = true
+        for attemptOnlineSwap in [true, false] {
+            await #expect(throws: CashuWalletError.conditionalTokenNeedsMint) {
+                _ = try await store.claimToken(lockedToken, attemptOnlineSwap: attemptOnlineSwap)
+            }
+        }
+        #expect(store.proofs.isEmpty)
+        #expect(store.transactions.isEmpty)
+        #expect(store.pendingClaimBalancesByUnit["sat"] == nil)
+        #expect(!store.isTokenClaimed(lockedToken))
+        #expect(!store.isTokenPendingOffline(lockedToken))
+
+        // A token that mixes a plain proof with a locked one is not saved in part either.
+        let mixedToken = try Self.unconfirmedClaimToken([
+            try mint.mintProof(amount: 4, secret: "plain-beside-locked-4"),
+            try mint.mintProof(amount: 2, secret: Self.htlcLockedSecret)
+        ])
+        await #expect(throws: CashuWalletError.conditionalTokenNeedsMint) {
+            _ = try await store.claimToken(mixedToken, attemptOnlineSwap: true)
+        }
+        #expect(store.proofs.isEmpty)
+
+        // Online the mint decides. One that enforces the lock refuses, and nothing is kept.
+        mint.isOffline = false
+        mint.swapErrorByInputSecret[locked.secret] = .mintRejected("Witness is missing for p2pk signature")
+        await #expect(throws: CashuWalletError.mintSwapFailed("Witness is missing for p2pk signature")) {
+            _ = try await store.claimToken(lockedToken, attemptOnlineSwap: true)
+        }
+        #expect(store.proofs.isEmpty)
+        #expect(store.tokenClaimStatus(lockedToken) == .unclaimed)
+
+        // One that swaps the proof has confirmed its value, and then it is claimed.
+        mint.swapErrorByInputSecret.removeAll()
+        let outcome = try await store.claimToken(lockedToken, attemptOnlineSwap: true)
+        #expect(outcome == .claimedOnline(amount: 64, unit: "sat", mintHost: "mint.example.com"))
+        #expect(store.tokenClaimStatus(lockedToken) == .claimed)
+        #expect(store.spendableBalance(unit: "sat") == 64)
+    }
+
+    @Test @MainActor func swapOfALockedTokenThatDoesNotSettleIsPendingWithoutASignatureMark() async throws {
+        let mint = try MockCashuMint()
+        let (store, cleanup) = Self.makeUnconfirmedClaimStore(mint: mint)
+        defer { cleanup() }
+        store.cacheKeyset(mintURL: Self.unconfirmedClaimMintURL, keysetID: mint.keysetID, keys: mint.keysetPublicKeys())
+        let locked = try mint.mintProof(amount: 64, secret: Self.p2pkLockedSecret)
+        let lockedToken = try Self.unconfirmedClaimToken([locked])
+
+        // The swap was sent and its answer lost. The mint may have executed it, so the
+        // wallet keeps the swap for recovery, and reports no verified signature for it.
+        mint.swapOverrideError = .httpError(502)
+        let outcome = try await store.claimToken(lockedToken, attemptOnlineSwap: true)
+        #expect(outcome == .savedOfflinePendingSwap(amount: 64, unit: "sat", mintHost: "mint.example.com", dleqVerified: false))
+        #expect(store.pendingSwaps.count == 1)
+        #expect(store.proofs.isEmpty)
+        #expect(store.tokenClaimStatus(lockedToken) == .pending)
+        #expect(store.spendableBalance(unit: "sat") == 0)
+    }
+
+    @Test func secretThatOpensLikeAJSONArrayIsASpendingCondition() {
+        #expect(CashuProtocol.isSpendingConditionSecret(Self.p2pkLockedSecret))
+        #expect(CashuProtocol.isSpendingConditionSecret(Self.htlcLockedSecret))
+        #expect(CashuProtocol.isSpendingConditionSecret(" \n\t[\"P2PK\",{}]"))
+        // A mint's parser may accept what ours rejects, so the test is on the opening bracket alone.
+        #expect(CashuProtocol.isSpendingConditionSecret(#"["P2PK",{"nonce":"a","data":"02ab","extra":NaN}]"#))
+
+        #expect(!CashuProtocol.isSpendingConditionSecret("407915bc212be61a77e3e6d2aeb4c727980bda51cd06a6afc29e2861768a7837"))
+        #expect(!CashuProtocol.isSpendingConditionSecret(UUID().uuidString))
+        #expect(!CashuProtocol.isSpendingConditionSecret("secret [with] brackets"))
+        #expect(!CashuProtocol.isSpendingConditionSecret(""))
+    }
+
+    private static let unconfirmedClaimMintURL = "https://mint.example.com"
+
+    /// The example secret of NUT-11: a P2PK lock to a key this wallet does not hold.
+    private static let p2pkLockedSecret = """
+        ["P2PK",{"nonce":"859d4935c4907062a6297cf4e663e2835d90d97ecdd510745d32f6816323a41f",\
+        "data":"0249098aa8b9d2fbec49ff8598feb17b592b986e62319a4fa488a3dc36387157a7",\
+        "tags":[["sigflag","SIG_INPUTS"]]}]
+        """
+
+    /// A NUT-14 hash lock in the same NUT-10 form.
+    private static let htlcLockedSecret = """
+        ["HTLC",{"nonce":"da62796403af76c80cd6ce9153ed3746",\
+        "data":"023192200a0cfd3867e48eb63b03ff599c7e46c8f4e41146b2d281173ca6c50c54",\
+        "tags":[["pubkeys","02698c4e2b5f9534cd0687d87513c759790cf829aa5739184a3e3735471fbda904"]]}]
+        """
+
+    @MainActor
+    private static func makeUnconfirmedClaimStore(
+        mint: MockCashuMint,
+        keychain: PreviewKeychainManager = PreviewKeychainManager(),
+        directory: URL? = nil,
+        keepsHistory: Bool = true
+    ) -> (store: CashuWalletStore, cleanup: () -> Void) {
+        let tempDir = directory
+            ?? FileManager.default.temporaryDirectory.appendingPathComponent("cashu-unconfirmed-\(UUID().uuidString)")
+        let store = CashuWalletStore(
+            keychain: keychain,
+            fileStore: AppSupportFileStore(
+                fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+                subdirectory: "cashu",
+                fileName: "wallet.sealed",
+                protection: .untilFirstUserAuthentication
+            ),
+            mintClient: mint,
+            // Fixed here so a parallel test that switches the process-wide privacy mode
+            // cannot clear this store's history.
+            shouldPersistTransactionMetadata: { keepsHistory }
+        )
+        return (store, { try? FileManager.default.removeItem(at: tempDir) })
+    }
+
+    private static func unconfirmedClaimToken(_ proofs: [CashuProof], memo: String? = nil) throws -> String {
+        try CashuProtocol.encodeV4Token(
+            CashuToken(mintURL: unconfirmedClaimMintURL, unit: "sat", memo: memo, proofs: proofs)
+        )
+    }
+
     @Test @MainActor func unstructuredHTTP400AfterUpstreamSwapCommitPreservesRecoveryIntent() async throws {
         let mint = try MockCashuMint()
         let mintURL = "https://mint.example.com"

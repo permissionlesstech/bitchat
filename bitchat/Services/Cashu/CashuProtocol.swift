@@ -418,6 +418,19 @@ enum CashuProtocol {
         )
     }
 
+    // MARK: - NUT-10 Spending Conditions
+
+    /// True when a proof's secret is a spending condition rather than a random string:
+    /// NUT-10 on pre-v3 keysets writes one as a JSON array, `["P2PK", {…}]` for NUT-11 or
+    /// `["HTLC", {…}]` for NUT-14. Only whoever meets the condition can spend such a proof,
+    /// and this wallet signs for none.
+    ///
+    /// The mint reads the secret with its own JSON parser, so this test must not depend on
+    /// ours accepting the same input: any secret that opens like a JSON array counts.
+    static func isSpendingConditionSecret(_ secret: String) -> Bool {
+        secret.unicodeScalars.first { !CharacterSet.whitespacesAndNewlines.contains($0) } == "["
+    }
+
     // MARK: - Power-of-2 Denomination Splitting
 
     /// Decomposes a positive integer into Cashu power-of-2 proof amounts (ascending).
