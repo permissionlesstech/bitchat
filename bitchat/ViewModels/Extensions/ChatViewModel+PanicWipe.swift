@@ -361,15 +361,19 @@ extension ChatViewModel {
     /// (when storage was unreadable at launch). Never initiates a destructive
     /// wipe without an affirmative `true` from `panicRecoveryOperations.isPending()`.
     /// Returns `true` when services are unblocked (either no wipe was pending
-    /// or a confirmed pending wipe completed cleanly).
+    /// or a confirmed pending wipe completed cleanly). `beforeWipe` runs only
+    /// when a wipe is pending.
     @MainActor
     @discardableResult
-    func retryPanicRecoveryCheck(restartServices: Bool = true) -> Bool {
+    func retryPanicRecoveryCheck(
+        restartServices: Bool = true,
+        beforeWipe: @MainActor () -> Void = {}
+    ) -> Bool {
         let isPending: Bool
         do {
             isPending = try panicRecoveryOperations.isPending()
         } catch {
-            setPanicRecoveryBlocked(true)
+            setPanicRecoveryBlocked(true, indeterminate: true)
             SecureLogger.error(
                 "Panic-recovery recheck still indeterminate; keeping services suspended: \(error)",
                 category: .security
@@ -377,15 +381,21 @@ extension ChatViewModel {
             return false
         }
 
+        // A blocked launch skipped its own startup. Run that instead of a restart.
+        let restartNow = restartServices && hasCompletedRuntimeStartup
         if isPending {
-            return panicClearAllData(restartServices: restartServices)
+            beforeWipe()
+            guard panicClearAllData(restartServices: restartNow) else { return false }
+        } else {
+            setPanicRecoveryBlocked(false)
+            if let panicTransport = meshService as? PanicResettingTransport {
+                panicTransport.completePanicReset(restartServices: restartNow)
+            } else if restartNow {
+                meshService.startServices()
+            }
         }
-
-        setPanicRecoveryBlocked(false)
-        if let panicTransport = meshService as? PanicResettingTransport {
-            panicTransport.completePanicReset(restartServices: restartServices)
-        } else if restartServices {
-            meshService.startServices()
+        if restartServices {
+            completeRuntimeStartupIfNeeded()
         }
         return true
     }

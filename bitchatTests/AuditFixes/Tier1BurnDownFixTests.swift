@@ -289,9 +289,14 @@ struct Tier1BurnDownFixTests {
 
         // Once storage becomes readable and confirms no pending wipe, services unblock cleanly.
         unreadable = false
+        #expect(!viewModel.hasCompletedRuntimeStartup)
         #expect(viewModel.retryPanicRecoveryCheck(restartServices: true))
         #expect(viewModel.networkActivationAllowed)
+        #expect(!viewModel.panicRecoveryIndeterminate)
         #expect(keychain.deleteAllCallCount == 0)
+        // The startup that launch skipped runs now, once.
+        #expect(viewModel.hasCompletedRuntimeStartup)
+        #expect(transport.eventDelegate === viewModel)
         #expect(transport.startServicesCallCount == 1)
     }
 
