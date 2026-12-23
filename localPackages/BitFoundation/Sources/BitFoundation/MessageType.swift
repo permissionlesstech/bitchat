@@ -59,12 +59,6 @@ public enum MessageType: UInt8 {
     /// `docs/PEER-ID-ROTATION.md`.
     case announceV2 = 0x2C
 
-    /// LIVE_VIDEO_V1 public `VIDEO_FRAME`. Reserved so a later feature cannot
-    /// take this value while live video is unimplemented here. Airhop already
-    /// sends `0x2D` on the mesh. Not a `MessageType` case yet: unknown types
-    /// stay unknown until a decoder exists.
-    public static let reservedLiveVideoFrameRawValue: UInt8 = 0x2D
-
     public var description: String {
         switch self {
         case .announce: return "announce"

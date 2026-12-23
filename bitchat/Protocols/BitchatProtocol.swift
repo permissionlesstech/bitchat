@@ -114,10 +114,6 @@ enum NoisePayloadType: UInt8, Sendable {
     /// `.privateFile` so the compatibility alias cannot leak into app logic.
     static let prereleasePrivateFileRawValue: UInt8 = 0x09
 
-    /// LIVE_VIDEO_V1 private stream. Reserved so a later Noise payload cannot
-    /// take `0x0A`. Public live video uses mesh type `0x2D`.
-    static let reservedLiveVideoPayloadRawValue: UInt8 = 0x0A
-
     static func decoded(rawValue: UInt8) -> NoisePayloadType? {
         rawValue == prereleasePrivateFileRawValue ? .privateFile : Self(rawValue: rawValue)
     }

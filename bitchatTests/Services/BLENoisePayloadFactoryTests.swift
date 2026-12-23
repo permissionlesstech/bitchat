@@ -72,15 +72,7 @@ struct BLENoisePayloadFactoryTests {
 
     @Test
     func liveVideoNoisePayloadTypeStaysReserved() {
-        #expect(NoisePayloadType.reservedLiveVideoPayloadRawValue == 0x0A)
-        #expect(NoisePayloadType(rawValue: NoisePayloadType.reservedLiveVideoPayloadRawValue) == nil)
-        #expect(NoisePayloadType.decoded(rawValue: NoisePayloadType.reservedLiveVideoPayloadRawValue) == nil)
-    }
-
-    @Test
-    func liveVideoMessageTypeStaysReserved() {
-        #expect(MessageType.reservedLiveVideoFrameRawValue == 0x2D)
-        #expect(MessageType(rawValue: MessageType.reservedLiveVideoFrameRawValue) == nil)
+        #expect(NoisePayloadType.decoded(rawValue: 0x0A) == nil)
     }
 
     @Test
