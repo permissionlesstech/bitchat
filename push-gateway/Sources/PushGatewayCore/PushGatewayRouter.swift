@@ -62,7 +62,7 @@ public final class PushGatewayRouter: @unchecked Sendable {
     internal var lastNIP98PruneAt: Date?
     internal var rateBuckets: [String: RateBucket] = [:]
     internal var preAuthIPBuckets: [String: TokenBucket] = [:]
-    internal var preAuthGlobalBucket: TokenBucket?
+    internal var signedGlobalBucket: TokenBucket?
     internal var newPubkeyIPBuckets: [String: TokenBucket] = [:]
     internal var newPubkeyGlobalBucket: TokenBucket?
     internal var healthIPBuckets: [String: TokenBucket] = [:]
@@ -71,7 +71,9 @@ public final class PushGatewayRouter: @unchecked Sendable {
     private let maxRequestsPerMinutePerPubkey: Int
     private let maxTestPushesPerMinutePerPubkey: Int
     internal let preAuthPerIPCapacity: Double
-    internal let preAuthGlobalCapacity: Double
+    /// Set by `preAuthGlobalRatePerMinute`, which keeps its name from when this budget
+    /// was charged before the signature check. See `allowSignedRequest`.
+    internal let signedGlobalCapacity: Double
     internal let newPubkeyPerIPPerHourCapacity: Double
     internal let newPubkeyGlobalPerHourCapacity: Double
     private let minRegisterPoWBits: Int
@@ -149,7 +151,7 @@ public final class PushGatewayRouter: @unchecked Sendable {
         self.maxRequestsPerMinutePerPubkey = max(1, maxRequestsPerMinutePerPubkey)
         self.maxTestPushesPerMinutePerPubkey = max(1, maxTestPushesPerMinutePerPubkey)
         self.preAuthPerIPCapacity = Double(max(1, preAuthPerIPRatePerMinute))
-        self.preAuthGlobalCapacity = Double(max(1, preAuthGlobalRatePerMinute))
+        self.signedGlobalCapacity = Double(max(1, preAuthGlobalRatePerMinute))
         self.newPubkeyPerIPPerHourCapacity = Double(max(1, newPubkeyPerIPRatePerHour))
         self.newPubkeyGlobalPerHourCapacity = Double(max(1, newPubkeyGlobalRatePerHour))
         self.minRegisterPoWBits = max(0, min(32, minRegisterPoWBits))
@@ -509,6 +511,9 @@ public final class PushGatewayRouter: @unchecked Sendable {
         guard allowRateLimited(bucketKey: "reg:\(authPubkey)", limitPerMinute: maxRequestsPerMinutePerPubkey, now: now) else {
             return HTTPResponse(statusCode: 429, json: ["error": "Rate limit exceeded."])
         }
+        guard allowSignedRequest(now: now) else {
+            return HTTPResponse(statusCode: 429, json: ["error": "Rate limit exceeded."])
+        }
 
         struct RegisterBody: Decodable {
             let platform: String?
@@ -613,6 +618,15 @@ public final class PushGatewayRouter: @unchecked Sendable {
         guard Self.isValidDeviceToken(cleanToken) else {
             return HTTPResponse(statusCode: 400, json: ["error": "Invalid APNs device token format."])
         }
+        // Removing a registration this machine holds never waits on the shared budget:
+        // turning push off and the panic wipe depend on it, and every such removal needs
+        // a registration that was charged when it was made. An unregister for a pair this
+        // machine does not hold only records a tombstone and tells the other machines.
+        let holdsRegistration = store.devices(forPubkeyHex: authPubkey, now: now)
+            .contains { $0.token.caseInsensitiveCompare(cleanToken) == .orderedSame }
+        guard holdsRegistration || allowSignedRequest(now: now) else {
+            return HTTPResponse(statusCode: 429, json: ["error": "Rate limit exceeded."])
+        }
 
         let removed = store.unregister(pubkeyHex: authPubkey, token: cleanToken, now: now)
         // Always replicate the tombstone even if this region did not yet hold the registration.
@@ -647,6 +661,9 @@ public final class PushGatewayRouter: @unchecked Sendable {
         }
         let authPubkey = verified.pubkey
         guard allowRateLimited(bucketKey: "test:\(authPubkey)", limitPerMinute: maxTestPushesPerMinutePerPubkey, now: now) else {
+            return HTTPResponse(statusCode: 429, json: ["error": "Rate limit exceeded."])
+        }
+        guard allowSignedRequest(now: now) else {
             return HTTPResponse(statusCode: 429, json: ["error": "Rate limit exceeded."])
         }
 

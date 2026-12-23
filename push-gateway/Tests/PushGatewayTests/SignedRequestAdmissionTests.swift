@@ -1,0 +1,240 @@
+//
+// SignedRequestAdmissionTests.swift
+// PushGatewayTests
+//
+
+import BitSecp256k1
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+import Crypto
+#endif
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+import Testing
+@testable import PushGatewayCore
+
+/// What a request without a valid signature can use up on `/v1/*`, and what it cannot.
+struct SignedRequestAdmissionTests {
+    private static let origin = "https://push.bitchat.free"
+    private static let now = Date(timeIntervalSince1970: 1_750_000_000)
+
+    private struct Client {
+        let key: BitSecp256k1.SchnorrPrivateKey
+        let token: String
+
+        var pubkeyHex: String {
+            key.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
+        }
+    }
+
+    private func makeClient(_ index: Int) throws -> Client {
+        Client(
+            key: try BitSecp256k1.SchnorrPrivateKey(),
+            token: String(repeating: "a", count: 48) + String(format: "%016x", index)
+        )
+    }
+
+    private func makeRouter(
+        store: RegistrationStore,
+        perAddressPerMinute: Int = 60,
+        sharedPerMinute: Int = 1_200
+    ) throws -> PushGatewayRouter {
+        let apns = try APNSClient(
+            config: APNSConfiguration(
+                keyID: "KEY1234567",
+                teamID: "L3N5LHJD5Y",
+                defaultBundleID: "chat.bitchat",
+                privateKeyPEM: P256.Signing.PrivateKey().pemRepresentation
+            ),
+            sendRequest: { request in
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(), response)
+            }
+        )
+        return PushGatewayRouter(
+            store: store,
+            apns: apns,
+            allowedOrigins: [Self.origin],
+            trustFlyClientIP: true,
+            preAuthPerIPRatePerMinute: perAddressPerMinute,
+            preAuthGlobalRatePerMinute: sharedPerMinute
+        )
+    }
+
+    /// A NIP-98 header for `client`. `signedBy` signs with another key, which gives a
+    /// well-formed event whose signature does not verify.
+    private func authorization(
+        for client: Client,
+        path: String,
+        body: Data,
+        signedBy signer: BitSecp256k1.SchnorrPrivateKey? = nil
+    ) throws -> String {
+        let hashHex = Data(SHA256.hash(data: body)).map { String(format: "%02x", $0) }.joined()
+        let tags: [[String]] = [["u", Self.origin + path], ["method", "POST"], ["payload", hashHex]]
+        let createdAt = Int(Self.now.timeIntervalSince1970)
+        let serialized: [Any] = [0, client.pubkeyHex, createdAt, 27235, tags, ""]
+        let jsonBytes = try JSONSerialization.data(withJSONObject: serialized, options: [.withoutEscapingSlashes])
+        let digest = Data(SHA256.hash(data: jsonBytes))
+        let signature = try (signer ?? client.key).sign(
+            message: Array(digest),
+            auxiliaryRand: [UInt8](repeating: 7, count: 32)
+        )
+        let event: [String: Any] = [
+            "id": digest.map { String(format: "%02x", $0) }.joined(),
+            "pubkey": client.pubkeyHex,
+            "created_at": createdAt,
+            "kind": 27235,
+            "tags": tags,
+            "content": "",
+            "sig": signature.map { String(format: "%02x", $0) }.joined()
+        ]
+        let eventData = try JSONSerialization.data(withJSONObject: event, options: [.withoutEscapingSlashes])
+        return "Nostr " + eventData.base64EncodedString()
+    }
+
+    private func registerRequest(
+        _ client: Client,
+        from address: String,
+        signedBy signer: BitSecp256k1.SchnorrPrivateKey? = nil
+    ) throws -> HTTPRequest {
+        let body = try JSONSerialization.data(withJSONObject: [
+            "platform": "ios",
+            "token": client.token,
+            "pubkey": client.pubkeyHex,
+            "bundle_id": "chat.bitchat",
+            "sandbox": true,
+            "silent_only": false
+        ])
+        let header = try authorization(for: client, path: "/v1/register", body: body, signedBy: signer)
+        return HTTPRequest(
+            method: "POST",
+            path: "/v1/register",
+            headers: ["fly-client-ip": address, "authorization": header],
+            body: body
+        )
+    }
+
+    private func unregisterRequest(_ client: Client, from address: String) throws -> HTTPRequest {
+        let body = try JSONSerialization.data(withJSONObject: [
+            "token": client.token,
+            "pubkey": client.pubkeyHex
+        ])
+        let header = try authorization(for: client, path: "/v1/unregister", body: body)
+        return HTTPRequest(
+            method: "POST",
+            path: "/v1/unregister",
+            headers: ["fly-client-ip": address, "authorization": header],
+            body: body
+        )
+    }
+
+    private func unsignedRequest(from address: String) -> HTTPRequest {
+        HTTPRequest(method: "POST", path: "/v1/unregister", headers: ["fly-client-ip": address], body: Data())
+    }
+
+    @Test("Requests without a signature leave room for signed requests")
+    func requestsWithoutSignatureLeaveRoomForSignedRequests() async throws {
+        let store = RegistrationStore(now: { Self.now })
+        // The default limits: 60 a minute for one address, 1,200 a minute for all signed requests.
+        let router = try makeRouter(store: store)
+
+        var statuses: [Int: Int] = [:]
+        for address in 0..<24 {
+            for _ in 0..<50 {
+                let response = await router.handle(unsignedRequest(from: "203.0.113.\(address + 1)"), now: Self.now)
+                statuses[response.statusCode, default: 0] += 1
+            }
+        }
+        #expect(statuses == [401: 1_200])
+
+        let client = try makeClient(1)
+        let registered = await router.handle(try registerRequest(client, from: "198.51.100.77"), now: Self.now)
+        #expect(registered.statusCode == 200)
+        #expect(store.pubkeyCount == 1)
+
+        let unregistered = await router.handle(try unregisterRequest(client, from: "198.51.100.77"), now: Self.now)
+        #expect(unregistered.statusCode == 200)
+        #expect(store.pubkeyCount == 0)
+    }
+
+    @Test("Forged and replayed signatures do not use the budget of signed requests")
+    func forgedAndReplayedSignaturesDoNotUseSignedBudget() async throws {
+        let store = RegistrationStore(now: { Self.now })
+        let router = try makeRouter(store: store, perAddressPerMinute: 10, sharedPerMinute: 2)
+        let first = try makeClient(1)
+        let second = try makeClient(2)
+        let third = try makeClient(3)
+
+        let firstRequest = try registerRequest(first, from: "198.51.100.1")
+        #expect((await router.handle(firstRequest, now: Self.now)).statusCode == 200)
+
+        // The same signed request again, sent from other addresses.
+        for address in 2...4 {
+            let replay = HTTPRequest(
+                method: firstRequest.method,
+                path: firstRequest.path,
+                headers: firstRequest.headers.merging(["fly-client-ip": "198.51.100.\(address)"]) { _, new in new },
+                body: firstRequest.body
+            )
+            #expect((await router.handle(replay, now: Self.now)).statusCode == 401)
+        }
+
+        // Well-formed events for someone else's key, signed with the wrong key.
+        let forger = try BitSecp256k1.SchnorrPrivateKey()
+        for address in 5...7 {
+            let forged = try registerRequest(second, from: "198.51.100.\(address)", signedBy: forger)
+            #expect((await router.handle(forged, now: Self.now)).statusCode == 401)
+        }
+        #expect(store.pubkeyCount == 1)
+
+        // The second signed request still fits, and the third shows the budget is still enforced.
+        #expect((await router.handle(try registerRequest(second, from: "198.51.100.8"), now: Self.now)).statusCode == 200)
+        #expect((await router.handle(try registerRequest(third, from: "198.51.100.9"), now: Self.now)).statusCode == 429)
+        #expect(store.pubkeyCount == 2)
+    }
+
+    @Test("Removing a held registration does not wait on the budget of signed requests")
+    func removingHeldRegistrationDoesNotWaitOnSignedBudget() async throws {
+        let store = RegistrationStore(now: { Self.now })
+        let router = try makeRouter(store: store, perAddressPerMinute: 10, sharedPerMinute: 1)
+        let registered = try makeClient(1)
+        let stranger = try makeClient(2)
+
+        #expect((await router.handle(try registerRequest(registered, from: "198.51.100.1"), now: Self.now)).statusCode == 200)
+        // Signed requests have now used the whole shared budget.
+        #expect((await router.handle(try registerRequest(stranger, from: "198.51.100.2"), now: Self.now)).statusCode == 429)
+
+        let removed = await router.handle(try unregisterRequest(registered, from: "198.51.100.1"), now: Self.now)
+        #expect(removed.statusCode == 200)
+        #expect(store.pubkeyCount == 0)
+
+        // An unregister for a pair the gateway does not hold only records a tombstone and
+        // tells the other machines, so it still counts against the shared budget.
+        let unknown = await router.handle(try unregisterRequest(stranger, from: "198.51.100.2"), now: Self.now)
+        #expect(unknown.statusCode == 429)
+    }
+
+    @Test("Addresses of one IPv6 /64 share a rate-limit bucket")
+    func addressesOfOneIPv6PrefixShareBucket() async throws {
+        let router = try makeRouter(store: RegistrationStore(now: { Self.now }), perAddressPerMinute: 2)
+
+        func status(from address: String) async -> Int {
+            await router.handle(unsignedRequest(from: address), now: Self.now).statusCode
+        }
+
+        #expect(await status(from: "2001:db8:1:2::1") == 401)
+        #expect(await status(from: "2001:DB8:1:2:0:0:0:2") == 401)
+        #expect(await status(from: "2001:db8:1:2:ffff:ffff:ffff:ffff") == 429)
+        // The neighbouring /64 has its own bucket.
+        #expect(await status(from: "2001:db8:1:3::1") == 401)
+
+        // An IPv4 address counts as itself, however an IPv4-mapped form spells it.
+        #expect(await status(from: "203.0.113.5") == 401)
+        #expect(await status(from: "::ffff:203.0.113.5") == 401)
+        #expect(await status(from: "0:0:0:0:0:ffff:cb00:7105") == 429)
+        #expect(await status(from: "203.0.113.6") == 401)
+    }
+}

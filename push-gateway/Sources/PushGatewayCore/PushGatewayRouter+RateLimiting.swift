@@ -8,6 +8,11 @@
 // This is free and unencumbered software released into the public domain.
 //
 
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import Foundation
 
 extension PushGatewayRouter {
@@ -19,6 +24,38 @@ extension PushGatewayRouter {
             trimmed = String(trimmed.dropFirst("::ffff:".count))
         }
         return trimmed
+    }
+
+    /// The name the rate limiters count a client under. An IPv6 client is counted by its
+    /// /64: one subscriber usually holds a whole /64 and could otherwise use a new address
+    /// for every request. An IPv4 address is counted as itself, also when it arrives in an
+    /// IPv4-mapped IPv6 form.
+    internal static func rateLimitKey(forClientIP clientIP: String) -> String {
+        guard clientIP.contains(":") else { return clientIP }
+        var address = in6_addr()
+        guard inet_pton(AF_INET6, clientIP, &address) == 1 else { return clientIP }
+        let bytes = withUnsafeBytes(of: address) { Array($0) }
+        if bytes[0..<10].allSatisfy({ $0 == 0 }), bytes[10] == 0xff, bytes[11] == 0xff {
+            return bytes[12...].map { String($0) }.joined(separator: ".")
+        }
+        return bytes[0..<8].map { String(format: "%02x", $0) }.joined() + "/64"
+    }
+
+    /// Refills `bucket` for the time since its last use and takes one token if it holds one.
+    private static func takeToken(
+        from bucket: inout TokenBucket?,
+        capacity: Double,
+        windowSeconds: Double = 60.0,
+        now: Date
+    ) -> Bool {
+        var refilled = bucket ?? TokenBucket(tokens: capacity, lastRefill: now)
+        let elapsed = max(0, now.timeIntervalSince(refilled.lastRefill))
+        refilled.tokens = min(capacity, refilled.tokens + elapsed * (capacity / windowSeconds))
+        refilled.lastRefill = now
+        defer { bucket = refilled }
+        guard refilled.tokens >= 1.0 else { return false }
+        refilled.tokens -= 1.0
+        return true
     }
 
     public func resolvedClientIP(for request: HTTPRequest) -> String {
@@ -34,17 +71,18 @@ extension PushGatewayRouter {
         return Self.normalizeClientIP(remoteAddress)
     }
 
+    /// `globalCapacity: nil` charges the client's own bucket only.
     private func consumeTokenBucket(
         clientIP: String,
         perIPCapacity: Double,
-        globalCapacity: Double,
+        globalCapacity: Double?,
         windowSeconds: Double = 60.0,
         ipBuckets: inout [String: TokenBucket],
         globalBucketStorage: inout TokenBucket?,
         now: Date
     ) -> Bool {
+        let clientIP = Self.rateLimitKey(forClientIP: clientIP)
         let perIPRefillPerSec = perIPCapacity / windowSeconds
-        let globalRefillPerSec = globalCapacity / windowSeconds
 
         var ipBucket = ipBuckets[clientIP] ?? TokenBucket(tokens: perIPCapacity, lastRefill: now)
         let ipElapsed = max(0, now.timeIntervalSince(ipBucket.lastRefill))
@@ -57,19 +95,18 @@ extension PushGatewayRouter {
             return false
         }
 
-        var globalBucket = globalBucketStorage ?? TokenBucket(tokens: globalCapacity, lastRefill: now)
-        let globalElapsed = max(0, now.timeIntervalSince(globalBucket.lastRefill))
-        globalBucket.tokens = min(globalCapacity, globalBucket.tokens + globalElapsed * globalRefillPerSec)
-        globalBucket.lastRefill = now
-
-        guard globalBucket.tokens >= 1.0 else {
-            globalBucketStorage = globalBucket
-            return false
+        if let globalCapacity {
+            guard Self.takeToken(
+                from: &globalBucketStorage,
+                capacity: globalCapacity,
+                windowSeconds: windowSeconds,
+                now: now
+            ) else {
+                return false
+            }
         }
 
         ipBucket.tokens -= 1.0
-        globalBucket.tokens -= 1.0
-        globalBucketStorage = globalBucket
 
         if ipBuckets[clientIP] == nil && ipBuckets.count >= Self.maxPreAuthIPBuckets {
             let staleCutoff = now.addingTimeInterval(-120)
@@ -94,19 +131,32 @@ extension PushGatewayRouter {
         return true
     }
 
-    /// Enforces pre-auth per-IP and global token-bucket rate limits BEFORE any NIP-98
-    /// Base64/JSON/SHA-256/Schnorr verification so attackers cannot burn CPU or Sybil-fill `maxPubkeys`.
+    /// Enforces the per-IP token bucket BEFORE any NIP-98 Base64/JSON/SHA-256/Schnorr
+    /// verification, so one client can force only a bounded amount of that work. Nothing
+    /// shared is charged here: a request that has not proved a key must not be able to
+    /// use up what signed requests need.
     internal func allowPreAuthRequest(_ request: HTTPRequest, now: Date) -> Bool {
         let clientIP = resolvedClientIP(for: request)
         return guardLock.withLock {
-            consumeTokenBucket(
+            var noSharedBucket: TokenBucket?
+            return consumeTokenBucket(
                 clientIP: clientIP,
                 perIPCapacity: preAuthPerIPCapacity,
-                globalCapacity: preAuthGlobalCapacity,
+                globalCapacity: nil,
                 ipBuckets: &preAuthIPBuckets,
-                globalBucketStorage: &preAuthGlobalBucket,
+                globalBucketStorage: &noSharedBucket,
                 now: now
             )
+        }
+    }
+
+    /// The budget that all signed `/v1/*` requests share. It bounds store writes, fan-out
+    /// to the other machines and test pushes. Callers charge it only after the signature
+    /// verified, the event was not seen before and the key is within its own limit, so
+    /// requests that prove nothing cannot use it up.
+    internal func allowSignedRequest(now: Date) -> Bool {
+        guardLock.withLock {
+            Self.takeToken(from: &signedGlobalBucket, capacity: signedGlobalCapacity, now: now)
         }
     }
 

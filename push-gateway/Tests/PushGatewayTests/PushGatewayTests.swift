@@ -1966,8 +1966,9 @@ struct PushGatewayTests {
             #expect(resp.statusCode == expectedStatus)
         }
 
-        // 3. Global bucket (capacity 4) is now exhausted -> a brand-new 3rd IP gets 429 immediately.
-        let globalLimited = await router.handle(
+        // 3. Requests that failed the signature check used none of the shared budget
+        //    (capacity 4): a brand-new 3rd IP still reaches the auth check.
+        let thirdClient = await router.handle(
             HTTPRequest(
                 method: "POST",
                 path: "/v1/test-push",
@@ -1976,7 +1977,7 @@ struct PushGatewayTests {
             ),
             now: baseNow
         )
-        #expect(globalLimited.statusCode == 429)
+        #expect(thirdClient.statusCode == 401)
 
         // 4. After 60 seconds, token buckets refill and requests proceed to auth check again.
         let later = baseNow.addingTimeInterval(60)
