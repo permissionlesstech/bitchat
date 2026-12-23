@@ -24,9 +24,9 @@ import WebSocketKit
 public final class RelayWatcher: @unchecked Sendable {
     public static let defaultRelays: [String] = [
         "wss://relay.damus.io",
-        "wss://nos.lol",
         "wss://relay.primal.net",
-        "wss://offchain.pub"
+        "wss://relay.ditto.pub",
+        "wss://nostr-01.yakihonne.com"
     ]
 
     /// NIP-59 randomizes outer kind-1059 `created_at` up to 48 hours in the past;

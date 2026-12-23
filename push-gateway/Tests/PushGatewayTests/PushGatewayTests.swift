@@ -5760,6 +5760,16 @@ struct PushGatewayTests {
         }
         incWatcher.stop()
     }
+
+    @Test("Default relay list matches iOS built-in Tor-compatible DM relays")
+    func defaultRelaysMatchBuiltInDMRelays() {
+        #expect(RelayWatcher.defaultRelays == [
+            "wss://relay.damus.io",
+            "wss://relay.primal.net",
+            "wss://relay.ditto.pub",
+            "wss://nostr-01.yakihonne.com"
+        ])
+    }
 }
 
 private final class LockedValue<T: Sendable>: @unchecked Sendable {

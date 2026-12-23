@@ -129,7 +129,12 @@ struct NostrRelaySettingsTests {
         // The UI rejects re-adding a built-in by comparing against this set, so
         // it has to hold normalized URLs.
         let builtIn = NostrRelayManager.builtInRelayURLs
-        #expect(!builtIn.isEmpty)
+        #expect(builtIn == Set([
+            "wss://relay.damus.io",
+            "wss://relay.primal.net",
+            "wss://relay.ditto.pub",
+            "wss://nostr-01.yakihonne.com"
+        ]))
         for url in builtIn {
             #expect(NostrRelayURL.normalized(url) == url)
         }
