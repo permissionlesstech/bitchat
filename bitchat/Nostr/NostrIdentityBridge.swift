@@ -2,6 +2,7 @@ import BitFoundation
 import BitLogger
 import Foundation
 import CryptoKit
+import Synchronization
 
 /// Bridge between Noise and Nostr identities
 final class NostrIdentityBridge: @unchecked Sendable {
@@ -10,24 +11,27 @@ final class NostrIdentityBridge: @unchecked Sendable {
     private let keychainService = "chat.bitchat.nostr"
     private let currentIdentityKey = "nostr-current-identity"
     private let deviceSeedKey = "nostr-device-seed"
-    // In-memory cache to avoid transient keychain access issues
-    private var currentIdentityCache: NostrIdentity?
-    private var deviceSeedCache: Data?
-    // Cache derived identities to avoid repeated crypto during view rendering
-    private var derivedIdentityCache: [String: NostrIdentity] = [:]
-    // Incremented on every cache clear/panic wipe so a concurrent cold-start
-    // Keychain load or HMAC derivation that started before a wipe can never
-    // repopulate the shared cache with pre-wipe private keys.
-    private var cacheGeneration: UInt64 = 0
-    // Monotonic counters incremented whenever an import replaces an existing
-    // persisted primary Nostr identity vs. an existing 32-byte device seed.
-    private var primaryIdentityReplacementGeneration: UInt64 = 0
-    private var deviceSeedReplacementGeneration: UInt64 = 0
-    private let cacheLock = NSLock()
+    private struct CacheState: Sendable {
+        // In-memory cache to avoid transient keychain access issues
+        var currentIdentity: NostrIdentity?
+        var deviceSeed: Data?
+        // Cache derived identities to avoid repeated crypto during view rendering
+        var derivedIdentities: [String: NostrIdentity] = [:]
+        // Incremented on every cache clear/panic wipe so a concurrent cold-start
+        // Keychain load or HMAC derivation that started before a wipe can never
+        // repopulate the shared cache with pre-wipe private keys.
+        var generation: UInt64 = 0
+        // Monotonic counters incremented whenever an import replaces an existing
+        // persisted primary Nostr identity vs. an existing 32-byte device seed.
+        var primaryReplacementGeneration: UInt64 = 0
+        var deviceSeedReplacementGeneration: UInt64 = 0
+    }
+
+    private let cacheState = Mutex(CacheState())
     // Serializes cold-start Keychain read/create so two concurrent callers
     // hitting `.itemNotFound` cannot generate and persist divergent identities
-    // or seeds. Lock ordering: always acquire `keyCreationLock` before `cacheLock`.
-    private let keyCreationLock = NSLock()
+    // or seeds. Lock ordering: always acquire `keyCreationMutex` before `cacheState`.
+    private let keyCreationMutex = Mutex<Void>(())
 
     private let keychain: KeychainManagerProtocol
 
@@ -37,87 +41,76 @@ final class NostrIdentityBridge: @unchecked Sendable {
     
     /// Get or create the current Nostr identity
     func getCurrentNostrIdentity() throws -> NostrIdentity? {
-        cacheLock.lock()
-        if let cached = currentIdentityCache {
-            cacheLock.unlock()
+        if let cached = cacheState.withLock({ $0.currentIdentity }) {
             return cached
         }
-        cacheLock.unlock()
 
-        keyCreationLock.lock()
-        defer { keyCreationLock.unlock() }
+        return try keyCreationMutex.withLock { _ in
+            let (cached, generation) = cacheState.withLock { ($0.currentIdentity, $0.generation) }
+            if let cached {
+                return cached
+            }
 
-        cacheLock.lock()
-        if let cached = currentIdentityCache {
-            cacheLock.unlock()
-            return cached
-        }
-        let generation = cacheGeneration
-        cacheLock.unlock()
-
-        // Distinguish missing vs transiently unavailable Keychain so a locked-device
-        // read neither overwrites an existing identity nor caches a throwaway key.
-        switch keychain.loadWithResult(key: currentIdentityKey, service: keychainService) {
-        case .success(let existingData):
-            if let identity = try? JSONDecoder().decode(NostrIdentity.self, from: existingData) {
-                cacheLock.lock()
-                if cacheGeneration == generation {
-                    currentIdentityCache = identity
+            // Distinguish missing vs transiently unavailable Keychain so a locked-device
+            // read neither overwrites an existing identity nor caches a throwaway key.
+            switch keychain.loadWithResult(key: currentIdentityKey, service: keychainService) {
+            case .success(let existingData):
+                if let identity = try? JSONDecoder().decode(NostrIdentity.self, from: existingData) {
+                    cacheState.withLock { state in
+                        if state.generation == generation {
+                            state.currentIdentity = identity
+                        }
+                    }
+                    return identity
                 }
-                cacheLock.unlock()
-                return identity
+            case .itemNotFound:
+                break
+            case .deviceLocked, .accessDenied, .authenticationFailed, .otherError:
+                SecureLogger.warning(
+                    "Nostr identity unavailable from keychain; refusing to overwrite",
+                    category: .security
+                )
+                return nil
             }
-        case .itemNotFound:
-            break
-        case .deviceLocked, .accessDenied, .authenticationFailed, .otherError:
-            SecureLogger.warning(
-                "Nostr identity unavailable from keychain; refusing to overwrite",
-                category: .security
-            )
-            return nil
-        }
 
-        // Generate new Nostr identity
-        let nostrIdentity = try NostrIdentity.generate()
+            // Generate new Nostr identity
+            let nostrIdentity = try NostrIdentity.generate()
 
-        // Store it and confirm retention before caching, since save is void-returning
-        let data = try JSONEncoder().encode(nostrIdentity)
-        keychain.save(key: currentIdentityKey, data: data, service: keychainService, accessible: nil)
+            // Store it and confirm retention before caching, since save is void-returning
+            let data = try JSONEncoder().encode(nostrIdentity)
+            keychain.save(key: currentIdentityKey, data: data, service: keychainService, accessible: nil)
 
-        if case .success(let stored) = keychain.loadWithResult(key: currentIdentityKey, service: keychainService),
-           stored == data {
-            cacheLock.lock()
-            if cacheGeneration == generation {
-                currentIdentityCache = nostrIdentity
+            if case .success(let stored) = keychain.loadWithResult(key: currentIdentityKey, service: keychainService),
+               stored == data {
+                cacheState.withLock { state in
+                    if state.generation == generation {
+                        state.currentIdentity = nostrIdentity
+                    }
+                }
             }
-            cacheLock.unlock()
-        }
 
-        return nostrIdentity
+            return nostrIdentity
+        }
     }
     
     /// Drop in-memory private key caches without touching Keychain.
     /// Used by shadow service bridges during panic wipe so post-panic events
     /// cannot keep signing with pre-panic keys cached in memory.
     func clearInMemoryCaches() {
-        cacheLock.lock()
-        cacheGeneration &+= 1
-        currentIdentityCache = nil
-        deviceSeedCache = nil
-        derivedIdentityCache.removeAll()
-        cacheLock.unlock()
+        cacheState.withLock { state in
+            state.generation &+= 1
+            state.currentIdentity = nil
+            state.deviceSeed = nil
+            state.derivedIdentities.removeAll()
+        }
     }
 
     var currentPrimaryIdentityReplacementGeneration: UInt64 {
-        cacheLock.lock()
-        defer { cacheLock.unlock() }
-        return primaryIdentityReplacementGeneration
+        cacheState.withLock { $0.primaryReplacementGeneration }
     }
 
     var currentDeviceSeedReplacementGeneration: UInt64 {
-        cacheLock.lock()
-        defer { cacheLock.unlock() }
-        return deviceSeedReplacementGeneration
+        cacheState.withLock { $0.deviceSeedReplacementGeneration }
     }
 
     struct ReplacementGenerationSnapshot: Sendable, Equatable {
@@ -126,30 +119,27 @@ final class NostrIdentityBridge: @unchecked Sendable {
     }
 
     func captureReplacementGenerations() -> ReplacementGenerationSnapshot {
-        cacheLock.lock()
-        defer { cacheLock.unlock() }
-        return ReplacementGenerationSnapshot(
-            primary: primaryIdentityReplacementGeneration,
-            deviceSeed: deviceSeedReplacementGeneration
-        )
+        cacheState.withLock { state in
+            ReplacementGenerationSnapshot(
+                primary: state.primaryReplacementGeneration,
+                deviceSeed: state.deviceSeedReplacementGeneration
+            )
+        }
     }
 
     func restoreReplacementGenerations(_ snapshot: ReplacementGenerationSnapshot) {
-        cacheLock.lock()
-        primaryIdentityReplacementGeneration = snapshot.primary
-        deviceSeedReplacementGeneration = snapshot.deviceSeed
-        cacheLock.unlock()
+        cacheState.withLock { state in
+            state.primaryReplacementGeneration = snapshot.primary
+            state.deviceSeedReplacementGeneration = snapshot.deviceSeed
+        }
     }
 
     /// Reads the persisted Nostr identity if one already exists in memory or
     /// Keychain, without generating or saving a new identity on `.itemNotFound`.
     func existingNostrIdentityIfPresent() -> NostrIdentity? {
-        cacheLock.lock()
-        if let cached = currentIdentityCache {
-            cacheLock.unlock()
+        if let cached = cacheState.withLock({ $0.currentIdentity }) {
             return cached
         }
-        cacheLock.unlock()
         if case .success(let existingData) = keychain.loadWithResult(key: currentIdentityKey, service: keychainService),
            let identity = try? JSONDecoder().decode(NostrIdentity.self, from: existingData) {
             return identity
@@ -161,69 +151,65 @@ final class NostrIdentityBridge: @unchecked Sendable {
     /// device seed) into the Keychain and invalidates all cached derived identities.
     @discardableResult
     func importNostrIdentity(_ identity: NostrIdentity, deviceSeed: Data? = nil) throws -> Bool {
-        keyCreationLock.lock()
-        defer { keyCreationLock.unlock() }
+        try keyCreationMutex.withLock { _ in
+            let priorIdentity = existingNostrIdentityIfPresent()
+            let priorSeed = exportDeviceSeedIfPresent()
 
-        let priorIdentity = existingNostrIdentityIfPresent()
-        let priorSeed = exportDeviceSeedIfPresent()
+            let encoded = try JSONEncoder().encode(identity)
+            keychain.save(key: currentIdentityKey, data: encoded, service: keychainService, accessible: nil)
+            guard case .success(let stored) = keychain.loadWithResult(key: currentIdentityKey, service: keychainService),
+                  stored == encoded else {
+                return false
+            }
 
-        let encoded = try JSONEncoder().encode(identity)
-        keychain.save(key: currentIdentityKey, data: encoded, service: keychainService, accessible: nil)
-        guard case .success(let stored) = keychain.loadWithResult(key: currentIdentityKey, service: keychainService),
-              stored == encoded else {
-            return false
-        }
-
-        let persistedSeed: Data?
-        if let deviceSeed, deviceSeed.count == 32 {
-            keychain.save(
-                key: deviceSeedKey,
-                data: deviceSeed,
-                service: keychainService,
-                accessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            )
-            if case .success(let storedSeed) = keychain.loadWithResult(key: deviceSeedKey, service: keychainService),
-               storedSeed == deviceSeed {
-                persistedSeed = deviceSeed
+            let persistedSeed: Data?
+            if let deviceSeed, deviceSeed.count == 32 {
+                keychain.save(
+                    key: deviceSeedKey,
+                    data: deviceSeed,
+                    service: keychainService,
+                    accessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+                )
+                if case .success(let storedSeed) = keychain.loadWithResult(key: deviceSeedKey, service: keychainService),
+                   storedSeed == deviceSeed {
+                    persistedSeed = deviceSeed
+                } else {
+                    persistedSeed = nil
+                }
             } else {
+                // Clear any prior device seed from Keychain so a subsequent
+                // `getOrCreateDeviceSeed()` cannot resurrect the pre-import seed.
+                keychain.delete(key: deviceSeedKey, service: keychainService)
                 persistedSeed = nil
             }
-        } else {
-            // Clear any prior device seed from Keychain so a subsequent
-            // `getOrCreateDeviceSeed()` cannot resurrect the pre-import seed.
-            keychain.delete(key: deviceSeedKey, service: keychainService)
-            persistedSeed = nil
-        }
 
-        let replacedExistingIdentity = priorIdentity.map {
-            $0.publicKeyHex.lowercased() != identity.publicKeyHex.lowercased()
-                || $0.privateKey != identity.privateKey
-        } ?? false
-        let replacedExistingSeed = (priorSeed != nil && priorSeed != persistedSeed)
+            let replacedExistingIdentity = priorIdentity.map {
+                $0.publicKeyHex.lowercased() != identity.publicKeyHex.lowercased()
+                    || $0.privateKey != identity.privateKey
+            } ?? false
+            let replacedExistingSeed = (priorSeed != nil && priorSeed != persistedSeed)
 
-        cacheLock.lock()
-        cacheGeneration &+= 1
-        if replacedExistingIdentity {
-            primaryIdentityReplacementGeneration &+= 1
+            cacheState.withLock { state in
+                state.generation &+= 1
+                if replacedExistingIdentity {
+                    state.primaryReplacementGeneration &+= 1
+                }
+                if replacedExistingSeed {
+                    state.deviceSeedReplacementGeneration &+= 1
+                }
+                state.currentIdentity = identity
+                state.deviceSeed = persistedSeed
+                state.derivedIdentities.removeAll()
+            }
+            return true
         }
-        if replacedExistingSeed {
-            deviceSeedReplacementGeneration &+= 1
-        }
-        currentIdentityCache = identity
-        deviceSeedCache = persistedSeed
-        derivedIdentityCache.removeAll()
-        cacheLock.unlock()
-        return true
     }
 
     /// Reads the persisted 32-byte Nostr device seed if already created.
     func exportDeviceSeedIfPresent() -> Data? {
-        cacheLock.lock()
-        if let cached = deviceSeedCache {
-            cacheLock.unlock()
+        if let cached = cacheState.withLock({ $0.deviceSeed }) {
             return cached
         }
-        cacheLock.unlock()
         if case .success(let data) = keychain.loadWithResult(key: deviceSeedKey, service: keychainService),
            data.count == 32 {
             return data
@@ -236,14 +222,14 @@ final class NostrIdentityBridge: @unchecked Sendable {
         // Serialize against cold-start `getCurrentNostrIdentity()` /
         // `getOrCreateDeviceSeed()` so a concurrent Keychain save cannot
         // complete after `deleteAll` and resurrect pre-wipe private keys.
-        keyCreationLock.lock()
-        defer { keyCreationLock.unlock() }
-        clearInMemoryCaches()
-        // Must go through the injected keychain, not raw SecItem calls:
-        // under test that keychain is in-memory, and a direct delete here
-        // would wipe the developer's real Nostr identity on every test run.
-        keychain.deleteAll(service: keychainService)
-        clearInMemoryCaches()
+        keyCreationMutex.withLock { _ in
+            clearInMemoryCaches()
+            // Must go through the injected keychain, not raw SecItem calls:
+            // under test that keychain is in-memory, and a direct delete here
+            // would wipe the developer's real Nostr identity on every test run.
+            keychain.deleteAll(service: keychainService)
+            clearInMemoryCaches()
+        }
     }
 
     // MARK: - Per-Geohash Identities (Location Channels)
@@ -251,72 +237,65 @@ final class NostrIdentityBridge: @unchecked Sendable {
     /// Returns a stable device seed used to derive unlinkable per-geohash identities,
     /// along with whether the seed is durably backed by Keychain and safe to cache.
     private func getOrCreateDeviceSeed() throws -> (seed: Data, durable: Bool, generation: UInt64) {
-        cacheLock.lock()
-        if let cached = deviceSeedCache {
-            let generation = cacheGeneration
-            cacheLock.unlock()
-            return (cached, true, generation)
+        if let cached: (Data, UInt64) = cacheState.withLock({ state in
+            guard let seed = state.deviceSeed else { return nil }
+            return (seed, state.generation)
+        }) {
+            return (cached.0, true, cached.1)
         }
-        cacheLock.unlock()
 
-        keyCreationLock.lock()
-        defer { keyCreationLock.unlock() }
-
-        cacheLock.lock()
-        if let cached = deviceSeedCache {
-            let generation = cacheGeneration
-            cacheLock.unlock()
-            return (cached, true, generation)
-        }
-        let generation = cacheGeneration
-        cacheLock.unlock()
-
-        switch keychain.loadWithResult(key: deviceSeedKey, service: keychainService) {
-        case .success(let existing):
-            cacheLock.lock()
-            let currentGen = cacheGeneration
-            if currentGen == generation {
-                deviceSeedCache = existing
+        return try keyCreationMutex.withLock { _ in
+            let (cached, generation) = cacheState.withLock { ($0.deviceSeed, $0.generation) }
+            if let cached {
+                return (cached, true, generation)
             }
-            cacheLock.unlock()
-            return (existing, currentGen == generation, generation)
-        case .itemNotFound:
-            break
-        case .deviceLocked, .accessDenied, .authenticationFailed, .otherError:
-            // Fail closed rather than overwriting the stored seed or deriving
-            // a throwaway geohash identity while Keychain is transiently locked.
-            SecureLogger.warning(
-                "Nostr device seed unavailable from keychain; refusing to overwrite",
-                category: .security
-            )
-            throw NSError(
-                domain: "NostrIdentity",
-                code: -2,
-                userInfo: [NSLocalizedDescriptionKey: "Keychain unavailable for device seed"]
-            )
-        }
 
-        // CryptoKit key generation cannot fail, unlike SecRandomCopyBytes —
-        // a discarded failure here would persist an all-zero identity seed.
-        let seed = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
-        // Ensure availability after first unlock to prevent unintended rotation when locked
-        keychain.save(key: deviceSeedKey, data: seed, service: keychainService, accessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly)
-        let persisted: Bool
-        if case .success(let stored) = keychain.loadWithResult(key: deviceSeedKey, service: keychainService),
-           stored == seed {
-            cacheLock.lock()
-            let currentGen = cacheGeneration
-            if currentGen == generation {
-                deviceSeedCache = seed
-                persisted = true
+            switch keychain.loadWithResult(key: deviceSeedKey, service: keychainService) {
+            case .success(let existing):
+                let durable = cacheState.withLock { state -> Bool in
+                    if state.generation == generation {
+                        state.deviceSeed = existing
+                        return true
+                    }
+                    return false
+                }
+                return (existing, durable, generation)
+            case .itemNotFound:
+                break
+            case .deviceLocked, .accessDenied, .authenticationFailed, .otherError:
+                // Fail closed rather than overwriting the stored seed or deriving
+                // a throwaway geohash identity while Keychain is transiently locked.
+                SecureLogger.warning(
+                    "Nostr device seed unavailable from keychain; refusing to overwrite",
+                    category: .security
+                )
+                throw NSError(
+                    domain: "NostrIdentity",
+                    code: -2,
+                    userInfo: [NSLocalizedDescriptionKey: "Keychain unavailable for device seed"]
+                )
+            }
+
+            // CryptoKit key generation cannot fail, unlike SecRandomCopyBytes —
+            // a discarded failure here would persist an all-zero identity seed.
+            let seed = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+            // Ensure availability after first unlock to prevent unintended rotation when locked
+            keychain.save(key: deviceSeedKey, data: seed, service: keychainService, accessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly)
+            let persisted: Bool
+            if case .success(let stored) = keychain.loadWithResult(key: deviceSeedKey, service: keychainService),
+               stored == seed {
+                persisted = cacheState.withLock { state -> Bool in
+                    if state.generation == generation {
+                        state.deviceSeed = seed
+                        return true
+                    }
+                    return false
+                }
             } else {
                 persisted = false
             }
-            cacheLock.unlock()
-        } else {
-            persisted = false
+            return (seed, persisted, generation)
         }
-        return (seed, persisted, generation)
     }
 
     /// Derive a deterministic, unlinkable Nostr identity for a mesh-bridge
@@ -334,12 +313,9 @@ final class NostrIdentityBridge: @unchecked Sendable {
     func deriveIdentity(forGeohash geohash: String) throws -> NostrIdentity {
         let normalizedGeohash = geohash.lowercased()
         // Check cache first to avoid repeated crypto + keychain I/O during view rendering
-        cacheLock.lock()
-        if let cached = derivedIdentityCache[normalizedGeohash] {
-            cacheLock.unlock()
+        if let cached = cacheState.withLock({ $0.derivedIdentities[normalizedGeohash] }) {
             return cached
         }
-        cacheLock.unlock()
 
         let (seed, durable, generation) = try getOrCreateDeviceSeed()
         guard let msg = normalizedGeohash.data(using: .utf8) else {
@@ -348,14 +324,14 @@ final class NostrIdentityBridge: @unchecked Sendable {
 
         func storeDerivedInCache(_ identity: NostrIdentity) {
             guard durable else { return }
-            cacheLock.lock()
-            if cacheGeneration == generation {
-                if derivedIdentityCache.count >= Self.maxDerivedIdentityCacheCount {
-                    derivedIdentityCache.removeAll(keepingCapacity: true)
+            cacheState.withLock { state in
+                if state.generation == generation {
+                    if state.derivedIdentities.count >= Self.maxDerivedIdentityCacheCount {
+                        state.derivedIdentities.removeAll(keepingCapacity: true)
+                    }
+                    state.derivedIdentities[normalizedGeohash] = identity
                 }
-                derivedIdentityCache[normalizedGeohash] = identity
             }
-            cacheLock.unlock()
         }
 
         func candidateKey(iteration: UInt32) -> Data {
