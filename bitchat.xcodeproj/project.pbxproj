@@ -10,6 +10,9 @@
 		17901751FD8010AFC8E750F2 /* bitchatShareExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 61F92EBA29C47C0FCC482F1F /* bitchatShareExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		3EE336D150427F736F32B56C /* BitSecp256k1 in Frameworks */ = {isa = PBXBuildFile; productRef = B1D9136AA0083366353BFA2F /* BitSecp256k1 */; };
 		885BBED78092484A5B069461 /* BitSecp256k1 in Frameworks */ = {isa = PBXBuildFile; productRef = 4EB6BA1B8464F1EA38F4E286 /* BitSecp256k1 */; };
+		B2C3D4E50000000000000005 /* BitNostrCore in Frameworks */ = {isa = PBXBuildFile; productRef = B2C3D4E50000000000000002 /* BitNostrCore */; };
+		B2C3D4E50000000000000006 /* BitNostrCore in Frameworks */ = {isa = PBXBuildFile; productRef = B2C3D4E50000000000000003 /* BitNostrCore */; };
+		B2C3D4E50000000000000007 /* BitNostrCore in Frameworks */ = {isa = PBXBuildFile; productRef = B2C3D4E50000000000000004 /* BitNostrCore */; };
 		A6BCF9482F80953E001CF9B9 /* BitFoundation in Frameworks */ = {isa = PBXBuildFile; productRef = A6BCF9472F80953E001CF9B9 /* BitFoundation */; };
 		A6BCF94A2F809550001CF9B9 /* BitFoundation in Frameworks */ = {isa = PBXBuildFile; productRef = A6BCF9492F809550001CF9B9 /* BitFoundation */; };
 		A6E3E5702E77036A0032EA8A /* BitLogger in Frameworks */ = {isa = PBXBuildFile; productRef = A6E3E56F2E77036A0032EA8A /* BitLogger */; };
@@ -147,10 +150,10 @@
 		F1A2B3C40000000000000008 /* Exceptions for "bitchat" folder in "bitchatNotificationServiceExtension" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
-				Nostr/Bech32.swift,
-				Nostr/NIP44v2.swift,
-				Nostr/XChaCha20Poly1305Compat.swift,
 				Services/Push/NotificationServiceProcessor.swift,
+				"Services/Push/NotificationServiceProcessor+Delivery.swift",
+				"Services/Push/NotificationServiceProcessor+Locking.swift",
+				"Services/Push/NotificationServiceProcessor+MetadataAndCrypto.swift",
 				"Utils/URL+Canonical.swift",
 			);
 			target = F1A2B3C40000000000000001 /* bitchatNotificationServiceExtension */;
@@ -212,6 +215,7 @@
 			files = (
 				A6E3E5722E7703760032EA8A /* BitLogger in Frameworks */,
 				3EE336D150427F736F32B56C /* BitSecp256k1 in Frameworks */,
+				B2C3D4E50000000000000005 /* BitNostrCore in Frameworks */,
 				A6E3EA812E7706A80032EA8A /* Tor in Frameworks */,
 				A6BCF94A2F809550001CF9B9 /* BitFoundation in Frameworks */,
 			);
@@ -221,6 +225,7 @@
 			files = (
 				A6E3E5702E77036A0032EA8A /* BitLogger in Frameworks */,
 				885BBED78092484A5B069461 /* BitSecp256k1 in Frameworks */,
+				B2C3D4E50000000000000006 /* BitNostrCore in Frameworks */,
 				A6E3EA7F2E7706720032EA8A /* Tor in Frameworks */,
 				A6BCF9482F80953E001CF9B9 /* BitFoundation in Frameworks */,
 			);
@@ -234,6 +239,7 @@
 			isa = PBXFrameworksBuildPhase;
 			files = (
 				F1A2B3C4000000000000000D /* BitSecp256k1 in Frameworks */,
+				B2C3D4E50000000000000007 /* BitNostrCore in Frameworks */,
 			);
 		};
 /* End PBXFrameworksBuildPhase section */
@@ -295,6 +301,7 @@
 			name = bitchat_macOS;
 			packageProductDependencies = (
 				B1D9136AA0083366353BFA2F /* BitSecp256k1 */,
+				B2C3D4E50000000000000002 /* BitNostrCore */,
 				A6E3E5712E7703760032EA8A /* BitLogger */,
 				A6E3EA802E7706A80032EA8A /* Tor */,
 				A6BCF9492F809550001CF9B9 /* BitFoundation */,
@@ -382,6 +389,7 @@
 			name = bitchat_iOS;
 			packageProductDependencies = (
 				4EB6BA1B8464F1EA38F4E286 /* BitSecp256k1 */,
+				B2C3D4E50000000000000003 /* BitNostrCore */,
 				A6E3E56F2E77036A0032EA8A /* BitLogger */,
 				A6E3EA7E2E7706720032EA8A /* Tor */,
 				A6BCF9472F80953E001CF9B9 /* BitFoundation */,
@@ -427,6 +435,7 @@
 			name = bitchatNotificationServiceExtension;
 			packageProductDependencies = (
 				F1A2B3C4000000000000000C /* BitSecp256k1 */,
+				B2C3D4E50000000000000004 /* BitNostrCore */,
 			);
 			productName = bitchatNotificationServiceExtension;
 			productReference = F1A2B3C40000000000000002 /* bitchatNotificationServiceExtension.appex */;
@@ -517,6 +526,7 @@
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
 				B8C407587481BBB190741C93 /* XCLocalSwiftPackageReference "localPackages/BitSecp256k1" */,
+				B2C3D4E50000000000000001 /* XCLocalSwiftPackageReference "localPackages/BitNostrCore" */,
 				A6E3E56E2E77036A0032EA8A /* XCLocalSwiftPackageReference "localPackages/BitLogger" */,
 				A6E3EA7D2E7706720032EA8A /* XCLocalSwiftPackageReference "localPackages/Arti" */,
 				A6BCF9462F80953E001CF9B9 /* XCLocalSwiftPackageReference "localPackages/BitFoundation" */,
@@ -1321,6 +1331,10 @@
 			isa = XCLocalSwiftPackageReference;
 			relativePath = localPackages/Arti;
 		};
+		B2C3D4E50000000000000001 /* XCLocalSwiftPackageReference "localPackages/BitNostrCore" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = localPackages/BitNostrCore;
+		};
 		B8C407587481BBB190741C93 /* XCLocalSwiftPackageReference "localPackages/BitSecp256k1" */ = {
 			isa = XCLocalSwiftPackageReference;
 			relativePath = localPackages/BitSecp256k1;
@@ -1362,6 +1376,21 @@
 			isa = XCSwiftPackageProductDependency;
 			package = B8C407587481BBB190741C93 /* XCLocalSwiftPackageReference "localPackages/BitSecp256k1" */;
 			productName = BitSecp256k1;
+		};
+		B2C3D4E50000000000000002 /* BitNostrCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = B2C3D4E50000000000000001 /* XCLocalSwiftPackageReference "localPackages/BitNostrCore" */;
+			productName = BitNostrCore;
+		};
+		B2C3D4E50000000000000003 /* BitNostrCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = B2C3D4E50000000000000001 /* XCLocalSwiftPackageReference "localPackages/BitNostrCore" */;
+			productName = BitNostrCore;
+		};
+		B2C3D4E50000000000000004 /* BitNostrCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = B2C3D4E50000000000000001 /* XCLocalSwiftPackageReference "localPackages/BitNostrCore" */;
+			productName = BitNostrCore;
 		};
 		F1A2B3C4000000000000000C /* BitSecp256k1 */ = {
 			isa = XCSwiftPackageProductDependency;
