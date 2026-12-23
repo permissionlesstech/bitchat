@@ -2307,6 +2307,29 @@ struct LoRaBridgeServiceTests {
             )
             #expect(!bridgeA.enqueueForLoRaBridge(blocked))
         }
+
+        // Link-local RSR sync responses must never be bridged outbound or admitted inbound over LoRa
+        let forgedRSRGroup = BitchatPacket(
+            type: MessageType.groupMessage.rawValue,
+            senderID: Data([1, 2, 3, 4, 5, 6, 7, 8]),
+            recipientID: nil,
+            timestamp: 1_765_000_000_002,
+            payload: Data("forged-rsr-over-lora".utf8),
+            signature: nil,
+            ttl: 5,
+            isRSR: true
+        )
+        #expect(LoRaRelayPolicy.admissionPriority(for: forgedRSRGroup) == nil)
+        #expect(!bridgeA.enqueueForLoRaBridge(forgedRSRGroup))
+        if let rsrChunks = LoRaFrameCodec.encodePacket(forgedRSRGroup, preset: .longFast) {
+            for chunk in rsrChunks {
+                if let encodedChunk = chunk.encode() {
+                    bridgeB.handleInboundAirPayload(encodedChunk)
+                }
+            }
+        }
+        #expect(bridgeB.packetsBridgedInbound == 1)
+        #expect(meshBReceived.count == 1)
     }
 
     @Test func enforcesRollingAirtimeCapAndPrioritizesGroupSOSOverNormalChat() {

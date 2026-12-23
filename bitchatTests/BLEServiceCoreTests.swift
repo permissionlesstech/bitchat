@@ -297,6 +297,264 @@ struct BLEServiceCoreTests {
     }
 
     @Test
+    func rsrAnnounceWithDirectTTLNeitherBindsUnboundLinkNorRelaysStaleBroadcasts() async throws {
+        let scheduler = BLEEngineManualScheduler()
+        let ble = makeService(engineScheduler: scheduler)
+        var outboundPackets: [BitchatPacket] = []
+        ble._test_onOutboundPacket = { outboundPackets.append($0) }
+
+        let alice = makeNoiseService()
+        let alicePeerID = PeerID(publicKey: alice.getStaticPublicKeyData())
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+
+        // 1. Discovery broadcast sync window is open on an unbound link; an attacker replays
+        // Alice's 2-minute-old signed announce with `isRSR = true` and `ttl == messageTTL`.
+        // It must not pass wire ingress or bind the attacker's link to Alice.
+        ble.requestSyncManager.registerBroadcastRequest()
+        let attackerLink = "central-unbound-attacker"
+        let announcement = try #require(AnnouncementPacket(
+            nickname: "alice",
+            noisePublicKey: alice.getStaticPublicKeyData(),
+            signingPublicKey: alice.getSigningPublicKeyData(),
+            directNeighbors: nil
+        ).encode())
+        let rawAnnounce = BitchatPacket(
+            type: MessageType.announce.rawValue,
+            senderID: alicePeerID.routingData ?? Data(),
+            recipientID: nil,
+            timestamp: nowMs - 150_000,
+            payload: announcement,
+            signature: nil,
+            ttl: TransportConfig.messageTTLDefault
+        )
+        var rsrDirectTTLAnnounce = try #require(alice.signPacket(rawAnnounce))
+        rsrDirectTTLAnnounce.isRSR = true
+        rsrDirectTTLAnnounce.ttl = TransportConfig.messageTTLDefault
+
+        ble._test_ingestFrame(rsrDirectTTLAnnounce, link: .central(attackerLink))
+        await ble._test_drainAllPipelines()
+        #expect(ble._test_centralBinding(attackerLink) == nil)
+
+        // 2. Even if an RSR packet reaches the handler pipeline directly with nonzero TTL,
+        // it must neither promote to `isDirectAnnounce` nor schedule a multi-hop relay.
+        let validDirectAnnounce = try #require(alice.signPacket(BitchatPacket(
+            type: MessageType.announce.rawValue,
+            senderID: alicePeerID.routingData ?? Data(),
+            recipientID: nil,
+            timestamp: nowMs,
+            payload: announcement,
+            signature: nil,
+            ttl: TransportConfig.messageTTLDefault
+        )))
+        ble._test_handlePacket(
+            validDirectAnnounce,
+            fromPeerID: alicePeerID,
+            signingPublicKey: alice.getSigningPublicKeyData()
+        )
+        var rsrMsgWithTTL = try #require(alice.signPacket(BitchatPacket(
+            type: MessageType.message.rawValue,
+            senderID: alicePeerID.routingData ?? Data(),
+            recipientID: nil,
+            timestamp: nowMs - 300_000,
+            payload: Data("historical-sync-msg".utf8),
+            signature: nil,
+            ttl: TransportConfig.messageTTLDefault
+        )))
+        rsrMsgWithTTL.isRSR = true
+        outboundPackets.removeAll()
+        ble._test_handlePacket(
+            rsrMsgWithTTL,
+            fromPeerID: alicePeerID,
+            signingPublicKey: alice.getSigningPublicKeyData()
+        )
+        await ble._test_drainAllPipelines()
+        scheduler.advance(by: 5)
+        #expect(!outboundPackets.contains { $0.type == MessageType.message.rawValue })
+    }
+
+    @Test
+    func forgedStaleOrDuplicateRSRPacketsDoNotSlideUnicastSyncWindow() async throws {
+        let ble = makeService()
+        var syncClock = Date().timeIntervalSince1970
+        ble.requestSyncManager._test_overrideClock { syncClock }
+
+        let responder = makeNoiseService()
+        let responderPeerID = PeerID(publicKey: responder.getStaticPublicKeyData())
+        let responderLink = "central-sync-responder-window"
+        ble._test_seedConnectedPeer(responderPeerID, nickname: "responder")
+        ble._test_bindCentral(responderLink, to: responderPeerID)
+
+        let author = makeNoiseService()
+        let authorPeerID = PeerID(publicKey: author.getStaticPublicKeyData())
+        let nowMs = UInt64(syncClock * 1_000)
+
+        // Establish `author`'s verified signing key so signed historical RSR messages authenticate.
+        let authorAnnouncePayload = try #require(AnnouncementPacket(
+            nickname: "author",
+            noisePublicKey: author.getStaticPublicKeyData(),
+            signingPublicKey: author.getSigningPublicKeyData(),
+            directNeighbors: nil
+        ).encode())
+        let authorAnnounce = try #require(author.signPacket(BitchatPacket(
+            type: MessageType.announce.rawValue,
+            senderID: authorPeerID.routingData ?? Data(),
+            recipientID: nil,
+            timestamp: nowMs,
+            payload: authorAnnouncePayload,
+            signature: nil,
+            ttl: TransportConfig.messageTTLDefault
+        )))
+        ble._test_handlePacket(
+            authorAnnounce,
+            fromPeerID: authorPeerID,
+            signingPublicKey: author.getSigningPublicKeyData()
+        )
+
+        // 1. Register a unicast sync request at t = 0; at t = 25s inject unsigned, forged-signature,
+        // and stale RSR packets over the solicited bound link. None may slide the 30s window.
+        ble.requestSyncManager.registerRequest(to: responderPeerID)
+        syncClock += 25
+
+        let unsignedRSR = BitchatPacket(
+            type: MessageType.message.rawValue,
+            senderID: authorPeerID.routingData ?? Data(),
+            recipientID: nil,
+            timestamp: nowMs - 300_000,
+            payload: Data("unsigned-rsr".utf8),
+            signature: nil,
+            ttl: 0,
+            isRSR: true
+        )
+        ble._test_ingestFrame(unsignedRSR, link: .central(responderLink))
+
+        var forgedSigRSR = try #require(responder.signPacket(BitchatPacket(
+            type: MessageType.message.rawValue,
+            senderID: authorPeerID.routingData ?? Data(),
+            recipientID: nil,
+            timestamp: nowMs - 300_000,
+            payload: Data("forged-sig-rsr".utf8),
+            signature: nil,
+            ttl: 0
+        )))
+        forgedSigRSR.ttl = 0
+        forgedSigRSR.isRSR = true
+        ble._test_ingestFrame(forgedSigRSR, link: .central(responderLink))
+
+        var staleAnnounceRSR = try #require(author.signPacket(BitchatPacket(
+            type: MessageType.announce.rawValue,
+            senderID: authorPeerID.routingData ?? Data(),
+            recipientID: nil,
+            timestamp: nowMs - 240_000, // 4m old > 3m RSR announce cap
+            payload: authorAnnouncePayload,
+            signature: nil,
+            ttl: 0
+        )))
+        staleAnnounceRSR.ttl = 0
+        staleAnnounceRSR.isRSR = true
+        ble._test_ingestFrame(staleAnnounceRSR, link: .central(responderLink))
+
+        await ble._test_drainAllPipelines()
+
+        // At t = 31s (> 30s since t = 0), the window must have expired despite the rejected traffic at t = 25s.
+        syncClock += 6
+        #expect(!ble.requestSyncManager.isValidResponse(from: responderPeerID, isRSR: true, recordActivity: false))
+
+        // 2. Re-register at t = 31s; a valid signed RSR message at t = 55s (+24s) slides the window,
+        // while replaying the exact duplicate at t = 75s (+20s) must not slide it further.
+        ble.requestSyncManager.registerRequest(to: responderPeerID)
+        syncClock += 24
+        var validRSR = try #require(author.signPacket(BitchatPacket(
+            type: MessageType.message.rawValue,
+            senderID: authorPeerID.routingData ?? Data(),
+            recipientID: nil,
+            timestamp: nowMs - 300_000,
+            payload: Data("authenticated-rsr-sync".utf8),
+            signature: nil,
+            ttl: 0
+        )))
+        validRSR.ttl = 0
+        validRSR.isRSR = true
+        ble._test_ingestFrame(validRSR, link: .central(responderLink))
+        await ble._test_drainAllPipelines()
+
+        // Window slid to t = 55s, so t = 75s (+20s) is still valid.
+        syncClock += 20
+        #expect(ble.requestSyncManager.isValidResponse(from: responderPeerID, isRSR: true, recordActivity: false))
+        // Replaying the duplicate `validRSR` on a second bound link or through engine dedup must not slide.
+        let secondResponderLink = "central-sync-responder-window-2"
+        ble._test_bindCentral(secondResponderLink, to: responderPeerID)
+        ble._test_ingestFrame(validRSR, link: .central(secondResponderLink))
+        ble._test_handlePacket(
+            validRSR,
+            fromPeerID: responderPeerID,
+            signingPublicKey: author.getSigningPublicKeyData()
+        )
+        await ble._test_drainAllPipelines()
+
+        // At t = 86s (+31s after t = 55s, only +11s after the duplicate at t = 75s), the window has expired.
+        syncClock += 11
+        #expect(!ble.requestSyncManager.isValidResponse(from: responderPeerID, isRSR: true, recordActivity: false))
+
+        // 3. Re-register at t = 86s; external LoRa injection (`injectExternalMeshPacket`),
+        // direct pipeline calls without validated sync-ingress provenance, and unbound BLE
+        // links carrying unauthenticated outer envelopes (`.groupMessage`) claiming `responderPeerID`
+        // must never slide `responderPeerID`'s BLE unicast sync window.
+        ble.requestSyncManager.registerRequest(to: responderPeerID)
+        syncClock += 24
+        let validGroupEnvelope = try GroupMessageEnvelope(
+            groupID: Data(repeating: 0xAA, count: 16),
+            epoch: 1,
+            nonce: Data(repeating: 0x11, count: 12),
+            ciphertext: Data(repeating: 0x22, count: 32)
+        ).encode()
+
+        let externalLoRaGroupRSR = BitchatPacket(
+            type: MessageType.groupMessage.rawValue,
+            senderID: responderPeerID.routingData ?? Data(),
+            recipientID: nil,
+            timestamp: nowMs - 60_000,
+            payload: validGroupEnvelope,
+            signature: nil,
+            ttl: LoRaRelayPolicy.maxBridgedInboundTTL,
+            isRSR: true
+        )
+        ble.injectExternalMeshPacket(externalLoRaGroupRSR)
+
+        let unvalidatedDirectGroupRSR = BitchatPacket(
+            type: MessageType.groupMessage.rawValue,
+            senderID: responderPeerID.routingData ?? Data(),
+            recipientID: nil,
+            timestamp: nowMs - 60_001,
+            payload: validGroupEnvelope,
+            signature: nil,
+            ttl: 0,
+            isRSR: true
+        )
+        ble._test_handlePacket(
+            unvalidatedDirectGroupRSR,
+            fromPeerID: responderPeerID,
+            preseedPeer: false
+        )
+
+        let unboundSpoofedGroupRSR = BitchatPacket(
+            type: MessageType.groupMessage.rawValue,
+            senderID: responderPeerID.routingData ?? Data(),
+            recipientID: nil,
+            timestamp: nowMs - 60_002,
+            payload: validGroupEnvelope,
+            signature: nil,
+            ttl: 0,
+            isRSR: true
+        )
+        ble._test_ingestFrame(unboundSpoofedGroupRSR, link: .central("central-unbound-group-spoof"))
+        await ble._test_drainAllPipelines()
+
+        // At t = 117s (+31s after t = 86s, only +7s after the spoofed arrivals at t = 110s), the window has expired.
+        syncClock += 7
+        #expect(!ble.requestSyncManager.isValidResponse(from: responderPeerID, isRSR: true, recordActivity: false))
+    }
+
+    @Test
     func ingressAllowsRelayedSenderOnBoundLink() async throws {
         let ble = makeService()
         let boundPeer = PeerID(str: "1122334455667788")

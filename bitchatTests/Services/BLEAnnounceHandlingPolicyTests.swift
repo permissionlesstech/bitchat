@@ -118,6 +118,49 @@ struct BLEAnnounceHandlingPolicyTests {
     }
 
     @Test
+    func preflightCapsRSRAnnounceAgeToStaleTimeoutPlusClockSkew() throws {
+        let now = Date(timeIntervalSince1970: 10_000)
+        let noiseKey = Data(repeating: 0x55, count: 32)
+        let peerID = PeerID(publicKey: noiseKey)
+        let localPeerID = PeerID(str: "0102030405060708")
+        let rsrMaxAge = TransportConfig.syncStalePeerTimeoutSeconds
+            + TimeInterval(TransportConfig.bleMaxTimestampSkewMs) / 1_000
+
+        var freshRSR = try makeAnnouncePacket(
+            noisePublicKey: noiseKey,
+            peerID: peerID,
+            timestamp: UInt64((now.timeIntervalSince1970 - rsrMaxAge) * 1000)
+        )
+        freshRSR.ttl = 0
+        freshRSR.isRSR = true
+        if case .reject = BLEAnnouncePreflightPolicy.evaluate(
+            packet: freshRSR,
+            from: peerID,
+            localPeerID: localPeerID,
+            now: now
+        ) {
+            Issue.record("Expected RSR announce at the 3-minute boundary to be accepted")
+        }
+
+        var staleRSR = try makeAnnouncePacket(
+            noisePublicKey: noiseKey,
+            peerID: peerID,
+            timestamp: UInt64((now.timeIntervalSince1970 - rsrMaxAge - 1) * 1000)
+        )
+        staleRSR.ttl = 0
+        staleRSR.isRSR = true
+        guard case .reject(.stale) = BLEAnnouncePreflightPolicy.evaluate(
+            packet: staleRSR,
+            from: peerID,
+            localPeerID: localPeerID,
+            now: now
+        ) else {
+            Issue.record("Expected RSR announce older than stale timeout + skew to be rejected")
+            return
+        }
+    }
+
+    @Test
     func trustPolicyRequiresSignature() {
         let decision = BLEAnnounceTrustPolicy.evaluate(
             hasSignature: false,

@@ -107,6 +107,36 @@ final class RequestSyncManagerTests: XCTestCase {
         XCTAssertFalse(manager.isValidResponse(from: responder, isRSR: true))
     }
 
+    func test_recordActivityFalse_checksWindowWithoutSlidingUntilRecorded() {
+        let clock = MutableSyncClock(now: 1_000)
+        let manager = RequestSyncManager(
+            responseWindow: 30,
+            maxResponseLifetime: 100,
+            now: { clock.now }
+        )
+        let responder = PeerID(str: "efefefefefefefef")
+        manager.registerRequest(to: responder)
+
+        // Read-only ingress checks at t = 1_025 must not slide `lastActivityAt` when the
+        // packet later fails authentication or duplicate filtering.
+        clock.now = 1_025
+        XCTAssertTrue(manager.isValidResponse(from: responder, isRSR: true, recordActivity: false))
+
+        clock.now = 1_031
+        XCTAssertFalse(manager.isValidResponse(from: responder, isRSR: true, recordActivity: false))
+        // `recordResponseActivity` cannot revive an already-expired request either.
+        manager.recordResponseActivity(from: responder)
+        XCTAssertFalse(manager.isValidResponse(from: responder, isRSR: true))
+
+        // Once re-requested, an authenticated arrival calling `recordResponseActivity` slides the window.
+        manager.registerRequest(to: responder)
+        clock.now = 1_055
+        XCTAssertTrue(manager.isValidResponse(from: responder, isRSR: true, recordActivity: false))
+        manager.recordResponseActivity(from: responder)
+        clock.now = 1_080
+        XCTAssertTrue(manager.isValidResponse(from: responder, isRSR: true, recordActivity: false))
+    }
+
     private func waitUntil(
         timeout: TimeInterval = TestConstants.settleTimeout,
         condition: @escaping () -> Bool
