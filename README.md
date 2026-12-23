@@ -91,6 +91,7 @@ inside kind-1059 events for backward compatibility with older BitChat clients.
   - `region` (2 chars): Country/large region
 - **Internet**: Required (connects to Nostr relays)
 - **Use Case**: Location-based community chat, local events, regional discussions
+- **External tools**: see [Publishing to a geohash channel](docs/GEOHASH-EXTERNAL-PUBLISHERS.md)
 
 ### Direct Message Routing
 
