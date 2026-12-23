@@ -840,8 +840,17 @@ final class AppRuntime {
     }
     #elseif os(macOS)
     func handleMacSystemWake() {
-        guard chatViewModel.networkActivationAllowed else { return }
+        guard chatViewModel.networkActivationAllowed else {
+            if dependencies.isMacApplicationActive() {
+                chatViewModel.setAppActive(true)
+            }
+            return
+        }
         chatViewModel.pruneAllExpiredPrivateMessages()
+        if dependencies.isMacApplicationActive() {
+            chatViewModel.setAppActive(true)
+            chatViewModel.handleDidBecomeActive()
+        }
         guard dependencies.activationAllowed() else { return }
         cancelForegroundTorReconnectTask()
         dependencies.disconnectNostrRelays()
@@ -1008,6 +1017,13 @@ private extension AppRuntime {
             .store(in: &cancellables)
         #elseif os(macOS)
         NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.chatViewModel.setAppActive(false)
+            }
+            .store(in: &cancellables)
+
+        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.chatViewModel.setAppActive(false)

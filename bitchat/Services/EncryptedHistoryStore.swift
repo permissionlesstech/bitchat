@@ -435,18 +435,22 @@ final class EncryptedHistoryStore {
     /// holds in-memory messages (whose latest preview appears in the Chats inbox).
     /// Also `true` while persisted timers are not loaded yet: until then every
     /// timer reads `.off`, so this fails closed.
-    func hasActiveEphemeralChat(in conversations: ConversationStore) -> Bool {
+    func hasActiveEphemeralChat(
+        in conversations: ConversationStore,
+        effectiveTimer: ((PeerID) -> DisappearingTimer)? = nil
+    ) -> Bool {
         if hasPendingTimerLoad {
             return true
         }
         if let selected = conversations.selectedPrivatePeerID,
-           timer(for: selected) == .ephemeral {
+           (effectiveTimer?(selected) ?? timer(for: selected)) == .ephemeral {
             return true
         }
         for (id, conversation) in conversations.conversationsByID {
             guard !conversation.messages.isEmpty,
                   case .direct(let handle) = id else { continue }
-            if timer(for: handle.routingPeerID) == .ephemeral {
+            let peerID = handle.routingPeerID
+            if (effectiveTimer?(peerID) ?? timer(for: peerID)) == .ephemeral {
                 return true
             }
         }
@@ -851,6 +855,7 @@ final class EncryptedHistoryStore {
         scopedReadReceipts: Set<ScopedReadReceipt> = [],
         scopedWithheldReadReceipts: Set<ScopedReadReceipt> = [],
         pendingPushHandoffAckIDs: Set<String> = [],
+        effectiveTimer: ((PeerID) -> DisappearingTimer)? = nil,
         now: Date = Date(),
         synchronous: Bool = false
     ) {
@@ -871,6 +876,7 @@ final class EncryptedHistoryStore {
                     scopedReadReceipts: scopedReadReceipts,
                     scopedWithheldReadReceipts: scopedWithheldReadReceipts,
                     pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+                    effectiveTimer: effectiveTimer,
                     now: now
                 )
             }
@@ -897,6 +903,7 @@ final class EncryptedHistoryStore {
                         scopedReadReceipts: scopedReadReceipts,
                         scopedWithheldReadReceipts: scopedWithheldReadReceipts,
                         pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+                        effectiveTimer: effectiveTimer,
                         now: now
                     )
                 }
@@ -914,6 +921,7 @@ final class EncryptedHistoryStore {
                 scopedReadReceipts: scopedReadReceipts,
                 scopedWithheldReadReceipts: scopedWithheldReadReceipts,
                 pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+                effectiveTimer: effectiveTimer,
                 now: now
             )
             let merged = Self.mergeSnapshots(disk: diskSnapshot, live: liveSnapshot, timers: timers, now: now)
@@ -932,6 +940,7 @@ final class EncryptedHistoryStore {
             scopedReadReceipts: scopedReadReceipts,
             scopedWithheldReadReceipts: scopedWithheldReadReceipts,
             pendingPushHandoffAckIDs: pendingPushHandoffAckIDs,
+            effectiveTimer: effectiveTimer,
             now: now
         )
         persistSnapshot(snapshot, synchronous: synchronous)
@@ -947,6 +956,7 @@ final class EncryptedHistoryStore {
         scopedReadReceipts: Set<ScopedReadReceipt>,
         scopedWithheldReadReceipts: Set<ScopedReadReceipt>,
         pendingPushHandoffAckIDs: Set<String>,
+        effectiveTimer: ((PeerID) -> DisappearingTimer)?,
         now: Date
     ) -> Snapshot {
         var messagesByPeerID: [String: [BitchatMessage]] = [:]
@@ -965,7 +975,7 @@ final class EncryptedHistoryStore {
             guard case .direct(let handle) = id else { continue }
             let peerID = handle.routingPeerID
             let rawPeerID = peerID.id
-            let chatTimer = timer(for: peerID)
+            let chatTimer = effectiveTimer?(peerID) ?? timer(for: peerID)
             guard chatTimer != .ephemeral else { continue }
 
             let retained = Self.filterMessages(conversation.messages, timer: chatTimer, now: now)
