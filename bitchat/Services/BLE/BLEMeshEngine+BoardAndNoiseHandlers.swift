@@ -229,13 +229,17 @@ extension BLEMeshEngine {
 
     @discardableResult
     func handleNoiseEncrypted(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
-        let didDecrypt = noisePacketHandler.handleEncrypted(packet, from: peerID)
-        if didDecrypt,
-           let link = activePacketIngressLink,
-           linkBindings.boundPeer(for: link) == peerID {
-            linkAuth.noteFreshMessage(on: link, from: peerID)
+        let link = activePacketIngressLink
+        let didDecrypt = noisePacketHandler.handleEncrypted(packet, from: peerID, ingressLink: link)
+        if didDecrypt, let link {
+            noteFreshMessage(on: link, from: peerID)
         }
         return didDecrypt
+    }
+
+    private func noteFreshMessage(on link: BLEIngressLinkID, from peerID: PeerID) {
+        guard linkBindings.boundPeer(for: link) == peerID else { return }
+        linkAuth.noteFreshMessage(on: link, from: peerID)
     }
 
     /// Builds the Noise packet handler environment. All queue hops and
@@ -327,6 +331,9 @@ extension BLEMeshEngine {
                         timestamp: timestamp
                     ))
                 }
+            },
+            didDecryptDeferredPacket: { [weak self] link, peerID in
+                self?.noteFreshMessage(on: link, from: peerID)
             }
         )
     }

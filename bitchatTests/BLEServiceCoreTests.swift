@@ -1790,6 +1790,71 @@ struct BLEServiceCoreTests {
         #expect(!ble._test_isNoiseAuthenticatedCentral(lateDirectLink, for: remotePeerID))
     }
 
+    /// A message can overtake handshake message 3. It is decrypted later, and
+    /// it must then prove the link that delivered it.
+    @Test
+    func earlyMessageProvesItsLinkAfterARelayedHandshake() async throws {
+        let ble = makeService()
+        let outbound = OutboundPacketTap()
+        ble._test_onOutboundPacket = outbound.record
+        let relayPeerID = PeerID(str: "1122334455667788")
+        let relayLink = "central-relay"
+        let directLink = "central-direct-peer"
+
+        let remoteNoise = makeNoiseService()
+        let remotePeerID = PeerID(publicKey: remoteNoise.getStaticPublicKeyData())
+        let senderData = try #require(Data(hexString: remotePeerID.id))
+        let recipientData = try #require(Data(hexString: ble.myPeerID.id))
+        let tsMs = UInt64(Date().timeIntervalSince1970 * 1000)
+        func packet(_ type: MessageType, _ payload: Data, offset: UInt64, ttl: UInt8 = 7) -> BitchatPacket {
+            BitchatPacket(
+                type: type.rawValue,
+                senderID: senderData,
+                recipientID: recipientData,
+                timestamp: tsMs + offset,
+                payload: payload,
+                signature: nil,
+                ttl: ttl
+            )
+        }
+
+        ble._test_seedConnectedPeer(relayPeerID, nickname: "relay")
+        ble._test_bindCentral(relayLink, to: relayPeerID)
+        ble._test_seedConnectedPeer(remotePeerID, nickname: "peer")
+        ble._test_bindCentral(directLink, to: remotePeerID)
+
+        let message1 = try remoteNoise.initiateHandshake(with: ble.myPeerID)
+        ble._test_ingestFrame(packet(.noiseHandshake, message1, offset: 0), link: .central(directLink))
+        await ble._test_drainNoiseMessagePipeline()
+        let message2 = try #require(
+            outbound.snapshot().last { $0.type == MessageType.noiseHandshake.rawValue }
+        )
+        let message3 = try #require(
+            try remoteNoise.processHandshakeMessage(from: ble.myPeerID, message: message2.payload)
+        )
+
+        let earlyMessage = try remoteNoise.encrypt(
+            try #require(BLENoisePayloadFactory.privateMessage(content: "hi", messageID: "early")),
+            for: ble.myPeerID
+        )
+        ble._test_ingestFrame(packet(.noiseEncrypted, earlyMessage, offset: 2), link: .central(directLink))
+        await ble._test_drainNoiseMessagePipeline()
+        #expect(!ble._test_isNoiseAuthenticatedCentral(directLink, for: remotePeerID))
+
+        ble.onEngine {
+            ble._test_ingestFrame(
+                packet(.noiseHandshake, message3, offset: 1, ttl: 6),
+                link: .central(relayLink)
+            )
+            ble._test_ingestFrame(packet(.noiseHandshake, message3, offset: 1), link: .central(directLink))
+        }
+        #expect(await TestHelpers.waitUntil(
+            { ble._test_isNoiseAuthenticatedCentral(directLink, for: remotePeerID) },
+            timeout: TestConstants.settleTimeout
+        ))
+        #expect(!ble._test_isNoiseAuthenticatedCentral(relayLink, for: remotePeerID))
+    }
+
     @Test
     func repeatedHandshakeDoesNotProveAForeignLink() async throws {
         let ble = makeService()
