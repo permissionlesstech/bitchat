@@ -79,10 +79,12 @@ final class BoardStore: @unchecked Sendable {
 
     /// On-disk entry: the raw signed packet, plus the retention deadline for
     /// tombstones (derived from the deleted post's original expiry, which is
-    /// no longer recoverable once the post is gone).
+    /// no longer recoverable once the post is gone), and the eviction rank for
+    /// posts (it depends on when the post arrived). Older files have no rank.
     private struct PersistedEntry: Codable {
         let packet: Data
         let retainUntil: UInt64?
+        let rankedAt: UInt64?
     }
 
     static let shared = BoardStore()
@@ -282,7 +284,8 @@ final class BoardStore: @unchecked Sendable {
         packet: BitchatPacket,
         rawPacket: Data,
         nowMs: UInt64,
-        retainUntilOverride: UInt64? = nil
+        retainUntilOverride: UInt64? = nil,
+        storedRank: UInt64? = nil
     ) -> BoardIngestResult {
         pruneExpiredLocked(nowMs: nowMs)
         switch wire {
@@ -291,7 +294,8 @@ final class BoardStore: @unchecked Sendable {
                 post,
                 packet: packet,
                 rawPacket: rawPacket,
-                nowMs: nowMs
+                nowMs: nowMs,
+                storedRank: storedRank
             )
         case .tombstone(let tombstone):
             return ingestTombstoneLocked(
@@ -308,7 +312,8 @@ final class BoardStore: @unchecked Sendable {
         _ post: BoardPostPacket,
         packet: BitchatPacket,
         rawPacket: Data,
-        nowMs: UInt64
+        nowMs: UInt64,
+        storedRank: UInt64?
     ) -> BoardIngestResult {
         guard post.expiresAt > nowMs else { return .rejected }
         // Receive-time sanity (this is the single chokepoint for radio, sync,
@@ -324,11 +329,13 @@ final class BoardStore: @unchecked Sendable {
         }
         guard !posts.contains(where: { $0.post.postID == post.postID }) else { return .duplicate }
 
+        // A rank from disk can only lower the rank, so a restart or a changed
+        // file never moves a post up.
         posts.append(StoredPost(
             post: post,
             packet: packet,
             rawPacket: rawPacket,
-            rankedAt: min(post.createdAt, nowMs)
+            rankedAt: min(post.createdAt, nowMs, storedRank ?? .max)
         ))
 
         // Per-author cap, then global cap; the lowest-ranked posts go first.
@@ -473,8 +480,8 @@ final class BoardStore: @unchecked Sendable {
             return
         }
         needsPersistAfterDeferredLoad = false
-        let payloads = posts.map { PersistedEntry(packet: $0.rawPacket, retainUntil: nil) }
-            + tombstones.map { PersistedEntry(packet: $0.rawPacket, retainUntil: $0.retainUntil) }
+        let payloads = posts.map { PersistedEntry(packet: $0.rawPacket, retainUntil: nil, rankedAt: $0.rankedAt) }
+            + tombstones.map { PersistedEntry(packet: $0.rawPacket, retainUntil: $0.retainUntil, rankedAt: nil) }
         do {
             try fileStore.saveJSON(payloads, isEmpty: payloads.isEmpty)
         } catch {
@@ -521,7 +528,8 @@ final class BoardStore: @unchecked Sendable {
                     packet: packet,
                     rawPacket: entry.packet,
                     nowMs: nowMs,
-                    retainUntilOverride: entry.retainUntil
+                    retainUntilOverride: entry.retainUntil,
+                    storedRank: entry.rankedAt
                 )
             }
             diskLoadDeferred = false

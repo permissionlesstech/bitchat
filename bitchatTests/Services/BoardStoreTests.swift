@@ -368,6 +368,74 @@ struct BoardStoreTests {
         #expect(third.syncCandidates().isEmpty)
     }
 
+    /// Fills one author's quota on disk. The first post arrives a minute before its
+    /// own date, so it has the lowest rank. By date, the second post is the oldest.
+    private func persistFullQuota(
+        author: Curve25519.Signing.PrivateKey,
+        fileURL: URL
+    ) throws -> (futureDated: Data, oldestByDate: Data) {
+        let clock = MutableClock(now: baseDate)
+        let store = makeStore(clock: clock, fileURL: fileURL)
+        let futureDated = try makePost(author: author, createdAt: baseMs + 60_000)
+        #expect(store.ingest(futureDated.wire, packet: futureDated.packet) == .accepted)
+
+        clock.now = baseDate.addingTimeInterval(50)
+        var ids: [Data] = []
+        for index in 1..<BoardStore.Limits.maxPostsPerAuthor {
+            let entry = try makePost(author: author, createdAt: baseMs + UInt64(index) * 10_000)
+            #expect(store.ingest(entry.wire, packet: entry.packet) == .accepted)
+            ids.append(entry.post.postID)
+        }
+        return (futureDated.post.postID, try #require(ids.first))
+    }
+
+    /// Opens the store after every date in the file has passed, and adds one post too many.
+    private func postIDsAfterRestartAndOneMorePost(
+        author: Curve25519.Signing.PrivateKey,
+        fileURL: URL
+    ) throws -> Set<Data> {
+        let store = makeStore(clock: MutableClock(now: baseDate.addingTimeInterval(90)), fileURL: fileURL)
+        #expect(store.posts(forGeohash: "9q8yy").count == BoardStore.Limits.maxPostsPerAuthor)
+        let newest = try makePost(author: author, createdAt: baseMs + 80_000)
+        #expect(store.ingest(newest.wire, packet: newest.packet) == .accepted)
+        return Set(store.posts(forGeohash: "9q8yy").map(\.postID))
+    }
+
+    @Test func evictionRankSurvivesRestart() throws {
+        let fileURL = tempFileURL()
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let author = Curve25519.Signing.PrivateKey()
+        let saved = try persistFullQuota(author: author, fileURL: fileURL)
+
+        let kept = try postIDsAfterRestartAndOneMorePost(author: author, fileURL: fileURL)
+        #expect(!kept.contains(saved.futureDated))
+        #expect(kept.contains(saved.oldestByDate))
+    }
+
+    /// `nil` stands for a file from before the rank was saved, `UInt64.max` for a changed file.
+    @Test(arguments: [nil, UInt64.max])
+    func storedRankNeverRaisesAPost(storedRank: UInt64?) throws {
+        let fileURL = tempFileURL()
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let author = Curve25519.Signing.PrivateKey()
+        let saved = try persistFullQuota(author: author, fileURL: fileURL)
+
+        var entries = try #require(
+            try JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [[String: Any]]
+        )
+        #expect(entries.count == BoardStore.Limits.maxPostsPerAuthor)
+        for index in entries.indices {
+            #expect(entries[index]["rankedAt"] != nil)
+            entries[index]["rankedAt"] = storedRank
+        }
+        try JSONSerialization.data(withJSONObject: entries).write(to: fileURL)
+
+        // Every post loads, and the dates decide again.
+        let kept = try postIDsAfterRestartAndOneMorePost(author: author, fileURL: fileURL)
+        #expect(kept.contains(saved.futureDated))
+        #expect(!kept.contains(saved.oldestByDate))
+    }
+
     @Test func wipeClearsMemoryAndDisk() throws {
         let fileURL = tempFileURL()
         defer { try? FileManager.default.removeItem(at: fileURL) }
