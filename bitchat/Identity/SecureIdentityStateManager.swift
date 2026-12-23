@@ -58,7 +58,13 @@ protocol SecureIdentityStateManagerProtocol {
     // MARK: Noise-authenticated announcement identity
     func bindAuthenticatedSigningPublicKey(_ signingPublicKey: Data, fingerprint: String)
     func bindVouchedSigningPublicKey(_ signingPublicKey: Data, fingerprint: String)
+    /// The signing key held for this peer: the one a Noise session bound, or
+    /// else the one a verified contact vouched for. Where the key authorises
+    /// something, use `sessionBoundSigningPublicKey(forFingerprint:)`.
     func authenticatedSigningPublicKey(forFingerprint fingerprint: String) -> Data?
+    /// Only the signing key that this device's own Noise session with the
+    /// peer bound. Never a vouched key.
+    func sessionBoundSigningPublicKey(forFingerprint fingerprint: String) -> Data?
 
     // MARK: Private-media downgrade protection
     func markPrivateMediaCapable(fingerprint: String)
@@ -120,7 +126,7 @@ extension SecureIdentityStateManagerProtocol {
                 timestamp: entry.timestamp
             ) {
                 if authenticatedSigningPublicKey(forFingerprint: entry.voucheeFingerprint) == nil {
-                    bindAuthenticatedSigningPublicKey(entry.signingKey, fingerprint: entry.voucheeFingerprint)
+                    bindVouchedSigningPublicKey(entry.signingKey, fingerprint: entry.voucheeFingerprint)
                 }
                 accepted += 1
             }
@@ -763,6 +769,10 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
                     self.cache.authenticatedSigningKeysByFingerprint = bindings
                     changed = true
                 }
+                // The session's key takes the place of a vouched one.
+                if self.cache.vouchedSigningKeysByFingerprint.removeValue(forKey: fingerprint) != nil {
+                    changed = true
+                }
             }
             let now = Date()
             if var existing = self.cache.cryptographicIdentities[fingerprint] {
@@ -852,9 +862,13 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
               !fingerprint.isEmpty else { return }
         let bindAndPersist = {
             var bindings = self.cache.authenticatedSigningKeysByFingerprint ?? [:]
-            let bindingChanged = bindings[fingerprint] != signingPublicKey
+            var bindingChanged = bindings[fingerprint] != signingPublicKey
             bindings[fingerprint] = signingPublicKey
             self.cache.authenticatedSigningKeysByFingerprint = bindings
+            // The session's key takes the place of a vouched one.
+            if self.cache.vouchedSigningKeysByFingerprint.removeValue(forKey: fingerprint) != nil {
+                bindingChanged = true
+            }
             if var cryptoIdentity = self.cache.cryptographicIdentities[fingerprint] {
                 cryptoIdentity.signingPublicKey = signingPublicKey
                 self.cache.cryptographicIdentities[fingerprint] = cryptoIdentity
@@ -869,10 +883,11 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
         }
     }
 
-    /// Binds the signing key that a verified voucher attested for
-    /// `fingerprint`. Unlike a Noise-authenticated binding, a vouch only
-    /// fills a gap: it never replaces a bound key and never binds a key for
-    /// a peer I verified. These are the live vouch path's own conditions.
+    /// Stores the signing key that a verified voucher attested for
+    /// `fingerprint`, apart from the keys that Noise sessions bound. Unlike
+    /// a Noise-authenticated binding, a vouch only fills a gap: it never
+    /// replaces a stored key and never binds a key for a peer I verified.
+    /// These are the live vouch path's own conditions.
     /// A replay after a locked launch checks them again against the
     /// persisted cache, which the locked session could not read.
     func bindVouchedSigningPublicKey(_ signingPublicKey: Data, fingerprint: String) {
@@ -880,15 +895,14 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
               !fingerprint.isEmpty else { return }
         withExclusiveAccess {
             guard self.cache.authenticatedSigningKeysByFingerprint?[fingerprint] == nil,
+                  self.cache.vouchedSigningKeysByFingerprint[fingerprint] == nil,
                   !self.cache.verifiedFingerprints.contains(fingerprint) else {
                 if self.pendingSave {
                     self.saveIdentityCache()
                 }
                 return
             }
-            var bindings = self.cache.authenticatedSigningKeysByFingerprint ?? [:]
-            bindings[fingerprint] = signingPublicKey
-            self.cache.authenticatedSigningKeysByFingerprint = bindings
+            self.cache.vouchedSigningKeysByFingerprint[fingerprint] = signingPublicKey
             if var cryptoIdentity = self.cache.cryptographicIdentities[fingerprint] {
                 cryptoIdentity.signingPublicKey = signingPublicKey
                 self.cache.cryptographicIdentities[fingerprint] = cryptoIdentity
@@ -898,6 +912,14 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
     }
 
     func authenticatedSigningPublicKey(forFingerprint fingerprint: String) -> Data? {
+        guard !fingerprint.isEmpty else { return nil }
+        return queue.sync {
+            cache.authenticatedSigningKeysByFingerprint?[fingerprint]
+                ?? cache.vouchedSigningKeysByFingerprint[fingerprint]
+        }
+    }
+
+    func sessionBoundSigningPublicKey(forFingerprint fingerprint: String) -> Data? {
         guard !fingerprint.isEmpty else { return nil }
         return queue.sync {
             cache.authenticatedSigningKeysByFingerprint?[fingerprint]
@@ -1269,9 +1291,10 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
             var acceptedEntries: [(voucheeFingerprint: String, signingKey: Data, timestamp: Date)] = []
             var dirty = false
             var vouches = self.cache.vouchesByVouchee ?? [:]
-            var bindings = self.cache.authenticatedSigningKeysByFingerprint ?? [:]
+            let sessionBoundKeys = self.cache.authenticatedSigningKeysByFingerprint ?? [:]
+            var vouchedKeys = self.cache.vouchedSigningKeysByFingerprint
             var vouchesMutated = false
-            var bindingsMutated = false
+            var vouchedKeysMutated = false
 
             for entry in entries {
                 let voucheeFingerprint = entry.voucheeFingerprint
@@ -1283,7 +1306,7 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
                 guard age <= VouchAttestation.maxAge, age >= -VouchAttestation.maxClockSkew else {
                     continue
                 }
-                if let existingAuthKey = bindings[voucheeFingerprint],
+                if let existingAuthKey = sessionBoundKeys[voucheeFingerprint] ?? vouchedKeys[voucheeFingerprint],
                    existingAuthKey != entry.signingKey {
                     SecureLogger.warning(
                         "🪪 Rejecting vouch for \(voucheeFingerprint.prefix(8))… from \(voucherFingerprint.prefix(8))…: attested signing key conflicts with authenticated key",
@@ -1313,9 +1336,10 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
                 }
                 if entry.signingKey.count == AuthenticatedPeerStatePacket.signingPublicKeyLength,
                    !voucheeFingerprint.isEmpty,
-                   bindings[voucheeFingerprint] == nil {
-                    bindings[voucheeFingerprint] = entry.signingKey
-                    bindingsMutated = true
+                   sessionBoundKeys[voucheeFingerprint] == nil,
+                   vouchedKeys[voucheeFingerprint] == nil {
+                    vouchedKeys[voucheeFingerprint] = entry.signingKey
+                    vouchedKeysMutated = true
                     if var cryptoIdentity = self.cache.cryptographicIdentities[voucheeFingerprint] {
                         cryptoIdentity.signingPublicKey = entry.signingKey
                         self.cache.cryptographicIdentities[voucheeFingerprint] = cryptoIdentity
@@ -1329,8 +1353,8 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
             if vouchesMutated {
                 self.cache.vouchesByVouchee = vouches
             }
-            if bindingsMutated {
-                self.cache.authenticatedSigningKeysByFingerprint = bindings
+            if vouchedKeysMutated {
+                self.cache.vouchedSigningKeysByFingerprint = vouchedKeys
             }
             if dirty || (accepted > 0 && (self.pendingSave || self.isPersistenceDegraded)) {
                 self.saveIdentityCache(recording: .recordVouchesAndBindSigningKeys(

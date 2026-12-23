@@ -37,7 +37,7 @@ extension BLEService {
         let needsPrivateMediaProof = result.announcement.capabilities?.contains(.privateMedia) == true
             && privateMediaSendPolicy(to: result.peerID) == .awaitingCapabilityProof
         let needsPrekeySigningProof = result.announcement.capabilities?.contains(.prekeys) == true
-            && identityManager.authenticatedSigningPublicKey(
+            && identityManager.sessionBoundSigningPublicKey(
                 forFingerprint: result.announcement.noisePublicKey.sha256Fingerprint()
             ) == nil
         if result.isDirectAnnounce,

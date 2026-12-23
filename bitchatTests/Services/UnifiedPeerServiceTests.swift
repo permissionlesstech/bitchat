@@ -1035,6 +1035,7 @@ private final class TestIdentityManager: SecureIdentityStateManagerProtocol {
     func bindAuthenticatedSigningPublicKey(_ signingPublicKey: Data, fingerprint: String) {}
     func bindVouchedSigningPublicKey(_ signingPublicKey: Data, fingerprint: String) {}
     func authenticatedSigningPublicKey(forFingerprint fingerprint: String) -> Data? { nil }
+    func sessionBoundSigningPublicKey(forFingerprint fingerprint: String) -> Data? { nil }
 
     func setVerified(fingerprint: String, verified: Bool) {
         if verified {

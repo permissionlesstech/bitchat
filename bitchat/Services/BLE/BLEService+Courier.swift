@@ -148,6 +148,14 @@ extension BLEService {
         if knownOnMesh, !peerCapabilities(shortID).contains(.prekeys) {
             return nil
         }
+        // A bundle cached for a recipient whose signing key is only vouched
+        // for was accepted by an older build. Leave it unused until a Noise
+        // session binds the key, which also drops a bundle that key did not sign.
+        let fingerprint = recipientNoiseKey.sha256Fingerprint()
+        if identityManager.sessionBoundSigningPublicKey(forFingerprint: fingerprint) == nil,
+           identityManager.authenticatedSigningPublicKey(forFingerprint: fingerprint) != nil {
+            return nil
+        }
         return prekeyBundleStore.assignPrekey(messageID: messageID, recipientNoiseKey: recipientNoiseKey)
     }
 
@@ -556,8 +564,10 @@ extension BLEService {
 
     /// Ed25519 signing key cryptographically bound to a Noise static key
     /// through an authenticated Noise session (`AuthenticatedPeerStatePacket`).
+    /// A key that a verified contact vouched for does not count: the bundle
+    /// decides which key courier mail is sealed to.
     private func authenticatedSigningKey(forNoiseKey noiseKey: Data) -> Data? {
-        identityManager.authenticatedSigningPublicKey(
+        identityManager.sessionBoundSigningPublicKey(
             forFingerprint: noiseKey.sha256Fingerprint()
         )
     }

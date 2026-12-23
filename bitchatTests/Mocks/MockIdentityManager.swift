@@ -18,6 +18,7 @@ final class MockIdentityManager: SecureIdentityStateManagerProtocol, @unchecked 
     private var socialIdentities: [String: SocialIdentity] = [:]
     private var privateMediaCapableFingerprints: Set<String> = []
     private var authenticatedSigningKeys: [String: Data] = [:]
+    private var vouchedSigningKeys: [String: Data] = [:]
 
     init(_: KeychainManagerProtocol) {}
     
@@ -126,6 +127,7 @@ final class MockIdentityManager: SecureIdentityStateManagerProtocol, @unchecked 
         lock.withLock {
             privateMediaCapableFingerprints.removeAll()
             authenticatedSigningKeys.removeAll()
+            vouchedSigningKeys.removeAll()
         }
     }
     
@@ -148,18 +150,25 @@ final class MockIdentityManager: SecureIdentityStateManagerProtocol, @unchecked 
     }
 
     func bindAuthenticatedSigningPublicKey(_ signingPublicKey: Data, fingerprint: String) {
-        lock.withLock { authenticatedSigningKeys[fingerprint] = signingPublicKey }
+        lock.withLock {
+            authenticatedSigningKeys[fingerprint] = signingPublicKey
+            vouchedSigningKeys[fingerprint] = nil
+        }
     }
 
     func bindVouchedSigningPublicKey(_ signingPublicKey: Data, fingerprint: String) {
         lock.withLock {
-            if authenticatedSigningKeys[fingerprint] == nil {
-                authenticatedSigningKeys[fingerprint] = signingPublicKey
+            if authenticatedSigningKeys[fingerprint] == nil, vouchedSigningKeys[fingerprint] == nil {
+                vouchedSigningKeys[fingerprint] = signingPublicKey
             }
         }
     }
 
     func authenticatedSigningPublicKey(forFingerprint fingerprint: String) -> Data? {
+        lock.withLock { authenticatedSigningKeys[fingerprint] ?? vouchedSigningKeys[fingerprint] }
+    }
+
+    func sessionBoundSigningPublicKey(forFingerprint fingerprint: String) -> Data? {
         lock.withLock { authenticatedSigningKeys[fingerprint] }
     }
 
