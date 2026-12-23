@@ -143,8 +143,9 @@ enum CashuProtocol {
     }
 
     /// Canonicalizes a Cashu mint base URL by trimming surrounding whitespace,
-    /// lowercasing scheme and host, stripping default HTTP/HTTPS ports, and
-    /// removing trailing slashes while preserving path case.
+    /// lowercasing scheme and host, dropping a clearnet host's trailing DNS root
+    /// dot, stripping default HTTP/HTTPS ports, and removing trailing slashes
+    /// while preserving path case.
     static func canonicalMintURL(_ raw: String) -> String {
         var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         while trimmed.hasSuffix("/") {
@@ -159,9 +160,9 @@ enum CashuProtocol {
         let lowerScheme = scheme.lowercased()
         components.scheme = lowerScheme
         if let peHost = components.percentEncodedHost, !peHost.isEmpty {
-            components.percentEncodedHost = peHost.lowercased()
+            components.percentEncodedHost = droppingRootDot(fromLowercasedHost: peHost.lowercased())
         } else {
-            components.host = host.lowercased()
+            components.host = droppingRootDot(fromLowercasedHost: host.lowercased())
         }
         if (lowerScheme == "https" && components.port == 443)
             || (lowerScheme == "http" && components.port == 80) {
@@ -177,6 +178,22 @@ enum CashuProtocol {
             canonical.removeLast()
         }
         return canonical
+    }
+
+    /// `mint.example.com.` and `mint.example.com` name the same server, and Arti
+    /// refuses host names that end in a dot. A host ending in more than one dot is
+    /// not a valid name, and `.onion.` is for `validatedMintBaseURL` to judge, so
+    /// both stay as they are.
+    private static func droppingRootDot(fromLowercasedHost host: String) -> String {
+        guard host.hasSuffix(".") else { return host }
+        let name = String(host.dropLast())
+        guard !name.isEmpty,
+              !name.hasSuffix("."),
+              name != "onion",
+              !name.hasSuffix(".onion") else {
+            return host
+        }
+        return name
     }
 
     // MARK: - NUT-00 BDHKE

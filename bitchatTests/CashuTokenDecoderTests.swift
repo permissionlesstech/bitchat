@@ -163,6 +163,13 @@ struct CashuTokenDecoderTests {
         ])
         #expect(CashuTokenDecoder.decode(sameHost)?.mintHost == "a.mint.example")
 
+        // A trailing DNS root dot names the same host, as it does in the wallet.
+        let dottedHost = makeV3Token(entries: [
+            ("https://a.mint.example.", [1]),
+            ("https://a.mint.example", [2])
+        ])
+        #expect(CashuTokenDecoder.decode(dottedHost)?.mintHost == "a.mint.example")
+
         // Three distinct hosts show "+2".
         let threeHosts = makeV3Token(entries: [
             ("https://a.mint.example", [1]),

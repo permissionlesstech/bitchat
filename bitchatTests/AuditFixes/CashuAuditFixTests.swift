@@ -823,6 +823,28 @@ struct CashuAuditFixTests {
 
     // MARK: - 7. [M19 — #10-M5] Canonical Mint URL Across Decode, Dedup, Balance Grouping & Load
 
+    /// Builds a V3 token by hand, because `encodeV3Token` would canonicalize the mint spelling.
+    private func rawV3(mintSpelling: String, proof: CashuProof) throws -> String {
+        let root: [String: Any] = [
+            "unit": "sat",
+            "token": [[
+                "mint": mintSpelling,
+                "proofs": [[
+                    "id": proof.id,
+                    "amount": proof.amount,
+                    "secret": proof.secret,
+                    "C": proof.C
+                ]]
+            ]]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: root)
+        let b64 = data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return "cashuA" + b64
+    }
+
     @Test("M19: canonicalMintURL prevents offline duplicate claims, unifies balances for sends, and normalizes legacy snapshots")
     @MainActor
     func canonicalMintURLUnifiesVariantsAcrossClaimSendAndPersistence() async throws {
@@ -838,27 +860,6 @@ struct CashuAuditFixTests {
 
         // 1. Offline deduplication across raw V3 URL variants ("https://mint.example.com" vs "HTTPS://Mint.Example.COM///")
         let sharedOfflineProof = try mint.mintProof(amount: 16, secret: "shared-offline-secret")
-        func rawV3(mintSpelling: String, proof: CashuProof) throws -> String {
-            let root: [String: Any] = [
-                "unit": "sat",
-                "token": [[
-                    "mint": mintSpelling,
-                    "proofs": [[
-                        "id": proof.id,
-                        "amount": proof.amount,
-                        "secret": proof.secret,
-                        "C": proof.C
-                    ]]
-                ]]
-            ]
-            let data = try JSONSerialization.data(withJSONObject: root)
-            let b64 = data.base64EncodedString()
-                .replacingOccurrences(of: "+", with: "-")
-                .replacingOccurrences(of: "/", with: "_")
-                .replacingOccurrences(of: "=", with: "")
-            return "cashuA" + b64
-        }
-
         let variantA = try rawV3(mintSpelling: "https://mint.example.com", proof: sharedOfflineProof)
         let variantB = try rawV3(mintSpelling: "  HTTPS://Mint.Example.COM/// ", proof: sharedOfflineProof)
 
@@ -937,6 +938,90 @@ struct CashuAuditFixTests {
 
         let migratedSend = try await migratedStore.prepareSendToken(amount: 12, unit: "sat", allowOnlineSplit: false)
         #expect(try CashuProtocol.decodeTokens(from: migratedSend).first?.totalAmount == 12)
+    }
+
+    @Test("A trailing DNS root dot on a clearnet mint host names the same mint")
+    @MainActor
+    func canonicalMintURLDropsOneRootDotFromClearnetHosts() async throws {
+        for (raw, expected) in [
+            ("https://mint.example.com.", "https://mint.example.com"),
+            ("HTTPS://Mint.Example.COM.:443//", "https://mint.example.com"),
+            ("https://mint.example.com.:3338/Bitcoin/", "https://mint.example.com:3338/Bitcoin"),
+            // Not valid names: they stay as received, so URL validation still refuses them.
+            ("https://mint.example.com..", "https://mint.example.com.."),
+            ("https://.", "https://."),
+            // Onion spellings are left for URL validation to judge.
+            ("https://example1234567.onion.", "https://example1234567.onion."),
+            ("https://onion.", "https://onion.")
+        ] {
+            let canonical = CashuProtocol.canonicalMintURL(raw)
+            #expect(canonical == expected)
+            #expect(CashuProtocol.canonicalMintURL(canonical) == canonical, "Not idempotent for \(raw)")
+        }
+        let validated = CashuMintClient.validatedMintBaseURL("https://mint.example.com.", allowOnion: false)
+        #expect(validated?.absoluteString == "https://mint.example.com")
+        #expect(CashuMintClient.validatedMintBaseURL("https://mint.example.com..", allowOnion: false) == nil)
+        #expect(CashuMintClient.validatedMintBaseURL("https://localhost.", allowOnion: false) == nil)
+
+        // One mint in the wallet: no second claim, no second trust prompt, one balance to send from.
+        let mint = try AuditTestMint()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-root-dot-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = CashuWalletStore(keychain: LockableKeychainMock(), fileStore: makeFileStore(in: tempDir), mintClient: mint)
+        let shared = try mint.mintProof(amount: 16)
+        _ = try await store.claimToken(
+            try rawV3(mintSpelling: "https://mint.example.com", proof: shared),
+            attemptOnlineSwap: false,
+            allowUntrustedMint: true
+        )
+        let dottedDuplicate = try rawV3(mintSpelling: "https://mint.example.com.", proof: shared)
+        #expect(try await store.claimToken(dottedDuplicate, attemptOnlineSwap: false) == .alreadyClaimed)
+        await store.syncPendingWithMints()
+        let dottedToken = try rawV3(mintSpelling: "https://mint.example.com.", proof: try mint.mintProof(amount: 32))
+        #expect(store.untrustedMintURLs(in: dottedToken).isEmpty)
+        _ = try await store.claimToken(dottedToken, attemptOnlineSwap: true)
+        #expect(store.activeMintURLs == ["https://mint.example.com"])
+        let send = try await store.prepareSendToken(amount: 48, unit: "sat", allowOnlineSplit: false)
+        #expect(try CashuProtocol.decodeTokens(from: send).first?.totalAmount == 48)
+
+        // A wallet saved with both spellings loads as one mint.
+        let dottedProof = try mint.mintProof(amount: 8, secret: "saved-dotted")
+        let plainProof = try mint.mintProof(amount: 4, secret: "saved-plain")
+        func saved(_ mintURL: String, _ proof: CashuProof, _ status: String) -> [String: Any] {
+            [
+                "mintURL": mintURL,
+                "unit": "sat",
+                "proof": ["id": proof.id, "amount": proof.amount, "secret": proof.secret, "C": proof.C],
+                "status": status,
+                "dleqVerifiedOffline": true,
+                "addedAt": 1_000_000
+            ]
+        }
+        let savedJSON: [String: Any] = [
+            "version": 1,
+            "proofs": [
+                saved("https://mint.example.com.", dottedProof, "unspent"),
+                saved("https://mint.example.com.", plainProof, "pendingClaim"),
+                saved("https://mint.example.com", plainProof, "unspent")
+            ],
+            "cachedKeysets": [String: Any](),
+            "cachedKeysetFees": ["https://mint.example.com.": [mint.keysetID: 100]],
+            "transactions": [Any](),
+            "pendingSwaps": [Any](),
+            "claimedInputProofIDs": ["https://mint.example.com.|\(mint.keysetID)|old-claimed-secret"],
+            "trustedMintURLs": ["https://mint.example.com.", "https://mint.example.com"]
+        ]
+        let loaded = CashuWalletStore.normalizeLoadedSnapshot(
+            try JSONDecoder().decode(
+                CashuWalletStore.Snapshot.self,
+                from: try JSONSerialization.data(withJSONObject: savedJSON)
+            )
+        )
+        #expect(loaded.proofs.map(\.mintURL) == ["https://mint.example.com", "https://mint.example.com"])
+        #expect(loaded.proofs.map(\.status) == [.unspent, .unspent])
+        #expect(loaded.cachedKeysetFees == ["https://mint.example.com": [mint.keysetID: 100]])
+        #expect(loaded.claimedInputProofIDs == ["https://mint.example.com|\(mint.keysetID)|old-claimed-secret"])
+        #expect(loaded.trustedMintURLs == ["https://mint.example.com"])
     }
 
     // MARK: - 8. [CODEX #1 — RELEASE BLOCKER] PendingSwapIntent Retention on /v1/restore HTTP 404/501
