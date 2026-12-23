@@ -53,7 +53,6 @@ final class MockKeychain: KeychainManagerProtocol, @unchecked Sendable {
         set { lock.withLock { _simulatedIdentityDeleteFailure = newValue } }
     }
     var deleteAllCallCount: Int { lock.withLock { _deleteAllCallCount } }
-    // periphery:ignore - test double call-count inspection API
     var saveIdentityKeyCallCount: Int { lock.withLock { _saveIdentityKeyCallCount } }
     var getIdentityKeyCallCount: Int { lock.withLock { _getIdentityKeyCallCount } }
     var loadCallCount: Int { lock.withLock { _loadCallCount } }

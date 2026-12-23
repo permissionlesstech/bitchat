@@ -16,7 +16,6 @@ import BitLogger
 import CryptoKit
 import Foundation
 import Observation
-import os
 import Security
 #if os(iOS)
 import UIKit
@@ -134,6 +133,7 @@ final class GroupStore {
 
     @ObservationIgnored private let keychain: KeychainManagerProtocol
     @ObservationIgnored private let fileStore: AppSupportFileStore
+    @ObservationIgnored private let sealedStore: SealedFileStore
     typealias RosterReadCompletion = @Sendable (Result<Data?, Error>) -> Void
     @ObservationIgnored private let readRosterAsync: (@escaping RosterReadCompletion) -> Void
     @ObservationIgnored private let defaults: UserDefaults
@@ -158,7 +158,7 @@ final class GroupStore {
     @ObservationIgnored private var verifiedMembersByNostrPubkey: [String: [(group: BitchatGroup, member: GroupMember)]] = [:]
     /// Latest-wins write coalescing gate so bursty group mutations skip stale
     /// queued JSON + ChaChaPoly off-main writes without stalling callers.
-    @ObservationIgnored private let writeGate = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+    @ObservationIgnored private let writeGate = GenerationFence()
     private var locallyParticipatedGroupIDs: Set<Data> = [] {
         didSet { rosterRevision &+= 1 }
     }
@@ -220,6 +220,12 @@ final class GroupStore {
             protection: .untilFirstUserAuthentication
         )
         self.fileStore = fileStore
+        self.sealedStore = SealedFileStore(
+            fileStore: fileStore,
+            keychainKey: Self.encryptionKeychainKey,
+            magic: Self.sealedMagic,
+            aad: Self.sealedMagic
+        )
         self.readRosterAsync = readRosterAsync ?? fileStore.readRawAsync
         if persistsToDisk {
             privacyModeObserver = notificationCenter.addObserver(
@@ -252,7 +258,7 @@ final class GroupStore {
             // securely scrub any leftover on-disk group metadata.
             if let diskURL = self.fileStore.fileURL {
                 AppSupportFileStore.performOffMain {
-                    Self.secureDeleteFile(at: diskURL)
+                    SealedFileStore.secureDeleteFile(at: diskURL)
                 }
             }
             scrubDurableKeys()
@@ -773,7 +779,7 @@ final class GroupStore {
     /// here keeps the store safe to wipe on its own.)
     func wipe() {
         lifecycleGeneration &+= 1
-        _ = writeGate.withLock { $0 &+= 1; return $0 }
+        writeGate.advance()
         finishRosterWaiters(ready: false)
         isInitialLoadPending = false
         needsPersistAfterLoad = false
@@ -793,7 +799,7 @@ final class GroupStore {
         pendingKeyDeliveriesByGroupID.removeAll()
         AppSupportFileStore.drainPendingWrites()
         if let fileURL = fileStore.fileURL {
-            Self.secureDeleteFile(at: fileURL)
+            SealedFileStore.secureDeleteFile(at: fileURL)
         }
         fileStore.removeIgnoringErrors()
     }
@@ -828,68 +834,13 @@ final class GroupStore {
         return status == errSecSuccess ? bytes : nil
     }
 
-    /// Overwrites an existing file's contents with zeros and fsyncs before
-    /// unlinking so legacy plaintext `groups.json` bytes do not linger.
-    private nonisolated static func secureDeleteFile(at url: URL) {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: url.path) else { return }
-        if let handle = try? FileHandle(forUpdating: url) {
-            let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
-            if size > 0 {
-                let zeroChunk = Data(count: min(size, 64 * 1024))
-                var remaining = size
-                try? handle.seek(toOffset: 0)
-                while remaining > 0 {
-                    let count = min(remaining, zeroChunk.count)
-                    try? handle.write(contentsOf: count == zeroChunk.count ? zeroChunk : zeroChunk.prefix(count))
-                    remaining -= count
-                }
-                try? handle.synchronize()
-            }
-            try? handle.close()
-        }
-        try? fm.removeItem(at: url)
-    }
-
-    private nonisolated static func sealEnvelope(_ envelope: PersistedEnvelope, using key: SymmetricKey) throws -> Data {
-        let plaintext = try JSONEncoder().encode(envelope)
-        let sealed = try ChaChaPoly.seal(plaintext, using: key, authenticating: sealedMagic)
-        var out = sealedMagic
-        out.append(sealed.combined)
-        return out
-    }
-
-    private nonisolated static func openSealedEnvelope(_ data: Data, using key: SymmetricKey) throws -> PersistedEnvelope {
-        guard data.starts(with: sealedMagic) else {
-            throw CocoaError(.coderReadCorrupt)
-        }
-        let boxBytes = data.dropFirst(sealedMagic.count)
-        let box = try ChaChaPoly.SealedBox(combined: boxBytes)
-        let plaintext = try ChaChaPoly.open(box, using: key, authenticating: sealedMagic)
-        return try JSONDecoder().decode(PersistedEnvelope.self, from: plaintext)
-    }
-
     private func loadOrCreateEncryptionKey() -> SymmetricKey? {
-        if let cachedEncryptionKey {
-            return cachedEncryptionKey
-        }
-        switch keychain.getIdentityKeyWithResult(forKey: Self.encryptionKeychainKey) {
-        case .success(let keyData) where keyData.count == 32:
-            let key = SymmetricKey(data: keyData)
-            cachedEncryptionKey = key
-            return key
-        case .itemNotFound, .success:
-            guard let bytes = Self.randomBytes(32),
-                  case .success = keychain.saveIdentityKeyWithResult(bytes, forKey: Self.encryptionKeychainKey) else {
-                return nil
-            }
-            let key = SymmetricKey(data: bytes)
-            cachedEncryptionKey = key
-            return key
-        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
-            loadUnavailable = true
-            return nil
-        }
+        SealedFileStore.loadOrCreateKey(
+            in: keychain,
+            key: Self.encryptionKeychainKey,
+            cached: &cachedEncryptionKey,
+            onUnavailable: { loadUnavailable = true }
+        )
     }
 
     private func handlePrivacyModeChanged() {
@@ -912,7 +863,7 @@ final class GroupStore {
             }
             if let fileURL = fileStore.fileURL {
                 AppSupportFileStore.performOffMain {
-                    Self.secureDeleteFile(at: fileURL)
+                    SealedFileStore.secureDeleteFile(at: fileURL)
                 }
             }
         } else if keyScrubPending {
@@ -1028,15 +979,12 @@ final class GroupStore {
     private func persist() {
         retryKeyScrubIfPending(repersistEverydayState: false)
         guard let fileURL = fileStore.fileURL else { return }
-        let expectedWrite = writeGate.withLock { state -> UInt64 in
-            state &+= 1
-            return state
-        }
+        let expectedWrite = writeGate.advance()
         let gate = writeGate
         if !shouldPersistToDisk {
             AppSupportFileStore.performOffMain {
-                guard gate.withLock({ $0 == expectedWrite }) else { return }
-                Self.secureDeleteFile(at: fileURL)
+                guard gate.isCurrent(expectedWrite) else { return }
+                SealedFileStore.secureDeleteFile(at: fileURL)
             }
             return
         }
@@ -1058,8 +1006,8 @@ final class GroupStore {
         }
         if groups.isEmpty && removedMemberships.isEmpty {
             AppSupportFileStore.performOffMain {
-                guard gate.withLock({ $0 == expectedWrite }) else { return }
-                Self.secureDeleteFile(at: fileURL)
+                guard gate.isCurrent(expectedWrite) else { return }
+                SealedFileStore.secureDeleteFile(at: fileURL)
             }
             return
         }
@@ -1069,12 +1017,13 @@ final class GroupStore {
         }
         let envelope = makePersistedEnvelope()
         let store = fileStore
+        let sealed = sealedStore
         AppSupportFileStore.performOffMain {
-            guard gate.withLock({ $0 == expectedWrite }) else { return }
+            guard gate.isCurrent(expectedWrite) else { return }
             do {
-                let sealed = try Self.sealEnvelope(envelope, using: encryptionKey)
-                guard gate.withLock({ $0 == expectedWrite }) else { return }
-                try store.writeRaw(sealed)
+                let payload = try sealed.sealJSON(envelope, using: encryptionKey)
+                guard gate.isCurrent(expectedWrite) else { return }
+                try store.writeRaw(payload)
             } catch {
                 SecureLogger.error("Failed to persist sealed group store: \(error)", category: .session)
             }
@@ -1101,7 +1050,7 @@ final class GroupStore {
         guard shouldPersistToDisk else {
             loadUnavailable = false
             removedGroupIDsWhileUnavailable.removeAll()
-            Self.secureDeleteFile(at: fileURL)
+            SealedFileStore.secureDeleteFile(at: fileURL)
             return
         }
 
@@ -1120,23 +1069,22 @@ final class GroupStore {
         }
 
         if rawData.starts(with: Self.sealedMagic) {
-            switch keychain.getIdentityKeyWithResult(forKey: Self.encryptionKeychainKey) {
-            case .success(let keyData) where keyData.count == 32:
-                let symKey = SymmetricKey(data: keyData)
+            switch SealedFileStore.lookupExistingKey(in: keychain, key: Self.encryptionKeychainKey) {
+            case .available(let symKey):
                 cachedEncryptionKey = symKey
                 do {
-                    let envelope = try Self.openSealedEnvelope(rawData, using: symKey)
+                    let envelope = try sealedStore.openJSON(PersistedEnvelope.self, from: rawData, using: symKey)
                     applyLoadedEnvelope(envelope, migratedFromPlaintext: false)
                 } catch {
                     loadUnavailable = true
                     SecureLogger.warning("⚠️ Group store sealed envelope corrupt or unreadable; deferring writes: \(error)", category: .security)
                 }
-            case .itemNotFound, .success:
+            case .missing:
                 // Keychain was wiped while the sealed metadata file remained; drop orphaned metadata.
                 loadUnavailable = false
                 removedGroupIDsWhileUnavailable.removeAll()
-                Self.secureDeleteFile(at: fileURL)
-            case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+                SealedFileStore.secureDeleteFile(at: fileURL)
+            case .unavailable:
                 loadUnavailable = true
                 SecureLogger.warning("⚠️ Group store encryption key unavailable at launch; deferring writes", category: .security)
             }
@@ -1166,7 +1114,7 @@ final class GroupStore {
             loadUnavailable = false
             if let fileURL = fileStore.fileURL {
                 AppSupportFileStore.performOffMain {
-                    Self.secureDeleteFile(at: fileURL)
+                    SealedFileStore.secureDeleteFile(at: fileURL)
                 }
             }
             return
@@ -1174,6 +1122,7 @@ final class GroupStore {
         let generation = lifecycleGeneration
         isInitialLoadPending = true
         let keychainRef = keychain
+        let sealed = sealedStore
         readRosterAsync { [weak self] result in
             enum PreloadedResult {
                 case loaded(
@@ -1200,19 +1149,18 @@ final class GroupStore {
                     let loadedSymKey: SymmetricKey?
                     let migrated: Bool
                     if rawData.starts(with: Self.sealedMagic) {
-                        switch keychainRef.getIdentityKeyWithResult(forKey: Self.encryptionKeychainKey) {
-                        case .success(let keyData) where keyData.count == 32:
-                            let symKey = SymmetricKey(data: keyData)
+                        switch SealedFileStore.lookupExistingKey(in: keychainRef, key: Self.encryptionKeychainKey) {
+                        case .available(let symKey):
                             do {
-                                envelope = try Self.openSealedEnvelope(rawData, using: symKey)
+                                envelope = try sealed.openJSON(PersistedEnvelope.self, from: rawData, using: symKey)
                                 loadedSymKey = symKey
                                 migrated = false
                             } catch {
                                 return .readFailure(error)
                             }
-                        case .itemNotFound, .success:
+                        case .missing:
                             return .orphanedKeychainWiped
-                        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+                        case .unavailable:
                             return .keyReadUnavailable
                         }
                     } else {
@@ -1323,7 +1271,7 @@ final class GroupStore {
                     self.removedGroupIDsWhileUnavailable.removeAll()
                     if let fileURL = self.fileStore.fileURL {
                         AppSupportFileStore.performOffMain {
-                            Self.secureDeleteFile(at: fileURL)
+                            SealedFileStore.secureDeleteFile(at: fileURL)
                         }
                     }
                 case .keyReadUnavailable:

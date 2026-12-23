@@ -174,7 +174,7 @@ final class MessageRouter {
             queue: .main
         ) { [weak self] note in
             guard let self = self else { return }
-            if let data = note.userInfo?["peerPublicKey"] as? Data {
+            if let data = FavoritesPersistenceService.peerPublicKey(from: note) {
                 let peerID = PeerID(publicKey: data)
                 Task { @MainActor in
                     self.flushOutbox(for: peerID)

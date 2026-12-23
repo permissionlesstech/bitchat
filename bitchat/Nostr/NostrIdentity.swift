@@ -1,3 +1,4 @@
+import BitNostrCore
 import BitSecp256k1
 import Foundation
 

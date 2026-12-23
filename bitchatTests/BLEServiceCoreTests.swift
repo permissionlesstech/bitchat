@@ -686,7 +686,7 @@ struct BLEServiceCoreTests {
         #expect(!ble.canDeliverSecurely(to: victimPeerID))
 
         let outbound = OutboundPacketTap()
-        ble._test_onOutboundPacket = { outbound.record($0) }
+        ble._test_onOutboundPacket = outbound.record
         let envelope = CourierEnvelope(
             recipientTag: CourierEnvelope.recipientTag(
                 noiseStaticKey: announcement.noisePublicKey,

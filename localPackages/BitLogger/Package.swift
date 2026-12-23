@@ -19,7 +19,6 @@ let package = Package(
             name: "BitLogger",
             path: "Sources",
             swiftSettings: [
-                .enableExperimentalFeature("StrictConcurrency"),
                 .unsafeFlags(["-Osize"], .when(configuration: .release))
             ]
         ),
@@ -28,5 +27,5 @@ let package = Package(
             dependencies: ["BitLogger"]
         )
     ],
-    swiftLanguageModes: [.v5]
+    swiftLanguageModes: [.v6]
 )

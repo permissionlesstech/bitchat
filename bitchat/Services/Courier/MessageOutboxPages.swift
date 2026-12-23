@@ -1,5 +1,6 @@
 import BitFoundation
 import BitLogger
+import BitNostrCore
 import CryptoKit
 import Foundation
 
@@ -69,9 +70,14 @@ struct MessageOutboxPages {
                     return nil
                 }
                 do {
-                    let box = try ChaChaPoly.SealedBox(combined: bytes)
-                    let data = try ChaChaPoly.open(box, using: key, authenticating: Data(id.uuidString.utf8))
-                    return Page(id: id, messages: try decoder.decode([Message].self, from: data))
+                    let messages = try SealedEnvelopeCodec.openJSON(
+                        [Message].self,
+                        from: bytes,
+                        using: key,
+                        aad: Data(id.uuidString.utf8),
+                        decoder: decoder
+                    )
+                    return Page(id: id, messages: messages)
                 } catch {
                     SecureLogger.error("Unreadable outbox page, recovering remaining pages", category: .courier)
                     return nil
@@ -97,16 +103,20 @@ struct MessageOutboxPages {
         let encoder = JSONEncoder()
         if snapshot.values.reduce(0, { $0 + $1.count }) <= Self.pageSize {
             let inline = Dictionary(uniqueKeysWithValues: snapshot.map { ($0.key.id, $0.value) })
-            let sealed = try ChaChaPoly.seal(encoder.encode(inline), using: key).combined
+            let sealed = try SealedEnvelopeCodec.sealJSON(inline, using: key, encoder: encoder)
             try root.writeRaw(sealed, write: writeData)
             if !committed.isEmpty { removeAll() }
             return
         }
 
         func writePage(_ page: Page) throws {
-            let data = try encoder.encode(page.messages)
-            let sealed = try ChaChaPoly.seal(data, using: key, authenticating: Data(page.id.uuidString.utf8))
-            try pageStore(page.id).writeRaw(sealed.combined, write: writeData)
+            let sealed = try SealedEnvelopeCodec.sealJSON(
+                page.messages,
+                using: key,
+                aad: Data(page.id.uuidString.utf8),
+                encoder: encoder
+            )
+            try pageStore(page.id).writeRaw(sealed, write: writeData)
         }
 
         let (next, changes) = plan(snapshot)
@@ -129,7 +139,7 @@ struct MessageOutboxPages {
                 try writePage(change.page)
             }
             let index = Index(pagesByPeer: Dictionary(uniqueKeysWithValues: next.map { ($0.key.id, $0.value.map(\.id)) }))
-            let sealed = try ChaChaPoly.seal(encoder.encode(index), using: key).combined
+            let sealed = try SealedEnvelopeCodec.sealJSON(index, using: key, encoder: encoder)
             try root.writeRaw(sealed, write: writeData)
         } catch {
             remove(created)
