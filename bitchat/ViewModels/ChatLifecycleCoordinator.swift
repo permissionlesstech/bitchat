@@ -32,9 +32,12 @@ protocol ChatLifecycleContext: ChatIdentityContext, ChatDirectMessageStoreContex
     @discardableResult
     func markReadReceiptSent(_ messageID: String, in peerID: PeerID) -> Bool
     /// Records the read of `messageID` in `peerID`'s thread as handled without
-    /// a READ (receipts off). Returns `false` when the read was already recorded.
+    /// a READ (receipts off, or the peer is blocked). Returns `false` when the
+    /// read was already recorded.
     @discardableResult
     func markReadReceiptWithheld(_ messageID: String, in peerID: PeerID) -> Bool
+    /// Whether the user blocked the person on the other side of this thread.
+    func isDMRecipientBlocked(_ peerID: PeerID) -> Bool
     /// The owner-level read pass (chat manager + receipts); used for the
     /// delayed re-run after the app becomes active.
     func markPrivateMessagesAsRead(from peerID: PeerID)
@@ -283,15 +286,18 @@ final class ChatLifecycleCoordinator {
             for: peerID, mappedPubkey: context.nostrKeyMapping[peerID], geohash: context.geohashForGeoDM(peerID)
         )
         if accountMode?.expectsPlaintextRumor == true { return }
+        // A READ tells the sender that the user is active now, so a blocked
+        // person gets none on any transport.
+        let sendsReadReceipts = context.sendReadReceiptsEnabled && !context.isDMRecipientBlocked(peerID)
         if peerID.isGeoDM && accountMode == nil {
             // GeoDMs are always handled exclusively on the Nostr path — never
             // fall through into BLE/favorite routing even when the active
             // channel is `.mesh` or read receipts are disabled.
             guard context.isAppActive else { return }
-            guard context.sendReadReceiptsEnabled else {
-                // Receipts are off: record each read as handled, so turning
-                // receipts on later (or leaving Stealth Mode) never sends a
-                // READ for it after the fact.
+            guard sendsReadReceipts else {
+                // Record each read as handled, so turning receipts on later,
+                // leaving Stealth Mode or an unblock never sends a READ for
+                // it after the fact.
                 for message in context.privateMessages(for: peerID)
                 where message.senderPeerID == peerID && !message.isRelay {
                     context.markReadReceiptWithheld(message.id, in: peerID)
@@ -334,11 +340,11 @@ final class ChatLifecycleCoordinator {
 
         // Unread state is already cleared above; only emit wire read receipts
         // when the app is active in the foreground and the user's privacy
-        // posture permits read receipts. With receipts off, each read is
-        // recorded as handled instead, so turning receipts on later (or
-        // leaving Stealth Mode) never sends a READ for it after the fact.
+        // posture permits read receipts. With receipts off or a blocked peer,
+        // each read is recorded as handled instead, so turning receipts on
+        // later, leaving Stealth Mode or an unblock never sends a READ for it
+        // after the fact.
         guard context.isAppActive else { return }
-        let sendsReadReceipts = context.sendReadReceiptsEnabled
 
         // No Nostr-key gate here: the router picks whatever transport can
         // reach the peer (mesh included), so read receipts must flow for

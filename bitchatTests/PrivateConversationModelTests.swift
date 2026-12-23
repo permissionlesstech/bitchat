@@ -260,6 +260,43 @@ struct PrivateConversationModelTests {
         }
     }
 
+    @Test("Opening the chat of a person who is on the block list withholds the READ")
+    func blockedPersonGetsNoReadReceipt() async throws {
+        try await SharedStateTestGate.shared.withExclusiveAccess {
+            let (_, vm, conversations, _, transport) = makeModel()
+            @MainActor func receive(_ messageID: String, from peer: PeerID) {
+                _ = conversations.append(
+                    BitchatMessage(id: messageID, sender: "Mallory", content: "hi", timestamp: Date(), isRelay: false, isPrivate: true, senderPeerID: peer),
+                    to: .directPeer(peer)
+                )
+            }
+
+            let blockedPeer = PeerID(hexData: Data(repeating: 0xC9, count: 32))
+            let otherPeer = PeerID(hexData: Data(repeating: 0xCA, count: 32))
+            for peer in [blockedPeer, otherPeer] {
+                transport.reachablePeers.formUnion([peer, peer.toShort()])
+            }
+            receive("mesh-blocked", from: blockedPeer)
+            receive("mesh-other", from: otherPeer)
+            vm.unifiedPeerService.setBlocked(blockedPeer, blocked: true)
+            vm.markPrivateMessagesAsRead(from: blockedPeer)
+            vm.markPrivateMessagesAsRead(from: otherPeer)
+            #expect(transport.sentReadReceipts.map(\.receipt.originalMessageID) == ["mesh-other"])
+            #expect(vm.hasWithheldReadReceipt("mesh-blocked"))
+
+            // `/block` keeps the key mapping of a location thread, so the
+            // thread can still sign and send a READ.
+            let pubkey = try NostrIdentity.generate().publicKeyHex
+            let locationThread = PeerID(nostr_: pubkey)
+            vm.registerNostrKeyMapping(pubkey, for: locationThread)
+            vm.registerGeoDMGeohash("u4pruy", for: locationThread)
+            receive("geo-blocked", from: locationThread)
+            vm.setNostrBlocked(pubkey, isBlocked: true)
+            vm.markPrivateMessagesAsRead(from: locationThread)
+            #expect(vm.hasHandledRead("geo-blocked", in: locationThread))
+        }
+    }
+
     @Test("reloadIdentityAfterRestore clears pre-restore outboxes and session caches on identity replacement")
     func reloadIdentityAfterRestoreClearsOutboxesAndCachesOnIdentityReplacement() async throws {
         try await SharedStateTestGate.shared.withExclusiveAccess {
