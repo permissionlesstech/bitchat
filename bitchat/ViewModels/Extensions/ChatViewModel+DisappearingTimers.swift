@@ -351,6 +351,11 @@ extension ChatViewModel {
                 threads.insert(NotificationService.groupThreadID(for: peerID))
             } else {
                 threads.insert(NotificationService.directThreadID(for: canonicalMuteKey(for: peerID)))
+                // The push extension groups a favorite's alerts under the full Noise key.
+                if let favorite = favoriteRelationship(forPeerID: peerID) {
+                    let fullPeerID = PeerID(hexData: favorite.peerNoisePublicKey)
+                    threads.insert(NotificationService.directThreadID(for: fullPeerID.id))
+                }
             }
         }
         return threads

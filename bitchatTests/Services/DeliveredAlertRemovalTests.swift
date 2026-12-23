@@ -180,6 +180,33 @@ struct DeliveredAlertRemovalTests {
         #expect(!harness.removals.removedThreads.contains(NotificationService.directThreadID(for: other.id)))
     }
 
+    /// The push extension groups a favorite's alerts under the full Noise key,
+    /// while a mesh chat with the same person has the short peer ID.
+    @Test("The alerts of a favorite are also removed under the full Noise key")
+    func favoriteAlertsAreRemovedUnderFullNoiseKey() async {
+        await SharedStateTestGate.shared.withSharedAccess {
+            let harness = makeHarness()
+            defer { harness.cleanUp() }
+            let viewModel = harness.viewModel
+            let noiseKey = TestHelpers.generateRandomData(length: 32)
+            let peer = PeerID(publicKey: noiseKey)
+            let extensionThread = NotificationService.directThreadID(for: PeerID(hexData: noiseKey).id)
+            FavoritesPersistenceService.shared.addFavorite(
+                peerNoisePublicKey: noiseKey,
+                peerNostrPublicKey: TestHelpers.generateRandomData(length: 32).hexEncodedString(),
+                peerNickname: "Alice"
+            )
+            defer { FavoritesPersistenceService.shared.removeFavorite(peerNoisePublicKey: noiseKey) }
+
+            viewModel.encryptedHistoryStore.setTimer(.hours24, for: peer)
+            viewModel.pruneAllExpiredPrivateMessages()
+            #expect(harness.removals.pastTimers.last?.contains { $0.threadIdentifiers.contains(extensionThread) } == true)
+
+            viewModel.setDisappearingTimer(.ephemeral, for: peer)
+            #expect(harness.removals.removedThreads.contains(extensionThread))
+        }
+    }
+
     @Test("A timer that expires the last message of a conversation removes its delivered alerts")
     func timerThatEmptiesConversationRemovesItsDeliveredAlerts() {
         let harness = makeHarness()

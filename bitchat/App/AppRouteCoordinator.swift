@@ -302,16 +302,8 @@ final class AppRouteCoordinator {
     }
 
     private func clearDeliveredNotifications(forPrivatePeer peerID: PeerID) {
-        var threads: Set<String> = [
-            NotificationService.directThreadID(for: peerID.id),
-            NotificationService.verificationThreadID(for: peerID),
-            NotificationServiceProcessor.suppressedThreadID
-        ]
-        if peerID.isGroup {
-            threads.insert(NotificationService.groupThreadID(for: peerID))
-        } else {
-            threads.insert(NotificationService.directThreadID(for: chatViewModel.canonicalMuteKey(for: peerID)))
-        }
+        var threads = chatViewModel.notificationThreadIdentifiers(forConversations: [peerID])
+        threads.insert(NotificationServiceProcessor.suppressedThreadID)
         if models.privateInboxModel.unreadPeerIDs.isEmpty {
             threads.insert(NotificationServiceProcessor.genericPrivateThreadID)
         }
