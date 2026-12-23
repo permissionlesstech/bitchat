@@ -1856,7 +1856,7 @@ struct BLEServiceCoreTests {
         let outbound = OutboundPacketTap()
         ble._test_onOutboundPacket = outbound.record
 
-        let unsigned = makeUnknownTypePacket(sender: alicePeerID, marker: "unsigned")
+        let unsigned = makeLeavePacket(type: 0x50, sender: alicePeerID, marker: "unsigned")
         ble._test_handlePacket(
             unsigned,
             fromPeerID: alicePeerID,
@@ -1867,7 +1867,7 @@ struct BLEServiceCoreTests {
         #expect(outbound.count(ofRawType: 0x50) == 0)
 
         let badSignature = try #require(
-            mallory.signPacket(makeUnknownTypePacket(sender: alicePeerID, marker: "bad-signature"))
+            mallory.signPacket(makeLeavePacket(type: 0x50, sender: alicePeerID, marker: "bad-signature"))
         )
         ble._test_handlePacket(
             badSignature,
@@ -1888,7 +1888,7 @@ struct BLEServiceCoreTests {
         ble._test_onOutboundPacket = outbound.record
 
         let signed = try #require(
-            alice.signPacket(makeUnknownTypePacket(sender: alicePeerID, marker: "signed"))
+            alice.signPacket(makeLeavePacket(type: 0x50, sender: alicePeerID, marker: "signed"))
         )
         ble._test_handlePacket(
             signed,
@@ -2133,21 +2133,9 @@ private func makePublicPacket(content: String, sender: PeerID, timestamp: UInt64
     )
 }
 
-private func makeLeavePacket(sender: PeerID, marker: String) -> BitchatPacket {
+private func makeLeavePacket(type: UInt8 = MessageType.leave.rawValue, sender: PeerID, marker: String) -> BitchatPacket {
     BitchatPacket(
-        type: MessageType.leave.rawValue,
-        senderID: Data(hexString: sender.id) ?? Data(),
-        recipientID: nil,
-        timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
-        payload: Data(marker.utf8),
-        signature: nil,
-        ttl: TransportConfig.messageTTLDefault
-    )
-}
-
-private func makeUnknownTypePacket(sender: PeerID, marker: String) -> BitchatPacket {
-    BitchatPacket(
-        type: 0x50,
+        type: type,
         senderID: Data(hexString: sender.id) ?? Data(),
         recipientID: nil,
         timestamp: UInt64(Date().timeIntervalSince1970 * 1000),

@@ -784,15 +784,6 @@ extension BLEService {
         return (false, signedSenderDisplayName(for: packet, from: peerID))
     }
 
-    /// Unknown wire types are opaque here. Relay one only when it carries a
-    /// signature that verifies against the claimed sender, matching the
-    /// identity gate used for public voice and leave packets.
-    func shouldRelayUnknownMessageType(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
-        guard packet.signature != nil else { return false }
-        let auth = verifyKnownPeerSignature(for: packet, peerID: peerID)
-        return auth.verifiedViaRegistry || auth.signedDisplayName != nil
-    }
-
     /// Accept a leave only when the claimed sender proves possession of the
     /// signing key bound by a verified announce. The persisted identity cache
     /// keeps delayed/relayed leaves verifiable after the live registry entry

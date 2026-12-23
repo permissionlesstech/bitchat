@@ -1181,7 +1181,8 @@ extension BLEService {
             // under the normal broadcast relay limits. Unsigned packets and
             // failed signatures stay dropped so an unauthenticated frame
             // cannot be amplified up to the 128 KiB unknown-type cap (#1924).
-            guard shouldRelayUnknownMessageType(packet, from: senderID) else {
+            let auth = verifyKnownPeerSignature(for: packet, peerID: senderID)
+            guard auth.verifiedViaRegistry || auth.signedDisplayName != nil else {
                 SecureLogger.warning("⚠️ Dropping unknown message type: \(packet.type)", category: .ble)
                 return
             }
