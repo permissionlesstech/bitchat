@@ -2,9 +2,6 @@ import BitFoundation
 import BitLogger
 @preconcurrency import CoreBluetooth
 import Foundation
-#if os(iOS)
-import UIKit
-#endif
 
 // MARK: - Private Helpers
 
@@ -18,7 +15,7 @@ enum TransportEventDeliveryOutcome: Equatable {
     case rejected
 }
 
-extension BLEService {
+extension BLEMeshEngine {
     
     /// Notify UI on the MainActor to satisfy Swift concurrency isolation
     func notifyUI(_ block: @escaping @MainActor @Sendable () -> Void) {
@@ -111,45 +108,6 @@ extension BLEService {
         eventDelegate.didReceiveTransportEvent(event)
         return .accepted
     }
-
-    func logBluetoothStatus(_ context: String) {
-        scheduleBluetoothStatusSample(after: 0, context: context)
-    }
-
-    // periphery:ignore - invoked from iOS lifecycle and state-restoration paths
-    func scheduleBluetoothStatusSample(after delay: TimeInterval, context: String) {
-        #if DEBUG
-        #if os(iOS)
-        // Sample the main-actor background budget first (async hop, never a
-        // sync wait), then log from bleQueue off the cache — bleQueue must
-        // never block on main (see captureBluetoothStatus).
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.refreshCachedBackgroundTimeRemaining()
-                self.linkLayer.bleQueue.async { self.linkLayer.captureBluetoothStatus(context: context) }
-            }
-        }
-        #else
-        linkLayer.bleQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
-            self?.linkLayer.captureBluetoothStatus(context: context)
-        }
-        #endif
-        #endif
-    }
-
-    #if DEBUG && os(iOS)
-    /// Main thread only (reads main-actor UIApplication state).
-    func refreshCachedBackgroundTimeRemaining() {
-        dispatchPrecondition(condition: .onQueue(.main))
-        let seconds = MainActor.assumeIsolated {
-            UIApplication.shared.backgroundTimeRemaining
-        }
-        backgroundTimeLock.lock()
-        _cachedBackgroundTimeRemaining = seconds
-        backgroundTimeLock.unlock()
-    }
-    #endif
 
     func routingData(for peerID: PeerID) -> Data? {
         peerID.toShort().routingData
@@ -303,40 +261,6 @@ extension BLEService {
         )
     }
 
-    // MARK: Application State Handlers (iOS)
-
-    #if os(iOS)
-    @objc func appDidBecomeActive() {
-        isAppActive = true
-        #if DEBUG
-        refreshCachedBackgroundTimeRemaining()
-        #endif
-        linkLayer.handleAppDidBecomeActive()
-        logBluetoothStatus("became-active")
-        scheduleBluetoothStatusSample(after: 5.0, context: "active-5s")
-        retryPendingIdentityReloadIfNeeded()
-        // No Local Name; nothing to refresh for advertising policy
-    }
-
-    @objc func appDidEnterBackground() {
-        isAppActive = false
-        #if DEBUG
-        refreshCachedBackgroundTimeRemaining()
-        #endif
-        linkLayer.handleAppDidEnterBackground()
-        // Backgrounding may precede a kill; flush the public-history archive
-        // outside its 30s maintenance cadence.
-        gossipSyncManager?.persistNow()
-        logBluetoothStatus("entered-background")
-        scheduleBluetoothStatusSample(after: 15.0, context: "background-15s")
-        // No Local Name; nothing to refresh for advertising policy
-    }
-    #elseif os(macOS)
-    @objc func appDidBecomeActive() {
-        retryPendingIdentityReloadIfNeeded()
-    }
-    #endif
-    
     // MARK: Private Message Handling
 
     func reportPrivateMessageEncodingFailure(content: String, messageID: String) {
@@ -565,73 +489,89 @@ extension BLEService {
     /// (CoreBluetooth delegates, radio policy) and the simulated mesh
     /// report everything through here. Frames capture the panic lifecycle
     /// at the handoff; lifecycle events ride plain engine slots (the
-    /// panic path clears their state wholesale either way).
+    /// panic path clears their state wholesale either way). Each turn
+    /// executes `handleLinkEvent(_:)` on `messageQueue` and applies the
+    /// returned `[BLELinkEffect]` commands to `linkLayer`.
     func emitLinkEvent(_ event: BLELinkEvent) {
-        if case let .frameDecoded(packet, link, linkDescription) = event {
-            ingestDecodedPacket(packet, link: link, linkDescription: linkDescription)
-            return
-        }
-        messageQueue.async { [weak self] in
-            self?.handleLinkEvent(event)
+        switch event {
+        case .frameDecoded:
+            guard let lifecycleGeneration = capturePanicLifecycleGeneration() else { return }
+            messageQueue.async { [weak self] in
+                guard let self,
+                      self.isCurrentPanicLifecycleGeneration(lifecycleGeneration) else {
+                    return
+                }
+                let effects = self.handleLinkEvent(event)
+                self.linkLayer.apply(effects)
+            }
+        case .peripheralLinkEnded, .centralLinkEnded, .allPeripheralLinksEnded, .allCentralLinksEnded:
+            messageQueue.async { [weak self] in
+                guard let self else { return }
+                let effects = self.handleLinkEvent(event)
+                self.linkLayer.apply(effects)
+            }
         }
     }
 
-    /// Engine-confined consumer of the link-layer port: identity
-    /// retirement, survivor repair, and peer-disconnect bookkeeping for
-    /// every physical lifecycle transition the link layer reports.
-    func handleLinkEvent(_ event: BLELinkEvent) {
-        switch event {
-        case .frameDecoded:
-            // Routed through ingestDecodedPacket by emitLinkEvent; frames
-            // never reach the lifecycle switch.
-            assertionFailure("frameDecoded must enter via emitLinkEvent")
+    /// Engine-confined consumer of the link-layer port: packet attribution,
+    /// identity retirement, survivor repair, and peer-disconnect bookkeeping
+    /// for every event the link layer reports. Collects synchronous downward
+    /// commands emitted during the turn and returns them as `[BLELinkEffect]`.
+    @discardableResult
+    func handleLinkEvent(_ event: BLELinkEvent) -> [BLELinkEffect] {
+        assertLinkIdentityEngineOwned()
+        return withEffectCollection {
+            switch event {
+            case let .frameDecoded(packet, link, linkDescription):
+                attributeAndHandlePacket(packet, link: link, linkDescription: linkDescription)
 
-        case let .peripheralLinkEnded(peripheralID, runPeerBookkeeping):
-            let peerID = retirePeripheralLinkIdentity(peripheralID)
-            guard runPeerBookkeeping else { return }
-            // Peer-disconnect bookkeeping only runs once the peer's last live
-            // link is gone; retirement above already repaired the reverse map.
-            let peerStillLinked = peerID.map { directLinkState(for: $0).isConnected } ?? false
-            if let peerID {
+            case let .peripheralLinkEnded(peripheralID, runPeerBookkeeping):
+                let peerID = retirePeripheralLinkIdentity(peripheralID)
+                guard runPeerBookkeeping else { return }
+                // Peer-disconnect bookkeeping only runs once the peer's last live
+                // link is gone; retirement above already repaired the reverse map.
+                let peerStillLinked = peerID.map { directLinkState(for: $0).isConnected } ?? false
+                if let peerID {
+                    SecureLogger.info(
+                        "📱 Link retired link=p:\(peripheralID.prefix(8))… peer=\(peerID.id.prefix(8))… remainingLink=\(peerStillLinked)",
+                        category: .ble
+                    )
+                }
+                let disconnectedPeerID = peerStillLinked ? nil : peerID
+                if let disconnectedPeerID {
+                    peerRegistry.mutate { $0.markDisconnected(disconnectedPeerID) }
+                    refreshLocalTopology()
+                }
+                publishPeerDisconnectToUI(disconnectedPeerID)
+
+            case let .centralLinkEnded(centralUUID):
+                linkAuth.retireLink(.central(centralUUID))
+                guard let peerID = linkBindings.centralRemoved(centralUUID) else { return }
+                // Only the peer's last link disconnecting counts.
+                let hasRemainingLink = !linkBindings.links(to: peerID).isEmpty
                 SecureLogger.info(
-                    "📱 Link retired link=p:\(peripheralID.prefix(8))… peer=\(peerID.id.prefix(8))… remainingLink=\(peerStillLinked)",
+                    "📱 Link retired link=c:\(centralUUID.prefix(8))… peer=\(peerID.id.prefix(8))… remainingLink=\(hasRemainingLink)",
                     category: .ble
                 )
-            }
-            let disconnectedPeerID = peerStillLinked ? nil : peerID
-            if let disconnectedPeerID {
-                peerRegistry.mutate { $0.markDisconnected(disconnectedPeerID) }
+                guard !hasRemainingLink else { return }
+                peerRegistry.mutate { $0.markDisconnected(peerID) }
                 refreshLocalTopology()
+                publishPeerDisconnectToUI(peerID)
+
+            case let .allPeripheralLinksEnded(peripheralIDs, retireProofsAndNotify):
+                handleAllLinksEnded(
+                    retireProofsAndNotify: retireProofsAndNotify,
+                    retireLinks: { peripheralIDs.forEach { linkAuth.retireLink(.peripheral($0)) } },
+                    clearBindings: { linkBindings.clearPeripherals() }
+                )
+
+            case let .allCentralLinksEnded(centralUUIDs, retireProofsAndNotify):
+                handleAllLinksEnded(
+                    retireProofsAndNotify: retireProofsAndNotify,
+                    retireLinks: { centralUUIDs.forEach { linkAuth.retireLink(.central($0)) } },
+                    clearBindings: { linkBindings.clearCentrals() }
+                )
             }
-            publishPeerDisconnectToUI(disconnectedPeerID)
-
-        case let .centralLinkEnded(centralUUID):
-            linkAuth.retireLink(.central(centralUUID))
-            guard let peerID = linkBindings.centralRemoved(centralUUID) else { return }
-            // Only the peer's last link disconnecting counts.
-            let hasRemainingLink = !linkBindings.links(to: peerID).isEmpty
-            SecureLogger.info(
-                "📱 Link retired link=c:\(centralUUID.prefix(8))… peer=\(peerID.id.prefix(8))… remainingLink=\(hasRemainingLink)",
-                category: .ble
-            )
-            guard !hasRemainingLink else { return }
-            peerRegistry.mutate { $0.markDisconnected(peerID) }
-            refreshLocalTopology()
-            publishPeerDisconnectToUI(peerID)
-
-        case let .allPeripheralLinksEnded(peripheralIDs, retireProofsAndNotify):
-            handleAllLinksEnded(
-                retireProofsAndNotify: retireProofsAndNotify,
-                retireLinks: { peripheralIDs.forEach { linkAuth.retireLink(.peripheral($0)) } },
-                clearBindings: { linkBindings.clearPeripherals() }
-            )
-
-        case let .allCentralLinksEnded(centralUUIDs, retireProofsAndNotify):
-            handleAllLinksEnded(
-                retireProofsAndNotify: retireProofsAndNotify,
-                retireLinks: { centralUUIDs.forEach { linkAuth.retireLink(.central($0)) } },
-                clearBindings: { linkBindings.clearCentrals() }
-            )
         }
     }
 
@@ -680,33 +620,6 @@ extension BLEService {
     }
 
     // MARK: Packet Reception
-
-    /// The bleQueue → engine handoff for every frame the link layer
-    /// decodes: the radio side hands up (packet, linkID) and all
-    /// attribution — binding lookup, spoof rejection, verified-announce
-    /// binding, ingress recording — happens on the engine, the queue that
-    /// owns the identity domain. Captures the panic lifecycle at the
-    /// handoff, like `handleReceivedPacket`.
-    ///
-    /// Per-link frame order is preserved end to end (bleQueue and the
-    /// engine are both serial), so an announce that binds a link is
-    /// attributed before the directed frames that ride behind it — the
-    /// same-batch spoof protection the old bleQueue-side attribution
-    /// enforced with a batch-local binding.
-    func ingestDecodedPacket(
-        _ packet: BitchatPacket,
-        link: BLEIngressLinkID,
-        linkDescription: String
-    ) {
-        guard let lifecycleGeneration = capturePanicLifecycleGeneration() else { return }
-        messageQueue.async { [weak self] in
-            guard let self,
-                  self.isCurrentPanicLifecycleGeneration(lifecycleGeneration) else {
-                return
-            }
-            self.attributeAndHandlePacket(packet, link: link, linkDescription: linkDescription)
-        }
-    }
 
     /// Engine-confined attribution: resolves the link's bound owner,
     /// admits or rejects the claimed sender, lets a duplicate copy of an
@@ -912,7 +825,7 @@ extension BLEService {
         // while backgrounded means the radio woke us — use the wake window to
         // run the announce/flush/drain pass the timer would have run.
         if !isAppActive {
-            linkLayer.apply(.performBackgroundWakeMaintenanceIfStale)
+            emitEffect(.performBackgroundWakeMaintenanceIfStale)
         }
         #endif
 

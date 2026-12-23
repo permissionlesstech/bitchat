@@ -4,7 +4,7 @@ import CoreBluetooth
 import Foundation
 
 // MARK: - GossipSyncManager Delegate
-extension BLEService: GossipSyncManager.Delegate {
+extension BLEMeshEngine: GossipSyncManager.Delegate {
     // Gossip calls arrive on the manager's own serial queue; sends read
     // the engine-owned bindings, so they enter an engine slot. The sync
     // hop is safe: mesh.sync sits above the engine in the sync order —
@@ -40,7 +40,7 @@ extension BLEService: GossipSyncManager.Delegate {
 
 // MARK: - BLELinkLayerDelegate
 
-extension BLEService: BLELinkLayerDelegate {
+extension BLEMeshEngine: BLELinkLayerDelegate {
     func linkLayerDidEmit(_ event: BLELinkEvent) {
         emitLinkEvent(event)
     }
@@ -102,7 +102,7 @@ extension BLEService: BLELinkLayerDelegate {
     }
 
     func linkLayerDidRequestBluetoothStatusLog(context: String) {
-        logBluetoothStatus(context)
+        onRequestBluetoothStatusLog?(context)
     }
     #endif
 
@@ -174,7 +174,7 @@ extension BLEService: BLELinkLayerDelegate {
 
 // MARK: - Private Media Deletion
 
-extension BLEService: PrivateMediaDeletionPersisting {
+extension BLEMeshEngine: PrivateMediaDeletionPersisting {
     @MainActor
     func persistDeletedPrivateMedia(
         messageIDs: [String],

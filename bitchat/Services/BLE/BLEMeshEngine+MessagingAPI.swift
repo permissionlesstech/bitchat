@@ -3,7 +3,7 @@ import BitLogger
 import CoreBluetooth
 import Foundation
 
-extension BLEService {
+extension BLEMeshEngine {
     // MARK: Messaging
 
     func handlePrivateMediaAdmissionExpiry(_ transferId: String) {
@@ -39,7 +39,7 @@ extension BLEService {
             case let .active(id, workItems):
                 workItems.forEach { $0.cancel() }
                 if let pauseToken {
-                    self.linkLayer.apply(.endFragmentScanPause(token: pauseToken))
+                    self.emitEffect(.endFragmentScanPause(token: pauseToken))
                 }
                 TransferProgressManager.shared.cancel(id: transferId)
                 SecureLogger.debug("🛑 Cancelled transfer \(id.prefix(8))…", category: .ble)

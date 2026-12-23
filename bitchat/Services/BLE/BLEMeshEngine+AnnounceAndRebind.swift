@@ -3,7 +3,7 @@ import BitLogger
 import CoreBluetooth
 import Foundation
 
-extension BLEService {
+extension BLEMeshEngine {
     func handleAnnounce(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
         guard let result = announceHandler.handle(packet, from: peerID),
               result.isVerified else {
@@ -331,7 +331,7 @@ extension BLEService {
                 "🔗 Retiring redundant link \(uuid.prefix(8))… bound to \(peerID.id.prefix(8))…\(keptUUID.map { " (keeping \($0.prefix(8))…)" } ?? "")",
                 category: .ble
             )
-            linkLayer.apply(.retireRedundantPeripheral(uuid: uuid))
+            emitEffect(.retireRedundantPeripheral(uuid: uuid))
         }
     }
 
