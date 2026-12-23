@@ -7,38 +7,8 @@
 //
 
 import Foundation
-import Observation
 import Testing
 @testable import bitchat
-
-@MainActor
-private final class SyncObservationCounter {
-    private var cancelled = false
-    private let track: @MainActor () -> Void
-    private(set) var count = 0
-
-    init(_ track: @escaping @MainActor () -> Void) {
-        self.track = track
-        arm()
-    }
-
-    func cancel() {
-        cancelled = true
-    }
-
-    private func arm() {
-        guard !cancelled else { return }
-        withObservationTracking {
-            track()
-        } onChange: { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, !self.cancelled else { return }
-                self.count += 1
-                self.arm()
-            }
-        }
-    }
-}
 
 /// Mock context for testing
 @MainActor

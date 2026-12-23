@@ -18,7 +18,6 @@ import BitFoundation
 import Combine
 import CryptoKit
 import Foundation
-import Observation
 import os
 import Testing
 @testable import bitchat
@@ -2606,34 +2605,7 @@ struct LoRaBridgeServiceTests {
         bridge.setEnabled(true)
         bridge.connectToRadio(deviceID: "radio-1")
 
-        @MainActor
-        final class SyncCounter {
-            private var cancelled = false
-            private let track: @MainActor () -> Void
-            var count = 0
-
-            init(_ track: @escaping @MainActor () -> Void) {
-                self.track = track
-                arm()
-            }
-
-            func cancel() { cancelled = true }
-
-            private func arm() {
-                guard !cancelled else { return }
-                withObservationTracking {
-                    track()
-                } onChange: { [weak self] in
-                    MainActor.assumeIsolated {
-                        guard let self, !self.cancelled else { return }
-                        self.count += 1
-                        self.arm()
-                    }
-                }
-            }
-        }
-
-        let bridgeCounter = SyncCounter {
+        let bridgeCounter = SyncObservationCounter {
             _ = bridge.isEnabled
             _ = bridge.regionPreset
             _ = bridge.connectionState
@@ -2643,7 +2615,7 @@ struct LoRaBridgeServiceTests {
             _ = bridge.pendingOutboundCount
             _ = bridge.recentFramesInLastMinute
         }
-        let coordinatorCounter = SyncCounter {
+        let coordinatorCounter = SyncObservationCounter {
             _ = coordinator.advertisedCapabilities
         }
         defer {
@@ -2670,8 +2642,8 @@ struct LoRaBridgeServiceTests {
             ttl: 5
         )
         #expect(bridge.enqueueForLoRaBridge(msg))
-        bridgeCounter.count = 0
-        coordinatorCounter.count = 0
+        bridgeCounter.reset()
+        coordinatorCounter.reset()
 
         #expect(bridge.airtimeUtilizationFraction > 0.0)
         currentNow = currentNow.addingTimeInterval(65.0)
