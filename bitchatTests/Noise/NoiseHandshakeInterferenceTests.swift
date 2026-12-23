@@ -93,23 +93,16 @@ struct NoiseHandshakeInterferenceTests {
     }
 
     /// How an attempt that claims to come from Bob ends at Alice, who holds
-    /// an established session with him.
+    /// an established session with him and has answered his genuine
+    /// re-handshake.
     enum FailedAttempt: CaseIterable, CustomTestStringConvertible {
-        /// A message 1 whose ephemeral key is rejected, and nothing else.
-        case rejectedMessageOne
-        /// The same, after Alice has answered a genuine re-handshake.
+        /// A message 1 whose ephemeral key is rejected.
         case rejectedMessageOneAfterAnAnswer
-        /// A complete handshake by someone who cannot prove Bob's key, after
-        /// Alice has answered a genuine re-handshake.
+        /// A complete handshake by someone who cannot prove Bob's key.
         case anotherStaticKeyAfterAnAnswer
-
-        var followsAGenuineAnswer: Bool {
-            self != .rejectedMessageOne
-        }
 
         var testDescription: String {
             switch self {
-            case .rejectedMessageOne: "a rejected message one"
             case .rejectedMessageOneAfterAnAnswer: "a rejected message one after an answer"
             case .anotherStaticKeyAfterAnAnswer: "another static key after an answer"
             }
@@ -130,21 +123,18 @@ struct NoiseHandshakeInterferenceTests {
         let bob = pair.higher, bobID = pair.higherPeerID
         try establish(initiator: bob, bobID, responder: alice, aliceID)
 
-        let recovery = RecoveryRecorder()
+        let recovery = CallbackRecorder<NoiseHandshakeRecoveryRequest>()
         alice.onHandshakeRecoveryRequired = recovery.record(_:)
 
-        var genuineMessage2: Data?
-        if failedAttempt.followsAGenuineAnswer {
-            let message1 = try bob.initiateReconnectHandshake(with: aliceID).payload
-            genuineMessage2 = try #require(
-                try alice.processHandshakeMessage(from: bobID, message: message1)
-            )
-        }
+        let message1 = try bob.initiateReconnectHandshake(with: aliceID).payload
+        let genuineMessage2 = try #require(
+            try alice.processHandshakeMessage(from: bobID, message: message1)
+        )
 
-        // An initiation in Bob's name fails. After a genuine answer it first
-        // replaces the responder that wrote that answer.
+        // An initiation in Bob's name first replaces the responder that
+        // wrote the genuine answer, and then fails.
         switch failedAttempt {
-        case .rejectedMessageOne, .rejectedMessageOneAfterAnAnswer:
+        case .rejectedMessageOneAfterAnAnswer:
             _ = try? alice.processHandshakeMessage(
                 from: bobID,
                 message: Data(count: NoiseSecurityConstants.xxInitialMessageSize)
@@ -161,14 +151,12 @@ struct NoiseHandshakeInterferenceTests {
             _ = try? alice.processHandshakeMessage(from: bobID, message: forged3)
         }
 
-        if let genuineMessage2 {
-            // Bob finishes on the answer he was sent, so he holds new keys.
-            // His message 3 no longer finds the responder that wrote it.
-            let message3 = try #require(
-                try bob.processHandshakeMessage(from: aliceID, message: genuineMessage2)
-            )
-            _ = try? alice.processHandshakeMessage(from: bobID, message: message3)
-        }
+        // Bob finishes on the answer he was sent, so he holds new keys.
+        // His message 3 no longer finds the responder that wrote it.
+        let message3 = try #require(
+            try bob.processHandshakeMessage(from: aliceID, message: genuineMessage2)
+        )
+        _ = try? alice.processHandshakeMessage(from: bobID, message: message3)
 
         // Alice is back on her old keys and now turns Bob's initiations
         // away for the rollback cooldown, so the rollback owns the retry. A
@@ -176,12 +164,12 @@ struct NoiseHandshakeInterferenceTests {
         // absence shows at once.
         try #require(alice._test_hasPendingHandshakeRecovery(for: bobID))
         let requested = await TestHelpers.waitUntil(
-            { recovery.requests.count == 1 },
+            { recovery.values.count == 1 },
             timeout: TestConstants.settleTimeout
         )
         try #require(requested)
 
-        let request = try #require(recovery.requests.first)
+        let request = try #require(recovery.values.first)
         let preparation = try #require(try alice.prepareHandshakeRecovery(request))
         guard case .ordinary(let initiation) = preparation else {
             Issue.record("Expected the rollback to start its own handshake")
@@ -225,6 +213,70 @@ struct NoiseHandshakeInterferenceTests {
         // Alice rolled back to, and nothing is left to converge.
         #expect(!alice._test_hasPendingHandshakeRecovery(for: bobID))
         try expectSharedKeys(alice, aliceID, bob, bobID)
+    }
+
+    @Test("A rejected message one at both peers changes neither their session nor a later handshake")
+    func aRejectedMessageOneAtBothPeersChangesNothing() throws {
+        // Bob holds the higher ID, so the grace period after his completed
+        // handshake does not defer the message 1 in Alice's name.
+        let pair = orderedServices()
+        let alice = pair.lower, aliceID = pair.lowerPeerID
+        let bob = pair.higher, bobID = pair.higherPeerID
+        try establish(initiator: bob, bobID, responder: alice, aliceID)
+
+        let rejected = Data(count: NoiseSecurityConstants.xxInitialMessageSize)
+        #expect(throws: (any Error).self) {
+            try alice.processHandshakeMessage(from: bobID, message: rejected)
+        }
+        #expect(throws: (any Error).self) {
+            try bob.processHandshakeMessage(from: aliceID, message: rejected)
+        }
+
+        // Nobody was answered, so both peers keep the keys they share and
+        // start no handshake that would replace them.
+        #expect(!alice._test_hasPendingHandshakeRecovery(for: bobID))
+        #expect(!bob._test_hasPendingHandshakeRecovery(for: aliceID))
+        try expectSharedKeys(alice, aliceID, bob, bobID)
+
+        // Bob then really loses his session, and Alice answers him at once.
+        bob.clearSession(for: aliceID)
+        try establish(initiator: bob, bobID, responder: alice, aliceID)
+        try expectSharedKeys(alice, aliceID, bob, bobID)
+    }
+
+    @Test("A rejected message one does not release queued messages while a recovery is pending")
+    func aRejectedMessageOneKeepsAPendingRecovery() async throws {
+        // Alice completes as the initiator and holds the lower ID, so she
+        // defers a crossed message 1 and owes Bob a handshake of her own.
+        let pair = orderedServices()
+        let alice = pair.lower, aliceID = pair.lowerPeerID
+        let bob = pair.higher, bobID = pair.higherPeerID
+        try establish(initiator: alice, aliceID, responder: bob, bobID)
+        let crossed = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        #expect(try alice.processHandshakeMessage(from: bobID, message: crossed) == nil)
+        alice._test_fireSuppressedInitiationRecovery(for: bobID)
+        try #require(alice._test_hasPendingHandshakeRecovery(for: bobID))
+
+        let restores = CallbackRecorder<NoiseSessionRestoreReason>()
+        alice.onSessionRestoredWithGeneration = { _, _, reason in
+            restores.record(reason)
+        }
+        #expect(throws: (any Error).self) {
+            try alice.processHandshakeMessage(
+                from: bobID,
+                message: Data(count: NoiseSecurityConstants.xxInitialMessageSize)
+            )
+        }
+
+        // The pending handshake still replaces the restored keys, so the
+        // restore does not let queued messages out under them.
+        let restored = await TestHelpers.waitUntil(
+            { restores.values.count == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(restored)
+        #expect(restores.values == [.pendingConvergence])
+        #expect(alice._test_hasPendingHandshakeRecovery(for: bobID))
     }
 
     /// The same interference at the real engine. Two nodes re-handshake
@@ -374,15 +426,16 @@ private final class FrameInjector: @unchecked Sendable {
     var injectedCount = 0
 }
 
-private final class RecoveryRecorder: @unchecked Sendable {
+/// Collects what a service callback reports from its own queue.
+private final class CallbackRecorder<Value: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
-    private var stored: [NoiseHandshakeRecoveryRequest] = []
+    private var stored: [Value] = []
 
-    var requests: [NoiseHandshakeRecoveryRequest] {
+    var values: [Value] {
         lock.withLock { stored }
     }
 
-    func record(_ request: NoiseHandshakeRecoveryRequest) {
-        lock.withLock { stored.append(request) }
+    func record(_ value: Value) {
+        lock.withLock { stored.append(value) }
     }
 }

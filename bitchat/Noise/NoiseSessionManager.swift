@@ -35,16 +35,18 @@ enum NoiseHandshakeRecoveryPreparation {
 /// Why a quarantined transport became the active session again.
 enum NoiseSessionRestoreReason: Equatable, Sendable {
     /// The replacement attempt completed without proving the claimed static
-    /// key, and it was the only initiation answered in its rollback window.
-    /// The counterpart never finished replacement keys, so the restored
-    /// generation is immediately valid for outbound traffic.
+    /// key, or its message 1 was rejected, and no earlier initiation was
+    /// answered in its rollback window. The counterpart never finished
+    /// replacement keys, so the restored generation is immediately valid for
+    /// outbound traffic.
     case terminal
     /// Every other rollback: the responder window expired, the attempt
     /// failed some other way, or an earlier initiation in the same window
     /// was answered before the attempt that failed. This manager owns one
     /// mandatory convergence retry. The counterpart may already hold
     /// replacement keys that discarded the restored ones, so outbound queue
-    /// drains must wait for the retry to conclude.
+    /// drains must wait for the retry to conclude. They also wait when a
+    /// recovery was already pending before message 1 was rejected.
     case pendingConvergence
 }
 
@@ -917,11 +919,15 @@ final class NoiseSessionManager: @unchecked Sendable {
                         slot.quarantinedTransport = nil
                         slot.session = quarantined.session
                         slot.generation = quarantined.generation
-                        slot.quarantineRollbackCooldownUntil =
-                            Date().addingTimeInterval(ordinaryReconnectRollbackCooldown)
                         restoredGen = quarantined.generation
                         peerMayHoldReplacementKeys =
                             quarantined.peerMayHoldReplacementKeys
+                        // A rejected message 1 paused nothing. A cooldown
+                        // would only turn away a peer that lost its session.
+                        if !isFreshInitiation || peerMayHoldReplacementKeys {
+                            slot.quarantineRollbackCooldownUntil =
+                                Date().addingTimeInterval(ordinaryReconnectRollbackCooldown)
+                        }
                     } else {
                         restoredGen = nil
                         peerMayHoldReplacementKeys = false
@@ -939,22 +945,31 @@ final class NoiseSessionManager: @unchecked Sendable {
                 let shouldSuppressImmediateHandlerRestart =
                     initialSuppressRestart || pendingRecoveryID != nil
 
-                // An identity mismatch is terminal: the counterpart failed to
-                // prove the claimed static key, so it never finished keys that
-                // could have replaced the restored ones. That reasoning covers
-                // only the attempt that failed: when an earlier initiation in
-                // the same rollback window was answered, the peer may have
-                // finished on that answer.
+                // Two failures are terminal, because the counterpart cannot
+                // have finished keys that replace the restored ones: it failed
+                // to prove the claimed static key, or its message 1 was
+                // rejected and got no answer. That reasoning covers only the
+                // attempt that failed: when an earlier initiation in the same
+                // rollback window was answered, the peer may have finished on
+                // that answer.
                 //
                 // Every other rollback owns one convergence retry and keeps
                 // transport queues parked until it concludes. The counterpart
                 // may already have discarded the restored sending keys, and
                 // the rollback cooldown that starts here turns away its next
                 // initiation, so it converges through this retry.
+                let peerStillHoldsRestoredKeys =
+                    (isIdentityMismatch || isFreshInitiation)
+                    && !peerMayHoldReplacementKeys
                 let restoreNeedsConvergence = restoredGeneration != nil
-                    && (!isIdentityMismatch || peerMayHoldReplacementKeys)
+                    && !peerStillHoldsRestoredKeys
+                // A recovery that was already pending still replaces the
+                // restored keys, so queue drains wait for it.
+                let recoveryIsPending = !isIdentityMismatch && pendingRecoveryID != nil
                 let restoreReason: NoiseSessionRestoreReason =
-                    restoreNeedsConvergence ? .pendingConvergence : .terminal
+                    restoreNeedsConvergence || recoveryIsPending
+                    ? .pendingConvergence
+                    : .terminal
 
                 let sessionRestoredHandler = UncheckedSendable(value: onSessionRestored)
                 let sessionFailedHandler = UncheckedSendable(value: onSessionFailed)
