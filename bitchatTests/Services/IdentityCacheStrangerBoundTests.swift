@@ -421,4 +421,31 @@ struct IdentityCacheStrangerBoundTests {
                 == CryptographicIdentity.unrecordedFirstSeen
         )
     }
+
+    @Test("The first-heard times that an earlier build saved are removed, with one write", arguments: [false, true])
+    func savedFirstHeardTimesAreRemoved(everyStoreHasLoaded: Bool) throws {
+        let keychain = MockKeychain()
+        _ = SecureIdentityStateManager(keychain)
+        let contact = Peer()
+        var saved = IdentityCache()
+        saved.cryptographicIdentities[contact.fingerprint] = CryptographicIdentity(
+            fingerprint: contact.fingerprint,
+            publicKey: contact.noiseKey,
+            signingPublicKey: contact.signingKey,
+            firstSeen: Date()
+        )
+        saved.verifiedFingerprints = [contact.fingerprint]
+        try store(saved, in: keychain)
+        let writesBefore = keychain.saveIdentityKeyCallCount
+
+        // The second launch finds nothing left to remove.
+        for _ in 0..<2 {
+            let manager = SecureIdentityStateManager(keychain)
+            manager.setPeerRelationships(remembered: [], sessionOnly: [], isComplete: everyStoreHasLoaded)
+            let stored = try storedCache(in: keychain).cryptographicIdentities[contact.fingerprint]
+            #expect(stored?.firstSeen == CryptographicIdentity.unrecordedFirstSeen)
+            #expect(stored?.signingPublicKey == contact.signingKey)
+            #expect(keychain.saveIdentityKeyCallCount == writesBefore + 1)
+        }
+    }
 }

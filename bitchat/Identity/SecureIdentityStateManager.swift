@@ -183,7 +183,8 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
     // neither failure mode is possible. `pendingSave` is now effectively always
     // false after any mutation (saveIdentityCache persists inline and clears
     // it); it remains only as a belt-and-suspenders flag read by `forceSave`
-    // and `deinit`.
+    // and `deinit`. A load also sets it when the saved copy must be written
+    // again.
     private var pendingSave = false
 
     // Encryption key
@@ -385,6 +386,11 @@ final class SecureIdentityStateManager: SecureIdentityStateManagerProtocol, @unc
             cache = loaded
             persistedFingerprints = Self.peerEntryFingerprints(in: loaded)
             rebuildShortPrefixIndexLocked()
+            // An earlier build saved when each peer was first heard. The next
+            // save, at the latest in `setPeerRelationships`, removes those times.
+            pendingSave = loaded.cryptographicIdentities.values.contains {
+                $0.firstSeen != CryptographicIdentity.unrecordedFirstSeen
+            }
 
         case .unreadable(let error):
             cache = IdentityCache()
