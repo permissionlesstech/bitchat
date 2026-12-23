@@ -533,14 +533,17 @@ extension BLEService {
         _ content: String,
         to recipientID: PeerID,
         messageID: String,
-        expiresAt: Date = Date().addingTimeInterval(PrivateMessageRetention.lifetime)
+        expiresAt: Date = Date().addingTimeInterval(PrivateMessageRetention.lifetime),
+        handoff: PrivateMessageHandoff? = nil
     ) {
         // Hop like sendMessage: the Transport-facing wrappers call this from
         // the main actor (router sends, favorite notifications), and the send
         // path sync-waits on bleQueue for link state.
         if DispatchQueue.getSpecific(key: messageQueueKey) == nil {
             messageQueue.async { [weak self] in
-                self?.sendPrivateMessage(content, to: recipientID, messageID: messageID, expiresAt: expiresAt)
+                self?.sendPrivateMessage(
+                    content, to: recipientID, messageID: messageID, expiresAt: expiresAt, handoff: handoff
+                )
             }
             return
         }
@@ -577,6 +580,11 @@ extension BLEService {
                 notifyUI { [weak self] in
                     self?.deliverTransportEvent(.messageDeliveryStatusUpdated(messageID: messageID, status: .sent))
                 }
+            } catch NoiseSecurityError.rateLimitExceeded {
+                schedulePrivateMessageDrain(for: recipientID)
+                pendingNoiseSessionQueues.appendPrivateMessage(
+                    content: content, messageID: messageID, for: recipientID, expiresAt: expiresAt, handoff: handoff
+                )
             } catch {
                 SecureLogger.error("Failed to encrypt message: \(error)")
             }
@@ -586,7 +594,7 @@ extension BLEService {
             
             // Queue the message (especially important for favorite notifications)
             pendingNoiseSessionQueues.appendPrivateMessage(
-                content: content, messageID: messageID, for: recipientID, expiresAt: expiresAt
+                content: content, messageID: messageID, for: recipientID, expiresAt: expiresAt, handoff: handoff
             )
             
             initiateNoiseHandshake(with: recipientID)
@@ -679,10 +687,36 @@ extension BLEService {
     func sendPendingMessagesAfterHandshake(for peerID: PeerID) {
         // Drain and restore failures in a single engine turn. An asynchronous
         // requeue could otherwise bring back a message after cancellation.
-        onEngine { drainPendingPrivateMessages(for: peerID.toShort()) }
+        onEngine {
+            let peer = peerID.toShort()
+            guard let generation = noiseService.sessionGeneration(for: peer) else { return }
+            drainPendingPrivateMessages(for: peer, generation: generation)
+        }
     }
 
-    private func drainPendingPrivateMessages(for peerID: PeerID) {
+    /// Session setup and private traffic share the Noise message budget.
+    /// Wake once per session and read the live queue so receipts still cancel sends.
+    private func schedulePrivateMessageDrain(for peerID: PeerID) {
+        guard let generation = noiseService.sessionGeneration(for: peerID),
+              pendingNoiseSessionQueues.rateLimitedDrains[peerID]?.generation != generation else { return }
+        pendingNoiseSessionQueues.rateLimitedDrains[peerID] = .init(generation: generation)
+        engineScheduler.schedule(after: NoiseSecurityConstants.messageRateLimitWindow) { [weak self] in
+            guard let self, let drain = self.pendingNoiseSessionQueues.rateLimitedDrains[peerID],
+                  drain.generation == generation else { return }
+            self.pendingNoiseSessionQueues.rateLimitedDrains.removeValue(forKey: peerID)
+            guard !self.isPanicSuspended, self.noiseService.sessionGeneration(for: peerID) == generation,
+                  self.noiseService.hasEstablishedSession(with: peerID) else { return }
+            self.drainPendingPrivateMessages(for: peerID, generation: generation)
+            guard let retry = drain.retryEvicted else { return }
+            if self.pendingNoiseSessionQueues.rateLimitedDrains[peerID] != nil {
+                self.pendingNoiseSessionQueues.rateLimitedDrains[peerID]?.retryEvicted = retry
+            } else {
+                self.notifyUI(retry)
+            }
+        }
+    }
+
+    private func drainPendingPrivateMessages(for peerID: PeerID, generation: UUID) {
         let pendingMessages = pendingNoiseSessionQueues.takePrivateMessages(for: peerID)
 
         guard !pendingMessages.isEmpty else { return }
@@ -693,7 +727,7 @@ extension BLEService {
         var failedMessages: [BLEPendingPrivateMessage] = []
 
         // Send each pending message directly (we know session is established)
-        for message in pendingMessages where message.expiresAt >= Date() {
+        for (index, message) in pendingMessages.enumerated() where message.expiresAt >= Date() {
             do {
                 // Use the same TLV format as normal sends to keep receiver decoding consistent
                 guard let messagePayload = BLENoisePayloadFactory.privateMessage(content: message.content, messageID: message.messageID) else {
@@ -704,6 +738,7 @@ extension BLEService {
 
                 // We're already on messageQueue from the callback
                 broadcastPacket(try makeEncryptedNoisePacket(messagePayload, to: peerID))
+                message.handoff?.markDrained(in: generation)
 
                 // Notify delegate that message was sent
                 notifyUI { [weak self] in
@@ -711,6 +746,10 @@ extension BLEService {
                 }
 
                 SecureLogger.debug("✅ Sent pending message id=\(message.messageID.prefix(8))… to \(peerID.id.prefix(8))… after handshake", category: .ble)
+            } catch NoiseSecurityError.rateLimitExceeded {
+                failedMessages.append(contentsOf: pendingMessages[index...])
+                schedulePrivateMessageDrain(for: peerID)
+                break
             } catch {
                 SecureLogger.error("Failed to send pending message after handshake: \(error)")
                 failedMessages.append(message)
@@ -722,7 +761,7 @@ extension BLEService {
             }
         }
 
-        // Re-queue any failed messages for retry on next handshake
+        // Keep the remaining FIFO for the next rate window or handshake.
         if !failedMessages.isEmpty {
             pendingNoiseSessionQueues.prependPrivateMessages(failedMessages, for: peerID)
             SecureLogger.warning("⚠️ Re-queued \(failedMessages.count) failed messages for \(peerID.id.prefix(8))…", category: .ble)
