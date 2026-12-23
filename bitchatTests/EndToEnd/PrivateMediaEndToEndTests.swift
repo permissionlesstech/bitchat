@@ -379,6 +379,41 @@ struct PrivateMediaEndToEndTests {
     }
 
     @Test
+    func directedRawFileSignedWithStoredBoundKeyIsShownBeforeTheFirstAnnounce() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("directed-raw-stored-key-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let aliceRoot = root.appendingPathComponent("alice", isDirectory: true)
+        let identity = SecureIdentityStateManager(MockKeychain())
+        let alice = makeService(baseDirectory: aliceRoot, identityManager: identity)
+        let bob = makeService(baseDirectory: root.appendingPathComponent("bob", isDirectory: true))
+        let delegate = MessageCaptureDelegate()
+        alice.eventDelegate = delegate
+
+        // After a restart Alice still has the binding from an earlier
+        // session, but no session with Bob and no announce from him.
+        identity.applyAuthenticatedPeerState(
+            fingerprint: bob.noiseStaticPublicKeyData().sha256Fingerprint(),
+            noisePublicKey: bob.noiseStaticPublicKeyData(),
+            signingPublicKey: bob.noiseSigningPublicKeyData(),
+            markPrivateMediaCapable: false
+        )
+        #expect(alice.peerRegistry.snapshotByID[bob.myPeerID] == nil)
+
+        let file = try directedRawFile(claimedSender: bob, signedBy: bob, to: alice)
+        alice._test_handlePacket(file, fromPeerID: bob.myPeerID, preseedPeer: false)
+        let shown = await TestHelpers.waitUntil(
+            { delegate.snapshot().count == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+
+        #expect(shown)
+        #expect(delegate.snapshot().first?.isPrivate == true)
+        #expect(delegate.snapshot().first?.senderPeerID == bob.myPeerID)
+        #expect(recursivelyStoredFiles(under: aliceRoot).count == 1)
+    }
+
+    @Test
     func directedRawFileIsNotShownUnderTheBoundKeyOfAnotherIdentity() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("directed-raw-other-identity-\(UUID().uuidString)", isDirectory: true)
@@ -392,13 +427,20 @@ struct PrivateMediaEndToEndTests {
         alice.eventDelegate = delegate
 
         // The other peer's signing key is bound to the other peer's own
-        // Noise identity, and Alice's entry for Bob's ID holds that peer's
-        // keys. A binding answers only for the identity the ID derives from.
+        // Noise identity, and Alice's live and stored entries for Bob's ID
+        // hold that peer's keys. A binding answers only for the identity the
+        // ID derives from.
         identity.applyAuthenticatedPeerState(
             fingerprint: other.noiseStaticPublicKeyData().sha256Fingerprint(),
             noisePublicKey: other.noiseStaticPublicKeyData(),
             signingPublicKey: other.noiseSigningPublicKeyData(),
             markPrivateMediaCapable: false
+        )
+        identity.upsertCryptographicIdentity(
+            fingerprint: bob.noiseStaticPublicKeyData().sha256Fingerprint(),
+            noisePublicKey: other.noiseStaticPublicKeyData(),
+            signingPublicKey: other.noiseSigningPublicKeyData(),
+            claimedNickname: "Bob"
         )
         alice._test_seedConnectedPeer(
             bob.myPeerID,
