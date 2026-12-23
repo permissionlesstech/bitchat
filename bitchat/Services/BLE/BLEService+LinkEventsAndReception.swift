@@ -932,7 +932,8 @@ extension BLEService {
             }
             // Broadcast duplicate suppression: if a distinct neighbor already
             // relayed this broadcast while our own relay is waiting in its
-            // jitter window, cancel our scheduled relay in dense graphs.
+            // jitter window, cancel our scheduled relay in dense graphs. A
+            // node that may be the only path to a peer keeps its relay.
             // Fragments, directed packets, and live types that gossip sync
             // never stores (voice frames, gateway/bridge carriers) are
             // excluded: a leaf behind this node has no other way to get them.
@@ -941,7 +942,9 @@ extension BLEService {
                packet.type != MessageType.nostrCarrier.rawValue,
                BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID),
                !priorIngressPeers.contains(context.receivedFromPeerID),
-               BLEReceivePipeline.shouldCancelScheduledRelayForDuplicate(connectedPeerCount: peerRegistry.connectedCount) {
+               BLEReceivePipeline.shouldCancelScheduledRelayForDuplicate(connectedPeerCount: peerRegistry.connectedCount),
+               scheduledRelays.contains(messageID: messageID),
+               otherPeersCanGetBroadcastWithoutUs(packet, messageID: messageID) {
                 scheduledRelays.cancel(messageID: messageID)
             }
             return
@@ -954,6 +957,17 @@ extension BLEService {
             boundPeerID: linkBoundPeerID,
             ingressLink: link
         )
+    }
+
+    /// True when every connected peer sent this broadcast to us, wrote it, or
+    /// has a confirmed link to a peer that sent it to us. Peers without a
+    /// fresh neighbor list give `false`, so the relay stays.
+    private func otherPeersCanGetBroadcastWithoutUs(_ packet: BitchatPacket, messageID: String) -> Bool {
+        let holders = ingressLinks.allPeerIDs(forMessageID: messageID).compactMap { routingData(for: $0) }
+        let remaining = peerRegistry.connectedRoutingData.filter {
+            $0 != packet.senderID && !holders.contains($0)
+        }
+        return meshTopology.isEachPeer(remaining, linkedToAnyOf: holders)
     }
 
     func handleReceivedPacket(
