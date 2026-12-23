@@ -11,7 +11,7 @@ import SwiftUI
 import UIKit
 #endif
 
-private struct MessageDisplayItem: Identifiable {
+struct MessageDisplayItem: Identifiable {
     let id: String
     let message: BitchatMessage
     let groupPosition: MessageGroupPosition
@@ -24,7 +24,7 @@ private struct MessageDisplayItem: Identifiable {
 /// because the deprecated `onChange(of:perform:)` runs the closure from the
 /// previous render, whose `privatePeer` is still the old one right after a
 /// DM switch.
-private struct TimelineSignature: Equatable {
+struct TimelineSignature: Equatable {
     let privatePeer: PeerID?
     let contextKey: String
     // periphery:ignore - read only via the synthesized Equatable
@@ -142,13 +142,13 @@ struct PrivateMessageListView: View {
     }
 }
 
-private struct MessageListContentView: View {
-    @Environment(ConversationUIModel.self) private var conversationUIModel
-    @Environment(\.appEnvironmentModels) private var appEnvironmentModels
-    @Environment(\.composerDraftModel) private var composerDraftModel
-    @Environment(\.isSplitLayout) private var isSplitLayout
+struct MessageListContentView: View {
+    @Environment(ConversationUIModel.self) var conversationUIModel
+    @Environment(\.appEnvironmentModels) var appEnvironmentModels
+    @Environment(\.composerDraftModel) var composerDraftModel
+    @Environment(\.isSplitLayout) var isSplitLayout
     @Environment(\.reportChildModalPresentation) private var reportChildModalPresentation
-    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.scenePhase) var scenePhase
 
     let privatePeer: PeerID?
     let messages: [BitchatMessage]
@@ -176,14 +176,14 @@ private struct MessageListContentView: View {
 
     var isTextFieldFocused: FocusState<Bool>.Binding
 
-    @State private var selectedProfileTarget: MessageSenderProfileTarget?
+    @State var selectedProfileTarget: MessageSenderProfileTarget?
     @State private var senderProfileModalID = UUID()
     @State private var pendingOpenConversationPeerID: PeerID?
     @State private var pendingMentionSender: String?
     @State private var showClearConfirmation = false
-    @State private var lastScrollTime: Date = .distantPast
-    @State private var scrollThrottleTimer: Timer?
-    @State private var unseenCount = 0
+    @State var lastScrollTime: Date = .distantPast
+    @State var scrollThrottleTimer: Timer?
+    @State var unseenCount = 0
     /// The timeline as of the last change this list observed: its newest
     /// message (the next change counts what landed after it) and the
     /// window's first row (kept in place while the reader is scrolled up).
@@ -191,51 +191,51 @@ private struct MessageListContentView: View {
     /// so a difference only means "new messages" within one context. Its
     /// context is the one the list has landed in; row callbacks from any
     /// other timeline are ignored.
-    @State private var timelineMark: MessageListScrollPolicy.TimelineMark?
+    @State var timelineMark: MessageListScrollPolicy.TimelineMark?
     /// Row whose appearance last put the list at the bottom, cleared when it
     /// leaves the screen. Its leaving means the reader scrolled up, even while
     /// a newer row that landed below it has not appeared yet.
-    @State private var bottomRowID: String?
+    @State var bottomRowID: String?
     /// Set while an expansion's position-restoring scroll is still queued.
-    @State private var isRestoringExpansion = false
+    @State var isRestoringExpansion = false
     /// Context whose newest row has appeared since the list appeared or
     /// landed in it, i.e. whose scroll to the bottom has landed. Window
     /// expansion waits for it.
-    @State private var bottomSettledContextKey: String?
+    @State var bottomSettledContextKey: String?
     /// True while the 1pt bottom sentinel at the end of the LazyVStack is visible.
-    @State private var isBottomSentinelVisible = false
+    @State var isBottomSentinelVisible = false
     /// True while the inline unread divider (when present) is visible.
-    @State private var isUnreadDividerVisible = false
+    @State var isUnreadDividerVisible = false
     /// Cancellable settling task for initial / notification / jump-to-latest
     /// scroll landing across sheet transitions and LazyVStack layout passes.
-    @State private var landingTask: Task<Void, Never>?
+    @State var landingTask: Task<Void, Never>?
     /// True while a landing pass is still settling; prevents `expandWindow`
     /// and transient layout `onDisappear` events from hijacking the scroll.
-    @State private var isLandingInFlight = false
+    @State var isLandingInFlight = false
     /// Set as soon as the user touches/drags or triggers a manual jump, so
     /// pending landing checkpoints stop immediately and never fight the finger.
-    @State private var userInterruptedLanding = false
+    @State var userInterruptedLanding = false
     /// Set when the reader manually drags while the composer is focused so
     /// passive keyboard/chrome notifications don't snap them back down until
     /// they resume typing, re-focus, or select a new reply target.
-    @State private var userScrolledUpSinceComposerFocus = false
+    @State var userScrolledUpSinceComposerFocus = false
     /// Set when messages arrive while `scenePhase != .active` so returning to
     /// the foreground reconciles any `scrollTo` UIKit skipped while backgrounded.
-    @State private var didReceiveTimelineChangeWhileInactive = false
-    @State private var lastViewportSize: CGSize = .zero
-    @State private var viewportMonitor = ScrollViewportMonitor()
+    @State var didReceiveTimelineChangeWhileInactive = false
+    @State var lastViewportSize: CGSize = .zero
+    @State var viewportMonitor = ScrollViewportMonitor()
     /// Visible height of the scroll viewport, read non-structurally only while
     /// the empty mesh state needs it to center its radar. No GeometryReader
     /// wraps the ScrollView, so the Liquid Glass chrome insets reach it once,
     /// as overlays plus `.contentMargins` (see `ContentView.mainContent`).
     @State private var emptyStateViewportHeight: CGFloat = 0
-    @State private var quoteHighlightMessageID: String?
-    @State private var quoteHighlightTask: Task<Void, Never>?
+    @State var quoteHighlightMessageID: String?
+    @State var quoteHighlightTask: Task<Void, Never>?
     @State private var readReceiptRetryTask: Task<Void, Never>?
 
-    @State private var reactionCache = MessageReactionSummaryCache()
-    @Environment(\.appTheme) private var theme
-    @ThemedPalette private var palette
+    @State var reactionCache = MessageReactionSummaryCache()
+    @Environment(\.appTheme) var theme
+    @ThemedPalette var palette
 
     var body: some View {
         let _ = timelineRevision
@@ -413,12 +413,12 @@ private struct MessageListContentView: View {
     /// when a DM is open beside `#mesh` (or a Place chat), the public list
     /// suppresses `/clear`, mention, hug, and slap so they cannot fire into
     /// the DM.
-    private var actionsTargetThisList: Bool {
+    var actionsTargetThisList: Bool {
         if privatePeer != nil { return true }
         return appEnvironmentModels?.privateConversationModel.selectedPeerID == nil
     }
 
-    private var listConversationTarget: ConversationTarget {
+    var listConversationTarget: ConversationTarget {
         let channel = selectedPublicChannel ?? .mesh
         if let peer = privatePeer {
             return .privateChat(peerID: peer, channel: channel)
@@ -729,13 +729,13 @@ private struct MessageListContentView: View {
     }
 }
 
-private struct MessageSenderProfileTarget: Identifiable {
+struct MessageSenderProfileTarget: Identifiable {
     let id = UUID()
     let peerID: PeerID
     let fallbackDisplayName: String?
 }
 
-private extension MessageListContentView {
+extension MessageListContentView {
     /// Returns the window to its initial size once the reader is back at the
     /// bottom (the newest row has appeared): whatever it grew by while they
     /// were scrolled up, or expanded into history, need not stay rendered,
@@ -865,678 +865,4 @@ private extension MessageListContentView {
         "\(contextKey)|__bottom__"
     }
 
-    func unreadMessagesDivider(count: Int) -> some View {
-        let label = count == 1
-            ? String(
-                localized: "content.unread.divider_one",
-                defaultValue: "1 unread message",
-                comment: "Divider label above a single unread message when opening a private chat"
-            )
-            : String(
-                format: String(
-                    localized: "content.unread.divider_many",
-                    defaultValue: "%lld unread messages",
-                    comment: "Divider label above multiple unread messages when opening a private chat"
-                ),
-                locale: .current,
-                count
-            )
-
-        return HStack(spacing: 8) {
-            Rectangle()
-                .fill(palette.accent.opacity(0.35))
-                .frame(height: 1)
-
-            if theme.usesGlassChrome {
-                Text(verbatim: label)
-                    .bitchatFont(size: 11, weight: .semibold)
-                    .foregroundColor(palette.accent)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 3)
-                    .background(palette.accent.opacity(0.12))
-                    .clipShape(Capsule())
-                    .fixedSize(horizontal: true, vertical: false)
-            } else {
-                Text(verbatim: label.lowercased())
-                    .bitchatFont(size: 11, weight: .semibold)
-                    .foregroundColor(palette.accent)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-
-            Rectangle()
-                .fill(palette.accent.opacity(0.35))
-                .frame(height: 1)
-        }
-        .padding(.horizontal, 12)
-        .padding(.top, 10)
-        .padding(.bottom, 6)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(label)
-        .accessibilityAddTraits(.isHeader)
-    }
-
-    func expandWindow(ifNeededFor message: BitchatMessage,
-                      allMessages: [BitchatMessage],
-                      privatePeer: PeerID?,
-                      proxy: ScrollViewProxy) {
-        let contextKey = liveContextKey(privatePeer)
-        guard MessageListScrollPolicy.canExpandWindow(
-            isRestoringExpansion: isRestoringExpansion,
-            isLandingInFlight: isLandingInFlight,
-            bottomSettledContextKey: bottomSettledContextKey,
-            contextKey: contextKey
-        ) else { return }
-
-        let current = liveWindowCount(privatePeer)
-        let newCount = min(allMessages.count, current + TransportConfig.uiWindowStepCount)
-        guard newCount != current else { return }
-        setWindowCount(newCount, privatePeer)
-        // The window's first row moved up with it: re-take the mark's window
-        // so a scrolled-up reader keeps holding the new first row.
-        timelineMark = contextMark(for: contextKey)?.withWindowCount(newCount, in: allMessages)
-
-        // Until the restore below lands, the rows just inserted above leave a
-        // new first row on screen; it must not expand the window again.
-        let preserveID = "\(contextKey)|\(message.id)"
-        isRestoringExpansion = true
-        DispatchQueue.main.async {
-            proxy.scrollTo(preserveID, anchor: .top)
-            isRestoringExpansion = false
-        }
-    }
-
-    func handleOpenURL(_ url: URL) {
-        guard url.scheme?.lowercased() == "bitchat" else { return }
-        guard let models = appEnvironmentModels.require("MessageListContentView.handleOpenURL") else { return }
-        guard !models.appChromeModel.panicWipeBlocked else { return }
-        switch url.host?.lowercased() {
-        case "user":
-            let id = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            let peerID = PeerID(str: id.removingPercentEncoding ?? id)
-            let displayName = conversationUIModel.senderDisplayName(
-                for: peerID,
-                fallbackMessages: liveMessages(privatePeer)
-            )
-
-            if !conversationUIModel.isSelfSender(peerID: peerID, displayName: displayName) {
-                selectedProfileTarget = MessageSenderProfileTarget(
-                    peerID: peerID,
-                    fallbackDisplayName: displayName
-                )
-            }
-
-        case "geohash":
-            models.openInAppGeohashURL(url)
-
-        default:
-            return
-        }
-    }
-
-    func currentUnreadBoundary(
-        for privatePeer: PeerID?,
-        contextKey: String,
-        messages: [BitchatMessage]
-    ) -> MessageListScrollPolicy.UnreadBoundary? {
-        guard privatePeer != nil else { return nil }
-        let consumed = reactionCache.summary(
-            contextKey: contextKey,
-            messages: messages,
-            isCurrentUser: { conversationUIModel.isSentByCurrentUser($0) }
-        ).consumedControlMessageIDs
-        return MessageListScrollPolicy.resolvedUnreadBoundary(
-            preferredMessageID: liveUnreadAnchorMessageID(privatePeer),
-            in: messages,
-            consumedControlMessageIDs: consumed,
-            isSentByCurrentUser: { conversationUIModel.isSentByCurrentUser($0) }
-        )
-    }
-
-    func performLandingScroll(
-        target: MessageListScrollPolicy.LandingTarget,
-        contextKey: String,
-        privatePeer: PeerID?,
-        proxy: ScrollViewProxy
-    ) {
-        switch target {
-        case .bottom:
-            guard newestRowID(for: privatePeer) != nil else { return }
-            proxy.scrollTo(Self.bottomAnchorID(for: contextKey), anchor: .bottom)
-        case .unreadDivider(let anchorMessageID):
-            // Target the ForEach row's direct LazyVStack ID rather than a nested
-            // child ID: LazyVStack can only resolve unmaterialized scroll targets
-            // at its direct child level, and the unread divider sits at the top
-            // of this row's VStack so `.top` aligns directly to the divider.
-            proxy.scrollTo("\(contextKey)|\(anchorMessageID)", anchor: .top)
-        }
-    }
-
-    func cancelLanding() {
-        landingTask?.cancel()
-        landingTask = nil
-        isLandingInFlight = false
-    }
-
-    /// Releases the initial landing pass once the reader actively takes over
-    /// viewport control (drag or jump), marking the current context as settled
-    /// so upward scrolling can immediately expand older history.
-    func handleUserInterruptedLanding() {
-        let wasLandingInFlight = isLandingInFlight
-        if !userInterruptedLanding {
-            userInterruptedLanding = true
-        }
-        if isTextFieldFocused.wrappedValue {
-            userScrolledUpSinceComposerFocus = true
-        }
-        if wasLandingInFlight || landingTask != nil {
-            cancelLanding()
-        }
-        let currentContextKey = liveContextKey(privatePeer)
-        if bottomSettledContextKey != currentContextKey {
-            bottomSettledContextKey = currentContextKey
-        }
-        if wasLandingInFlight {
-            isAtBottom = viewportMonitor.isAtBottom ?? isBottomSentinelVisible
-        }
-    }
-
-    func handleComposerScrollTrigger(
-        _ trigger: MessageListScrollPolicy.ComposerScrollTrigger,
-        on proxy: ScrollViewProxy,
-        privatePeer: PeerID?
-    ) {
-        guard MessageListScrollPolicy.shouldScrollToBottomForComposer(
-            trigger: trigger,
-            actionsTargetThisList: actionsTargetThisList,
-            isAtBottom: isAtBottom,
-            isViewportAtBottom: viewportMonitor.isAtBottom,
-            isLandingInFlight: isLandingInFlight,
-            userScrolledUpSinceComposerFocus: userScrolledUpSinceComposerFocus
-        ) else {
-            return
-        }
-        switch trigger {
-        case .focusGained, .replyTargetSelected, .typing:
-            userScrolledUpSinceComposerFocus = false
-        case .keyboardShown:
-            break
-        }
-        scrollToBottom(
-            on: proxy,
-            privatePeer: privatePeer,
-            onlyWhenScrollable: true,
-            checkpointsMs: [60, 180, 340]
-        )
-    }
-
-    func keepBottomPinnedAfterViewportResize(
-        on proxy: ScrollViewProxy,
-        privatePeer: PeerID?,
-        didShrink: Bool
-    ) {
-        let isFocusedForThisList = actionsTargetThisList && isTextFieldFocused.wrappedValue
-        guard MessageListScrollPolicy.shouldPinBottomOnViewportResize(
-            wasAtBottom: isAtBottom,
-            isComposerFocusedForThisList: isFocusedForThisList,
-            didViewportShrink: didShrink,
-            isLandingInFlight: isLandingInFlight,
-            userScrolledUpSinceComposerFocus: userScrolledUpSinceComposerFocus
-        ) else {
-            return
-        }
-        scrollToBottom(
-            on: proxy,
-            privatePeer: privatePeer,
-            onlyWhenScrollable: true,
-            checkpointsMs: [50, 180, 340]
-        )
-    }
-
-    func scrollToBottom(
-        on proxy: ScrollViewProxy,
-        privatePeer: PeerID?,
-        onlyWhenScrollable: Bool = false,
-        checkpointsMs: [UInt64] = [60, 200]
-    ) {
-        // A follow-scroll or landing still pending has nothing left to do.
-        cancelFollowScroll()
-        cancelLanding()
-        userInterruptedLanding = false
-        userScrolledUpSinceComposerFocus = false
-        let expectedContextKey = liveContextKey(privatePeer)
-        let currentMessages = liveMessages(privatePeer)
-        isAtBottom = true
-        unseenCount = 0
-        timelineMark = MessageListScrollPolicy.TimelineMark(
-            contextKey: expectedContextKey,
-            messages: currentMessages,
-            windowCount: liveWindowCount(privatePeer)
-        )
-        guard newestRowID(for: privatePeer) != nil else { return }
-
-        let canScrollImmediately = !onlyWhenScrollable || viewportMonitor.hasScrollableOverflow != false
-        if canScrollImmediately {
-            performLandingScroll(target: .bottom, contextKey: expectedContextKey, privatePeer: privatePeer, proxy: proxy)
-        }
-
-        isLandingInFlight = true
-        nonisolated(unsafe) let scrollProxy = proxy
-        landingTask = Task { @MainActor in
-            var previousMs: UInt64 = 0
-            for checkpointMs in checkpointsMs {
-                let deltaMs = checkpointMs - previousMs
-                previousMs = checkpointMs
-                try? await Task.sleep(nanoseconds: deltaMs * 1_000_000)
-                guard !Task.isCancelled,
-                      !userInterruptedLanding,
-                      liveContextKey(privatePeer) == expectedContextKey else {
-                    isLandingInFlight = false
-                    return
-                }
-                if onlyWhenScrollable && viewportMonitor.hasScrollableOverflow == false {
-                    continue
-                }
-                let newest = newestRowID(for: privatePeer)
-                if MessageListScrollPolicy.needsBottomLanding(
-                    newestRowID: newest,
-                    bottomRowID: bottomRowID,
-                    isBottomSentinelVisible: isBottomSentinelVisible,
-                    isViewportAtBottom: viewportMonitor.isAtBottom
-                ) {
-                    performLandingScroll(target: .bottom, contextKey: expectedContextKey, privatePeer: privatePeer, proxy: scrollProxy)
-                }
-            }
-            guard !Task.isCancelled,
-                  liveContextKey(privatePeer) == expectedContextKey else {
-                isLandingInFlight = false
-                return
-            }
-            isLandingInFlight = false
-            bottomSettledContextKey = expectedContextKey
-            isAtBottom = viewportMonitor.isAtBottom ?? isBottomSentinelVisible
-            if isAtBottom, let newest = newestRowID(for: privatePeer) {
-                bottomRowID = newest
-            }
-        }
-    }
-
-    /// Lands the list on the first unread divider (for DMs/groups with unread
-    /// messages) or at the bottom (when all read or on public channels),
-    /// retrying across sheet presentation and `LazyVStack` measurement passes
-    /// until the target lands or the user interacts.
-    func land(on proxy: ScrollViewProxy, privatePeer: PeerID?) {
-        cancelFollowScroll()
-        cancelLanding()
-
-        let expectedContextKey = liveContextKey(privatePeer)
-        let currentMessages = liveMessages(privatePeer)
-        let unreadBoundary = currentUnreadBoundary(
-            for: privatePeer,
-            contextKey: expectedContextKey,
-            messages: currentMessages
-        )
-        let target = MessageListScrollPolicy.landingTarget(
-            isPrivate: privatePeer != nil,
-            unreadBoundary: unreadBoundary
-        )
-
-        if case .unreadDivider(let anchorMessageID) = target {
-            let currentWindow = liveWindowCount(privatePeer)
-            let neededWindow = MessageListScrollPolicy.windowCountIncludingMessage(
-                current: currentWindow,
-                messageID: anchorMessageID,
-                in: currentMessages
-            )
-            if neededWindow > currentWindow {
-                setWindowCount(neededWindow, privatePeer)
-            }
-        }
-
-        userInterruptedLanding = false
-        userScrolledUpSinceComposerFocus = false
-        bottomRowID = nil
-        isBottomSentinelVisible = false
-        isUnreadDividerVisible = false
-        bottomSettledContextKey = nil
-        isAtBottom = (target == .bottom)
-        unseenCount = 0
-        timelineMark = MessageListScrollPolicy.TimelineMark(
-            contextKey: expectedContextKey,
-            messages: currentMessages,
-            windowCount: liveWindowCount(privatePeer)
-        )
-
-        guard newestRowID(for: privatePeer) != nil else {
-            bottomSettledContextKey = expectedContextKey
-            return
-        }
-
-        isLandingInFlight = true
-        performLandingScroll(target: target, contextKey: expectedContextKey, privatePeer: privatePeer, proxy: proxy)
-
-        nonisolated(unsafe) let scrollProxy = proxy
-        landingTask = Task { @MainActor in
-            let checkpointsMs: [UInt64] = [60, 180, 380]
-            var previousMs: UInt64 = 0
-            for checkpointMs in checkpointsMs {
-                let deltaMs = checkpointMs - previousMs
-                previousMs = checkpointMs
-                try? await Task.sleep(nanoseconds: deltaMs * 1_000_000)
-                guard !Task.isCancelled,
-                      !userInterruptedLanding,
-                      liveContextKey(privatePeer) == expectedContextKey else {
-                    isLandingInFlight = false
-                    return
-                }
-
-                let liveMsgs = liveMessages(privatePeer)
-                let liveUnread = currentUnreadBoundary(
-                    for: privatePeer,
-                    contextKey: expectedContextKey,
-                    messages: liveMsgs
-                )
-                let liveTarget = MessageListScrollPolicy.landingTarget(
-                    isPrivate: privatePeer != nil,
-                    unreadBoundary: liveUnread
-                )
-
-                switch liveTarget {
-                case .bottom:
-                    let newest = newestRowID(for: privatePeer)
-                    if MessageListScrollPolicy.needsBottomLanding(
-                        newestRowID: newest,
-                        bottomRowID: bottomRowID,
-                        isBottomSentinelVisible: isBottomSentinelVisible,
-                        isViewportAtBottom: viewportMonitor.isAtBottom
-                    ) {
-                        performLandingScroll(target: .bottom, contextKey: expectedContextKey, privatePeer: privatePeer, proxy: scrollProxy)
-                    }
-                case .unreadDivider:
-                    if !isUnreadDividerVisible {
-                        performLandingScroll(target: liveTarget, contextKey: expectedContextKey, privatePeer: privatePeer, proxy: scrollProxy)
-                    }
-                }
-            }
-
-            guard !Task.isCancelled,
-                  !userInterruptedLanding,
-                  liveContextKey(privatePeer) == expectedContextKey else {
-                isLandingInFlight = false
-                return
-            }
-
-            isLandingInFlight = false
-            bottomSettledContextKey = expectedContextKey
-
-            isAtBottom = viewportMonitor.isAtBottom ?? isBottomSentinelVisible
-            if isAtBottom, let newest = newestRowID(for: privatePeer) {
-                bottomRowID = newest
-            }
-        }
-    }
-
-    /// Row ID of the newest message that has a row (whitespace-only
-    /// messages and consumed reaction control messages render none).
-    func newestRowID(for privatePeer: PeerID?) -> String? {
-        let messages = liveMessages(privatePeer)
-        let contextKey = liveContextKey(privatePeer)
-        let consumed = reactionCache.summary(
-            contextKey: contextKey,
-            messages: messages,
-            isCurrentUser: { conversationUIModel.isSentByCurrentUser($0) }
-        ).consumedControlMessageIDs
-        guard let newest = MessageListScrollPolicy.newestRenderedMessage(
-            in: messages,
-            consumedControlMessageIDs: consumed
-        ) else {
-            return nil
-        }
-        return "\(contextKey)|\(newest.id)"
-    }
-
-    /// Handles any change to the shown timeline: an append, a late message
-    /// inserted mid-timeline, an eviction at the cap, or a removal. A channel
-    /// or DM switch does not arrive here: `.id(contextKey)` rebuilds the list,
-    /// and its onAppear lands it.
-    func onTimelineChange(_ signature: TimelineSignature, proxy: ScrollViewProxy) {
-        // The deprecated onChange runs the previous render's closure, so the
-        // timeline comes from the new value rather than `self.privatePeer`.
-        let privatePeer = signature.privatePeer
-        let contextKey = signature.contextKey
-        let messages = liveMessages(privatePeer)
-
-        // No mark in this context means the timeline was swapped wholesale:
-        // nothing is booked as "new", the list lands instead.
-        let mark = contextMark(for: contextKey)
-        let consumedControlMessageIDs = reactionCache.summary(
-            contextKey: contextKey,
-            messages: messages,
-            isCurrentUser: { conversationUIModel.isSentByCurrentUser($0) }
-        ).consumedControlMessageIDs
-        let appended = mark.map {
-            MessageListScrollPolicy.appended(
-                since: $0,
-                in: messages,
-                consumedControlMessageIDs: consumedControlMessageIDs
-            )
-        } ?? MessageListScrollPolicy.Appended()
-        let currentWindowCount = liveWindowCount(privatePeer)
-        let newestIsOwn = MessageListScrollPolicy.newestRenderedMessage(
-            in: messages,
-            consumedControlMessageIDs: consumedControlMessageIDs
-        ).map { conversationUIModel.isSentByCurrentUser($0) } ?? false
-        let hasNewOwnMessage = newestIsOwn && appended.rendered > 0
-        if scenePhase != .active {
-            didReceiveTimelineChangeWhileInactive = true
-        }
-        let reaction = MessageListScrollPolicy.reaction(
-            mark: mark,
-            messages: messages,
-            newestIsOwn: newestIsOwn,
-            appendedCount: appended.total,
-            renderedAppendedCount: appended.rendered,
-            windowCount: currentWindowCount,
-            isAtBottom: isAtBottom
-        )
-
-        if reaction == .land {
-            land(on: proxy, privatePeer: privatePeer)
-            return
-        }
-
-        // Sending a new message in this DM means the user has caught up;
-        // clear the session unread divider and jump immediately to the bottom.
-        if hasNewOwnMessage {
-            onClearUnreadAnchor?(privatePeer)
-        }
-
-        // Record the window this render kept: for a scrolled-up reader,
-        // widened over what landed below its first row instead of dropping
-        // that row (grown by the appended count if the mark lost track of
-        // it). A follow keeps it too: rows changing above the viewport in the
-        // same update as the scroll make SwiftUI hold its position instead.
-        let keptWindowCount = isAtBottom
-            ? currentWindowCount
-            : MessageListScrollPolicy.windowCountKeepingFirstRow(
-                current: currentWindowCount,
-                mark: mark,
-                appendedCount: appended.total,
-                in: messages
-            )
-        if keptWindowCount != currentWindowCount {
-            setWindowCount(keptWindowCount, privatePeer)
-        }
-        timelineMark = MessageListScrollPolicy.TimelineMark(contextKey: contextKey, messages: messages, windowCount: keptWindowCount)
-
-        switch reaction {
-        case .keepPosition:
-            unseenCount += appended.unseen
-        case .follow:
-            // Ensure we consider ourselves at bottom for subsequent messages
-            isAtBottom = true
-            unseenCount = 0
-            if hasNewOwnMessage {
-                scrollToBottom(on: proxy, privatePeer: privatePeer)
-            } else {
-                followToBottom(privatePeer: privatePeer, proxy: proxy)
-            }
-        case .hold:
-            if messages.isEmpty {
-                // Timeline emptied (e.g. /clear): nothing below to jump to.
-                unseenCount = 0
-            }
-        case .land:
-            break
-        }
-    }
-
-    /// Scrolls to the newest row, at most once per throttle interval. A
-    /// throttled scroll decides when its timer fires: the timer is held back
-    /// while a drag is tracking, so by then the reader may have scrolled
-    /// away or switched timelines, and newer rows may have landed.
-    func followToBottom(privatePeer: PeerID?, proxy: ScrollViewProxy) {
-        let now = Date()
-        if now.timeIntervalSince(lastScrollTime) > TransportConfig.uiScrollThrottleSeconds {
-            // Immediate scroll if enough time has passed
-            scrollToNewestRow(privatePeer: privatePeer, proxy: proxy, at: now)
-            return
-        }
-        // Schedule a delayed scroll
-        let scheduledContextKey = liveContextKey(privatePeer)
-        nonisolated(unsafe) let scrollProxy = proxy
-        scrollThrottleTimer?.invalidate()
-        scrollThrottleTimer = Timer.scheduledTimer(withTimeInterval: TransportConfig.uiScrollThrottleSeconds, repeats: false) { _ in
-            MainActor.assumeIsolated {
-                guard MessageListScrollPolicy.shouldRunDeferredFollowScroll(
-                    isAtBottom: isAtBottom,
-                    scheduledContextKey: scheduledContextKey,
-                    currentContextKey: liveContextKey(privatePeer)
-                ) else { return }
-                scrollToNewestRow(privatePeer: privatePeer, proxy: scrollProxy, at: Date())
-            }
-        }
-    }
-
-    func scrollToNewestRow(privatePeer: PeerID?, proxy: ScrollViewProxy, at date: Date) {
-        lastScrollTime = date
-        let currentContextKey = liveContextKey(privatePeer)
-        guard newestRowID(for: privatePeer) != nil else { return }
-        proxy.scrollTo(Self.bottomAnchorID(for: currentContextKey), anchor: .bottom)
-    }
-
-    /// Drops a follow-scroll still waiting on the throttle.
-    func cancelFollowScroll() {
-        guard let timer = scrollThrottleTimer else { return }
-        timer.invalidate()
-        scrollThrottleTimer = nil
-    }
-
-    func jumpToMessage(id targetID: String, proxy: ScrollViewProxy) {
-        let all = liveMessages(privatePeer)
-        guard let index = all.firstIndex(where: { $0.id == targetID }) else { return }
-        let neededCount = all.count - index + 5
-        if neededCount > liveWindowCount(privatePeer) {
-            setWindowCount(neededCount, privatePeer)
-            timelineMark = contextMark(for: liveContextKey(privatePeer))?.withWindowCount(neededCount, in: all)
-        }
-        handleUserInterruptedLanding()
-        cancelFollowScroll()
-        let rowID = "\(liveContextKey(privatePeer))|\(targetID)"
-        DispatchQueue.main.async {
-            withAnimation(.easeInOut(duration: 0.25)) {
-                proxy.scrollTo(rowID, anchor: .center)
-            }
-        }
-    }
-
-    func jumpToQuotedMessage(
-        sender: String,
-        snippet: String,
-        beforeMessageID: String,
-        proxy: ScrollViewProxy
-    ) {
-        let all = liveMessages(privatePeer)
-        let searchLimit = all.firstIndex(where: { $0.id == beforeMessageID }) ?? all.count
-        let prefix = all.prefix(searchLimit)
-        guard let match = prefix.last(where: { candidate in
-            guard candidate.sender != "system",
-                  MessageInteractionCodec.parseReaction(from: candidate.content) == nil else {
-                return false
-            }
-            return candidate.sender.caseInsensitiveCompare(sender) == .orderedSame
-                && MessageInteractionCodec.matchesQuotedSnippet(snippet, in: candidate.content)
-        }) else { return }
-
-        quoteHighlightTask?.cancel()
-        quoteHighlightMessageID = match.id
-        jumpToMessage(id: match.id, proxy: proxy)
-        quoteHighlightTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_800_000_000)
-            guard !Task.isCancelled else { return }
-            if quoteHighlightMessageID == match.id {
-                quoteHighlightMessageID = nil
-            }
-        }
-    }
-}
-
-/// Zero-size isolated observer that translates composer focus, reply selection,
-/// live draft typing, and iOS keyboard appearance into bottom-scroll requests
-/// without causing `MessageListContentView.body` to subscribe to keystrokes.
-@MainActor
-private struct ComposerScrollObserver: View {
-    let draftModel: ComposerDraftModel?
-    var isTextFieldFocused: FocusState<Bool>.Binding
-    let isActiveTarget: Bool
-    let onComposerTrigger: (MessageListScrollPolicy.ComposerScrollTrigger) -> Void
-
-    var body: some View {
-        Color.clear
-            .frame(width: 0, height: 0)
-            .allowsHitTesting(false)
-            .onChange(of: isTextFieldFocused.wrappedValue) { wasFocused, nowFocused in
-                guard isActiveTarget, !wasFocused, nowFocused else { return }
-                onComposerTrigger(.focusGained)
-            }
-            #if os(iOS)
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
-                guard isActiveTarget, isTextFieldFocused.wrappedValue else { return }
-                onComposerTrigger(.keyboardShown)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
-                guard isActiveTarget, isTextFieldFocused.wrappedValue else { return }
-                onComposerTrigger(.keyboardShown)
-            }
-            #endif
-            .background {
-                if let draftModel {
-                    ComposerDraftScrollObserver(
-                        draftModel: draftModel,
-                        isActiveTarget: isActiveTarget,
-                        onComposerTrigger: onComposerTrigger
-                    )
-                }
-            }
-    }
-}
-
-@MainActor
-private struct ComposerDraftScrollObserver: View {
-    let draftModel: ComposerDraftModel
-    let isActiveTarget: Bool
-    let onComposerTrigger: (MessageListScrollPolicy.ComposerScrollTrigger) -> Void
-
-    var body: some View {
-        Color.clear
-            .frame(width: 0, height: 0)
-            .allowsHitTesting(false)
-            .onChange(of: draftModel.messageText) { oldText, newText in
-                guard isActiveTarget, !newText.isEmpty, newText != oldText else { return }
-                onComposerTrigger(.typing)
-            }
-            .onChange(of: draftModel.replyTarget) { oldTarget, newTarget in
-                guard isActiveTarget, newTarget != nil, newTarget != oldTarget else { return }
-                onComposerTrigger(.replyTargetSelected)
-            }
-    }
 }

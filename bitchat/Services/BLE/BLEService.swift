@@ -144,8 +144,8 @@ final class BLEService: NSObject, @unchecked Sendable {
     var onOutboundMeshPacketForBridge: (@MainActor @Sendable (_ packet: BitchatPacket) -> Void)?
     /// Fired (off-main) when a signature-verified announce is processed —
     /// the bridge courier watch refreshes its tag set on new arrivals.
-    private var _onVerifiedPeerAnnounce: ((_ peerID: PeerID) -> Void)?
-    var onVerifiedPeerAnnounce: ((_ peerID: PeerID) -> Void)? {
+    private var _onVerifiedPeerAnnounce: (@Sendable (_ peerID: PeerID) -> Void)?
+    var onVerifiedPeerAnnounce: (@Sendable (_ peerID: PeerID) -> Void)? {
         get { serviceRefsLock.withLock { _onVerifiedPeerAnnounce } }
         set { setServiceRef(\._onVerifiedPeerAnnounce, to: newValue) }
     }
@@ -153,19 +153,19 @@ final class BLEService: NSObject, @unchecked Sendable {
     #if DEBUG
     // Test-only tap on the outbound pipeline so multi-node tests can ferry
     // packets between in-process service instances.
-    var _test_onOutboundPacket: ((BitchatPacket) -> Void)?
+    var _test_onOutboundPacket: (@Sendable (BitchatPacket) -> Void)?
     /// May block a synthetic CoreBluetooth receive callback immediately
     /// before it hands a packet to `messageQueue`.
-    var _test_beforeReceivePacketHandoff: (() -> Void)?
-    var _test_onReceivePacketHandoff: (() -> Void)?
-    var _test_onPrivateMediaSessionReconciled: ((PeerID) -> Void)?
+    var _test_beforeReceivePacketHandoff: (@Sendable () -> Void)?
+    var _test_onReceivePacketHandoff: (@Sendable () -> Void)?
+    var _test_onPrivateMediaSessionReconciled: (@Sendable (PeerID) -> Void)?
     /// May block in tests to hold the serial message queue immediately before
     /// the deferred private-media admission check.
-    var _test_beforePrivateMediaDeferredSend: ((String) -> Void)?
+    var _test_beforePrivateMediaDeferredSend: (@Sendable (String) -> Void)?
     /// May block the convergence-recovery callback on its global-queue thread
     /// before it enqueues onto `messageQueue`. Tests use this boundary to
     /// force the quarantine-restore handler to win the dispatch race.
-    var _test_beforeHandshakeRecoveryEnqueued: ((PeerID) -> Void)?
+    var _test_beforeHandshakeRecoveryEnqueued: (@Sendable (PeerID) -> Void)?
     #endif
     var selfBroadcastTracker = BLESelfBroadcastTracker()
     let meshTopology = MeshTopologyTracker()

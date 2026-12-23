@@ -52,9 +52,6 @@ let package = Package(
             ],
             resources: [
                 .process("Localizable.xcstrings")
-            ],
-            swiftSettings: [
-                .unsafeFlags(["-strict-concurrency=complete"])
             ]
         ),
         .testTarget(
@@ -82,11 +79,8 @@ let package = Package(
                 // and Android (b7f0b33d) private-DM implementations; prove
                 // receive compatibility independently of the local generator.
                 .process("Nostr/Fixtures")
-            ],
-            swiftSettings: [
-                .unsafeFlags(["-strict-concurrency=complete"])
             ]
         )
     ],
-    swiftLanguageModes: [.v5]
+    swiftLanguageModes: [.v6]
 )
