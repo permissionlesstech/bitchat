@@ -792,6 +792,6 @@ extension RelayWatcher {
     }
 
     internal static func logWarning(_ message: String) {
-        fputs("RelayWatcher warning: \(message)\n", stderr)
+        PushGatewayIO.writeStderr("RelayWatcher warning: \(message)")
     }
 }
