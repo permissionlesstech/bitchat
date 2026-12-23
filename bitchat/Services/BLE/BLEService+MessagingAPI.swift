@@ -716,7 +716,31 @@ extension BLEService {
                     storedURL: storedURL,
                     expectedWipeGeneration: expectedWipeGeneration
                 ) ?? false
+            },
+            authenticatedSigningPublicKey: { [weak self] peerID in
+                self?.authenticatedSigningPublicKey(for: peerID)
             }
+        )
+    }
+
+    /// The signing key bound to a peer's Noise identity inside an
+    /// authenticated Noise session (`AuthenticatedPeerStatePacket`). The
+    /// identity is the peer's Noise static key, taken from its live session
+    /// or else from its announce. Only a key that the peer ID derives from
+    /// is used, so the binding of one identity never answers for another.
+    func authenticatedSigningPublicKey(for peerID: PeerID) -> Data? {
+        let shortPeerID = peerID.toShort()
+        let knownNoiseKeys = [
+            noiseService.getPeerPublicKeyData(shortPeerID),
+            peerRegistry.info(for: shortPeerID)?.noisePublicKey
+        ]
+        guard let noisePublicKey = knownNoiseKeys
+            .compactMap({ $0 })
+            .first(where: { PeerID(publicKey: $0) == shortPeerID }) else {
+            return nil
+        }
+        return identityManager.authenticatedSigningPublicKey(
+            forFingerprint: noisePublicKey.sha256Fingerprint()
         )
     }
     

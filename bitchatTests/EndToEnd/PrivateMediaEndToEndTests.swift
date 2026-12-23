@@ -179,8 +179,9 @@ struct PrivateMediaEndToEndTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let aliceRoot = root.appendingPathComponent("alice", isDirectory: true)
         let bobRoot = root.appendingPathComponent("bob", isDirectory: true)
+        let bobIdentity = MockIdentityManager(MockKeychain())
         let alice = makeService(baseDirectory: aliceRoot)
-        let bob = makeService(baseDirectory: bobRoot)
+        let bob = makeService(baseDirectory: bobRoot, identityManager: bobIdentity)
         alice._test_seedConnectedPeer(
             bob.myPeerID,
             nickname: "Old Bob",
@@ -240,7 +241,18 @@ struct PrivateMediaEndToEndTests {
 
         // Exercise the normal raw receive path with Alice's actual signing
         // key. The migration fallback is accepted because it is directed and
-        // signed; the handler still rejects unsigned/forged raw transfers.
+        // signed with the key that a Noise session with Alice bound to her
+        // Noise identity; the handler still rejects unsigned/forged raw
+        // transfers and a key that only an announce supplied.
+        bob._test_seedConnectedPeer(
+            alice.myPeerID,
+            nickname: "Alice",
+            noisePublicKey: alice.noiseStaticPublicKeyData()
+        )
+        bobIdentity.bindAuthenticatedSigningPublicKey(
+            alice.noiseSigningPublicKeyData(),
+            fingerprint: alice.noiseStaticPublicKeyData().sha256Fingerprint()
+        )
         bob._test_handlePacket(
             raw,
             fromPeerID: alice.myPeerID,
@@ -264,6 +276,146 @@ struct PrivateMediaEndToEndTests {
         #expect(retryDenied)
         #expect(tap.snapshot().filter { $0.type == MessageType.fileTransfer.rawValue }.count == 1)
         _ = cancellable
+    }
+
+    // A directed raw file is shown in the sender's private chat, which names
+    // a Noise identity. An announce carries both of a peer's keys and is
+    // signed with the signing key alone, so it does not show who holds the
+    // Noise key. The file's signature counts for the private chat only when
+    // this device's own Noise session with the sender bound the signing key.
+
+    @Test
+    func directedRawFileSignedWithKeyFromAnnounceOnlyIsNotShown() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("directed-raw-announce-key-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let aliceRoot = root.appendingPathComponent("alice", isDirectory: true)
+        let alice = makeService(
+            baseDirectory: aliceRoot,
+            identityManager: SecureIdentityStateManager(MockKeychain())
+        )
+        let bob = makeService(baseDirectory: root.appendingPathComponent("bob", isDirectory: true))
+        let other = makeService(baseDirectory: root.appendingPathComponent("other", isDirectory: true))
+        let delegate = MessageCaptureDelegate()
+        alice.eventDelegate = delegate
+
+        // The first announce Alice sees for Bob's Noise key names another
+        // peer's signing key and is signed with that key.
+        let announce = try copiedStaticAnnounce(claimedOwner: bob, signedBy: other, capabilities: [])
+        alice._test_handlePacket(announce, fromPeerID: bob.myPeerID, preseedPeer: false)
+        await alice._test_drainAllPipelines()
+        #expect(alice.peerRegistry.snapshotByID[bob.myPeerID]?.signingPublicKey
+            == other.noiseSigningPublicKeyData())
+
+        let file = try directedRawFile(claimedSender: bob, signedBy: other, to: alice)
+        alice._test_handlePacket(file, fromPeerID: bob.myPeerID, preseedPeer: false)
+        await alice._test_drainAllPipelines()
+
+        #expect(!delegate.snapshot().contains { $0.isPrivate && $0.senderPeerID == bob.myPeerID })
+        #expect(delegate.snapshot().isEmpty)
+        #expect(recursivelyStoredFiles(under: aliceRoot).isEmpty)
+    }
+
+    @Test
+    func directedRawFileSignedWithSavedButUnboundKeyIsNotShown() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("directed-raw-saved-key-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let aliceRoot = root.appendingPathComponent("alice", isDirectory: true)
+        let identity = SecureIdentityStateManager(MockKeychain())
+        let alice = makeService(baseDirectory: aliceRoot, identityManager: identity)
+        let bob = makeService(baseDirectory: root.appendingPathComponent("bob", isDirectory: true))
+        let other = makeService(baseDirectory: root.appendingPathComponent("other", isDirectory: true))
+        let delegate = MessageCaptureDelegate()
+        alice.eventDelegate = delegate
+
+        // Alice's saved identity for Bob holds a signing key that no Noise
+        // session bound. An invite link or an earlier announce can leave one.
+        identity.upsertCryptographicIdentity(
+            fingerprint: bob.noiseStaticPublicKeyData().sha256Fingerprint(),
+            noisePublicKey: bob.noiseStaticPublicKeyData(),
+            signingPublicKey: other.noiseSigningPublicKeyData(),
+            claimedNickname: "Bob"
+        )
+
+        let file = try directedRawFile(claimedSender: bob, signedBy: other, to: alice)
+        alice._test_handlePacket(file, fromPeerID: bob.myPeerID, preseedPeer: false)
+        await alice._test_drainAllPipelines()
+
+        #expect(!delegate.snapshot().contains { $0.isPrivate && $0.senderPeerID == bob.myPeerID })
+        #expect(delegate.snapshot().isEmpty)
+        #expect(recursivelyStoredFiles(under: aliceRoot).isEmpty)
+    }
+
+    @Test
+    func directedRawFileSignedWithSessionBoundKeyIsShownInPrivateChat() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("directed-raw-session-key-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let aliceRoot = root.appendingPathComponent("alice", isDirectory: true)
+        let identity = SecureIdentityStateManager(MockKeychain())
+        let alice = makeService(baseDirectory: aliceRoot, identityManager: identity)
+        let bob = makeService(baseDirectory: root.appendingPathComponent("bob", isDirectory: true))
+        let delegate = MessageCaptureDelegate()
+        alice.eventDelegate = delegate
+
+        // A completed Noise session delivers Bob's signing key inside it.
+        try await establishSession(alice: alice, bob: bob)
+        #expect(identity.authenticatedSigningPublicKey(
+            forFingerprint: bob.noiseStaticPublicKeyData().sha256Fingerprint()
+        ) == bob.noiseSigningPublicKeyData())
+
+        let file = try directedRawFile(claimedSender: bob, signedBy: bob, to: alice)
+        alice._test_handlePacket(file, fromPeerID: bob.myPeerID, preseedPeer: false)
+        let shown = await TestHelpers.waitUntil(
+            { delegate.snapshot().count == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+
+        #expect(shown)
+        #expect(delegate.snapshot().first?.isPrivate == true)
+        #expect(delegate.snapshot().first?.senderPeerID == bob.myPeerID)
+        #expect(recursivelyStoredFiles(under: aliceRoot).count == 1)
+    }
+
+    @Test
+    func directedRawFileIsNotShownUnderTheBoundKeyOfAnotherIdentity() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("directed-raw-other-identity-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let aliceRoot = root.appendingPathComponent("alice", isDirectory: true)
+        let identity = SecureIdentityStateManager(MockKeychain())
+        let alice = makeService(baseDirectory: aliceRoot, identityManager: identity)
+        let bob = makeService(baseDirectory: root.appendingPathComponent("bob", isDirectory: true))
+        let other = makeService(baseDirectory: root.appendingPathComponent("other", isDirectory: true))
+        let delegate = MessageCaptureDelegate()
+        alice.eventDelegate = delegate
+
+        // The other peer's signing key is bound to the other peer's own
+        // Noise identity, and Alice's entry for Bob's ID holds that peer's
+        // keys. A binding answers only for the identity the ID derives from.
+        identity.applyAuthenticatedPeerState(
+            fingerprint: other.noiseStaticPublicKeyData().sha256Fingerprint(),
+            noisePublicKey: other.noiseStaticPublicKeyData(),
+            signingPublicKey: other.noiseSigningPublicKeyData(),
+            markPrivateMediaCapable: false
+        )
+        alice._test_seedConnectedPeer(
+            bob.myPeerID,
+            nickname: "Bob",
+            noisePublicKey: other.noiseStaticPublicKeyData()
+        )
+
+        let file = try directedRawFile(claimedSender: bob, signedBy: other, to: alice)
+        alice._test_handlePacket(
+            file,
+            fromPeerID: bob.myPeerID,
+            signingPublicKey: other.noiseSigningPublicKeyData()
+        )
+        await alice._test_drainAllPipelines()
+
+        #expect(delegate.snapshot().isEmpty)
+        #expect(recursivelyStoredFiles(under: aliceRoot).isEmpty)
     }
 
     @Test
@@ -1816,6 +1968,35 @@ struct PrivateMediaEndToEndTests {
             ttl: TransportConfig.messageTTLDefault - 1
         )
         return signer.signPacketForBroadcast(unsigned)
+    }
+
+    /// A raw file addressed to `recipient` that names `claimedSender` as its
+    /// sender and is signed with `signer`'s announcement signing key.
+    private func directedRawFile(
+        claimedSender: BLEService,
+        signedBy signer: BLEService,
+        to recipient: BLEService
+    ) throws -> BitchatPacket {
+        let content = Data("%PDF-1.7\ndirected".utf8)
+        let file = BitchatFilePacket(
+            fileName: "directed.pdf",
+            fileSize: UInt64(content.count),
+            mimeType: "application/pdf",
+            content: content
+        )
+        let unsigned = BitchatPacket(
+            type: MessageType.fileTransfer.rawValue,
+            senderID: Data(hexString: claimedSender.myPeerID.id) ?? Data(),
+            recipientID: Data(hexString: recipient.myPeerID.id),
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1_000),
+            payload: try #require(file.encode()),
+            signature: nil,
+            ttl: TransportConfig.messageTTLDefault,
+            version: 2
+        )
+        let signed = signer.signPacketForBroadcast(unsigned)
+        #expect(signed.signature?.count == 64)
+        return signed
     }
 
     private func recursivelyStoredFiles(under root: URL) -> [URL] {
