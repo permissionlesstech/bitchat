@@ -96,22 +96,14 @@ final class NetworkActivationService {
         mutualFavoritesPublisher = ObservationToken.publisher { FavoritesPersistenceService.shared.mutualFavorites }
         selectedChannelPublisher = ObservationToken.publisher { LocationChannelManager.shared.selectedChannel }
         hasNostrGroupsPublisher = Empty().eraseToAnyPublisher()
-        hasFeedActivityPublisher = Publishers.Merge(
-            NotificationCenter.default.publisher(for: NostrFollowsStore.didChangeNotification)
-                .receive(on: DispatchQueue.main)
-                .compactMap { note -> Void? in
-                    MainActor.assumeIsolated {
-                        (note.object as AnyObject? === NostrFollowsStore.shared) ? () : nil
-                    }
-                },
-            NotificationCenter.default.publisher(for: NostrProfileStore.didChangeNotification)
-                .receive(on: DispatchQueue.main)
-                .compactMap { note -> Void? in
-                    MainActor.assumeIsolated {
-                        (note.object as AnyObject? === NostrProfileStore.shared) ? () : nil
-                    }
-                }
-        ).eraseToAnyPublisher()
+        hasFeedActivityPublisher = ObservationToken.publisher {
+            !NostrFollowsStore.shared.explicitFollows.isEmpty
+                || NostrProfileStore.shared.isPublicHandleEnabled
+        }
+        .dropFirst()
+        .removeDuplicates()
+        .map { _ in () }
+        .eraseToAnyPublisher()
         permissionProvider = { LocationChannelManager.shared.permissionState }
         mutualFavoritesProvider = { FavoritesPersistenceService.shared.mutualFavorites }
         locationChannelSelectedProvider = {

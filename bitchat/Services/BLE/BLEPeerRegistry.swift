@@ -1,7 +1,8 @@
 import BitFoundation
 import Foundation
+import Synchronization
 
-struct BLEPeerInfo: Equatable {
+struct BLEPeerInfo: Equatable, Sendable {
     let peerID: PeerID
     var nickname: String
     var isConnected: Bool
@@ -45,7 +46,7 @@ struct BLEPeerConnectivityChanges: Equatable {
     var removedPeers: [BLERemovedPeer] = []
 }
 
-struct BLEPeerRegistry {
+struct BLEPeerRegistry: Sendable {
     private var peers: [PeerID: BLEPeerInfo] = [:]
     private(set) var connectedCount: Int = 0
     /// Wall-clock time when `connectedCount` last dropped from >0 to 0.
@@ -371,16 +372,15 @@ struct BLEPeerRegistry {
 
 /// Lock-backed shared ownership of the peer registry, readable from any
 /// queue or the main actor without hopping onto a transport queue.
-final class BLEPeerRegistryStore: @unchecked Sendable {
-    private let lock = NSLock()
-    private var registry = BLEPeerRegistry()
+final class BLEPeerRegistryStore: Sendable {
+    private let registry = Mutex(BLEPeerRegistry())
 
-    func read<T>(_ body: (BLEPeerRegistry) -> T) -> T {
-        lock.withLock { body(registry) }
+    func read<T>(_ body: (BLEPeerRegistry) -> sending T) -> T {
+        registry.withLock { body($0) }
     }
 
-    func mutate<T>(_ body: (inout BLEPeerRegistry) -> T) -> T {
-        lock.withLock { body(&registry) }
+    func mutate<T>(_ body: (inout BLEPeerRegistry) -> sending T) -> T {
+        registry.withLock { body(&$0) }
     }
 
     // MARK: - Single-question reads

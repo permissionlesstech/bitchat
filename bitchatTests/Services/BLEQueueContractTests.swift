@@ -82,4 +82,66 @@ struct BLEQueueContractTests {
         let hits = try offenders(matching: "messageQueue.asyncAfter")
         #expect(hits.isEmpty, "Engine delays must use BLEEngineScheduling so tests can drive protocol deadlines with a manual clock: \(hits)")
     }
+
+    @Test func coreBluetoothDelegatesAndPhysicalBuffersStayConfinedToBLELinkLayer() throws {
+        let lines = try Self.bleLines().filter { $0.file.hasPrefix("BLEService") && !$0.waived }
+        let forbiddenTokens = [
+            "CBCentralManagerDelegate",
+            "CBPeripheralDelegate",
+            "CBPeripheralManagerDelegate",
+            "BLERadioControllerDelegate",
+            "BLELinkStateStore(",
+            "BLEOutboundNotificationBuffer<",
+            "BLEOutboundWriteBuffer(",
+            "BLEInboundWriteBuffer(",
+            "BLERadioController("
+        ]
+        var hits: [String] = []
+        for line in lines {
+            let trimmed = line.text.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.hasPrefix("//") else { continue }
+            for token in forbiddenTokens where line.text.contains(token) {
+                hits.append("\(line.file):\(line.number): \(trimmed)")
+            }
+        }
+        #expect(
+            hits.isEmpty,
+            "Physical CoreBluetooth delegates and bleQueue-owned stores must remain isolated inside BLELinkLayer: \(hits)"
+        )
+    }
+
+    @Test func protocolEngineStateStaysConfinedToBLEMeshEngine() throws {
+        let lines = try Self.bleLines().filter { $0.file.hasPrefix("BLEService") && !$0.waived }
+        let forbiddenTokens = [
+            "BLELinkAuthState(",
+            "BLELinkBindings(",
+            "BLECarrierRelayGate(",
+            "BLEIngressLinkRegistry(",
+            "BLENoiseSessionQueues(",
+            "BLEScheduledRelayStore(",
+            "BLEDirectedRelaySpool(",
+            "BLEFragmentAssemblyBuffer(",
+            "BLEOutboundFragmentTransferScheduler(",
+            "BLEAnnounceHandler(",
+            "BLEPublicMessageHandler(",
+            "BLENoisePacketHandler(",
+            "BLEFragmentHandler(",
+            "BLEFileTransferHandler(",
+            "DispatchQueue(label: \"mesh.message\")",
+            "GossipSyncManager.Delegate",
+            "BLELinkLayerDelegate"
+        ]
+        var hits: [String] = []
+        for line in lines {
+            let trimmed = line.text.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.hasPrefix("//") else { continue }
+            for token in forbiddenTokens where line.text.contains(token) {
+                hits.append("\(line.file):\(line.number): \(trimmed)")
+            }
+        }
+        #expect(
+            hits.isEmpty,
+            "Protocol engine state, handlers, and link/gossip delegates must remain isolated inside BLEMeshEngine: \(hits)"
+        )
+    }
 }

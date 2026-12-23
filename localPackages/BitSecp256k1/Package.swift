@@ -40,7 +40,6 @@ let package = Package(
             name: "BitSecp256k1",
             dependencies: ["CLibSecp256k1"],
             swiftSettings: [
-                .enableExperimentalFeature("StrictConcurrency"),
                 .unsafeFlags(["-Osize"], .when(configuration: .release))
             ]
         ),
@@ -49,6 +48,6 @@ let package = Package(
             dependencies: ["BitSecp256k1"]
         )
     ],
-    swiftLanguageModes: [.v5],
+    swiftLanguageModes: [.v6],
     cLanguageStandard: .c89
 )
