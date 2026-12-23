@@ -33,6 +33,7 @@ struct DeviceTokenCheckTests {
         private var issuedTokens: Set<String> = []
         private var outage: Outage?
         private var received: [URLRequest] = []
+        private var duringCheck: (@Sendable () async -> Void)?
 
         func issueToken(_ index: Int) -> String {
             let token = String(repeating: "a", count: 48) + String(format: "%016x", index)
@@ -46,6 +47,19 @@ struct DeviceTokenCheckTests {
 
         func begin(_ outage: Outage) {
             lock.withLock { self.outage = outage }
+        }
+
+        /// Runs once, while the gateway waits for the next answer.
+        func duringNextCheck(_ action: @escaping @Sendable () async -> Void) {
+            lock.withLock { duringCheck = action }
+        }
+
+        func waitForAnswer() async {
+            let action = lock.withLock {
+                defer { duringCheck = nil }
+                return duringCheck
+            }
+            await action?()
         }
 
         var requests: [URLRequest] {
@@ -120,7 +134,10 @@ struct DeviceTokenCheckTests {
                 defaultBundleID: "chat.bitchat",
                 privateKeyPEM: P256.Signing.PrivateKey().pemRepresentation
             ),
-            sendRequest: { request in try fakeAPNs.respond(to: request) }
+            sendRequest: { request in
+                await fakeAPNs.waitForAnswer()
+                return try fakeAPNs.respond(to: request)
+            }
         )
         return PushGatewayRouter(
             store: store,
@@ -284,6 +301,92 @@ struct DeviceTokenCheckTests {
         apns.begin(.noAnswer)
         #expect(try await register(Client(), token: apns.issueToken(2), from: "198.51.100.2", on: router) == 200)
         #expect(store.pubkeyCount == 2)
+    }
+
+    /// Lets the client unregister while the gateway waits for APNs. Returns the status codes.
+    private func registerWithUnregisterDuringCheck(
+        _ client: Client,
+        token: String,
+        apns: FakeAPNs,
+        on router: PushGatewayRouter,
+        sequence: Int = 0
+    ) async throws -> (register: Int, unregister: [Int]) {
+        let body: [String: Any] = ["token": token, "pubkey": client.pubkeyHex]
+        let unregisterRequest = try signedRequest("/v1/unregister", body: body, client: client, from: "198.51.100.1")
+        let unregisterStatus = Recorder<Int>()
+        apns.duringNextCheck {
+            unregisterStatus.append(await router.handle(unregisterRequest, now: Self.now).statusCode)
+        }
+        let status = try await register(client, token: token, from: "198.51.100.1", on: router, sequence: sequence)
+        return (status, unregisterStatus.values)
+    }
+
+    @Test("An unregister during the device token check wins over the first registration")
+    func unregisterDuringCheckWinsOverFirstRegistration() async throws {
+        let apns = FakeAPNs()
+        let store = RegistrationStore(now: { Self.now })
+        let router = try makeRouter(store: store, apns: apns)
+        let client = try Client()
+        let token = apns.issueToken(1)
+
+        let statuses = try await registerWithUnregisterDuringCheck(client, token: token, apns: apns, on: router)
+        #expect(statuses.register == 409)
+        #expect(statuses.unregister == [200])
+        #expect(store.pubkeyCount == 0)
+
+        // The old unregister does not block the next registration.
+        #expect(try await register(client, token: token, from: "198.51.100.1", on: router, sequence: 1) == 200)
+        #expect(store.pubkeyCount == 1)
+    }
+
+    @Test("An unregister during the device token check wins over a refresh")
+    func unregisterDuringCheckWinsOverRefresh() async throws {
+        let apns = FakeAPNs()
+        let store = RegistrationStore(now: { Self.now })
+        let router = try makeRouter(store: store, apns: apns)
+        let client = try Client()
+        let token = apns.issueToken(1)
+        #expect(try await register(client, token: token, from: "198.51.100.1", on: router) == 200)
+
+        let statuses = try await registerWithUnregisterDuringCheck(client, token: token, apns: apns, on: router, sequence: 1)
+        #expect(statuses.register == 409)
+        #expect(statuses.unregister == [200])
+        #expect(store.pubkeyCount == 0)
+    }
+
+    @Test("A registration is not stored when the client disconnects during the device token check", arguments: [true, false])
+    func registrationNotStoredWhenClientDisconnects(apnsAnswers: Bool) async throws {
+        let apns = FakeAPNs()
+        let store = RegistrationStore(now: { Self.now })
+        let router = try makeRouter(store: store, apns: apns)
+        let client = try Client()
+        let token = apns.issueToken(1)
+        if !apnsAnswers {
+            apns.begin(.noAnswer)
+        }
+
+        // The server cancels the task of a request when its client disconnects.
+        apns.duringNextCheck { withUnsafeCurrentTask { $0?.cancel() } }
+        let request = Task { try await register(client, token: token, from: "198.51.100.1", on: router) }
+        #expect(try await request.value == 503)
+        #expect(store.pubkeyCount == 0)
+    }
+
+    @Test("A registration that ends during the device token check gives its hourly place back")
+    func registrationEndedDuringCheckGivesHourlyPlaceBack() async throws {
+        let apns = FakeAPNs()
+        let store = RegistrationStore(now: { Self.now })
+        let router = try makeRouter(store: store, apns: apns, newPubkeyGlobalRatePerHour: 1)
+
+        let unregistered = apns.issueToken(1)
+        #expect(try await registerWithUnregisterDuringCheck(Client(), token: unregistered, apns: apns, on: router).register == 409)
+
+        let disconnected = apns.issueToken(2)
+        apns.duringNextCheck { withUnsafeCurrentTask { $0?.cancel() } }
+        let request = Task { try await register(Client(), token: disconnected, from: "203.0.113.1", on: router) }
+        #expect(try await request.value == 503)
+
+        #expect(try await register(Client(), token: apns.issueToken(3), from: "198.51.100.2", on: router) == 200)
     }
 
     @Test("The device token is checked with one silent push")

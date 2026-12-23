@@ -346,16 +346,31 @@ public final class RegistrationStore: @unchecked Sendable {
         case registered(isNewPubkey: Bool, device: DeviceRegistration)
         case capacityReached
         case tokenLimitReached
+        case unregisteredSince
     }
 
+    /// The time of the last unregister of this pair, while the store still knows it.
+    internal func lastUnregister(ofPubkeyHex pubkeyHex: String, token: String) -> Date? {
+        let pairKey = Self.tombstoneKey(pubkeyHex: pubkeyHex, token: token)
+        return lock.withLock { tombstones[pairKey] }
+    }
+
+    /// Answers `.unregisteredSince` if this pair has an unregister newer than
+    /// `lastKnownUnregister`. A caller that waits before it stores a device needs this,
+    /// because the user can turn push off during the wait.
     public func registerChecked(
         pubkeyHex: String,
         device: DeviceRegistration,
-        now: Date? = nil
+        now: Date? = nil,
+        lastKnownUnregister: Date = .distantFuture
     ) -> RegisterResult {
         let key = pubkeyHex.lowercased()
         let current = now ?? clock()
         return lock.withLock {
+            if let deletedAt = tombstones[Self.tombstoneKey(pubkeyHex: key, token: device.token)],
+               deletedAt > lastKnownUnregister {
+                return .unregisteredSince
+            }
             _ = pruneIfDueLocked(at: current, persistIfChanged: false)
             _ = pruneSinglePubkeyLocked(key, at: current)
             var existed = devicesByPubkey[key]?.isEmpty == false
@@ -417,7 +432,7 @@ public final class RegistrationStore: @unchecked Sendable {
         switch registerChecked(pubkeyHex: pubkeyHex, device: device, now: now) {
         case .registered(let isNewPubkey, _):
             return isNewPubkey
-        case .capacityReached, .tokenLimitReached:
+        case .capacityReached, .tokenLimitReached, .unregisteredSince:
             return false
         }
     }

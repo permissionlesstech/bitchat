@@ -128,9 +128,10 @@ extension PushGatewayRouter {
         }
     }
 
-    /// Gives back the global token of a new pubkey that was not stored because APNs
-    /// rejected its device token. The client's own hourly bucket stays charged, so
-    /// made-up tokens use up the sender's sign-ups and nobody else's.
+    /// Gives back the global token of a new pubkey that was not stored after the device
+    /// token check: APNs rejected the token, the client is gone, or it unregistered.
+    /// The client's own hourly bucket stays charged, so made-up tokens use up the
+    /// sender's sign-ups and nobody else's.
     internal func refundNewPubkeyGlobalToken() {
         guardLock.withLock {
             guard var bucket = newPubkeyGlobalBucket else { return }

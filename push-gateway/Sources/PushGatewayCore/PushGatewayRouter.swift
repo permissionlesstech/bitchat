@@ -600,20 +600,36 @@ public final class PushGatewayRouter: @unchecked Sendable {
                 return HTTPResponse(statusCode: 429, json: ["error": "New registration rate limit exceeded."])
             }
         }
-        if verifyDeviceTokenWithAPNs, await apnsRejectsToken(of: device, now: now) {
-            if !isExistingPubkey {
-                refundNewPubkeyGlobalToken()
+        let lastUnregister = store.lastUnregister(ofPubkeyHex: authPubkey, token: cleanToken) ?? .distantPast
+        if verifyDeviceTokenWithAPNs {
+            if await apnsRejectsToken(of: device, now: now) {
+                if !isExistingPubkey {
+                    refundNewPubkeyGlobalToken()
+                }
+                removeRejectedRegistration(pubkeyHex: authPubkey, token: cleanToken, now: now)
+                return HTTPResponse(statusCode: 400, json: ["error": "APNs does not accept this device token."])
             }
-            removeRejectedRegistration(pubkeyHex: authPubkey, token: cleanToken, now: now)
-            return HTTPResponse(statusCode: 400, json: ["error": "APNs does not accept this device token."])
+            // A cancelled check says nothing about the token, and the client is gone.
+            guard !Task.isCancelled else {
+                if !isExistingPubkey {
+                    refundNewPubkeyGlobalToken()
+                }
+                return HTTPResponse(statusCode: 503, json: ["error": "The registration was cancelled."])
+            }
         }
         let isNew: Bool
         let storedDevice: DeviceRegistration
-        switch store.registerChecked(pubkeyHex: authPubkey, device: device, now: now) {
+        switch store.registerChecked(pubkeyHex: authPubkey, device: device, now: now, lastKnownUnregister: lastUnregister) {
         case .capacityReached:
             return HTTPResponse(statusCode: 503, json: ["error": "Gateway registration capacity reached."])
         case .tokenLimitReached:
             return HTTPResponse(statusCode: 429, json: ["error": "Device token registration limit reached."])
+        case .unregisteredSince:
+            // The user turned push off while the gateway waited for APNs.
+            if !isExistingPubkey {
+                refundNewPubkeyGlobalToken()
+            }
+            return HTTPResponse(statusCode: 409, json: ["error": "The device was unregistered in the meantime."])
         case .registered(let registeredAsNew, let effectiveDevice):
             isNew = registeredAsNew
             storedDevice = effectiveDevice
