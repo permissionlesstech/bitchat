@@ -89,7 +89,7 @@ struct QuotedReplyVerifierTests {
     /// The verifier looks sources up instead of asking `isQuoteSource` for each
     /// pair, so both must give the same answer.
     @Test func lookupFollowsTheRulesOfTheCodec() throws {
-        let contents = ["I agree", "See you\nat noon", "[react:12345678:👍]", "> @bob: earlier\nI agree"]
+        let contents = ["I agree", "See you\nat noon", "[react:12345678:👍]", "> @bob: earlier\nI agree", "> @bob: earlier\n[react:12345678:👍]"]
         let names = ["alice", "al@ice", "> alice", "al: ice", "al ice", "alice#12ab", "alice#12AB", "alice#99ff", "bob", "system"]
         for source in names.flatMap({ name in contents.map { message("1", from: name, $0) } }) {
             for quoted in names.flatMap({ name in contents.map { message("0", from: name, $0) } }) {

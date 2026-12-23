@@ -2081,7 +2081,8 @@ final class InboxPinnedChatsTests: XCTestCase {
             "[voice] 0D84B302-F93A-45D5-986A-CE9196C.m4a",
             "[image] 9F11B2C3-1111-2222-3333-444455556666.jpg",
             "[file] itinerary.pdf",
-            "> @bob: earlier\nSee you at noon"
+            "> @bob: earlier\nSee you at noon",
+            "> @bob: earlier\n[react:12345678:👍]"
         ] {
             for sender in ["alice", "al ice", "al@ice", "alice#12ab"] {
                 let target = MessageReplyTarget(messageID: "m", sender: sender, content: content)

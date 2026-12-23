@@ -46,7 +46,9 @@ final class QuotedReplyVerifier {
     /// look when the timeline cap drops the message it quotes. The sender picks
     /// the ID of a group message, so an ID alone does not prove anything.
     private var verifiedContent: [String: String] = [:]
-    /// Snippets from the last pass, by message ID, with the text they are from.
+    /// Quotes and snippets from the last pass, by message ID, with the text they
+    /// are from. A message can be long, so its text is read only once.
+    private var openQuotes: [String: (content: String, quote: Quote?)] = [:]
     private var snippets: [String: (content: String, snippet: String)] = [:]
 
     /// IDs of the replies in `messages` whose quote is genuine. Our own replies
@@ -61,6 +63,7 @@ final class QuotedReplyVerifier {
             self.contextKey = contextKey
             mark = nil
             verifiedContent = [:]
+            openQuotes = [:]
             snippets = [:]
         }
         let newMark = TimelineMark(
@@ -71,21 +74,26 @@ final class QuotedReplyVerifier {
 
         var verifiedIDs: Set<String> = []
         var stillVerified: [String: String] = [:]
-        var openQuotes: [String: Quote] = [:]
-        for message in messages {
-            guard let reply = MessageInteractionCodec.parseReply(from: message.content) else { continue }
+        var usedQuotes: [String: (content: String, quote: Quote?)] = [:]
+        var quotes: [String: Quote] = [:]
+        for message in messages where message.content.hasPrefix("> @") {
             if verifiedContent[message.id] == message.content {
                 verifiedIDs.insert(message.id)
                 stillVerified[message.id] = message.content
             } else if isCurrentUser(message) {
                 verifiedIDs.insert(message.id)
+            } else if let last = openQuotes[message.id], last.content == message.content {
+                usedQuotes[message.id] = last
+                quotes[message.id] = last.quote
             } else {
-                let (name, suffix) = MessageInteractionCodec.splitQuotedName(reply.quotedSender)
-                openQuotes[message.id] = Quote(source: Source(name: name, snippet: reply.quotedSnippet), suffix: suffix)
+                let quote = Self.quote(in: message.content)
+                usedQuotes[message.id] = (message.content, quote)
+                quotes[message.id] = quote
             }
         }
-        if !openQuotes.isEmpty {
-            for (id, content) in repliesWithSource(openQuotes, in: messages) {
+        openQuotes = usedQuotes
+        if !quotes.isEmpty {
+            for (id, content) in repliesWithSource(quotes, in: messages) {
                 verifiedIDs.insert(id)
                 stillVerified[id] = content
             }
@@ -93,6 +101,12 @@ final class QuotedReplyVerifier {
         verifiedContent = stillVerified
         self.verifiedIDs = verifiedIDs
         return verifiedIDs
+    }
+
+    private static func quote(in content: String) -> Quote? {
+        guard let header = MessageInteractionCodec.parseReplyHeader(from: content) else { return nil }
+        let (name, suffix) = MessageInteractionCodec.splitQuotedName(header.sender)
+        return Quote(source: Source(name: name, snippet: header.snippet), suffix: suffix)
     }
 
     /// Follows the rules of `MessageInteractionCodec.isQuoteSource`, but looks
@@ -120,7 +134,7 @@ final class QuotedReplyVerifier {
             if let last = snippets[message.id], last.content == message.content {
                 entry = last
             } else {
-                entry = (message.content, MessageInteractionCodec.makeSnippet(from: message.content))
+                entry = (message.content, MessageInteractionCodec.quotedSnippet(for: message.content))
             }
             usedSnippets[message.id] = entry
             suffixes[Source(name: author.name, snippet: entry.snippet), default: []].insert(author.suffix)

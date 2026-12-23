@@ -216,7 +216,7 @@ enum MessageInteractionCodec {
             && isUnchangedInQuote(message.sender)
             && isSameName(message.sender, sender)
             && parseReaction(from: message.content) == nil
-            && makeSnippet(from: message.content) == snippet
+            && quotedSnippet(for: message.content) == snippet
     }
 
     /// A phone adds a `#abcd` suffix to a name only while it sees two people with
@@ -266,6 +266,13 @@ enum MessageInteractionCodec {
         return String(collapsed.prefix(maxSnippetLength - 1)) + "…"
     }
 
+    /// The snippet in a quote of a message that says `content`. `MessageReplyTarget`
+    /// shortens the text and `encodeReply` does so again, which can change it once
+    /// more, as in a reply that says `[react:…]`. Phones in use send it this way.
+    static func quotedSnippet(for content: String) -> String {
+        makeSnippet(from: makeSnippet(from: content))
+    }
+
     /// Encodes a quoted reply in a human-readable format that degrades gracefully
     /// on older iOS/Android clients (`> @sender: snippet\nbody`).
     static func encodeReply(to target: MessageReplyTarget, body: String) -> String {
@@ -280,6 +287,14 @@ enum MessageInteractionCodec {
 
     /// Parses a `> @sender: snippet\nbody` reply message back into structured parts.
     static func parseReply(from content: String) -> ParsedReplyContent? {
+        guard let header = parseReplyHeader(from: content) else { return nil }
+        let body = String(content[header.end...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty else { return nil }
+        return ParsedReplyContent(quotedSender: header.sender, quotedSnippet: header.snippet, body: body)
+    }
+
+    /// The first line of a quoted reply, without copying the body, which can be long.
+    static func parseReplyHeader(from content: String) -> (sender: String, snippet: String, end: String.Index)? {
         guard content.hasPrefix("> @"),
               let newlineIndex = content.firstIndex(of: "\n") else {
             return nil
@@ -290,15 +305,8 @@ enum MessageInteractionCodec {
         }
         let sender = String(header[..<colonRange.lowerBound]).trimmingCharacters(in: .whitespaces)
         let snippet = String(header[colonRange.upperBound...]).trimmingCharacters(in: .whitespaces)
-        let body = String(content[content.index(after: newlineIndex)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !sender.isEmpty, !snippet.isEmpty, !body.isEmpty else {
-            return nil
-        }
-        return ParsedReplyContent(
-            quotedSender: sender,
-            quotedSnippet: snippet,
-            body: body
-        )
+        guard !sender.isEmpty, !snippet.isEmpty else { return nil }
+        return (sender, snippet, content.index(after: newlineIndex))
     }
 
     // MARK: - Emoji Reactions
