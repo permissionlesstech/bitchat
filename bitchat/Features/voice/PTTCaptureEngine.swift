@@ -50,9 +50,10 @@ final class PTTCaptureGeneration: Sendable {
 ///   handles delivery to receivers that missed the live stream.
 /// `@unchecked Sendable`: every mutable property is confined to one executor —
 /// the capture `queue` (resampler/encoder/file/counters) or the main actor
-/// (`engine`, `engineStarted`, `sessionToken`, `configChangeObserver`) — so
-/// weak references may cross the `@Sendable` tap/notification closures, which
-/// immediately hop back to the owning executor.
+/// (`engine`, `engineStarted`, `sessionToken`) — and `configChangeObserver`
+/// has its own `Mutex`, so weak references may cross the `@Sendable`
+/// tap/notification closures, which immediately hop back to the owning
+/// executor.
 final class PTTCaptureEngine: @unchecked Sendable {
     /// Hard cap matching `VoiceRecorder.maxRecordingDuration`: past it the
     /// engine keeps running (the UI owns the gesture) but stops encoding.
@@ -76,12 +77,13 @@ final class PTTCaptureEngine: @unchecked Sendable {
     private var encodedFrameCount = 0
     private var running = false
     private var captureStart = Date()
-    /// Whether `engine.start()` succeeded for the current capture
-    /// (see `stopEngineIfStarted`).
+
     private struct ObserverBox: @unchecked Sendable {
         let value: NSObjectProtocol
     }
 
+    /// Whether `engine.start()` succeeded for the current capture
+    /// (see `stopEngineIfStarted`).
     @MainActor private var engineStarted = false
     private let configChangeObserver = Mutex<ObserverBox?>(nil)
     /// Called on the capture queue with each batch of encoded AAC frames.

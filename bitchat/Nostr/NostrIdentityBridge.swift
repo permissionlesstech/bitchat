@@ -5,7 +5,7 @@ import CryptoKit
 import Synchronization
 
 /// Bridge between Noise and Nostr identities
-final class NostrIdentityBridge: @unchecked Sendable {
+final class NostrIdentityBridge: Sendable {
     static let shared = NostrIdentityBridge()
 
     private let keychainService = "chat.bitchat.nostr"

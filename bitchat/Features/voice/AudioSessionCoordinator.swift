@@ -88,7 +88,7 @@ final class AudioSessionCoordinator: @unchecked Sendable {
     ///
     /// `@unchecked` because the stored callbacks are `@MainActor`-isolated
     /// closures (non-Sendable as stored types). Lifecycle state is protected
-    /// by `stateLock`, and callbacks are only ever invoked on the main actor.
+    /// by the `state` mutex, and callbacks are only ever invoked on the main actor.
     final class Token: @unchecked Sendable {
         fileprivate enum CallbackKind: Sendable {
             case interrupted

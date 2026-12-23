@@ -139,7 +139,7 @@ final class PanicWipeCoverageTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 20_000_000)
 
         // Before releasing the in-flight save, `clearAllAssociations()` must remain
-        // blocked on `keyCreationLock` and must NOT run `deleteAll` out of order.
+        // blocked on `keyCreationMutex` and must NOT run `deleteAll` out of order.
         XCTAssertEqual(keychain.events, ["save.start"])
 
         keychain.allowSave.signal()

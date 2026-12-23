@@ -7,10 +7,10 @@ import Tor
 /// before unbounded memory allocation and refusing HTTP redirects before
 /// following them (preventing HTTPS→HTTP downgrades, auth/proof leakage, and
 /// redirect-based SSRF).
-final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+final class BoundedHTTPDataReader: NSObject, URLSessionDataDelegate, Sendable {
     private static let maxValidatedRedirects = 3
 
-    private struct State: @unchecked Sendable {
+    private struct State: Sendable {
         var expectedURL: URL?
         var redirectCount = 0
         var buffer = Data()
