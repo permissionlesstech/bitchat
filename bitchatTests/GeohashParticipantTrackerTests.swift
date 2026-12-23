@@ -621,6 +621,73 @@ struct GeohashParticipantTrackerTests {
         #expect(tracker.visiblePeople.map(\.id) == ["new"])
     }
 
+    @Test func refresh_returnsFalseWhenEmptyOrUnchangedAndTrueWhenClearedByBlocking() async {
+        let tracker = GeohashParticipantTracker()
+        let context = MockParticipantContext()
+        tracker.configure(context: context)
+        tracker.setActiveGeohash("abc123")
+
+        // Empty roster stays unpublished.
+        #expect(!tracker.refresh())
+
+        tracker.recordParticipant(pubkeyHex: "pubkey1")
+        #expect(tracker.refresh())
+        #expect(tracker.visiblePeople.map(\.id) == ["pubkey1"])
+
+        // Unchanged roster returns false and does not bump revisions.
+        let membershipBefore = tracker.visibleMembershipRevision
+        let displayBefore = tracker.visibleDisplayNameRevision
+        #expect(!tracker.refresh())
+        #expect(tracker.visibleMembershipRevision == membershipBefore)
+        #expect(tracker.visibleDisplayNameRevision == displayBefore)
+
+        // Blocking the only visible participant clears visiblePeople on refresh.
+        context.blockedPubkeys.insert("pubkey1")
+        #expect(tracker.refresh())
+        #expect(tracker.visiblePeople.isEmpty)
+        #expect(tracker.visibleMembershipRevision != membershipBefore)
+        #expect(tracker.visibleDisplayNameRevision != displayBefore)
+
+        // Repeated refresh with only blocked entries remains a no-op.
+        #expect(!tracker.refresh())
+    }
+
+    @Test func pruneExpired_returnsFalseWhenClean() async {
+        let tracker = GeohashParticipantTracker(activityCutoff: -300)
+        let now = Date()
+        tracker.recordParticipant(pubkeyHex: "pubkey1", geohash: "geo1", seenAt: now)
+        tracker.recordParticipant(pubkeyHex: "pubkey2", geohash: "geo2", seenAt: now)
+
+        #expect(!tracker.pruneExpired(now: now.addingTimeInterval(60)))
+        #expect(tracker.participantCount(for: "geo1", now: now.addingTimeInterval(60)) == 1)
+        #expect(tracker.participantCount(for: "geo2", now: now.addingTimeInterval(60)) == 1)
+    }
+
+    @Test func enforceParticipantCap_evictsOldestAndPreservesNewest() async {
+        let tracker = GeohashParticipantTracker(activityCutoff: -300)
+        let context = MockParticipantContext()
+        tracker.configure(context: context)
+        tracker.setActiveGeohash("caproom")
+
+        let now = Date()
+        let cap = GeohashParticipantTracker.maxParticipantsPerGeohash
+        for index in 0..<(cap + 10) {
+            let pubkey = String(format: "%064x", index + 1)
+            tracker.recordParticipant(
+                pubkeyHex: pubkey,
+                geohash: "caproom",
+                seenAt: now.addingTimeInterval(Double(index - (cap + 10)) * 0.1)
+            )
+        }
+
+        let newest = String(format: "%064x", cap + 10)
+        let oldestEvicted = String(format: "%064x", 1)
+        let visibleIDs = Set(tracker.getVisiblePeople().map(\.id))
+        #expect(tracker.participantCount(for: "caproom") == cap)
+        #expect(visibleIDs.contains(newest))
+        #expect(!visibleIDs.contains(oldestEvicted))
+    }
+
     // MARK: - GeoPerson Tests
 
     @Test func geoPerson_identifiable() async {
