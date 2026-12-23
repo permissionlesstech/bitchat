@@ -48,7 +48,7 @@ struct AppRuntimeDependencies {
             nostrPrivateKey: nostrPrivateKey
         )
     }
-    var activationAllowed: () -> Bool = { NetworkActivationService.shared.activationAllowed }
+    var activationAllowed: @MainActor @Sendable () -> Bool = { NetworkActivationService.shared.activationAllowed }
     var userTorEnabled: () -> Bool = { NetworkActivationService.shared.userTorEnabled }
     var disconnectNostrRelays: () -> Void = { NostrRelayManager.shared.disconnect() }
     var connectNostrRelays: () -> Void = { NostrRelayManager.shared.connect() }
@@ -59,7 +59,7 @@ struct AppRuntimeDependencies {
     var configurePushExtensionSyncProviders: (
         _ blockedNostrPubkeys: @escaping () -> Set<String>,
         _ isFingerprintBlocked: @escaping (String) -> Bool,
-        _ nostrKeyMapping: @escaping () -> [PeerID: String],
+        _ nostrKeyMapping: @escaping @MainActor () -> [PeerID: String],
         _ isPeerEphemeral: @escaping @MainActor (PeerID) -> Bool
     ) -> Void = { blocked, fpBlocked, keyMap, isEphemeral in
         PushWakeupService.shared.configureExtensionSyncProviders(
@@ -82,7 +82,7 @@ struct AppRuntimeDependencies {
             peerNickname: nickname
         )
     }
-    var hasLinkedDevices: () -> Bool = { DeviceLinkingService.shared.hasLinkedDevices }
+    var hasLinkedDevices: @MainActor @Sendable () -> Bool = { DeviceLinkingService.shared.hasLinkedDevices }
     var syncPendingCashuWithMints: () async -> Void = {
         await CashuWalletStore.shared.syncPendingWithMints(respectingRecoveryBackoff: true)
     }

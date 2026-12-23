@@ -14,6 +14,7 @@
 
 import BitFoundation
 import Foundation
+import Synchronization
 
 /// Detected or preferred wire mode for a remote Nostr public key.
 enum NostrPeerWireMode: String, Codable, Equatable, Sendable {
@@ -34,12 +35,15 @@ enum NostrPeerWireMode: String, Codable, Equatable, Sendable {
 }
 
 /// Thread-safe registry of per-pubkey Nostr DM wire compatibility and kind-10050 DM relays.
-final class NostrPeerInteropStore: @unchecked Sendable {
+final class NostrPeerInteropStore: Sendable {
     static let shared = NostrPeerInteropStore()
 
-    private let lock = NSLock()
-    private var modesByPubkey: [String: NostrPeerWireMode] = [:]
-    private var dmRelaysByPubkey: [String: [String]] = [:]
+    private struct State {
+        var modesByPubkey: [String: NostrPeerWireMode] = [:]
+        var dmRelaysByPubkey: [String: [String]] = [:]
+    }
+
+    private let state = Mutex(State())
     private static let maxTrackedPeers = 1024
     private static let maxRelaysPerPeer = 8
 
@@ -48,19 +52,19 @@ final class NostrPeerInteropStore: @unchecked Sendable {
     func recordMode(_ mode: NostrPeerWireMode, forPubkeyHex pubkeyHex: String) {
         let normalized = pubkeyHex.lowercased()
         guard normalized.count == 64 else { return }
-        lock.withLock {
-            if modesByPubkey.count >= Self.maxTrackedPeers && modesByPubkey[normalized] == nil {
-                if let firstKey = modesByPubkey.keys.first {
-                    modesByPubkey.removeValue(forKey: firstKey)
+        state.withLock { state in
+            if state.modesByPubkey.count >= Self.maxTrackedPeers && state.modesByPubkey[normalized] == nil {
+                if let firstKey = state.modesByPubkey.keys.first {
+                    state.modesByPubkey.removeValue(forKey: firstKey)
                 }
             }
-            modesByPubkey[normalized] = mode
+            state.modesByPubkey[normalized] = mode
         }
     }
 
     func mode(forPubkeyHex pubkeyHex: String) -> NostrPeerWireMode? {
         let normalized = pubkeyHex.lowercased()
-        return lock.withLock { modesByPubkey[normalized] }
+        return state.withLock { $0.modesByPubkey[normalized] }
     }
 
     /// A virtual peer is an account DM when its full key was learned on the
@@ -71,36 +75,36 @@ final class NostrPeerInteropStore: @unchecked Sendable {
     }
 
     func allModes() -> [String: NostrPeerWireMode] {
-        lock.withLock { modesByPubkey }
+        state.withLock { $0.modesByPubkey }
     }
 
     func recordDMRelays(_ relays: [String], forPubkeyHex pubkeyHex: String) {
         let normalized = pubkeyHex.lowercased()
         guard normalized.count == 64 else { return }
         let sanitized = Array(relays.prefix(Self.maxRelaysPerPeer))
-        lock.withLock {
-            if dmRelaysByPubkey.count >= Self.maxTrackedPeers && dmRelaysByPubkey[normalized] == nil {
-                if let firstKey = dmRelaysByPubkey.keys.first {
-                    dmRelaysByPubkey.removeValue(forKey: firstKey)
+        state.withLock { state in
+            if state.dmRelaysByPubkey.count >= Self.maxTrackedPeers && state.dmRelaysByPubkey[normalized] == nil {
+                if let firstKey = state.dmRelaysByPubkey.keys.first {
+                    state.dmRelaysByPubkey.removeValue(forKey: firstKey)
                 }
             }
             if sanitized.isEmpty {
-                dmRelaysByPubkey.removeValue(forKey: normalized)
+                state.dmRelaysByPubkey.removeValue(forKey: normalized)
             } else {
-                dmRelaysByPubkey[normalized] = sanitized
+                state.dmRelaysByPubkey[normalized] = sanitized
             }
         }
     }
 
     func dmRelays(forPubkeyHex pubkeyHex: String) -> [String] {
         let normalized = pubkeyHex.lowercased()
-        return lock.withLock { dmRelaysByPubkey[normalized] ?? [] }
+        return state.withLock { $0.dmRelaysByPubkey[normalized] ?? [] }
     }
 
     func resetForPanic() {
-        lock.withLock {
-            modesByPubkey.removeAll(keepingCapacity: false)
-            dmRelaysByPubkey.removeAll(keepingCapacity: false)
+        state.withLock { state in
+            state.modesByPubkey.removeAll(keepingCapacity: false)
+            state.dmRelaysByPubkey.removeAll(keepingCapacity: false)
         }
     }
 }
