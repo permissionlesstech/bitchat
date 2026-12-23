@@ -20,7 +20,6 @@
 // For more information, see <https://unlicense.org>
 //
 
-import BitNostrCore
 import BitFoundation
 import BitLogger
 import CryptoKit
