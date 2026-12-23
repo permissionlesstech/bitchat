@@ -51,7 +51,7 @@ Only `noiseEncrypted` and `noiseHandshake` packets are padded, toward a 256-byte
 Relaying is a deterministic controlled flood tuned by local connection degree:
 
 * **TTL:** packets originate with TTL 7. Relays clamp: dense graphs (≥ 6 links) cap broadcast TTL at 5; thin chains (≤ 2 links) relay at full incoming depth.
-* **Deduplication:** an LRU seen-set (1000 entries, 5-minute expiry) keyed by sender, timestamp, type, and a payload digest drops duplicates. On a node with three or more connected peers, a scheduled broadcast relay is cancelled when another neighbour relays the same packet first. Fragments and live voice frames are never cancelled.
+* **Deduplication:** an LRU seen-set (1000 entries, 5-minute expiry) keyed by sender, timestamp, type, and a digest of the rest of the packet that relays leave unchanged (version, recipient, route, payload, signature) drops duplicates. The set is filled before a packet is authenticated, so the key covers everything authentication covers: a copy with a stripped signature, another recipient or another route is a different packet, and the real one is still accepted and relayed. TTL and the sync-replay flag are outside the key, because relays change them. On a node with three or more connected peers, a scheduled broadcast relay is cancelled when another neighbour relays the same packet first. Fragments and live voice frames are never cancelled.
 * **Jitter:** relays wait a random 10–220 ms (wider when dense) so duplicate suppression wins often.
 * **Fanout subsetting:** broadcast messages are re-sent to a deterministic, message-ID-seeded subset of links (~log₂ of degree) rather than all of them; announces, fragments, sync packets, and live voice frames use full fanout. Every link and peer that already delivered the packet is excluded (split horizon).
 * **Directed traffic** (handshakes, private messages, courier envelopes) relays deterministically with TTL − 1 and tight jitter, and is never subset.
@@ -62,7 +62,7 @@ Announcements carry up to 10 direct-neighbor IDs, giving each node a shallow top
 
 ### 4.4 Fragmentation
 
-Packets exceeding the link MTU split into ~469-byte fragments (8-byte fragment ID, index/total header) that relay independently and reassemble at each receiving node (128 concurrent assemblies, 30 s timeout, 1 MiB cap).
+Packets exceeding the link MTU split into ~469-byte fragments (8-byte fragment ID, index/total header) that relay independently and reassemble at each receiving node (128 concurrent assemblies, 30 s timeout, 1 MiB cap). A reassembled packet addressed to another peer is not processed: its fragments carry it onward.
 
 ### 4.5 Presence
 

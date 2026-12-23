@@ -17,11 +17,13 @@ struct BLEReceivePipeline {
         precomputedMessageID: String? = nil
     ) -> BLEReceivedPacketContext {
         let senderID = PeerID(hexData: packet.senderID)
-        // Include a payload digest so that distinct packets sharing the same
+        // Include a content digest so that distinct packets sharing the same
         // sender/timestamp(ms)/type are not collapsed as duplicates. The
         // post-handshake flush sends queued messages, delivery and read receipts
         // back-to-back within a single millisecond; without the digest every
-        // packet after the first would be silently dropped.
+        // packet after the first would be silently dropped. The digest also
+        // covers recipient, route and signature, so a forged copy of a packet
+        // is not a duplicate of it.
         let messageID = precomputedMessageID ?? BLEIngressLinkRegistry.messageID(for: packet)
         let messageType = MessageType(rawValue: packet.type)
         let allowSelfSyncReplay = packet.isRSR && packet.ttl == 0 && senderID == localPeerID
