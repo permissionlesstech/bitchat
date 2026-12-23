@@ -147,7 +147,7 @@ final class LocationNotesManager {
             dropExpiredDeferredEvents()
             let deferred = deferredRelayEvents
             deferredRelayEvents.removeAll()
-            for item in deferred where !deletedEventIDs.contains(item.event.id.lowercased()) {
+            for item in deferred {
                 dependencies.rebroadcastToMesh(item.event, item.geohash)
             }
         }
@@ -875,6 +875,7 @@ final class LocationNotesManager {
 
     func recordDeletedEventID(_ id: String) {
         deletedEventIDs.set(id, value: (), refreshOrder: false)
+        deferredRelayEvents.removeAll { $0.event.id.lowercased() == id }
     }
 
     private func recordPendingDeletion(targetID: String, deleterPubkey: String) {

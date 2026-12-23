@@ -866,10 +866,10 @@ struct LocationNotesManagerTests {
         now = start.addingTimeInterval(120)
 
         // Opening the place passes on the newest of what arrived before, once:
-        // 32 posts are kept, of which one was deleted and one has expired.
+        // 32 posts are kept, of which one has expired. The deleted one took no place.
         let placeFeed = pool.acquire("u4pruydq", forViewing: true)
         let secondWindow = pool.acquire("u4pruydq", forViewing: true)
-        #expect(passedToMesh == ["before"] + (1...29).map { "history \($0)" })
+        #expect(passedToMesh == ["before"] + (1...30).map { "history \($0)" })
         passedToMesh = ["before"]
         _ = try receive("viewed")
         #expect(passedToMesh == ["before", "viewed"])
