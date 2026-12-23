@@ -601,10 +601,23 @@ struct BLEServiceHandlersAndCourierTests {
         let recorder = HandlerEventRecorder()
         alice.eventDelegate = recorder
 
-        var emitted: [BitchatPacket] = []
-        let lock = NSLock()
+        final class EmittedPackets: @unchecked Sendable {
+            private let lock = NSLock()
+            private var storage: [BitchatPacket] = []
+
+            func append(_ packet: BitchatPacket) {
+                lock.withLock { storage.append(packet) }
+            }
+
+            func encryptedCount() -> Int {
+                lock.withLock {
+                    storage.filter { $0.type == MessageType.noiseEncrypted.rawValue }.count
+                }
+            }
+        }
+        let emitted = EmittedPackets()
         alice._test_onOutboundPacket = { pkt in
-            lock.withLock { emitted.append(pkt) }
+            emitted.append(pkt)
         }
 
         // 1. Oversized message fails immediately with deliveryStatus .failed.
@@ -656,7 +669,7 @@ struct BLEServiceHandlersAndCourierTests {
             timeout: TestConstants.longTimeout
         )
         #expect(directSent)
-        let encryptedCount = lock.withLock { emitted.filter { $0.type == MessageType.noiseEncrypted.rawValue }.count }
+        let encryptedCount = emitted.encryptedCount()
         #expect(encryptedCount >= 3)
     }
 

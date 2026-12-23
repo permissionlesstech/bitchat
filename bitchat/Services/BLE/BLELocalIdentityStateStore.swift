@@ -1,5 +1,6 @@
 import BitFoundation
 import Foundation
+import Synchronization
 
 struct BLELocalIdentitySnapshot: Equatable, Sendable {
     let peerID: PeerID
@@ -28,29 +29,28 @@ struct BLELocalIdentitySnapshot: Equatable, Sendable {
 /// panic rotation. A snapshot also gives announce construction one consistent
 /// view of the nickname, identity, and advertised capabilities instead of
 /// reading independently mutable properties across queues.
-final class BLELocalIdentityStateStore: @unchecked Sendable {
-    private let lock = NSLock()
-    private var state: BLELocalIdentitySnapshot
+final class BLELocalIdentityStateStore: Sendable {
+    private let state: Mutex<BLELocalIdentitySnapshot>
 
     init(
         peerID: PeerID = PeerID(str: ""),
         nickname: String = "anon"
     ) {
-        state = BLELocalIdentitySnapshot(
+        state = Mutex(BLELocalIdentitySnapshot(
             peerID: peerID,
             peerIDData: Data(hexString: peerID.id) ?? Data(),
             nickname: nickname,
             runtimeCapabilities: [],
             bridgeGeohash: nil
-        )
+        ))
     }
 
     func snapshot() -> BLELocalIdentitySnapshot {
-        lock.withLock { state }
+        state.withLock { $0 }
     }
 
     func setNickname(_ nickname: String) {
-        lock.withLock {
+        state.withLock { state in
             state = BLELocalIdentitySnapshot(
                 peerID: state.peerID,
                 peerIDData: state.peerIDData,
@@ -62,10 +62,11 @@ final class BLELocalIdentityStateStore: @unchecked Sendable {
     }
 
     func replacePeerIdentity(with peerID: PeerID) {
-        lock.withLock {
+        let peerIDData = Data(hexString: peerID.id) ?? Data()
+        state.withLock { state in
             state = BLELocalIdentitySnapshot(
                 peerID: peerID,
-                peerIDData: Data(hexString: peerID.id) ?? Data(),
+                peerIDData: peerIDData,
                 nickname: state.nickname,
                 runtimeCapabilities: state.runtimeCapabilities,
                 bridgeGeohash: state.bridgeGeohash
@@ -76,7 +77,7 @@ final class BLELocalIdentityStateStore: @unchecked Sendable {
     /// Flips a runtime capability bit. Returns whether anything changed.
     @discardableResult
     func setCapability(_ capability: PeerCapabilities, enabled: Bool) -> Bool {
-        lock.withLock {
+        state.withLock { state in
             var capabilities = state.runtimeCapabilities
             if enabled {
                 capabilities.insert(capability)
@@ -98,7 +99,7 @@ final class BLELocalIdentityStateStore: @unchecked Sendable {
     /// Sets the bridged rendezvous cell. Returns whether anything changed.
     @discardableResult
     func setBridgeGeohash(_ cell: String?) -> Bool {
-        lock.withLock {
+        state.withLock { state in
             guard cell != state.bridgeGeohash else { return false }
             state = BLELocalIdentitySnapshot(
                 peerID: state.peerID,

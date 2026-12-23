@@ -23,9 +23,13 @@ extension BLEService: CBCentralManagerDelegate {
     func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
         let restoredPeripherals = (dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral]) ?? []
         guard !isPanicSuspended else {
-            central.stopScan()
-            restoredPeripherals.forEach {
-                central.cancelPeripheralConnection($0)
+            if central.state == .poweredOn {
+                if central.isScanning {
+                    central.stopScan()
+                }
+                restoredPeripherals.forEach {
+                    _ = radio.cancelPeripheralConnection($0, using: central, expected: true)
+                }
             }
             return
         }
@@ -133,6 +137,14 @@ extension BLEService: CBCentralManagerDelegate {
 
             radio.reconcileRestoredPendingConnects()
             radio.pruneExpiredPendingConnects()
+            #if os(iOS)
+            if isAppActive {
+                // `appDidBecomeActive` may have arrived before `.poweredOn`;
+                // clear any restored background pending connects now that
+                // CoreBluetooth accepts cancel commands.
+                radio.cancelStalePendingConnectsSynchronously()
+            }
+            #endif
 
             // Links restored as connected have no characteristic in the new
             // process; without rediscovery they sit connected-but-unusable
@@ -226,17 +238,19 @@ extension BLEService: CBCentralManagerDelegate {
     #endif
 
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
-        extendBackgroundWakeIfNeeded(reason: "discover")
-        radio.handleDiscovery(peripheral, advertisementData: advertisementData, rssi: RSSI)
+        if radio.handleDiscovery(peripheral, advertisementData: advertisementData, rssi: RSSI) {
+            extendBackgroundWakeIfNeeded(reason: "discover")
+        }
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         guard !isPanicSuspended else {
-            central.cancelPeripheralConnection(peripheral)
+            _ = radio.cancelPeripheralConnection(peripheral, using: central, expected: true)
             return
         }
         extendBackgroundWakeIfNeeded(reason: "connect")
         let peripheralID = peripheral.identifier.uuidString
+        radio.notePeripheralConnectionEnded(peripheralID: peripheralID)
 
         #if os(iOS)
         // A connect completing while backgrounded is the wake-on-proximity
@@ -248,6 +262,7 @@ extension BLEService: CBCentralManagerDelegate {
 
         // Update state to connected
         linkStateStore.markConnected(peripheral)
+        radio.updateScanOptionsIfNeeded()
         wakeMaintenanceCadenceIfNeeded()
         
         // Reset backoff state on success
@@ -262,6 +277,7 @@ extension BLEService: CBCentralManagerDelegate {
     
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         let peripheralID = peripheral.identifier.uuidString
+        radio.notePeripheralConnectionEnded(peripheralID: peripheralID)
         extendBackgroundWakeIfNeeded(reason: "disconnect")
         postSubscribeAnnouncePendingPeripherals.remove(peripheralID)
 
@@ -313,6 +329,7 @@ extension BLEService: CBCentralManagerDelegate {
     
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         let peripheralID = peripheral.identifier.uuidString
+        radio.notePeripheralConnectionEnded(peripheralID: peripheralID)
         postSubscribeAnnouncePendingPeripherals.remove(peripheralID)
 
         // Clean up the references: physical now, identity via the port.
@@ -362,7 +379,7 @@ extension BLEService: CBPeripheralDelegate {
             } else {
                 SecureLogger.warning("⚠️ Exhausted GATT service discovery retries for \(peripheral.name ?? "Unknown") - disconnecting", category: .ble)
                 radio.recordDisconnectError(peripheralID: peripheralID, at: Date())
-                centralManager?.cancelPeripheralConnection(peripheral)
+                cancelPeripheralConnectionIfPoweredOn(peripheral)
             }
             return
         }
@@ -371,7 +388,7 @@ extension BLEService: CBPeripheralDelegate {
         guard let services = peripheral.services else {
             SecureLogger.warning("⚠️ No services discovered for \(peripheral.name ?? "Unknown") - disconnecting", category: .ble)
             radio.markNonBitChatPeripheral(peripheralID: peripheralID)
-            centralManager?.cancelPeripheralConnection(peripheral)
+            cancelPeripheralConnectionIfPoweredOn(peripheral)
             return
         }
         
@@ -379,7 +396,7 @@ extension BLEService: CBPeripheralDelegate {
             // Not a BitChat peer (e.g. Apple overflow-area bitmask hash
             // collision) — suppress briefly and never arm pending connects.
             radio.markNonBitChatPeripheral(peripheralID: peripheralID)
-            centralManager?.cancelPeripheralConnection(peripheral)
+            cancelPeripheralConnectionIfPoweredOn(peripheral)
             return
         }
         
@@ -394,13 +411,13 @@ extension BLEService: CBPeripheralDelegate {
         extendBackgroundWakeIfNeeded(reason: "characteristics")
         if let error = error {
             SecureLogger.error("❌ Error discovering characteristics for \(peripheral.name ?? "Unknown"): \(error.localizedDescription) - disconnecting", category: .ble)
-            centralManager?.cancelPeripheralConnection(peripheral)
+            cancelPeripheralConnectionIfPoweredOn(peripheral)
             return
         }
         
         guard let characteristic = service.characteristics?.first(where: { $0.uuid == BLEService.characteristicUUID }) else {
             SecureLogger.warning("⚠️ No matching characteristic found for \(peripheral.name ?? "Unknown") - disconnecting", category: .ble)
-            centralManager?.cancelPeripheralConnection(peripheral)
+            cancelPeripheralConnectionIfPoweredOn(peripheral)
             return
         }
         
