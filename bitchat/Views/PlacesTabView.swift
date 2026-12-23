@@ -417,11 +417,30 @@ struct PlacesTabView<RoomContent: View, TrailingContent: View>: View {
             }
         } else if locationChannelsModel.permissionState == .authorized {
             ThemedCard {
-                HStack(spacing: 10) {
-                    ProgressView()
-                    Text(String(localized: "location_channels.loading_nearby"))
-                        .bitchatFont(size: 13)
-                        .foregroundColor(palette.secondary)
+                if locationChannelsModel.locationLookupFailed {
+                    HStack(spacing: 10) {
+                        Image(systemName: "location.slash")
+                            .foregroundColor(palette.secondary)
+                            .accessibilityHidden(true)
+                        Text(String(localized: "location_channels.location_unavailable", defaultValue: "Unable to find your location right now.", comment: "Shown in Places tab when CoreLocation fails to produce a fix"))
+                            .bitchatFont(size: 13)
+                            .foregroundColor(palette.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 8)
+                        Button(String(localized: "location_notes.action.retry")) {
+                            locationChannelsModel.refreshChannels()
+                        }
+                        .bitchatFont(size: 13, weight: .semibold)
+                        .foregroundColor(palette.accent)
+                        .buttonStyle(.plain)
+                    }
+                } else {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text(String(localized: "location_channels.loading_nearby"))
+                            .bitchatFont(size: 13)
+                            .foregroundColor(palette.secondary)
+                    }
                 }
             }
         }
