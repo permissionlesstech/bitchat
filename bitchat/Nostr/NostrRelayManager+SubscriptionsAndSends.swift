@@ -132,12 +132,13 @@ extension NostrRelayManager {
 
         // Secondary isolated pools (`.nostrCourier`, `.nostrGeo`, gift-wrap
         // pools) open lazily on demand even when `.nostrDM` is already
-        // connected (`isDMRelayConnected`).
+        // connected (`isDMRelayConnected`), or for the wraps of a place when
+        // the inbox of that place is.
         // Allow those isolated sends to open their dedicated sockets within the
         // standard confirmed-send ACK deadline rather than failing solely because
         // the isolated socket hasn't completed its initial PING yet.
         if connectedTargets.isEmpty {
-            guard context != .nostrDM, isDMRelayConnected, !eligiblePoolSet.isEmpty else {
+            guard context != .nostrDM, isInboxConnected(forSendsIn: context), !eligiblePoolSet.isEmpty else {
                 // If an outbound DM finds zero connected AND zero in-flight DM
                 // relays (e.g. all standing relays backed off or hit permanent
                 // DNS/attempt limits during a transient outage), kick immediate
