@@ -58,7 +58,7 @@ final class FavoritesPersistenceService {
     /// (e.g. locked boot) rather than `.itemNotFound`. While true, `saveFavorites()`
     /// refuses to overwrite the Keychain with an incomplete in-memory map so
     /// existing favorites are never clobbered.
-    @ObservationIgnored private var loadUnavailable = false
+    private var loadUnavailable = false
     /// False while the saved favorites could not be read, so `favorites` may
     /// lack peers that are saved.
     var hasLoadedFavorites: Bool { !loadUnavailable }

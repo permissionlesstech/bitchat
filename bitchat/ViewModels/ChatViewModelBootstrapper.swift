@@ -307,6 +307,7 @@ extension ChatViewModelBootstrapper {
         ObservationToken.observe({ [weak viewModel] in
             guard let viewModel else { return }
             _ = FavoritesPersistenceService.shared.favorites
+            _ = FavoritesPersistenceService.shared.hasLoadedFavorites
             _ = viewModel.groupStore.groups
             _ = viewModel.groupStore.hasCompleteRosterState
             _ = viewModel.conversations.conversationIDs
