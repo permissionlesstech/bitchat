@@ -1253,7 +1253,7 @@ final class NostrRelayManagerTests: XCTestCase {
             torIsReady: true,
             torIsForeground: false
         )
-        let defaultRelay = "wss://relay.damus.io"
+        let defaultRelay = NostrRelayManager.builtInRelays[0]
 
         context.manager.subscribe(filter: makeFilter(), id: "queued-default", handler: { _ in })
 
@@ -2903,7 +2903,11 @@ final class NostrRelayManagerTests: XCTestCase {
         }
         XCTAssertTrue(dropped)
         // The built-in relays are untouched by a custom-relay removal.
-        XCTAssertTrue(context.manager.relays.contains { $0.url == "wss://nos.lol" })
+        XCTAssertTrue(
+            NostrRelayManager.builtInRelays.allSatisfy { builtIn in
+                context.manager.relays.contains { $0.url == builtIn }
+            }
+        )
     }
 
     func test_verificationFingerprint_distinguishesUnicodeNormalizedContentAndTagsAndMatchesBridgedNSString() throws {

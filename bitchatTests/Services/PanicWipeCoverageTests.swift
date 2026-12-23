@@ -765,7 +765,7 @@ final class PanicWipeCoverageTests: XCTestCase {
             return .favorite
         }
 
-        sender.sprayCourierMail(
+        sender.engine.sprayCourierMail(
             to: peerID,
             noiseKey: peerNoise.getStaticPublicKeyData(),
             isVerifiedPeer: true
