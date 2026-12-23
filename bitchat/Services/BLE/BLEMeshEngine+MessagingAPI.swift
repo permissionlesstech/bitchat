@@ -3,7 +3,7 @@ import BitLogger
 import CoreBluetooth
 import Foundation
 
-extension BLEService {
+extension BLEMeshEngine {
     // MARK: Messaging
 
     func handlePrivateMediaAdmissionExpiry(_ transferId: String) {
@@ -39,9 +39,7 @@ extension BLEService {
             case let .active(id, workItems):
                 workItems.forEach { $0.cancel() }
                 if let pauseToken {
-                    self.bleQueue.async { [weak self] in
-                        self?.radio.endFragmentScanPause(token: pauseToken)
-                    }
+                    self.emitEffect(.endFragmentScanPause(token: pauseToken))
                 }
                 TransferProgressManager.shared.cancel(id: transferId)
                 SecureLogger.debug("🛑 Cancelled transfer \(id.prefix(8))…", category: .ble)
@@ -69,10 +67,6 @@ extension BLEService {
 
     func sendMessage(_ content: String, mentions: [String], messageID: String, timestamp: Date) {
         sendMessage(content, mentions: mentions, to: nil, messageID: messageID, timestamp: timestamp)
-    }
-    
-    func sendPrivateMessage(_ content: String, to peerID: PeerID, recipientNickname: String, messageID: String) {
-        sendPrivateMessage(content, to: peerID, messageID: messageID)
     }
 
     func sendFileBroadcast(_ filePacket: BitchatFilePacket, transferId: String) {
