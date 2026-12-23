@@ -128,4 +128,30 @@ struct BLESourceRouteWaitTests {
         )
         #expect(isRouted(second))
     }
+
+    /// A favorite notice has no outbox entry. Its receipt can come over
+    /// another transport, and it still ends the wait. A receipt from another
+    /// peer does not.
+    @Test(arguments: [true, false])
+    @MainActor
+    func receiptForAMessageOutsideTheOutboxEndsTheWait(fromTheRecipient: Bool) throws {
+        let ble = try makeService()
+        let router = MessageRouter(transports: [ble])
+
+        let notice = ble.applyRouteIfAvailable(
+            packet(.noiseEncrypted, from: ble, timestamp: 1),
+            to: destination,
+            receiptMessageID: "notice"
+        )
+        #expect(isRouted(notice))
+        router.markDelivered("notice", from: [fromTheRecipient ? destination : hop])
+        ble._test_fenceEngine()
+
+        let next = ble.applyRouteIfAvailable(
+            packet(.noiseEncrypted, from: ble, timestamp: 2),
+            to: destination,
+            receiptMessageID: "next"
+        )
+        #expect(isRouted(next) == fromTheRecipient)
+    }
 }

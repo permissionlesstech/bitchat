@@ -203,7 +203,8 @@ only after the whole transfer.
 The recipient may send the receipt over another transport: current clients
 use a live Nostr relay when they have one. The message outbox then retires
 the message, and the mesh stops waiting for it without counting it for or
-against the route. One case stays open as a result. When a message that the
+against the route. The same holds for a message without an outbox entry, such
+as a favorite notice. One case stays open as a result. When a message that the
 route dropped also reaches the recipient over Nostr inside the window, its
 receipt keeps the route in use; the message itself is delivered. A receipt
 that never reaches the sender, for example because the recipient blocked the
