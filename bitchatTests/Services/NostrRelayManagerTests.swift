@@ -3526,6 +3526,42 @@ final class NostrRelayManagerTests: XCTestCase {
         XCTAssertTrue(reconnected)
     }
 
+    func test_connectToRelay_defersInboundPipelineUntilConnected() async throws {
+        let relayURL = "wss://deferred-pipeline.example"
+        let context = makeContext(permission: .denied)
+        context.sessionFactory.deferPingCompletionsByURL.insert(relayURL)
+
+        context.manager.ensureConnections(to: [relayURL])
+        let initialCreated = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL)?.pendingPingHandlers.count == 1
+        }
+        XCTAssertTrue(initialCreated)
+
+        // While initial ping/handshake is still pending, no inbound verify pipeline task should be running.
+        XCTAssertFalse(context.manager.inboundRouter.hasRunningPipeline(for: relayURL))
+
+        // Failing the connect handshake must tear down without ever starting the pipeline.
+        let failedConnection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+        let failedPing = try XCTUnwrap(failedConnection.popPendingPingHandler())
+        failedPing(NSError(domain: NSURLErrorDomain, code: NSURLErrorBadURL))
+
+        let disconnected = await waitUntil {
+            context.manager.relays.first(where: { $0.url == relayURL })?.reconnectAttempts == 1 &&
+            context.scheduler.scheduled.count == 1
+        }
+        XCTAssertTrue(disconnected)
+        XCTAssertFalse(context.manager.inboundRouter.hasRunningPipeline(for: relayURL))
+
+        // Once a retry actually connects (pong succeeds), the inbound pipeline starts.
+        context.sessionFactory.deferPingCompletionsByURL.remove(relayURL)
+        context.scheduler.runNext()
+        let reconnected = await waitUntil {
+            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true &&
+            context.manager.inboundRouter.hasRunningPipeline(for: relayURL)
+        }
+        XCTAssertTrue(reconnected)
+    }
+
     @MainActor
     func test_torWillRestart_disconnectsActiveRelaysAndReconnectsAfterTorDidBecomeReady() async throws {
         let center = NotificationCenter()
