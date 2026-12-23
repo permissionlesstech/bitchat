@@ -558,6 +558,19 @@ final class NostrRelayManager {
         explicit: TorURLSession.IsolationContext?,
         forEvent event: NostrEvent
     ) -> TorURLSession.IsolationContext {
+        let context = inboxSideIsolationContext(explicit: explicit, forEvent: event)
+        // A gift wrap never travels on a connection that reads an inbox, also
+        // when the caller names that context: see `giftWrapSend`.
+        if event.kind == NostrProtocol.EventKind.giftWrap.rawValue {
+            return context.giftWrapSend
+        }
+        return context
+    }
+
+    private func inboxSideIsolationContext(
+        explicit: TorURLSession.IsolationContext?,
+        forEvent event: NostrEvent
+    ) -> TorURLSession.IsolationContext {
         if let explicit { return explicit }
         if event.kind == NostrProtocol.EventKind.courierDrop.rawValue {
             return .nostrCourier
@@ -761,6 +774,10 @@ final class NostrRelayManager {
         _ context: TorURLSession.IsolationContext,
         pruneSubscriptionIntent: Bool = true
     ) {
+        // The pools that publish this context's gift wraps go with it.
+        for wrapContext in [context.giftWrapSend, context.ownKeyGiftWrapSend] where wrapContext != context {
+            disconnectIsolationContext(wrapContext, pruneSubscriptionIntent: pruneSubscriptionIntent)
+        }
         let matchingKeys = Set(relayIndexByKey.keys.filter { $0.context == context })
             .union(connections.keys.filter { $0.context == context })
             .union(pendingTorConnectionKeys.filter { $0.context == context })

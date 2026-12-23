@@ -128,6 +128,7 @@ extension NostrRelayManager {
         storeConnection(task, for: poolKey)
         idleTeardownTokens.removeValue(forKey: poolKey)
         task.resume()
+        closeGiftWrapSendPoolWhenQuiet(poolKey, connection: task)
 
         let connectionID = ObjectIdentifier(task)
         ensureRelayInboundPipeline(for: poolKey, connectionID: connectionID)

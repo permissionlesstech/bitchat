@@ -1,0 +1,820 @@
+//
+// GiftWrapSendCircuitTests.swift
+// bitchatTests
+//
+// A gift wrap is signed by a one-time key, so the event does not name its
+// sender. The relay connection it travels on can: a relay that sees a wrap
+// arrive on the connection that asked for one account's own wraps (`#p`)
+// knows who sent it. These tests pin the rule that an outgoing wrap never
+// shares a relay connection, and so never a Tor circuit, with a subscription
+// that names this device's own key.
+//
+// This is free and unencumbered software released into the public domain.
+// For more information, see <https://unlicense.org>
+//
+
+import BitFoundation
+import Combine
+import Foundation
+import os
+import Testing
+@testable import Tor
+@testable import bitchat
+
+@Suite("Outgoing gift wraps keep off the connection that reads the inbox")
+struct GiftWrapSendCircuitTests {
+
+    @Test("An account wrap is published on a connection that never asked for the account's own wraps")
+    @MainActor
+    func accountWrapsNeverShareAConnectionWithTheInboxSubscription() async throws {
+        let harness = WrapRelayHarness()
+        let account = try NostrIdentity.generate()
+        let peer = try NostrIdentity.generate()
+        try await harness.openInbox(for: account, id: "chat-messages", context: .nostrDM)
+
+        // The three ways a wrap reaches the relay manager: a confirmed send
+        // and a queued send in the account context, and a send with no context.
+        let confirmed = try NostrProtocol.createPrivateMessage(
+            content: "confirmed", recipientPubkey: peer.publicKeyHex, senderIdentity: account
+        )
+        let queued = try NostrProtocol.createPrivateMessage(
+            content: "queued", recipientPubkey: peer.publicKeyHex, senderIdentity: account
+        )
+        let untagged = try NostrProtocol.createPrivateMessage(
+            content: "untagged", recipientPubkey: peer.publicKeyHex, senderIdentity: account
+        )
+        let accepted = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        harness.manager.sendEventImmediately(confirmed, isolationContext: .nostrDM) { result in
+            accepted.withLock { $0 = result }
+        }
+        harness.manager.sendEvent(queued, isolationContext: .nostrDM)
+        harness.manager.sendEvent(untagged)
+
+        let published = await TestHelpers.waitUntil(
+            { [confirmed, queued, untagged].allSatisfy { harness.registry.isPublished($0.id) } },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(published)
+
+        harness.expectNoWrapOnAConnectionThatAskedForWraps(to: account)
+        let wrapConnections = harness.registry.connections(publishing: confirmed.id)
+        #expect(wrapConnections.allSatisfy { $0.requestIDs().isEmpty })
+        // A different isolation context is a different Tor circuit.
+        #expect(wrapConnections.allSatisfy { $0.context != .nostrDM })
+
+        // The relay's answer on the wrap connection confirms the send.
+        let answering = try #require(wrapConnections.first)
+        try answering.emitOK(eventID: confirmed.id, accepted: true)
+        let confirmedByRelay = await TestHelpers.waitUntil(
+            { accepted.withLock { $0 } == true },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(confirmedByRelay)
+    }
+
+    @Test("A location DM wrap is published apart from the subscription for that location identity's wraps")
+    @MainActor
+    func geohashWrapsNeverShareAConnectionWithTheGeohashInboxSubscription() async throws {
+        let harness = WrapRelayHarness()
+        let geoIdentity = try NostrIdentity.generate()
+        let peer = try NostrIdentity.generate()
+        let geoContext = TorURLSession.IsolationContext.nostrGeo("9q8yy")
+        try await harness.openInbox(for: geoIdentity, id: "dm-geo", context: geoContext)
+
+        let wrap = try NostrProtocol.createPrivateMessage(
+            content: "geo dm", recipientPubkey: peer.publicKeyHex, senderIdentity: geoIdentity
+        )
+        harness.manager.sendEvent(wrap, isolationContext: geoContext)
+
+        let published = await TestHelpers.waitUntil(
+            { harness.registry.isPublished(wrap.id) },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(published)
+
+        harness.expectNoWrapOnAConnectionThatAskedForWraps(to: geoIdentity)
+        let wrapConnections = harness.registry.connections(publishing: wrap.id)
+        #expect(wrapConnections.allSatisfy { $0.requestIDs().isEmpty })
+        #expect(wrapConnections.allSatisfy { $0.context != geoContext && $0.context != .nostrDM })
+    }
+
+    @Test("A wrap waits for its own connection and goes out there once it opens")
+    @MainActor
+    func wrapWaitsForItsOwnConnectionInsteadOfUsingTheInboxSocket() async throws {
+        // Every connection except the inbox pool stalls its opening handshake.
+        let harness = WrapRelayHarness(stallsHandshake: { $0 != .nostrDM })
+        let account = try NostrIdentity.generate()
+        let peer = try NostrIdentity.generate()
+        try await harness.openInbox(for: account, id: "chat-messages", context: .nostrDM)
+
+        let wrap = try NostrProtocol.createPrivateMessage(
+            content: "slow relay", recipientPubkey: peer.publicKeyHex, senderIdentity: account
+        )
+        let accepted = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        harness.manager.sendEventImmediately(wrap, isolationContext: .nostrDM) { result in
+            accepted.withLock { $0 = result }
+        }
+
+        // The inbox pool is connected and the wrap's own pool is not: the wrap waits.
+        harness.expectNoWrapOnAConnectionThatAskedForWraps(to: account)
+        let opening = harness.registry.allConnections().filter { $0.context != .nostrDM }
+        try #require(!opening.isEmpty)
+        #expect(!harness.registry.isPublished(wrap.id))
+        #expect(accepted.withLock { $0 } == nil)
+
+        opening.forEach { $0.completeHandshake() }
+        let published = await TestHelpers.waitUntil(
+            { harness.registry.isPublished(wrap.id) },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(published)
+        harness.expectNoWrapOnAConnectionThatAskedForWraps(to: account)
+
+        let answering = try #require(harness.registry.connections(publishing: wrap.id).first)
+        try answering.emitOK(eventID: wrap.id, accepted: true)
+        let confirmedByRelay = await TestHelpers.waitUntil(
+            { accepted.withLock { $0 } == true },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(confirmedByRelay)
+    }
+
+    @Test("A wrap whose own connection never opens fails and is not sent on the inbox socket")
+    @MainActor
+    func wrapFailsVisiblyWhenItsOwnConnectionNeverOpens() async throws {
+        let harness = WrapRelayHarness(stallsHandshake: { $0 != .nostrDM })
+        let account = try NostrIdentity.generate()
+        let peer = try NostrIdentity.generate()
+        try await harness.openInbox(for: account, id: "chat-messages", context: .nostrDM)
+
+        let wrap = try NostrProtocol.createPrivateMessage(
+            content: "dead relay", recipientPubkey: peer.publicKeyHex, senderIdentity: account
+        )
+        let accepted = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        harness.manager.sendEventImmediately(wrap, isolationContext: .nostrDM) { result in
+            accepted.withLock { $0 = result }
+        }
+
+        // The relay never answers: the confirmed-send deadline reports the failure.
+        harness.scheduler.runPending(delay: TransportConfig.nostrConfirmedSendAckTimeoutSeconds)
+        let failed = await TestHelpers.waitUntil(
+            { accepted.withLock { $0 } == false },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(failed)
+        #expect(!harness.registry.isPublished(wrap.id))
+        harness.expectNoWrapOnAConnectionThatAskedForWraps(to: account)
+    }
+
+    @Test("A copy addressed to the account's own key travels apart from the inbox and from wraps to other people")
+    @MainActor
+    func copyToOwnKeyTravelsApartFromWrapsToOtherPeople() async throws {
+        let harness = WrapRelayHarness()
+        let manager = harness.manager
+        let account = try NostrIdentity.generate()
+        let peer = try NostrIdentity.generate()
+        try await harness.openInbox(for: account, id: "chat-messages", context: .nostrDM)
+
+        let keychain = MockKeychain()
+        let peerNoiseKey = Data(repeating: 0x42, count: 32)
+        let peerID = PeerID(hexData: peerNoiseKey)
+        let relationship = FavoritesPersistenceService.FavoriteRelationship(
+            peerNoisePublicKey: peerNoiseKey,
+            peerNostrPublicKey: peer.npub,
+            peerNickname: "peer",
+            isFavorite: true,
+            theyFavoritedUs: true,
+            favoritedAt: Date(),
+            lastUpdated: Date()
+        )
+        // Wired to the relay manager as `NostrTransport.Dependencies.live` wires it.
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: keychain),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [peerNoiseKey: relationship] },
+                favoriteStatusForNoiseKey: { $0 == peerNoiseKey ? relationship : nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { account },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { manager.sendEvent($0, isolationContext: .nostrDM) },
+                sendEventImmediately: { event, completion in
+                    manager.sendEventImmediately(event, isolationContext: .nostrDM, completion: completion)
+                },
+                scheduleAfter: { _, action in action() },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                sendEventIsolated: { event, context in
+                    manager.sendEvent(event, isolationContext: context)
+                },
+                sendEventImmediatelyIsolated: { event, context, completion in
+                    manager.sendEventImmediately(event, isolationContext: context, completion: completion)
+                }
+            )
+        )
+        // A linked device: each accepted message is followed by a copy to the account's own key.
+        transport.shouldPublishMultiDeviceSelfCopies = { _ in true }
+
+        transport.sendPrivateMessageConfirmed("hello", to: peerID, messageID: "m-1", timestamp: nil) { _, _ in }
+
+        let messagePublished = await TestHelpers.waitUntil(
+            { !harness.registry.wraps(to: peer).isEmpty },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(messagePublished)
+        let message = try #require(harness.registry.wraps(to: peer).first)
+        let answering = try #require(harness.registry.connections(publishing: message.id).first)
+        try answering.emitOK(eventID: message.id, accepted: true)
+
+        let copyPublished = await TestHelpers.waitUntil(
+            { !harness.registry.wraps(to: account).isEmpty },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(copyPublished)
+
+        harness.expectNoWrapOnAConnectionThatAskedForWraps(to: account)
+        // A connection that carries both would show the relay one sender who
+        // follows each message with a wrap to the same key: the sender's own.
+        for connection in harness.registry.allConnections() {
+            let recipients = Set(connection.sentWraps().flatMap(\.recipients))
+            #expect(
+                !(recipients.contains(account.publicKeyHex) && recipients.count > 1),
+                "\(connection.context.rawValue) carries a copy to the account's own key next to a wrap to someone else"
+            )
+        }
+        withExtendedLifetime(transport) {}
+    }
+
+    @Test("A gift-wrap pool closes after an idle period with nothing sent, and the next wrap opens a new one")
+    @MainActor
+    func wrapPoolClosesWhenQuietAndReopensForTheNextWrap() async throws {
+        let harness = WrapRelayHarness()
+        let account = try NostrIdentity.generate()
+        let peer = try NostrIdentity.generate()
+        let wrapContext = TorURLSession.IsolationContext.nostrDM.giftWrapSend
+        let idlePeriod = TransportConfig.nostrIdleRelayTeardownSeconds
+        let relayCount = harness.manager.defaultRelays.count
+        try await harness.openInbox(for: account, id: "chat-messages", context: .nostrDM)
+
+        /// Publishes one wrap and lets every relay accept it. `total` is the
+        /// number of wraps each pool has sent by then.
+        func publishAndSettle(_ content: String, total: Int) async throws -> NostrEvent {
+            let wrap = try NostrProtocol.createPrivateMessage(
+                content: content, recipientPubkey: peer.publicKeyHex, senderIdentity: account
+            )
+            harness.manager.sendEventImmediately(wrap, isolationContext: .nostrDM) { _ in }
+            let written = await TestHelpers.waitUntil(
+                {
+                    let pools = harness.manager.relays.filter { $0.isolationContext == wrapContext }
+                    return pools.count == relayCount && pools.allSatisfy { $0.messagesSent == total }
+                },
+                timeout: TestConstants.settleTimeout
+            )
+            try #require(written)
+            for connection in harness.registry.connections(publishing: wrap.id) {
+                try connection.emitOK(eventID: wrap.id, accepted: true)
+            }
+            let settled = await TestHelpers.waitUntil(
+                { harness.manager.confirmedSends.isEmpty },
+                timeout: TestConstants.settleTimeout
+            )
+            try #require(settled)
+            return wrap
+        }
+        /// Fires the idle check of every open wrap pool and waits until each
+        /// check either closed its pool or armed the next check.
+        func runIdleCheck(expectingOpenPools open: Int) async throws {
+            harness.scheduler.runPending(delay: idlePeriod)
+            let checked = await TestHelpers.waitUntil(
+                {
+                    harness.scheduler.pendingCount(delay: idlePeriod) == open
+                        && harness.manager.relays.filter { $0.isolationContext == wrapContext }.count == open
+                },
+                timeout: TestConstants.settleTimeout
+            )
+            try #require(checked)
+        }
+
+        let first = try await publishAndSettle("first", total: 1)
+        let firstConnections = harness.registry.connections(publishing: first.id)
+        #expect(firstConnections.count == relayCount)
+
+        // The first check after opening never closes the pool.
+        try await runIdleCheck(expectingOpenPools: relayCount)
+        // A wrap sent since the last check keeps the pool for another period.
+        let second = try await publishAndSettle("second", total: 2)
+        try await runIdleCheck(expectingOpenPools: relayCount)
+        #expect(firstConnections.allSatisfy { $0.cancelCount == 0 })
+        #expect(harness.registry.connections(publishing: second.id).allSatisfy { used in
+            firstConnections.contains { $0 === used }
+        })
+
+        // A whole idle period with nothing sent: the pool closes.
+        try await runIdleCheck(expectingOpenPools: 0)
+        #expect(firstConnections.allSatisfy { $0.cancelCount >= 1 })
+        for relay in harness.manager.defaultRelays {
+            #expect(harness.manager.debugActivePoolContexts(for: relay) == [.nostrDM])
+        }
+
+        let third = try await publishAndSettle("third", total: 1)
+        let reopened = harness.registry.connections(publishing: third.id)
+        #expect(reopened.count == relayCount)
+        #expect(reopened.allSatisfy { used in !firstConnections.contains { $0 === used } })
+        harness.expectNoWrapOnAConnectionThatAskedForWraps(to: account)
+    }
+
+    @Test("A pool that opened too late for its wrap is still open when the wrap is sent again")
+    @MainActor
+    func poolThatOpenedTooLateStaysOpenForTheRetry() async throws {
+        let harness = WrapRelayHarness(stallsHandshake: { $0 != .nostrDM })
+        let account = try NostrIdentity.generate()
+        let peer = try NostrIdentity.generate()
+        let relayCount = harness.manager.defaultRelays.count
+        try await harness.openInbox(for: account, id: "chat-messages", context: .nostrDM)
+
+        let wrap = try NostrProtocol.createPrivateMessage(
+            content: "slow relay", recipientPubkey: peer.publicKeyHex, senderIdentity: account
+        )
+        let results = OSAllocatedUnfairLock(initialState: [Bool]())
+        harness.manager.sendEventImmediately(wrap, isolationContext: .nostrDM) { result in
+            results.withLock { $0.append(result) }
+        }
+        // The relays take longer than the confirmed-send deadline to open the pool.
+        harness.scheduler.runPending(delay: TransportConfig.nostrConfirmedSendAckTimeoutSeconds)
+        let gaveUp = await TestHelpers.waitUntil(
+            { results.withLock { $0 } == [false] },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(gaveUp)
+        let opening = harness.registry.allConnections().filter { $0.context != .nostrDM }
+        opening.forEach { $0.completeHandshake() }
+        let connected = await TestHelpers.waitUntil(
+            {
+                let pools = harness.manager.relays.filter { $0.isolationContext.isGiftWrapSend }
+                return pools.count == relayCount && pools.allSatisfy(\.isConnected)
+            },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(connected)
+
+        // The idle check finds the pool open and nothing sent. It keeps it:
+        // the wrap it opened for comes back.
+        let idlePeriod = TransportConfig.nostrIdleRelayTeardownSeconds
+        harness.scheduler.runPending(delay: idlePeriod)
+        let checked = await TestHelpers.waitUntil(
+            { harness.scheduler.pendingCount(delay: idlePeriod) == relayCount },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(checked)
+        #expect(opening.allSatisfy { $0.cancelCount == 0 })
+
+        harness.manager.sendEventImmediately(wrap, isolationContext: .nostrDM) { result in
+            results.withLock { $0.append(result) }
+        }
+        // The retry goes out at once, on the connections that were opened for it.
+        #expect(harness.registry.connections(publishing: wrap.id).count == relayCount)
+        #expect(harness.registry.connections(publishing: wrap.id).allSatisfy { used in
+            opening.contains { $0 === used }
+        })
+        harness.expectNoWrapOnAConnectionThatAskedForWraps(to: account)
+    }
+
+    @Test("A wrap sent while every gift-wrap pool waits out a reconnect backoff retries them at once")
+    @MainActor
+    func wrapRetriesBackedOffPoolsInsteadOfWaitingOutTheBackoff() async throws {
+        let harness = WrapRelayHarness()
+        let account = try NostrIdentity.generate()
+        let peer = try NostrIdentity.generate()
+        try await harness.openInbox(for: account, id: "chat-messages", context: .nostrDM)
+
+        let first = try NostrProtocol.createPrivateMessage(
+            content: "first", recipientPubkey: peer.publicKeyHex, senderIdentity: account
+        )
+        harness.manager.sendEvent(first, isolationContext: .nostrDM)
+        let relayCount = harness.manager.defaultRelays.count
+        let opened = await TestHelpers.waitUntil(
+            { harness.registry.connections(publishing: first.id).count == relayCount },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(opened)
+
+        // Every relay drops the pool. The reconnect timers are held back, as
+        // they would be for the length of the backoff.
+        let dropped = harness.registry.connections(publishing: first.id)
+        dropped.forEach { $0.failReceive(URLError(.networkConnectionLost)) }
+        let backedOff = await TestHelpers.waitUntil(
+            {
+                let pools = harness.manager.relays.filter { $0.isolationContext.isGiftWrapSend }
+                return pools.count == relayCount && pools.allSatisfy { $0.reconnectAttempts == 1 }
+            },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(backedOff)
+
+        let second = try NostrProtocol.createPrivateMessage(
+            content: "second", recipientPubkey: peer.publicKeyHex, senderIdentity: account
+        )
+        harness.manager.sendEventImmediately(second, isolationContext: .nostrDM) { _ in }
+        let published = await TestHelpers.waitUntil(
+            { harness.registry.isPublished(second.id) },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(published)
+        harness.expectNoWrapOnAConnectionThatAskedForWraps(to: account)
+    }
+
+    @Test("Leaving a location closes the pool that published its wraps and leaves the account's pool open")
+    @MainActor
+    func leavingALocationClosesItsWrapPool() async throws {
+        let harness = WrapRelayHarness()
+        let account = try NostrIdentity.generate()
+        let geoIdentity = try NostrIdentity.generate()
+        let peer = try NostrIdentity.generate()
+        let geoContext = TorURLSession.IsolationContext.nostrGeo("9q8yy")
+        try await harness.openInbox(for: geoIdentity, id: "dm-geo", context: geoContext)
+
+        let geoWrap = try NostrProtocol.createPrivateMessage(
+            content: "geo", recipientPubkey: peer.publicKeyHex, senderIdentity: geoIdentity
+        )
+        let accountWrap = try NostrProtocol.createPrivateMessage(
+            content: "account", recipientPubkey: peer.publicKeyHex, senderIdentity: account
+        )
+        harness.manager.sendEvent(geoWrap, isolationContext: geoContext)
+        harness.manager.sendEvent(accountWrap, isolationContext: .nostrDM)
+        let published = await TestHelpers.waitUntil(
+            { harness.registry.isPublished(geoWrap.id) && harness.registry.isPublished(accountWrap.id) },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(published)
+
+        harness.manager.disconnectIsolationContext(geoContext)
+
+        #expect(harness.registry.connections(publishing: geoWrap.id).allSatisfy { $0.cancelCount >= 1 })
+        #expect(harness.registry.connections(publishing: accountWrap.id).allSatisfy { $0.cancelCount == 0 })
+    }
+
+    @Test("A gift-wrap context refuses a subscription")
+    @MainActor
+    func wrapContextRefusesSubscriptions() throws {
+        let harness = WrapRelayHarness()
+        let account = try NostrIdentity.generate()
+        let wrapContext = TorURLSession.IsolationContext.nostrDM.giftWrapSend
+
+        var ended = false
+        harness.manager.subscribe(
+            filter: .giftWrapsFor(pubkey: account.publicKeyHex),
+            id: "misrouted",
+            isolationContext: wrapContext,
+            handler: { _ in },
+            onEOSE: { ended = true }
+        )
+
+        #expect(ended)
+        #expect(!harness.manager.hasRegisteredSubscription(id: "misrouted"))
+        #expect(harness.registry.allConnections().allSatisfy { $0.context != wrapContext })
+    }
+
+    @Test("Each inbox context has gift-wrap contexts of its own")
+    func wrapContextsAreDistinctPerInboxContext() {
+        let account = TorURLSession.IsolationContext.nostrDM
+        let place = TorURLSession.IsolationContext.nostrGeo("9q8yy")
+        // "dm" is a valid two-character geohash.
+        let dmGeohash = TorURLSession.IsolationContext.nostrGeo("dm")
+        let wrapContexts = [
+            account.giftWrapSend, account.ownKeyGiftWrapSend,
+            place.giftWrapSend, place.ownKeyGiftWrapSend,
+            dmGeohash.giftWrapSend, dmGeohash.ownKeyGiftWrapSend
+        ]
+
+        #expect(Set(wrapContexts + [account, place, dmGeohash]).count == wrapContexts.count + 3)
+        for context in wrapContexts {
+            #expect(context.isGiftWrapSend)
+            // The relay manager applies the rule to whatever context a caller
+            // names, so a gift-wrap context must map to itself.
+            #expect(context.giftWrapSend == context)
+            #expect(context.ownKeyGiftWrapSend == context)
+        }
+        #expect(![account, place, dmGeohash].contains { $0.isGiftWrapSend })
+        #expect(TorURLSession.IsolationContext.nostrCourier.giftWrapSend == .nostrCourier)
+        #expect(TorURLSession.IsolationContext.nostrFeed.giftWrapSend == .nostrFeed)
+    }
+}
+
+// MARK: - Harness
+
+/// A relay manager over mock relay sessions, one per Tor isolation context, so
+/// a test can see which connection carried which frame.
+@MainActor
+private final class WrapRelayHarness {
+    let registry: WrapSessionRegistry
+    let scheduler: ManualRelayScheduler
+    let manager: NostrRelayManager
+
+    init(stallsHandshake: @escaping @Sendable (TorURLSession.IsolationContext) -> Bool = { _ in false }) {
+        let registry = WrapSessionRegistry(stallsHandshake: stallsHandshake)
+        let scheduler = ManualRelayScheduler()
+        self.registry = registry
+        self.scheduler = scheduler
+        self.manager = NostrRelayManager(
+            dependencies: NostrRelayManagerDependencies(
+                activationAllowed: { true },
+                userTorEnabled: { true },
+                hasMutualFavorites: { true },
+                hasLocationPermission: { true },
+                mutualFavoritesPublisher: Just(Set([Data([0x01])])).eraseToAnyPublisher(),
+                locationPermissionPublisher: Just(.authorized).eraseToAnyPublisher(),
+                torEnforced: { true },
+                torIsReady: { true },
+                torIsForeground: { true },
+                awaitTorReady: { $0(true) },
+                makeSession: { registry.session(for: .nostrDM) },
+                scheduleAfter: { delay, action in scheduler.schedule(delay, action) },
+                now: { Date() },
+                jitterUnit: { 0.5 },
+                notificationCenter: NotificationCenter(),
+                customRelays: { [] },
+                makeSessionForContext: { registry.session(for: $0) }
+            )
+        )
+        // A stalled handshake stays stalled until the test completes it.
+        manager.connectPingTimeoutSeconds = 0
+    }
+
+    /// Subscribes for the wraps addressed to `identity`, as the account inbox
+    /// and the location DM inbox do, and waits until every default relay got
+    /// the request.
+    func openInbox(
+        for identity: NostrIdentity,
+        id: String,
+        context: TorURLSession.IsolationContext
+    ) async throws {
+        manager.subscribe(
+            filter: .giftWrapsFor(pubkey: identity.publicKeyHex),
+            id: id,
+            isolationContext: context,
+            handler: { _ in }
+        )
+        let relayCount = manager.defaultRelays.count
+        let requested = await TestHelpers.waitUntil(
+            { [registry, manager] in
+                manager.isDMRelayConnected
+                    && registry.allConnections()
+                        .filter { $0.requestedRecipientKeys().contains(identity.publicKeyHex) }
+                        .count == relayCount
+            },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(requested)
+    }
+
+    /// The rule under test: a connection that named `identity`'s key in a
+    /// subscription publishes no gift wrap.
+    func expectNoWrapOnAConnectionThatAskedForWraps(
+        to identity: NostrIdentity,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        let inboxConnections = registry.allConnections()
+            .filter { $0.requestedRecipientKeys().contains(identity.publicKeyHex) }
+        #expect(!inboxConnections.isEmpty, sourceLocation: sourceLocation)
+        for connection in inboxConnections {
+            #expect(
+                connection.sentWraps().isEmpty,
+                "the \(connection.context.rawValue) connection to \(connection.url) asked for this key's wraps and published a wrap",
+                sourceLocation: sourceLocation
+            )
+        }
+    }
+}
+
+/// Collects what the relay manager schedules so a test decides when a timer fires.
+private final class ManualRelayScheduler: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: [(delay: TimeInterval, action: @Sendable () -> Void)] = []
+
+    func schedule(_ delay: TimeInterval, _ action: @escaping @Sendable () -> Void) {
+        lock.withLock { pending.append((delay, action)) }
+    }
+
+    func pendingCount(delay: TimeInterval) -> Int {
+        lock.withLock { pending.filter { $0.delay == delay }.count }
+    }
+
+    func runPending(delay: TimeInterval) {
+        let due = lock.withLock { () -> [@Sendable () -> Void] in
+            let due = pending.filter { $0.delay == delay }.map(\.action)
+            pending.removeAll { $0.delay == delay }
+            return due
+        }
+        due.forEach { $0() }
+    }
+}
+
+private final class WrapSessionRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private let stallsHandshake: @Sendable (TorURLSession.IsolationContext) -> Bool
+    private var sessions: [TorURLSession.IsolationContext: WrapMockSession] = [:]
+
+    init(stallsHandshake: @escaping @Sendable (TorURLSession.IsolationContext) -> Bool) {
+        self.stallsHandshake = stallsHandshake
+    }
+
+    func session(for context: TorURLSession.IsolationContext) -> WrapMockSession {
+        lock.withLock {
+            if let existing = sessions[context] { return existing }
+            let created = WrapMockSession(context: context, stallsHandshake: stallsHandshake(context))
+            sessions[context] = created
+            return created
+        }
+    }
+
+    func allConnections() -> [WrapMockConnection] {
+        lock.withLock { Array(sessions.values) }.flatMap { $0.connections() }
+    }
+
+    func connections(publishing eventID: String) -> [WrapMockConnection] {
+        allConnections().filter { $0.sentEventIDs().contains(eventID) }
+    }
+
+    func isPublished(_ eventID: String) -> Bool {
+        !connections(publishing: eventID).isEmpty
+    }
+
+    func wraps(to identity: NostrIdentity) -> [WrapMockConnection.SentEvent] {
+        allConnections().flatMap { $0.sentWraps() }.filter { $0.recipients.contains(identity.publicKeyHex) }
+    }
+}
+
+private final class WrapMockSession: NostrRelaySessionProtocol, @unchecked Sendable {
+    private let context: TorURLSession.IsolationContext
+    private let stallsHandshake: Bool
+    private let lock = NSLock()
+    private var opened: [WrapMockConnection] = []
+
+    init(context: TorURLSession.IsolationContext, stallsHandshake: Bool) {
+        self.context = context
+        self.stallsHandshake = stallsHandshake
+    }
+
+    func webSocketTask(with url: URL) -> NostrRelayConnectionProtocol {
+        lock.withLock {
+            let connection = WrapMockConnection(
+                context: context,
+                url: url.absoluteString,
+                stallsHandshake: stallsHandshake
+            )
+            opened.append(connection)
+            return connection
+        }
+    }
+
+    func connections() -> [WrapMockConnection] {
+        lock.withLock { opened }
+    }
+}
+
+private final class WrapMockConnection: NostrRelayConnectionProtocol, @unchecked Sendable {
+    struct SentEvent {
+        let id: String
+        let kind: Int
+        /// The values of the event's `p` tags.
+        let recipients: [String]
+    }
+
+    let context: TorURLSession.IsolationContext
+    let url: String
+    private let stallsHandshake: Bool
+    private let lock = NSLock()
+    private var cancels = 0
+    private var sentFrames: [String] = []
+    private var stalledPong: (@Sendable (Error?) -> Void)?
+    private var receiveHandler: (@Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void)?
+    private var queuedInbound: [Result<URLSessionWebSocketTask.Message, Error>] = []
+
+    init(context: TorURLSession.IsolationContext, url: String, stallsHandshake: Bool) {
+        self.context = context
+        self.url = url
+        self.stallsHandshake = stallsHandshake
+    }
+
+    var cancelCount: Int { lock.withLock { cancels } }
+
+    func resume() {}
+
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        lock.withLock { cancels += 1 }
+    }
+
+    func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping @Sendable (Error?) -> Void) {
+        if case .string(let text) = message {
+            lock.withLock { sentFrames.append(text) }
+        }
+        completionHandler(nil)
+    }
+
+    func receive(completionHandler: @escaping @Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void) {
+        let immediate: Result<URLSessionWebSocketTask.Message, Error>? = lock.withLock {
+            if !queuedInbound.isEmpty {
+                return queuedInbound.removeFirst()
+            }
+            receiveHandler = completionHandler
+            return nil
+        }
+        if let immediate {
+            completionHandler(immediate)
+        }
+    }
+
+    func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void) {
+        let stalled = lock.withLock { () -> Bool in
+            guard stallsHandshake, stalledPong == nil else { return false }
+            stalledPong = pongReceiveHandler
+            return true
+        }
+        if !stalled {
+            pongReceiveHandler(nil)
+        }
+    }
+
+    /// Answers the opening ping that a stalled connection held back.
+    func completeHandshake() {
+        let pong = lock.withLock { () -> (@Sendable (Error?) -> Void)? in
+            defer { stalledPong = nil }
+            return stalledPong
+        }
+        pong?(nil)
+    }
+
+    func emitOK(eventID: String, accepted: Bool) throws {
+        let data = try JSONSerialization.data(withJSONObject: ["OK", eventID, accepted, ""])
+        deliver(.success(.data(data)))
+    }
+
+    /// The relay drops the connection.
+    func failReceive(_ error: Error) {
+        deliver(.failure(error))
+    }
+
+    private func deliver(_ result: Result<URLSessionWebSocketTask.Message, Error>) {
+        let handler = lock.withLock { () -> (@Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void)? in
+            if let current = receiveHandler {
+                receiveHandler = nil
+                return current
+            }
+            queuedInbound.append(result)
+            return nil
+        }
+        handler?(result)
+    }
+
+    private func frames() -> [[Any]] {
+        lock.withLock { sentFrames }.compactMap { raw in
+            guard let data = raw.data(using: .utf8) else { return nil }
+            return try? JSONSerialization.jsonObject(with: data) as? [Any]
+        }
+    }
+
+    func sentEvents() -> [SentEvent] {
+        frames().compactMap { frame in
+            guard frame.count >= 2,
+                  frame[0] as? String == "EVENT",
+                  let event = frame[1] as? [String: Any],
+                  let id = event["id"] as? String,
+                  let kind = event["kind"] as? Int else {
+                return nil
+            }
+            let tags = event["tags"] as? [[String]] ?? []
+            return SentEvent(
+                id: id,
+                kind: kind,
+                recipients: tags.filter { $0.count >= 2 && $0[0] == "p" }.map { $0[1] }
+            )
+        }
+    }
+
+    func sentEventIDs() -> [String] {
+        sentEvents().map(\.id)
+    }
+
+    func sentWraps() -> [SentEvent] {
+        sentEvents().filter { $0.kind == NostrProtocol.EventKind.giftWrap.rawValue }
+    }
+
+    /// The ids of the subscriptions this connection asked for.
+    func requestIDs() -> [String] {
+        frames().compactMap { frame in
+            guard frame.count >= 2, frame[0] as? String == "REQ" else { return nil }
+            return frame[1] as? String
+        }
+    }
+
+    /// Every key this connection named in a `#p` filter.
+    func requestedRecipientKeys() -> Set<String> {
+        var keys = Set<String>()
+        for frame in frames() where frame.count >= 3 && frame[0] as? String == "REQ" {
+            for filter in frame.dropFirst(2) {
+                keys.formUnion((filter as? [String: Any])?["#p"] as? [String] ?? [])
+            }
+        }
+        return keys
+    }
+}

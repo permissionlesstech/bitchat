@@ -44,6 +44,7 @@ extension NostrRelayManager {
         let requestedRelays = relayUrls ?? defaultRelays
         let targetRelays = allowedRelayList(from: requestedRelays)
         guard !targetRelays.isEmpty else { return }
+        recoverGiftWrapSendPoolsIfBackedOff(in: context)
         ensureConnections(to: targetRelays, isolationContext: context)
 
         let now = dependencies.now()
@@ -112,14 +113,16 @@ extension NostrRelayManager {
         if shouldUseTor && dependencies.torEnforced() && !dependencies.torIsReady() {
             // Kick dormant/unstarted Tor and arm pending DM connections so a
             // user sending while queued always wakes the Tor/relay pipeline.
-            if context == .nostrDM, !targetRelays.isEmpty {
+            // A wrap arms the inbox pools: its own pool opens when it is sent.
+            if context.carriesAccountDMs, !targetRelays.isEmpty {
                 dependencies.ensureTorRunning?()
-                ensureConnections(to: targetRelays, isolationContext: context)
+                ensureConnections(to: targetRelays, isolationContext: .nostrDM)
             }
             completion(false)
             return
         }
 
+        recoverGiftWrapSendPoolsIfBackedOff(in: context)
         let targetPools = targetRelays.map { RelayPoolKey(url: $0, context: context) }
         let connectedTargets = targetPools.compactMap { poolKey -> (RelayPoolKey, NostrRelayConnectionProtocol)? in
             guard let connection = connectedConnection(for: poolKey) else { return nil }
@@ -127,8 +130,9 @@ extension NostrRelayManager {
         }
         let eligiblePoolSet = Set(targetPools.filter { !isPermanentlyFailed($0) })
 
-        // Secondary isolated pools (`.nostrCourier`, `.nostrGeo`) open lazily
-        // on demand even when `.nostrDM` is already connected (`isDMRelayConnected`).
+        // Secondary isolated pools (`.nostrCourier`, `.nostrGeo`, gift-wrap
+        // pools) open lazily on demand even when `.nostrDM` is already
+        // connected (`isDMRelayConnected`).
         // Allow those isolated sends to open their dedicated sockets within the
         // standard confirmed-send ACK deadline rather than failing solely because
         // the isolated socket hasn't completed its initial PING yet.
@@ -138,7 +142,7 @@ extension NostrRelayManager {
                 // relays (e.g. all standing relays backed off or hit permanent
                 // DNS/attempt limits during a transient outage), kick immediate
                 // recovery (rate-limited) instead of silently staying dead.
-                if context == .nostrDM,
+                if context.carriesAccountDMs,
                    !targetRelays.isEmpty,
                    !connections.keys.contains(where: { $0.context == .nostrDM }) {
                     let now = dependencies.now()
@@ -603,6 +607,13 @@ extension NostrRelayManager {
                 forFilter: filter,
                 encodedRequestData: message
             )
+            // A subscription names keys. The pools that publish gift wraps
+            // must never carry one.
+            guard !resolvedContext.isGiftWrapSend else {
+                SecureLogger.error("❌ Refused subscription id=\(id): \(resolvedContext.rawValue) only publishes", category: .nostr)
+                onEOSE?()
+                return
+            }
             let usesDefaultRelays = (relayUrls == nil)
             let baseUrls = relayUrls ?? defaultRelays
             let desiredUrls = allowedRelayList(from: baseUrls)
