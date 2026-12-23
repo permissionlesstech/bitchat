@@ -599,6 +599,83 @@ struct BLEFragmentHandlerTests {
         #expect(onlyOneAskedRig.reinjectedPackets.isEmpty)
     }
 
+    @Test
+    func cooperativeMultiPeerBoundRSRAcceptsEarlyResponderAfterIdleWindowExpires() throws {
+        let author = PeerID(str: "99AABBCCDDEEFF00")
+        let responderA = remotePeerID
+        let responderB = PeerID(str: "8877665544332211")
+
+        let reply = BitchatPacket(
+            type: MessageType.fileTransfer.rawValue,
+            senderID: Data(hexString: author.id) ?? Data(),
+            recipientID: nil,
+            timestamp: SyncReplyRig.nowMs - 3_600_000,
+            payload: Self.incompressiblePayload(count: 2_000),
+            signature: nil,
+            ttl: 0,
+            isRSR: false
+        )
+        let train = try fragments(of: reply, claimedSender: author, isRSR: true, servedTo: localPeerID)
+        try #require(train.count >= 4)
+
+        // 1. Both responders are asked at t = 0; responderA delivers chunk 0 at t = 5s and leaves
+        // range while responderB streams the remaining chunks through t = 60s (even after cleanup
+        // evicts responderA's idle 30s entry at t = 40s).
+        let rig = SyncReplyRig()
+        rig.requestSyncManager.registerRequest(to: responderA)
+        rig.requestSyncManager.registerRequest(to: responderB)
+        let handler = makeHandler(rig: rig)
+
+        rig.currentNowMs = SyncReplyRig.nowMs + 5_000
+        #expect(ingest([train[0]], boundPeerID: responderA, rig: rig, handler: handler) == 1)
+
+        rig.currentNowMs = SyncReplyRig.nowMs + 25_000
+        #expect(ingest([train[1]], boundPeerID: responderB, rig: rig, handler: handler) == 1)
+
+        rig.currentNowMs = SyncReplyRig.nowMs + 40_000
+        rig.requestSyncManager.cleanup()
+        #expect(!rig.isValidSyncResponse(responderA))
+
+        rig.currentNowMs = SyncReplyRig.nowMs + 45_000
+        #expect(ingest([train[2]], boundPeerID: responderB, rig: rig, handler: handler) == 1)
+
+        rig.currentNowMs = SyncReplyRig.nowMs + 60_000
+        let tail = Array(train.dropFirst(3))
+        #expect(ingest(tail, boundPeerID: responderB, rig: rig, handler: handler) == tail.count)
+
+        #expect(rig.ingressChecks.map(\.peer) == [responderA, responderB])
+        #expect(rig.ingressChecks.map(\.accepted) == [true, true])
+        #expect(rig.reinjectedPackets.count == 1)
+        #expect(rig.reinjectedPackets.first?.packet.isRSR == true)
+
+        // 2. If responderA's window had already expired when its chunk arrived directly at the
+        // handler, it must not be treated as prevalidated.
+        let expiredArrivalRig = SyncReplyRig()
+        expiredArrivalRig.requestSyncManager.registerRequest(to: responderA)
+        expiredArrivalRig.currentNowMs = SyncReplyRig.nowMs + 35_000
+        expiredArrivalRig.requestSyncManager.registerRequest(to: responderB)
+        let expiredArrivalHandler = makeHandler(rig: expiredArrivalRig)
+        expiredArrivalHandler.handle(train[0], from: author, boundPeerID: responderA)
+        #expect(ingest(Array(train.dropFirst()), boundPeerID: responderB, rig: expiredArrivalRig, handler: expiredArrivalHandler) == train.count - 1)
+        #expect(expiredArrivalRig.reinjectedPackets.isEmpty)
+
+        // 3. Early-responder prevalidation remains bounded by the 5-minute sync lifetime ceiling.
+        let pastCeilingRig = SyncReplyRig()
+        pastCeilingRig.requestSyncManager.registerRequest(to: responderA)
+        pastCeilingRig.requestSyncManager.registerRequest(to: responderB)
+        let pastCeilingHandler = makeHandler(rig: pastCeilingRig)
+
+        pastCeilingRig.currentNowMs = SyncReplyRig.nowMs + 5_000
+        #expect(ingest([train[0]], boundPeerID: responderA, rig: pastCeilingRig, handler: pastCeilingHandler) == 1)
+        // responderB is re-requested at t = 295s and finishes at t = 310s (> 300s after responderA's chunk).
+        pastCeilingRig.currentNowMs = SyncReplyRig.nowMs + 295_000
+        pastCeilingRig.requestSyncManager.registerRequest(to: responderB)
+        #expect(ingest([train[1]], boundPeerID: responderB, rig: pastCeilingRig, handler: pastCeilingHandler) == 1)
+        pastCeilingRig.currentNowMs = SyncReplyRig.nowMs + 310_000
+        #expect(ingest(Array(train.dropFirst(2)), boundPeerID: responderB, rig: pastCeilingRig, handler: pastCeilingHandler) == train.count - 2)
+        #expect(pastCeilingRig.reinjectedPackets.isEmpty)
+    }
+
     // MARK: Unbound-link RSR hardening
 
     @Test
@@ -1267,6 +1344,23 @@ struct BLEFragmentHandlerTests {
             },
             processReassembledPacket: { packet, from in
                 rig.reinjectedPackets.append((packet, from))
+            },
+            now: { rig.currentNow },
+            isValidSyncResponder: rig.isValidSyncResponse,
+            isAcceptedPrevalidatedRSRPayload: { packet, peer in
+                let result = BLEIngressPacketGuard.validatePayload(
+                    packet,
+                    from: peer,
+                    nowMs: rig.currentNowMs,
+                    isValidSyncResponse: { _ in true }
+                )
+                let accepted: Bool
+                switch result {
+                case .success: accepted = true
+                case .failure: accepted = false
+                }
+                rig.ingressChecks.append((packet, peer, accepted))
+                return accepted
             }
         )
         return BLEFragmentHandler(environment: environment)
