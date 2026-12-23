@@ -35,6 +35,7 @@ bitchat's core Bluetooth LE mesh remains the universal low-power discovery, Nois
   - Connecting receivers first send a 32-byte constant-time-verified `HMAC-SHA256` proof bound to `(transferKey, transferID, serviceToken)` before the sender consumes its single-use listener or streams ciphertext, defeating LAN connection-hijacking DoS.
   - Streams 32 KiB chunks encrypted with `ChaCha20-Poly1305` under the Noise-negotiated `transferKey`, deterministic monotonic chunk-index nonces, and AAD bound to `("bitchat-wifi-bulk-v1" || transferID || payloadSHA256 || chunkIndex || flags)`.
   - Receiver verifies full-stream SHA-256 before handing the decoded `BitchatFilePacket` directly into `BLEService.fileTransferHandler.handlePrivatePayload(...)` (preserving incoming-media quotas, validation, and delivery receipts).
+  - The receiver closes the connection after it read the whole stream. Only then does the sender count the transfer as sent. A reset or any data from the receiver is a failure and falls back to BLE.
 - **Zero-Friction BLE Fallback**: Any decline, `2.5 s` offer timeout, or socket failure immediately cancels the ephemeral listener and falls back transparently to BLE encrypted fragmentation.
 - **Privacy & Safety**: Single-use random service tokens stop advertising as soon as the peer connects (zero persistent identity on Bonjour). Hard-disabled in Stealth Mode and synchronously cancelled on panic wipe.
 

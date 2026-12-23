@@ -463,6 +463,19 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
         let total = data.count
         let sliceSize = 65_536
 
+        // A processed send means only that the local stack took the bytes. The
+        // receiver closes the connection after it read the whole stream. If it
+        // stops earlier, this read fails, and the transfer falls back to BLE.
+        @Sendable func waitForReceiverToClose() {
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, isComplete, error in
+                if let error {
+                    completion(.failure(error))
+                } else {
+                    completion(isComplete ? .success(()) : .failure(WiFiBulkLinkError.connectionFailed))
+                }
+            }
+        }
+
         @Sendable func sendSlice(offset: Int) {
             if offset >= total {
                 connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { error in
@@ -470,7 +483,7 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
                         completion(.failure(error))
                     } else {
                         onProgress(1.0)
-                        completion(.success(()))
+                        waitForReceiverToClose()
                     }
                 })
                 return
@@ -491,7 +504,7 @@ final class LiveNetworkWiFiBulkBackend: WiFiBulkLinkBackend, @unchecked Sendable
                     }
                     onProgress(Double(end) / Double(max(1, total)))
                     if isLast {
-                        completion(.success(()))
+                        waitForReceiverToClose()
                     } else {
                         sendSlice(offset: end)
                     }
