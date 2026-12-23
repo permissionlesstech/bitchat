@@ -165,6 +165,8 @@ extension ChatViewModel {
         defer {
             isRestoringPersistedHistory = false
             scheduleNextExpirationSweep(now: now)
+            // Alerts whose messages expired while the app was not running.
+            removeDeliveredNotificationsPastTimers(now: now)
             if persistImmediately {
                 persistPrivateHistoryImmediately()
             } else if scheduleFollowUpSave && (hadPreexistingDirectMessages || didConsolidateSelectedPeer || didApplyDeferredReceipts) {

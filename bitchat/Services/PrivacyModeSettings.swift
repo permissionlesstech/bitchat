@@ -142,9 +142,15 @@ enum PrivacyModeSettings {
     static func setPersistPrivateHistory(
         _ enabled: Bool,
         in defaults: UserDefaults = TestEnvironment.appUserDefaults,
-        notificationCenter: NotificationCenter = .default
+        notificationCenter: NotificationCenter = .default,
+        notificationService: NotificationService = .shared
     ) {
         defaults.set(enabled, forKey: persistHistoryKey)
+        if !enabled {
+            // History off also hides previews. Alerts delivered before may
+            // show names and message text, so they go.
+            notificationService.clearAllNotificationsForPrivacyChange()
+        }
         notificationCenter.post(
             name: didChangeNotification,
             object: nil,
@@ -286,6 +292,9 @@ enum PrivacyModeSettings {
             if let stealthRevocation {
                 Task { await push.dispatchPresignedStealthUnregister(stealthRevocation) }
             }
+            // Alerts delivered before the switch may show names and message
+            // text. Remove them all, after push is off so no new one follows.
+            notificationService.clearAllNotificationsForPrivacyChange()
             PublicChatModel.clearPersistedLastViewedMeshTimestamp(in: defaults)
             wallet.scrubPersistedTransactionMetadataForStealth()
             onClearPersistedHistory?()

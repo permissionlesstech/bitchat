@@ -26,8 +26,8 @@ protocol NotificationCenterPosting: Sendable {
 
 extension UNUserNotificationCenter: NotificationCenterPosting {}
 
-/// Counts panic wipes so a notification post still on its way to the center
-/// can detect when a wipe overtook it.
+/// Counts panic wipes and privacy clears so a notification post still on its
+/// way to the center can detect when one overtook it.
 final class NotificationPostGeneration: Sendable {
     private let value = Mutex<UInt>(0)
 
@@ -122,6 +122,7 @@ final class NotificationService: @unchecked Sendable {
         var removeAllPending: () -> Void
         var removeDeliveredForThreads: (Set<String>) -> Void
         var removeNotificationsByIDs: ([String]) -> Void
+        var removeDeliveredPastTimers: ([DeliveredAlertExpiry]) -> Void = { _ in }
 
         static let noop = Dependencies(
             requestAuthorization: { _, completion in completion(false, nil) },
@@ -197,6 +198,18 @@ final class NotificationService: @unchecked Sendable {
                     guard !identifiers.isEmpty else { return }
                     center.removePendingNotificationRequests(withIdentifiers: identifiers)
                     center.removeDeliveredNotifications(withIdentifiers: identifiers)
+                },
+                removeDeliveredPastTimers: { expiries in
+                    guard !expiries.isEmpty else { return }
+                    Task {
+                        let delivered = await center.deliveredNotifications()
+                        let matchingIDs = delivered
+                            .filter { NotificationService.isPastTimer(content: $0.request.content, deliveredAt: $0.date, expiries: expiries) }
+                            .map(\.request.identifier)
+                        if !matchingIDs.isEmpty {
+                            center.removeDeliveredNotifications(withIdentifiers: matchingIDs)
+                        }
+                    }
                 }
             )
         }
@@ -280,6 +293,26 @@ final class NotificationService: @unchecked Sendable {
             }
         }
         return false
+    }
+
+    /// The notification threads of one conversation with a disappearing timer,
+    /// and the time before which an alert delivered into them is past that timer.
+    struct DeliveredAlertExpiry: Equatable, Sendable {
+        let threadIdentifiers: Set<String>
+        let deliveredBefore: Date
+    }
+
+    /// Whether a delivered alert has been on screen longer than the timer of
+    /// its conversation allows.
+    static func isPastTimer(
+        content: UNNotificationContent,
+        deliveredAt: Date,
+        expiries: [DeliveredAlertExpiry]
+    ) -> Bool {
+        expiries.contains { expiry in
+            deliveredAt < expiry.deliveredBefore
+                && matchesClearedThreads(content: content, threadIdentifiers: expiry.threadIdentifiers)
+        }
     }
 
     /// Minimum interval between alert chimes on the same notification thread,
@@ -405,9 +438,24 @@ final class NotificationService: @unchecked Sendable {
         dependencies.removeNotificationsByIDs([Self.nearbyNotificationID])
     }
 
+    /// Privacy-switch hook (Stealth Mode on, previews hidden, local history
+    /// off). Alerts delivered before the switch can show names and message
+    /// text that the new setting hides, so all of them go, and a post still on
+    /// its way takes itself back out. Removal, not erasure, as for a panic wipe.
+    func clearAllNotificationsForPrivacyChange() {
+        clearAllNotificationsForPanic()
+    }
+
     func removeDeliveredNotifications(forThreadIdentifiers threadIdentifiers: Set<String>) {
         guard !isRunningTests, !threadIdentifiers.isEmpty else { return }
         dependencies.removeDeliveredForThreads(threadIdentifiers)
+    }
+
+    /// Removes the delivered alerts that are past the disappearing timer of
+    /// their conversation.
+    func removeDeliveredNotifications(pastTimers expiries: [DeliveredAlertExpiry]) {
+        guard !isRunningTests, !expiries.isEmpty else { return }
+        dependencies.removeDeliveredPastTimers(expiries)
     }
 
     func removeDeliveredNotifications(withIdentifiers identifiers: [String]) {
