@@ -79,7 +79,7 @@ private func row(
 }
 
 /// `hex` with its first `count` characters changed. Changing the first 8
-/// gives a different geochat sender ID (`nostr:` + 8 hex) while the last 4,
+/// gives a different geochat sender ID (`nostr:` + the whole key) while the last 4,
 /// the display suffix, stay the same.
 private func altered(_ hex: String, first count: Int) -> String {
     String(hex.prefix(count).map { $0 == "0" ? "1" : "0" }) + hex.dropFirst(count)

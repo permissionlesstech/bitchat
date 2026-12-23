@@ -178,9 +178,29 @@ struct PeerIDTests {
     @Test func nostr_pubKey() {
         let pubKey = hex64
         let peerID = PeerID(nostr: pubKey)
-        #expect(peerID.id == "nostr:\(pubKey.prefix(PeerID.Constants.nostrShortKeyDisplayLength))")
-        #expect(peerID.bare == String(pubKey.prefix(PeerID.Constants.nostrShortKeyDisplayLength)))
+        #expect(peerID.id == "nostr:\(pubKey)")
+        #expect(peerID.bare == pubKey)
         #expect(peerID.prefix == .geoChat)
+    }
+
+    /// The ID holds the whole key, so two keys that begin and end alike are
+    /// still two senders.
+    @Test func nostr_pubKey_keysThatBeginAndEndAlikeAreDifferentSenders() {
+        let other = String(hex64.prefix(8)) + String(repeating: "f", count: 52) + String(hex64.suffix(4))
+        #expect(other != hex64)
+        #expect(PeerID(nostr: other) != PeerID(nostr: hex64))
+    }
+
+    /// A GeoChat ID is as long as a Noise key and all hex, but it holds a
+    /// Nostr key: no Noise key, short mesh ID or route comes out of it.
+    @Test func nostr_pubKey_isNeverReadAsAMeshIdentity() {
+        let peerID = PeerID(nostr: hex64)
+        #expect(peerID.isValid)
+        #expect(peerID.isHex)
+        #expect(!peerID.isNoiseKeyHex)
+        #expect(peerID.noiseKey == nil)
+        #expect(peerID.toShort() == peerID)
+        #expect(peerID.routingData == nil)
     }
     
     // MARK: - init(publicKey:)
