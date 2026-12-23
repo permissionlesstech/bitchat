@@ -393,7 +393,9 @@ final class GroupMessageDelivery {
                 let deliveryKey = DeliveryID(groupID: entry.groupID, messageID: entry.messageID, fingerprint: memberFingerprint)
                 guard inFlightDeliveries.insert(deliveryKey).inserted else { continue }
 
-                context.sendGroupMessageViaNostrConfirmed(entry.payload, toPubkeyHex: pubkeyHex) { [weak self, epoch = entry.epoch] succeeded in
+                context.sendGroupMessageViaNostrConfirmed(
+                    entry.payload, toPubkeyHex: pubkeyHex, sentAt: entry.createdAt
+                ) { [weak self, epoch = entry.epoch] succeeded in
                     guard let self, let context = self.context, self.wipeGeneration == generation else { return }
                     self.inFlightDeliveries.remove(deliveryKey)
                     guard let outboxStore = context.groupOutboxStore,
@@ -482,7 +484,7 @@ private extension GroupMessageDelivery {
         let otherMembers = group.members.filter { $0.fingerprint != myFP }
         for member in otherMembers {
             if let pubkeyHex = context.resolvedNostrPubkeyHex(for: member) {
-                context.sendGroupMessageViaNostrConfirmed(sealed, toPubkeyHex: pubkeyHex) { _ in }
+                context.sendGroupMessageViaNostrConfirmed(sealed, toPubkeyHex: pubkeyHex, sentAt: Date()) { _ in }
             }
         }
     }
@@ -498,7 +500,7 @@ private extension GroupMessageDelivery {
         var remaining = recipientPubkeys.count
         var anyConfirmed = false
         for pubkeyHex in recipientPubkeys {
-            context.sendGroupMessageViaNostrConfirmed(sealed, toPubkeyHex: pubkeyHex) { [weak self] accepted in
+            context.sendGroupMessageViaNostrConfirmed(sealed, toPubkeyHex: pubkeyHex, sentAt: Date()) { [weak self] accepted in
                 guard let self, let context = self.context, self.wipeGeneration == gen else { return }
                 remaining -= 1
                 if accepted {

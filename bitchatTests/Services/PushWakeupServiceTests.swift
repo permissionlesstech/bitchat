@@ -1403,6 +1403,7 @@ struct PushWakeupServiceTests {
         let bobIdentity = try NostrIdentity.generate()
         let charlieIdentity = try NostrIdentity.generate()
         let daveIdentity = try NostrIdentity.generate()
+        let erinIdentity = try NostrIdentity.generate()
 
         let suiteName = "push-ext-sync-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
@@ -1423,6 +1424,14 @@ struct PushWakeupServiceTests {
         _ = InboxMutedChats.toggle(charliePeerID.id, in: defaults)
         _ = InboxMutedChats.toggle(daveNoiseKey.sha256Fingerprint(), in: defaults)
 
+        // Starred over Bluetooth, before their Nostr key was known.
+        let erinNoiseKey = Data(repeating: 0xE5, count: 32)
+        let routeStore = NostrPeerRouteStore(
+            keychain: MockKeychain(),
+            notificationCenter: NotificationCenter(),
+            persistsToDisk: false
+        )
+
         let notificationCenter = NotificationCenter()
         let favorites = MutableBox<[Data: FavoritesPersistenceService.FavoriteRelationship]>([
             aliceNoiseKey: .init(
@@ -1438,6 +1447,15 @@ struct PushWakeupServiceTests {
                 peerNoisePublicKey: bobNoiseKey,
                 peerNostrPublicKey: bobIdentity.publicKeyHex.uppercased(),
                 peerNickname: "bob",
+                isFavorite: true,
+                theyFavoritedUs: false,
+                favoritedAt: Date(),
+                lastUpdated: Date()
+            ),
+            erinNoiseKey: .init(
+                peerNoisePublicKey: erinNoiseKey,
+                peerNostrPublicKey: nil,
+                peerNickname: "erin",
                 isFavorite: true,
                 theyFavoritedUs: false,
                 favoritedAt: Date(),
@@ -1475,7 +1493,8 @@ struct PushWakeupServiceTests {
         service.configureExtensionSyncProviders(
             blockedNostrPubkeys: { [String(repeating: "d", count: 64).uppercased()] },
             isFingerprintBlocked: { $0 == bobFingerprint },
-            nostrKeyMapping: { [charliePeerID: charlieIdentity.publicKeyHex, davePeerID: daveIdentity.publicKeyHex] }
+            nostrKeyMapping: { [charliePeerID: charlieIdentity.publicKeyHex, davePeerID: daveIdentity.publicKeyHex] },
+            contactRoutes: { routeStore.routes.mapValues(\.nostrPubkeyHex) }
         )
 
         let payload = try #require(syncedPayloads.value.last)
@@ -1497,6 +1516,19 @@ struct PushWakeupServiceTests {
             syncedPayloads.value.last.map { $0.favoritePubkeys == [aliceIdentity.publicKeyHex.lowercased()] } == true
         }
         #expect(resynced)
+
+        // So does the Nostr key that a starred contact proves later.
+        routeStore.upsert(
+            noisePublicKey: erinNoiseKey,
+            nostrPubkey: erinIdentity.npub,
+            nickname: "erin",
+            authenticatedOverNoise: true
+        )
+        let learnedRoute = await TestHelpers.waitUntil {
+            syncedPayloads.value.last?.favoritePubkeys.contains(erinIdentity.publicKeyHex.lowercased()) == true
+        }
+        #expect(learnedRoute)
+        #expect(syncedPayloads.value.last?.peerNames[erinIdentity.publicKeyHex.lowercased()] == "erin")
 
         // Stealth mode suppresses extension sync completely.
         let countBeforeStealth = syncedPayloads.value.count
@@ -2468,7 +2500,7 @@ struct PushWakeupServiceTests {
             disconnectNostrRelays: {},
             resetAllNostrConnections: {},
             rebuildTorURLSession: {},
-            configurePushExtensionSyncProviders: { _, _, _, _ in },
+            configurePushExtensionSyncProviders: { _, _, _, _, _ in },
             refreshPushRegistrationIfNeeded: {},
             addCrewInviteFavorite: { _, _, _ in },
             hasLinkedDevices: { false },

@@ -70,7 +70,7 @@ private final class MockChatGroupContext: ChatGroupContext {
 
     // Transport
     private(set) var sentNostrInvitesByPubkey: [(payload: Data, pubkeyHex: String)] = []
-    private(set) var confirmedNostrSends: [(payload: Data, pubkeyHex: String)] = []
+    private(set) var confirmedNostrSends: [(payload: Data, pubkeyHex: String, sentAt: Date)] = []
     var confirmedNostrHandler: ((Data, String, @escaping @MainActor (Bool) -> Void) -> Void)?
 
     var meshInvites: [(Data, PeerID)] = []
@@ -102,9 +102,10 @@ private final class MockChatGroupContext: ChatGroupContext {
     func sendGroupMessageViaNostrConfirmed(
         _ payload: Data,
         toPubkeyHex pubkeyHex: String,
+        sentAt: Date,
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
-        confirmedNostrSends.append((payload, pubkeyHex))
+        confirmedNostrSends.append((payload, pubkeyHex, sentAt))
         if let handler = confirmedNostrHandler {
             handler(payload, pubkeyHex, completion)
         } else {
@@ -742,6 +743,7 @@ struct ChatGroupCoordinatorContextTests {
             notificationCenter: outboxCenter
         )
         #expect(reloadedOutbox.entries.count == 1)
+        let queuedAt = try #require(reloadedOutbox.entries.first?.createdAt)
         context.groupOutboxStore = reloadedOutbox
 
         // Relays come online -> flush confirms delivery to both members and advances `.sending` -> `.sent`.
@@ -749,6 +751,8 @@ struct ChatGroupCoordinatorContextTests {
         coordinator.flushPendingNostrDeliveries()
 
         #expect(Set(context.confirmedNostrSends.map(\.pubkeyHex)) == [creatorNostrHex, memberNostrHex])
+        // The recipient sees when it was sent, not when the relays came back.
+        #expect(context.confirmedNostrSends.allSatisfy { $0.sentAt == queuedAt })
         #expect(reloadedOutbox.entries.isEmpty)
         #expect(context.deliveryStatusUpdates.contains { $0.messageID == echoed.id && $0.status == .sent })
 

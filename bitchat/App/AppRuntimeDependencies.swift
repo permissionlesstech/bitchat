@@ -60,13 +60,15 @@ struct AppRuntimeDependencies {
         _ blockedNostrPubkeys: @escaping () -> Set<String>,
         _ isFingerprintBlocked: @escaping (String) -> Bool,
         _ nostrKeyMapping: @escaping () -> [PeerID: String],
-        _ isPeerEphemeral: @escaping @MainActor (PeerID) -> Bool
-    ) -> Void = { blocked, fpBlocked, keyMap, isEphemeral in
+        _ isPeerEphemeral: @escaping @MainActor (PeerID) -> Bool,
+        _ contactRoutes: @escaping @MainActor () -> [Data: String]
+    ) -> Void = { blocked, fpBlocked, keyMap, isEphemeral, contactRoutes in
         PushWakeupService.shared.configureExtensionSyncProviders(
             blockedNostrPubkeys: blocked,
             isFingerprintBlocked: fpBlocked,
             nostrKeyMapping: keyMap,
-            isPeerEphemeral: isEphemeral
+            isPeerEphemeral: isEphemeral,
+            contactRoutes: contactRoutes
         )
     }
     var configurePushEphemeralPeerIDsProvider: ((@escaping @MainActor () -> Set<PeerID>) -> Void)? = { provider in
@@ -201,7 +203,7 @@ struct AppRuntimeDependencies {
             isNostrDMRelayConnected: { false },
             resetAllNostrConnections: {},
             rebuildTorURLSession: {},
-            configurePushExtensionSyncProviders: { _, _, _, _ in },
+            configurePushExtensionSyncProviders: { _, _, _, _, _ in },
             configurePushEphemeralPeerIDsProvider: nil,
             refreshPushRegistrationIfNeeded: {},
             addCrewInviteFavorite: { _, _, _ in },

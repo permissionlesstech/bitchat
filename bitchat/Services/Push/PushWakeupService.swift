@@ -290,6 +290,9 @@ final class PushWakeupService {
     @ObservationIgnored private var nostrKeyMappingProvider: (@MainActor () -> [PeerID: String])?
     @ObservationIgnored private var isPeerEphemeralProvider: (@MainActor (PeerID) -> Bool)?
     @ObservationIgnored private var ephemeralPeerIDsProvider: (@MainActor () -> Set<PeerID>)?
+    /// Nostr keys that contacts proved to us directly, by their Noise key.
+    @ObservationIgnored private var contactRoutesProvider: (@MainActor () -> [Data: String])?
+    @ObservationIgnored private var contactRoutesObservation: ObservationToken?
 
     init(
         keychain: KeychainManagerProtocol = KeychainManager.makeDefault(),
@@ -652,7 +655,8 @@ final class PushWakeupService {
         isFingerprintBlocked: @escaping (String) -> Bool,
         nostrKeyMapping: @escaping @MainActor () -> [PeerID: String],
         isPeerEphemeral: (@MainActor (PeerID) -> Bool)? = nil,
-        ephemeralPeerIDs: (@MainActor () -> Set<PeerID>)? = nil
+        ephemeralPeerIDs: (@MainActor () -> Set<PeerID>)? = nil,
+        contactRoutes: (@MainActor () -> [Data: String])? = nil
     ) {
         self.blockedNostrPubkeysProvider = blockedNostrPubkeys
         self.isFingerprintBlockedProvider = isFingerprintBlocked
@@ -662,6 +666,14 @@ final class PushWakeupService {
         }
         if let ephemeralPeerIDs {
             self.ephemeralPeerIDsProvider = ephemeralPeerIDs
+        }
+        if let contactRoutes {
+            self.contactRoutesProvider = contactRoutes
+            contactRoutesObservation = ObservationToken.observe {
+                _ = contactRoutes()
+            } onChange: { [weak self] in
+                self?.syncExtensionBridgeIfAvailable()
+            }
         }
         syncExtensionBridgeIfAvailable()
     }
@@ -690,19 +702,14 @@ final class PushWakeupService {
         var ephemeralPubkeys = Set<String>()
         var favoritePubkeys = Set<String>()
 
+        // A contact starred over Bluetooth can have a proven Nostr key that the
+        // favorite entry does not name.
+        let contactRoutes = contactRoutesProvider?() ?? [:]
         for fav in dependencies.favorites().values {
-            guard let rawNostr = fav.peerNostrPublicKey, !rawNostr.isEmpty else { continue }
-            let hex: String?
-            if rawNostr.hasPrefix("npub1"),
-               let (hrp, data) = try? Bech32.decode(rawNostr),
-               hrp == "npub", data.count == 32 {
-                hex = data.hexEncodedString().lowercased()
-            } else if rawNostr.count == 64 {
-                hex = rawNostr.lowercased()
-            } else {
-                hex = nil
-            }
-            if let hex {
+            let nostrKeys = Set([fav.peerNostrPublicKey, contactRoutes[fav.peerNoisePublicKey]].compactMap {
+                FavoritesPersistenceService.nostrPubkeyHex(from: $0)
+            })
+            for hex in nostrKeys {
                 let fp = fav.peerNoisePublicKey.sha256Fingerprint()
                 let fullID = PeerID(hexData: fav.peerNoisePublicKey).id
                 let shortID = PeerID(publicKey: fav.peerNoisePublicKey).id

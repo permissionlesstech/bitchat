@@ -60,7 +60,7 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             disconnectNostrRelays: {},
             resetAllNostrConnections: {},
             rebuildTorURLSession: {},
-            configurePushExtensionSyncProviders: { _, _, _, _ in },
+            configurePushExtensionSyncProviders: { _, _, _, _, _ in },
             refreshPushRegistrationIfNeeded: {
                 refreshPushCalls.withLock { $0 += 1 }
             },

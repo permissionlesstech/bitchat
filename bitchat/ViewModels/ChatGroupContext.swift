@@ -70,6 +70,7 @@ protocol ChatGroupContext: AnyObject {
     func sendGroupMessageViaNostrConfirmed(
         _ payload: Data,
         toPubkeyHex pubkeyHex: String,
+        sentAt: Date,
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     )
 
@@ -155,6 +156,7 @@ extension ChatGroupContext {
     func sendGroupMessageViaNostrConfirmed(
         _ payload: Data,
         toPubkeyHex pubkeyHex: String,
+        sentAt: Date,
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         sendGroupMessageViaNostr(payload, toPubkeyHex: pubkeyHex)
@@ -363,6 +365,7 @@ extension ChatViewModel: ChatGroupContext {
     func sendGroupMessageViaNostrConfirmed(
         _ payload: Data,
         toPubkeyHex pubkeyHex: String,
+        sentAt: Date,
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         guard networkActivationAllowed,
@@ -371,7 +374,7 @@ extension ChatViewModel: ChatGroupContext {
             completion(false)
             return
         }
-        nostrTransport.sendGroupPacketConfirmed(payload, toPubkeyHex: pubkeyHex, completion: completion)
+        nostrTransport.sendGroupPacketConfirmed(payload, toPubkeyHex: pubkeyHex, sentAt: sentAt, completion: completion)
     }
 
     func setPrivateMessageDeliveryStatus(_ status: DeliveryStatus, forMessageID messageID: String) {
