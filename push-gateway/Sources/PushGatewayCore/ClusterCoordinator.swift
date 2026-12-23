@@ -214,7 +214,7 @@ public enum ClusterDNS {
         guard inet_ntop(AF_INET6, &addr, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
             return nil
         }
-        return String(cString: buffer).lowercased()
+        return String(decoding: buffer.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self).lowercased()
     }
 
     /// Resolves all IPv6 (AAAA) addresses for `hostname` via POSIX `getaddrinfo`.
@@ -247,7 +247,7 @@ public enum ClusterDNS {
                 var sin6 = UnsafeRawPointer(aiAddr).assumingMemoryBound(to: sockaddr_in6.self).pointee
                 var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
                 if inet_ntop(AF_INET6, &sin6.sin6_addr, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil {
-                    addresses.insert(String(cString: buffer).lowercased())
+                    addresses.insert(String(decoding: buffer.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self).lowercased())
                 }
             }
             current = info.ai_next

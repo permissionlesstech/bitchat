@@ -424,19 +424,7 @@ final class NostrRelayManager {
         // false reconnect-attempt penalties when those sockets close. Handle
         // synchronously when already on the main thread so `disconnect()` runs
         // before CFNetwork's async `invalidateAndCancel()` error callbacks.
-        dependencies.notificationCenter
-            .publisher(for: .TorWillRestart)
-            .sink { [weak self] _ in
-                if Thread.isMainThread {
-                    MainActor.assumeIsolated {
-                        self?.handleTorWillRestart()
-                    }
-                } else {
-                    Task { @MainActor [weak self] in
-                        self?.handleTorWillRestart()
-                    }
-                }
-            }
+        Self.subscribeTorWillRestart(center: dependencies.notificationCenter, manager: self)
             .store(in: &cancellables)
         // Recover if Tor later finishes bootstrapping after earlier readiness
         // wait attempts were exhausted (e.g. network recovered in foreground).
@@ -461,6 +449,25 @@ final class NostrRelayManager {
                 }
             }
             .store(in: &cancellables)
+    }
+
+    private nonisolated static func subscribeTorWillRestart(
+        center: NotificationCenter,
+        manager: NostrRelayManager
+    ) -> AnyCancellable {
+        center
+            .publisher(for: .TorWillRestart)
+            .sink { [weak manager] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        manager?.handleTorWillRestart()
+                    }
+                } else {
+                    Task { @MainActor [weak manager] in
+                        manager?.handleTorWillRestart()
+                    }
+                }
+            }
     }
 
     deinit {

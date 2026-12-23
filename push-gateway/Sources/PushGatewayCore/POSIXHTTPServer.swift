@@ -300,7 +300,7 @@ public final class POSIXHTTPServer: @unchecked Sendable {
             guard inet_ntop(AF_INET, &sin4.sin_addr, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else {
                 return nil
             }
-            return String(cString: buffer).lowercased()
+            return String(decoding: buffer.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self).lowercased()
         } else if family == AF_INET6 {
             var sin6 = withUnsafePointer(to: &storage) {
                 $0.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
@@ -309,7 +309,7 @@ public final class POSIXHTTPServer: @unchecked Sendable {
             guard inet_ntop(AF_INET6, &sin6.sin6_addr, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil else {
                 return nil
             }
-            let ip = String(cString: buffer).lowercased()
+            let ip = String(decoding: buffer.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self).lowercased()
             if ip.hasPrefix("::ffff:") {
                 return String(ip.dropFirst("::ffff:".count))
             }

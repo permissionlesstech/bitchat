@@ -107,6 +107,25 @@ final class ObservationToken: Hashable {
         return token
     }
 
+    /// Attaches a nonisolated `receiveCancel` handler that cancels the provided
+    /// `ObservationToken`s on the main actor without inheriting `@MainActor`
+    /// isolation on the Combine cancel callback (preventing Swift 6 runtime
+    /// isolation traps when an `AnyCancellable` deallocates off the main thread).
+    nonisolated static func cancelTokensOnDispose<P: Publisher>(
+        _ tokens: [ObservationToken],
+        for publisher: P
+    ) -> AnyPublisher<P.Output, P.Failure> {
+        publisher
+            .handleEvents(receiveCancel: {
+                Task { @MainActor in
+                    for token in tokens {
+                        token.cancel()
+                    }
+                }
+            })
+            .eraseToAnyPublisher()
+    }
+
     /// Bridges an `@Observable` main-actor property read to a Combine publisher
     /// that replays the current value on subscription (matching `@Published`)
     /// and emits subsequent changes until the subscriber cancels.
@@ -121,11 +140,7 @@ final class ObservationToken: Hashable {
                 }) {
                     subject.send(read())
                 }
-                return subject.handleEvents(receiveCancel: {
-                    Task { @MainActor in
-                        token.cancel()
-                    }
-                })
+                return Self.cancelTokensOnDispose([token], for: subject)
             }
         }
         .eraseToAnyPublisher()
