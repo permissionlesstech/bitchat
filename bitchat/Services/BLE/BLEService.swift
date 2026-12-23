@@ -168,6 +168,9 @@ final class BLEService: NSObject, @unchecked Sendable {
     var _test_beforeHandshakeRecoveryEnqueued: (@Sendable (PeerID) -> Void)?
     #endif
     var selfBroadcastTracker = BLESelfBroadcastTracker()
+    /// Lets the mesh bridge pair a bridged copy of a public message with its
+    /// radio packet without the copy naming the sender.
+    let radioCopyTags = BLERadioCopyTagStore()
     let meshTopology = MeshTopologyTracker()
     // Route health for originated source routes (engine-confined).
     var sourceRouteFailures = BLESourceRouteFailureCache()
@@ -829,6 +832,7 @@ final class BLEService: NSObject, @unchecked Sendable {
             configureNoiseServiceCallbacks(for: reloaded)
             refreshPeerIdentity()
             selfBroadcastTracker.removeAll()
+            radioCopyTags.removeAll()
             announceThrottle.reset()
             pendingIdentityReload = reloaded.usesEphemeralStaticIdentityKey || reloaded.usesEphemeralSigningKey
             return true
@@ -936,6 +940,7 @@ final class BLEService: NSObject, @unchecked Sendable {
             configureNoiseServiceCallbacks(for: newNoise)
             refreshPeerIdentity()
             selfBroadcastTracker.removeAll()
+            radioCopyTags.removeAll()
         }
         // Keep the transport silent until the application-level transaction
         // has also removed its media and committed both recovery markers.
@@ -984,6 +989,16 @@ final class BLEService: NSObject, @unchecked Sendable {
         if let messageID {
             selfBroadcastTracker.record(messageID: messageID, packet: signedPacket, sentAt: sendDate)
         }
+        // Keyed like a receiver keys the same packet, whatever ID the caller
+        // gave its local row.
+        radioCopyTags.record(
+            tagOf: signedPacket,
+            messageID: MeshMessageIdentity.stableID(
+                senderIDHex: signedPacket.senderID.hexEncodedString(),
+                timestampMs: signedPacket.timestamp,
+                content: content
+            )
+        )
         // Call synchronously since we're already on background queue
         broadcastPacket(signedPacket)
         // Track our own broadcast for sync

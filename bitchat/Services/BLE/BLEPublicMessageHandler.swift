@@ -26,6 +26,9 @@ struct BLEPublicMessageHandlerEnvironment {
     let trackPacketSeen: (BitchatPacket) -> Void
     /// Resolves and consumes the original message ID for our own re-broadcast.
     let takeSelfBroadcastMessageID: (BitchatPacket) -> String?
+    /// Remembers the radio-copy tag of an authenticated packet under the
+    /// message ID it is delivered with.
+    let recordRadioCopyTag: (_ packet: BitchatPacket, _ messageID: String) -> Void
     /// Delivers `.publicMessageReceived` to the UI as one main-actor hop.
     let deliverPublicMessage: (
         _ peerID: PeerID,
@@ -138,11 +141,13 @@ final class BLEPublicMessageHandler {
         } else {
             // The wire carries no message ID; derive the stable one every
             // device agrees on so bridged copies dedup against the radio copy.
-            messageID = MeshMessageIdentity.stableID(
+            let stableID = MeshMessageIdentity.stableID(
                 senderIDHex: peerID.id,
                 timestampMs: packet.timestamp,
                 content: content
             )
+            env.recordRadioCopyTag(packet, stableID)
+            messageID = stableID
         }
         env.deliverPublicMessage(peerID, senderNickname, content, ts, messageID)
         return true

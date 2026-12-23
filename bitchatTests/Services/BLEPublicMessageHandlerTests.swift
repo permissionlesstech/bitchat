@@ -16,6 +16,7 @@ struct BLEPublicMessageHandlerTests {
         var signedNameQueries: [PeerID] = []
         var trackedPackets: [BitchatPacket] = []
         var selfBroadcastTakes: [BitchatPacket] = []
+        var radioCopyTagRecords: [(packet: BitchatPacket, messageID: String)] = []
         var deliveries: [(peerID: PeerID, nickname: String, content: String, timestamp: Date, messageID: String?)] = []
     }
 
@@ -52,6 +53,9 @@ struct BLEPublicMessageHandlerTests {
             takeSelfBroadcastMessageID: { packet in
                 recorder.selfBroadcastTakes.append(packet)
                 return recorder.selfBroadcastMessageID
+            },
+            recordRadioCopyTag: { packet, messageID in
+                recorder.radioCopyTagRecords.append((packet, messageID))
             },
             deliverPublicMessage: { peerID, nickname, content, timestamp, messageID in
                 recorder.deliveries.append((peerID, nickname, content, timestamp, messageID))
@@ -90,6 +94,28 @@ struct BLEPublicMessageHandlerTests {
             timestampMs: timestamp(now),
             content: "hello mesh"
         ))
+    }
+
+    @Test
+    func radioCopyTagIsRecordedOnlyForAnAuthenticatedPeerBroadcast() {
+        let now = Date(timeIntervalSince1970: 1_000)
+        let recorder = Recorder()
+        let handler = makeHandler(recorder: recorder, now: now)
+        let packet = makeMessagePacket(sender: remotePeerID, content: "hello mesh", timestamp: timestamp(now))
+
+        // Nobody has shown that the claimed sender signed this packet, so a
+        // bridged copy must not be paired with it.
+        handler.handle(packet, from: remotePeerID)
+        #expect(recorder.radioCopyTagRecords.isEmpty)
+
+        recorder.signedName = "SignedAlice"
+        handler.handle(packet, from: remotePeerID)
+
+        // Recorded under the ID the message is delivered with, which is the
+        // one the bridge asks for.
+        #expect(recorder.radioCopyTagRecords.count == 1)
+        #expect(recorder.radioCopyTagRecords.first?.packet.payload == packet.payload)
+        #expect(recorder.radioCopyTagRecords.first?.messageID == recorder.deliveries.first?.messageID)
     }
 
     @Test
