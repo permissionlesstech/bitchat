@@ -730,6 +730,11 @@ extension BLEService {
         var includesNostrIdentity = false
         
         if let myNostrIdentity = try? idBridge.getCurrentNostrIdentity() {
+            // Over BLE Noise, the session already cryptographically authenticates
+            // our Noise static key, and `sendPrivateMessage` enforces the legacy
+            // 255-byte `0x01` TLV cap. Omit the optional `:ed25519=` suffix here
+            // (250 bytes <= 255); `sendNostrRouteExchangeIfEligible` carries the
+            // full Ed25519-co-signed bundle over `NoisePayloadType.nostrRouteExchange`.
             if isFavorite,
                let signedInvite = FriendInvite.makeSigned(
                    nickname: myNickname,
@@ -737,7 +742,7 @@ extension BLEService {
                    signingPublicKey: noiseSigningPublicKeyData(),
                    nostrIdentity: myNostrIdentity
                ) {
-                content = signedInvite.favoriteAcceptancePayload()
+                content = signedInvite.favoriteAcceptancePayload(includeEd25519Binding: false)
             } else {
                 content += ":" + myNostrIdentity.npub
             }
@@ -967,6 +972,7 @@ extension BLEService {
     /// `sendNoisePayload` this never queues behind a handshake: live audio is
     /// only useful now, so without an established session frames are dropped.
     func sendVoiceFrame(_ burstContent: Data, to peerID: PeerID) {
+        let peerID = peerID.toShort()
         messageQueue.async { [weak self] in
             guard let self, !self.isPanicSuspended else { return }
             guard self.noiseService.hasEstablishedSession(with: peerID) else {

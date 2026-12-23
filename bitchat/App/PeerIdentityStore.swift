@@ -1,19 +1,23 @@
 import BitFoundation
-import Combine
 import Foundation
+import Observation
 
+@Observable
 @MainActor
-final class PeerIdentityStore: ObservableObject {
-    @Published private(set) var encryptionStatuses: [PeerID: EncryptionStatus] = [:]
-    @Published private(set) var verifiedFingerprints: Set<String> = []
+final class PeerIdentityStore {
+    private(set) var encryptionStatuses: [PeerID: EncryptionStatus] = [:]
+    private(set) var verifiedFingerprints: Set<String> = []
+    /// Monotonic counter bumped only when `verifiedFingerprints` changes so
+    /// row renderers can track verification updates without copying the set.
+    private(set) var verifiedFingerprintsRevision: UInt64 = 0
 
-    private(set) var peerFingerprintsByPeerID: [PeerID: String] = [:]
-    private(set) var selectedPrivateChatFingerprint: String?
+    @ObservationIgnored private(set) var peerFingerprintsByPeerID: [PeerID: String] = [:]
+    @ObservationIgnored private(set) var selectedPrivateChatFingerprint: String?
 
-    private var stablePeerIDsByShortID: [PeerID: PeerID] = [:]
-    private var shortPeerIDsByStableID: [PeerID: PeerID] = [:]
-    private(set) var stablePeerMappingRevision: UInt64 = 0
-    private var encryptionStatusCache: [PeerID: EncryptionStatus] = [:]
+    @ObservationIgnored private var stablePeerIDsByShortID: [PeerID: PeerID] = [:]
+    @ObservationIgnored private var shortPeerIDsByStableID: [PeerID: PeerID] = [:]
+    @ObservationIgnored private(set) var stablePeerMappingRevision: UInt64 = 0
+    @ObservationIgnored private var encryptionStatusCache: [PeerID: EncryptionStatus] = [:]
 
     func stablePeerID(forShortID peerID: PeerID) -> PeerID? {
         stablePeerIDsByShortID[peerID]
@@ -90,15 +94,18 @@ final class PeerIdentityStore: ObservableObject {
     func setVerifiedFingerprints(_ fingerprints: Set<String>) {
         guard verifiedFingerprints != fingerprints else { return }
         verifiedFingerprints = fingerprints
+        verifiedFingerprintsRevision &+= 1
     }
 
     func setVerified(_ fingerprint: String, verified: Bool) {
         if verified {
             guard !verifiedFingerprints.contains(fingerprint) else { return }
             verifiedFingerprints.insert(fingerprint)
+            verifiedFingerprintsRevision &+= 1
         } else {
             guard verifiedFingerprints.contains(fingerprint) else { return }
             verifiedFingerprints.remove(fingerprint)
+            verifiedFingerprintsRevision &+= 1
         }
     }
 
@@ -112,6 +119,7 @@ final class PeerIdentityStore: ObservableObject {
         }
         if !verifiedFingerprints.isEmpty {
             verifiedFingerprints.removeAll()
+            verifiedFingerprintsRevision &+= 1
         }
         peerFingerprintsByPeerID.removeAll()
         selectedPrivateChatFingerprint = nil
