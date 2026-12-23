@@ -34,8 +34,8 @@ struct BLEReceiptRoutingTests {
         func endpoint(_ service: BLEService, outbox: MessageOutboxStore? = nil) -> ChatViewModel {
             ChatViewModel(
                 keychain: service.keychain,
-                idBridge: service.idBridge,
-                identityManager: service.identityManager,
+                idBridge: service.engine.idBridge,
+                identityManager: service.engine.identityManager,
                 transport: SimulatedDMTransport(service),
                 userDefaults: defaults,
                 readReceiptsDefaults: defaults,
