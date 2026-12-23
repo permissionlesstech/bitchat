@@ -9,7 +9,6 @@
 //
 
 import Foundation
-import os
 import Testing
 import UserNotifications
 @testable import bitchat
@@ -70,9 +69,7 @@ struct PushSeenEventIDHandshakeTests {
         try FileManager.default.createDirectory(at: lockDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: lockDir) }
 
-        let pending = OSAllocatedUnfairLock(
-            initialState: PushNotificationExtensionBridge.PendingSeenState()
-        )
+        let pending = PushNotificationExtensionBridge.LockedPendingSeenState()
         try PushNotificationExtensionBridge.$pendingSeenStateOverride.withValue(pending) {
             try body(Container(
                 defaults: defaults,
