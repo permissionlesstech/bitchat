@@ -5,11 +5,20 @@ name: Arti Binary Provenance
 #  1. The checked-in binary must match the hash manifest in the provenance doc.
 #  2. A PR that changes the binary must also change at least one build input
 #     (Rust source, Cargo manifest/lockfile, or build script).
+#  3. The build inputs must match the digest the doc records for the binary.
+#     A difference means the library is older than its source: a warning on
+#     pull requests and main, a failure on a release tag.
+#  4. The recorded digest changes only together with the binary.
+# No job rebuilds the library, so these checks show that the document, the
+# binary and the source agree, not that the binary was built from the source.
 
 on:
   push:
     branches:
       - main
+    # Path filters are not applied to tag pushes, so every release tag is checked.
+    tags:
+      - "v*"
     paths:
       - "localPackages/Arti/**"
       - "docs/ARTI-BINARY-PROVENANCE.md"
@@ -62,6 +71,30 @@ jobs:
           fi
           echo "All $(wc -l < actual.txt) artifact hashes match the provenance manifest."
 
+      - name: Compare build inputs with the digest the binary was built from
+        run: |
+          set -euo pipefail
+          doc="docs/ARTI-BINARY-PROVENANCE.md"
+
+          recorded=$(sed -n -E 's/^([0-9a-f]{64})  arti build inputs$/\1/p' "$doc")
+          if [ "$(printf '%s\n' "$recorded" | grep -c .)" -ne 1 ]; then
+            echo "::error::Expected exactly one build inputs digest in $doc"
+            exit 1
+          fi
+
+          actual=$(bash scripts/arti-build-inputs-digest.sh)
+          if [ "$recorded" = "$actual" ]; then
+            echo "Build inputs match the digest the vendored binary was built from."
+            exit 0
+          fi
+
+          message="arti.xcframework was built from older inputs than the Rust source, lockfile or build script in this tree (recorded $recorded, now $actual). Rebuild per $doc and update the hashes and the digest."
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            echo "::error::$message A release must not ship a library that its own source does not describe."
+            exit 1
+          fi
+          echo "::warning::$message"
+
   require-provenance-evidence:
     name: Binary changes must ship with provenance inputs
     runs-on: ubuntu-latest
@@ -89,6 +122,15 @@ jobs:
           changed=$(git diff --name-only "$base"...HEAD)
           echo "Changed files:"
           echo "$changed"
+
+          # The digest records what the binary was built from. Replacing it
+          # without a rebuild would silence the stale-library check above.
+          doc_diff=$(git diff "$base"...HEAD -- docs/ARTI-BINARY-PROVENANCE.md)
+          if grep -Eq '^-[0-9a-f]{64}  arti build inputs$' <<< "$doc_diff" \
+            && ! grep -q '^localPackages/Arti/Frameworks/arti\.xcframework/' <<< "$changed"; then
+            echo "::error::The build inputs digest changed but arti.xcframework did not. Update the digest only together with a rebuilt artifact."
+            exit 1
+          fi
 
           if ! echo "$changed" | grep -q '^localPackages/Arti/Frameworks/arti\.xcframework/'; then
             echo "No binary artifact changes; nothing to verify."

@@ -86,10 +86,27 @@ d2220f8cc11fb55ed30555f4cdfd41b6997a5b580607c56f8bdc908dfba8896a  localPackages/
 e89c44266dd2497e1740209e1e9e9446a9ba9f67c3edea183a447855340acc05  localPackages/Arti/Frameworks/arti.xcframework/macos-arm64_x86_64/libarti_bitchat.a
 ```
 
+## Build Inputs Digest
+
+The artifact above was built from the Rust workspace manifest, the lockfile, the build script and the `arti-bitchat` crate with this combined digest:
+
+```text
+b78df4e12437aaf329e657ba2f39cbe93ccc00f442dc08daeeb7ae221bec8fa8  arti build inputs
+```
+
+Print the digest of the checked-out inputs with:
+
+```sh
+scripts/arti-build-inputs-digest.sh
+```
+
+When the two differ, the vendored library is older than the Rust source beside it: a review of that source does not cover the code the app links, and a rebuild cannot reproduce the hashes above. CI warns about the difference on pull requests and on `main`, and fails on a release tag. Update this digest only together with a rebuilt artifact.
+
 ## Review Checklist
 
 - Record `rustc --version`, `cargo --version`, `cbindgen --version`, and `xcodebuild -version` in the PR when refreshing the binary.
 - Include the hash output above after any binary change.
+- Record the output of `scripts/arti-build-inputs-digest.sh` under Build Inputs Digest in the same PR. CI rejects a digest change that comes without a binary change.
 - CI fails a binary change unless the same PR also changes `localPackages/Arti/Cargo.toml`, `Cargo.lock`, `build-ios.sh`, or `arti-bitchat/` (a change to this doc alone does not count). Record the new hashes and app validation evidence in the PR.
 - Keep `target/`, `.build/`, and `.swiftpm/` out of source control.
 - Do not accept an xcframework-only update without matching source, lockfile, or build-script evidence explaining where it came from.
