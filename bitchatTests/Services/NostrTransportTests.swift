@@ -1177,6 +1177,115 @@ struct NostrTransportTests {
         withExtendedLifetime(transport) {}
     }
 
+    @Test("Account DMs that a relay accepted are copied to the relays a contact lists; nothing else is")
+    @MainActor
+    func onlyAcceptedAccountDMsGoToListedRelays() async throws {
+        let account = try NostrIdentity.generate()
+        let place = try NostrIdentity.generate()
+        let contact = try NostrIdentity.generate()
+        let nip17Contact = try NostrIdentity.generate()
+        let other = try NostrIdentity.generate()
+
+        let contactKey = Data(repeating: 0x11, count: 32)
+        let nip17Key = Data(repeating: 0x22, count: 32)
+        let ownKey = Data(repeating: 0x33, count: 32)
+        let favorites = [
+            contactKey: makeRelationship(peerNoisePublicKey: contactKey, peerNostrPublicKey: contact.npub, peerNickname: "Contact"),
+            nip17Key: makeRelationship(peerNoisePublicKey: nip17Key, peerNostrPublicKey: nip17Contact.npub, peerNickname: "Other app"),
+            ownKey: makeRelationship(peerNoisePublicKey: ownKey, peerNostrPublicKey: account.npub, peerNickname: "Me")
+        ]
+        let interopStore = NostrPeerInteropStore()
+        interopStore.recordMode(.standardNIP17Plaintext, forPubkeyHex: nip17Contact.publicKeyHex)
+
+        let probe = NostrTransportProbe()
+        var relayAccepts = true
+        var copies: [(wrapID: String, recipient: String)] = []
+        let keychain = MockKeychain()
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: keychain),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { favorites },
+                favoriteStatusForNoiseKey: { favorites[$0] },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { account },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { probe.record(event: $0) },
+                sendEventImmediately: { event, completion in
+                    probe.record(event: event)
+                    completion(relayAccepts)
+                },
+                scheduleAfter: { _, action in action() },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                peerInteropStore: interopStore,
+                geohashForIdentity: { $0.publicKeyHex == place.publicKeyHex ? "9q8yy" : nil },
+                sendToListedRelays: { copies.append(($0.id, $1)) }
+            )
+        )
+        transport.senderPeerID = PeerID(str: "0123456789abcdef")
+        let contactPeer = PeerID(hexData: contactKey)
+        let nip17Peer = PeerID(hexData: nip17Key)
+
+        /// Runs one send and returns the recipients of the copies it caused.
+        func copiesCaused(by send: () -> Void) async throws -> [String] {
+            let sentBefore = probe.sentEvents.count
+            copies = []
+            send()
+            let sent = await TestHelpers.waitUntil(
+                { probe.sentEvents.count == sentBefore + 1 },
+                timeout: TestConstants.settleTimeout
+            )
+            try #require(sent)
+            // The copy is the same event that the default relays got.
+            #expect(copies.allSatisfy { $0.wrapID == probe.sentEvents.last?.id })
+            return copies.map(\.recipient)
+        }
+
+        let message = try await copiesCaused {
+            transport.sendPrivateMessageConfirmed("hi", to: contactPeer, messageID: "m-1", timestamp: nil) { _, _ in }
+        }
+        #expect(message == [contact.publicKeyHex])
+        let otherApp = try await copiesCaused {
+            transport.sendPrivateMessageConfirmed("hi", to: nip17Peer, messageID: "m-2", timestamp: nil) { _, _ in }
+        }
+        #expect(otherApp == [nip17Contact.publicKeyHex])
+        let deliveryAck = try await copiesCaused { transport.sendDeliveryAck(for: "m-3", to: contactPeer) }
+        #expect(deliveryAck == [contact.publicKeyHex])
+        let favorite = try await copiesCaused { transport.sendFavoriteNotification(to: contactPeer, isFavorite: true) }
+        #expect(favorite == [contact.publicKeyHex])
+
+        let toSelf = try await copiesCaused {
+            transport.sendPrivateMessageConfirmed("note", to: PeerID(hexData: ownKey), messageID: "m-4", timestamp: nil) { _, _ in }
+        }
+        #expect(toSelf.isEmpty)
+        let groupMessage = try await copiesCaused {
+            transport.sendGroupMessage(Data("group".utf8), toPubkeyHex: other.publicKeyHex)
+        }
+        #expect(groupMessage.isEmpty)
+        let groupInvite = try await copiesCaused { transport.sendGroupInvite(Data("invite".utf8), to: contactPeer) }
+        #expect(groupInvite.isEmpty)
+        let groupPacket = try await copiesCaused {
+            transport.sendGroupPacketConfirmed(Data("group".utf8), toPubkeyHex: contact.publicKeyHex) { _ in }
+        }
+        #expect(groupPacket.isEmpty)
+        let geohashMessage = try await copiesCaused {
+            transport.sendPrivateMessageGeohash(content: "geo", toRecipientHex: other.publicKeyHex, from: place, messageID: "g-1")
+        }
+        #expect(geohashMessage.isEmpty)
+
+        relayAccepts = false
+        let rejected = try await copiesCaused {
+            transport.sendPrivateMessageConfirmed("hi", to: contactPeer, messageID: "m-5", timestamp: nil) { _, _ in }
+        }
+        #expect(rejected.isEmpty)
+        let rejectedOtherApp = try await copiesCaused {
+            transport.sendPrivateMessageConfirmed("hi", to: nip17Peer, messageID: "m-6", timestamp: nil) { _, _ in }
+        }
+        #expect(rejectedOtherApp.isEmpty)
+        withExtendedLifetime(transport) {}
+    }
+
     @Test("Friend invite acceptance and confirmed GeoDM wrap, register pending IDs, and report relay OK")
     @MainActor
     func friendInviteAcceptanceAndConfirmedGeoDM() async throws {

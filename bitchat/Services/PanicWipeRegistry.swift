@@ -184,6 +184,7 @@ final class PanicWipeRegistry: @unchecked Sendable {
             DeviceLinkingService.shared,
             PushWakeupService.shared,
             VerificationService.shared,
+            DMRelayListResolver.shared,
             NostrIdentityBridge.shared
         ]
         // Keep unit tests away from the host user's Application Support tree.
@@ -364,6 +365,12 @@ extension VerificationService: PanicWipeable {
     nonisolated var panicWipeID: String { "VerificationService" }
     nonisolated var panicWipePhase: PanicWipePhase { .runtimeState }
     @MainActor func wipeForPanic() { resetForPanic() }
+}
+
+extension DMRelayListResolver: PanicWipeable {
+    nonisolated var panicWipeID: String { "DMRelayListResolver" }
+    nonisolated var panicWipePhase: PanicWipePhase { .runtimeState }
+    func wipeForPanic() { resetForPanic() }
 }
 
 extension NostrIdentityBridge: PanicWipeable {

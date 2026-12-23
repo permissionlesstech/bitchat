@@ -88,7 +88,7 @@ extension NostrRelayManager {
 
 
     func connectToRelayPool(_ poolKey: RelayPoolKey) {
-        guard dependencies.activationAllowed() else { return }
+        guard dependencies.activationAllowed(), mayConnect(to: poolKey) else { return }
         guard let url = URL(string: poolKey.url) else {
             SecureLogger.warning("Invalid relay URL: \(poolKey.url)", category: .nostr)
             return

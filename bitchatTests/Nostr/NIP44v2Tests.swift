@@ -323,7 +323,7 @@ struct NIP44v2Tests {
         let store = NostrPeerInteropStore()
         let pubkey = String(repeating: "a", count: 64)
         store.recordMode(.standardNIP17Plaintext, forPubkeyHex: pubkey)
-        store.recordDMRelays(["wss://relay.damus.io"], forPubkeyHex: pubkey)
+        store.recordDMRelays(["wss://relay.damus.io"], createdAt: 1, forPubkeyHex: pubkey)
 
         #expect(store.mode(forPubkeyHex: pubkey) == .standardNIP17Plaintext)
         #expect(store.dmRelays(forPubkeyHex: pubkey) == ["wss://relay.damus.io"])

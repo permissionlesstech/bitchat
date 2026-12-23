@@ -474,6 +474,216 @@ struct GiftWrapSendCircuitTests {
         #expect(harness.registry.allConnections().allSatisfy { $0.context != wrapContext })
     }
 
+    @Test("A message also reaches the relays its recipient lists, once a default relay has it")
+    @MainActor
+    func messageIsCopiedToTheRelaysItsRecipientLists() async throws {
+        let harness = WrapRelayHarness()
+        let manager = harness.manager
+        let account = try NostrIdentity.generate()
+        let peer = try NostrIdentity.generate()
+        let listed = "wss://inbox.example.com"
+        try await harness.openInbox(for: account, id: "chat-messages", context: .nostrDM)
+
+        // Wired to the relay manager as `NostrTransport.Dependencies.live` wires it.
+        var resolverDependencies = DMRelayListResolver.Dependencies.live(manager: { manager })
+        resolverDependencies.isStealth = { false }
+        let resolver = DMRelayListResolver(dependencies: resolverDependencies, store: NostrPeerInteropStore())
+        let keychain = MockKeychain()
+        let peerNoiseKey = Data(repeating: 0x42, count: 32)
+        let relationship = FavoritesPersistenceService.FavoriteRelationship(
+            peerNoisePublicKey: peerNoiseKey,
+            peerNostrPublicKey: peer.npub,
+            peerNickname: "peer",
+            isFavorite: true,
+            theyFavoritedUs: true,
+            favoritedAt: Date(),
+            lastUpdated: Date()
+        )
+        let transport = NostrTransport(
+            keychain: keychain,
+            idBridge: NostrIdentityBridge(keychain: keychain),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [peerNoiseKey: relationship] },
+                favoriteStatusForNoiseKey: { $0 == peerNoiseKey ? relationship : nil },
+                favoriteStatusForPeerID: { _ in nil },
+                currentIdentity: { account },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { manager.sendEvent($0, isolationContext: .nostrDM) },
+                scheduleAfter: { _, action in action() },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() },
+                sendEventIsolated: { event, context in
+                    manager.sendEvent(event, isolationContext: context)
+                },
+                sendEventImmediatelyIsolated: { event, context, completion in
+                    manager.sendEventImmediately(event, isolationContext: context, completion: completion)
+                },
+                sendToListedRelays: { resolver.deliver($0, toRelaysListedBy: $1) }
+            )
+        )
+
+        var results: [Bool] = []
+        transport.sendPrivateMessageConfirmed("hello", to: PeerID(hexData: peerNoiseKey), messageID: "m-1", timestamp: nil) { accepted, _ in
+            results.append(accepted)
+        }
+        let relayCount = manager.defaultRelays.count
+        let messagePublished = await TestHelpers.waitUntil(
+            { harness.registry.allConnections().filter { !$0.sentWraps().isEmpty }.count == relayCount },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(messagePublished)
+        let message = try #require(harness.registry.wraps(to: peer).first)
+        // No relay has accepted the message, so nobody was asked for a list.
+        let defaultWraps = harness.registry.connections(publishing: message.id)
+        #expect(harness.registry.allConnections().allSatisfy { $0.requestedLists().isEmpty })
+
+        try #require(defaultWraps.first).emitOK(eventID: message.id, accepted: true)
+        let listRequested = await TestHelpers.waitUntil(
+            { harness.registry.allConnections().filter { !$0.requestedLists().isEmpty }.count == relayCount },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(listRequested)
+        // The message counts as sent before any listed relay is known.
+        #expect(results == [true])
+
+        // The lookup names the contact. It runs on connections that carry
+        // neither the inbox request nor a wrap.
+        let lookups = harness.registry.allConnections().filter { !$0.requestedLists().isEmpty }
+        #expect(lookups.allSatisfy { $0.requestedLists() == [peer.publicKeyHex] })
+        #expect(lookups.allSatisfy { $0.requestedRecipientKeys().isEmpty && $0.sentEvents().isEmpty })
+        #expect(lookups.allSatisfy { $0.context == .dmRelayListLookup })
+
+        let list = try NostrProtocol.createDMRelayListEvent(
+            relayURLs: [manager.defaultRelays[0], listed],
+            senderIdentity: peer
+        )
+        for lookup in lookups {
+            let id = try #require(lookup.requestIDs().first)
+            try lookup.emitEvent(list, subscriptionID: id)
+            try lookup.emitEOSE(subscriptionID: id)
+        }
+        let copied = await TestHelpers.waitUntil(
+            { harness.registry.connections(publishing: message.id).count > relayCount },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(copied)
+
+        // One copy, for the relay that is not a default relay.
+        let copies = harness.registry.connections(publishing: message.id).filter { used in
+            !defaultWraps.contains { $0 === used }
+        }
+        #expect(copies.map(\.url) == [listed])
+        #expect(copies.allSatisfy { $0.context == .contactListedGiftWrapSend && $0.requestIDs().isEmpty })
+        harness.expectNoWrapOnAConnectionThatAskedForWraps(to: account)
+
+        // A listed relay that refuses the copy changes nothing.
+        try #require(copies.first).emitOK(eventID: message.id, accepted: false)
+        let refusalRead = await TestHelpers.waitUntil(
+            { manager.inFlightFireAndForgetWrites.isEmpty && manager.messageQueue.isEmpty },
+            timeout: TestConstants.settleTimeout
+        )
+        #expect(refusalRead)
+        #expect(results == [true])
+        withExtendedLifetime(transport) {}
+    }
+
+    @Test("A copy goes to at most four listed relays, and never again to a default relay")
+    @MainActor
+    func copyGoesToAtMostFourListedRelays() throws {
+        let harness = WrapRelayHarness()
+        let wrap = try harness.makeWrap()
+        let listed = (1...5).map { "wss://inbox-\($0).example.com" }
+
+        harness.manager.sendGiftWrap(wrap, toContactListedRelays: harness.manager.defaultRelays + listed)
+
+        let used = harness.manager.relays
+            .filter { $0.isolationContext == .contactListedGiftWrapSend }
+            .map(\.url)
+        #expect(Set(used) == Set(listed.prefix(NostrRelayManager.maxContactListedRelays)))
+    }
+
+    @Test("Without Tor, a copy goes only to listed relays from the public directory")
+    @MainActor
+    func withoutTorOnlyDirectoryRelaysGetACopy() async throws {
+        let publicRelay = "wss://public.example.com"
+        let privateRelay = "wss://private.example.com"
+        let harness = WrapRelayHarness(relayDirectory: [publicRelay])
+        harness.tor.isOn = false
+        let wrap = try harness.makeWrap()
+
+        harness.manager.sendGiftWrap(wrap, toContactListedRelays: [privateRelay, publicRelay])
+
+        let published = await TestHelpers.waitUntil(
+            { harness.registry.isPublished(wrap.id) },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(published)
+        #expect(harness.registry.connections(publishing: wrap.id).map(\.url) == [publicRelay])
+        #expect(harness.registry.connectionCount(to: privateRelay) == 0)
+    }
+
+    @Test("Turning Tor off stops the reconnect to a listed relay that is not in the public directory")
+    @MainActor
+    func turningTorOffStopsReconnectToPrivateRelay() async throws {
+        let publicRelay = "wss://public.example.com"
+        let privateRelay = "wss://private.example.com"
+        let harness = WrapRelayHarness(relayDirectory: [publicRelay])
+        let wrap = try harness.makeWrap()
+        harness.manager.sendGiftWrap(wrap, toContactListedRelays: [privateRelay, publicRelay])
+        let published = await TestHelpers.waitUntil(
+            { harness.registry.connections(publishing: wrap.id).count == 2 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(published)
+
+        harness.registry.connections(publishing: wrap.id).forEach { $0.failReceive(URLError(.networkConnectionLost)) }
+        let dropped = await TestHelpers.waitUntil(
+            {
+                harness.manager.relays
+                    .filter { $0.isolationContext == .contactListedGiftWrapSend }
+                    .allSatisfy { $0.reconnectAttempts == 1 }
+            },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(dropped)
+        harness.tor.isOn = false
+        harness.scheduler.runAllPending()
+
+        let reconnected = await TestHelpers.waitUntil(
+            { harness.registry.connectionCount(to: publicRelay) == 2 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(reconnected)
+        #expect(harness.registry.connectionCount(to: privateRelay) == 1)
+    }
+
+    @Test("A dead listed relay keeps its backoff and leaves the quick retry to the default relays")
+    @MainActor
+    func deadListedRelayKeepsItsBackoff() async throws {
+        let harness = WrapRelayHarness()
+        let account = try NostrIdentity.generate()
+        let listed = "wss://inbox.example.com"
+        try await harness.openInbox(for: account, id: "chat-messages", context: .nostrDM)
+        let first = try harness.makeWrap()
+        harness.manager.sendGiftWrap(first, toContactListedRelays: [listed])
+        let published = await TestHelpers.waitUntil(
+            { harness.registry.isPublished(first.id) },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(published)
+        harness.registry.connections(publishing: first.id).forEach { $0.failReceive(URLError(.networkConnectionLost)) }
+        let backedOff = await TestHelpers.waitUntil(
+            { harness.manager.relays.contains { $0.url == listed && $0.reconnectAttempts == 1 } },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(backedOff)
+
+        harness.manager.sendGiftWrap(try harness.makeWrap(), toContactListedRelays: [listed])
+
+        #expect(harness.registry.connectionCount(to: listed) == 1)
+        #expect(harness.manager.lastSendTriggeredRecoveryAt == nil)
+    }
+
     @Test("Each inbox context has gift-wrap contexts of its own")
     func wrapContextsAreDistinctPerInboxContext() {
         let account = TorURLSession.IsolationContext.nostrDM
@@ -483,7 +693,8 @@ struct GiftWrapSendCircuitTests {
         let wrapContexts = [
             account.giftWrapSend, account.ownKeyGiftWrapSend,
             place.giftWrapSend, place.ownKeyGiftWrapSend,
-            dmGeohash.giftWrapSend, dmGeohash.ownKeyGiftWrapSend
+            dmGeohash.giftWrapSend, dmGeohash.ownKeyGiftWrapSend,
+            .contactListedGiftWrapSend
         ]
 
         #expect(Set(wrapContexts + [account, place, dmGeohash]).count == wrapContexts.count + 3)
@@ -506,19 +717,30 @@ struct GiftWrapSendCircuitTests {
 /// a test can see which connection carried which frame.
 @MainActor
 private final class WrapRelayHarness {
+    /// The user's Tor setting.
+    final class TorSetting {
+        var isOn = true
+    }
+
     let registry: WrapSessionRegistry
     let scheduler: ManualRelayScheduler
+    let tor: TorSetting
     let manager: NostrRelayManager
 
-    init(stallsHandshake: @escaping @Sendable (TorURLSession.IsolationContext) -> Bool = { _ in false }) {
+    init(
+        relayDirectory: Set<String> = [],
+        stallsHandshake: @escaping @Sendable (TorURLSession.IsolationContext) -> Bool = { _ in false }
+    ) {
         let registry = WrapSessionRegistry(stallsHandshake: stallsHandshake)
         let scheduler = ManualRelayScheduler()
+        let tor = TorSetting()
         self.registry = registry
         self.scheduler = scheduler
+        self.tor = tor
         self.manager = NostrRelayManager(
             dependencies: NostrRelayManagerDependencies(
                 activationAllowed: { true },
-                userTorEnabled: { true },
+                userTorEnabled: { tor.isOn },
                 hasMutualFavorites: { true },
                 hasLocationPermission: { true },
                 mutualFavoritesPublisher: Just(Set([Data([0x01])])).eraseToAnyPublisher(),
@@ -533,11 +755,20 @@ private final class WrapRelayHarness {
                 jitterUnit: { 0.5 },
                 notificationCenter: NotificationCenter(),
                 customRelays: { [] },
+                isInRelayDirectory: { relayDirectory.contains($0) },
                 makeSessionForContext: { registry.session(for: $0) }
             )
         )
         // A stalled handshake stays stalled until the test completes it.
         manager.connectPingTimeoutSeconds = 0
+    }
+
+    func makeWrap() throws -> NostrEvent {
+        try NostrProtocol.createPrivateMessage(
+            content: "hello",
+            recipientPubkey: try NostrIdentity.generate().publicKeyHex,
+            senderIdentity: try NostrIdentity.generate()
+        )
     }
 
     /// Subscribes for the wraps addressed to `identity`, as the account inbox
@@ -599,6 +830,14 @@ private final class ManualRelayScheduler: @unchecked Sendable {
         lock.withLock { pending.filter { $0.delay == delay }.count }
     }
 
+    func runAllPending() {
+        let due = lock.withLock { () -> [@Sendable () -> Void] in
+            defer { pending.removeAll() }
+            return pending.map(\.action)
+        }
+        due.forEach { $0() }
+    }
+
     func runPending(delay: TimeInterval) {
         let due = lock.withLock { () -> [@Sendable () -> Void] in
             let due = pending.filter { $0.delay == delay }.map(\.action)
@@ -633,6 +872,10 @@ private final class WrapSessionRegistry: @unchecked Sendable {
 
     func connections(publishing eventID: String) -> [WrapMockConnection] {
         allConnections().filter { $0.sentEventIDs().contains(eventID) }
+    }
+
+    func connectionCount(to url: String) -> Int {
+        allConnections().filter { $0.url == url }.count
     }
 
     func isPublished(_ eventID: String) -> Bool {
@@ -749,6 +992,17 @@ private final class WrapMockConnection: NostrRelayConnectionProtocol, @unchecked
         deliver(.success(.data(data)))
     }
 
+    func emitEvent(_ event: NostrEvent, subscriptionID: String) throws {
+        let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(event))
+        let data = try JSONSerialization.data(withJSONObject: ["EVENT", subscriptionID, encoded])
+        deliver(.success(.data(data)))
+    }
+
+    func emitEOSE(subscriptionID: String) throws {
+        let data = try JSONSerialization.data(withJSONObject: ["EOSE", subscriptionID])
+        deliver(.success(.data(data)))
+    }
+
     /// The relay drops the connection.
     func failReceive(_ error: Error) {
         deliver(.failure(error))
@@ -809,12 +1063,19 @@ private final class WrapMockConnection: NostrRelayConnectionProtocol, @unchecked
 
     /// Every key this connection named in a `#p` filter.
     func requestedRecipientKeys() -> Set<String> {
-        var keys = Set<String>()
-        for frame in frames() where frame.count >= 3 && frame[0] as? String == "REQ" {
-            for filter in frame.dropFirst(2) {
-                keys.formUnion((filter as? [String: Any])?["#p"] as? [String] ?? [])
-            }
-        }
-        return keys
+        Set(requestedFilters().flatMap { $0["#p"] as? [String] ?? [] })
+    }
+
+    /// Every key whose DM relay list this connection asked for.
+    func requestedLists() -> Set<String> {
+        Set(requestedFilters()
+            .filter { $0["kinds"] as? [Int] == [NostrProtocol.EventKind.dmRelayList.rawValue] }
+            .flatMap { $0["authors"] as? [String] ?? [] })
+    }
+
+    private func requestedFilters() -> [[String: Any]] {
+        frames()
+            .filter { $0.count >= 3 && $0[0] as? String == "REQ" }
+            .flatMap { $0.dropFirst(2).compactMap { $0 as? [String: Any] } }
     }
 }

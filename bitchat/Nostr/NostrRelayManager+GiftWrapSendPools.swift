@@ -19,9 +19,14 @@ import Tor
 /// separate circuit, and it never carries a subscription.
 ///
 /// The tokens cannot collide with the wrap context of a place: a geohash has
-/// no `-` and neither the letter `a` nor `o`.
+/// no `-` and none of the letters `a`, `i`, `l` and `o`.
 extension TorURLSession.IsolationContext {
     private static let giftWrapSendPrefix = "wraps-"
+
+    /// Where copies for the relays on a contact's own list are published. Next
+    /// to the wraps for our default relays, one live listed relay would stop
+    /// the backoff recovery and the Tor circuit change of the default relays.
+    static let contactListedGiftWrapSend = TorURLSession.IsolationContext.nostrGeo(giftWrapSendPrefix + "listed")
 
     /// Whether this context only publishes gift wraps.
     var isGiftWrapSend: Bool {
@@ -107,9 +112,11 @@ extension NostrRelayManager {
     /// after an outage while the inbox pools are connected. Retry them now
     /// instead of waiting out the backoff, at most once per
     /// `sendTriggeredRecoveryCooldownSeconds`, as a DM send does for the inbox
-    /// pools.
+    /// pools. Relays from a contact's list keep their backoff: a dead one must
+    /// not use up the retry of the default relays.
     func recoverGiftWrapSendPoolsIfBackedOff(in context: TorURLSession.IsolationContext) {
         guard context.isGiftWrapSend,
+              context != .contactListedGiftWrapSend,
               isDMRelayConnected,
               !connections.keys.contains(where: { $0.context == context }),
               relayStates.contains(where: {
@@ -124,5 +131,32 @@ extension NostrRelayManager {
         }
         lastSendTriggeredRecoveryAt = now
         recoverFailedRelays(in: context)
+    }
+
+    static let maxContactListedRelays = 4
+
+    /// Publishes a wrap that the default relays already have to relays that
+    /// its recipient named, up to `maxContactListedRelays`.
+    func sendGiftWrap(_ wrap: NostrEvent, toContactListedRelays relayURLs: [String]) {
+        let targets = allowedRelayList(from: relayURLs).filter {
+            let poolKey = RelayPoolKey(url: $0, context: .contactListedGiftWrapSend)
+            return !defaultRelaySet.contains($0) && mayConnect(to: poolKey) && !isPermanentlyFailed(poolKey)
+        }
+        guard !targets.isEmpty else { return }
+        sendEvent(
+            wrap,
+            to: Array(targets.prefix(Self.maxContactListedRelays)),
+            isolationContext: .contactListedGiftWrapSend
+        )
+    }
+
+    /// A contact chooses the relays on their list, so a listed relay can be
+    /// their own server. Without Tor it would see our IP address: then only
+    /// relays from the public directory are used. Checked at each connect,
+    /// because the user can turn Tor off while a copy waits.
+    func mayConnect(to poolKey: RelayPoolKey) -> Bool {
+        poolKey.context != .contactListedGiftWrapSend
+            || shouldUseTor
+            || dependencies.isInRelayDirectory(poolKey.url)
     }
 }
