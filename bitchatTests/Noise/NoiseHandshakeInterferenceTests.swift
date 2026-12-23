@@ -1,0 +1,388 @@
+//
+// NoiseHandshakeInterferenceTests.swift
+// bitchatTests
+//
+// This is free and unencumbered software released into the public domain.
+// For more information, see <https://unlicense.org>
+//
+
+import BitFoundation
+import CryptoKit
+import Foundation
+import Testing
+@testable import bitchat
+
+/// Handshake packets carry no authentication until message 3 proves the
+/// sender's static key, so any mesh participant can send bytes that claim to
+/// come from a peer. These tests hold that such bytes can neither end a
+/// handshake that is in flight nor leave two peers on different keys.
+@Suite("Noise handshake interference")
+struct NoiseHandshakeInterferenceTests {
+
+    @Test("Unreadable handshake bytes do not end a responder that waits for message three")
+    func unreadableBytesDoNotEndAResponderWaitingForMessageThree() throws {
+        let alice = makeNoiseService()
+        let bob = makeNoiseService()
+        let aliceID = PeerID(publicKey: alice.getStaticPublicKeyData())
+        let bobID = PeerID(publicKey: bob.getStaticPublicKeyData())
+        try establish(initiator: bob, bobID, responder: alice, aliceID)
+        let inFlight = try bob.encrypt(Data("sent before the re-handshake".utf8), for: aliceID)
+
+        let message1 = try bob.initiateReconnectHandshake(with: aliceID).payload
+        let message2 = try #require(
+            try alice.processHandshakeMessage(from: bobID, message: message1)
+        )
+
+        // Bytes that claim to come from Bob reach Alice before his message 3,
+        // in the sizes of message 3, of message 2, and of neither.
+        for size in [64, 96, 33] {
+            _ = try? alice.processHandshakeMessage(
+                from: bobID,
+                message: Data(repeating: 0x42, count: size)
+            )
+        }
+
+        // Alice still waits for Bob, and still reads what he sent on the
+        // keys they shared before.
+        #expect(alice.isAwaitingResponderHandshakeCompletion(with: bobID))
+        #expect(
+            (try? alice.decrypt(inFlight, from: bobID))
+                == Data("sent before the re-handshake".utf8)
+        )
+
+        let message3 = try #require(
+            try bob.processHandshakeMessage(from: aliceID, message: message2)
+        )
+        _ = try? alice.processHandshakeMessage(from: bobID, message: message3)
+
+        try expectSharedKeys(alice, aliceID, bob, bobID)
+    }
+
+    @Test("Unreadable handshake bytes do not end an initiator that waits for message two")
+    func unreadableBytesDoNotEndAnInitiatorWaitingForMessageTwo() throws {
+        let alice = makeNoiseService()
+        let bob = makeNoiseService()
+        let aliceID = PeerID(publicKey: alice.getStaticPublicKeyData())
+        let bobID = PeerID(publicKey: bob.getStaticPublicKeyData())
+        try establish(initiator: bob, bobID, responder: alice, aliceID)
+
+        let message1 = try bob.initiateReconnectHandshake(with: aliceID).payload
+        let message2 = try #require(
+            try alice.processHandshakeMessage(from: bobID, message: message1)
+        )
+
+        // A well-formed ephemeral key takes a forged message 2 as far as the
+        // first authenticated field, after the initiator has already mixed
+        // the key into its transcript.
+        let wellFormedEphemeral =
+            Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        for forged in [
+            wellFormedEphemeral + Data(repeating: 0x42, count: 64),
+            Data(repeating: 0x42, count: 64)
+        ] {
+            _ = try? bob.processHandshakeMessage(from: aliceID, message: forged)
+        }
+
+        let message3 = try #require(
+            try? bob.processHandshakeMessage(from: aliceID, message: message2)
+        )
+        #expect(bob.hasEstablishedSession(with: aliceID))
+        _ = try? alice.processHandshakeMessage(from: bobID, message: message3)
+
+        try expectSharedKeys(alice, aliceID, bob, bobID)
+    }
+
+    /// How an attempt that claims to come from Bob ends at Alice, who holds
+    /// an established session with him.
+    enum FailedAttempt: CaseIterable, CustomTestStringConvertible {
+        /// A message 1 whose ephemeral key is rejected, and nothing else.
+        case rejectedMessageOne
+        /// The same, after Alice has answered a genuine re-handshake.
+        case rejectedMessageOneAfterAnAnswer
+        /// A complete handshake by someone who cannot prove Bob's key, after
+        /// Alice has answered a genuine re-handshake.
+        case anotherStaticKeyAfterAnAnswer
+
+        var followsAGenuineAnswer: Bool {
+            self != .rejectedMessageOne
+        }
+
+        var testDescription: String {
+            switch self {
+            case .rejectedMessageOne: "a rejected message one"
+            case .rejectedMessageOneAfterAnAnswer: "a rejected message one after an answer"
+            case .anotherStaticKeyAfterAnAnswer: "another static key after an answer"
+            }
+        }
+    }
+
+    @Test(
+        "A rollback starts the handshake that brings the peers back together",
+        arguments: FailedAttempt.allCases
+    )
+    func aRollbackStartsTheHandshakeThatBringsThePeersBackTogether(
+        after failedAttempt: FailedAttempt
+    ) async throws {
+        // Bob holds the higher ID, so the grace period after a handshake he
+        // completes does not defer the one that Alice starts below.
+        let pair = orderedServices()
+        let alice = pair.lower, aliceID = pair.lowerPeerID
+        let bob = pair.higher, bobID = pair.higherPeerID
+        try establish(initiator: bob, bobID, responder: alice, aliceID)
+
+        let recovery = RecoveryRecorder()
+        alice.onHandshakeRecoveryRequired = recovery.record(_:)
+
+        var genuineMessage2: Data?
+        if failedAttempt.followsAGenuineAnswer {
+            let message1 = try bob.initiateReconnectHandshake(with: aliceID).payload
+            genuineMessage2 = try #require(
+                try alice.processHandshakeMessage(from: bobID, message: message1)
+            )
+        }
+
+        // An initiation in Bob's name fails. After a genuine answer it first
+        // replaces the responder that wrote that answer.
+        switch failedAttempt {
+        case .rejectedMessageOne, .rejectedMessageOneAfterAnAnswer:
+            _ = try? alice.processHandshakeMessage(
+                from: bobID,
+                message: Data(count: NoiseSecurityConstants.xxInitialMessageSize)
+            )
+        case .anotherStaticKeyAfterAnAnswer:
+            let mallory = makeNoiseService()
+            let forged1 = try mallory.initiateHandshake(with: aliceID)
+            let forged2 = try #require(
+                try alice.processHandshakeMessage(from: bobID, message: forged1)
+            )
+            let forged3 = try #require(
+                try mallory.processHandshakeMessage(from: aliceID, message: forged2)
+            )
+            _ = try? alice.processHandshakeMessage(from: bobID, message: forged3)
+        }
+
+        if let genuineMessage2 {
+            // Bob finishes on the answer he was sent, so he holds new keys.
+            // His message 3 no longer finds the responder that wrote it.
+            let message3 = try #require(
+                try bob.processHandshakeMessage(from: aliceID, message: genuineMessage2)
+            )
+            _ = try? alice.processHandshakeMessage(from: bobID, message: message3)
+        }
+
+        // Alice is back on her old keys and now turns Bob's initiations
+        // away for the rollback cooldown, so the rollback owns the retry. A
+        // request is recorded before its callback is dispatched, so its
+        // absence shows at once.
+        try #require(alice._test_hasPendingHandshakeRecovery(for: bobID))
+        let requested = await TestHelpers.waitUntil(
+            { recovery.requests.count == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(requested)
+
+        let request = try #require(recovery.requests.first)
+        let preparation = try #require(try alice.prepareHandshakeRecovery(request))
+        guard case .ordinary(let initiation) = preparation else {
+            Issue.record("Expected the rollback to start its own handshake")
+            return
+        }
+        let retry1 = try #require(
+            alice.claimHandshakeInitiation(initiation, for: bobID)
+        )
+        let retry2 = try #require(
+            try bob.processHandshakeMessage(from: aliceID, message: retry1)
+        )
+        let retry3 = try #require(
+            try alice.processHandshakeMessage(from: bobID, message: retry2)
+        )
+        #expect(try bob.processHandshakeMessage(from: aliceID, message: retry3) == nil)
+
+        try expectSharedKeys(alice, aliceID, bob, bobID)
+    }
+
+    @Test("A handshake that fails identity proof with no earlier answer rolls back without a retry")
+    func aLoneIdentityMismatchRollsBackWithoutARetry() throws {
+        let alice = makeNoiseService()
+        let bob = makeNoiseService()
+        let mallory = makeNoiseService()
+        let aliceID = PeerID(publicKey: alice.getStaticPublicKeyData())
+        let bobID = PeerID(publicKey: bob.getStaticPublicKeyData())
+        try establish(initiator: bob, bobID, responder: alice, aliceID)
+
+        let forged1 = try mallory.initiateHandshake(with: aliceID)
+        let forged2 = try #require(
+            try alice.processHandshakeMessage(from: bobID, message: forged1)
+        )
+        let forged3 = try #require(
+            try mallory.processHandshakeMessage(from: aliceID, message: forged2)
+        )
+        #expect(throws: NoiseSessionError.peerIdentityMismatch) {
+            try alice.processHandshakeMessage(from: bobID, message: forged3)
+        }
+
+        // Only the forger saw the answer, so Bob still holds the keys that
+        // Alice rolled back to, and nothing is left to converge.
+        #expect(!alice._test_hasPendingHandshakeRecovery(for: bobID))
+        try expectSharedKeys(alice, aliceID, bob, bobID)
+    }
+
+    /// The same interference at the real engine. Two nodes re-handshake
+    /// while a third link delivers bytes in the name of one of them, as a
+    /// relay several hops from the sender would.
+    @Test("A re-handshake across the mesh survives handshake bytes forged in its sender's name")
+    func aReHandshakeAcrossTheMeshSurvivesForgedHandshakeBytes() throws {
+        let injector = FrameInjector()
+        let mesh = SimulatedMesh(packetTransform: { packet in
+            injector.beforeDelivery?(packet)
+            return packet
+        })
+        let first = mesh.addNode(nickname: "alice")
+        let second = mesh.addNode(nickname: "bob")
+        _ = mesh.addNode(nickname: "mallory")
+        mesh.connect(0, 1)
+        // The node with the lower ID re-handshakes. The other one never
+        // defers its message 1 to a completion grace period, whichever of
+        // them started the first handshake.
+        let rekeyerIndex = first.service.myPeerID < second.service.myPeerID ? 0 : 1
+        let waiterIndex = 1 - rekeyerIndex
+        let rekeyer = mesh.nodes[rekeyerIndex].service
+        let waiter = mesh.nodes[waiterIndex].service
+        mesh.connect(waiterIndex, 2)
+        mesh.announceAll()
+        let bothSecure = {
+            rekeyer.canDeliverSecurely(to: waiter.myPeerID)
+                && waiter.canDeliverSecurely(to: rekeyer.myPeerID)
+        }
+        mesh.settleUntil(bothSecure)
+        try #require(bothSecure())
+
+        // When the re-handshake's message 3 is about to reach the waiting
+        // node, bytes of the same size and claimed sender arrive first on
+        // the third node's link.
+        let rekeyerID = try #require(Data(hexString: rekeyer.myPeerID.id))
+        let waiterID = try #require(Data(hexString: waiter.myPeerID.id))
+        let foreignLink = BLEIngressLinkID.central(mesh.linkUUID(from: 2, at: waiterIndex))
+        injector.beforeDelivery = { packet in
+            guard injector.injectedCount == 0,
+                  packet.type == MessageType.noiseHandshake.rawValue,
+                  packet.senderID == rekeyerID,
+                  packet.recipientID == waiterID,
+                  packet.payload.count == 64 else {
+                return
+            }
+            injector.injectedCount += 1
+            waiter._test_ingestFrame(
+                BitchatPacket(
+                    type: MessageType.noiseHandshake.rawValue,
+                    senderID: rekeyerID,
+                    recipientID: waiterID,
+                    timestamp: packet.timestamp,
+                    payload: Data(repeating: 0x42, count: 64),
+                    signature: nil,
+                    ttl: 3
+                ),
+                link: foreignLink
+            )
+        }
+
+        rekeyer.onEngine {
+            rekeyer.initiateNoiseReconnectHandshake(with: waiter.myPeerID)
+        }
+        mesh.pump()
+        mesh.settleUntil(bothSecure)
+        injector.beforeDelivery = nil
+
+        #expect(injector.injectedCount == 1)
+        try expectSharedKeys(
+            waiter.noiseService, waiter.myPeerID,
+            rekeyer.noiseService, rekeyer.myPeerID
+        )
+    }
+
+    // MARK: - Helpers
+
+    private func establish(
+        initiator: NoiseEncryptionService, _ initiatorID: PeerID,
+        responder: NoiseEncryptionService, _ responderID: PeerID
+    ) throws {
+        let message1 = try initiator.initiateHandshake(with: responderID)
+        let message2 = try #require(
+            try responder.processHandshakeMessage(from: initiatorID, message: message1)
+        )
+        let message3 = try #require(
+            try initiator.processHandshakeMessage(from: responderID, message: message2)
+        )
+        #expect(try responder.processHandshakeMessage(from: initiatorID, message: message3) == nil)
+    }
+
+    /// Both ends report an established session, so each must read the other.
+    private func expectSharedKeys(
+        _ alice: NoiseEncryptionService, _ aliceID: PeerID,
+        _ bob: NoiseEncryptionService, _ bobID: PeerID
+    ) throws {
+        #expect(alice.hasEstablishedSession(with: bobID))
+        #expect(bob.hasEstablishedSession(with: aliceID))
+
+        let fromBob = try? bob.encrypt(Data("bob to alice".utf8), for: aliceID)
+        #expect(
+            fromBob.flatMap { try? alice.decrypt($0, from: bobID) }
+                == Data("bob to alice".utf8),
+            "Alice cannot read Bob"
+        )
+        let fromAlice = try? alice.encrypt(Data("alice to bob".utf8), for: bobID)
+        #expect(
+            fromAlice.flatMap { try? bob.decrypt($0, from: aliceID) }
+                == Data("alice to bob".utf8),
+            "Bob cannot read Alice"
+        )
+    }
+}
+
+/// No time window may close while a test steps through the state it guards,
+/// so every one is longer than a test run. See `TestConstants.unlosableInterval`.
+private func makeNoiseService() -> NoiseEncryptionService {
+    NoiseEncryptionService(
+        keychain: MockKeychain(),
+        ordinaryHandshakeTimeout: TestConstants.unlosableInterval,
+        ordinaryResponderHandshakeTimeout: TestConstants.unlosableInterval,
+        recentInitiatorCompletionGracePeriod: TestConstants.unlosableInterval,
+        ordinaryReconnectRollbackCooldown: TestConstants.unlosableInterval
+    )
+}
+
+private func orderedServices() -> (
+    lower: NoiseEncryptionService,
+    lowerPeerID: PeerID,
+    higher: NoiseEncryptionService,
+    higherPeerID: PeerID
+) {
+    let first = makeNoiseService()
+    let second = makeNoiseService()
+    let firstPeerID = PeerID(publicKey: first.getStaticPublicKeyData())
+    let secondPeerID = PeerID(publicKey: second.getStaticPublicKeyData())
+    if firstPeerID < secondPeerID {
+        return (first, firstPeerID, second, secondPeerID)
+    }
+    return (second, secondPeerID, first, firstPeerID)
+}
+
+/// Lets a test put a frame on a mesh link right before a chosen packet is
+/// delivered. Only the test thread touches it, inside `SimulatedMesh.pump`.
+private final class FrameInjector: @unchecked Sendable {
+    var beforeDelivery: ((BitchatPacket) -> Void)?
+    var injectedCount = 0
+}
+
+private final class RecoveryRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [NoiseHandshakeRecoveryRequest] = []
+
+    var requests: [NoiseHandshakeRecoveryRequest] {
+        lock.withLock { stored }
+    }
+
+    func record(_ request: NoiseHandshakeRecoveryRequest) {
+        lock.withLock { stored.append(request) }
+    }
+}

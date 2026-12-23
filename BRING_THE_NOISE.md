@@ -113,6 +113,8 @@ func removeSession(for peerID: PeerID)
 func getSessionsNeedingRekey() -> [(peerID: PeerID, needsRekey: Bool)]
 ```
 
+Handshake packets are unauthenticated until message 3 proves the sender's static key, so a packet that a waiting handshake cannot read is dropped and the handshake keeps waiting for the genuine message until its existing deadline (`NoiseHandshakeState.readMessage` leaves the transcript untouched when a read fails). The one exception is a responder that already owns a bounded retry, which fails over to that retry at once. An XX initiator already holds new keys once it has read message 2, and a responder that rolls back to its quarantined session turns the peer's next initiation away for the rollback cooldown. Every rollback therefore starts one convergence handshake itself. The exception is an attempt that completed without proving the claimed static key and was the only one answered in its rollback window: only its sender saw the answer, so the restored keys are still shared.
+
 ## Integration with BitChat
 
 ### Peer Identity & Static Peer IDs

@@ -252,6 +252,17 @@ class NoiseSession: @unchecked Sendable {
         sessionState.withLock { $0.remoteStaticPublicKey }
     }
 
+    /// Handshake messages read or written so far, or nil outside a handshake.
+    /// A message that fails to read is not counted and changes nothing, so a
+    /// session whose progress is unchanged after a failure can still take the
+    /// message it is waiting for.
+    func handshakeProgress() -> Int? {
+        sessionState.withLock { session in
+            guard case .handshaking = session.state else { return nil }
+            return session.handshakeState?.processedMessageCount
+        }
+    }
+
     func reset() {
         sessionState.withLock { session in
             let wasEstablished = session.state == .established

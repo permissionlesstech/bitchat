@@ -937,15 +937,17 @@ struct NoiseEncryptionServiceTests {
         } catch {
             Issue.record("Unexpected managed failure: \(error)")
         }
-        do {
-            _ = try legacy.processHandshakeMessage(
+        // A released peer tore its responder down on this crossed message.
+        // This build keeps waiting for message 3 instead, so clearing the
+        // session reproduces the released behaviour without changing wire
+        // bytes. This side did not own retry intent.
+        #expect(
+            try legacy.processHandshakeMessage(
                 from: endpoints.higherPeerID,
                 message: modernMessage2
-            )
-            Issue.record("Expected the legacy responder message to fail")
-        } catch {
-            // Expected; this side did not own retry intent.
-        }
+            ) == nil
+        )
+        legacy.clearSession(for: endpoints.higherPeerID)
 
         let recoveryRequested = await TestHelpers.waitUntil(
             { recovery.requests.count == 1 },

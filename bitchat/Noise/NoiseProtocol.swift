@@ -164,6 +164,17 @@ final class NoiseCipherState {
         self.nonce = 0
     }
 
+    /// An independent copy, so a handshake read that fails can be undone.
+    fileprivate func copy() -> NoiseCipherState {
+        let copy = NoiseCipherState()
+        copy.key = key
+        copy.nonce = nonce
+        copy.useExtractedNonce = useExtractedNonce
+        copy.highestReceivedNonce = highestReceivedNonce
+        copy.replayRing = replayRing
+        return copy
+    }
+
     func hasKey() -> Bool {
         return key != nil
     }
@@ -415,6 +426,18 @@ final class NoiseSymmetricState {
         }
         self.chainingKey = self.hash
     }
+
+    private init(copying other: NoiseSymmetricState) {
+        self.cipherState = other.cipherState.copy()
+        self.chainingKey = Data(other.chainingKey)
+        self.hash = Data(other.hash)
+    }
+
+    /// An independent copy, so a handshake read that fails can be undone.
+    /// Whichever of the two is dropped zeroizes its own buffers on deinit.
+    fileprivate func copy() -> NoiseSymmetricState {
+        NoiseSymmetricState(copying: self)
+    }
     
     func mixKey(_ inputKeyMaterial: Data) {
         var output = hkdf(chainingKey: chainingKey, inputKeyMaterial: inputKeyMaterial, numOutputs: 2)
@@ -663,12 +686,32 @@ final class NoiseHandshakeState {
         return messageBuffer
     }
     
+    /// Reads the next handshake message. A message that fails to read leaves
+    /// the handshake exactly as it was: handshake packets are unauthenticated,
+    /// so a failure only says that these bytes were not the awaited message,
+    /// and the genuine one must still find the transcript it was written for.
     func readMessage(_ message: Data, expectedPayloadLength _: Int = 0) throws -> Data {
         
         guard currentPattern < messagePatterns.count else {
             throw NoiseError.handshakeComplete
         }
-        
+
+        let checkpoint = (
+            symmetricState: symmetricState.copy(),
+            remoteStaticPublic: remoteStaticPublic,
+            remoteEphemeralPublic: remoteEphemeralPublic
+        )
+        do {
+            return try readMessageAdvancingState(message)
+        } catch {
+            symmetricState = checkpoint.symmetricState
+            remoteStaticPublic = checkpoint.remoteStaticPublic
+            remoteEphemeralPublic = checkpoint.remoteEphemeralPublic
+            throw error
+        }
+    }
+
+    private func readMessageAdvancingState(_ message: Data) throws -> Data {
         var buffer = message
         let patterns = messagePatterns[currentPattern]
         
@@ -744,6 +787,12 @@ final class NoiseHandshakeState {
     
     func isHandshakeComplete() -> Bool {
         return currentPattern >= messagePatterns.count
+    }
+
+    /// Handshake messages read or written so far. A read that fails does not
+    /// count, so an unchanged value after a failure means nothing was consumed.
+    var processedMessageCount: Int {
+        currentPattern
     }
     
     func getTransportCiphers(useExtractedNonce: Bool) throws -> (send: NoiseCipherState, receive: NoiseCipherState, handshakeHash: Data) {
