@@ -1036,6 +1036,74 @@ struct ChatViewModelPeerTests {
     }
 
     @Test @MainActor
+    func signingKeyRefusedEventWarnsInTheContactsChat() {
+        let (viewModel, _) = makeTestableViewModel()
+        let noiseKey = Data(repeating: 0x9B, count: 32)
+        let peerID = PeerID(publicKey: noiseKey)
+        let earlier = BitchatMessage(
+            id: "earlier",
+            sender: "alice",
+            content: "hi",
+            timestamp: Date(timeIntervalSince1970: 1),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: viewModel.nickname,
+            senderPeerID: peerID
+        )
+        viewModel.seedPrivateChat([earlier], for: peerID)
+
+        viewModel.didReceiveTransportEvent(
+            .signingKeyRefused(
+                peerID: peerID,
+                noisePublicKey: noiseKey,
+                signingPublicKey: Data(repeating: 0x99, count: 32),
+                reason: .pinnedKey
+            )
+        )
+
+        let chat = viewModel.privateMessages(for: peerID)
+        #expect(chat.count == 2)
+        #expect(chat.last?.id.hasPrefix(ChatPeerIdentityCoordinator.refusedSigningKeyNoticeIDPrefix) == true)
+        #expect(viewModel.unreadPrivateMessages.contains(peerID))
+    }
+
+    /// The flood repro from review, on the real conversation store: a DM
+    /// dated 900 s ahead (the Nostr skew limit) and a stream of fresh keys.
+    @Test @MainActor
+    func futureDatedMessageAndFreshKeysAddOneNotice() {
+        let (viewModel, _) = makeTestableViewModel()
+        let noiseKey = Data(repeating: 0x9B, count: 32)
+        let peerID = PeerID(publicKey: noiseKey)
+        let future = BitchatMessage(
+            id: "future",
+            sender: "alice",
+            content: "hi",
+            timestamp: Date().addingTimeInterval(900),
+            isRelay: false,
+            isPrivate: true,
+            recipientNickname: viewModel.nickname,
+            senderPeerID: peerID
+        )
+        viewModel.seedPrivateChat([future], for: peerID)
+
+        for key in UInt8(0x10)..<UInt8(0x42) {
+            viewModel.didReceiveTransportEvent(
+                .signingKeyRefused(
+                    peerID: peerID,
+                    noisePublicKey: noiseKey,
+                    signingPublicKey: Data(repeating: key, count: 32),
+                    reason: .pinnedKey
+                )
+            )
+        }
+
+        let chat = viewModel.privateMessages(for: peerID)
+        let notices = chat.filter { $0.id.hasPrefix(ChatPeerIdentityCoordinator.refusedSigningKeyNoticeIDPrefix) }
+        #expect(notices.count == 1)
+        #expect(chat.contains { $0.id == "future" })
+    }
+
+    @Test @MainActor
     func didConnectToPeer_notifiesDelegate() async {
         let (_, transport) = makeTestableViewModel()
         let peerID = PeerID(str: "NEWPEER")

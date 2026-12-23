@@ -15,16 +15,17 @@ import Foundation
 /// its context members deliberately sit one level below those wrappers
 /// (`unifiedIsBlocked(_:)` vs `isPeerBlocked(_:)`, `unifiedFingerprint(for:)`
 /// vs `getFingerprint(for:)`, …) to avoid call cycles.
+///
+/// `privateMessages(for:)`, `appendPrivateMessage(_:to:)` and
+/// `markPrivateChatRead(_:)` come from `ChatDirectMessageStoreContext`.
 @MainActor
-protocol ChatPeerIdentityContext: AnyObject {
+protocol ChatPeerIdentityContext: ChatDirectMessageStoreContext {
     // MARK: Conversation state
     var privateChats: [PeerID: [BitchatMessage]] { get }
-    /// A single private chat's timeline. Witnessed by the store-direct
-    /// lookup on `ChatViewModel` (no `privateChats` dictionary build).
-    func privateMessages(for peerID: PeerID) -> [BitchatMessage]
     var unreadPrivateMessages: Set<PeerID> { get }
-    /// Clears the peer's unread flag (single-writer store intent).
-    func markPrivateChatRead(_ peerID: PeerID)
+    /// Sets the peer's unread flag (shared requirement with the inbound DM
+    /// paths; witness on `ChatViewModel`).
+    func markPrivateChatUnread(_ peerID: PeerID)
     /// Moves all messages from `oldPeerID`'s chat into `newPeerID`'s chat
     /// (dedup by ID, order preserved, unread carried, old chat removed).
     func migratePrivateChat(from oldPeerID: PeerID, to newPeerID: PeerID)
@@ -728,6 +729,122 @@ private extension ChatPeerIdentityCoordinator {
             return validNoiseKey(context.accountDMNoiseKey(for: peerID))
         }
         return nil
+    }
+}
+
+// MARK: - Refused signing keys
+
+extension ChatPeerIdentityCoordinator {
+    /// Prefix of a refused-key notice's ID. The rest is the refused key, so
+    /// the store's per-chat ID index keeps it to one notice per offending key.
+    static let refusedSigningKeyNoticeIDPrefix = "signing-key-refused-"
+    /// No new notice while the chat holds one stamped this recently.
+    static let refusedSigningKeyNoticeWindow: TimeInterval = 10 * 60
+    /// Most notices a chat holds from the last `refusedSigningKeyNoticeLimitPeriod`.
+    /// Private history persists, so a cap over all time would silence a
+    /// chat for good.
+    static let refusedSigningKeyNoticeLimit = 3
+    static let refusedSigningKeyNoticeLimitPeriod: TimeInterval = 24 * 60 * 60
+
+    /// The notice for a refused key. It reassures only when the kept key is
+    /// one the person has reason to trust: bound inside an authenticated
+    /// Noise session to a fingerprint they verified. A pinned key is only the
+    /// first one seen and may be the impostor's, so otherwise the notice says
+    /// so and points to verifying in person.
+    static func refusedSigningKeyNoticeText(name: String, keptKeyIsVerified: Bool) -> String {
+        if keptKeyIsVerified {
+            return String(
+                format: String(localized: "system.identity.signing_key_refused", defaultValue: "someone presented a different key for %@, and bitchat refused it. this chat keeps the key it already had.", comment: "Private-chat notice after bitchat refused an announce that claimed this contact's identity with a different signing key; placeholder is the contact's name. Shown only when the kept key is verified. The contact's key did not change: say refused, not changed"),
+                locale: .current,
+                name
+            )
+        }
+        return String(
+            format: String(localized: "system.identity.signing_key_refused_unverified", defaultValue: "someone presented a different key for %@, and bitchat refused it. this chat keeps the first key it saw, which may not be theirs. verify them in person to be sure.", comment: "Private-chat notice after bitchat refused an announce that claimed this contact's identity with a different signing key, when the key the chat kept is not verified; placeholder is the contact's name. Say refused, not changed, and keep the warning that the kept key may not be theirs"),
+            locale: .current,
+            name
+        )
+    }
+
+    /// Warns in the contact's existing private chat that someone presented a
+    /// different signing key for them and bitchat refused it. Nothing is
+    /// migrated or trusted, and with no chat to warn in nothing is created.
+    ///
+    /// Signing keys cost nothing to generate, so a stream of fresh keys must
+    /// not flood the chat. No notice is added while the chat holds one
+    /// stamped within `refusedSigningKeyNoticeWindow` by this device's clock,
+    /// and never more than `refusedSigningKeyNoticeLimit` a day. Neither
+    /// check reads the chat's time-sorted order: a message dated ahead of the
+    /// local clock sorts after every notice.
+    @MainActor
+    func warnOfRefusedSigningKey(
+        for peerID: PeerID,
+        noisePublicKey: Data,
+        signingPublicKey: Data,
+        reason: SigningKeyRefusalReason
+    ) {
+        guard let context,
+              let chatID = existingPrivateChat(for: peerID, noisePublicKey: noisePublicKey) else {
+            return
+        }
+        let now = Date()
+        // Ages by this device's clock. A notice stamped ahead of `now` (the
+        // clock moved back) has a negative age, so it counts as recent,
+        // which errs toward silence.
+        let noticeAges = context.privateMessages(for: chatID)
+            .filter { $0.id.hasPrefix(Self.refusedSigningKeyNoticeIDPrefix) }
+            .map { now.timeIntervalSince($0.timestamp) }
+        guard noticeAges.filter({ $0 < Self.refusedSigningKeyNoticeLimitPeriod }).count < Self.refusedSigningKeyNoticeLimit,
+              !noticeAges.contains(where: { $0 < Self.refusedSigningKeyNoticeWindow }) else {
+            return
+        }
+        let keptKeyIsVerified = reason == .authenticatedKey
+            && context.isVerifiedFingerprint(noisePublicKey.sha256Fingerprint())
+        // The name comes from what this device already knows. The refused
+        // announce reached neither the registry nor the persisted identity,
+        // so the nickname it carried cannot appear here.
+        let notice = BitchatMessage(
+            id: Self.refusedSigningKeyNoticeIDPrefix + signingPublicKey.hexEncodedString(),
+            sender: "system",
+            content: Self.refusedSigningKeyNoticeText(
+                name: resolveNickname(for: peerID),
+                keptKeyIsVerified: keptKeyIsVerified
+            ),
+            timestamp: now,
+            isRelay: false,
+            originalSender: nil,
+            isPrivate: true,
+            recipientNickname: context.peerNickname(for: peerID),
+            senderPeerID: context.myPeerID
+        )
+        guard context.appendPrivateMessage(notice, to: chatID) else { return }
+        if context.selectedPrivateChatPeer != chatID {
+            context.markPrivateChatUnread(chatID)
+        }
+        SecureLogger.info(
+            "⚠️ Warned in chat: refused signing key for \(peerID.id.prefix(8))… (\(reason))",
+            category: .security
+        )
+    }
+}
+
+private extension ChatPeerIdentityCoordinator {
+    /// The chat already held with this contact: the open one if it is theirs,
+    /// else the first with messages under their mesh ID, full Noise key, or
+    /// account Nostr alias (`accountNostrPeerID(for:)`, which also resolves
+    /// favorite-backed aliases with no route entry).
+    @MainActor
+    func existingPrivateChat(for peerID: PeerID, noisePublicKey: Data) -> PeerID? {
+        guard let context else { return nil }
+        let noisePeerID = PeerID(hexData: noisePublicKey)
+        var candidates = [peerID, noisePeerID]
+        if let nostrPeerID = accountNostrPeerID(for: noisePeerID) {
+            candidates.append(nostrPeerID)
+        }
+        if let selected = context.selectedPrivateChatPeer, candidates.contains(selected) {
+            return selected
+        }
+        return candidates.first { !context.privateMessages(for: $0).isEmpty }
     }
 }
 
