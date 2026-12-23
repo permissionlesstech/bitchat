@@ -150,6 +150,9 @@ final class TriBandRadioCoordinator {
         loraBridgeService.onAvailabilityChanged = { [weak self] _ in
             self?.syncAdvertisedCapabilities()
         }
+        loraBridgeService.onOutboundCapacityAvailable = { [weak transport] in
+            transport?.flushCarriedCourierEnvelopesToExternalRadio()
+        }
 
         refreshForPrivacyMode()
     }
@@ -185,8 +188,12 @@ final class TriBandRadioCoordinator {
         // actually enabled and connected, avoiding unnecessary BLE encode +
         // MainActor hop overhead on 100% of mesh packets when LoRa is idle.
         if loraActive {
-            transport?.onOutboundMeshPacketForBridge = { [weak self] packet in
-                self?.loraBridgeService.enqueueForLoRaBridge(packet)
+            transport?.onOutboundMeshPacketForBridge = { [weak self] packet, allowEviction, onCompletion in
+                self?.loraBridgeService.enqueuePacketForLoRaBridge(
+                    packet,
+                    allowEviction: allowEviction,
+                    onCompletion: onCompletion
+                ) ?? .queueFullOrUnavailable
             }
         } else {
             transport?.onOutboundMeshPacketForBridge = nil

@@ -110,7 +110,11 @@ extension BLEService {
             SecureLogger.warning("LoRa: dropped packet with excessive future timestamp skew from \(senderPeer.id.prefix(8))…", category: .security)
             return
         }
-        handleReceivedPacket(packet, from: senderPeer)
+        handleReceivedPacket(
+            packet,
+            from: senderPeer,
+            isExternalBridgeIngress: true
+        )
     }
 
     /// Forwards eligible outbound mesh packets to an attached LoRa bridge
@@ -119,7 +123,7 @@ extension BLEService {
         guard let sink = onOutboundMeshPacketForBridge else { return }
         guard LoRaRelayPolicy.admissionPriority(for: packet) != nil else { return }
         notifyUI {
-            sink(packet)
+            _ = sink(packet, true, nil)
         }
     }
 }

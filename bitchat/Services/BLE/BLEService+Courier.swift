@@ -81,6 +81,68 @@ extension BLEService {
         return true
     }
 
+    @MainActor
+    @discardableResult
+    func bridgeCourierMessageOverExternalRadio(
+        _ content: String,
+        messageID: String,
+        recipientNoiseKey: Data,
+        onCompletion: (@MainActor @Sendable (Bool) -> Void)?
+    ) -> Bool {
+        guard !isPanicSuspended,
+              localIdentityState.snapshot().runtimeCapabilities.contains(.loraBridge),
+              let sink = onOutboundMeshPacketForBridge,
+              let envelope = sealBridgeCourierEnvelope(
+                  content,
+                  messageID: messageID,
+                  recipientNoiseKey: recipientNoiseKey
+              ),
+              let packet = makeExternalLoRaCourierPacket(envelope),
+              LoRaRelayPolicy.admissionPriority(for: packet) != nil else {
+            return false
+        }
+        return sink(packet, true, onCompletion).isEnqueued
+    }
+
+    @MainActor
+    func flushCarriedCourierEnvelopesToExternalRadio() {
+        guard !isPanicSuspended,
+              localIdentityState.snapshot().runtimeCapabilities.contains(.loraBridge),
+              let sink = onOutboundMeshPacketForBridge else {
+            return
+        }
+        let store = courierStore
+        var skippedAlreadyQueued: Set<Data> = []
+        while !isPanicSuspended,
+              let (envelope, token) = store.claimNextEnvelopeForExternalRadioBridge(excluding: skippedAlreadyQueued) {
+            let ciphertext = envelope.ciphertext
+            guard let packet = makeExternalLoRaCourierPacket(envelope),
+                  LoRaRelayPolicy.admissionPriority(for: packet) != nil else {
+                store.completeExternalRadioBridge(ciphertext: ciphertext, token: token, transmitted: true)
+                continue
+            }
+            let result = sink(packet, false) { transmitted in
+                store.completeExternalRadioBridge(
+                    ciphertext: ciphertext,
+                    token: token,
+                    transmitted: transmitted
+                )
+            }
+            switch result {
+            case .enqueued:
+                continue
+            case .alreadyHandledOrIneligible:
+                store.completeExternalRadioBridge(ciphertext: ciphertext, token: token, transmitted: true)
+            case .alreadyQueued:
+                store.completeExternalRadioBridge(ciphertext: ciphertext, token: token, transmitted: false)
+                skippedAlreadyQueued.insert(ciphertext)
+            case .queueFullOrUnavailable:
+                store.completeExternalRadioBridge(ciphertext: ciphertext, token: token, transmitted: false)
+                return
+            }
+        }
+    }
+
     // MARK: Courier over the bridge
 
     /// Seals `content` into a courier envelope for relay parking (a bridge
@@ -114,8 +176,21 @@ extension BLEService {
     /// replay-rebound link, or process-local spool is not delivery.
     @discardableResult
     func deliverBridgedEnvelope(_ envelope: CourierEnvelope, to peerID: PeerID) -> Bool {
+        // Prekey-sealed (v2) relay drops are signed by the authenticated bridge
+        // gateway so a linked sibling lacking a rotated prekey can retain a
+        // durable copy via `acceptCourierDeposit`; static-sealed (v1) drops open
+        // on every device sharing the static key and stay unsigned.
+        deliverDirectedBridgedEnvelope(envelope, to: peerID, signed: envelope.prekeyID != nil)
+    }
+
+    @discardableResult
+    private func deliverDirectedBridgedEnvelope(
+        _ envelope: CourierEnvelope,
+        to peerID: PeerID,
+        signed: Bool
+    ) -> Bool {
         guard let payload = envelope.encode() else { return false }
-        let packet = makeCourierPacket(payload, to: peerID)
+        let packet = makeCourierPacket(payload, to: peerID, signed: signed)
         return onEngine {
             // Engine slot: the auth-link check and the directed send see one
             // consistent view of the identity domain.
@@ -151,7 +226,24 @@ extension BLEService {
         return prekeyBundleStore.assignPrekey(messageID: messageID, recipientNoiseKey: recipientNoiseKey)
     }
 
-    private func makeCourierPacket(_ payload: Data, to peerID: PeerID) -> BitchatPacket {
+    func makeExternalLoRaCourierPacket(_ envelope: CourierEnvelope) -> BitchatPacket? {
+        guard let payload = envelope.withCopies(1).encode() else { return nil }
+        // Stamp a fresh live BLE hop timestamp so multi-hop local relays on the
+        // receiving island pass `BLEIngressPacketGuard.validatePayload` even when
+        // the envelope was carried in `CourierStore` for hours; `LoRaFrameCodec`
+        // derives its packetID from the immutable inner envelope fields.
+        return BitchatPacket(
+            type: MessageType.courierEnvelope.rawValue,
+            senderID: myPeerIDData,
+            recipientID: nil,
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+            payload: payload,
+            signature: nil,
+            ttl: LoRaRelayPolicy.maxBridgedInboundTTL
+        )
+    }
+
+    private func makeCourierPacket(_ payload: Data, to peerID: PeerID, signed: Bool = true) -> BitchatPacket {
         let packet = BitchatPacket(
             type: MessageType.courierEnvelope.rawValue,
             senderID: myPeerIDData,
@@ -162,19 +254,52 @@ extension BLEService {
             ttl: messageTTL
         )
         // Signed so a courier can authenticate the depositor before carrying
-        // mail under their quota. Handover to the recipient doesn't need the
-        // packet signature — the inner Noise X seal authenticates the sender.
+        // mail under their quota. Delivery-only handover to a tag-matched
+        // recipient omits the gateway signature so undecryptable RF/bridge
+        // envelopes cannot fall back into the neighbor's carry quota under the
+        // gateway's identity — the inner Noise X seal authenticates the sender.
+        guard signed else { return packet }
         return noiseService.signPacket(packet) ?? packet
     }
 
-    /// Handles both courier roles for an incoming envelope addressed to us:
-    /// recipient (the rotating tag matches our static key → open and deliver)
-    /// or courier (a trusted peer is depositing mail for someone else → store).
-    func handleCourierEnvelope(_ packet: BitchatPacket, from peerID: PeerID) {
+    /// Handles both courier roles for an incoming envelope:
+    /// - Broadcast (tag-routed external radio bridge, e.g. LoRa): open locally
+    ///   when `recipientTag` matches our static key, or hand directly to a
+    ///   verified authenticated local neighbor whose tag matches. Never deposits
+    ///   unauthenticated broadcast envelopes into local carry quotas; returns
+    ///   `true` only when valid and unopened so bounded local BLE relay can
+    ///   reach multi-hop recipients on the receiving island.
+    /// - Directed: recipient opens, or trusted neighbor deposits under quota.
+    @discardableResult
+    func handleCourierEnvelope(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
+        if BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID) {
+            guard let envelope = CourierEnvelope.decode(packet.payload),
+                  !envelope.isExpired else {
+                return false
+            }
+            if openBridgedCourierEnvelope(envelope) {
+                return false
+            }
+            let now = Date()
+            var deliveredToLocalNeighbor = false
+            for candidate in verifiedPeersWithNoiseKeys()
+            where CourierEnvelope.candidateTags(noiseStaticKey: candidate.noiseKey, around: now)
+                .contains(envelope.recipientTag) {
+                if deliverDirectedBridgedEnvelope(envelope.withCopies(1), to: candidate.peerID, signed: false) {
+                    deliveredToLocalNeighbor = true
+                }
+            }
+            // Prekey-sealed envelopes (v2) target one linked device's one-time
+            // prekey: a nearby sibling sharing the static identity matches
+            // `recipientTag` and accepts the link write without holding
+            // `prekeyID`, so keep TTL-bounded broadcast relay active for prekey mail.
+            return envelope.prekeyID != nil || !deliveredToLocalNeighbor
+        }
+
         // Directed packets only; envelopes addressed elsewhere ride the
         // generic relay path untouched.
-        guard packet.recipientID == myPeerIDData else { return }
-        guard let envelope = CourierEnvelope.decode(packet.payload), !envelope.isExpired else { return }
+        guard packet.recipientID == myPeerIDData else { return true }
+        guard let envelope = CourierEnvelope.decode(packet.payload), !envelope.isExpired else { return true }
 
         let myKey = noiseService.getStaticPublicKeyData()
         if CourierEnvelope.candidateTags(noiseStaticKey: myKey, around: Date()).contains(envelope.recipientTag) {
@@ -187,6 +312,7 @@ extension BLEService {
         } else {
             acceptCourierDeposit(envelope, from: peerID, packet: packet)
         }
+        return true
     }
 
     @discardableResult
@@ -331,6 +457,11 @@ extension BLEService {
                       !self.isDepositorBlocked(depositorKey) else { return }
                 if store.deposit(envelope, from: depositorKey, tier: tier) {
                     SecureLogger.debug("📦 Carrying courier envelope deposited by \(peerID.id.prefix(8))… (\(tier.rawValue))", category: .courier)
+                    if self.localIdentityState.snapshot().runtimeCapabilities.contains(.loraBridge) {
+                        self.notifyUI { [weak self] in
+                            self?.flushCarriedCourierEnvelopesToExternalRadio()
+                        }
+                    }
                 }
             }
         }

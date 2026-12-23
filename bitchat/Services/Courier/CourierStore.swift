@@ -133,6 +133,11 @@ final class CourierStore: @unchecked Sendable {
     }
 
     @ObservationIgnored private var envelopes: [StoredEnvelope] = []
+    /// Transient runtime tracking for external off-grid radio bridging (e.g. LoRa)
+    /// so carried envelopes rejected by a full radio queue or evicted before
+    /// air transmission remain retryable without altering the durable schema.
+    @ObservationIgnored private var bridgedExternalRadioCiphertexts: Set<Data> = []
+    @ObservationIgnored private var inFlightExternalRadioTokens: [Data: UUID] = [:]
     @ObservationIgnored private let queue = DispatchQueue(label: "chat.bitchat.courier.store")
     @ObservationIgnored private let fileStore: AppSupportFileStore
     @ObservationIgnored private let now: () -> Date
@@ -275,6 +280,7 @@ final class CourierStore: @unchecked Sendable {
                 copies: envelope.copies,
                 prekeyID: envelope.prekeyID
             ))
+            pruneExternalRadioTrackingLocked()
             persistLocked()
             return true
         }
@@ -414,6 +420,46 @@ final class CourierStore: @unchecked Sendable {
         }
     }
 
+    /// Atomically claims the oldest carried envelope that has not yet finished
+    /// bridging over an external radio (e.g. LoRa), is not in `excluded`, and
+    /// has no in-flight radio queue attempt. Claiming one envelope at a time
+    /// lets the caller stop as soon as the radio queue fills without evicting
+    /// already-queued or partially transmitted packets.
+    func claimNextEnvelopeForExternalRadioBridge(
+        excluding excluded: Set<Data> = []
+    ) -> (envelope: CourierEnvelope, token: UUID)? {
+        let date = now()
+        return queue.sync {
+            guard !envelopes.isEmpty else { return nil }
+            if pruneExpiredLocked(at: date) {
+                persistLocked()
+            }
+            pruneExternalRadioTrackingLocked()
+            for stored in envelopes {
+                let key = stored.ciphertext
+                guard !excluded.contains(key),
+                      !bridgedExternalRadioCiphertexts.contains(key),
+                      inFlightExternalRadioTokens[key] == nil else {
+                    continue
+                }
+                let token = UUID()
+                inFlightExternalRadioTokens[key] = token
+                return (stored.envelope.withCopies(1), token)
+            }
+            return nil
+        }
+    }
+
+    func completeExternalRadioBridge(ciphertext: Data, token: UUID, transmitted: Bool) {
+        queue.sync {
+            guard inFlightExternalRadioTokens[ciphertext] == token else { return }
+            inFlightExternalRadioTokens.removeValue(forKey: ciphertext)
+            if transmitted, envelopes.contains(where: { $0.ciphertext == ciphertext }) {
+                bridgedExternalRadioCiphertexts.insert(ciphertext)
+            }
+        }
+    }
+
     // MARK: - Spray-and-wait (on encountering another courier)
 
     #if DEBUG
@@ -487,6 +533,8 @@ final class CourierStore: @unchecked Sendable {
     func wipe() {
         queue.sync {
             envelopes.removeAll()
+            bridgedExternalRadioCiphertexts.removeAll()
+            inFlightExternalRadioTokens.removeAll()
             diskLoadDeferred = false
             fileStore.removeIgnoringErrors()
             publishCountLocked()
@@ -510,10 +558,20 @@ final class CourierStore: @unchecked Sendable {
         let before = envelopes.count
         envelopes.removeAll { $0.envelope.isExpired(at: date) }
         if envelopes.count != before {
+            pruneExternalRadioTrackingLocked()
             SecureLogger.debug("📦 Courier store pruned \(before - envelopes.count) expired envelope(s)", category: .courier)
             return true
         }
         return false
+    }
+
+    private func pruneExternalRadioTrackingLocked() {
+        guard !bridgedExternalRadioCiphertexts.isEmpty || !inFlightExternalRadioTokens.isEmpty else {
+            return
+        }
+        let active = Set(envelopes.map(\.ciphertext))
+        bridgedExternalRadioCiphertexts.formIntersection(active)
+        inFlightExternalRadioTokens = inFlightExternalRadioTokens.filter { active.contains($0.key) }
     }
 
     private func publishCountLocked() {

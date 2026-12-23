@@ -9,8 +9,9 @@
 // Design invariants:
 // - Dedicated CBCentralManager completely isolated from BLEService's mesh radio.
 // - Priority admission: encrypted Group SOS / Crew pins > offline Noise-sealed
-//   Courier envelopes & compact DMs > public chat & board notices. Never floods
-//   voice frames, media files, gossip sync, or announces over slow sub-GHz links.
+//   Courier envelopes > public chat & board notices. Never floods voice frames,
+//   media files, gossip sync, announces, or session-bound Noise DMs over slow
+//   sub-GHz links.
 // - Rolling 60-second airtime budget (`LoRaRegionPreset.maxFramesPerMinute`)
 //   prevents jamming ISM bands.
 // - Strict packet-ID loop prevention ensures packets bridged BLE -> LoRa -> BLE
@@ -91,16 +92,15 @@ enum LoRaRelayPolicy {
         case .courierEnvelope:
             priority = .high
             maxEncodedBytes = min(maxCourierPayloadBytes, LoRaChunkFrame.maxEncodedPacketBytes)
-        case .noiseEncrypted:
-            // Compact encrypted text/receipts only; reject padded media chunks.
-            priority = .high
-            maxEncodedBytes = min(maxCompactMessageBytes, LoRaChunkFrame.maxEncodedPacketBytes)
         case .message, .boardPost:
             priority = .normal
             maxEncodedBytes = min(maxCompactMessageBytes, LoRaChunkFrame.maxEncodedPacketBytes)
         case .announce, .announceV2, .leave, .requestSync, .noiseHandshake,
-             .fragment, .fileTransfer, .prekeyBundle, .ping, .pong,
-             .nostrCarrier, .voiceFrame:
+             .noiseEncrypted, .fragment, .fileTransfer, .prekeyBundle, .ping,
+             .pong, .nostrCarrier, .voiceFrame:
+            // `.noiseEncrypted` requires an interactive `.noiseHandshake`, which
+            // is not bridged over LoRa; cross-island 1:1 DMs travel as
+            // self-authenticating Noise-X / prekey `CourierEnvelope` packets.
             return nil
         }
 
@@ -706,9 +706,17 @@ final class LoRaBridgeService {
     }
 
     private struct OutboundQueueEntry {
+        let dedupPacketID: UInt32
+        let wirePacketID: UInt32
         let priority: LoRaTrafficPriority
         let enqueuedAt: Date
+        let totalChunks: Int
         var remainingChunks: [LoRaChunkFrame]
+        let onCompletion: (@MainActor @Sendable (Bool) -> Void)?
+
+        var hasTransmittedChunks: Bool {
+            remainingChunks.count < totalChunks
+        }
     }
 
     private(set) var isEnabled: Bool
@@ -726,10 +734,13 @@ final class LoRaBridgeService {
     @ObservationIgnored private var reassembler = LoRaReassemblyBuffer()
     @ObservationIgnored private var seenPacketIDs: [UInt32] = []
     @ObservationIgnored private var seenPacketIDSet: Set<UInt32> = []
+    @ObservationIgnored private var seenWireFrameIDs: [UInt32] = []
+    @ObservationIgnored private var seenWireFrameIDSet: Set<UInt32> = []
     @ObservationIgnored private var outboundQueue: [OutboundQueueEntry] = []
     @ObservationIgnored private var sentFrameTimestamps: [Date] = []
     @ObservationIgnored private var drainTask: Task<Void, Never>?
     @ObservationIgnored private var nextOuterFrameID: UInt32 = UInt32.random(in: 1...UInt32.max)
+    @ObservationIgnored private var isNotifyingCapacityAvailable = false
 
     // MARK: - Wiring (closure-injected)
 
@@ -738,6 +749,9 @@ final class LoRaBridgeService {
     @ObservationIgnored var onInboundMeshPacket: (@MainActor (_ packet: BitchatPacket) -> Void)?
     /// Fired when the `.loraBridge` capability bit should be advertised/withdrawn.
     @ObservationIgnored var onAvailabilityChanged: (@MainActor (_ advertised: Bool) -> Void)?
+    /// Fired when a queued outbound entry drains and frees queue capacity so
+    /// deferred carried courier envelopes can enter the radio queue.
+    @ObservationIgnored var onOutboundCapacityAvailable: (@MainActor () -> Void)?
     /// Injectable drain scheduler for deterministic tests.
     @ObservationIgnored var scheduleDrain: (@MainActor (_ delay: TimeInterval, _ action: @escaping @MainActor @Sendable () -> Void) -> Void)?
 
@@ -861,53 +875,110 @@ final class LoRaBridgeService {
     /// long-range transmission if the bridge is active, the packet passes
     /// `LoRaRelayPolicy`, and it hasn't already crossed the LoRa bridge.
     @discardableResult
-    func enqueueForLoRaBridge(_ packet: BitchatPacket) -> Bool {
-        guard isEnabled, connectionState.isConnected else { return false }
-        guard let admitted = LoRaRelayPolicy.admittedPacket(for: packet) else {
-            return false
+    func enqueueForLoRaBridge(
+        _ packet: BitchatPacket,
+        onCompletion: (@MainActor @Sendable (Bool) -> Void)? = nil
+    ) -> Bool {
+        enqueuePacketForLoRaBridge(
+            packet,
+            allowEviction: true,
+            onCompletion: onCompletion
+        ).isEnqueued
+    }
+
+    /// Evaluates `packet` for LoRa transmission and returns a structured
+    /// admission outcome. Setting `allowEviction: false` restricts admission to
+    /// free queue slots so carried-store refills never displace already-queued
+    /// or partially transmitted packets.
+    @discardableResult
+    func enqueuePacketForLoRaBridge(
+        _ packet: BitchatPacket,
+        allowEviction: Bool = true,
+        onCompletion: (@MainActor @Sendable (Bool) -> Void)? = nil
+    ) -> LoRaBridgeEnqueueResult {
+        guard isEnabled, connectionState.isConnected else {
+            return .queueFullOrUnavailable
         }
-        let packetID = LoRaFrameCodec.stablePacketID(for: packet)
-        // Loop prevention: never re-transmit a packet we already bridged in or out.
-        guard !seenPacketIDSet.contains(packetID) else { return false }
+        let currentNow = now()
+        guard let bridgePacket = Self.normalizePacketForLoRaBridge(
+            packet,
+            now: currentNow,
+            stampCurrentTimestamp: false
+        ),
+              let admitted = LoRaRelayPolicy.admittedPacket(for: bridgePacket) else {
+            return .alreadyHandledOrIneligible
+        }
+
+        let dedupPacketID = LoRaFrameCodec.stablePacketID(for: bridgePacket)
+        // Loop prevention: never re-transmit a packet/envelope we already bridged in or out.
+        if seenPacketIDSet.contains(dedupPacketID) {
+            if outboundQueue.contains(where: { $0.dedupPacketID == dedupPacketID }) {
+                return .alreadyQueued
+            }
+            return .alreadyHandledOrIneligible
+        }
+
         guard let frames = LoRaFrameCodec.encodeRawPayload(
             admitted.rawBytes,
-            maxAirFrameBytes: regionPreset.maxAirFrameBytes,
-            packetIDOverride: packetID
-        ), !frames.isEmpty else {
-            return false
+            maxAirFrameBytes: regionPreset.maxAirFrameBytes
+        ),
+              let firstFrame = frames.first else {
+            return .alreadyHandledOrIneligible
         }
+
         let priority = admitted.priority
-        recordSeenPacketID(packetID)
+        let wirePacketID = firstFrame.packetID
 
         let entry = OutboundQueueEntry(
+            dedupPacketID: dedupPacketID,
+            wirePacketID: wirePacketID,
             priority: priority,
-            enqueuedAt: now(),
-            remainingChunks: frames
+            enqueuedAt: currentNow,
+            totalChunks: frames.count,
+            remainingChunks: frames,
+            onCompletion: onCompletion
         )
 
         if outboundQueue.count >= Limits.maxPendingOutboundPackets {
-            // Evict the lowest-priority (highest rawValue), oldest entry if the new
-            // packet is at least as urgent; otherwise drop the new packet.
+            guard allowEviction else {
+                return .queueFullOrUnavailable
+            }
+            // Evict the lowest-priority (highest rawValue) entry, preferring
+            // untransmitted packets over partially transmitted ones so equal-priority
+            // bursts never waste already-spent airtime frames.
             if let victimIndex = outboundQueue.indices.max(by: { lhs, rhs in
                 let a = outboundQueue[lhs]
                 let b = outboundQueue[rhs]
                 if a.priority != b.priority { return a.priority < b.priority }
+                if a.hasTransmittedChunks != b.hasTransmittedChunks {
+                    return a.hasTransmittedChunks
+                }
                 return a.enqueuedAt > b.enqueuedAt
-            }), outboundQueue[victimIndex].priority >= priority {
-                outboundQueue.remove(at: victimIndex)
+            }),
+               outboundQueue[victimIndex].priority >= priority,
+               !(outboundQueue[victimIndex].priority == priority && outboundQueue[victimIndex].hasTransmittedChunks) {
+                let evicted = outboundQueue.remove(at: victimIndex)
+                forgetSeenPacketID(evicted.dedupPacketID)
+                forgetSeenWireFrameID(evicted.wirePacketID)
+                evicted.onCompletion?(false)
             } else {
-                return false
+                return .queueFullOrUnavailable
             }
         }
 
+        recordSeenPacketID(dedupPacketID)
+        recordSeenWireFrameID(wirePacketID)
         outboundQueue.append(entry)
         outboundQueue.sort { lhs, rhs in
             if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
+            if lhs.hasTransmittedChunks != rhs.hasTransmittedChunks {
+                return lhs.hasTransmittedChunks
+            }
             return lhs.enqueuedAt < rhs.enqueuedAt
         }
         pendingOutboundCount = outboundQueue.count
         drainOutboundQueue()
-        return true
+        return .enqueued
     }
 
     /// Transmits queued LoRa chunks up to the rolling 60-second airtime cap.
@@ -919,12 +990,17 @@ final class LoRaBridgeService {
 
         pruneAirtimeWindow()
         let limit = regionPreset.maxFramesPerMinute
+        var freedQueueSlot = false
 
         while !outboundQueue.isEmpty && sentFrameTimestamps.count < limit {
             var head = outboundQueue[0]
             guard let chunk = head.remainingChunks.first,
                   let encodedChunk = chunk.encode() else {
-                outboundQueue.removeFirst()
+                let dropped = outboundQueue.removeFirst()
+                freedQueueSlot = true
+                forgetSeenPacketID(dropped.dedupPacketID)
+                forgetSeenWireFrameID(dropped.wirePacketID)
+                dropped.onCompletion?(false)
                 continue
             }
 
@@ -945,7 +1021,9 @@ final class LoRaBridgeService {
 
             if head.remainingChunks.isEmpty {
                 outboundQueue.removeFirst()
+                freedQueueSlot = true
                 packetsBridgedOutbound += 1
+                head.onCompletion?(true)
             } else {
                 outboundQueue[0] = head
             }
@@ -955,6 +1033,14 @@ final class LoRaBridgeService {
 
         if !outboundQueue.isEmpty {
             scheduleNextDrain()
+        }
+
+        if freedQueueSlot,
+           outboundQueue.count < Limits.maxPendingOutboundPackets,
+           !isNotifyingCapacityAvailable {
+            isNotifyingCapacityAvailable = true
+            defer { isNotifyingCapacityAvailable = false }
+            onOutboundCapacityAvailable?()
         }
     }
 
@@ -966,18 +1052,24 @@ final class LoRaBridgeService {
             SecureLogger.debug("LoRa: dropped invalid or CRC-failed air frame", category: .ble)
             return
         }
-        guard !seenPacketIDSet.contains(chunk.packetID) else {
+        guard !seenWireFrameIDSet.contains(chunk.packetID) else {
             return
         }
-        guard let rawPacketBytes = reassembler.insert(chunk, now: now()) else {
+        let currentNow = now()
+        guard let rawPacketBytes = reassembler.insert(chunk, now: currentNow) else {
             return
         }
-        guard var packet = BitchatPacket.from(rawPacketBytes) else {
+        recordSeenWireFrameID(chunk.packetID)
+        guard let decodedPacket = BitchatPacket.from(rawPacketBytes) else {
             SecureLogger.warning("LoRa: reassembled frame failed BitchatPacket decode", category: .ble)
             return
         }
-        // Reject ineligible packet types from entering the mesh over LoRa.
-        guard LoRaRelayPolicy.admissionPriority(for: packet) != nil else {
+        guard var packet = Self.normalizePacketForLoRaBridge(
+            decodedPacket,
+            now: currentNow,
+            stampCurrentTimestamp: true
+        ),
+              LoRaRelayPolicy.admissionPriority(for: packet) != nil else {
             return
         }
 
@@ -985,7 +1077,6 @@ final class LoRaBridgeService {
         guard !seenPacketIDSet.contains(canonicalPacketID) else {
             return
         }
-        recordSeenPacketID(chunk.packetID)
         recordSeenPacketID(canonicalPacketID)
         // Clamp inbound LoRa packet TTL so it propagates locally across the
         // receiving BLE island without causing an unbounded storm.
@@ -1002,6 +1093,8 @@ final class LoRaBridgeService {
         clearQueues()
         seenPacketIDs.removeAll(keepingCapacity: false)
         seenPacketIDSet.removeAll(keepingCapacity: false)
+        seenWireFrameIDs.removeAll(keepingCapacity: false)
+        seenWireFrameIDSet.removeAll(keepingCapacity: false)
         packetsBridgedOutbound = 0
         packetsBridgedInbound = 0
     }
@@ -1014,6 +1107,8 @@ final class LoRaBridgeService {
         discoveredDevices.removeAll()
         seenPacketIDs.removeAll(keepingCapacity: false)
         seenPacketIDSet.removeAll(keepingCapacity: false)
+        seenWireFrameIDs.removeAll(keepingCapacity: false)
+        seenWireFrameIDSet.removeAll(keepingCapacity: false)
         sentFrameTimestamps.removeAll(keepingCapacity: false)
         packetsBridgedOutbound = 0
         packetsBridgedInbound = 0
@@ -1025,6 +1120,45 @@ final class LoRaBridgeService {
     }
 
     // MARK: - Internals
+
+    /// Canonicalizes every outer `BitchatPacket` field of a `.courierEnvelope`
+    /// crossing the LoRa bridge so zero untrusted RF wrapper metadata survives:
+    /// - deterministic envelope-derived `senderID` (defeats `senderIsSelf` and
+    ///   downstream `selfLoopback` relay suppression),
+    /// - `recipientID = nil`, `signature = nil`, `route = nil`, `isRSR = false`,
+    ///   `version = 1`, `ttl = LoRaRelayPolicy.maxBridgedInboundTTL`,
+    /// - canonical `copies = 1` payload and fresh arrival `timestamp`.
+    private static func normalizePacketForLoRaBridge(
+        _ packet: BitchatPacket,
+        now currentNow: Date,
+        stampCurrentTimestamp: Bool
+    ) -> BitchatPacket? {
+        guard packet.type == MessageType.courierEnvelope.rawValue else {
+            return packet
+        }
+        guard let envelope = CourierEnvelope.decode(packet.payload),
+              !envelope.isExpired(at: currentNow),
+              let canonicalPayload = envelope.withCopies(1).encode() else {
+            return nil
+        }
+        let nowMs = UInt64(max(0, currentNow.timeIntervalSince1970 * 1000))
+        let skewMs = packet.timestamp > nowMs ? (packet.timestamp - nowMs) : (nowMs - packet.timestamp)
+        let effectiveTimestamp = (stampCurrentTimestamp || skewMs > TransportConfig.bleMaxTimestampSkewMs / 2)
+            ? nowMs
+            : packet.timestamp
+        return BitchatPacket(
+            type: MessageType.courierEnvelope.rawValue,
+            senderID: LoRaFrameCodec.syntheticCourierSenderID(forCanonicalPayload: canonicalPayload),
+            recipientID: nil,
+            timestamp: effectiveTimestamp,
+            payload: canonicalPayload,
+            signature: nil,
+            ttl: LoRaRelayPolicy.maxBridgedInboundTTL,
+            version: 1,
+            route: nil,
+            isRSR: false
+        )
+    }
 
     private func recordDiscoveredDevice(_ device: LoRaHardwareDevice) {
         if let idx = discoveredDevices.firstIndex(where: { $0.id == device.id }) {
@@ -1082,6 +1216,28 @@ final class LoRaBridgeService {
         }
     }
 
+    private func forgetSeenPacketID(_ id: UInt32) {
+        if seenPacketIDSet.remove(id) != nil {
+            seenPacketIDs.removeAll { $0 == id }
+        }
+    }
+
+    private func recordSeenWireFrameID(_ id: UInt32) {
+        if seenWireFrameIDSet.insert(id).inserted {
+            seenWireFrameIDs.append(id)
+            if seenWireFrameIDs.count > Limits.maxTrackedPacketIDs {
+                let evicted = seenWireFrameIDs.removeFirst()
+                seenWireFrameIDSet.remove(evicted)
+            }
+        }
+    }
+
+    private func forgetSeenWireFrameID(_ id: UInt32) {
+        if seenWireFrameIDSet.remove(id) != nil {
+            seenWireFrameIDs.removeAll { $0 == id }
+        }
+    }
+
     private func pruneAirtimeWindow() {
         let cutoff = now().addingTimeInterval(-Limits.airtimeWindowSeconds)
         sentFrameTimestamps.removeAll { $0 < cutoff }
@@ -1117,8 +1273,14 @@ final class LoRaBridgeService {
     private func clearQueues() {
         drainTask?.cancel()
         drainTask = nil
+        let cancelled = outboundQueue
         outboundQueue.removeAll()
         pendingOutboundCount = 0
         reassembler.reset()
+        for entry in cancelled {
+            forgetSeenPacketID(entry.dedupPacketID)
+            forgetSeenWireFrameID(entry.wirePacketID)
+            entry.onCompletion?(false)
+        }
     }
 }

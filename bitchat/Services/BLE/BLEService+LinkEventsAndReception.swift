@@ -962,6 +962,7 @@ extension BLEService {
         precomputedMessageID: String? = nil,
         boundPeerID: PeerID? = nil,
         ingressLink: BLEIngressLinkID? = nil,
+        isExternalBridgeIngress: Bool = false,
         isReassembledFromFragments: Bool = false
     ) {
         let isNoisePacket = packet.type == MessageType.noiseHandshake.rawValue
@@ -994,6 +995,7 @@ extension BLEService {
                     precomputedMessageID: precomputedMessageID,
                     boundPeerID: boundPeerID,
                     ingressLink: inheritedIngressLink,
+                    isExternalBridgeIngress: isExternalBridgeIngress,
                     isReassembledFromFragments: isReassembledFromFragments
                 )
             }
@@ -1018,6 +1020,7 @@ extension BLEService {
                     precomputedMessageID: precomputedMessageID,
                     boundPeerID: boundPeerID,
                     ingressLink: inheritedIngressLink,
+                    isExternalBridgeIngress: isExternalBridgeIngress,
                     isReassembledFromFragments: isReassembledFromFragments
                 )
             }
@@ -1028,6 +1031,7 @@ extension BLEService {
                 precomputedMessageID: precomputedMessageID,
                 boundPeerID: boundPeerID,
                 ingressLink: inheritedIngressLink,
+                isExternalBridgeIngress: isExternalBridgeIngress,
                 isReassembledFromFragments: isReassembledFromFragments
             )
         }
@@ -1039,6 +1043,7 @@ extension BLEService {
         precomputedMessageID: String? = nil,
         boundPeerID: PeerID? = nil,
         ingressLink: BLEIngressLinkID? = nil,
+        isExternalBridgeIngress: Bool = false,
         isReassembledFromFragments: Bool = false
     ) {
         let context = BLEReceivePipeline.context(
@@ -1070,12 +1075,17 @@ extension BLEService {
             isBroadcast: BLEPacketFreshnessPolicy.isBroadcastRecipient(packet.recipientID)
         ) { return }
         
-        // Update peer info without verbose logging - update the peer we received from, not the original sender
-        updatePeerLastSeen(peerID)
+        // External radio bridges (e.g. LoRa 10–40 km away) must not mark remote
+        // senders as freshly reachable over local Bluetooth LE or feed local
+        // source-routing hop state.
+        if !isExternalBridgeIngress {
+            // Update peer info without verbose logging - update the peer we received from, not the original sender
+            updatePeerLastSeen(peerID)
+            sourceRouteFailures.noteInboundActivity(from: senderID)
+        }
 
-        // Already executing on the serial engine queue; record traffic and route health inline.
+        // Already executing on the serial engine queue; record traffic inline.
         recentTrafficTracker.recordPacket(at: Date())
-        sourceRouteFailures.noteInboundActivity(from: senderID)
 
         #if os(iOS)
         // The maintenance timer is suspended with the app, so a packet arriving
@@ -1138,7 +1148,7 @@ extension BLEService {
             senderVersionAuthenticated = true
 
         case .courierEnvelope:
-            handleCourierEnvelope(packet, from: peerID)
+            guard handleCourierEnvelope(packet, from: peerID) else { return }
 
         case .groupMessage:
             guard handleGroupMessage(packet, from: senderID) else { return }
@@ -1185,8 +1195,9 @@ extension BLEService {
         // Per-peer protocol version: originated source routes only use hops
         // observed speaking v2 (a v1-only node cannot decode v2 frames).
         // Record only after sender/link authentication so unauthenticated or
-        // spoofed packets cannot promote a v1-only peer to v2.
-        if packet.version >= 2 {
+        // spoofed packets cannot promote a v1-only peer to v2, and never from
+        // external radio bridges (e.g. LoRa).
+        if !isExternalBridgeIngress, packet.version >= 2 {
             if senderVersionAuthenticated {
                 meshTopology.recordObservedVersion(packet.version, for: packet.senderID)
             }
