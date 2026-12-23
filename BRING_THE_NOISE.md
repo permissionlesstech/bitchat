@@ -57,18 +57,23 @@ final class NoiseEncryptionService {
 ```
 
 #### `NoiseSession` (`bitchat/Noise/NoiseSession.swift`)
-Individual session state for a single peer, protected by `OSAllocatedUnfairLock`:
+Individual session state for a single peer, protected by one `Mutex`:
 ```swift
 class NoiseSession: @unchecked Sendable {
     let peerID: PeerID
     let role: NoiseRole
-    private var state: NoiseSessionState = .uninitialized
-    private var handshakeState: NoiseHandshakeState?
-    private var sendCipher: NoiseCipherState?
-    private var receiveCipher: NoiseCipherState?
     private let localStaticKey: Curve25519.KeyAgreement.PrivateKey
-    private var remoteStaticPublicKey: Curve25519.KeyAgreement.PublicKey?
-    private let sessionLock = OSAllocatedUnfairLock()
+
+    private struct SessionState {
+        var state: NoiseSessionState = .uninitialized
+        var handshakeState: NoiseHandshakeState?
+        var sendCipher: NoiseCipherState?
+        var receiveCipher: NoiseCipherState?
+        var remoteStaticPublicKey: Curve25519.KeyAgreement.PublicKey?
+        // ... message count and activity times
+    }
+
+    private let sessionState: Mutex<SessionState>
 }
 ```
 
@@ -180,7 +185,7 @@ Higher-level session lifecycle and policy checks additionally surface `NoiseSess
 
 ## Performance & Resilience
 
-- **Low-contention locking**: `NoiseSession` uses `OSAllocatedUnfairLock`, and `NoiseSessionManager` serializes per-peer slot state on a dedicated serial `DispatchQueue(label: "chat.bitchat.noise.manager")` while dispatching lifecycle callbacks on a separate serial `callbackQueue` (`"chat.bitchat.noise.callbacks"`).
+- **Low-contention locking**: `NoiseSession` uses a `Mutex`, and `NoiseSessionManager` serializes per-peer slot state on a dedicated serial `DispatchQueue(label: "chat.bitchat.noise.manager")` while dispatching lifecycle callbacks on a separate serial `callbackQueue` (`"chat.bitchat.noise.callbacks"`).
 - **Lazy handshake initiation & collision recovery**: Sessions are created on demand, simultaneous handshakes resolve deterministically without losing an already-established session (via receive-only `QuarantinedTransport` rollback), and bounded recovery retries prevent handshake storms.
 - **DoS & rate limiting**: `NoiseRateLimiter` enforces per-peer and global handshake/message caps (`NoiseSecurityConstants`: 10 handshakes/min per peer, 30/min global; 100 messages/sec per peer, 500/sec global) alongside strict handshake (2 KiB) and message/private-file size ceilings.
 
