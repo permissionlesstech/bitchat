@@ -525,7 +525,7 @@ final class CashuWalletStore {
             if (tx.direction == .received || tx.direction == .reclaimed) && tx.state != .failed,
                received[tokenString] == nil {
                 // Newest entry first, so a string claimed again later keeps its latest figure.
-                received[tokenString] = (tx.amount, tx.unit)
+                received[tokenString] = (tx.displayAmount, tx.unit)
             }
             if tx.direction == .received && tx.state == .pendingOffline {
                 pendingOffline.insert(tokenString)
