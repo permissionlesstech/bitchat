@@ -1,6 +1,6 @@
 //
 // NIP44v2.swift
-// bitchat
+// BitNostrCore
 //
 // Spec-compliant NIP-44 v2 authenticated encryption for Nostr interoperability
 // (Damus, Amethyst, Primal, 0xchat, and standard NIP-17/NIP-59 clients).
@@ -16,8 +16,8 @@ import CryptoKit
 import Foundation
 import Security
 
-enum NIP44v2 {
-    enum Error: Swift.Error, Equatable {
+public enum NIP44v2 {
+    public enum Error: Swift.Error, Equatable, Sendable {
         case invalidKeyLength
         case invalidNonceLength
         case invalidPlaintextLength
@@ -29,13 +29,13 @@ enum NIP44v2 {
         case randomGenerationFailed
     }
 
-    static let version: UInt8 = 2
-    static let minPlaintextSize = 1
-    static let maxPlaintextSize = 65_535
-    static let minPayloadLength = 99   // 1 version + 32 nonce + 2 len + 32 min pad + 32 mac
-    static let maxPayloadLength = 65_603 // 1 version + 32 nonce + 2 len + 65536 max pad + 32 mac
-    static let minBase64Length = 132
-    static let maxBase64Length = 87_472
+    public static let version: UInt8 = 2
+    public static let minPlaintextSize = 1
+    public static let maxPlaintextSize = 65_535
+    public static let minPayloadLength = 99   // 1 version + 32 nonce + 2 len + 32 min pad + 32 mac
+    public static let maxPayloadLength = 65_603 // 1 version + 32 nonce + 2 len + 65536 max pad + 32 mac
+    public static let minBase64Length = 132
+    public static let maxBase64Length = 87_472
 
     private static let salt = Data("nip44-v2".utf8)
 
@@ -43,7 +43,7 @@ enum NIP44v2 {
 
     /// Derives the 32-byte NIP-44 v2 conversation key using secp256k1 ECDH (x-only)
     /// and `HKDF-Extract(salt: "nip44-v2", ikm: sharedX)`.
-    static func conversationKey(
+    public static func conversationKey(
         privateKey: Data,
         peerXOnlyPublicKey: Data
     ) throws -> Data {
@@ -54,12 +54,7 @@ enum NIP44v2 {
             privateKey: privateKey,
             xonlyPublicKey: peerXOnlyPublicKey
         )
-        defer {
-            let count = sharedX.count
-            sharedX.withUnsafeMutableBytes { raw in
-                if let base = raw.baseAddress { _ = memset_s(base, count, 0, count) }
-            }
-        }
+        defer { NostrEventCrypto.zeroize(&sharedX) }
         let prk = HKDF<SHA256>.extract(
             inputKeyMaterial: SymmetricKey(data: sharedX),
             salt: salt
@@ -69,7 +64,7 @@ enum NIP44v2 {
 
     /// Expands a 32-byte conversation key and 32-byte nonce into
     /// `(chachaKey: 32B, chachaNonce: 12B, hmacKey: 32B)` per RFC 5869 HKDF-Expand.
-    static func messageKeys(
+    public static func messageKeys(
         conversationKey: Data,
         nonce: Data
     ) throws -> (chachaKey: Data, chachaNonce: Data, hmacKey: Data) {
@@ -77,12 +72,7 @@ enum NIP44v2 {
         guard nonce.count == 32 else { throw Error.invalidNonceLength }
 
         var bytes = hkdfExpandSHA256(prk: conversationKey, info: nonce, outputByteCount: 76)
-        defer {
-            let count = bytes.count
-            bytes.withUnsafeMutableBytes { raw in
-                if let base = raw.baseAddress { _ = memset_s(base, count, 0, count) }
-            }
-        }
+        defer { NostrEventCrypto.zeroize(&bytes) }
         return (
             chachaKey: Data(bytes[0..<32]),
             chachaNonce: Data(bytes[32..<44]),
@@ -91,21 +81,14 @@ enum NIP44v2 {
     }
 
     /// RFC 5869 HKDF-Expand using HMAC-SHA256.
-    static func hkdfExpandSHA256(prk: Data, info: Data, outputByteCount: Int) -> Data {
+    public static func hkdfExpandSHA256(prk: Data, info: Data, outputByteCount: Int) -> Data {
         let key = SymmetricKey(data: prk)
         let hashLen = 32
         let n = (outputByteCount + hashLen - 1) / hashLen
         precondition(n <= 255)
         var okm = Data(capacity: n * hashLen)
         var previous = Data()
-        defer {
-            let prevCount = previous.count
-            if prevCount > 0 {
-                previous.withUnsafeMutableBytes { raw in
-                    if let base = raw.baseAddress { _ = memset_s(base, prevCount, 0, prevCount) }
-                }
-            }
-        }
+        defer { NostrEventCrypto.zeroize(&previous) }
         for counter in 1...n {
             var hmac = HMAC<SHA256>(key: key)
             if !previous.isEmpty {
@@ -115,25 +98,19 @@ enum NIP44v2 {
             hmac.update(data: Data([UInt8(counter)]))
             let nextBlock = Data(hmac.finalize())
             if !previous.isEmpty {
-                let prevCount = previous.count
-                previous.withUnsafeMutableBytes { raw in
-                    if let base = raw.baseAddress { _ = memset_s(base, prevCount, 0, prevCount) }
-                }
+                NostrEventCrypto.zeroize(&previous)
             }
             previous = nextBlock
             okm.append(previous)
         }
         let result = Data(okm.prefix(outputByteCount))
-        let okmCount = okm.count
-        okm.withUnsafeMutableBytes { raw in
-            if let base = raw.baseAddress { _ = memset_s(base, okmCount, 0, okmCount) }
-        }
+        NostrEventCrypto.zeroize(&okm)
         return result
     }
 
     // MARK: - Padding (NIP-44 exact formula)
 
-    static func calcPaddedLength(_ unpaddedLength: Int) throws -> Int {
+    public static func calcPaddedLength(_ unpaddedLength: Int) throws -> Int {
         guard unpaddedLength >= minPlaintextSize, unpaddedLength <= maxPlaintextSize else {
             throw Error.invalidPlaintextLength
         }
@@ -145,7 +122,7 @@ enum NIP44v2 {
         return chunk * (((unpaddedLength - 1) / chunk) + 1)
     }
 
-    static func pad(_ plaintext: Data) throws -> Data {
+    public static func pad(_ plaintext: Data) throws -> Data {
         let len = plaintext.count
         let paddedLen = try calcPaddedLength(len)
         var out = Data(capacity: 2 + paddedLen)
@@ -158,7 +135,7 @@ enum NIP44v2 {
         return out
     }
 
-    static func unpad(_ padded: Data) throws -> Data {
+    public static func unpad(_ padded: Data) throws -> Data {
         guard padded.count >= 2 + 32 else {
             throw Error.invalidPadding
         }
@@ -179,7 +156,7 @@ enum NIP44v2 {
 
     // MARK: - Encrypt & Decrypt
 
-    static func encrypt(
+    public static func encrypt(
         plaintext: String,
         conversationKey: Data,
         nonce providedNonce: Data? = nil
@@ -224,7 +201,7 @@ enum NIP44v2 {
         return payload.base64EncodedString()
     }
 
-    static func decrypt(
+    public static func decrypt(
         payload: String,
         conversationKey: Data
     ) throws -> String {
@@ -274,18 +251,14 @@ enum NIP44v2 {
     }
 
     private static func wipe(_ data: inout Data) {
-        data.withUnsafeMutableBytes { raw in
-            if let base = raw.baseAddress, raw.count > 0 {
-                _ = memset_s(base, raw.count, 0, raw.count)
-            }
-        }
+        NostrEventCrypto.zeroize(&data)
         data = Data()
     }
 
     /// Cheap syntactic probe: returns true when `ciphertext` looks like a standard
     /// NIP-44 v2 Base64 payload (starts with version byte 0x02 → Base64 prefix 'A' + [g-v] or valid base64 decoding to 0x02)
     /// and NOT a legacy BitChat `v2:` payload.
-    static func isLikelyNIP44v2Payload(_ ciphertext: String) -> Bool {
+    public static func isLikelyNIP44v2Payload(_ ciphertext: String) -> Bool {
         guard !ciphertext.hasPrefix("v2:"),
               !ciphertext.hasPrefix("#"),
               ciphertext.utf8.count >= minBase64Length,
@@ -318,7 +291,7 @@ enum NIP44v2 {
 
     /// Raw RFC 8439 ChaCha20 stream cipher (32-byte key, 12-byte nonce, 32-bit LE block counter).
     /// Vectorized with 4 stack `SIMD4<UInt32>` rows — zero heap allocations per 64-byte block.
-    static func chacha20XOR(
+    public static func chacha20XOR(
         data: Data,
         key: Data,
         nonce: Data,
