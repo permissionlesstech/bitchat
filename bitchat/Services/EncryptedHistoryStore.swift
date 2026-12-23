@@ -41,11 +41,11 @@ final class EncryptedHistoryStore {
     /// Count of conversations currently configured with a positive disappearing
     /// duration (`.hours24` / `.days7`) so expiration scheduling short-circuits in O(1).
     @ObservationIgnored private(set) var activePositiveTimerCount: Int = 0
-    @ObservationIgnored var deletedMessageIDs: [String] = []
+    @ObservationIgnored private(set) var deletedMessageIDs: [String] = []
     @ObservationIgnored private var deletedMessageIDSet: Set<String> = []
-    @ObservationIgnored var deletedThreadMessages: [ThreadTombstone] = []
+    @ObservationIgnored private(set) var deletedThreadMessages: [ThreadTombstone] = []
     @ObservationIgnored private var deletedThreadMessageSet: Set<ThreadTombstone> = []
-    @ObservationIgnored var deletedBeforeByKey: [String: Date] = [:]
+    @ObservationIgnored private(set) var deletedBeforeByKey: [String: Date] = [:]
 
     /// Thread-safe generation token shared between `@MainActor` callers and
     /// `AppSupportFileStore.ioQueue` so a panic wipe provably invalidates any

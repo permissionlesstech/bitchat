@@ -19,7 +19,6 @@
 //
 
 import BitFoundation
-import BitLogger
 import CryptoKit
 import Foundation
 import Observation

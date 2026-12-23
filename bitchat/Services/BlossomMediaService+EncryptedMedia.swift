@@ -21,10 +21,6 @@ extension BlossomMediaService {
             && Self.cacheState.isCurrent(token: token)
     }
 
-    /// Removes the decrypted local cache file (both current `v2-` and legacy
-    /// `<p>.<ext>` layouts) and ephemeral RAM buffer for a single encrypted
-    /// remote media attachment and purges decoded image/waveform caches.
-
     /// Encrypts `plaintext` locally with AES-256-GCM and uploads ONLY the opaque
     /// ciphertext blob to Blossom. Default public BUD-02 servers receive a
     /// per-attempt throwaway Nostr auth key so encrypted DM/group uploads never

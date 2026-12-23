@@ -29,7 +29,7 @@ extension BlossomMediaService {
     /// Bounded RAM-only cache for decrypted media in Stealth Mode and
     /// `DisappearingTimer.ephemeral` (`duration == 0`) conversations so
     /// plaintext bytes never touch `Library/Caches/bitchat-encrypted-media/`.
-    final class EphemeralDecryptedMediaCache: Sendable {
+    private final class EphemeralDecryptedMediaCache: Sendable {
         private struct State: Sendable {
             var entries: [String: (data: Data, insertedAt: Date)] = [:]
             var totalBytes = 0
@@ -88,7 +88,7 @@ extension BlossomMediaService {
         }
     }
 
-    nonisolated static let ephemeralPlaintextCache = EphemeralDecryptedMediaCache()
+    private nonisolated static let ephemeralPlaintextCache = EphemeralDecryptedMediaCache()
 
     #if os(macOS)
     /// 6-byte header prepended to ChaChaPoly-sealed macOS media cache files so
@@ -458,7 +458,7 @@ extension BlossomMediaService {
     /// A wipe or RAM-only clear that runs during the upload drops the claim,
     /// so the plaintext write after the upload stores nothing.
     struct OutgoingMediaCacheClaim: Sendable {
-        let token: UInt64
+        fileprivate let token: UInt64
     }
 
     func claimCacheForOutgoingMedia() -> OutgoingMediaCacheClaim {
@@ -678,7 +678,9 @@ extension BlossomMediaService {
         }
     }
 
-
+    /// Removes the decrypted local cache file (both current `v2-` and legacy
+    /// `<p>.<ext>` layouts) and ephemeral RAM buffer for a single encrypted
+    /// remote media attachment and purges decoded image/waveform caches.
     nonisolated static func removeCachedDecryptedFile(for descriptor: EncryptedRemoteMediaDescriptor) {
         let scope = cacheScopeKey()
         guard let hashKey = decryptedCacheKey(for: descriptor) else { return }

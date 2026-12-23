@@ -176,7 +176,7 @@ final class BlossomMediaService {
     nonisolated static let maxUploadBytes = 512 * 1024
     nonisolated static let maxDownloadBytes = 4 * 1024 * 1024
     nonisolated static let hostFailureCooldownSeconds: TimeInterval = 5 * 60
-    static let authExpirySeconds: TimeInterval = 5 * 60
+    private static let authExpirySeconds: TimeInterval = 5 * 60
 
     private struct HostCooldownKey: Hashable {
         // periphery:ignore - read only via the synthesized Hashable
@@ -359,7 +359,7 @@ final class BlossomMediaService {
     }
 
     private let cache = VerifiedImageCache()
-    var panicGeneration: UInt64 = 0
+    private(set) var panicGeneration: UInt64 = 0
     private var failedHostCooldownUntil: [HostCooldownKey: Date] = [:]
     private var lastCooldownObservationAt: Date?
     let defaults: UserDefaults
