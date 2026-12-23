@@ -10,7 +10,7 @@ import BitLogger
 import Foundation
 import CryptoKit
 import BitFoundation
-import os
+import Synchronization
 
 enum NoiseSessionState: Equatable {
     case uninitialized
@@ -36,22 +36,23 @@ class NoiseSession: @unchecked Sendable {
     let peerID: PeerID
     let role: NoiseRole
     private let keychain: KeychainManagerProtocol
-    private var state: NoiseSessionState = .uninitialized
-    private var handshakeState: NoiseHandshakeState?
-    private var sendCipher: NoiseCipherState?
-    private var receiveCipher: NoiseCipherState?
 
-    // Lifecycle & security limits (confined to sessionQueue)
-    private var messageCount: UInt64 = 0
-    private var sessionStartTime = Date()
-    private var lastActivityTime = Date()
+    private struct SessionState {
+        var state: NoiseSessionState = .uninitialized
+        var handshakeState: NoiseHandshakeState?
+        var sendCipher: NoiseCipherState?
+        var receiveCipher: NoiseCipherState?
+        var messageCount: UInt64 = 0
+        var sessionStartTime = Date()
+        var lastActivityTime = Date()
+        var remoteStaticPublicKey: Curve25519.KeyAgreement.PublicKey?
+    }
 
     // Keys
     private let localStaticKey: Curve25519.KeyAgreement.PrivateKey
-    private var remoteStaticPublicKey: Curve25519.KeyAgreement.PublicKey?
 
-    // Thread safety: OSAllocatedUnfairLock (~15ns vs ~250-500ns for DispatchQueue.sync(.barrier))
-    private let sessionLock = OSAllocatedUnfairLock()
+    // Thread safety: Synchronization.Mutex (~15ns vs ~250-500ns for DispatchQueue.sync(.barrier))
+    private let sessionState: Mutex<SessionState>
 
     init(
         peerID: PeerID,
@@ -64,35 +65,31 @@ class NoiseSession: @unchecked Sendable {
         self.role = role
         self.keychain = keychain
         self.localStaticKey = localStaticKey
-        self.remoteStaticPublicKey = remoteStaticKey
+        self.sessionState = Mutex(SessionState(remoteStaticPublicKey: remoteStaticKey))
     }
 
     // MARK: - Handshake
 
     func startHandshake() throws -> Data {
-        return try sessionLock.withLock {
-            guard case .uninitialized = state else {
+        try sessionState.withLock { session in
+            guard case .uninitialized = session.state else {
                 throw NoiseSessionError.invalidState
             }
 
             // For XX pattern, we don't need remote static key upfront
-            handshakeState = NoiseHandshakeState(
+            let handshake = NoiseHandshakeState(
                 role: role,
                 pattern: .XX,
                 keychain: keychain,
                 localStaticKey: localStaticKey,
                 remoteStaticKey: nil
             )
-
-            state = .handshaking
+            session.handshakeState = handshake
+            session.state = .handshaking
 
             // Only initiator writes the first message
             if role == .initiator {
-                guard let handshake = handshakeState else {
-                    throw NoiseSessionError.invalidState
-                }
-                let message = try handshake.writeMessage()
-                return message
+                return try handshake.writeMessage()
             } else {
                 // Responder doesn't send first message in XX pattern
                 return Data()
@@ -101,23 +98,23 @@ class NoiseSession: @unchecked Sendable {
     }
 
     func processHandshakeMessage(_ message: Data) throws -> Data? {
-        return try sessionLock.withLock {
-            SecureLogger.debug("NoiseSession[\(peerID)]: Processing handshake message, current state: \(state), role: \(role)")
+        try sessionState.withLock { session in
+            SecureLogger.debug("NoiseSession[\(peerID)]: Processing handshake message, current state: \(session.state), role: \(role)")
 
             // Initialize handshake state if needed (for responders)
-            if state == .uninitialized && role == .responder {
-                handshakeState = NoiseHandshakeState(
+            if session.state == .uninitialized && role == .responder {
+                session.handshakeState = NoiseHandshakeState(
                     role: role,
                     pattern: .XX,
                     keychain: keychain,
                     localStaticKey: localStaticKey,
                     remoteStaticKey: nil
                 )
-                state = .handshaking
+                session.state = .handshaking
                 SecureLogger.debug("NoiseSession[\(peerID)]: Initialized handshake state for responder")
             }
 
-            guard case .handshaking = state, let handshake = handshakeState else {
+            guard case .handshaking = session.state, let handshake = session.handshakeState else {
                 throw NoiseSessionError.invalidState
             }
 
@@ -127,7 +124,7 @@ class NoiseSession: @unchecked Sendable {
 
             // Check if handshake is complete
             if handshake.isHandshakeComplete() {
-                try completeHandshake(handshake)
+                try completeHandshake(handshake, session: &session)
                 return nil
             } else {
                 // Generate response
@@ -136,7 +133,7 @@ class NoiseSession: @unchecked Sendable {
 
                 // Check if handshake is complete after writing
                 if handshake.isHandshakeComplete() {
-                    try completeHandshake(handshake)
+                    try completeHandshake(handshake, session: &session)
                 }
 
                 return response
@@ -144,13 +141,13 @@ class NoiseSession: @unchecked Sendable {
         }
     }
 
-    private func completeHandshake(_ handshake: NoiseHandshakeState) throws {
+    private func completeHandshake(_ handshake: NoiseHandshakeState, session: inout SessionState) throws {
         let (send, receive, _) = try handshake.getTransportCiphers(useExtractedNonce: true)
-        sendCipher = send
-        receiveCipher = receive
-        remoteStaticPublicKey = handshake.getRemoteStaticPublicKey()
-        state = .established
-        handshakeState = nil
+        session.sendCipher = send
+        session.receiveCipher = receive
+        session.remoteStaticPublicKey = handshake.getRemoteStaticPublicKey()
+        session.state = .established
+        session.handshakeState = nil
         SecureLogger.debug("NoiseSession[\(peerID)]: Handshake complete, transitioning to established")
         SecureLogger.info(.handshakeCompleted(peerID: peerID.id))
     }
@@ -158,12 +155,12 @@ class NoiseSession: @unchecked Sendable {
     // MARK: - Transport
 
     func encrypt(_ plaintext: Data) throws -> Data {
-        return try sessionLock.withLock {
+        try sessionState.withLock { session in
             let now = Date()
-            if now.timeIntervalSince(sessionStartTime) > NoiseSecurityConstants.sessionTimeout {
+            if now.timeIntervalSince(session.sessionStartTime) > NoiseSecurityConstants.sessionTimeout {
                 throw NoiseSecurityError.sessionExpired
             }
-            if messageCount >= NoiseSecurityConstants.maxMessagesPerSession {
+            if session.messageCount >= NoiseSecurityConstants.maxMessagesPerSession {
                 throw NoiseSecurityError.sessionExhausted
             }
 
@@ -176,21 +173,21 @@ class NoiseSession: @unchecked Sendable {
                 throw NoiseSecurityError.messageTooLarge
             }
 
-            guard case .established = state, let cipher = sendCipher else {
+            guard case .established = session.state, let cipher = session.sendCipher else {
                 throw NoiseSessionError.notEstablished
             }
 
             let encrypted = try cipher.encrypt(plaintext: plaintext)
-            messageCount += 1
-            lastActivityTime = now
+            session.messageCount += 1
+            session.lastActivityTime = now
             return encrypted
         }
     }
 
     func decrypt(_ ciphertext: Data) throws -> Data {
-        return try sessionLock.withLock {
+        try sessionState.withLock { session in
             let now = Date()
-            if now.timeIntervalSince(sessionStartTime) > NoiseSecurityConstants.sessionTimeout {
+            if now.timeIntervalSince(session.sessionStartTime) > NoiseSecurityConstants.sessionTimeout {
                 throw NoiseSecurityError.sessionExpired
             }
 
@@ -202,25 +199,25 @@ class NoiseSession: @unchecked Sendable {
                 throw NoiseSecurityError.messageTooLarge
             }
 
-            guard case .established = state, let cipher = receiveCipher else {
+            guard case .established = session.state, let cipher = session.receiveCipher else {
                 throw NoiseSessionError.notEstablished
             }
 
             let decrypted = try cipher.decrypt(ciphertext: ciphertext)
-            lastActivityTime = now
+            session.lastActivityTime = now
             return decrypted
         }
     }
 
     func needsRenegotiation() -> Bool {
-        sessionLock.withLock {
+        sessionState.withLock { session in
             let messageThreshold = UInt64(Double(NoiseSecurityConstants.maxMessagesPerSession) * 0.9)
-            if messageCount >= messageThreshold {
+            if session.messageCount >= messageThreshold {
                 return true
             }
 
             let now = Date()
-            if now.timeIntervalSince(lastActivityTime) > NoiseSecurityConstants.sessionTimeout {
+            if now.timeIntervalSince(session.lastActivityTime) > NoiseSecurityConstants.sessionTimeout {
                 return true
             }
 
@@ -228,7 +225,7 @@ class NoiseSession: @unchecked Sendable {
             // so check sessionStartTime at 90% of sessionTimeout to give the periodic
             // rekey check room to rotate keys before encrypt/decrypt start throwing
             // sessionExpired.
-            if now.timeIntervalSince(sessionStartTime) > NoiseSecurityConstants.sessionTimeout * 0.9 {
+            if now.timeIntervalSince(session.sessionStartTime) > NoiseSecurityConstants.sessionTimeout * 0.9 {
                 return true
             }
 
@@ -239,14 +236,12 @@ class NoiseSession: @unchecked Sendable {
     // MARK: - State Management
 
     func getState() -> NoiseSessionState {
-        return sessionLock.withLock {
-            return state
-        }
+        sessionState.withLock { $0.state }
     }
 
     func isEstablished() -> Bool {
-        return sessionLock.withLock {
-            if case .established = state {
+        sessionState.withLock {
+            if case .established = $0.state {
                 return true
             }
             return false
@@ -254,26 +249,24 @@ class NoiseSession: @unchecked Sendable {
     }
 
     func getRemoteStaticPublicKey() -> Curve25519.KeyAgreement.PublicKey? {
-        return sessionLock.withLock {
-            return remoteStaticPublicKey
-        }
+        sessionState.withLock { $0.remoteStaticPublicKey }
     }
 
     func reset() {
-        sessionLock.withLock {
-            let wasEstablished = state == .established
-            state = .uninitialized
-            handshakeState = nil
-            messageCount = 0
+        sessionState.withLock { session in
+            let wasEstablished = session.state == .established
+            session.state = .uninitialized
+            session.handshakeState = nil
+            session.messageCount = 0
             let now = Date()
-            sessionStartTime = now
-            lastActivityTime = now
+            session.sessionStartTime = now
+            session.lastActivityTime = now
 
             // Clear sensitive cipher states
-            sendCipher?.clearSensitiveData()
-            receiveCipher?.clearSensitiveData()
-            sendCipher = nil
-            receiveCipher = nil
+            session.sendCipher?.clearSensitiveData()
+            session.receiveCipher?.clearSensitiveData()
+            session.sendCipher = nil
+            session.receiveCipher = nil
 
             if wasEstablished {
                 SecureLogger.info(.sessionExpired(peerID: peerID.id))
@@ -284,20 +277,20 @@ class NoiseSession: @unchecked Sendable {
     // MARK: - Testing Support
     #if DEBUG
     func setLastActivityTimeForTesting(_ date: Date) {
-        sessionLock.withLock {
-            lastActivityTime = date
+        sessionState.withLock {
+            $0.lastActivityTime = date
         }
     }
 
     func setMessageCountForTesting(_ count: UInt64) {
-        sessionLock.withLock {
-            messageCount = count
+        sessionState.withLock {
+            $0.messageCount = count
         }
     }
 
     func setSessionStartTimeForTesting(_ date: Date) {
-        sessionLock.withLock {
-            sessionStartTime = date
+        sessionState.withLock {
+            $0.sessionStartTime = date
         }
     }
     #endif
