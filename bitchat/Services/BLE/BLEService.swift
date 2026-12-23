@@ -29,7 +29,7 @@ final class BLEService: NSObject, @unchecked Sendable {
     
     // Default per-fragment chunk size when link limits are unknown
     let defaultFragmentSize = TransportConfig.bleDefaultFragmentSize
-    let bleMaxMTU = 512
+    let bleMaxMTU = BLEOutboundPacketPolicy.maxFrameBytes
     let maxMessageLength = TransportConfig.maxMessageLength
     let messageTTL: UInt8 = TransportConfig.messageTTLDefault
     // Flood/battery controls

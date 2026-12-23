@@ -2,6 +2,11 @@ import BitFoundation
 import Foundation
 
 enum BLEOutboundPacketPolicy {
+    /// The largest BLE attribute value. A link can report more room, for
+    /// example 514 bytes with an MTU of 517, but Android 13 and later drops a
+    /// longer notification and cuts a longer write.
+    static let maxFrameBytes = 512
+
     /// Directed v1 frame: 14-byte header (`BinaryProtocol.v1HeaderSize`), 8-byte
     /// sender, 8-byte recipient, 13-byte fragment header. A 13-byte packet
     /// header leaves every full fragment one byte over the link limit.
@@ -50,8 +55,13 @@ enum BLEOutboundPacketPolicy {
         }
     }
 
+    /// The largest frame to send on a link that reports `limit`.
+    static func frameLimit(forLinkLimit limit: Int) -> Int {
+        min(limit, maxFrameBytes)
+    }
+
     static func fragmentChunkSize(forLinkLimit limit: Int) -> Int {
-        max(64, limit - fragmentFrameOverhead)
+        max(64, frameLimit(forLinkLimit: limit) - fragmentFrameOverhead)
     }
 
     private static func fragmentTotalCount(from payload: Data) -> Int {
