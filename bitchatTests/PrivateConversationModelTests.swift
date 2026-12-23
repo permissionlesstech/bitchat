@@ -2071,11 +2071,15 @@ struct PrivateConversationModelTests {
             let keychain = MockKeychain()
             let idBridge = NostrIdentityBridge(keychain: keychain)
             let identityManager = SecureIdentityStateManager(keychain)
+            // Posting on the default center would also wake the services of tests
+            // that run in parallel, and block main on their engine queues.
+            let notificationCenter = NotificationCenter()
             let ble = BLEService(
                 keychain: keychain,
                 idBridge: idBridge,
                 identityManager: identityManager,
-                initializeBluetoothManagers: false
+                initializeBluetoothManagers: false,
+                notificationCenter: notificationCenter
             )
             ble.courierStore = CourierStore(persistsToDisk: false)
             ble.prekeyBundleStore = PrekeyBundleStore(persistsToDisk: false)
@@ -2101,7 +2105,7 @@ struct PrivateConversationModelTests {
 
             // Unlocking Keychain and receiving protected-data-available automatically completes the deferred reload.
             keychain.simulatedReadError = nil
-            NotificationCenter.default.post(
+            notificationCenter.post(
                 name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification,
                 object: nil
             )
@@ -2144,7 +2148,7 @@ struct PrivateConversationModelTests {
             let postPanicNoisePub = ble.noiseStaticPublicKeyData()
             #expect(postPanicNoisePub != noiseD.publicKey.rawRepresentation)
 
-            NotificationCenter.default.post(
+            notificationCenter.post(
                 name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification,
                 object: nil
             )

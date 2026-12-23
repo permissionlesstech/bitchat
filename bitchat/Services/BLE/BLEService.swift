@@ -247,6 +247,8 @@ final class BLEService: NSObject, @unchecked Sendable {
     /// deterministically; production always passes the security-constant defaults.
     let noiseHandshakeTimeout: TimeInterval
     let noiseResponderHandshakeTimeout: TimeInterval
+    /// Injected so a test can post app and device events to its own service only.
+    private let notificationCenter: NotificationCenter
     let identityManager: SecureIdentityStateManagerProtocol
     let keychain: KeychainManagerProtocol
     let idBridge: NostrIdentityBridge
@@ -457,9 +459,11 @@ final class BLEService: NSObject, @unchecked Sendable {
             NoiseSecurityConstants.ordinaryHandshakeTimeout,
         noiseResponderHandshakeTimeout: TimeInterval =
             NoiseSecurityConstants.ordinaryResponderHandshakeTimeout,
-        engineScheduler: BLEEngineScheduling = BLEEngineDispatchScheduler()
+        engineScheduler: BLEEngineScheduling = BLEEngineDispatchScheduler(),
+        notificationCenter: NotificationCenter = .default
     ) {
         self.engineScheduler = engineScheduler
+        self.notificationCenter = notificationCenter
         self.keychain = keychain
         self.idBridge = idBridge
         self.incomingFileStore = incomingFileStore
@@ -514,20 +518,20 @@ final class BLEService: NSObject, @unchecked Sendable {
         }
         
         // Observe application state changes
-        NotificationCenter.default.addObserver(
+        notificationCenter.addObserver(
             self,
             selector: #selector(appDidBecomeActive),
             name: UIApplication.didBecomeActiveNotification,
             object: nil
         )
-        NotificationCenter.default.addObserver(
+        notificationCenter.addObserver(
             self,
             selector: #selector(appDidEnterBackground),
             name: UIApplication.didEnterBackgroundNotification,
             object: nil
         )
         #elseif os(macOS)
-        NotificationCenter.default.addObserver(
+        notificationCenter.addObserver(
             self,
             selector: #selector(appDidBecomeActive),
             name: NSApplication.didBecomeActiveNotification,
@@ -535,7 +539,7 @@ final class BLEService: NSObject, @unchecked Sendable {
         )
         #endif
 
-        NotificationCenter.default.addObserver(
+        notificationCenter.addObserver(
             self,
             selector: #selector(handleProtectedDataDidBecomeAvailable),
             name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification,
@@ -549,7 +553,7 @@ final class BLEService: NSObject, @unchecked Sendable {
         linkStateStore.assumeOwnership(of: bleQueue)
 
         // Immediately refresh BLE scan options and idle cadence when Low Power Mode toggles.
-        NotificationCenter.default.addObserver(
+        notificationCenter.addObserver(
             self,
             selector: #selector(powerStateDidChange),
             name: .NSProcessInfoPowerStateDidChange,
@@ -742,7 +746,7 @@ final class BLEService: NSObject, @unchecked Sendable {
         if let peripheral = peripheralManager, peripheral.state == .poweredOn, peripheral.isAdvertising {
             peripheral.stopAdvertising()
         }
-        NotificationCenter.default.removeObserver(self)
+        notificationCenter.removeObserver(self)
     }
 
     /// Close radio admission before application state starts disappearing.

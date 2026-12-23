@@ -1701,7 +1701,10 @@ struct PrivateMediaEndToEndTests {
             identityManager: identityManager ?? MockIdentityManager(keychain),
             initializeBluetoothManagers: false,
             incomingFileStore: BLEIncomingFileStore(baseDirectory: baseDirectory),
-            engineScheduler: engineScheduler
+            engineScheduler: engineScheduler,
+            // Some tests here hold the engine queue until main releases it, so a
+            // notification that another test posts on main must not reach it.
+            notificationCenter: NotificationCenter()
         )
     }
 
