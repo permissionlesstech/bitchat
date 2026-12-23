@@ -134,10 +134,7 @@ struct PlaceFeedPostCard: View {
             }
 
             // Post content
-            Text(item.content)
-                .bitchatFont(size: 15)
-                .foregroundColor(palette.primary)
-                .fixedSize(horizontal: false, vertical: true)
+            CollapsiblePostText(content: item.content, fontSize: 15)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             // Validated Blossom media attachments (Stealth/Tor tap-to-load)

@@ -302,10 +302,7 @@ private struct NoticesList: View {
                     .accessibilityLabel(Strings.deleteAction)
                 }
             }
-            Text(item.content)
-                .bitchatFont(size: 14)
-                .foregroundColor(palette.primary)
-                .fixedSize(horizontal: false, vertical: true)
+            CollapsiblePostText(content: item.content, fontSize: 14)
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)

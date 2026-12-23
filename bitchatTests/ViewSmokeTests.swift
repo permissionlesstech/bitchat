@@ -171,6 +171,50 @@ private func fittingHeight<V: View>(_ view: V) -> CGFloat {
     #endif
 }
 
+/// Height of what `view`'s scroll view holds. Lazy rows lay out only in a
+/// window, and not on the first pass, so this waits for a height.
+@MainActor
+private func scrollContentHeight<V: View>(_ view: V) async -> CGFloat {
+    let frame = CGRect(x: 0, y: 0, width: 440, height: 680)
+    var height: CGFloat = 0
+    #if os(iOS)
+    let host = UIHostingController(rootView: view)
+    let window = UIWindow(frame: frame)
+    window.rootViewController = host
+    window.isHidden = false
+    defer {
+        window.isHidden = true
+        window.rootViewController = nil
+    }
+    func scrollView(in view: UIView) -> UIScrollView? {
+        (view as? UIScrollView) ?? view.subviews.lazy.compactMap(scrollView).first
+    }
+    _ = await TestHelpers.waitUntil {
+        host.view.layoutIfNeeded()
+        height = scrollView(in: host.view)?.contentSize.height ?? 0
+        return height > 0
+    }
+    #else
+    let host = NSHostingView(rootView: view)
+    let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.contentView = host
+    defer {
+        window.contentView = nil
+        window.close()
+    }
+    func scrollView(in view: NSView) -> NSScrollView? {
+        (view as? NSScrollView) ?? view.subviews.lazy.compactMap(scrollView).first
+    }
+    _ = await TestHelpers.waitUntil {
+        host.layoutSubtreeIfNeeded()
+        height = scrollView(in: host)?.documentView?.frame.height ?? 0
+        return height > 0
+    }
+    #endif
+    return height
+}
+
 @MainActor
 @discardableResult
 private func mount<V: View>(_ view: V) -> AnyObject {
@@ -186,6 +230,22 @@ private func mount<V: View>(_ view: V) -> AnyObject {
     _ = host.fittingSize
     return host
     #endif
+}
+
+private func paddedContent(blankLines: Int) -> String {
+    "hi" + String(repeating: "\n", count: blankLines) + "bye"
+}
+
+private func makePaddedNote(id: String, content: String, rootEventID: String? = nil) -> LocationNotesManager.Note {
+    LocationNotesManager.Note(
+        id: String(repeating: id, count: 64),
+        pubkey: String(repeating: "b", count: 64),
+        content: content,
+        createdAt: Date(),
+        nickname: "alice",
+        geohash: "9q8yy",
+        rootEventID: rootEventID
+    )
 }
 
 private func makeSnapshot(
@@ -855,6 +915,109 @@ struct ViewSmokeTests {
         let collapsed = height(blankLines: TransportConfig.uiLongMessageLineLimit)
         #expect(collapsed > height(blankLines: 1))
         #expect(height(blankLines: 1_190) == collapsed)
+    }
+
+    /// Posts padded with blank lines, and posts that are simply long, must not
+    /// grow a feed card past the collapsed height.
+    @Test(arguments: [AppTheme.matrix, .liquidGlass])
+    func placeFeedPostCard_collapsesLongPosts(theme: AppTheme) {
+        func height(_ content: String) -> CGFloat {
+            fittingHeight(
+                PlaceFeedPostCard(
+                    item: NoticeItem(note: makePaddedNote(id: "a", content: content)),
+                    isOwn: false,
+                    replyCount: 0,
+                    reactions: [],
+                    onDelete: {}
+                )
+                .environment(\.appTheme, theme)
+                .frame(width: 320)
+            )
+        }
+
+        let collapsed = height(paddedContent(blankLines: TransportConfig.uiLongMessageLineLimit))
+        #expect(collapsed > height(paddedContent(blankLines: 1)))
+        #expect(height(paddedContent(blankLines: 1_190)) == collapsed)
+        #expect(height(String(repeating: "word ", count: 3_000)) == collapsed)
+    }
+
+    @Test
+    func placeThreadSheet_collapsesReplyPaddedWithBlankLines() async {
+        func height(blankLines: Int) async -> CGFloat {
+            let manager = LocationNotesManager(
+                geohash: "9q8yy",
+                dependencies: LocationNotesDependencies(
+                    relayLookup: { _, _ in ["wss://relay.one"] },
+                    subscribe: { _, _, _, _, onEOSE in onEOSE?() },
+                    unsubscribe: { _ in },
+                    sendEvent: { _, _ in },
+                    deriveIdentity: { _ in try NostrIdentity.generate() },
+                    now: { Date() }
+                )
+            )
+            let root = makePaddedNote(id: "a", content: "root")
+            manager.insertReplySorted(
+                makePaddedNote(id: "c", content: paddedContent(blankLines: blankLines), rootEventID: root.id),
+                forRootID: root.id
+            )
+            return await scrollContentHeight(
+                PlaceThreadSheet(
+                    rootNote: root,
+                    geohash: "9q8yy",
+                    senderNickname: "tester",
+                    isTeleported: false,
+                    manager: manager
+                )
+            )
+        }
+
+        let collapsed = await height(blankLines: TransportConfig.uiLongMessageLineLimit)
+        #expect(await collapsed > height(blankLines: 1))
+        #expect(await height(blankLines: 1_190) == collapsed)
+    }
+
+    @Test
+    func noticesView_collapsesNoticePaddedWithBlankLines() async {
+        func height(blankLines: Int) async -> CGFloat {
+            let now = Date()
+            let store = BoardStore(persistsToDisk: false, fileURL: nil, now: { now })
+            let board = BoardManager(
+                transport: MockTransport(),
+                store: store,
+                now: { now },
+                publishToNostr: { _, _, _, _, _ in nil },
+                deleteFromNostr: { _, _ in }
+            )
+            let createdAt = UInt64(now.timeIntervalSince1970 * 1000)
+            let wire = BoardWire.post(BoardPostPacket(
+                postID: Data(repeating: 0x42, count: BoardWireConstants.postIDLength),
+                geohash: "",
+                content: paddedContent(blankLines: blankLines),
+                authorSigningKey: Data(repeating: 0x07, count: 32),
+                authorNickname: "alice",
+                createdAt: createdAt,
+                expiresAt: createdAt + 3_600_000,
+                flags: 0,
+                signature: Data(repeating: 0x01, count: 64)
+            ))
+            // Only what a peer can really send: the wire caps the content.
+            #expect(BoardWire.decode(from: wire.encode()) != nil)
+            _ = store.ingest(wire, packet: BitchatPacket(
+                type: MessageType.boardPost.rawValue,
+                senderID: Data(repeating: 0x01, count: 8),
+                recipientID: nil,
+                timestamp: createdAt,
+                payload: wire.encode(),
+                signature: nil,
+                ttl: 3
+            ))
+            #expect(await TestHelpers.waitUntil { board.posts(forGeohash: "").count == 1 })
+            return await scrollContentHeight(NoticesView(senderNickname: "tester", board: board))
+        }
+
+        let collapsed = await height(blankLines: TransportConfig.uiLongMessageLineLimit)
+        #expect(await collapsed > height(blankLines: 1))
+        #expect(await height(blankLines: 500) == collapsed)
     }
 
     @Test
