@@ -629,9 +629,9 @@ final class NoiseSessionManager: @unchecked Sendable {
     /// peer-level session table.
     ///
     /// `authorizeResponder` runs once, before any session state changes, and
-    /// only when the message makes this manager answer as a responder. A
-    /// message that is ignored or that continues a handshake in flight never
-    /// reaches it.
+    /// only when the message makes this manager answer as a responder or plan
+    /// a handshake of its own. A message that is ignored or that continues a
+    /// handshake in flight never reaches it.
     func handleIncomingHandshakeWithResult(
         from peerID: PeerID,
         message: Data,
@@ -689,6 +689,9 @@ final class NoiseSessionManager: @unchecked Sendable {
                        localPeerID < peerID.toShort(),
                        let established = slots[peerID]?.session,
                        established.isEstablished() {
+                        // The deferred initiation plans a handshake of this
+                        // device, so it is admitted like an answered one.
+                        try authorizeResponder()
                         mutateSlot(for: peerID) { $0.recentOrdinaryInitiatorCompletion = nil }
                         scheduleSuppressedInitiationRecoveryLocked(
                             established,

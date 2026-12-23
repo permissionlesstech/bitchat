@@ -756,11 +756,12 @@ final class NoiseEncryptionService: @unchecked Sendable {
     /// session that consumed it completed authenticated establishment.
     ///
     /// `ingress` says where the transport received the packet. A packet that
-    /// makes this device answer as a responder is charged there. A packet
-    /// that is ignored, or that continues a handshake already in flight, is
-    /// not charged at all: it creates no state and no reply unless it
-    /// authenticates, and a count on it would be a budget that the next
-    /// forged packet could use up before the genuine one arrives.
+    /// makes this device answer as a responder, or plan a handshake of its
+    /// own, is charged there. A packet that is ignored, or that continues a
+    /// handshake already in flight, is not charged at all: it creates no
+    /// state and no reply unless it authenticates, and a count on it would be
+    /// a budget that the next forged packet could use up before the genuine
+    /// one arrives.
     func processHandshakeMessageWithResult(
         from peerID: PeerID,
         message: Data,

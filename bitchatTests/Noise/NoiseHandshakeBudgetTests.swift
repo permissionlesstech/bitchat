@@ -159,6 +159,60 @@ struct NoiseHandshakeBudgetTests {
         }
     }
 
+    @Test("An initiation that is deferred is charged where it arrived")
+    func aDeferredInitiationIsChargedWhereItArrived() throws {
+        // Only the peer with the lower ID defers a crossed initiation.
+        let first = makeNoiseService()
+        let second = makeNoiseService()
+        let firstIsLower = PeerID(publicKey: first.getStaticPublicKeyData())
+            < PeerID(publicKey: second.getStaticPublicKeyData())
+        let victim = firstIsLower ? first : second
+        let bob = firstIsLower ? second : first
+        let victimID = PeerID(publicKey: victim.getStaticPublicKeyData())
+        let bobID = PeerID(publicKey: bob.getStaticPublicKeyData())
+        let relayLink = NoiseHandshakeIngress.relayed(link: "c:relay")
+        for index in 0..<NoiseSecurityConstants.maxHandshakesPerMinute {
+            _ = try? victim.processHandshakeMessage(
+                from: inventedPeerID(index),
+                message: wellFormedMessageOne(),
+                ingress: relayLink
+            )
+        }
+
+        let message1 = try victim.initiateHandshake(with: bobID)
+        let message2 = try #require(
+            try bob.processHandshakeMessage(from: victimID, message: message1)
+        )
+        let message3 = try #require(
+            try victim.processHandshakeMessage(from: bobID, message: message2, ingress: relayLink)
+        )
+        #expect(try bob.processHandshakeMessage(from: victimID, message: message3) == nil)
+
+        // The link has no budget left, so the packet plans no handshake.
+        #expect(throws: NoiseSecurityError.rateLimitExceeded) {
+            try victim.processHandshakeMessage(
+                from: bobID,
+                message: wellFormedMessageOne(),
+                ingress: relayLink
+            )
+        }
+        victim._test_fireSuppressedInitiationRecovery(for: bobID)
+        #expect(!victim._test_hasPendingHandshakeRecovery(for: bobID))
+        #expect(victim.hasEstablishedSession(with: bobID))
+
+        // The same packet on Bob's own link is still deferred.
+        let bobLink = NoiseHandshakeIngress.linkPeer(link: "c:bob")
+        #expect(
+            try victim.processHandshakeMessage(
+                from: bobID,
+                message: wellFormedMessageOne(),
+                ingress: bobLink
+            ) == nil
+        )
+        victim._test_fireSuppressedInitiationRecovery(for: bobID)
+        #expect(victim._test_hasPendingHandshakeRecovery(for: bobID))
+    }
+
     /// `victim` has one neighbour that relays for the rest of the mesh. The
     /// forged packets arrive over that neighbour's link, as they would from a
     /// sender several hops away.
