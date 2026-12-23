@@ -200,6 +200,19 @@ private struct ContactWithoutMeshRow {
         context.fingerprintsByPeerID[rowID] = fingerprint
     }
 
+    /// A fixed clock and a long timeout keep the scan pending however long a
+    /// busy test run holds up the main actor between steps.
+    func makeCoordinator() -> ChatVerificationCoordinator {
+        let scanTime = Date()
+        let coordinator = ChatVerificationCoordinator(
+            context: context,
+            now: { scanTime },
+            pendingVerificationTimeout: 3_600
+        )
+        coordinator.setupNoiseCallbacks()
+        return coordinator
+    }
+
     /// Establishes the session and reports it the way the Noise service does.
     func authenticate(sessionKey: Data? = nil) async throws {
         let callbacks = try #require(context.installedCallbacks)
@@ -285,8 +298,7 @@ struct ChatVerificationCoordinatorContextTests {
     func beginQRVerification_contactWithoutMeshRowIsVerifiedOnFirstScan() async throws {
         let contact = ContactWithoutMeshRow()
         let context = contact.context
-        let coordinator = ChatVerificationCoordinator(context: context)
-        coordinator.setupNoiseCallbacks()
+        let coordinator = contact.makeCoordinator()
         #expect(contact.rowID != contact.shortID)
 
         #expect(coordinator.beginQRVerification(with: contact.qr))
@@ -313,8 +325,7 @@ struct ChatVerificationCoordinatorContextTests {
     func handleVerifyResponsePayload_contactWithoutMeshRowRejectsOtherSessionKey() async throws {
         let contact = ContactWithoutMeshRow()
         let context = contact.context
-        let coordinator = ChatVerificationCoordinator(context: context)
-        coordinator.setupNoiseCallbacks()
+        let coordinator = contact.makeCoordinator()
 
         #expect(coordinator.beginQRVerification(with: contact.qr))
         try await contact.authenticate(sessionKey: Data(repeating: 0xEE, count: 32))
@@ -333,8 +344,7 @@ struct ChatVerificationCoordinatorContextTests {
     func pendingQRVerification_contactWithoutMeshRowFollowsShortIDEvents() async throws {
         let contact = ContactWithoutMeshRow()
         let context = contact.context
-        let coordinator = ChatVerificationCoordinator(context: context)
-        coordinator.setupNoiseCallbacks()
+        let coordinator = contact.makeCoordinator()
         let callbacks = try #require(context.installedCallbacks)
 
         // A replaced session makes the sent challenge due again.
