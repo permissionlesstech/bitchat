@@ -181,11 +181,6 @@ final class BLEConnectionScheduler<Peripheral> {
                now.timeIntervalSince(lastTimeout) < TransportConfig.bleTimeoutDiscoveryIgnoreSeconds {
                 return .ignore
             }
-
-            if let lastDisconnect = recentDisconnects[candidate.peripheralID],
-               now.timeIntervalSince(lastDisconnect) < TransportConfig.bleDisconnectDiscoveryIgnoreSeconds {
-                return .ignore
-            }
         } else {
             if let lastTimeout = recentConnectTimeouts[candidate.peripheralID],
                now.timeIntervalSince(lastTimeout) < TransportConfig.bleDisconnectDiscoveryIgnoreSeconds {
@@ -193,13 +188,14 @@ final class BLEConnectionScheduler<Peripheral> {
                 enqueue(candidate)
                 return .scheduleRetry(after: remaining)
             }
+        }
 
-            if let lastDisconnect = recentDisconnects[candidate.peripheralID],
-               now.timeIntervalSince(lastDisconnect) < TransportConfig.bleDisconnectDiscoveryIgnoreSeconds {
-                let remaining = max(0.1, TransportConfig.bleDisconnectDiscoveryIgnoreSeconds - now.timeIntervalSince(lastDisconnect))
-                enqueue(candidate)
-                return .scheduleRetry(after: remaining)
-            }
+        // While another central link is up, the scan reports each peripheral
+        // only once until it restarts, in foreground too. Queue that sighting:
+        // ignoring it would hide the peer until the next restart.
+        if let settleDelay = disconnectSettleDelay(for: candidate, now: now) {
+            enqueue(candidate)
+            return .scheduleRetry(after: settleDelay)
         }
 
         switch peripheralState {

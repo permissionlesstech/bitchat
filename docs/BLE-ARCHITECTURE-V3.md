@@ -61,9 +61,12 @@ discovery RSSI lies in `bleFringeLinkRSSIFloor...bleFringeLinkRSSICeiling`
 (`-95...-85 dBm`), preventing dense nearby clusters from consuming all 6 central
 slots and starving distant bridge links. A link's fringe class is latched at
 connect admission so momentary RSSI dips on a held close link cannot leak the
-reserved slot, `AllowDuplicates` stays enabled while slot 6 is open, and
-background discovery/queue drains bypass the foreground reservation so
-single coalesced wakes are never dropped.
+reserved slot, and background discovery/queue drains bypass the foreground
+reservation so single coalesced wakes are never dropped.
+`AllowDuplicates` is on only in foreground, outside Low Power Mode, and with no
+central link connecting or connected. Otherwise the scan reports each peripheral
+once until it restarts, so a sighting shortly after a dropped link is queued for
+a retry, not ignored.
 The central and peripheral delegate extensions maintain physical state
 and report [BLELinkEvent](../bitchat/Services/BLE/BLELinkEvent.swift)
 through [emitLinkEvent](../bitchat/Services/BLE/BLEService+LinkEventsAndReception.swift).
