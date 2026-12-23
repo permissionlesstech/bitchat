@@ -330,6 +330,8 @@ final class UWBRangingService {
         /// Our commitment to `localNonce` while the peer has not answered it.
         /// Cleared by the first answer, so no later answer can replace it.
         var localNonceCommitment: Data?
+        /// When the peer sent the answer we accepted, by the peer's own clock.
+        var acceptedAnswerSentAtMs: UInt64?
         var remoteTokenData: Data?
         /// The peer's commitment that we answered with `localNonce`.
         var remoteNonceCommitment: Data?
@@ -773,7 +775,12 @@ final class UWBRangingService {
                 refuseUncommittedProximityVerify(from: shortPeer)
                 return
             }
-            handleProximityVerifyStep(verifyStep, remoteTokenData: payload.discoveryTokenData, from: shortPeer)
+            handleProximityVerifyStep(
+                verifyStep,
+                remoteTokenData: payload.discoveryTokenData,
+                sentAtMs: payload.timestampMs,
+                from: shortPeer
+            )
             return
         case .stop:
             return
@@ -814,6 +821,7 @@ final class UWBRangingService {
             existing.purpose = payload.purpose
             existing.localNonce = nil
             existing.localNonceCommitment = nil
+            existing.acceptedAnswerSentAtMs = nil
             existing.remoteTokenData = payload.discoveryTokenData
             existing.remoteNonceCommitment = nil
             sessions[shortPeer] = existing
@@ -898,11 +906,12 @@ final class UWBRangingService {
     private func handleProximityVerifyStep(
         _ step: UWBProximityVerifyStep,
         remoteTokenData: Data,
+        sentAtMs: UInt64,
         from shortPeer: PeerID
     ) {
         switch step {
         case .commit(let commitment):
-            answerProximityVerifyCommit(commitment, remoteTokenData: remoteTokenData, from: shortPeer)
+            answerProximityVerifyCommit(commitment, remoteTokenData: remoteTokenData, sentAtMs: sentAtMs, from: shortPeer)
 
         case .answer(let remoteNonce, let inReplyToCommitment):
             // Only the first answer to our outstanding commitment counts. Once
@@ -921,6 +930,7 @@ final class UWBRangingService {
                 return
             }
             meta.localNonceCommitment = nil
+            meta.acceptedAnswerSentAtMs = sentAtMs
             meta.remoteTokenData = remoteTokenData
             sessions[shortPeer] = meta
             activeSessionPeers.insert(shortPeer)
@@ -969,7 +979,12 @@ final class UWBRangingService {
     /// The peer opened a Point-to-Verify exchange with `commitment`. Answer
     /// with a fresh nonce of our own; the peer's nonce stays unknown to us
     /// until it opens the commitment.
-    private func answerProximityVerifyCommit(_ commitment: Data, remoteTokenData: Data, from shortPeer: PeerID) {
+    private func answerProximityVerifyCommit(
+        _ commitment: Data,
+        remoteTokenData: Data,
+        sentAtMs: UInt64,
+        from shortPeer: PeerID
+    ) {
         if let active = verificationProgress, active.peerID != shortPeer {
             return
         }
@@ -992,6 +1007,11 @@ final class UWBRangingService {
                 return
             }
         } else if existing?.remoteNonceCommitment == commitment {
+            return
+        } else if let answeredAtMs = existing?.acceptedAnswerSentAtMs, sentAtMs < answeredAtMs {
+            // Both sides opened, and this opening is older than the answer we
+            // accepted from the same peer. It arrived late. Answering it would
+            // replace an exchange that both phones already agree on.
             return
         }
         let startedByUser = ownsLiveOpening && verificationProgress?.startedByUser == true

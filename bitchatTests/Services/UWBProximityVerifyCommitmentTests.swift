@@ -233,17 +233,26 @@ struct UWBProximityVerifyCommitmentTests {
         init(_ step: UWBProximityVerifyStep?) { self.step = step }
     }
 
-    private static func commit(_ commitment: Data, token: Data) throws -> UWBHandshakePayload {
+    /// When the peer sends its answer in the tests that care about message order.
+    private static let answerSentAtMs: UInt64 = 1_765_000_000_000
+
+    private static func commit(
+        _ commitment: Data,
+        token: Data,
+        sentAtMs: UInt64 = answerSentAtMs
+    ) throws -> UWBHandshakePayload {
         try #require(UWBHandshakePayload(
             proximityVerify: .commit(nonceCommitment: commitment),
-            discoveryTokenData: token
+            discoveryTokenData: token,
+            timestampMs: sentAtMs
         ))
     }
 
     private static func answer(_ nonce: Data, to commitment: Data, token: Data) throws -> UWBHandshakePayload {
         try #require(UWBHandshakePayload(
             proximityVerify: .answer(nonce: nonce, inReplyToCommitment: commitment),
-            discoveryTokenData: token
+            discoveryTokenData: token,
+            timestampMs: answerSentAtMs
         ))
     }
 
@@ -744,6 +753,86 @@ struct UWBProximityVerifyCommitmentTests {
         let code = alice.codeOnScreen
         #expect(code != nil)
         #expect(code == bob.codeOnScreen)
+    }
+
+    /// Alice after Bob has answered her opening and she has revealed her nonce.
+    private func aliceAfterBobAnswered() throws -> (phone: Phone, code: String) {
+        let (alice, commitment) = try aliceAfterStarting()
+        let bobNonce = Self.filled(0x5A, count: UWBHandshakePayload.nonceBytes)
+        alice.receive(try Self.answer(bobNonce, to: commitment, token: Self.bobToken), from: Self.bobID)
+        guard case let .reveal(aliceNonce, _)? = alice.sentVerifySteps.last else {
+            throw UnexpectedMessage(alice.sentVerifySteps.last)
+        }
+        let code = Self.code(
+            on: Self.aliceFingerprint,
+            with: Self.bobFingerprint,
+            localNonce: aliceNonce,
+            remoteNonce: bobNonce,
+            localToken: Self.aliceToken,
+            remoteToken: Self.bobToken
+        )
+        return (alice, code)
+    }
+
+    @Test("An opening that arrives after the same peer's later answer does not replace the exchange")
+    func lateOpeningDoesNotReplaceTheAnsweredExchange() throws {
+        let (alice, code) = try aliceAfterBobAnswered()
+        let lateOpening = try Self.commit(
+            Self.filled(0x30, count: UWBHandshakePayload.nonceCommitmentBytes),
+            token: Self.bobToken,
+            sentAtMs: Self.answerSentAtMs - 50
+        )
+
+        alice.receive(lateOpening, from: Self.bobID)
+        #expect(alice.sent.count == 2)
+        #expect(alice.backend.ranTokens == [Self.bobToken])
+        alice.holdClose(to: Self.bobID)
+        #expect(alice.codeOnScreen == code)
+
+        // The code stays while the user compares it.
+        alice.receive(lateOpening, from: Self.bobID)
+        #expect(alice.sent.count == 2)
+        #expect(alice.codeOnScreen == code)
+    }
+
+    @Test("A peer that starts again after its answer gets a new answer")
+    func newOpeningAfterTheAnswerIsAnswered() throws {
+        let (alice, _) = try aliceAfterBobAnswered()
+        let newCommitment = Self.filled(0x30, count: UWBHandshakePayload.nonceCommitmentBytes)
+
+        alice.receive(
+            try Self.commit(newCommitment, token: Self.bobToken, sentAtMs: Self.answerSentAtMs + 1),
+            from: Self.bobID
+        )
+        guard case let .answer(_, answeredCommitment)? = alice.sentVerifySteps.last else {
+            throw UnexpectedMessage(alice.sentVerifySteps.last)
+        }
+        #expect(answeredCommitment == newCommitment)
+    }
+
+    @Test("A peer whose clock went back loses at most one try")
+    func peerWhoseClockWentBackIsAnsweredAfterItStops() throws {
+        let (alice, _) = try aliceAfterBobAnswered()
+        let newCommitment = Self.filled(0x30, count: UWBHandshakePayload.nonceCommitmentBytes)
+        let opening = try Self.commit(
+            newCommitment,
+            token: Self.bobToken,
+            sentAtMs: Self.answerSentAtMs - 60 * 60 * 1000
+        )
+        alice.receive(opening, from: Self.bobID)
+        #expect(alice.sent.count == 2)
+
+        // Bob's phone gives up and sends `.stop`. Alice still has the card open.
+        alice.receive(
+            try #require(UWBHandshakePayload(purpose: .stop, discoveryTokenData: Data())),
+            from: Self.bobID
+        )
+        alice.service.setProximityVerifySheetPeer(Self.bobID)
+        alice.receive(opening, from: Self.bobID)
+        guard case let .answer(_, answeredCommitment)? = alice.sentVerifySteps.last else {
+            throw UnexpectedMessage(alice.sentVerifySteps.last)
+        }
+        #expect(answeredCommitment == newCommitment)
     }
 
     // MARK: Two phones
