@@ -2096,6 +2096,7 @@ final class InboxPinnedChatsTests: XCTestCase {
         XCTAssertFalse(isSource(message("I don't agree"), "alice", "agree"))
         XCTAssertFalse(isSource(message("I agree"), "alice", "I agree…"))
         XCTAssertFalse(isSource(message("I agree"), "bob", "I agree"))
+        XCTAssertFalse(isSource(message("I agree", from: "al@ice"), "alice", "I agree"))
         XCTAssertFalse(isSource(message("I agree", from: "system"), "system", "I agree"))
 
         // A phone adds the suffix only while it sees two people with one name.

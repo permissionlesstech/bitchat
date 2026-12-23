@@ -9,7 +9,7 @@
 import BitFoundation
 import Foundation
 
-/// Finds the replies in a timeline whose quote matches an earlier message.
+/// Finds the replies in a timeline whose quote matches a message in it.
 ///
 /// The text of a quoted reply comes from the person who replies, so anyone in a
 /// chat can write a quote that its supposed author never sent. Only a quote with
@@ -75,10 +75,8 @@ final class QuotedReplyVerifier {
             } else if isCurrentUser(message) {
                 verifiedIDs.insert(message.id)
             } else {
-                let (name, suffix) = reply.quotedSender.splitSuffix()
-                openQuotes[message.id] = Quote(
-                    source: Source(name: name, snippet: reply.quotedSnippet), suffix: suffix.lowercased()
-                )
+                let (name, suffix) = MessageInteractionCodec.splitQuotedName(reply.quotedSender)
+                openQuotes[message.id] = Quote(source: Source(name: name, snippet: reply.quotedSnippet), suffix: suffix)
             }
         }
         if !openQuotes.isEmpty {
@@ -92,29 +90,21 @@ final class QuotedReplyVerifier {
         return verifiedIDs
     }
 
-    /// Goes through the timeline once: a quote is genuine only if its source came
-    /// before it. Follows the rules of `MessageInteractionCodec.isQuoteSource`,
-    /// but looks quotes up, so many open quotes do not slow down a long chat.
+    /// Follows the rules of `MessageInteractionCodec.isQuoteSource`, but looks
+    /// quotes up, so many open quotes do not slow down a long chat. The source may
+    /// come after the reply: each phone sets its own times, and clocks differ.
     private func repliesWithSource(_ quotes: [String: Quote], in messages: [BitchatMessage]) -> [String: String] {
         // Snippets are built only for people whom someone quoted.
         let quotedNames = Set(quotes.values.map(\.source.name))
         var authors: [String: (name: String, suffix: String)] = [:]
         var suffixes: [Source: Set<String>] = [:]
         var usedSnippets: [String: (content: String, snippet: String)] = [:]
-        var found: [String: String] = [:]
-        for message in messages {
-            if let quote = quotes[message.id],
-               let known = suffixes[quote.source],
-               quote.suffix.isEmpty || known.contains("") || known.contains(quote.suffix) {
-                found[message.id] = message.content
-            }
-            guard message.sender != "system" else { continue }
+        for message in messages where message.sender != "system" {
             let author: (name: String, suffix: String)
             if let known = authors[message.sender] {
                 author = known
             } else {
-                let (name, suffix) = MessageInteractionCodec.quotedName(for: message.sender).splitSuffix()
-                author = (name, suffix.lowercased())
+                author = MessageInteractionCodec.splitQuotedName(MessageInteractionCodec.quotedName(for: message.sender))
                 authors[message.sender] = author
             }
             guard quotedNames.contains(author.name),
@@ -129,6 +119,15 @@ final class QuotedReplyVerifier {
             suffixes[Source(name: author.name, snippet: entry.snippet), default: []].insert(author.suffix)
         }
         snippets = usedSnippets
+
+        var found: [String: String] = [:]
+        for message in messages {
+            if let quote = quotes[message.id],
+               let known = suffixes[quote.source],
+               quote.suffix.isEmpty || known.contains("") || known.contains(quote.suffix) {
+                found[message.id] = message.content
+            }
+        }
         return found
     }
 }

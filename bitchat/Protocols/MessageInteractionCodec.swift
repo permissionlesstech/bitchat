@@ -221,10 +221,16 @@ enum MessageInteractionCodec {
     /// A phone adds a `#abcd` suffix to a name only while it sees two people with
     /// that name, so the suffix may be missing on one side. Two suffixes must match.
     private static func isSameName(_ lhs: String, _ rhs: String) -> Bool {
-        let (lhsName, lhsSuffix) = lhs.splitSuffix()
-        let (rhsName, rhsSuffix) = rhs.splitSuffix()
-        return lhsName == rhsName
-            && (lhsSuffix.isEmpty || rhsSuffix.isEmpty || lhsSuffix.lowercased() == rhsSuffix.lowercased())
+        let (lhsName, lhsSuffix) = splitQuotedName(lhs)
+        let (rhsName, rhsSuffix) = splitQuotedName(rhs)
+        return lhsName == rhsName && (lhsSuffix.isEmpty || rhsSuffix.isEmpty || lhsSuffix == rhsSuffix)
+    }
+
+    /// Like `splitSuffix()`, but keeps an `@` in the name: `al@ice` is not `alice`.
+    static func splitQuotedName(_ name: String) -> (name: String, suffix: String) {
+        let suffix = name.splitSuffix().1
+        guard !suffix.isEmpty, name.hasSuffix(suffix) else { return (name, "") }
+        return (String(name.dropLast(suffix.count)), suffix.lowercased())
     }
 
     /// `sender` as a quoted reply header shows it: on one line, without the

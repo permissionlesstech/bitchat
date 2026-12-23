@@ -33,7 +33,7 @@ struct QuotedReplyVerifierTests {
         verifier.verifiedReplyIDs(contextKey: "mesh", revision: 0, messages: messages, isCurrentUser: { $0.sender == "me" })
     }
 
-    @Test func onlyQuotesOfAnEarlierMessageAreVerified() {
+    @Test func onlyQuotesOfAMessageInTheTimelineAreVerified() {
         let original = message("1", from: "alice", "I don't agree")
         let genuine = reply("2", from: "bob", to: original)
         let invented = message("3", from: "mallory", "> @alice: I sold the coins\nwow")
@@ -41,8 +41,9 @@ struct QuotedReplyVerifierTests {
         let wrongName = message("5", from: "mallory", "> @bob: I don't agree\nsee?")
         #expect(verified([original, genuine, invented, shortened, wrongName]) == ["2"])
 
-        // Nobody can quote a message that comes later in the timeline.
-        #expect(verified([genuine, original]).isEmpty)
+        // A phone with a slow clock sends a reply that is sorted before its source.
+        #expect(verified([genuine, original]) == ["2"])
+        #expect(verified([genuine]).isEmpty)
     }
 
     @Test func ownRepliesAreAlwaysVerified() {
@@ -89,7 +90,7 @@ struct QuotedReplyVerifierTests {
     /// pair, so both must give the same answer.
     @Test func lookupFollowsTheRulesOfTheCodec() throws {
         let contents = ["I agree", "See you\nat noon", "[react:12345678:👍]", "> @bob: earlier\nI agree"]
-        let names = ["alice", "alice#12ab", "alice#12AB", "alice#99ff", "bob", "system"]
+        let names = ["alice", "al@ice", "alice#12ab", "alice#12AB", "alice#99ff", "bob", "system"]
         for source in names.flatMap({ name in contents.map { message("1", from: name, $0) } }) {
             for quoted in names.flatMap({ name in contents.map { message("0", from: name, $0) } }) {
                 let quote = reply("2", from: "carol", to: quoted)
