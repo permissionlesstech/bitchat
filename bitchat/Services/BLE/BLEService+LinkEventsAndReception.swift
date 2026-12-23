@@ -598,13 +598,20 @@ extension BLEService {
         }
     }
     
-    func initiateNoiseHandshake(with peerID: PeerID) {
+    /// `ingress` is set when an unauthenticated inbound packet is the reason
+    /// for the handshake. The attempt is then charged to where that packet
+    /// arrived and not to the budget for handshakes this device starts.
+    func initiateNoiseHandshake(
+        with peerID: PeerID,
+        inReactionTo ingress: NoiseHandshakeIngress? = nil
+    ) {
         let peerID = peerID.toShort()
         let service = noiseService
         do {
             guard let initiation = try service.initiateHandshakeIfNeeded(
                 with: peerID,
-                retryOnTimeout: true
+                retryOnTimeout: true,
+                inReactionTo: ingress
             ) else {
                 return
             }

@@ -11,16 +11,48 @@ import BitFoundation
 import Foundation
 import Synchronization
 
+/// Where an inbound handshake packet arrived, as the local transport saw it.
+///
+/// Inbound handshakes are charged to this value and never to the sender ID a
+/// packet claims. That ID is unauthenticated, so a sender could rotate it to
+/// use up a shared budget, or borrow a peer's to use up theirs. The link is
+/// named by the local radio for the connection the bytes came in on. No
+/// packet carries it, and a relay re-sends over its own connection, so a
+/// sender that is not on a link is never charged as that link's peer.
+enum NoiseHandshakeIngress: Hashable, Sendable {
+    /// On `link`, from the peer that link is bound to.
+    case linkPeer(link: String)
+    /// On `link`, claiming any other sender: relayed traffic, or a link that
+    /// is not bound yet.
+    case relayed(link: String)
+    /// With no link, such as a bridged radio or a caller without a transport.
+    case unattributed
+}
+
+extension NoiseHandshakeIngress: CustomStringConvertible {
+    /// For logs: the link is shortened like every other link identifier.
+    var description: String {
+        switch self {
+        case .linkPeer(let link):
+            return "link \(link.prefix(10))… (its bound peer)"
+        case .relayed(let link):
+            return "link \(link.prefix(10))… (relayed)"
+        case .unattributed:
+            return "no link"
+        }
+    }
+}
+
 final class NoiseRateLimiter {
-    private struct SlidingWindow {
+    private struct SlidingWindow<Key: Hashable> {
         private struct Entry {
             let at: ContinuousClock.Instant
-            var peerID: PeerID?
+            var peerID: Key?
         }
 
         private var entries: [Entry] = []
         private var head: Int = 0
-        private(set) var countsByPeer: [PeerID: Int] = [:]
+        private(set) var countsByPeer: [Key: Int] = [:]
 
         private var globalCount: Int { entries.count - head }
 
@@ -43,7 +75,7 @@ final class NoiseRateLimiter {
         }
 
         mutating func allow(
-            peerID: PeerID,
+            peerID: Key,
             now: ContinuousClock.Instant,
             window: Duration,
             globalLimit: Int,
@@ -69,7 +101,7 @@ final class NoiseRateLimiter {
             return true
         }
 
-        mutating func reset(for peerID: PeerID) {
+        mutating func reset(for peerID: Key) {
             guard countsByPeer.removeValue(forKey: peerID) != nil else { return }
             for index in head..<entries.count where entries[index].peerID == peerID {
                 entries[index].peerID = nil
@@ -82,7 +114,7 @@ final class NoiseRateLimiter {
             countsByPeer.removeAll(keepingCapacity: false)
         }
 
-        private mutating func decrementPeerCount(_ peerID: PeerID) {
+        private mutating func decrementPeerCount(_ peerID: Key) {
             guard let count = countsByPeer[peerID] else { return }
             if count <= 1 {
                 countsByPeer.removeValue(forKey: peerID)
@@ -93,8 +125,26 @@ final class NoiseRateLimiter {
     }
 
     private struct State {
-        var handshakes = SlidingWindow()
-        var messages = SlidingWindow()
+        /// Handshakes this device starts, by target peer. Nothing an inbound
+        /// packet does is charged here.
+        var localHandshakes = SlidingWindow<PeerID>()
+        /// Retries the session manager owns after a timeout or a rollback, by
+        /// peer. Some of them follow from unauthenticated packets, so they do
+        /// not draw on the total that fresh local starts share.
+        var recoveryHandshakes = SlidingWindow<PeerID>()
+        /// Handshakes an inbound packet starts, by where the packet arrived.
+        var inboundHandshakes = SlidingWindow<NoiseHandshakeIngress>()
+        var messages = SlidingWindow<PeerID>()
+
+        /// Every call prunes all windows, so one that goes quiet does not keep
+        /// its last keys.
+        mutating func trimAll(now: ContinuousClock.Instant) {
+            let handshakeWindow = Duration.seconds(NoiseSecurityConstants.handshakeRateLimitWindow)
+            localHandshakes.trim(now: now, window: handshakeWindow)
+            recoveryHandshakes.trim(now: now, window: handshakeWindow)
+            inboundHandshakes.trim(now: now, window: handshakeWindow)
+            messages.trim(now: now, window: .seconds(NoiseSecurityConstants.messageRateLimitWindow))
+        }
     }
 
     private let state = Mutex(State())
@@ -109,7 +159,11 @@ final class NoiseRateLimiter {
 
     #if DEBUG
     var trackedHandshakePeerCount: Int {
-        state.withLock { $0.handshakes.countsByPeer.count }
+        state.withLock { $0.localHandshakes.countsByPeer.count }
+    }
+
+    var trackedInboundHandshakeIngressCount: Int {
+        state.withLock { $0.inboundHandshakes.countsByPeer.count }
     }
 
     var trackedMessagePeerCount: Int {
@@ -117,17 +171,58 @@ final class NoiseRateLimiter {
     }
     #endif
 
-    func allowHandshake(from peerID: PeerID) -> Bool {
+    /// A handshake this device starts with `peerID`.
+    func allowLocalHandshake(with peerID: PeerID) -> Bool {
         state.withLock { state in
             let now = self.now()
-            state.messages.trim(now: now, window: .seconds(NoiseSecurityConstants.messageRateLimitWindow))
-            return state.handshakes.allow(
+            state.trimAll(now: now)
+            return state.localHandshakes.allow(
                 peerID: peerID,
                 now: now,
                 window: .seconds(NoiseSecurityConstants.handshakeRateLimitWindow),
                 globalLimit: NoiseSecurityConstants.maxGlobalHandshakesPerMinute,
                 perPeerLimit: NoiseSecurityConstants.maxHandshakesPerMinute,
-                label: "handshake",
+                label: "local handshake",
+                unit: "minute"
+            )
+        }
+    }
+
+    /// The one retry the session manager owns with `peerID` after a timeout
+    /// or a rollback. The manager grants at most one per attempt, so the
+    /// per-peer limit is the only one that applies.
+    func allowRecoveryHandshake(with peerID: PeerID) -> Bool {
+        state.withLock { state in
+            let now = self.now()
+            state.trimAll(now: now)
+            return state.recoveryHandshakes.allow(
+                peerID: peerID,
+                now: now,
+                window: .seconds(NoiseSecurityConstants.handshakeRateLimitWindow),
+                globalLimit: .max,
+                perPeerLimit: NoiseSecurityConstants.maxHandshakesPerMinute,
+                label: "handshake recovery",
+                unit: "minute"
+            )
+        }
+    }
+
+    /// A handshake that a packet arriving at `ingress` starts: a responder
+    /// for its initiation, or an initiation this device sends in reaction to
+    /// it. Each ingress has its own budget and there is no shared total, so
+    /// packets on one link cannot use up what another link depends on. The
+    /// number of links the radio keeps bounds the sum.
+    func allowInboundHandshake(via ingress: NoiseHandshakeIngress) -> Bool {
+        state.withLock { state in
+            let now = self.now()
+            state.trimAll(now: now)
+            return state.inboundHandshakes.allow(
+                peerID: ingress,
+                now: now,
+                window: .seconds(NoiseSecurityConstants.handshakeRateLimitWindow),
+                globalLimit: .max,
+                perPeerLimit: NoiseSecurityConstants.maxHandshakesPerMinute,
+                label: "inbound handshake",
                 unit: "minute"
             )
         }
@@ -136,7 +231,7 @@ final class NoiseRateLimiter {
     func allowMessage(from peerID: PeerID) -> Bool {
         state.withLock { state in
             let now = self.now()
-            state.handshakes.trim(now: now, window: .seconds(NoiseSecurityConstants.handshakeRateLimitWindow))
+            state.trimAll(now: now)
             return state.messages.allow(
                 peerID: peerID,
                 now: now,
@@ -151,14 +246,17 @@ final class NoiseRateLimiter {
 
     func reset(for peerID: PeerID) {
         state.withLock { state in
-            state.handshakes.reset(for: peerID)
+            state.localHandshakes.reset(for: peerID)
+            state.recoveryHandshakes.reset(for: peerID)
             state.messages.reset(for: peerID)
         }
     }
 
     func resetAll() {
         state.withLock { state in
-            state.handshakes.removeAll()
+            state.localHandshakes.removeAll()
+            state.recoveryHandshakes.removeAll()
+            state.inboundHandshakes.removeAll()
             state.messages.removeAll()
         }
     }
