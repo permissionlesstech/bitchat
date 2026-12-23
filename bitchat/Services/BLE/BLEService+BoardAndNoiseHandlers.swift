@@ -22,12 +22,27 @@ extension BLEService {
             }
             return false
         }
-        switch boardStore.ingest(wire, packet: packet) {
+        switch boardStore.ingest(wire, packet: packet, trustedAuthors: trustedBoardAuthorKeys()) {
         case .accepted, .duplicate:
             return true
         case .rejected:
             return false
         }
+    }
+
+    /// Signing keys of the authors whose notices this device keeps when its
+    /// board is full: its own key, and the signing key bound to each contact
+    /// the user verified. A valid signature says nothing about who signed,
+    /// because keys are free to make; these are the keys the device has its
+    /// own reason to trust.
+    func trustedBoardAuthorKeys() -> Set<Data> {
+        var keys: Set<Data> = [noiseService.getSigningPublicKeyData()]
+        for fingerprint in identityManager.getVerifiedFingerprints() {
+            if let key = identityManager.authenticatedSigningPublicKey(forFingerprint: fingerprint) {
+                keys.insert(key)
+            }
+        }
+        return keys
     }
 
     /// Broadcasts a pre-signed board payload (post or tombstone) built by the
@@ -46,7 +61,7 @@ extension BLEService {
                     logLabel: "board packet"
                   ) else { return }
             self.markSelfBroadcastProcessed(signedPacket)
-            self.boardStore.ingest(wire, packet: signedPacket)
+            self.boardStore.ingest(wire, packet: signedPacket, trustedAuthors: self.trustedBoardAuthorKeys())
             self.broadcastPacket(signedPacket)
         }
     }

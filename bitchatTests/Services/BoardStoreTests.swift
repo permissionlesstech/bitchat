@@ -126,7 +126,7 @@ struct BoardStoreTests {
         let clock = MutableClock(now: baseDate)
         let store = makeStore(clock: clock)
         let author = Curve25519.Signing.PrivateKey()
-        let entry = try makePost(author: author, createdAt: baseMs + BoardStore.Limits.clockSkewMs + 60 * 1000)
+        let entry = try makePost(author: author, createdAt: baseMs + BoardStore.Limits.createdAtSkewMs + 1000)
 
         #expect(store.ingest(entry.wire, packet: entry.packet) == .rejected)
         #expect(store.posts(forGeohash: "9q8yy").isEmpty)
@@ -136,7 +136,7 @@ struct BoardStoreTests {
         let clock = MutableClock(now: baseDate)
         let store = makeStore(clock: clock)
         let author = Curve25519.Signing.PrivateKey()
-        let entry = try makePost(author: author, createdAt: baseMs + BoardStore.Limits.clockSkewMs - 60 * 1000)
+        let entry = try makePost(author: author, createdAt: baseMs + BoardStore.Limits.createdAtSkewMs - 1000)
 
         #expect(store.ingest(entry.wire, packet: entry.packet) == .accepted)
         #expect(store.posts(forGeohash: "9q8yy").count == 1)
@@ -174,7 +174,8 @@ struct BoardStoreTests {
     }
 
     @Test func globalCapEvictsOldest() throws {
-        let clock = MutableClock(now: baseDate)
+        // The posts below are dated up to 200 s after `baseDate`.
+        let clock = MutableClock(now: baseDate.addingTimeInterval(600))
         let store = makeStore(clock: clock)
 
         var oldestID: Data?
@@ -466,7 +467,8 @@ struct BoardStoreTests {
     }
 
     @Test @MainActor func immediatelyEvictedPostDoesNotFirePostArrivals() async throws {
-        let clock = MutableClock(now: baseDate)
+        // The posts below are dated up to 14 s after `baseDate`.
+        let clock = MutableClock(now: baseDate.addingTimeInterval(60))
         let store = makeStore(clock: clock)
         let author = Curve25519.Signing.PrivateKey()
 

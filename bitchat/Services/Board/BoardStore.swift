@@ -49,12 +49,22 @@ final class BoardStore: @unchecked Sendable {
         /// Allowance for clock skew between peers when judging received
         /// timestamps against local time.
         static let clockSkewMs: UInt64 = 60 * 60 * 1000
+        /// How far ahead of local time a post may be dated. Every way onto
+        /// the mesh already refuses a carrying packet stamped further ahead
+        /// than this, and a sender dates its post from the same clock, so
+        /// no post from an honest clock falls outside it. A wider bound
+        /// only lets a post claim to be newer than everything else.
+        static let createdAtSkewMs: UInt64 = TransportConfig.bleMaxTimestampSkewMs
     }
 
     private struct StoredPost {
         let post: BoardPostPacket
         let packet: BitchatPacket
         let rawPacket: Data
+        /// The post's place in the eviction order: its `createdAt`, but
+        /// never later than the moment this device took the post in, so a
+        /// post gains nothing by claiming to come from the future.
+        let rankedAt: UInt64
     }
 
     private struct StoredTombstone {
@@ -92,6 +102,9 @@ final class BoardStore: @unchecked Sendable {
 
     @ObservationIgnored private var posts: [StoredPost] = []
     @ObservationIgnored private var tombstones: [StoredTombstone] = []
+    /// Signing keys of the authors this device has its own reason to trust,
+    /// as the transport last gave them. Read only when the board is full.
+    @ObservationIgnored private var trustedAuthorKeys: Set<Data> = []
     @ObservationIgnored private let queue = DispatchQueue(label: "chat.bitchat.board.store")
     @ObservationIgnored private let fileStore: AppSupportFileStore
     @ObservationIgnored private let now: () -> Date
@@ -177,6 +190,16 @@ final class BoardStore: @unchecked Sendable {
         }
     }
 
+    /// Ingest for the transport, which also names the authors this device
+    /// has its own reason to trust, by signing key. When the board is full
+    /// their posts are the last to go. The store keeps the latest set it
+    /// was given.
+    @discardableResult
+    func ingest(_ wire: BoardWire, packet: BitchatPacket, trustedAuthors: Set<Data>) -> BoardIngestResult {
+        queue.sync { trustedAuthorKeys = trustedAuthors }
+        return ingest(wire, packet: packet)
+    }
+
     // MARK: - Reads
 
     /// Live posts scoped to one board (geohash, or "" for the mesh board).
@@ -242,6 +265,7 @@ final class BoardStore: @unchecked Sendable {
             needsPersistAfterDeferredLoad = false
             posts.removeAll()
             tombstones.removeAll()
+            trustedAuthorKeys.removeAll()
             let removed = fileStore.removeVerifyingAbsence()
             publishSnapshotLocked()
             DispatchQueue.main.async { [weak self] in
@@ -291,7 +315,7 @@ final class BoardStore: @unchecked Sendable {
         // and disk restores): the decoder only enforces the createdAt to
         // expiresAt span, so a forged future createdAt would sort ahead of
         // honest posts and hold a store slot without ever pruning.
-        guard post.createdAt <= nowMs &+ Limits.clockSkewMs,
+        guard post.createdAt <= nowMs &+ Limits.createdAtSkewMs,
               post.expiresAt <= nowMs &+ BoardWireConstants.maxLifetimeMs &+ Limits.clockSkewMs else {
             return .rejected
         }
@@ -300,15 +324,29 @@ final class BoardStore: @unchecked Sendable {
         }
         guard !posts.contains(where: { $0.post.postID == post.postID }) else { return .duplicate }
 
-        posts.append(StoredPost(post: post, packet: packet, rawPacket: rawPacket))
+        posts.append(StoredPost(
+            post: post,
+            packet: packet,
+            rawPacket: rawPacket,
+            rankedAt: min(post.createdAt, nowMs)
+        ))
 
-        // Per-author cap, then global cap; oldest posts are evicted first.
+        // Per-author cap, then global cap; the lowest-ranked posts go first.
         let authorPosts = posts.filter { $0.post.authorSigningKey == post.authorSigningKey }
         if authorPosts.count > Limits.maxPostsPerAuthor {
-            evictOldestLocked(from: authorPosts, keep: Limits.maxPostsPerAuthor)
+            evictLowestRankedLocked(from: authorPosts, keep: Limits.maxPostsPerAuthor)
         }
         if posts.count > Limits.maxPosts {
-            evictOldestLocked(from: posts, keep: Limits.maxPosts)
+            // Signing keys cost nothing to make, so the per-author cap does
+            // not stop one sender from filling the board under many keys.
+            // Posts by authors this device trusts go only when no other
+            // post is left to drop.
+            let excess = posts.count - Limits.maxPosts
+            let others = posts.filter { !trustedAuthorKeys.contains($0.post.authorSigningKey) }
+            evictLowestRankedLocked(from: others, keep: max(0, others.count - excess))
+            if posts.count > Limits.maxPosts {
+                evictLowestRankedLocked(from: posts, keep: Limits.maxPosts)
+            }
         }
         // Even when the new post itself was the eviction victim it stays
         // valid mesh-wide; peers with room should still receive it.
@@ -399,12 +437,15 @@ final class BoardStore: @unchecked Sendable {
         }
     }
 
-    private func evictOldestLocked(from candidates: [StoredPost], keep: Int) {
-        let victims = candidates
-            .sorted { $0.post.createdAt < $1.post.createdAt }
+    /// Drops all but `keep` of `candidates`, lowest rank first; among equal
+    /// ranks the post received earlier goes first. `candidates` must be in
+    /// `posts` order, which is the order of arrival.
+    private func evictLowestRankedLocked(from candidates: [StoredPost], keep: Int) {
+        let victims = candidates.enumerated()
+            .sorted { ($0.element.rankedAt, $0.offset) < ($1.element.rankedAt, $1.offset) }
             .prefix(max(0, candidates.count - keep))
         guard !victims.isEmpty else { return }
-        let victimIDs = Set(victims.map { $0.post.postID })
+        let victimIDs = Set(victims.map { $0.element.post.postID })
         posts.removeAll { victimIDs.contains($0.post.postID) }
     }
 
