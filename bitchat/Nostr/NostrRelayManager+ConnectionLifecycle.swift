@@ -131,7 +131,7 @@ extension NostrRelayManager {
         closeGiftWrapSendPoolWhenQuiet(poolKey, connection: task)
 
         let connectionID = ObjectIdentifier(task)
-        ensureRelayInboundPipeline(for: poolKey, connectionID: connectionID)
+        inboundRouter.registerActiveConnection(connectionID, for: poolKey.pipelineKey)
         receiveMessage(from: task, poolKey: poolKey, connectionID: connectionID)
 
         let connectGeneration = connectionGeneration
@@ -155,6 +155,7 @@ extension NostrRelayManager {
                 )
             case .pong(nil):
                 SecureLogger.debug("✅ Connected to Nostr relay: \(poolKey.pipelineKey)", category: .nostr)
+                self.ensureRelayInboundPipeline(for: poolKey, connectionID: connectionID)
                 self.updateRelayStatus(poolKey, isConnected: true)
                 self.flushPendingSubscriptions(for: poolKey)
                 self.scheduleKeepalivePing(for: poolKey, connection: task, generation: connectGeneration)

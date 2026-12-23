@@ -336,6 +336,21 @@ final class InboundFrameRouter: @unchecked Sendable {
         return true
     }
 
+    /// Marks `connectionID` as the active socket for `relayUrl` without allocating
+    /// a frame queue or spawning an off-main verify task yet. The pipeline starts
+    /// lazily once the socket proves connected (pong) or delivers its first frame.
+    func registerActiveConnection(_ connectionID: ObjectIdentifier, for relayUrl: String) {
+        lock.lock()
+        activeConnections[relayUrl] = connectionID
+        lock.unlock()
+    }
+
+    func hasRunningPipeline(for relayUrl: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return queues[relayUrl] != nil
+    }
+
     /// Batched variant of `startPipeline` that yields up to `maxBatchSize`
     /// already-buffered socket frames per consumer iteration, amortizing
     /// downstream `@MainActor` delivery hops during relay backfill bursts.
@@ -343,11 +358,16 @@ final class InboundFrameRouter: @unchecked Sendable {
         for relayUrl: String,
         connectionID: ObjectIdentifier,
         maxBatchSize: Int = 64,
+        requireRegisteredConnection: Bool = false,
         makeConsumer: (AsyncStream<[InboundFrame]>) -> Task<Void, Never>
     ) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        activeConnections[relayUrl] = connectionID
+        if requireRegisteredConnection {
+            guard activeConnections[relayUrl] == connectionID else { return false }
+        } else {
+            activeConnections[relayUrl] = connectionID
+        }
         if queues[relayUrl] != nil { return false }
         let queue = BoundedRelayFrameQueue(
             maxFrames: TransportConfig.nostrInboundPerRelayBufferCap,
