@@ -38,6 +38,7 @@ final class UnifiedPeerService: TransportPeerEventsDelegate {
     @ObservationIgnored private let meshService: Transport
     @ObservationIgnored private let identityManager: SecureIdentityStateManagerProtocol
     @ObservationIgnored weak var messageRouter: MessageRouter?
+    @ObservationIgnored var additionalVerifiedNostrPubkeys: ((PeerID, String?) -> [String])?
     @ObservationIgnored private let favoritesService: FavoritesPersistenceService
     @ObservationIgnored private weak var nostrPeerRouteStore: NostrPeerRouteStore?
     @ObservationIgnored private var routeObservation: ObservationToken?
@@ -714,6 +715,23 @@ final class UnifiedPeerService: TransportPeerEventsDelegate {
         }
         guard peer.noisePublicKey.count == FavoritesPersistenceService.expectedNoiseKeyLength else {
             SecureLogger.warning("⚠️ Cannot toggle favorite - missing valid Noise key for peer: \(peerID)", category: .security)
+            return false
+        }
+        let fingerprint = cachedFingerprint(forNoiseKey: peer.noisePublicKey)
+        let favoriteStatus = favoritesService.getFavoriteStatus(for: peer.noisePublicKey)
+        let contactRoute = nostrPeerRouteStore?.route(forFingerprint: fingerprint)
+            ?? nostrPeerRouteStore?.route(forPeerID: peerID)
+        let hasBlockedGroupBinding = (additionalVerifiedNostrPubkeys?(peerID, fingerprint) ?? [])
+            .contains(where: { isNostrBlocked($0) })
+        if isContactBlocked(
+            fingerprint: fingerprint,
+            favorite: favoriteStatus,
+            contactRoute: contactRoute
+        ) || hasBlockedGroupBinding || isNostrBlocked(peer.nostrPublicKey) || isBlocked(peerID) {
+            messageRouter?.cancelPendingFavoriteNotification(for: PeerID(hexData: peer.noisePublicKey))
+            messageRouter?.cancelPendingFavoriteNotification(for: PeerID(publicKey: peer.noisePublicKey))
+            messageRouter?.cancelPendingFavoriteNotification(for: peerID)
+            SecureLogger.warning("⚠️ Cannot toggle favorite - peer is blocked: \(peerID)", category: .security)
             return false
         }
         

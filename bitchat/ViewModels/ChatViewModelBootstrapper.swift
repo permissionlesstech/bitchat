@@ -42,25 +42,13 @@ struct ChatViewModelServiceBundle {
             outboxStore: outboxStore
         )
         messageRouter.isFavoriteRecipientBlocked = { [weak unifiedPeerService] peerID, nostrNpub in
-            if let noiseKey = peerID.noiseKey,
-               identityManager.isBlocked(fingerprint: noiseKey.sha256Fingerprint()) {
-                return true
-            }
-            if let fingerprint = unifiedPeerService?.getFingerprint(for: peerID),
-               identityManager.isBlocked(fingerprint: fingerprint) {
-                return true
-            }
-            if identityManager.getCryptoIdentitiesByPeerIDPrefix(peerID).contains(where: {
-                identityManager.isBlocked(fingerprint: $0.fingerprint)
-            }) {
-                return true
-            }
-            if let nostrNpub,
-               let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: nostrNpub),
-               identityManager.isNostrBlocked(pubkeyHexLowercased: nostrHex) {
-                return true
-            }
-            return false
+            ChatViewModelBootstrapper.isFavoriteRecipientBlocked(
+                peerID: peerID,
+                nostrNpub: nostrNpub,
+                identityManager: identityManager,
+                unifiedPeerService: unifiedPeerService,
+                nostrPeerRouteStore: nil
+            )
         }
 
         self.commandProcessor = commandProcessor
@@ -117,6 +105,69 @@ final class ChatViewModelBootstrapper {
         ] {
             userDefaults.removeObject(forKey: key)
         }
+    }
+
+    static func isFavoriteRecipientBlocked(
+        peerID: PeerID,
+        nostrNpub: String?,
+        identityManager: SecureIdentityStateManagerProtocol,
+        unifiedPeerService: UnifiedPeerService?,
+        nostrPeerRouteStore: NostrPeerRouteStore?,
+        verifiedGroupNostrPubkeys: ((PeerID, String?) -> [String])? = nil,
+        favoritesService: FavoritesPersistenceService = .shared
+    ) -> Bool {
+        let noiseKey = peerID.noiseKey.flatMap {
+            $0.count == FavoritesPersistenceService.expectedNoiseKeyLength ? $0 : nil
+        }
+        if let noiseKey,
+           identityManager.isBlocked(fingerprint: noiseKey.sha256Fingerprint()) {
+            return true
+        }
+        let resolvedFingerprint = unifiedPeerService?.getFingerprint(for: peerID)
+            ?? noiseKey?.sha256Fingerprint()
+        if let resolvedFingerprint,
+           identityManager.isBlocked(fingerprint: resolvedFingerprint) {
+            return true
+        }
+        if identityManager.getCryptoIdentitiesByPeerIDPrefix(peerID).contains(where: {
+            identityManager.isBlocked(fingerprint: $0.fingerprint)
+        }) {
+            return true
+        }
+
+        let favoriteForPeer: FavoritesPersistenceService.FavoriteRelationship? = {
+            if let noiseKey, let rel = favoritesService.getFavoriteStatus(for: noiseKey) {
+                return rel
+            }
+            if peerID.prefix == .empty, peerID.isShort,
+               let rel = favoritesService.getFavoriteStatus(forPeerID: peerID) {
+                return rel
+            }
+            if let resolvedFingerprint {
+                return favoritesService.favorite(forFingerprint: resolvedFingerprint)?.relationship
+            }
+            return nil
+        }()
+        let routeNostrHex = nostrPeerRouteStore?.nostrPubkeyHex(forPeerID: peerID)
+            ?? resolvedFingerprint.flatMap { nostrPeerRouteStore?.route(forFingerprint: $0)?.nostrPubkeyHex }
+        let geoNostrHex = peerID.isGeoDM ? peerID.bare : nil
+
+        var candidateNostrKeys: [String?] = [
+            nostrNpub,
+            routeNostrHex,
+            favoriteForPeer?.peerNostrPublicKey,
+            geoNostrHex
+        ]
+        if let verifiedGroupKeys = verifiedGroupNostrPubkeys?(peerID, resolvedFingerprint) {
+            candidateNostrKeys.append(contentsOf: verifiedGroupKeys.map(Optional.some))
+        }
+        for candidate in candidateNostrKeys {
+            if let nostrHex = FavoritesPersistenceService.nostrPubkeyHex(from: candidate),
+               identityManager.isNostrBlocked(pubkeyHexLowercased: nostrHex) {
+                return true
+            }
+        }
+        return false
     }
 
     func configure() {
@@ -181,6 +232,22 @@ private extension ChatViewModelBootstrapper {
         }
         viewModel.unifiedPeerService.messageRouter = viewModel.messageRouter
         viewModel.unifiedPeerService.configureNostrPeerRouteStore(viewModel.nostrPeerRouteStore)
+        viewModel.unifiedPeerService.additionalVerifiedNostrPubkeys = { [weak viewModel] peerID, fingerprint in
+            viewModel?.verifiedGroupMemberNostrPubkeys(for: peerID, resolvedFingerprint: fingerprint) ?? []
+        }
+        let identityManager = viewModel.identityManager
+        viewModel.messageRouter.isFavoriteRecipientBlocked = { [weak viewModel] peerID, nostrNpub in
+            ChatViewModelBootstrapper.isFavoriteRecipientBlocked(
+                peerID: peerID,
+                nostrNpub: nostrNpub,
+                identityManager: identityManager,
+                unifiedPeerService: viewModel?.unifiedPeerService,
+                nostrPeerRouteStore: viewModel?.nostrPeerRouteStore,
+                verifiedGroupNostrPubkeys: { peerID, fingerprint in
+                    viewModel?.verifiedGroupMemberNostrPubkeys(for: peerID, resolvedFingerprint: fingerprint) ?? []
+                }
+            )
+        }
         // Surface silent outbox drops (attempt cap, TTL expiry, overflow
         // eviction) as a visible failure. The store's no-downgrade rule does
         // not cover `.failed` over confirmed receipts, so guard here: a drop
@@ -301,6 +368,24 @@ private extension ChatViewModelBootstrapper {
             viewModel?.syncDirectNostrRoutes()
         }
         .store(in: &viewModel.observations)
+
+        NotificationCenter.default.publisher(for: SecureIdentityStateManager.blockedUsersDidChangeNotification)
+            .sink { [weak viewModel] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        guard let viewModel, !viewModel.isPanicResetting else { return }
+                        viewModel.messageRouter.pruneBlockedPendingFavoriteNotifications()
+                        viewModel.syncDirectNostrRoutes()
+                    }
+                } else {
+                    Task { @MainActor [weak viewModel] in
+                        guard let viewModel, !viewModel.isPanicResetting else { return }
+                        viewModel.messageRouter.pruneBlockedPendingFavoriteNotifications()
+                        viewModel.syncDirectNostrRoutes()
+                    }
+                }
+            }
+            .store(in: &viewModel.cancellables)
 
         NotificationCenter.default.publisher(for: SecureIdentityStateManager.identityStateDidRecoverNotification)
             .sink { [weak viewModel] notification in

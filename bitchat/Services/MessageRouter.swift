@@ -116,6 +116,9 @@ final class MessageRouter {
         get { favorites.isRecipientBlocked }
         set { favorites.isRecipientBlocked = newValue }
     }
+    func pruneBlockedPendingFavoriteNotifications() {
+        favorites.pruneBlockedRecipients()
+    }
     /// Returns `true` when Nostr DM delivery and retries are currently allowed
     /// by app/privacy activation and panic-recovery state.
     var isNostrDeliveryAllowed: (@MainActor () -> Bool)? {
