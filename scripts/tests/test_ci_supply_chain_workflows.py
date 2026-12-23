@@ -216,7 +216,9 @@ class ArtiBuildInputsDigestTests(unittest.TestCase):
     """
 
     DIGEST_LINE = re.compile(r"^[0-9a-f]{64}  arti build inputs$", re.MULTILINE)
-    BINARY = "localPackages/Arti/Frameworks/arti.xcframework/Info.plist"
+    BINARY = "localPackages/Arti/Frameworks/arti.xcframework/ios-arm64/libarti_bitchat.a"
+    PLIST = "localPackages/Arti/Frameworks/arti.xcframework/Info.plist"
+    BUILD_SCRIPT = "localPackages/Arti/build-ios.sh"
     SOURCE = "localPackages/Arti/arti-bitchat/src/lib.rs"
     DOC = "docs/ARTI-BINARY-PROVENANCE.md"
 
@@ -226,10 +228,11 @@ class ArtiBuildInputsDigestTests(unittest.TestCase):
         for path, text in {
             "localPackages/Arti/Cargo.toml": "[workspace]\n",
             "localPackages/Arti/Cargo.lock": "version = 4\n",
-            "localPackages/Arti/build-ios.sh": "#!/bin/sh\n",
+            self.BUILD_SCRIPT: "#!/bin/sh\n",
             "localPackages/Arti/arti-bitchat/Cargo.toml": "[package]\n",
             self.SOURCE: "// first\n",
             self.BINARY: "first build\n",
+            self.PLIST: "first plist\n",
         }.items():
             self.write(path, text)
         script = self.repo / "scripts/arti-build-inputs-digest.sh"
@@ -275,7 +278,7 @@ class ArtiBuildInputsDigestTests(unittest.TestCase):
         )
 
     def compare_inputs(self, ref_type: str) -> subprocess.CompletedProcess:
-        return self.run_block("arti-build-inputs-digest.sh", GITHUB_REF_TYPE=ref_type)
+        return self.run_block("$GITHUB_REF_TYPE", GITHUB_REF_TYPE=ref_type)
 
     def check_changed_files(self) -> subprocess.CompletedProcess:
         return self.run_block(
@@ -329,7 +332,65 @@ class ArtiBuildInputsDigestTests(unittest.TestCase):
 
         result = self.check_changed_files()
         self.assertEqual(1, result.returncode, result.stdout + result.stderr)
-        self.assertIn("digest changed but arti.xcframework did not", result.stdout)
+        self.assertIn("digest changed but no libarti_bitchat.a did", result.stdout)
+
+    def test_digest_cannot_change_with_another_framework_file_only(self) -> None:
+        self.write(self.SOURCE, "// changed without a rebuild\n")
+        self.write(self.PLIST, "second plist\n")
+        self.write(self.DOC, f"{self.digest()}  arti build inputs\n")
+        self.commit("source, plist and digest, no rebuild")
+
+        result = self.check_changed_files()
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn("digest changed but no libarti_bitchat.a did", result.stdout)
+
+    def test_rebuild_with_the_same_bytes_needs_a_line_for_the_new_digest(self) -> None:
+        first = self.digest()
+        self.write(self.BUILD_SCRIPT, "#!/bin/sh\n# a comment\n")
+        recorded = f"{self.digest()}  arti build inputs\n"
+        for line, expected in (
+            ("", 1),
+            (f"{first}  rebuilt byte-identical\n", 1),
+            (f"{self.digest()}  rebuilt byte-identical\n", 0),
+        ):
+            with self.subTest(line=line):
+                self.write(self.DOC, recorded + line)
+                self.commit("build script and digest, same library")
+                result = self.check_changed_files()
+                self.assertEqual(expected, result.returncode, result.stdout + result.stderr)
+
+        result = self.compare_inputs("tag")
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
+    def test_library_can_follow_source_that_landed_earlier(self) -> None:
+        self.write(self.SOURCE, "// landed first\n")
+        self.base = self.commit("source only")
+        self.write(self.BINARY, "second build\n")
+        for digest, expected in (("0" * 64, 1), (self.digest(), 0)):
+            with self.subTest(digest=digest):
+                self.write(self.DOC, f"{digest}  arti build inputs\n")
+                self.commit("library and digest")
+                result = self.check_changed_files()
+                self.assertEqual(expected, result.returncode, result.stdout + result.stderr)
+
+    def test_library_cannot_change_alone(self) -> None:
+        self.write(self.BINARY, "unexplained build\n")
+        self.commit("library only")
+
+        result = self.check_changed_files()
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+
+    def test_moving_the_digest_line_is_no_evidence_for_a_new_library(self) -> None:
+        recorded = f"{self.digest()}  arti build inputs\n"
+        self.write(self.DOC, recorded + "first line\nsecond line\n")
+        self.base = self.commit("longer document")
+        self.write(self.DOC, "first line\nsecond line\n" + recorded)
+        self.write(self.BINARY, "unexplained build\n")
+        self.commit("library and a moved digest")
+        self.assertIn(f"-{recorded}", self.git("diff", self.base, "HEAD", "--", self.DOC))
+
+        result = self.check_changed_files()
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
 
     def test_digest_changes_together_with_a_rebuilt_binary(self) -> None:
         self.write(self.SOURCE, "// changed and rebuilt\n")

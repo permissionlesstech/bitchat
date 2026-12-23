@@ -100,13 +100,21 @@ Print the digest of the checked-out inputs with:
 scripts/arti-build-inputs-digest.sh
 ```
 
-When the two differ, the vendored library is older than the Rust source beside it: a review of that source does not cover the code the app links, and a rebuild cannot reproduce the hashes above. CI warns about the difference on pull requests and on `main`, and fails on a release tag. Update this digest only together with a rebuilt artifact.
+When the two differ, the vendored library is older than the Rust source beside it: a review of that source does not cover the code the app links, and a rebuild cannot reproduce the hashes above. CI warns about the difference on pull requests and on `main`, and fails on a release tag. Update this digest only after a rebuild.
+
+A rebuild can give the same bytes, for example after a change to a comment in `build-ios.sh`. Then no `libarti_bitchat.a` changes, and CI rejects the new digest unless the same PR adds this line below the digest:
+
+```text
+<new digest>  rebuilt byte-identical
+```
+
+Add the line only after a rebuild that gave the hashes above. CI cannot check this claim, so a reviewer must. Remove the line at the next rebuild that changes the library.
 
 ## Review Checklist
 
 - Record `rustc --version`, `cargo --version`, `cbindgen --version`, and `xcodebuild -version` in the PR when refreshing the binary.
 - Include the hash output above after any binary change.
-- Record the output of `scripts/arti-build-inputs-digest.sh` under Build Inputs Digest in the same PR. CI rejects a digest change that comes without a binary change.
-- CI fails a binary change unless the same PR also changes `localPackages/Arti/Cargo.toml`, `Cargo.lock`, `build-ios.sh`, or `arti-bitchat/` (a change to this doc alone does not count). Record the new hashes and app validation evidence in the PR.
+- Record the output of `scripts/arti-build-inputs-digest.sh` under Build Inputs Digest in the same PR. CI rejects a digest change that comes without a changed `libarti_bitchat.a` or a `rebuilt byte-identical` line.
+- CI fails a binary change unless the same PR also changes `localPackages/Arti/Cargo.toml`, `Cargo.lock`, `build-ios.sh`, or `arti-bitchat/`. If the source landed in an earlier PR, a new Build Inputs Digest that matches the source counts too. Other changes to this doc do not count. Record the new hashes and app validation evidence in the PR.
 - Keep `target/`, `.build/`, and `.swiftpm/` out of source control.
 - Do not accept an xcframework-only update without matching source, lockfile, or build-script evidence explaining where it came from.
