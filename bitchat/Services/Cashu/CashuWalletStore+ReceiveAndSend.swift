@@ -135,7 +135,9 @@ extension CashuWalletStore {
         // spent elsewhere or as a known secret under another amount, unit or signature.
         let everySkippedProofIsOurs = !sawKnownSpentUnclaimed && !skippedUnmatchedKnownProof
         if entriesToClaim.isEmpty {
-            guard everySkippedProofIsOurs else {
+            // A claim from before fingerprints were kept matches no record, but the history
+            // still holds its exact string. A proof spent elsewhere overrules that.
+            guard everySkippedProofIsOurs || (!sawKnownSpentUnclaimed && isTokenClaimed(rawToken)) else {
                 throw CashuWalletError.mintSwapFailed("Token has already been spent.")
             }
             return .alreadyClaimed

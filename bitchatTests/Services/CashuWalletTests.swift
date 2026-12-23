@@ -2813,12 +2813,73 @@ struct CashuWalletTests {
                 // The history holds the exact strings and what each one credited.
                 #expect(store.tokenClaimState(paidToken) == .claimed(amount: 1, unit: "sat"))
                 #expect(store.tokenClaimState(mixedToken) == .claimed(amount: 2, unit: "sat"))
+                // A second claim gives the same answer as the chip.
+                let secondClaim = try await store.claimToken(paidToken, attemptOnlineSwap: true)
+                #expect(secondClaim == .alreadyClaimed)
             } else {
                 #expect(store.tokenClaimState(paidToken) == .unclaimed)
                 #expect(store.tokenClaimState(mixedToken) == .unclaimed)
+                await #expect(throws: CashuWalletError.mintSwapFailed("Token has already been spent.")) {
+                    _ = try await store.claimToken(paidToken, attemptOnlineSwap: true)
+                }
             }
             #expect(store.spendableBalance(unit: "sat") == 0)
         }
+    }
+
+    @Test @MainActor func tokenPartlyRedeemedByItsRecipientIsNotAlreadyClaimedAfterAnOlderReclaim() async throws {
+        let mint = try MockCashuMint()
+        let mintURL = "https://mint.example.com"
+        let redeemed = try mint.mintProof(amount: 4, secret: "redeemed-by-recipient-4")
+        let takenBack = try mint.mintProof(amount: 2, secret: "taken-back-2")
+        let sentToken = try Self.claimStateToken([redeemed, takenBack])
+        let sentAt = Date(timeIntervalSince1970: 1_800_000_000)
+        // The wallet sent 6 sat, the recipient redeemed 4, and the user took 2 back. Older
+        // builds then wrote the whole token string on the entry for those 2 sat.
+        let olderSnapshot = CashuWalletStore.Snapshot(
+            proofs: [
+                StoredCashuProof(
+                    mintURL: mintURL,
+                    unit: "sat",
+                    proof: redeemed,
+                    status: .spent,
+                    dleqVerifiedOffline: false,
+                    addedAt: sentAt,
+                    sentTokenID: "sent"
+                )
+            ],
+            transactions: [
+                CashuWalletTransaction(
+                    id: "taken-back",
+                    direction: .reclaimed,
+                    amount: 2,
+                    unit: "sat",
+                    mintURL: mintURL,
+                    memo: nil,
+                    peerNickname: nil,
+                    tokenString: sentToken,
+                    timestamp: sentAt,
+                    state: .confirmed
+                )
+            ],
+            claimedInputProofIDs: [
+                StoredCashuProof.makeID(mintURL: mintURL, keysetID: takenBack.id, secret: takenBack.secret)
+            ],
+            trustedMintURLs: [mintURL]
+        )
+        let keychain = PreviewKeychainManager()
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cashu-claim-state-older-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Self.writeOlderBuildWallet(olderSnapshot, keychain: keychain, directory: directory)
+        let (store, _) = Self.makeClaimStateStore(mint: mint, keychain: keychain, directory: directory)
+        #expect(store.proofs.map(\.status) == [.spent])
+        #expect(store.transactions.first?.tokenString == sentToken)
+
+        await #expect(throws: CashuWalletError.mintSwapFailed("Token has already been spent.")) {
+            _ = try await store.claimToken(sentToken, attemptOnlineSwap: true)
+        }
+        #expect(store.spendableBalance(unit: "sat") == 0)
     }
 
     @Test @MainActor func claimedChipShowsTheWalletAmountNeverTheTokenTotal() {
