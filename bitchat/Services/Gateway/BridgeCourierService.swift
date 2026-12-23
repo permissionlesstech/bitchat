@@ -877,14 +877,18 @@ final class BridgeCourierService {
         let invalidated = activeDropOperations.values.map(\.completion)
         pendingDrops.removeAll()
         activeDropOperations.removeAll()
+        // Untracked held publishes are invalidated too. Their late relay
+        // callbacks compare operation IDs and no-op after this reset.
+        heldDropOperations.removeAll()
+        // The lines below cancel the planned close, so close now. The close
+        // reports the sends in flight, so it comes after the operations are
+        // invalidated and before the count starts over.
+        closeDropConnections?()
         // A panic wipe drops the relay manager's pending sends without a
         // callback, so the count of publishes in flight starts over.
         dropPublishesInFlight = 0
         dropConnectionCloseGeneration &+= 1
         keepDropConnectionsUntil = .distantPast
-        // Untracked held publishes are invalidated too. Their late relay
-        // callbacks compare operation IDs and no-op after this reset.
-        heldDropOperations.removeAll()
         invalidated.forEach { $0(false) }
     }
 

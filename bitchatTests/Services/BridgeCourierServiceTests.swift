@@ -1037,6 +1037,41 @@ struct BridgeCourierServiceTests {
         #expect(closes == 1)
     }
 
+    @Test func bridgeDisableClosesTheDropConnections() throws {
+        let fixture = Fixture()
+        var closes = 0
+        // As the relay manager does: a close reports the sends in flight.
+        fixture.service.closeDropConnections = { [weak fixture] in
+            closes += 1
+            fixture?.resolveNextPublish(false)
+        }
+        fixture.automaticPublishResult = nil
+        var results: [Bool] = []
+        func deposit(_ messageID: String) {
+            let recipientKey = Fixture.randomKey()
+            fixture.sealResult = makeEnvelope(recipientKey: recipientKey)
+            fixture.service.depositDrop(content: "hello", messageID: messageID, recipientNoiseKey: recipientKey) {
+                results.append($0)
+            }
+        }
+
+        deposit("m-1")
+        fixture.bridgeOn = false
+        fixture.service.refresh()
+        #expect(closes == 1)
+        // The sender hears about the cancelled drop once.
+        #expect(results == [false])
+
+        // The cancelled drop does not count as a failed publish: the next
+        // drop keeps its connections open for the short linger only.
+        fixture.bridgeOn = true
+        fixture.automaticPublishResult = true
+        deposit("m-2")
+        #expect(results == [false, true])
+        let linger = try #require(fixture.scheduledTimers.last)
+        #expect(linger.delay == BridgeCourierService.Limits.dropConnectionLingerSeconds)
+    }
+
     // MARK: - Inbound drops
 
     @Test func dropForUsIsOpened() throws {
