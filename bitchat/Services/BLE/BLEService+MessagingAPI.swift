@@ -75,6 +75,10 @@ extension BLEService {
         sendPrivateMessage(content, to: peerID, messageID: messageID)
     }
 
+    func sendPrivateMessage(_ content: String, to peerID: PeerID, recipientNickname: String, messageID: String, timestamp: Date) {
+        sendPrivateMessage(content, to: peerID, messageID: messageID, composeTime: timestamp)
+    }
+
     func sendFileBroadcast(_ filePacket: BitchatFilePacket, transferId: String) {
         messageQueue.async { [weak self] in
             guard let self = self else { return }

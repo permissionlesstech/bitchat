@@ -521,6 +521,25 @@ extension BLEService {
         }
     }
 
+    /// Legacy decoders reject unknown TLVs. Use the extended format only on the
+    /// generation that proved support, including when a queued message drains.
+    private func makePrivateMessagePacket(
+        content: String, messageID: String, composeTime: Date?, to peerID: PeerID
+    ) throws -> BitchatPacket? {
+        if let composeTime, let generation = noiseService.sessionGeneration(for: peerID),
+           privateMediaSessions.hasAuthenticatedCapability(.privateMessageComposeTime, for: peerID, currentNoiseGeneration: generation) {
+            guard let payload = BLENoisePayloadFactory.privateMessage(content: content, messageID: messageID, composeTime: composeTime) else { return nil }
+            do {
+                return try makeEncryptedNoisePacket(payload, to: peerID, expectedSessionGeneration: generation)
+            } catch NoiseEncryptionError.sessionNotEstablished {
+                // The peer reconnected between negotiation and encryption. Send
+                // the original format on the replacement session, if available.
+            }
+        }
+        guard let payload = BLENoisePayloadFactory.privateMessage(content: content, messageID: messageID) else { return nil }
+        return try makeEncryptedNoisePacket(payload, to: peerID)
+    }
+
     func cancelPendingPrivateMessage(_ messageID: String, for peerID: PeerID) {
         // FIFO with the router's earlier handoffs, including a send that has
         // yet to run on the engine when another transport reports delivery.
@@ -529,10 +548,13 @@ extension BLEService {
         }
     }
 
+    /// `composeTime` is the time the user composed the message, kept by the
+    /// router across retries. Nil (the default) always sends legacy bytes.
     func sendPrivateMessage(
         _ content: String,
         to recipientID: PeerID,
         messageID: String,
+        composeTime: Date? = nil,
         expiresAt: Date = Date().addingTimeInterval(PrivateMessageRetention.lifetime)
     ) {
         // Hop like sendMessage: the Transport-facing wrappers call this from
@@ -540,7 +562,13 @@ extension BLEService {
         // path sync-waits on bleQueue for link state.
         if DispatchQueue.getSpecific(key: messageQueueKey) == nil {
             messageQueue.async { [weak self] in
-                self?.sendPrivateMessage(content, to: recipientID, messageID: messageID, expiresAt: expiresAt)
+                self?.sendPrivateMessage(
+                    content,
+                    to: recipientID,
+                    messageID: messageID,
+                    composeTime: composeTime,
+                    expiresAt: expiresAt
+                )
             }
             return
         }
@@ -562,13 +590,17 @@ extension BLEService {
         if noiseService.hasEstablishedSession(with: recipientID) {
             // Encrypt and send
             do {
-                guard let messagePayload = BLENoisePayloadFactory.privateMessage(content: content, messageID: messageID) else {
+                guard let packet = try makePrivateMessagePacket(
+                    content: content,
+                    messageID: messageID,
+                    composeTime: composeTime, to: recipientID
+                ) else {
                     SecureLogger.error("Failed to encode private message with TLV")
                     reportPrivateMessageEncodingFailure(content: content, messageID: messageID)
                     return
                 }
                 
-                broadcastPacket(try makeEncryptedNoisePacket(messagePayload, to: recipientID))
+                broadcastPacket(packet)
                 // A live send can race the session-established callback that
                 // drains an earlier handoff of the same ID.
                 pendingNoiseSessionQueues.removePrivateMessage(messageID, for: recipientID)
@@ -586,7 +618,11 @@ extension BLEService {
             
             // Queue the message (especially important for favorite notifications)
             pendingNoiseSessionQueues.appendPrivateMessage(
-                content: content, messageID: messageID, for: recipientID, expiresAt: expiresAt
+                content: content,
+                messageID: messageID,
+                composeTime: composeTime,
+                for: recipientID,
+                expiresAt: expiresAt
             )
             
             initiateNoiseHandshake(with: recipientID)
@@ -695,15 +731,21 @@ extension BLEService {
         // Send each pending message directly (we know session is established)
         for message in pendingMessages where message.expiresAt >= Date() {
             do {
-                // Use the same TLV format as normal sends to keep receiver decoding consistent
-                guard let messagePayload = BLENoisePayloadFactory.privateMessage(content: message.content, messageID: message.messageID) else {
+                // Use the same TLV format as normal sends to keep receiver decoding consistent.
+                // The gate runs now, not at queue time: a fresh session has not
+                // proven the capability yet, so most first drains stay legacy.
+                guard let packet = try makePrivateMessagePacket(
+                    content: message.content,
+                    messageID: message.messageID,
+                    composeTime: message.composeTime, to: peerID
+                ) else {
                     SecureLogger.error("Failed to encode pending private message TLV")
                     reportPrivateMessageEncodingFailure(content: message.content, messageID: message.messageID)
                     continue
                 }
 
                 // We're already on messageQueue from the callback
-                broadcastPacket(try makeEncryptedNoisePacket(messagePayload, to: peerID))
+                broadcastPacket(packet)
 
                 // Notify delegate that message was sent
                 notifyUI { [weak self] in

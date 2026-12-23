@@ -129,6 +129,65 @@ struct MessageRouterTests {
     }
 
     @Test @MainActor
+    func securePrivateSendAndRetryKeepOriginalComposeTime() async {
+        let peerID = PeerID(str: "0000000000000041")
+        let transport = MockTransport()
+        transport.connectedPeers.insert(peerID)
+        transport.securePeers = [peerID]
+        let clock = MutableTestClock()
+        let composedAt = clock.now
+
+        let router = MessageRouter(transports: [transport], now: { clock.now })
+        router.sendPrivate("Hello", to: peerID, recipientNickname: "Peer", messageID: "compose-secure")
+
+        // The retry runs much later; it must not restamp the message.
+        clock.now = clock.now.addingTimeInterval(3_600)
+        router.retrySecurePrivateMessagesAfterAuthentication(for: [peerID])
+
+        #expect(transport.sentPrivateMessages.map(\.messageID) == ["compose-secure", "compose-secure"])
+        #expect(transport.sentPrivateMessageTimestamps.map(\.messageID) == ["compose-secure", "compose-secure"])
+        #expect(transport.sentPrivateMessageTimestamps.map(\.timestamp) == [composedAt, composedAt])
+    }
+
+    @Test @MainActor
+    func queuedPrivateFlushKeepsOriginalComposeTime() async {
+        let peerID = PeerID(str: "0000000000000042")
+        let transport = MockTransport()
+        let clock = MutableTestClock()
+        let composedAt = clock.now
+
+        let router = MessageRouter(transports: [transport], now: { clock.now })
+        router.sendPrivate("Queued", to: peerID, recipientNickname: "Peer", messageID: "compose-queued")
+        #expect(transport.sentPrivateMessageTimestamps.isEmpty)
+
+        clock.now = clock.now.addingTimeInterval(600)
+        transport.reachablePeers.insert(peerID)
+        router.flushOutbox(for: peerID)
+
+        #expect(transport.sentPrivateMessageTimestamps.map(\.timestamp) == [composedAt])
+    }
+
+    @Test @MainActor
+    func connectedWithoutSessionFlushKeepsOriginalComposeTime() async {
+        let peerID = PeerID(str: "0000000000000043")
+        let transport = MockTransport()
+        transport.connectedPeers.insert(peerID)
+        transport.securePeers = []
+        let clock = MutableTestClock()
+        let composedAt = clock.now
+
+        let router = MessageRouter(transports: [transport], now: { clock.now })
+        router.sendPrivate("Hello", to: peerID, recipientNickname: "Peer", messageID: "compose-pre-handshake")
+
+        // A later flush over the still-unauthenticated link is a retry.
+        clock.now = clock.now.addingTimeInterval(900)
+        router.flushOutbox(for: peerID)
+
+        #expect(transport.sentPrivateMessageTimestamps.map(\.messageID) == ["compose-pre-handshake", "compose-pre-handshake"])
+        #expect(transport.sentPrivateMessageTimestamps.map(\.timestamp) == [composedAt, composedAt])
+    }
+
+    @Test @MainActor
     func authenticationRetry_matchesStableOutboxAliasWithoutDoubleSending() async {
         let shortPeerID = PeerID(str: "0000000000000019")
         let stablePeerID = PeerID(hexData: Data(repeating: 0x19, count: 32))

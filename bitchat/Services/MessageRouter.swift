@@ -718,12 +718,13 @@ final class MessageRouter {
                 message.content,
                 to: sendPeerID,
                 messageID: message.messageID,
+                composeTime: message.timestamp,
                 expiresAt: message.timestamp.addingTimeInterval(Self.messageTTLSeconds)
             )
             return
         }
         guard let nostr = transport as? NostrTransport else {
-            transport.sendPrivateMessage(message.content, to: sendPeerID, recipientNickname: message.nickname, messageID: message.messageID)
+            transport.sendPrivateMessage(message.content, to: sendPeerID, recipientNickname: message.nickname, messageID: message.messageID, timestamp: message.timestamp)
             return
         }
         guard canTransmit(retained, for: peerID, using: nostr, to: sendPeerID) else { return }

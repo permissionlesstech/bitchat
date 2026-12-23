@@ -46,6 +46,12 @@ public struct PeerCapabilities: OptionSet, Equatable, Hashable, Sendable {
     /// Connected external LoRa radio bridge (Meshtastic BLE GATT or RNode KISS)
     /// capable of long-range off-grid packet relay across separated BLE meshes.
     public static let loraBridge = PeerCapabilities(rawValue: 1 << 12)
+    /// Direct-message Noise payloads may carry the sender's compose time as an
+    /// optional `PrivateMessagePacket` TLV (`0x02`). Old decoders reject unknown
+    /// TLVs, so a sender must only include it after the peer proved this bit in
+    /// the exact current session's authenticated peer state (`0x21`). This
+    /// bit need not be advertised in public announces.
+    public static let privateMessageComposeTime = PeerCapabilities(rawValue: 1 << 13)
 
     /// Minimal little-endian byte encoding; always at least one byte so an
     /// empty set is distinguishable from an absent TLV.

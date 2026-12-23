@@ -1,8 +1,15 @@
 import Foundation
 
 enum BLENoisePayloadFactory {
-    static func privateMessage(content: String, messageID: String) -> Data? {
-        guard let payload = PrivateMessagePacket(messageID: messageID, content: content).encode() else {
+    /// `composeTime` must stay nil unless the caller proved the peer's
+    /// `privateMessageComposeTime` capability for the current session. Nil gives
+    /// the original legacy bytes. Courier and Nostr callers always leave it nil.
+    static func privateMessage(content: String, messageID: String, composeTime: Date? = nil) -> Data? {
+        guard let payload = PrivateMessagePacket(
+            messageID: messageID,
+            content: content,
+            composeTime: composeTime
+        ).encode() else {
             return nil
         }
 

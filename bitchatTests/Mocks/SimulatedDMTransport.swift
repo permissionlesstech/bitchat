@@ -37,8 +37,8 @@ final class SimulatedDMTransport: PendingPrivateMessageTransport {
     func sendPrivateMessage(_ content: String, to peerID: PeerID, recipientNickname: String, messageID: String) {
         service.sendPrivateMessage(content, to: peerID, recipientNickname: recipientNickname, messageID: messageID)
     }
-    func sendPrivateMessage(_ content: String, to peerID: PeerID, messageID: String, expiresAt: Date) {
-        service.sendPrivateMessage(content, to: peerID, messageID: messageID, expiresAt: expiresAt)
+    func sendPrivateMessage(_ content: String, to peerID: PeerID, messageID: String, composeTime: Date?, expiresAt: Date) {
+        service.sendPrivateMessage(content, to: peerID, messageID: messageID, composeTime: composeTime, expiresAt: expiresAt)
     }
     func cancelPendingPrivateMessage(_ messageID: String, for peerID: PeerID) {
         service.cancelPendingPrivateMessage(messageID, for: peerID)

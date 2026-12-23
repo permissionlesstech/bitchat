@@ -4,7 +4,23 @@ import Foundation
 struct BLEPendingPrivateMessage: Equatable {
     let content: String
     let messageID: String
+    /// Compose time kept while the message waits for a handshake. Whether it
+    /// goes on the wire is decided when the queue drains, from the peer's
+    /// authenticated state at that moment.
+    let composeTime: Date?
     let expiresAt: Date
+
+    init(
+        content: String,
+        messageID: String,
+        composeTime: Date? = nil,
+        expiresAt: Date
+    ) {
+        self.content = content
+        self.messageID = messageID
+        self.composeTime = composeTime
+        self.expiresAt = expiresAt
+    }
 }
 
 struct BLEPendingTypedPayload: Equatable {
@@ -36,6 +52,7 @@ struct BLENoiseSessionQueues {
     mutating func appendPrivateMessage(
         content: String,
         messageID: String,
+        composeTime: Date? = nil,
         for peerID: PeerID,
         expiresAt: Date = Date().addingTimeInterval(PrivateMessageRetention.lifetime),
         now: Date = Date()
@@ -45,7 +62,14 @@ struct BLENoiseSessionQueues {
         var messages = privateMessagesByPeerID[peer] ?? []
         messages.removeAll { $0.expiresAt < now }
         guard !messages.contains(where: { $0.messageID == messageID }) else { return }
-        messages.append(BLEPendingPrivateMessage(content: content, messageID: messageID, expiresAt: expiresAt))
+        messages.append(
+            BLEPendingPrivateMessage(
+                content: content,
+                messageID: messageID,
+                composeTime: composeTime,
+                expiresAt: expiresAt
+            )
+        )
         if messages.count > PrivateMessageRetention.maxMessagesPerPeer {
             messages.removeFirst()
         }
