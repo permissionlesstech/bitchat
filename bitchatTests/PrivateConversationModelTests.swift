@@ -10,6 +10,7 @@ import BitFoundation
 import Combine
 import CryptoKit
 import Foundation
+import Observation
 import Testing
 @testable import bitchat
 
@@ -1111,19 +1112,16 @@ struct PrivateConversationModelTests {
             // while keeping Persona B's restored favorites synchronized in NostrFollowsStore.
             let followsNoticeCount = CounterBox()
             let profileNoticeCount = CounterBox()
-            let followsObs = NotificationCenter.default.addObserver(
-                forName: NostrFollowsStore.didChangeNotification,
-                object: followsStore,
-                queue: nil
-            ) { _ in followsNoticeCount.increment() }
-            let profileObs = NotificationCenter.default.addObserver(
-                forName: NostrProfileStore.didChangeNotification,
-                object: profileStore,
-                queue: nil
-            ) { _ in profileNoticeCount.increment() }
-            defer {
-                NotificationCenter.default.removeObserver(followsObs)
-                NotificationCenter.default.removeObserver(profileObs)
+            withObservationTracking {
+                _ = followsStore.explicitFollows
+                _ = followsStore.allFollowedPubkeys
+            } onChange: {
+                followsNoticeCount.increment()
+            }
+            withObservationTracking {
+                _ = profileStore.ownProfile
+            } onChange: {
+                profileNoticeCount.increment()
             }
 
             let noiseB = Curve25519.KeyAgreement.PrivateKey()
@@ -3220,6 +3218,7 @@ struct PrivateConversationModelTests {
     }
 }
 
+@MainActor
 private struct RestoreCrossPersonaHarness {
     let keychain: KeychainManagerProtocol
     let idBridge: NostrIdentityBridge

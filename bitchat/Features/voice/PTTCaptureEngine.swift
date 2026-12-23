@@ -10,36 +10,36 @@ import Accelerate
 @preconcurrency import AVFoundation
 import BitLogger
 import Foundation
+import Synchronization
 
 /// Monotonic capture identity shared by main-actor lifecycle code and queued
 /// engine callbacks. Removing a notification observer does not cancel a block
 /// already enqueued on the main queue, so every callback must also prove it
 /// still belongs to the current hold before mutating capture state.
-final class PTTCaptureGeneration: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: UInt = 0
+final class PTTCaptureGeneration: Sendable {
+    private let value = Mutex<UInt>(0)
 
     func begin() -> UInt {
-        lock.withLock {
-            value &+= 1
-            return value
+        value.withLock { current in
+            current &+= 1
+            return current
         }
     }
 
     func invalidate() {
-        lock.withLock { value &+= 1 }
+        value.withLock { $0 &+= 1 }
     }
 
     func invalidate(ifCurrent generation: UInt) -> Bool {
-        lock.withLock {
-            guard value == generation else { return false }
-            value &+= 1
+        value.withLock { current in
+            guard current == generation else { return false }
+            current &+= 1
             return true
         }
     }
 
     func isCurrent(_ generation: UInt) -> Bool {
-        lock.withLock { value == generation }
+        value.withLock { $0 == generation }
     }
 }
 
@@ -78,9 +78,12 @@ final class PTTCaptureEngine: @unchecked Sendable {
     private var captureStart = Date()
     /// Whether `engine.start()` succeeded for the current capture
     /// (see `stopEngineIfStarted`).
+    private struct ObserverBox: @unchecked Sendable {
+        let value: NSObjectProtocol
+    }
+
     @MainActor private var engineStarted = false
-    private let configObserverLock = NSLock()
-    private var configChangeObserver: NSObjectProtocol?
+    private let configChangeObserver = Mutex<ObserverBox?>(nil)
     /// Called on the capture queue with each batch of encoded AAC frames.
     var onFrames: (([Data]) -> Void)?
     /// Called on the capture queue with normalized input loudness in `0...1`
@@ -98,13 +101,13 @@ final class PTTCaptureEngine: @unchecked Sendable {
     }
 
     deinit {
-        let observer = configObserverLock.withLock { () -> NSObjectProtocol? in
-            let current = configChangeObserver
-            configChangeObserver = nil
-            return current
+        let observer = configChangeObserver.withLock { current -> ObserverBox? in
+            let existing = current
+            current = nil
+            return existing
         }
         if let observer {
-            NotificationCenter.default.removeObserver(observer)
+            NotificationCenter.default.removeObserver(observer.value)
         }
     }
 
@@ -176,22 +179,27 @@ final class PTTCaptureEngine: @unchecked Sendable {
                 self?.handleInterruption(for: generation)
             }
         }
-        let previousObserver = configObserverLock.withLock { () -> NSObjectProtocol? in
-            let previous = configChangeObserver
-            configChangeObserver = observer
+        let observerBox = ObserverBox(value: observer)
+        let previousObserver = configChangeObserver.withLock { current -> ObserverBox? in
+            let previous = current
+            current = observerBox
             return previous
         }
         if let previousObserver {
-            NotificationCenter.default.removeObserver(previousObserver)
+            NotificationCenter.default.removeObserver(previousObserver.value)
         }
         engine.prepare()
         do {
             try engine.start()
         } catch {
             SecureLogger.error("PTT: capture engine failed to start (input: \(Int(inputFormat.sampleRate)) Hz, \(inputFormat.channelCount) ch): \(error)", category: .voice)
-            if let observer = configChangeObserver {
-                NotificationCenter.default.removeObserver(observer)
-                configChangeObserver = nil
+            let failedObserver = configChangeObserver.withLock { current -> ObserverBox? in
+                let existing = current
+                current = nil
+                return existing
+            }
+            if let failedObserver {
+                NotificationCenter.default.removeObserver(failedObserver.value)
             }
             engine.inputNode.removeTap(onBus: 0)
             queue.sync { self.teardown(deleteFile: true) }
@@ -263,13 +271,13 @@ final class PTTCaptureEngine: @unchecked Sendable {
     /// errors — a canceled-before-start hold must not touch the engine.
     @MainActor
     private func stopEngineIfStarted() {
-        let observer = configObserverLock.withLock { () -> NSObjectProtocol? in
-            let current = configChangeObserver
-            configChangeObserver = nil
-            return current
+        let observer = configChangeObserver.withLock { current -> ObserverBox? in
+            let existing = current
+            current = nil
+            return existing
         }
         if let observer {
-            NotificationCenter.default.removeObserver(observer)
+            NotificationCenter.default.removeObserver(observer.value)
         }
         guard engineStarted else { return }
         engineStarted = false

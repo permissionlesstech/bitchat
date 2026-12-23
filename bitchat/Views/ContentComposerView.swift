@@ -62,12 +62,14 @@ struct ContentComposerView: View {
     @Environment(ComposerAutocompleteModel.self) private var autocompleteModel
     @Environment(PrivateConversationModel.self) private var privateConversationModel
     @Environment(LocationChannelsModel.self) private var locationChannelsModel
-    private let bridgeService = BridgeService.shared
-    private let pttPreferences = PTTPreferences.shared
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appTheme) private var theme
     @Environment(\.layoutDirection) private var layoutDirection
     @ThemedPalette private var palette
+
+    private var bridgeService: BridgeService { viewServices.bridgeService }
+    private var pttPreferences: PTTPreferences { viewServices.pttPreferences }
 
     @Bindable var draftModel: ComposerDraftModel
     var isTextFieldFocused: FocusState<Bool>.Binding
