@@ -151,7 +151,7 @@ final class LocationNotesManager {
             }
         }
     }
-    /// Latest relay events that arrived while nobody viewed this place. They go
+    /// Newest relay events that arrived while nobody viewed this place. They go
     /// to the mesh when its Place Feed opens, as they are not fetched again.
     @ObservationIgnored private var deferredRelayEvents: [(event: NostrEvent, geohash: String)] = []
     private static let maxDeferredRelayEvents = 32
@@ -450,8 +450,13 @@ final class LocationNotesManager {
             return
         }
         deferredRelayEvents.append((event, geohash))
-        if deferredRelayEvents.count > Self.maxDeferredRelayEvents {
-            deferredRelayEvents.removeFirst()
+        // Drop the oldest post, not the first to arrive: relays send stored posts
+        // newest first, and the gateway passes on only recent ones.
+        if deferredRelayEvents.count > Self.maxDeferredRelayEvents,
+           let oldest = deferredRelayEvents.indices.min(by: {
+               deferredRelayEvents[$0].event.created_at < deferredRelayEvents[$1].event.created_at
+           }) {
+            deferredRelayEvents.remove(at: oldest)
         }
     }
 

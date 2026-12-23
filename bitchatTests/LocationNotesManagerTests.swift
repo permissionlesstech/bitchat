@@ -827,12 +827,12 @@ struct LocationNotesManagerTests {
             passedToMesh.append(event.content)
         }
         let author = try NostrIdentity.generate()
-        func receive(_ content: String) throws -> NostrEvent {
+        func receive(_ content: String, secondsAgo: TimeInterval = 0) throws -> NostrEvent {
             let event = try NostrProtocol.createGeohashTextNote(
                 content: content,
                 geohash: "u4pruydq",
                 senderIdentity: author,
-                createdAt: now
+                createdAt: now.addingTimeInterval(-secondsAgo)
             )
             storedHandler?(event)
             return event
@@ -840,16 +840,22 @@ struct LocationNotesManagerTests {
         let pool = LocationNotesPool(makeManager: { LocationNotesManager(geohash: $0, dependencies: deps) })
 
         let homeFeed = pool.acquire("u4pruydq")
-        _ = try receive("before")
         let deleted = try receive("deleted")
         pool.retractEvent(id: deleted.id, geohash: "u4pruydq")
-        #expect(homeFeed.notes.map(\.content) == ["before"])
+        // Relays send stored posts newest first, and more of them than are kept.
+        _ = try receive("before")
+        for hour in 1...40 {
+            _ = try receive("history \(hour)", secondsAgo: TimeInterval(hour) * 3_600)
+        }
+        #expect(homeFeed.notes.count == 41)
         #expect(passedToMesh.isEmpty)
 
-        // Opening the place passes on what arrived before, once.
+        // Opening the place passes on the newest of what arrived before, once:
+        // 32 posts are kept, and one of those was deleted.
         let placeFeed = pool.acquire("u4pruydq", forViewing: true)
         let secondWindow = pool.acquire("u4pruydq", forViewing: true)
-        #expect(passedToMesh == ["before"])
+        #expect(passedToMesh == ["before"] + (1...30).map { "history \($0)" })
+        passedToMesh = ["before"]
         _ = try receive("viewed")
         #expect(passedToMesh == ["before", "viewed"])
 
