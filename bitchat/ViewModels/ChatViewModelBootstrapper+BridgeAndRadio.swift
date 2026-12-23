@@ -188,35 +188,16 @@ extension ChatViewModelBootstrapper {
                 && viewModel.networkActivationAllowed
                 && viewModel.isNostrActivationAllowed()
         }
+        // Which relay connection carries which tags and drops is decided in
+        // one place: `bindRelayManager`. Bridge dedup is committed only after
+        // NIP-20 OK.
+        courier.bindRelayManager(NostrRelayManager.shared, subscriptionID: Self.courierDropSubscriptionID)
         // A geo/custom relay does not make a global courier drop durable.
         // Require an actually connected default (DM) relay and allowed Nostr
         // activation so `sendEvent` writes to at least one intended relay
         // instead of leaking traffic while Nostr or panic recovery is gated.
         courier.relaysConnected = { [weak viewModel] in
             viewModel?.isNostrDMRelayConnected() ?? false
-        }
-        courier.publishEvent = { event, completion in
-            // Default (DM) relays: drops need the standing global relay set,
-            // not geo relays — sender and recipient share no cell.
-            // This confirmed path never falls back to the volatile relay
-            // queue; bridge dedup is committed only after NIP-20 OK.
-            NostrRelayManager.shared.sendEventImmediately(event, completion: completion)
-        }
-        courier.openSubscription = { tagsHex in
-            NostrRelayManager.shared.unsubscribe(id: Self.courierDropSubscriptionID)
-            NostrRelayManager.shared.subscribe(
-                filter: .courierDrops(
-                    recipientTagsHex: tagsHex,
-                    since: Date().addingTimeInterval(-CourierEnvelope.maxLifetimeSeconds)
-                ),
-                id: Self.courierDropSubscriptionID,
-                handler: { event in
-                    BridgeCourierService.shared.handleDropEvent(event)
-                }
-            )
-        }
-        courier.closeSubscription = {
-            NostrRelayManager.shared.unsubscribe(id: Self.courierDropSubscriptionID)
         }
         let transport = viewModel.meshService
         courier.myNoiseKey = { [weak transport] in

@@ -47,7 +47,9 @@ struct BridgeCourierServiceTests {
 
         private(set) var publishedEvents: [NostrEvent] = []
         private(set) var openedSubscriptions: [[String]] = []
-        private(set) var closedSubscriptions = 0
+        private(set) var openedWatches: [BridgeCourierService.DropWatch] = []
+        private(set) var closedWatchKeys: [String] = []
+        var closedSubscriptions: Int { closedWatchKeys.count }
         private(set) var openedEnvelopes: [CourierEnvelope] = []
         private(set) var delivered: [(envelope: CourierEnvelope, peer: PeerID)] = []
         private(set) var sealRequests: [(content: String, messageID: String, key: Data)] = []
@@ -107,8 +109,11 @@ struct BridgeCourierServiceTests {
                     self.pendingPublishCompletions.append(completion)
                 }
             }
-            service.openSubscription = { [weak self] tags in self?.openedSubscriptions.append(tags) }
-            service.closeSubscription = { [weak self] in self?.closedSubscriptions += 1 }
+            service.openSubscription = { [weak self] watch in
+                self?.openedSubscriptions.append(watch.tagsHex)
+                self?.openedWatches.append(watch)
+            }
+            service.closeSubscription = { [weak self] watch in self?.closedWatchKeys.append(watch.key) }
             service.myNoiseKey = { [weak self] in self?.myKey }
             service.localVerifiedPeers = { [weak self] in self?.localPeers ?? [] }
             service.sealEnvelope = { [weak self] content, messageID, key in
@@ -809,45 +814,120 @@ struct BridgeCourierServiceTests {
 
     // MARK: - Subscription management
 
-    @Test func refreshSubscribesOwnCandidateTags() throws {
-        let fixture = Fixture()
+    private static func tagHex(_ key: Data, day: UInt32) -> String {
+        CourierEnvelope.recipientTag(noiseStaticKey: key, epochDay: day).hexEncodedString()
+    }
+
+    @Test func refreshSubscribesOwnTagsOfYesterdayAndTodayInSeparateWatches() throws {
+        let date = Date(timeIntervalSince1970: 1_750_000_000)
+        let today = CourierEnvelope.epochDay(for: date)
+        let fixture = Fixture(now: { date })
         fixture.service.refresh()
 
-        let tags = try #require(fixture.openedSubscriptions.last)
         let myKey = try #require(fixture.myKey)
-        let expected = Set(CourierEnvelope.candidateTags(noiseStaticKey: myKey, around: Date()).map { $0.hexEncodedString() })
-        #expect(Set(tags) == expected)
-        #expect(tags.count == 3) // adjacent UTC days
+        #expect(BridgeCourierService.watchedDays(around: date) == [today - 1, today])
+        #expect(fixture.openedWatches.map(\.key) == ["own-\(today - 1)", "own-\(today)"])
+        #expect(fixture.openedSubscriptions == [
+            [Self.tagHex(myKey, day: today - 1)],
+            [Self.tagHex(myKey, day: today)]
+        ])
+        #expect(fixture.service.myTagsHex == Set(fixture.openedSubscriptions.joined()))
+        // The relay sees a subscription ID made from the token, not the key.
+        #expect(Set(fixture.openedWatches.map(\.token)).count == 2)
+        // It also sees `since`. That value follows from the watched day alone,
+        // so it is the same on every device and does not tell a relay that
+        // two connections opened at the same moment belong together.
+        #expect(fixture.openedWatches.map(\.since) == [today - 1, today].map {
+            Date(timeIntervalSince1970: TimeInterval($0) * 86_400 - BridgeCourierService.Limits.watchSinceSlackSeconds)
+        })
     }
 
-    @Test func refreshAlsoWatchesLocalVerifiedPeers() throws {
-        let fixture = Fixture()
-        let peerKey = Fixture.randomKey()
-        fixture.localPeers = [(PeerID(str: "aabbccdd00112233"), peerKey)]
+    @Test func refreshWatchesLocalVerifiedPeersApartFromOwnTags() throws {
+        let date = Date(timeIntervalSince1970: 1_750_000_000)
+        let today = CourierEnvelope.epochDay(for: date)
+        let fixture = Fixture(now: { date })
+        let peerKeys = [Fixture.randomKey(), Fixture.randomKey()]
+        fixture.localPeers = [
+            (PeerID(str: "aabbccdd00112233"), peerKeys[0]),
+            (PeerID(str: "aabbccdd00112244"), peerKeys[1])
+        ]
 
         fixture.service.refresh()
 
-        let tags = try #require(fixture.openedSubscriptions.last)
-        #expect(tags.count == 6) // 3 own + 3 watched
+        let myKey = try #require(fixture.myKey)
+        #expect(fixture.openedWatches.map(\.key) == [
+            "own-\(today - 1)", "own-\(today)", "watch-\(today - 1)", "watch-\(today)"
+        ])
+        #expect(fixture.openedSubscriptions == [
+            [Self.tagHex(myKey, day: today - 1)],
+            [Self.tagHex(myKey, day: today)],
+            peerKeys.map { Self.tagHex($0, day: today - 1) }.sorted(),
+            peerKeys.map { Self.tagHex($0, day: today) }.sorted()
+        ])
     }
 
-    @Test func refreshClosesSubscriptionWhenBridgeOff() {
+    @Test func refreshDoesNotResubscribeAnUnchangedWatch() {
+        let date = Date(timeIntervalSince1970: 1_750_000_000)
+        let fixture = Fixture(now: { date })
+        fixture.service.refresh()
+        fixture.service.refresh()
+
+        #expect(fixture.openedSubscriptions.count == 2)
+        #expect(fixture.closedSubscriptions == 0)
+    }
+
+    @Test func refreshClosesEveryWatchWhenBridgeOff() {
         let fixture = Fixture()
         fixture.service.refresh()
-        #expect(fixture.openedSubscriptions.count == 1)
+        #expect(fixture.openedSubscriptions.count == 2)
 
         fixture.bridgeOn = false
         fixture.service.refresh()
-        #expect(fixture.closedSubscriptions == 1)
+        #expect(fixture.closedSubscriptions == 2)
+    }
+
+    @Test func dayChangeClosesTheOldestDayAndOpensTheNewOneWithoutTouchingTheOther() {
+        var date = Date(timeIntervalSince1970: 1_750_000_000)
+        let firstDay = CourierEnvelope.epochDay(for: date)
+        let fixture = Fixture(now: { date })
+        fixture.service.refresh()
+
+        date = date.addingTimeInterval(86_400)
+        fixture.service.refresh()
+
+        // The watch for the day in the middle keeps its subscription, and so
+        // its connection: it is not asked for again next to the new day's tag.
+        #expect(fixture.closedWatchKeys == ["own-\(firstDay - 1)"])
+        #expect(fixture.openedWatches.map(\.key) == [
+            "own-\(firstDay - 1)", "own-\(firstDay)", "own-\(firstDay + 1)"
+        ])
+    }
+
+    @Test func refreshTimerFiresOneSecondIntoTheNextUTCDay() throws {
+        // Ten minutes before the UTC day changes.
+        var date = Date(timeIntervalSince1970: 20_000 * 86_400 - 600)
+        let fixture = Fixture(now: { date })
+        fixture.service.refresh()
+        #expect(fixture.openedWatches.map(\.key) == ["own-19998", "own-19999"])
+
+        let dayChange = try #require(fixture.scheduledTimers.last)
+        #expect(dayChange.delay == 601)
+        date = date.addingTimeInterval(601)
+        dayChange.fire()
+
+        #expect(fixture.closedWatchKeys == ["own-19998"])
+        #expect(fixture.openedWatches.map(\.key) == ["own-19998", "own-19999", "own-20000"])
+        // Far from the next day change, the periodic refresh is the next timer.
+        #expect(fixture.scheduledTimers.last?.delay == BridgeCourierService.Limits.refreshIntervalSeconds)
     }
 
     @Test func announceDebounceSchedulesTrailingRefreshForPeersLearnedInsideWindow() throws {
         var date = Date(timeIntervalSince1970: 1_750_000_000)
         let fixture = Fixture(now: { date })
 
-        // Leading edge opens the own-tag subscription immediately.
+        // Leading edge opens the own-tag watches (yesterday, today) immediately.
         fixture.service.refreshAfterVerifiedAnnounce()
-        #expect(fixture.openedSubscriptions.count == 1)
+        #expect(fixture.openedSubscriptions.count == 2)
 
         // A second peer learned inside the debounce window must not wait for
         // the 30-minute periodic timer.
@@ -863,8 +943,98 @@ struct BridgeCourierServiceTests {
         date = date.addingTimeInterval(50)
         trailing.fire()
 
-        #expect(fixture.openedSubscriptions.count == 2)
-        #expect(fixture.openedSubscriptions.last?.count == 6)
+        // The peer's two day-tags open two more watches. The own-tag watches
+        // did not change and are not asked for again.
+        #expect(fixture.openedSubscriptions.count == 4)
+        #expect(fixture.openedWatches.suffix(2).allSatisfy { $0.key.hasPrefix("watch-") && $0.tagsHex.count == 1 })
+    }
+
+    // MARK: - Drop connections
+
+    @Test func dropConnectionsCloseOnlyAfterTheLastPublishReportsBack() throws {
+        let fixture = Fixture()
+        var closes = 0
+        fixture.service.closeDropConnections = { closes += 1 }
+        fixture.automaticPublishResult = nil
+        for messageID in ["m-1", "m-2"] {
+            let recipientKey = Fixture.randomKey()
+            fixture.sealResult = makeEnvelope(recipientKey: recipientKey)
+            fixture.service.depositDrop(content: "hello", messageID: messageID, recipientNoiseKey: recipientKey)
+        }
+        #expect(fixture.publishedEvents.count == 2)
+
+        // One relay answer is still outstanding: nothing is scheduled.
+        fixture.resolveNextPublish(true)
+        #expect(fixture.scheduledTimers.isEmpty)
+
+        fixture.resolveNextPublish(true)
+        let linger = try #require(fixture.scheduledTimers.last)
+        #expect(fixture.scheduledTimers.count == 1)
+        #expect(linger.delay == BridgeCourierService.Limits.dropConnectionLingerSeconds)
+        #expect(closes == 0)
+        linger.fire()
+        #expect(closes == 1)
+    }
+
+    @Test func failedPublishKeepsTheDropConnectionsOpenForItsRetry() throws {
+        var date = Date(timeIntervalSince1970: 1_750_000_000)
+        let fixture = Fixture(now: { date })
+        var closes = 0
+        fixture.service.closeDropConnections = { closes += 1 }
+        fixture.automaticPublishResult = nil
+        let recipientKey = Fixture.randomKey()
+        fixture.sealResult = makeEnvelope(recipientKey: recipientKey)
+
+        // No relay accepted the drop, for example because the relays took
+        // too long to connect.
+        fixture.service.depositDrop(content: "hello", messageID: "m-1", recipientNoiseKey: recipientKey)
+        fixture.resolveNextPublish(false)
+        let retryWindow = try #require(fixture.scheduledTimers.last)
+        #expect(retryWindow.delay == BridgeCourierService.Limits.failedDropRetryWindowSeconds)
+
+        // The owner deposits it again two minutes later, as the message
+        // router's sweep does, and a relay accepts it.
+        date = date.addingTimeInterval(120)
+        fixture.service.depositDrop(content: "hello", messageID: "m-1", recipientNoiseKey: recipientKey)
+        #expect(fixture.publishedEvents.count == 2)
+        fixture.resolveNextPublish(true)
+
+        // The connections were still open for it, and close when the window ends.
+        let afterRetry = try #require(fixture.scheduledTimers.last)
+        #expect(afterRetry.delay == BridgeCourierService.Limits.failedDropRetryWindowSeconds - 120)
+        retryWindow.fire()
+        #expect(closes == 0)
+        afterRetry.fire()
+        #expect(closes == 1)
+    }
+
+    @Test func dropPublishedDuringTheLingerKeepsTheConnectionsOpen() throws {
+        let fixture = Fixture()
+        var closes = 0
+        fixture.service.closeDropConnections = { closes += 1 }
+        fixture.automaticPublishResult = nil
+        func deposit(_ messageID: String) {
+            let recipientKey = Fixture.randomKey()
+            fixture.sealResult = makeEnvelope(recipientKey: recipientKey)
+            fixture.service.depositDrop(content: "hello", messageID: messageID, recipientNoiseKey: recipientKey)
+        }
+
+        deposit("m-1")
+        fixture.resolveNextPublish(true)
+        let firstLinger = try #require(fixture.scheduledTimers.last)
+
+        // A second drop goes out before the linger ends.
+        deposit("m-2")
+        firstLinger.fire()
+        #expect(closes == 0)
+
+        fixture.resolveNextPublish(true)
+        let secondLinger = try #require(fixture.scheduledTimers.last)
+        // The first timer is stale by now, whenever it fires.
+        firstLinger.fire()
+        #expect(closes == 0)
+        secondLinger.fire()
+        #expect(closes == 1)
     }
 
     // MARK: - Inbound drops
