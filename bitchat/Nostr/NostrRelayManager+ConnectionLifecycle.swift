@@ -524,6 +524,7 @@ extension NostrRelayManager {
         if !dependencies.activationAllowed() {
             return
         }
+        forgetUnusedContactListedRelays()
 
         if shouldUseTor && handleTorCircuitRotationAndStallRecovery(afterFailureOf: poolKey) {
             return

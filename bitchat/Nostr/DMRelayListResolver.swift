@@ -8,6 +8,7 @@
 // For more information, see <https://unlicense.org>
 //
 
+import Combine
 import Foundation
 import Tor
 
@@ -36,6 +37,9 @@ final class DMRelayListResolver {
         /// was reachable, and that must not count as "this contact has no list".
         var isLookupRelayConnected: @MainActor () -> Bool
         var publish: @MainActor (_ wrap: NostrEvent, _ relayURLs: [String]) -> Void
+        /// Closes the connections for lookups and copies. Requests and copies
+        /// that wait for one of them are dropped.
+        var closeConnections: @MainActor () -> Void
         var isStealth: @MainActor () -> Bool
         var now: () -> Date
 
@@ -60,6 +64,10 @@ final class DMRelayListResolver {
                     )
                 },
                 publish: { manager().sendGiftWrap($0, toContactListedRelays: $1) },
+                closeConnections: {
+                    manager().disconnectIsolationContext(.dmRelayListLookup)
+                    manager().disconnectIsolationContext(.contactListedGiftWrapSend)
+                },
                 isStealth: { PrivacyModeSettings.mode == .stealth },
                 now: Date.init
             )
@@ -82,10 +90,35 @@ final class DMRelayListResolver {
     private let store: NostrPeerInteropStore
     private var lookups: [String: Lookup] = [:]
     private var recentLookups = BoundedCache<String, Void>(capacity: 1024, ttl: lookupCooldownSeconds)
+    private var privacyModeChanges: AnyCancellable?
 
-    init(dependencies: Dependencies = .live(), store: NostrPeerInteropStore = .shared) {
+    init(
+        dependencies: Dependencies = .live(),
+        store: NostrPeerInteropStore = .shared,
+        notificationCenter: NotificationCenter = .default
+    ) {
         self.dependencies = dependencies
         self.store = store
+        privacyModeChanges = Self.observePrivacyMode(center: notificationCenter, resolver: self)
+    }
+
+    private nonisolated static func observePrivacyMode(
+        center: NotificationCenter,
+        resolver: DMRelayListResolver
+    ) -> AnyCancellable {
+        center
+            .publisher(for: PrivacyModeSettings.didChangeNotification)
+            .sink { [weak resolver] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        resolver?.stopInStealthMode()
+                    }
+                } else {
+                    Task { @MainActor [weak resolver] in
+                        resolver?.stopInStealthMode()
+                    }
+                }
+            }
     }
 
     /// Sends `wrap` to the relays that `recipientHex` lists. When a lookup is
@@ -114,6 +147,18 @@ final class DMRelayListResolver {
     /// Forgets every lookup and held wrap. The lists are in `store`, which has
     /// its own reset.
     func resetForPanic() {
+        dropLookups()
+    }
+
+    /// A lookup or a copy can still wait for its connection when Stealth Mode
+    /// starts. Both name the contact to a relay, so neither may go out later.
+    private func stopInStealthMode() {
+        guard dependencies.isStealth() else { return }
+        dropLookups()
+        dependencies.closeConnections()
+    }
+
+    private func dropLookups() {
         let ids = lookups.values.map(\.id)
         lookups.removeAll()
         recentLookups.removeAll()

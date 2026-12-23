@@ -100,11 +100,15 @@ extension NostrRelayManager {
                     return
                 }
                 SecureLogger.debug("🧹 Closing quiet gift-wrap pool: \(poolKey.pipelineKey)", category: .nostr)
-                self.dropRelayPools([poolKey])
-                if !self.relayStates.contains(where: { $0.isolationContext == poolKey.context }) {
-                    self.dependencies.evictSessionForContext?(poolKey.context)
-                }
+                self.dropGiftWrapSendPools([poolKey], in: poolKey.context)
             }
+        }
+    }
+
+    private func dropGiftWrapSendPools(_ poolKeys: Set<RelayPoolKey>, in context: TorURLSession.IsolationContext) {
+        dropRelayPools(poolKeys)
+        if !relayStates.contains(where: { $0.isolationContext == context }) {
+            dependencies.evictSessionForContext?(context)
         }
     }
 
@@ -162,6 +166,19 @@ extension NostrRelayManager {
             to: Array(targets.prefix(Self.maxContactListedRelays)),
             isolationContext: .contactListedGiftWrapSend
         )
+    }
+
+    /// Forgets listed relays that have no connection and no copy to send. Each
+    /// contact brings relays of their own, so the failed ones would add up, and
+    /// a reconnect of all pools would try every one of them again.
+    func forgetUnusedContactListedRelays() {
+        let now = dependencies.now()
+        messageQueue.removeAll { isPendingSendExpired(enqueuedAt: $0.enqueuedAt, now: now) }
+        let unused = relayIndexByKey.keys.filter {
+            $0.context == .contactListedGiftWrapSend && connections[$0] == nil && isRelayPoolIdle($0)
+        }
+        guard !unused.isEmpty else { return }
+        dropGiftWrapSendPools(Set(unused), in: .contactListedGiftWrapSend)
     }
 
     /// A contact chooses the relays on their list, so a listed relay can be

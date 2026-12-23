@@ -625,6 +625,7 @@ final class NostrRelayManager {
     /// Connect to all configured relays
     func connect() {
         guard dependencies.activationAllowed() else { return }
+        forgetUnusedContactListedRelays()
         let keys = relayStates.map { RelayPoolKey(url: $0.url, context: $0.isolationContext) }
         connectToRelayPools(keys, shouldLog: true)
     }
@@ -657,6 +658,7 @@ final class NostrRelayManager {
     /// Retries failed pools in `context` only, or in every context when nil.
     func recoverFailedRelays(in context: TorURLSession.IsolationContext?) {
         guard dependencies.activationAllowed() else { return }
+        forgetUnusedContactListedRelays()
         var recoveredKeys: [RelayPoolKey] = []
         for index in relayStates.indices {
             let key = RelayPoolKey(url: relayStates[index].url, context: relayStates[index].isolationContext)
@@ -701,6 +703,7 @@ final class NostrRelayManager {
     func handleTorWillRestart() {
         guard shouldUseTor else { return }
         disconnect(preservingPendingEOSE: true)
+        forgetUnusedContactListedRelays()
         for index in relayStates.indices {
             relayStates[index].reconnectAttempts = 0
             relayStates[index].nextReconnectTime = nil

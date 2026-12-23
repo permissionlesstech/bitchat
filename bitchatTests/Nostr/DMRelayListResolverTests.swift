@@ -138,6 +138,29 @@ struct DMRelayListResolverTests {
         #expect(world.published.isEmpty)
     }
 
+    @Test("Stealth Mode closes a running lookup and the relay connections, Everyday Mode keeps them")
+    func stealthModeClosesARunningLookup() throws {
+        let world = World()
+        let contact = try NostrIdentity.generate()
+        world.resolver.deliver(try makeWrap(to: contact), toRelaysListedBy: contact.publicKeyHex)
+        let lookup = try #require(world.lookups.first)
+
+        world.notificationCenter.post(name: PrivacyModeSettings.didChangeNotification, object: nil)
+        #expect(world.unsubscribed.isEmpty)
+        #expect(world.timesConnectionsClosed == 0)
+
+        world.isStealth = true
+        world.notificationCenter.post(name: PrivacyModeSettings.didChangeNotification, object: nil)
+        #expect(world.unsubscribed == [lookup.id])
+        #expect(world.timesConnectionsClosed == 1)
+
+        // The waiting message does not come back with Everyday Mode.
+        world.isStealth = false
+        lookup.handler(try makeList([relayA], by: contact, at: 100))
+        lookup.onEOSE()
+        #expect(world.published.isEmpty)
+    }
+
     @Test("A panic wipe during a lookup drops the waiting messages and closes the lookup")
     func panicWipeDuringLookup() throws {
         let world = World()
@@ -251,6 +274,8 @@ private final class World {
     private(set) var lookups: [Lookup] = []
     private(set) var unsubscribed: [String] = []
     private(set) var published: [Copy] = []
+    private(set) var timesConnectionsClosed = 0
+    let notificationCenter = NotificationCenter()
     var isLookupRelayConnected = true
     var isStealth = false
     var endsLookupsAtOnce = false
@@ -269,9 +294,11 @@ private final class World {
             },
             isLookupRelayConnected: { [unowned self] in isLookupRelayConnected },
             publish: { [unowned self] wrap, relays in published.append(Copy(wrap, relays)) },
+            closeConnections: { [unowned self] in timesConnectionsClosed += 1 },
             isStealth: { [unowned self] in isStealth },
             now: { [unowned self] in now }
         ),
-        store: store
+        store: store,
+        notificationCenter: notificationCenter
     )
 }

@@ -689,22 +689,18 @@ struct GiftWrapSendCircuitTests {
     func turningTorOffStopsReconnectToPrivateRelay() async throws {
         let publicRelay = "wss://public.example.com"
         let privateRelay = "wss://private.example.com"
-        let harness = WrapRelayHarness(relayDirectory: [publicRelay])
-        let wrap = try harness.makeWrap()
-        harness.manager.sendGiftWrap(wrap, toContactListedRelays: [privateRelay, publicRelay])
-        let published = await TestHelpers.waitUntil(
-            { harness.registry.connections(publishing: wrap.id).count == 2 },
-            timeout: TestConstants.settleTimeout
+        let harness = WrapRelayHarness(
+            relayDirectory: [publicRelay],
+            stallsHandshake: { $0 == .contactListedGiftWrapSend }
         )
-        try #require(published)
+        harness.manager.sendGiftWrap(try harness.makeWrap(), toContactListedRelays: [privateRelay, publicRelay])
+        let opening = [privateRelay, publicRelay].compactMap(harness.registry.connection(to:))
+        try #require(opening.count == 2)
 
-        harness.registry.connections(publishing: wrap.id).forEach { $0.failReceive(URLError(.networkConnectionLost)) }
+        // The relays fail before they get the copy, so it still waits.
+        opening.forEach { $0.failReceive(URLError(.networkConnectionLost)) }
         let dropped = await TestHelpers.waitUntil(
-            {
-                harness.manager.relays
-                    .filter { $0.isolationContext == .contactListedGiftWrapSend }
-                    .allSatisfy { $0.reconnectAttempts == 1 }
-            },
+            { harness.listedRelays().allSatisfy { $0.reconnectAttempts == 1 } },
             timeout: TestConstants.settleTimeout
         )
         try #require(dropped)
@@ -722,18 +718,12 @@ struct GiftWrapSendCircuitTests {
     @Test("A dead listed relay keeps its backoff and leaves the quick retry to the default relays")
     @MainActor
     func deadListedRelayKeepsItsBackoff() async throws {
-        let harness = WrapRelayHarness()
+        let harness = WrapRelayHarness(stallsHandshake: { $0 == .contactListedGiftWrapSend })
         let account = try NostrIdentity.generate()
         let listed = "wss://inbox.example.com"
         try await harness.openInbox(for: account, id: "chat-messages", context: .nostrDM)
-        let first = try harness.makeWrap()
-        harness.manager.sendGiftWrap(first, toContactListedRelays: [listed])
-        let published = await TestHelpers.waitUntil(
-            { harness.registry.isPublished(first.id) },
-            timeout: TestConstants.settleTimeout
-        )
-        try #require(published)
-        harness.registry.connections(publishing: first.id).forEach { $0.failReceive(URLError(.networkConnectionLost)) }
+        harness.manager.sendGiftWrap(try harness.makeWrap(), toContactListedRelays: [listed])
+        try #require(harness.registry.connection(to: listed)).failReceive(URLError(.networkConnectionLost))
         let backedOff = await TestHelpers.waitUntil(
             { harness.manager.relays.contains { $0.url == listed && $0.reconnectAttempts == 1 } },
             timeout: TestConstants.settleTimeout
@@ -744,6 +734,110 @@ struct GiftWrapSendCircuitTests {
 
         #expect(harness.registry.connectionCount(to: listed) == 1)
         #expect(harness.manager.lastSendTriggeredRecoveryAt == nil)
+    }
+
+    @Test(
+        "A disconnected listed relay is retried while a copy waits for it, and then forgotten",
+        arguments: [true, false]
+    )
+    @MainActor
+    func listedRelayIsForgottenWhenNoCopyWaits(afterNetworkChange: Bool) async throws {
+        let harness = WrapRelayHarness(stallsHandshake: { $0 == .contactListedGiftWrapSend })
+        let manager = harness.manager
+        let live = "wss://live.example.com"
+        let dead = "wss://dead.example.com"
+        let wrap = try harness.makeWrap()
+        manager.sendGiftWrap(wrap, toContactListedRelays: [live, dead])
+        let liveConnection = try #require(harness.registry.connection(to: live))
+        liveConnection.completeHandshake()
+        let published = await TestHelpers.waitUntil(
+            { harness.registry.isPublished(wrap.id) && manager.inFlightFireAndForgetWrites.isEmpty },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(published)
+
+        // Both connections fail. Only the dead relay did not get its copy.
+        liveConnection.failReceive(URLError(.networkConnectionLost))
+        try #require(harness.registry.connection(to: dead)).failReceive(URLError(.networkConnectionLost))
+        let liveForgotten = await TestHelpers.waitUntil(
+            { harness.listedRelays().map(\.url) == [dead] && harness.listedRelays()[0].reconnectAttempts == 1 },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(liveForgotten)
+        manager.recoverFailedRelays()
+        #expect(harness.registry.connectionCount(to: live) == 1)
+        #expect(harness.registry.connectionCount(to: dead) == 2)
+
+        // The copy expires while the relay is down.
+        try #require(harness.registry.connection(to: dead)).failReceive(URLError(.networkConnectionLost))
+        let failedAgain = await TestHelpers.waitUntil(
+            { harness.listedRelays().map(\.reconnectAttempts) == [1] },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(failedAgain)
+        harness.clock.offset = TransportConfig.nostrPendingSendTTLSeconds
+        if afterNetworkChange {
+            manager.resetForNetworkRecovery()
+        } else {
+            manager.recoverFailedRelays()
+        }
+
+        #expect(harness.listedRelays().isEmpty)
+        #expect(harness.registry.connectionCount(to: dead) == 2)
+    }
+
+    @Test("A Tor restart does not open a listed relay again when no copy waits for it")
+    @MainActor
+    func torRestartForgetsAnUnusedListedRelay() async throws {
+        let harness = WrapRelayHarness()
+        let manager = harness.manager
+        let listed = "wss://inbox.example.com"
+        let wrap = try harness.makeWrap()
+        manager.sendGiftWrap(wrap, toContactListedRelays: [listed])
+        let published = await TestHelpers.waitUntil(
+            { harness.registry.isPublished(wrap.id) },
+            timeout: TestConstants.settleTimeout
+        )
+        try #require(published)
+
+        manager.handleTorWillRestart()
+
+        #expect(harness.listedRelays().isEmpty)
+        #expect(!manager.pendingTorConnectionKeys.contains { $0.context == .contactListedGiftWrapSend })
+    }
+
+    @Test("Stealth Mode drops a lookup and a copy that still wait for their connection")
+    @MainActor
+    func stealthModeDropsWaitingLookupAndCopy() throws {
+        let contexts: Set<TorURLSession.IsolationContext> = [.dmRelayListLookup, .contactListedGiftWrapSend]
+        let harness = WrapRelayHarness(stallsHandshake: { contexts.contains($0) })
+        let manager = harness.manager
+        let stealth = WrapRelayHarness.Setting(isOn: false)
+        let center = NotificationCenter()
+        var dependencies = DMRelayListResolver.Dependencies.live(manager: { manager })
+        dependencies.isStealth = { stealth.isOn }
+        let resolver = DMRelayListResolver(
+            dependencies: dependencies,
+            store: NostrPeerInteropStore(),
+            notificationCenter: center
+        )
+        let contact = try NostrIdentity.generate()
+        resolver.deliver(try harness.makeWrap(), toRelaysListedBy: contact.publicKeyHex)
+        manager.sendGiftWrap(try harness.makeWrap(), toContactListedRelays: ["wss://inbox.example.com"])
+        let opening = harness.registry.allConnections().filter { contexts.contains($0.context) }
+        try #require(opening.count == manager.defaultRelays.count + 1)
+        try #require(manager.messageQueue.count == 1)
+
+        stealth.isOn = true
+        center.post(name: PrivacyModeSettings.didChangeNotification, object: nil)
+
+        #expect(manager.messageQueue.isEmpty)
+        #expect(!manager.pendingSubscriptions.keys.contains { contexts.contains($0.context) })
+        #expect(opening.allSatisfy { $0.cancelCount == 1 })
+        // Nothing is left that a network change could open again.
+        manager.resetForNetworkRecovery()
+        #expect(harness.registry.allConnections().filter { contexts.contains($0.context) }.count == opening.count)
+        withExtendedLifetime(resolver) {}
     }
 
     @Test("Each inbox context has gift-wrap contexts of its own")
@@ -779,14 +873,23 @@ struct GiftWrapSendCircuitTests {
 /// a test can see which connection carried which frame.
 @MainActor
 private final class WrapRelayHarness {
-    /// The user's Tor setting.
-    final class TorSetting {
-        var isOn = true
+    /// A setting that the user changes during a test.
+    final class Setting {
+        var isOn: Bool
+
+        init(isOn: Bool) {
+            self.isOn = isOn
+        }
+    }
+
+    final class Clock {
+        var offset: TimeInterval = 0
     }
 
     let registry: WrapSessionRegistry
     let scheduler: ManualRelayScheduler
-    let tor: TorSetting
+    let tor: Setting
+    let clock: Clock
     let manager: NostrRelayManager
 
     init(
@@ -795,10 +898,12 @@ private final class WrapRelayHarness {
     ) {
         let registry = WrapSessionRegistry(stallsHandshake: stallsHandshake)
         let scheduler = ManualRelayScheduler()
-        let tor = TorSetting()
+        let tor = Setting(isOn: true)
+        let clock = Clock()
         self.registry = registry
         self.scheduler = scheduler
         self.tor = tor
+        self.clock = clock
         self.manager = NostrRelayManager(
             dependencies: NostrRelayManagerDependencies(
                 activationAllowed: { true },
@@ -813,7 +918,7 @@ private final class WrapRelayHarness {
                 awaitTorReady: { $0(true) },
                 makeSession: { registry.session(for: .nostrDM) },
                 scheduleAfter: { delay, action in scheduler.schedule(delay, action) },
-                now: { Date() },
+                now: { Date().addingTimeInterval(clock.offset) },
                 jitterUnit: { 0.5 },
                 notificationCenter: NotificationCenter(),
                 customRelays: { [] },
@@ -823,6 +928,11 @@ private final class WrapRelayHarness {
         )
         // A stalled handshake stays stalled until the test completes it.
         manager.connectPingTimeoutSeconds = 0
+    }
+
+    /// The relays the manager knows from contacts' lists.
+    func listedRelays() -> [NostrRelayManager.Relay] {
+        manager.relays.filter { $0.isolationContext == .contactListedGiftWrapSend }
     }
 
     func makeWrap() throws -> NostrEvent {
@@ -934,6 +1044,11 @@ private final class WrapSessionRegistry: @unchecked Sendable {
 
     func connections(publishing eventID: String) -> [WrapMockConnection] {
         allConnections().filter { $0.sentEventIDs().contains(eventID) }
+    }
+
+    /// The newest connection to `url`.
+    func connection(to url: String) -> WrapMockConnection? {
+        allConnections().last { $0.url == url }
     }
 
     func connectionCount(to url: String) -> Int {
