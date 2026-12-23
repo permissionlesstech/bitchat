@@ -3216,6 +3216,7 @@ struct PrivateConversationModelTests {
     }
 }
 
+@MainActor
 private struct RestoreCrossPersonaHarness {
     let keychain: KeychainManagerProtocol
     let idBridge: NostrIdentityBridge
