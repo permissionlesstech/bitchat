@@ -813,7 +813,8 @@ struct LocationNotesManagerTests {
     func pool_passesRelayPostsToMeshOnlyWhileThePlaceIsViewed() throws {
         var storedHandler: ((NostrEvent) -> Void)?
         var passedToMesh: [String] = []
-        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        var now = start
         var deps = LocationNotesDependencies(
             relayLookup: { _, _ in ["wss://relay.one"] },
             subscribe: { _, _, _, handler, _ in storedHandler = handler },
@@ -827,11 +828,12 @@ struct LocationNotesManagerTests {
             passedToMesh.append(event.content)
         }
         let author = try NostrIdentity.generate()
-        func receive(_ content: String, secondsAgo: TimeInterval = 0) throws -> NostrEvent {
+        func receive(_ content: String, secondsAgo: TimeInterval = 0, expiresAt: Date? = nil) throws -> NostrEvent {
             let event = try NostrProtocol.createGeohashTextNote(
                 content: content,
                 geohash: "u4pruydq",
                 senderIdentity: author,
+                expiresAt: expiresAt,
                 createdAt: now.addingTimeInterval(-secondsAgo)
             )
             storedHandler?(event)
@@ -842,6 +844,12 @@ struct LocationNotesManagerTests {
         let homeFeed = pool.acquire("u4pruydq")
         let deleted = try receive("deleted")
         pool.retractEvent(id: deleted.id, geohash: "u4pruydq")
+        // These expire before the place is opened, the first ones while others arrive.
+        for index in 1...5 {
+            _ = try receive("expires soon \(index)", expiresAt: start.addingTimeInterval(30))
+        }
+        _ = try receive("expires later", expiresAt: start.addingTimeInterval(90))
+        now = start.addingTimeInterval(60)
         // Relays send stored posts newest first, and more of them than are kept.
         _ = try receive("before")
         for index in 1...40 {
@@ -852,14 +860,15 @@ struct LocationNotesManagerTests {
             _ = try receive("future \(index)", secondsAgo: -3_600)
             _ = try receive("old \(index)", secondsAgo: 3_600)
         }
-        #expect(homeFeed.notes.count == 107)
+        #expect(homeFeed.notes.filter { !$0.content.hasPrefix("expires") }.count == 107)
         #expect(passedToMesh.isEmpty)
+        now = start.addingTimeInterval(120)
 
         // Opening the place passes on the newest of what arrived before, once:
-        // 32 posts are kept, and one of those was deleted.
+        // 32 posts are kept, of which one was deleted and one has expired.
         let placeFeed = pool.acquire("u4pruydq", forViewing: true)
         let secondWindow = pool.acquire("u4pruydq", forViewing: true)
-        #expect(passedToMesh == ["before"] + (1...30).map { "history \($0)" })
+        #expect(passedToMesh == ["before"] + (1...29).map { "history \($0)" })
         passedToMesh = ["before"]
         _ = try receive("viewed")
         #expect(passedToMesh == ["before", "viewed"])

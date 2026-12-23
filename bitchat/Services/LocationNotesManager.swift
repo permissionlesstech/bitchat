@@ -144,6 +144,7 @@ final class LocationNotesManager {
     @ObservationIgnored var isBeingViewed = false {
         didSet {
             guard isBeingViewed, !oldValue else { return }
+            dropExpiredDeferredEvents()
             let deferred = deferredRelayEvents
             deferredRelayEvents.removeAll()
             for item in deferred where !deletedEventIDs.contains(item.event.id.lowercased()) {
@@ -453,6 +454,7 @@ final class LocationNotesManager {
         // date, so one far in the past or future must not take a place here.
         let age = dependencies.now().timeIntervalSince1970 - TimeInterval(event.created_at)
         guard abs(age) <= GatewayService.Limits.maxEventAgeSeconds else { return }
+        dropExpiredDeferredEvents()
         deferredRelayEvents.append((event, geohash))
         // Drop the oldest post, not the first to arrive: relays send stored posts
         // newest first.
@@ -461,6 +463,17 @@ final class LocationNotesManager {
                deferredRelayEvents[$0].event.created_at < deferredRelayEvents[$1].event.created_at
            }) {
             deferredRelayEvents.remove(at: oldest)
+        }
+    }
+
+    /// A post can reach its NIP-40 expiration while it waits, and receivers drop it then.
+    private func dropExpiredDeferredEvents() {
+        let now = dependencies.now()
+        deferredRelayEvents.removeAll { item in
+            item.event.tags.contains { tag in
+                tag.count >= 2 && tag[0].lowercased() == "expiration"
+                    && NostrProtocol.parseExpirationDate(from: tag[1]).map { $0 <= now } == true
+            }
         }
     }
 
