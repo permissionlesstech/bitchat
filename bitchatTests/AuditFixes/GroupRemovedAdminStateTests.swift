@@ -335,6 +335,150 @@ struct GroupRemovedAdminStateTests {
         expectCreatorsState(on: device, epoch: joinedEpoch + 1)
     }
 
+    // MARK: - Every order of arrival
+
+    private struct Delivery {
+        let sender: Identity
+        let payload: Data
+    }
+
+    private func deliver(_ deliveries: [Delivery], to coordinator: ChatGroupCoordinator) {
+        for delivery in deliveries {
+            coordinator.handleGroupKeyUpdatePayload(from: delivery.sender.peerID, payload: delivery.payload)
+        }
+    }
+
+    private func everyOrder(of deliveries: [Delivery]) -> [[Delivery]] {
+        guard deliveries.count > 1 else { return [deliveries] }
+        return deliveries.indices.flatMap { index -> [[Delivery]] in
+            var others = deliveries
+            let first = others.remove(at: index)
+            return everyOrder(of: others).map { [first] + $0 }
+        }
+    }
+
+    @Test("A co-admin's change after the removal wins over the removed admin's state of the same epoch, in every order")
+    func removedAdminsLosingStateDoesNotCount() throws {
+        let coAdminKey = Data(repeating: 0x05, count: 32)
+        let deliveries = [
+            Delivery(sender: creator, payload: try removal(epoch: joinedEpoch + 1)),
+            Delivery(sender: formerAdmin, payload: try formerAdminState(epoch: joinedEpoch + 2, key: formerAdminKey)),
+            Delivery(sender: coAdmin, payload: try state(
+                epoch: joinedEpoch + 2,
+                key: coAdminKey,
+                members: [creator, coAdmin, me],
+                admins: [creator, coAdmin],
+                signedBy: coAdmin
+            ))
+        ]
+        for order in everyOrder(of: deliveries) {
+            let (device, coordinator) = try makeJoinedDevice()
+            deliver(order, to: coordinator)
+
+            let group = device.groupStore.group(withID: groupID)
+            let names = order.map(\.sender.nickname).joined(separator: ", ")
+            #expect(group?.epoch == joinedEpoch + 2, "\(names)")
+            #expect(device.groupStore.key(forGroupID: groupID) == coAdminKey, "\(names)")
+            #expect(group?.isAdmin(fingerprint: formerAdmin.fingerprint) == false, "\(names)")
+        }
+    }
+
+    @Test("A repeat of the removal wins when the removed admin's smaller key replaced a co-admin's state")
+    func repeatedRemovalOutranksTheRemovedAdminsSmallerKey() throws {
+        let (device, coordinator) = try makeJoinedDevice()
+        // The co-admin changes the group before it hears of the removal, so
+        // its state still names the former admin.
+        let unaware = try state(
+            epoch: joinedEpoch + 2,
+            key: formerAdminKey,
+            members: everyone,
+            admins: [creator, formerAdmin, coAdmin],
+            signedBy: coAdmin
+        )
+        let removal = try removal(epoch: joinedEpoch + 1)
+        coordinator.handleGroupKeyUpdatePayload(from: coAdmin.peerID, payload: unaware)
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: removal)
+        coordinator.handleGroupKeyUpdatePayload(
+            from: formerAdmin.peerID,
+            payload: try formerAdminState(epoch: joinedEpoch + 2, key: smallestKey)
+        )
+        #expect(device.groupStore.key(forGroupID: groupID) == smallestKey)
+
+        // The creator sends its state again on every new session.
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: removal)
+
+        expectCreatorsState(on: device, epoch: joinedEpoch + 1)
+    }
+
+    @Test("After the creator gives the role back, an old removal no longer counts, in every order")
+    func oldRemovalDoesNotUndoTheCreatorsLaterState() throws {
+        let laterKey = Data(repeating: 0xEE, count: 32)
+        let adminsState = Delivery(
+            sender: formerAdmin,
+            payload: try formerAdminState(epoch: joinedEpoch + 3, key: formerAdminKey)
+        )
+        let deliveries = [
+            Delivery(sender: creator, payload: try removal(epoch: joinedEpoch + 1)),
+            Delivery(sender: creator, payload: try state(
+                epoch: joinedEpoch + 2,
+                key: laterKey,
+                members: everyone,
+                admins: [creator, formerAdmin, coAdmin],
+                signedBy: creator
+            )),
+            adminsState
+        ]
+        for order in everyOrder(of: deliveries) {
+            let (device, coordinator) = try makeJoinedDevice()
+            deliver(order, to: coordinator)
+            // Admins send their state again on every new session.
+            deliver([adminsState], to: coordinator)
+
+            #expect(device.groupStore.group(withID: groupID)?.epoch == joinedEpoch + 3)
+            #expect(device.groupStore.key(forGroupID: groupID) == formerAdminKey)
+
+            // A new removal still wins, at the same epoch and with a larger key.
+            coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: try removal(epoch: joinedEpoch + 3))
+            expectCreatorsState(on: device, epoch: joinedEpoch + 3)
+        }
+    }
+
+    @Test("Many changes by a co-admin on top of the removed admin's state do not hide that state")
+    func removalOutranksTheRemovedAdminsStateUnderManyLaterChanges() throws {
+        let (device, coordinator) = try makeJoinedDevice()
+        coordinator.handleGroupKeyUpdatePayload(
+            from: formerAdmin.peerID,
+            payload: try formerAdminState(epoch: joinedEpoch + 2, key: formerAdminKey)
+        )
+        let lastEpoch = try rotateManyTimes(by: coAdmin, after: joinedEpoch + 2, members: everyone, on: coordinator)
+        #expect(device.groupStore.group(withID: groupID)?.epoch == lastEpoch)
+
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: try removal(epoch: joinedEpoch + 1))
+
+        expectCreatorsState(on: device, epoch: joinedEpoch + 1)
+    }
+
+    /// Lets `admin` sign more states than a device remembers. Each one names
+    /// everyone but `me` as an admin. Returns the epoch of the last one.
+    private func rotateManyTimes(
+        by admin: Identity,
+        after epoch: UInt32,
+        members: [Identity],
+        on coordinator: ChatGroupCoordinator
+    ) throws -> UInt32 {
+        let count = UInt32(GroupStore.StateLineage.maxSteps) + 8
+        for ahead in 1...count {
+            coordinator.handleGroupKeyUpdatePayload(from: admin.peerID, payload: try state(
+                epoch: epoch + ahead,
+                key: Data(repeating: 0x30, count: 32),
+                members: members,
+                admins: members.filter { $0.fingerprint != me.fingerprint },
+                signedBy: admin
+            ))
+        }
+        return epoch + count
+    }
+
     @Test("After the removal, an admin the creator kept still changes the group")
     func adminInGoodStandingStillRotatesAfterTheRemoval() throws {
         let (device, coordinator) = try makeJoinedDevice()
@@ -556,6 +700,56 @@ struct GroupRemovedAdminStateTests {
 
         #expect(device.groupStore.group(withID: groupID)?.epoch == joinedEpoch + 3)
         #expect(device.groupStore.key(forGroupID: groupID) == newcomerKey)
+    }
+
+    @Test("Many changes by an admin that a co-admin named do not hide where its role comes from")
+    func lateCreatorStateKeepsALongRunFromAPromotedAdmin() throws {
+        let (device, coordinator) = try makeJoinedDevice()
+        coordinator.handleGroupKeyUpdatePayload(from: coAdmin.peerID, payload: try state(
+            epoch: joinedEpoch + 2,
+            key: Data(repeating: 0x21, count: 32),
+            members: everyone + [newcomer],
+            admins: [creator, formerAdmin, coAdmin, newcomer],
+            signedBy: coAdmin
+        ))
+        let lastEpoch = try rotateManyTimes(
+            by: newcomer,
+            after: joinedEpoch + 2,
+            members: everyone + [newcomer],
+            on: coordinator
+        )
+        coordinator.handleGroupKeyUpdatePayload(from: creator.peerID, payload: try state(
+            epoch: joinedEpoch + 1,
+            key: creatorKey,
+            members: everyone,
+            admins: [creator, formerAdmin, coAdmin],
+            signedBy: creator
+        ))
+
+        #expect(device.groupStore.group(withID: groupID)?.epoch == lastEpoch)
+        #expect(device.groupStore.group(withID: groupID)?.isAdmin(fingerprint: newcomer.fingerprint) == true)
+    }
+
+    @Test("A full record keeps the step before the last one, which another state can still replace")
+    func fullRecordKeepsTheStepBeforeTheLast() {
+        let first = creator.fingerprint
+        let second = coAdmin.fingerprint
+        var lineage = GroupStore.StateLineage(floorEpoch: 0)
+        func record(epoch: UInt32, signer: String) {
+            lineage.record(.init(epoch: epoch, signer: signer, admins: [first, second]))
+        }
+        // The signers alternate, so only the last two steps have the same one.
+        let full = UInt32(GroupStore.StateLineage.maxSteps)
+        for epoch in 1...full {
+            record(epoch: epoch, signer: epoch.isMultiple(of: 2) ? second : first)
+        }
+        record(epoch: full + 1, signer: second)
+        // The first admin's state of the same epoch wins the key order.
+        record(epoch: full + 1, signer: first)
+
+        #expect(lineage.steps.count == GroupStore.StateLineage.maxSteps)
+        #expect(!lineage.stands(againstCreatorStateAt: full - 1, naming: [first], localSigner: me.fingerprint))
+        #expect(lineage.stands(againstCreatorStateAt: full - 1, naming: [second], localSigner: me.fingerprint))
     }
 
     @Test("A state the creator signed before I joined never replaces my state")

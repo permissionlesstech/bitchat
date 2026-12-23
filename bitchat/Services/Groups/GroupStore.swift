@@ -40,31 +40,55 @@ final class GroupStore {
             /// this device made the change.
             let signer: String?
             /// The admins the state names.
-            var admins: [String]
+            let admins: [String]
         }
 
         static let maxSteps = 32
 
         /// No state from the creator at or below this epoch replaces the
         /// stored one. It is the epoch this device joined at or first kept
-        /// this record at, then the epoch of the last state from the creator.
+        /// this record at, then the epoch of the last state from the creator,
+        /// or the epoch before it when the stored state stood against it.
         var floorEpoch: UInt32
-        /// The states applied since `floorEpoch` that the creator did not
-        /// sign, oldest first.
+        /// The states applied above `floorEpoch` that the creator did not
+        /// sign, oldest first, with one state for each epoch.
         var steps: [Step] = []
 
         /// The epoch of the stored state this record describes.
         var currentEpoch: UInt32 { steps.last?.epoch ?? floorEpoch }
 
         mutating func record(_ step: Step) {
-            if let index = steps.firstIndex(where: { $0.epoch == step.epoch && $0.signer == step.signer }) {
-                steps[index].admins = step.admins
-                return
-            }
+            // Two admins can sign the same epoch. The state that wins the key
+            // order replaces the other one, so only its step counts.
+            steps.removeAll { $0.epoch == step.epoch }
             steps.append(step)
             if steps.count > Self.maxSteps {
-                steps.removeFirst(steps.count - Self.maxSteps)
+                dropOneStep()
             }
+        }
+
+        /// Notes that the stored state stands against a state from the
+        /// creator at `epoch`. The creator's older states no longer count. A
+        /// repeat of this one is still checked, because a state from an admin
+        /// that it does not name can replace the stored one before then.
+        mutating func raiseFloor(below epoch: UInt32) {
+            guard epoch > floorEpoch, epoch <= currentEpoch else { return }
+            floorEpoch = epoch - 1
+            steps.removeAll { $0.epoch < epoch }
+        }
+
+        /// Makes room in a full record. A step is not needed when it names
+        /// its own signer and the same admin signed the next step: `stands`
+        /// gives the same answer without it. The step before the last always
+        /// stays, because another state can still replace the last one. When
+        /// every step is needed, the oldest one goes.
+        private mutating func dropOneStep() {
+            let unneeded = steps.indices.dropLast(2).first { index in
+                let step = steps[index]
+                guard step.signer == steps[index + 1].signer else { return false }
+                return step.signer.map { step.admins.contains($0) } ?? true
+            }
+            steps.remove(at: unneeded ?? 0)
         }
 
         /// Whether the stored state stands once the creator has signed a state
@@ -414,6 +438,17 @@ final class GroupStore {
         }
         guard stateLineagesByGroupID[group.groupID] != updated else { return }
         stateLineagesByGroupID[group.groupID] = updated
+        persist()
+    }
+
+    /// Records that the stored state of a group stands against a state that
+    /// the creator signed at `epoch`.
+    func noteCreatorState(forGroupID groupID: Data, atEpoch epoch: UInt32) {
+        guard let current = stateLineage(forGroupID: groupID) else { return }
+        var updated = current
+        updated.raiseFloor(below: epoch)
+        guard updated != current else { return }
+        stateLineagesByGroupID[groupID] = updated
         persist()
     }
 

@@ -681,6 +681,12 @@ private extension ChatGroupCoordinator {
                     naming: state.adminFingerprints,
                     localSigner: myFingerprint
                 ) == false
+            // The stored state can also stand against the creator's state.
+            // Note that, so that an older state from the creator, which
+            // arrives late, does not replace it.
+            if state.signerFingerprint == existing.creatorFingerprint, !replacesFormerAdminState {
+                context.groupStore.noteCreatorState(forGroupID: existing.groupID, atEpoch: state.epoch)
+            }
             // Never regress the epoch: state travels over live Noise sessions,
             // so an older epoch here is a stale (or misbehaving) creator
             // device. That includes a stale removal, which must not undo a
