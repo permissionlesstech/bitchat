@@ -1,7 +1,7 @@
 import BitLogger
 import Combine
 import Foundation
-import os
+import Synchronization
 import Tor
 
 protocol NostrRelayConnectionProtocol: AnyObject, Sendable {
@@ -47,6 +47,20 @@ final class URLSessionWebSocketTaskAdapter: NostrRelayConnectionProtocol, @unche
         case completed(hadError: Bool)
     }
 
+    private final class OneShotPingState: Sendable {
+        private let state = Mutex<PingCallbackState>(.pending)
+
+        func transition(hadError: Bool) -> PingCallbackState {
+            state.withLock { current in
+                let prior = current
+                if case .pending = current {
+                    current = .completed(hadError: hadError)
+                }
+                return prior
+            }
+        }
+    }
+
     /// Wraps `pongReceiveHandler` in a one-shot lock so duplicate CFNetwork
     /// callbacks (e.g. concurrent pong and socket teardown/cancellation) invoke
     /// the downstream handler at most once, logging if a non-nil teardown error
@@ -54,15 +68,9 @@ final class URLSessionWebSocketTaskAdapter: NostrRelayConnectionProtocol, @unche
     static func makeOneShotPingHandler(
         _ pongReceiveHandler: @escaping @Sendable (Error?) -> Void
     ) -> @Sendable (Error?) -> Void {
-        let state = OSAllocatedUnfairLock(initialState: PingCallbackState.pending)
+        let state = OneShotPingState()
         return { error in
-            let previous = state.withLock { current -> PingCallbackState in
-                let prior = current
-                if case .pending = current {
-                    current = .completed(hadError: error != nil)
-                }
-                return prior
-            }
+            let previous = state.transition(hadError: error != nil)
             switch previous {
             case .pending:
                 pongReceiveHandler(error)
@@ -169,8 +177,8 @@ extension NostrRelayManagerDependencies {
             userTorEnabled: { NetworkActivationService.shared.userTorEnabled },
             hasMutualFavorites: { !FavoritesPersistenceService.shared.mutualFavorites.isEmpty },
             hasLocationPermission: { LocationChannelManager.shared.permissionState == .authorized },
-            mutualFavoritesPublisher: FavoritesPersistenceService.shared.$mutualFavorites.eraseToAnyPublisher(),
-            locationPermissionPublisher: LocationChannelManager.shared.$permissionState.eraseToAnyPublisher(),
+            mutualFavoritesPublisher: ObservationToken.publisher { FavoritesPersistenceService.shared.mutualFavorites },
+            locationPermissionPublisher: ObservationToken.publisher { LocationChannelManager.shared.permissionState },
             torEnforced: { TorManager.shared.torEnforced },
             torIsReady: { TorManager.shared.isReady },
             torIsForeground: { TorManager.shared.isForeground() },
@@ -190,33 +198,20 @@ extension NostrRelayManagerDependencies {
                 if case .location = LocationChannelManager.shared.selectedChannel { return true }
                 return false
             },
-            selectedChannelPublisher: LocationChannelManager.shared.$selectedChannel.eraseToAnyPublisher(),
+            selectedChannelPublisher: ObservationToken.publisher { LocationChannelManager.shared.selectedChannel },
             hasNostrGroups: { NetworkActivationService.shared.hasNostrGroups },
-            hasNostrGroupsPublisher: NetworkActivationService.shared.$hasNostrGroups.eraseToAnyPublisher(),
+            hasNostrGroupsPublisher: ObservationToken.publisher { NetworkActivationService.shared.hasNostrGroups },
             hasFollowedAuthors: {
                 !NostrFollowsStore.shared.allFollowedPubkeys.isEmpty
                     || NostrProfileStore.shared.isPublicHandleEnabled
             },
-            hasFollowedAuthorsPublisher: Publishers.Merge(
-                NotificationCenter.default.publisher(for: NostrFollowsStore.didChangeNotification)
-                    .receive(on: DispatchQueue.main)
-                    .compactMap { note -> Bool? in
-                        MainActor.assumeIsolated {
-                            guard note.object as AnyObject? === NostrFollowsStore.shared else { return nil }
-                            return !NostrFollowsStore.shared.allFollowedPubkeys.isEmpty
-                                || NostrProfileStore.shared.isPublicHandleEnabled
-                        }
-                    },
-                NotificationCenter.default.publisher(for: NostrProfileStore.didChangeNotification)
-                    .receive(on: DispatchQueue.main)
-                    .compactMap { note -> Bool? in
-                        MainActor.assumeIsolated {
-                            guard note.object as AnyObject? === NostrProfileStore.shared else { return nil }
-                            return !NostrFollowsStore.shared.allFollowedPubkeys.isEmpty
-                                || NostrProfileStore.shared.isPublicHandleEnabled
-                        }
-                    }
-            ).eraseToAnyPublisher(),
+            hasFollowedAuthorsPublisher: ObservationToken.publisher {
+                !NostrFollowsStore.shared.allFollowedPubkeys.isEmpty
+                    || NostrProfileStore.shared.isPublicHandleEnabled
+            }
+            .dropFirst()
+            .removeDuplicates()
+            .eraseToAnyPublisher(),
             makeSessionForContext: { context in
                 TorURLSessionAdapter(torURLSession: .shared, context: context)
             },

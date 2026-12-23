@@ -17,7 +17,7 @@ struct GeohashPickerView: View {
     let onSelect: (String) -> Void
     let onCancel: () -> Void
 
-    @StateObject private var state: GlobeState
+    @State private var state: GlobeState
     @State private var world: GlobeWorldData?
     @Environment(\.colorScheme) private var colorScheme
     @ThemedPalette private var palette
@@ -47,7 +47,7 @@ struct GeohashPickerView: View {
         self.onSelect = onSelect
         self.onCancel = onCancel
         let target = Self.initialTarget(initialGeohash: initialGeohash, nearbyGeohashes: nearbyGeohashes)
-        _state = StateObject(wrappedValue: GlobeState(
+        _state = State(initialValue: GlobeState(
             targetLat: target.lat,
             targetLon: target.lon,
             initialPrecision: target.precision,

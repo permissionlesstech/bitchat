@@ -35,6 +35,7 @@ struct ContentPresentationModifier: ViewModifier {
     @Environment(PeerListModel.self) private var peerListModel
     @Environment(SharedContentImportModel.self) private var sharedContentImportModel
     @Environment(\.appEnvironmentModels) private var appEnvironmentModels
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.scenePhase) private var scenePhase
     @State private var pendingRootOpenConversationPeerID: PeerID? = nil
     @State private var activeChildModalIDs: Set<UUID> = []
@@ -276,7 +277,7 @@ struct ContentPresentationModifier: ViewModifier {
             }
             .sheet(isPresented: $sheets.showOnboarding, onDismiss: {
                 OnboardingState.markCompleted()
-                NotificationService.shared.requestAuthorization()
+                viewServices.notificationService.requestAuthorization()
             }) {
                 OnboardingSheetView { openAddFriend in
                     if openAddFriend {

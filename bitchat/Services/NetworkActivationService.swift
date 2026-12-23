@@ -1,6 +1,7 @@
 import Foundation
 import BitLogger
 import Combine
+import Observation
 import Tor
 
 @MainActor
@@ -45,71 +46,64 @@ extension TorURLSession: NetworkActivationProxyControlling {}
 /// path. When there is provably no network at all we do not bootstrap Tor or
 /// spin relay reconnects — that only wastes battery on a mesh-only/offline
 /// device. BLE mesh is entirely independent of this gate.
+@Observable
 @MainActor
-final class NetworkActivationService: ObservableObject {
+final class NetworkActivationService {
     static let shared = NetworkActivationService()
 
-    @Published private(set) var activationAllowed: Bool = false
-    @Published private(set) var userTorEnabled: Bool = true
+    private(set) var activationAllowed: Bool = false
+    private(set) var userTorEnabled: Bool = true
     /// Coarse, debounced network reachability. `false` only when the OS reports
     /// no usable interface at all. Surfaced for UI ("offline" vs "connecting").
-    @Published private(set) var isNetworkReachable: Bool = true
+    private(set) var isNetworkReachable: Bool = true
     /// True while the user belongs to at least one multi-member encrypted group
     /// or has verified direct Nostr routes so default Nostr relays stay active
     /// even without 1:1 mutual favorites or location permission.
-    @Published private(set) var hasNostrGroups: Bool = false
+    private(set) var hasNostrGroups: Bool = false
 
-    private var cancellables = Set<AnyCancellable>()
-    private var started = false
+    @ObservationIgnored private var cancellables = Set<AnyCancellable>()
+    @ObservationIgnored private var started = false
     /// Storage key for the Tor preference. Exposed as a `nonisolated` constant
     /// so off-main callers can read the preference without hopping to the main
     /// actor; see `persistedTorPreference(in:)`.
     nonisolated static let torPreferenceKey = "networkActivationService.userTorEnabled"
-    private var torAutoStartDesired: Bool = false
-    private var temporaryTorHolds: Set<UUID> = []
-    private let storage: UserDefaults
-    private let locationPermissionPublisher: AnyPublisher<LocationChannelManager.PermissionState, Never>
-    private let mutualFavoritesPublisher: AnyPublisher<Set<Data>, Never>
-    private let selectedChannelPublisher: AnyPublisher<ChannelID, Never>
-    private let hasNostrGroupsPublisher: AnyPublisher<Bool, Never>
-    private let hasFeedActivityPublisher: AnyPublisher<Void, Never>
-    private let permissionProvider: () -> LocationChannelManager.PermissionState
-    private let mutualFavoritesProvider: () -> Set<Data>
-    private let locationChannelSelectedProvider: () -> Bool
-    private let externalHasNostrGroupsProvider: () -> Bool
-    private let hasFeedActivityProvider: () -> Bool
-    private let reachabilityMonitor: NetworkReachabilityMonitoring
-    private let torController: NetworkActivationTorControlling
+    @ObservationIgnored private var torAutoStartDesired: Bool = false
+    @ObservationIgnored private var temporaryTorHolds: Set<UUID> = []
+    @ObservationIgnored private let storage: UserDefaults
+    @ObservationIgnored private let locationPermissionPublisher: AnyPublisher<LocationChannelManager.PermissionState, Never>
+    @ObservationIgnored private let mutualFavoritesPublisher: AnyPublisher<Set<Data>, Never>
+    @ObservationIgnored private let selectedChannelPublisher: AnyPublisher<ChannelID, Never>
+    @ObservationIgnored private let hasNostrGroupsPublisher: AnyPublisher<Bool, Never>
+    @ObservationIgnored private let hasFeedActivityPublisher: AnyPublisher<Void, Never>
+    @ObservationIgnored private let permissionProvider: () -> LocationChannelManager.PermissionState
+    @ObservationIgnored private let mutualFavoritesProvider: () -> Set<Data>
+    @ObservationIgnored private let locationChannelSelectedProvider: () -> Bool
+    @ObservationIgnored private let externalHasNostrGroupsProvider: () -> Bool
+    @ObservationIgnored private let hasFeedActivityProvider: () -> Bool
+    @ObservationIgnored private let reachabilityMonitor: NetworkReachabilityMonitoring
+    @ObservationIgnored private let torController: NetworkActivationTorControlling
     // Resolved lazily: NostrRelayManager.init() reads NetworkActivationService.shared
     // (via its live dependencies), so capturing NostrRelayManager.shared here would
     // re-enter whichever singleton's dispatch_once started first and trap at launch.
-    private lazy var relayController: NetworkActivationRelayControlling = relayControllerProvider()
-    private let relayControllerProvider: () -> NetworkActivationRelayControlling
-    private let proxyController: NetworkActivationProxyControlling
-    private let notificationCenter: NotificationCenter
+    @ObservationIgnored private lazy var relayController: NetworkActivationRelayControlling = relayControllerProvider()
+    @ObservationIgnored private let relayControllerProvider: () -> NetworkActivationRelayControlling
+    @ObservationIgnored private let proxyController: NetworkActivationProxyControlling
+    @ObservationIgnored private let notificationCenter: NotificationCenter
 
     private init() {
         storage = .standard
-        locationPermissionPublisher = LocationChannelManager.shared.$permissionState.eraseToAnyPublisher()
-        mutualFavoritesPublisher = FavoritesPersistenceService.shared.$mutualFavorites.eraseToAnyPublisher()
-        selectedChannelPublisher = LocationChannelManager.shared.$selectedChannel.eraseToAnyPublisher()
+        locationPermissionPublisher = ObservationToken.publisher { LocationChannelManager.shared.permissionState }
+        mutualFavoritesPublisher = ObservationToken.publisher { FavoritesPersistenceService.shared.mutualFavorites }
+        selectedChannelPublisher = ObservationToken.publisher { LocationChannelManager.shared.selectedChannel }
         hasNostrGroupsPublisher = Empty().eraseToAnyPublisher()
-        hasFeedActivityPublisher = Publishers.Merge(
-            NotificationCenter.default.publisher(for: NostrFollowsStore.didChangeNotification)
-                .receive(on: DispatchQueue.main)
-                .compactMap { note -> Void? in
-                    MainActor.assumeIsolated {
-                        (note.object as AnyObject? === NostrFollowsStore.shared) ? () : nil
-                    }
-                },
-            NotificationCenter.default.publisher(for: NostrProfileStore.didChangeNotification)
-                .receive(on: DispatchQueue.main)
-                .compactMap { note -> Void? in
-                    MainActor.assumeIsolated {
-                        (note.object as AnyObject? === NostrProfileStore.shared) ? () : nil
-                    }
-                }
-        ).eraseToAnyPublisher()
+        hasFeedActivityPublisher = ObservationToken.publisher {
+            !NostrFollowsStore.shared.explicitFollows.isEmpty
+                || NostrProfileStore.shared.isPublicHandleEnabled
+        }
+        .dropFirst()
+        .removeDuplicates()
+        .map { _ in () }
+        .eraseToAnyPublisher()
         permissionProvider = { LocationChannelManager.shared.permissionState }
         mutualFavoritesProvider = { FavoritesPersistenceService.shared.mutualFavorites }
         locationChannelSelectedProvider = {

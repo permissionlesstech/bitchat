@@ -1,10 +1,10 @@
 import Foundation
+import Synchronization
 
-final class BLELogRateLimiter {
+final class BLELogRateLimiter: Sendable {
     private static let maxTrackedKeys = 256
     private let defaultMinimumInterval: TimeInterval
-    private let lock = NSLock()
-    private var lastLogTimeByKey = BoundedCache<String, Date>(capacity: maxTrackedKeys)
+    private let lastLogTimeByKey = Mutex(BoundedCache<String, Date>(capacity: maxTrackedKeys))
 
     init(defaultMinimumInterval: TimeInterval) {
         self.defaultMinimumInterval = defaultMinimumInterval
@@ -15,13 +15,13 @@ final class BLELogRateLimiter {
         now: Date = Date(),
         minimumInterval: TimeInterval? = nil
     ) -> Bool {
-        lock.withLock {
-            let interval = minimumInterval ?? defaultMinimumInterval
-            if let lastLogTime = lastLogTimeByKey.value(for: key),
+        let interval = minimumInterval ?? defaultMinimumInterval
+        return lastLogTimeByKey.withLock { cache in
+            if let lastLogTime = cache.value(for: key),
                now.timeIntervalSince(lastLogTime) < interval {
                 return false
             }
-            lastLogTimeByKey.set(key, value: now, refreshOrder: true)
+            cache.set(key, value: now, refreshOrder: true)
             return true
         }
     }
