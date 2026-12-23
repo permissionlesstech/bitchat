@@ -24,8 +24,7 @@ import Crypto
 import Foundation
 import Synchronization
 #if canImport(FoundationNetworking)
-import Foundation
-import SynchronizationNetworking
+import FoundationNetworking
 #endif
 #if os(Linux)
 import AsyncHTTPClient
