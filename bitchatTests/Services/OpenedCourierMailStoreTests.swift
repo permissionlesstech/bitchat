@@ -105,6 +105,40 @@ struct OpenedCourierMailStoreTests {
         #expect(!makeStore(keychain).recordFirstOpen(senderStaticKey: sender, messageID: "m2"))
     }
 
+    @Test func failedSaveIsTriedAgainOnTheNextCopy() {
+        let keychain = MockKeychain()
+        let store = makeStore(keychain)
+        keychain.simulatedIdentitySaveFailure = true
+        #expect(store.recordFirstOpen(senderStaticKey: sender, messageID: "m1"))
+        #expect(storedRecord(keychain) == nil)
+
+        // A second copy is not new mail, but it saves the record.
+        keychain.simulatedIdentitySaveFailure = false
+        #expect(!store.recordFirstOpen(senderStaticKey: sender, messageID: "m1"))
+        #expect(!makeStore(keychain).recordFirstOpen(senderStaticKey: sender, messageID: "m1"))
+
+        // A saved record is not written again for each copy.
+        let saves = keychain.saveIdentityKeyCallCount
+        #expect(!store.recordFirstOpen(senderStaticKey: sender, messageID: "m1"))
+        #expect(keychain.saveIdentityKeyCallCount == saves)
+    }
+
+    @Test func wipeAlsoForgetsAFailedSave() {
+        let keychain = MockKeychain()
+        let store = makeStore(keychain)
+        keychain.simulatedIdentitySaveFailure = true
+        #expect(store.recordFirstOpen(senderStaticKey: sender, messageID: "m1"))
+        keychain.simulatedIdentitySaveFailure = false
+        store.wipe()
+
+        // Nothing is loaded now, so a second copy must not save a record.
+        keychain.simulatedReadError = .deviceLocked
+        #expect(store.recordFirstOpen(senderStaticKey: sender, messageID: "m2"))
+        #expect(!store.recordFirstOpen(senderStaticKey: sender, messageID: "m2"))
+        keychain.simulatedReadError = nil
+        #expect(storedRecord(keychain) == nil)
+    }
+
     @Test func wipeRemovesTheRecord() {
         let keychain = MockKeychain()
         let store = makeStore(keychain)

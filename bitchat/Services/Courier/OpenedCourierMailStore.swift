@@ -56,6 +56,8 @@ final class OpenedCourierMailStore {
     private var loaded = false
     /// Opened while the keychain could not be read. Stored on the next load.
     private var unsaved: [Data] = []
+    /// The last save failed, so the keychain holds an older record or none.
+    private var needsSave = false
 
     init(keychain: KeychainManagerProtocol, digestKey: SymmetricKey) {
         self.keychain = keychain
@@ -71,7 +73,10 @@ final class OpenedCourierMailStore {
         let digest = Data(mac.finalize()).prefix(Policy.digestLength)
         return queue.sync {
             let readable = loadLocked()
-            guard !containsLocked(digest) else { return false }
+            guard !containsLocked(digest) else {
+                if needsSave { persistLocked() }
+                return false
+            }
             if readable {
                 appendLocked(digest)
                 persistLocked()
@@ -93,6 +98,7 @@ final class OpenedCourierMailStore {
             cursor = 0
             unsaved.removeAll()
             loaded = false
+            needsSave = false
             _ = keychain.deleteIdentityKey(forKey: Self.keychainKey)
         }
     }
@@ -151,7 +157,8 @@ final class OpenedCourierMailStore {
     private func persistLocked() {
         var data = Data([UInt8(cursor >> 8), UInt8(cursor & 0xFF)])
         data.append(slots)
-        if !keychain.saveIdentityKey(data, forKey: Self.keychainKey) {
+        needsSave = !keychain.saveIdentityKey(data, forKey: Self.keychainKey)
+        if needsSave {
             SecureLogger.error("Failed to persist opened courier mail record", category: .keychain)
         }
     }
