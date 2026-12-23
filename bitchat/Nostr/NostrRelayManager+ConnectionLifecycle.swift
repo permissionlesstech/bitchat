@@ -1,6 +1,6 @@
 import BitLogger
 import Foundation
-import os
+import Synchronization
 import Tor
 
 extension NostrRelayManager {
@@ -210,27 +210,28 @@ extension NostrRelayManager {
         timeoutSeconds: TimeInterval,
         onCompletion: @escaping @MainActor @Sendable (BoundedPingOutcome) -> Void
     ) -> Task<Void, Never>? {
-        let settled = OSAllocatedUnfairLock(initialState: false)
-        let timeoutTask: Task<Void, Never>? = timeoutSeconds > 0
-            ? Task { @MainActor in
-                try? await Task.sleep(for: .seconds(timeoutSeconds))
-                guard !Task.isCancelled else { return }
-                let shouldHandle = settled.withLock { alreadySettled -> Bool in
+        final class PingLatch: Sendable {
+            private let settled = Mutex(false)
+
+            func claim() -> Bool {
+                settled.withLock { alreadySettled in
                     guard !alreadySettled else { return false }
                     alreadySettled = true
                     return true
                 }
-                guard shouldHandle else { return }
+            }
+        }
+        let latch = PingLatch()
+        let timeoutTask: Task<Void, Never>? = timeoutSeconds > 0
+            ? Task { @MainActor in
+                try? await Task.sleep(for: .seconds(timeoutSeconds))
+                guard !Task.isCancelled else { return }
+                guard latch.claim() else { return }
                 onCompletion(.timedOut)
             }
             : nil
         connection.sendPing { error in
-            let shouldHandle = settled.withLock { alreadySettled -> Bool in
-                guard !alreadySettled else { return false }
-                alreadySettled = true
-                return true
-            }
-            guard shouldHandle else { return }
+            guard latch.claim() else { return }
             timeoutTask?.cancel()
             Task { @MainActor in
                 onCompletion(.pong(error))

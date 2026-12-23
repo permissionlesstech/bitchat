@@ -9,12 +9,12 @@
 
 import Dispatch
 import Foundation
+import Synchronization
 
 /// Synchronizes signal-driven and normal-return shutdown paths so `store.flush()`
 /// always executes exactly once and completes before the process exits.
 public final class GracefulShutdownCoordinator: @unchecked Sendable {
-    private let lock = NSLock()
-    private var started = false
+    private let started = Mutex(false)
     private let completed = DispatchSemaphore(value: 0)
     private let action: @Sendable () -> Void
 
@@ -25,7 +25,7 @@ public final class GracefulShutdownCoordinator: @unchecked Sendable {
     /// Runs the shutdown action once (if first caller) or blocks until the in-progress
     /// shutdown action finishes.
     public func runOnceAndWait() {
-        let shouldRun: Bool = lock.withLock {
+        let shouldRun: Bool = started.withLock { started in
             guard !started else { return false }
             started = true
             return true

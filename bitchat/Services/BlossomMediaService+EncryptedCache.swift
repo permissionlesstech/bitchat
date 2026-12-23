@@ -18,6 +18,7 @@ import CryptoKit
 import UIKit
 #endif
 import Foundation
+import Synchronization
 
 extension BlossomMediaService {
     // MARK: - End-to-End Encrypted Remote Media (1:1 DMs & Groups)
@@ -28,61 +29,62 @@ extension BlossomMediaService {
     /// Bounded RAM-only cache for decrypted media in Stealth Mode and
     /// `DisappearingTimer.ephemeral` (`duration == 0`) conversations so
     /// plaintext bytes never touch `Library/Caches/bitchat-encrypted-media/`.
-    final class EphemeralDecryptedMediaCache: @unchecked Sendable {
-        private let lock = NSLock()
-        private var entries: [String: (data: Data, insertedAt: Date)] = [:]
-        private var totalBytes = 0
+    final class EphemeralDecryptedMediaCache: Sendable {
+        private struct State: Sendable {
+            var entries: [String: (data: Data, insertedAt: Date)] = [:]
+            var totalBytes = 0
+        }
+
+        private let state = Mutex(State())
         private let maxEntries = 16
         private let maxTotalBytes = 16 * 1024 * 1024
 
         func lookup(_ key: String) -> Data? {
-            lock.lock()
-            defer { lock.unlock() }
-            return entries[key]?.data
+            state.withLock { $0.entries[key]?.data }
         }
 
         func store(_ data: Data, for key: String) {
             guard !data.isEmpty, data.count <= maxTotalBytes else { return }
-            lock.lock()
-            defer { lock.unlock() }
-            if let prior = entries.removeValue(forKey: key) {
-                totalBytes = max(0, totalBytes - prior.data.count)
-            }
-            while (!entries.isEmpty && entries.count >= maxEntries)
-                    || (totalBytes + data.count > maxTotalBytes && !entries.isEmpty) {
-                guard let oldestKey = entries.min(by: { $0.value.insertedAt < $1.value.insertedAt })?.key,
-                      let evicted = entries.removeValue(forKey: oldestKey) else {
-                    break
+            state.withLock { state in
+                if let prior = state.entries.removeValue(forKey: key) {
+                    state.totalBytes = max(0, state.totalBytes - prior.data.count)
                 }
-                totalBytes = max(0, totalBytes - evicted.data.count)
+                while (!state.entries.isEmpty && state.entries.count >= maxEntries)
+                        || (state.totalBytes + data.count > maxTotalBytes && !state.entries.isEmpty) {
+                    guard let oldestKey = state.entries.min(by: { $0.value.insertedAt < $1.value.insertedAt })?.key,
+                          let evicted = state.entries.removeValue(forKey: oldestKey) else {
+                        break
+                    }
+                    state.totalBytes = max(0, state.totalBytes - evicted.data.count)
+                }
+                state.entries[key] = (data, Date())
+                state.totalBytes += data.count
             }
-            entries[key] = (data, Date())
-            totalBytes += data.count
         }
 
         func remove(_ key: String) {
-            lock.lock()
-            defer { lock.unlock() }
-            if let removed = entries.removeValue(forKey: key) {
-                totalBytes = max(0, totalBytes - removed.data.count)
+            state.withLock { state in
+                if let removed = state.entries.removeValue(forKey: key) {
+                    state.totalBytes = max(0, state.totalBytes - removed.data.count)
+                }
             }
         }
 
         func retainOnly(_ retainedKeys: Set<String>) {
-            lock.lock()
-            defer { lock.unlock() }
-            for key in Array(entries.keys) where !retainedKeys.contains(key) {
-                if let removed = entries.removeValue(forKey: key) {
-                    totalBytes = max(0, totalBytes - removed.data.count)
+            state.withLock { state in
+                for key in Array(state.entries.keys) where !retainedKeys.contains(key) {
+                    if let removed = state.entries.removeValue(forKey: key) {
+                        state.totalBytes = max(0, state.totalBytes - removed.data.count)
+                    }
                 }
             }
         }
 
         func reset() {
-            lock.lock()
-            defer { lock.unlock() }
-            entries.removeAll()
-            totalBytes = 0
+            state.withLock { state in
+                state.entries.removeAll()
+                state.totalBytes = 0
+            }
         }
     }
 
@@ -104,9 +106,8 @@ extension BlossomMediaService {
     /// cached private Blossom media at rest on macOS. Keyed by cache scope so
     /// isolated test directories never collide while production (`scope == ""`)
     /// uses Keychain account `identity_blossomMediaCacheKey`.
-    private final class MacOSCacheKeyStore: @unchecked Sendable {
-        private let lock = NSLock()
-        private var cachedKeysByScope: [String: SymmetricKey] = [:]
+    private final class MacOSCacheKeyStore: Sendable {
+        private let cachedKeysByScope = Mutex<[String: SymmetricKey]>([:])
 
         private static func keychainAccount(for scope: String) -> String {
             guard !scope.isEmpty else { return macOSCacheKeyName }
@@ -114,63 +115,63 @@ extension BlossomMediaService {
         }
 
         func resolveExistingKey(scope: String) -> SymmetricKey? {
-            lock.lock()
-            defer { lock.unlock() }
-            if let cached = cachedKeysByScope[scope] {
-                return cached
-            }
-            let account = Self.keychainAccount(for: scope)
-            guard case .success(let keyData) = KeychainManager.makeDefault().getIdentityKeyWithResult(forKey: account),
-                  keyData.count == 32 else {
-                return nil
-            }
-            let key = SymmetricKey(data: keyData)
-            cachedKeysByScope[scope] = key
-            return key
-        }
-
-        func resolveOrCreateKey(scope: String) -> SymmetricKey? {
-            lock.lock()
-            defer { lock.unlock() }
-            if let cached = cachedKeysByScope[scope] {
-                return cached
-            }
-            let account = Self.keychainAccount(for: scope)
-            let keychain = KeychainManager.makeDefault()
-            switch keychain.getIdentityKeyWithResult(forKey: account) {
-            case .success(let keyData) where keyData.count == 32:
+            cachedKeysByScope.withLock { cachedKeysByScope in
+                if let cached = cachedKeysByScope[scope] {
+                    return cached
+                }
+                let account = Self.keychainAccount(for: scope)
+                guard case .success(let keyData) = KeychainManager.makeDefault().getIdentityKeyWithResult(forKey: account),
+                      keyData.count == 32 else {
+                    return nil
+                }
                 let key = SymmetricKey(data: keyData)
                 cachedKeysByScope[scope] = key
                 return key
-            case .success, .itemNotFound:
-                let newKey = SymmetricKey(size: .bits256)
-                var raw = newKey.withUnsafeBytes { Data($0) }
-                defer {
-                    raw.withUnsafeMutableBytes { buf in
-                        if let base = buf.baseAddress, buf.count > 0 {
-                            _ = memset_s(base, buf.count, 0, buf.count)
-                        }
-                    }
-                    raw = Data()
+            }
+        }
+
+        func resolveOrCreateKey(scope: String) -> SymmetricKey? {
+            cachedKeysByScope.withLock { cachedKeysByScope in
+                if let cached = cachedKeysByScope[scope] {
+                    return cached
                 }
-                guard keychain.saveIdentityKey(raw, forKey: account) else {
-                    SecureLogger.error("Failed to save macOS Blossom media cache key in keychain", category: .security)
+                let account = Self.keychainAccount(for: scope)
+                let keychain = KeychainManager.makeDefault()
+                switch keychain.getIdentityKeyWithResult(forKey: account) {
+                case .success(let keyData) where keyData.count == 32:
+                    let key = SymmetricKey(data: keyData)
+                    cachedKeysByScope[scope] = key
+                    return key
+                case .success, .itemNotFound:
+                    let newKey = SymmetricKey(size: .bits256)
+                    var raw = newKey.withUnsafeBytes { Data($0) }
+                    defer {
+                        raw.withUnsafeMutableBytes { buf in
+                            if let base = buf.baseAddress, buf.count > 0 {
+                                _ = memset_s(base, buf.count, 0, buf.count)
+                            }
+                        }
+                        raw = Data()
+                    }
+                    guard keychain.saveIdentityKey(raw, forKey: account) else {
+                        SecureLogger.error("Failed to save macOS Blossom media cache key in keychain", category: .security)
+                        return nil
+                    }
+                    cachedKeysByScope[scope] = newKey
+                    return newKey
+                case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+                    SecureLogger.warning("macOS Blossom media cache key unavailable; refusing plaintext cache write", category: .security)
                     return nil
                 }
-                cachedKeysByScope[scope] = newKey
-                return newKey
-            case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
-                SecureLogger.warning("macOS Blossom media cache key unavailable; refusing plaintext cache write", category: .security)
-                return nil
             }
         }
 
         func wipe(scope: String) {
-            lock.lock()
-            defer { lock.unlock() }
-            cachedKeysByScope.removeValue(forKey: scope)
-            let account = Self.keychainAccount(for: scope)
-            _ = KeychainManager.makeDefault().deleteIdentityKey(forKey: account)
+            cachedKeysByScope.withLock { cachedKeysByScope in
+                cachedKeysByScope.removeValue(forKey: scope)
+                let account = Self.keychainAccount(for: scope)
+                _ = KeychainManager.makeDefault().deleteIdentityKey(forKey: account)
+            }
         }
     }
 

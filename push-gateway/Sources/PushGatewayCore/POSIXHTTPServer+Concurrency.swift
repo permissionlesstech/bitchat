@@ -15,14 +15,18 @@ import Glibc
 #endif
 import Dispatch
 import Foundation
+import Synchronization
 
 extension POSIXHTTPServer {
-    internal final class ConnectionLimiter: @unchecked Sendable {
-        private let lock = NSLock()
+    internal final class ConnectionLimiter: Sendable {
+        private struct State: Sendable {
+            var totalActive = 0
+            var activeByIP: [String: Int] = [:]
+        }
+
+        private let state = Mutex(State())
         private let maxTotal: Int
         private let maxPerIP: Int
-        private var totalActive = 0
-        private var activeByIP: [String: Int] = [:]
 
         init(maxTotal: Int, maxPerIP: Int) {
             self.maxTotal = max(1, maxTotal)
@@ -30,12 +34,12 @@ extension POSIXHTTPServer {
         }
 
         func tryAcquire(ip: String) -> Bool {
-            lock.withLock {
-                guard totalActive < maxTotal else { return false }
-                let ipCount = activeByIP[ip, default: 0]
+            state.withLock { state in
+                guard state.totalActive < maxTotal else { return false }
+                let ipCount = state.activeByIP[ip, default: 0]
                 guard ipCount < maxPerIP else { return false }
-                totalActive += 1
-                activeByIP[ip] = ipCount + 1
+                state.totalActive += 1
+                state.activeByIP[ip] = ipCount + 1
                 return true
             }
         }
@@ -44,55 +48,58 @@ extension POSIXHTTPServer {
         /// reverse proxy (where all external sockets share `fly-proxy`'s peer IP until the
         /// `Fly-Client-IP` header is read).
         func tryAcquireGlobal() -> Bool {
-            lock.withLock {
-                guard totalActive < maxTotal else { return false }
-                totalActive += 1
+            state.withLock { state in
+                guard state.totalActive < maxTotal else { return false }
+                state.totalActive += 1
                 return true
             }
         }
 
         /// Enforces the per-client-IP cap once `Fly-Client-IP` (or direct peer IP) is resolved.
         func tryBindIP(_ ip: String) -> Bool {
-            lock.withLock {
-                let ipCount = activeByIP[ip, default: 0]
+            state.withLock { state in
+                let ipCount = state.activeByIP[ip, default: 0]
                 guard ipCount < maxPerIP else { return false }
-                activeByIP[ip] = ipCount + 1
+                state.activeByIP[ip] = ipCount + 1
                 return true
             }
         }
 
         func release(ip: String?) {
-            lock.withLock {
-                if totalActive > 0 {
-                    totalActive -= 1
+            state.withLock { state in
+                if state.totalActive > 0 {
+                    state.totalActive -= 1
                 }
-                if let ip, let count = activeByIP[ip] {
+                if let ip, let count = state.activeByIP[ip] {
                     if count <= 1 {
-                        activeByIP.removeValue(forKey: ip)
+                        state.activeByIP.removeValue(forKey: ip)
                     } else {
-                        activeByIP[ip] = count - 1
+                        state.activeByIP[ip] = count - 1
                     }
                 }
             }
         }
 
         var activeTotalCount: Int {
-            lock.withLock { totalActive }
+            state.withLock { $0.totalActive }
         }
 
         func activeCount(forIP ip: String) -> Int {
-            lock.withLock { activeByIP[ip, default: 0] }
+            state.withLock { $0.activeByIP[ip, default: 0] }
         }
     }
 
     /// Bounded concurrent work dispatcher preventing blocking POSIX `poll()` / `send()`
     /// operations from exhausting Linux's 64-thread `swift-corelibs-libdispatch` worker pool.
     internal final class BoundedWorkDispatcher: @unchecked Sendable {
-        private let lock = NSLock()
+        private struct State: Sendable {
+            var activeWorkers = 0
+            var pending: [@Sendable () -> Void] = []
+        }
+
+        private let state = Mutex(State())
         private let queue: DispatchQueue
         public let maxConcurrency: Int
-        private var activeWorkers = 0
-        private var pending: [@Sendable () -> Void] = []
 
         init(queue: DispatchQueue, maxConcurrency: Int) {
             self.queue = queue
@@ -100,10 +107,10 @@ extension POSIXHTTPServer {
         }
 
         func submit(_ work: @escaping @Sendable () -> Void) {
-            let shouldSpawn: Bool = lock.withLock {
-                pending.append(work)
-                guard activeWorkers < maxConcurrency else { return false }
-                activeWorkers += 1
+            let shouldSpawn: Bool = state.withLock { state in
+                state.pending.append(work)
+                guard state.activeWorkers < maxConcurrency else { return false }
+                state.activeWorkers += 1
                 return true
             }
             if shouldSpawn {
@@ -114,12 +121,12 @@ extension POSIXHTTPServer {
         private func spawnWorker() {
             queue.async { [self] in
                 while true {
-                    let nextWork: (@Sendable () -> Void)? = self.lock.withLock {
-                        if self.pending.isEmpty {
-                            self.activeWorkers -= 1
+                    let nextWork: (@Sendable () -> Void)? = self.state.withLock { state in
+                        if state.pending.isEmpty {
+                            state.activeWorkers -= 1
                             return nil
                         }
-                        return self.pending.removeFirst()
+                        return state.pending.removeFirst()
                     }
                     guard let nextWork else { return }
                     nextWork()
@@ -128,13 +135,12 @@ extension POSIXHTTPServer {
         }
 
         var activeWorkerCount: Int {
-            lock.withLock { activeWorkers }
+            state.withLock { $0.activeWorkers }
         }
     }
 
-    internal final class OneShotCompletion: @unchecked Sendable {
-        private let lock = NSLock()
-        private var completed = false
+    internal final class OneShotCompletion: Sendable {
+        private let completed = Mutex(false)
         private let action: @Sendable () -> Void
 
         init(_ action: @escaping @Sendable () -> Void) {
@@ -142,7 +148,7 @@ extension POSIXHTTPServer {
         }
 
         func complete() {
-            let shouldRun: Bool = lock.withLock {
+            let shouldRun: Bool = completed.withLock { completed in
                 guard !completed else { return false }
                 completed = true
                 return true
@@ -159,18 +165,17 @@ extension POSIXHTTPServer {
 
     internal final class InFlightTracker: @unchecked Sendable {
         private let group = DispatchGroup()
-        private let lock = NSLock()
-        private var count = 0
+        private let count = Mutex(0)
 
         func enter() -> OneShotCompletion {
-            lock.withLock {
-                count += 1
+            count.withLock {
+                $0 += 1
             }
             group.enter()
             return OneShotCompletion { [self] in
-                self.lock.withLock {
-                    if self.count > 0 {
-                        self.count -= 1
+                self.count.withLock { count in
+                    if count > 0 {
+                        count -= 1
                     }
                 }
                 self.group.leave()
@@ -184,7 +189,7 @@ extension POSIXHTTPServer {
         }
 
         var activeCount: Int {
-            lock.withLock { count }
+            count.withLock { $0 }
         }
     }
 
@@ -223,25 +228,40 @@ extension POSIXHTTPServer {
     /// proxy sockets cannot starve fast-lane ready readers, and prioritizes queued sockets
     /// with `POLLIN` bytes ready.
     internal final class BoundedSocketReadPool: @unchecked Sendable {
-        private enum PopDecision {
+        private enum PopDecision: Sendable {
             case work(conn: QueuedReadConnection, canBlockForHeader: Bool, inFlightToken: OneShotCompletion)
             case scheduleRecheck
             case exit
         }
 
-        private let lock = NSLock()
+        private struct State: @unchecked Sendable {
+            var activeWorkers = 0
+            var activePreHeaderWaiters = 0
+            var pending: [QueuedReadConnection] = []
+            var pollScratch: [pollfd] = []
+            var isDrainingForStop = false
+            var pendingCheckScheduled = false
+            var generation: UInt64 = 0
+
+            mutating func pollPending() -> Int32 {
+                pollScratch.removeAll(keepingCapacity: true)
+                pollScratch.reserveCapacity(pending.count)
+                for conn in pending {
+                    pollScratch.append(pollfd(fd: conn.fd, events: Int16(POLLIN), revents: 0))
+                }
+                return pollScratch.withUnsafeMutableBufferPointer { buf -> Int32 in
+                    guard let base = buf.baseAddress else { return 0 }
+                    return poll(base, nfds_t(buf.count), 0)
+                }
+            }
+        }
+
+        private let state = Mutex(State())
         private let queue: DispatchQueue
         let maxConcurrency: Int
         let maxPreHeaderWaiters: Int
         let readDeadlineSeconds: TimeInterval
         let idleReadTimeoutSeconds: TimeInterval
-        private var activeWorkers = 0
-        private var activePreHeaderWaiters = 0
-        private var pending: [QueuedReadConnection] = []
-        private var pollScratch: [pollfd] = []
-        private var isDrainingForStop = false
-        private var pendingCheckScheduled = false
-        private var generation: UInt64 = 0
 
         init(
             queue: DispatchQueue,
@@ -258,20 +278,20 @@ extension POSIXHTTPServer {
         }
 
         func resetForStart() {
-            lock.withLock {
-                isDrainingForStop = false
-                pendingCheckScheduled = false
-                generation &+= 1
+            state.withLock { state in
+                state.isDrainingForStop = false
+                state.pendingCheckScheduled = false
+                state.generation &+= 1
             }
         }
 
         func drainAndCancelAll(limiter: ConnectionLimiter) {
-            let dropped: [QueuedReadConnection] = lock.withLock {
-                isDrainingForStop = true
-                pendingCheckScheduled = false
-                generation &+= 1
-                let all = pending
-                pending.removeAll()
+            let dropped: [QueuedReadConnection] = state.withLock { state in
+                state.isDrainingForStop = true
+                state.pendingCheckScheduled = false
+                state.generation &+= 1
+                let all = state.pending
+                state.pending.removeAll()
                 return all
             }
             for item in dropped {
@@ -282,15 +302,15 @@ extension POSIXHTTPServer {
 
         @discardableResult
         func enqueue(_ conn: QueuedReadConnection, context: ReadPoolContext) -> Bool {
-            let action: (rejected: Bool, spawn: Bool) = lock.withLock {
-                if isDrainingForStop {
+            let action: (rejected: Bool, spawn: Bool) = state.withLock { state in
+                if state.isDrainingForStop {
                     return (true, false)
                 }
-                pending.append(conn)
-                guard activeWorkers < maxConcurrency else {
+                state.pending.append(conn)
+                guard state.activeWorkers < maxConcurrency else {
                     return (false, false)
                 }
-                activeWorkers += 1
+                state.activeWorkers += 1
                 return (false, true)
             }
             if action.rejected {
@@ -305,14 +325,14 @@ extension POSIXHTTPServer {
         }
 
         private func releasePreHeaderWaiter(context: ReadPoolContext) {
-            let shouldSpawn: Bool = lock.withLock {
-                if activePreHeaderWaiters > 0 {
-                    activePreHeaderWaiters -= 1
+            let shouldSpawn: Bool = state.withLock { state in
+                if state.activePreHeaderWaiters > 0 {
+                    state.activePreHeaderWaiters -= 1
                 }
-                guard !isDrainingForStop, !pending.isEmpty, activeWorkers < maxConcurrency else {
+                guard !state.isDrainingForStop, !state.pending.isEmpty, state.activeWorkers < maxConcurrency else {
                     return false
                 }
-                activeWorkers += 1
+                state.activeWorkers += 1
                 return true
             }
             if shouldSpawn {
@@ -321,14 +341,14 @@ extension POSIXHTTPServer {
         }
 
         private func requeueIncompleteHeader(_ conn: QueuedReadConnection, context: ReadPoolContext) {
-            let action: (rejected: Bool, shouldSchedule: Bool) = lock.withLock {
-                if isDrainingForStop {
+            let action: (rejected: Bool, shouldSchedule: Bool) = state.withLock { state in
+                if state.isDrainingForStop {
                     return (true, false)
                 }
-                pending.append(conn)
-                let schedule = !pendingCheckScheduled
+                state.pending.append(conn)
+                let schedule = !state.pendingCheckScheduled
                 if schedule {
-                    pendingCheckScheduled = true
+                    state.pendingCheckScheduled = true
                 }
                 return (false, schedule)
             }
@@ -342,42 +362,31 @@ extension POSIXHTTPServer {
             }
         }
 
-        private func pollPendingLocked() -> Int32 {
-            pollScratch.removeAll(keepingCapacity: true)
-            pollScratch.reserveCapacity(pending.count)
-            for conn in pending {
-                pollScratch.append(pollfd(fd: conn.fd, events: Int16(POLLIN), revents: 0))
-            }
-            return pollScratch.withUnsafeMutableBufferPointer { buf -> Int32 in
-                guard let base = buf.baseAddress else { return 0 }
-                return poll(base, nfds_t(buf.count), 0)
-            }
-        }
-
-        private func popNextDecisionLocked(
+        private func popNextDecision(
+            state: inout State,
             inFlight: InFlightTracker
         ) -> (decision: PopDecision, expiredToClose: [QueuedReadConnection]) {
-            if isDrainingForStop {
-                activeWorkers -= 1
+            if state.isDrainingForStop {
+                state.activeWorkers -= 1
                 return (.exit, [])
             }
-            guard !pending.isEmpty else {
-                activeWorkers -= 1
+            guard !state.pending.isEmpty else {
+                state.activeWorkers -= 1
                 return (.exit, [])
             }
 
             let now = Date()
             let headerTimeout = min(readDeadlineSeconds, idleReadTimeoutSeconds)
-            let readyCount = pollPendingLocked()
+            let readyCount = state.pollPending()
 
             var selectedConn: QueuedReadConnection?
             var expiredToClose: [QueuedReadConnection] = []
             var kept: [QueuedReadConnection] = []
-            kept.reserveCapacity(pending.count)
+            kept.reserveCapacity(state.pending.count)
 
-            for idx in pending.indices {
-                let conn = pending[idx]
-                let isReady = readyCount > 0 && pollScratch[idx].revents != 0
+            for idx in state.pending.indices {
+                let conn = state.pending[idx]
+                let isReady = readyCount > 0 && state.pollScratch[idx].revents != 0
                 if selectedConn == nil && isReady {
                     selectedConn = conn
                 } else if !isReady && now.timeIntervalSince(conn.acceptedAt) >= headerTimeout {
@@ -386,58 +395,58 @@ extension POSIXHTTPServer {
                     kept.append(conn)
                 }
             }
-            pending = kept
+            state.pending = kept
 
             if let conn = selectedConn {
-                let canBlock = activePreHeaderWaiters < maxPreHeaderWaiters
+                let canBlock = state.activePreHeaderWaiters < maxPreHeaderWaiters
                 if canBlock {
-                    activePreHeaderWaiters += 1
+                    state.activePreHeaderWaiters += 1
                 }
                 let token = inFlight.enter()
                 return (.work(conn: conn, canBlockForHeader: canBlock, inFlightToken: token), expiredToClose)
             }
 
-            guard !pending.isEmpty else {
-                activeWorkers -= 1
+            guard !state.pending.isEmpty else {
+                state.activeWorkers -= 1
                 return (.exit, expiredToClose)
             }
 
-            if activePreHeaderWaiters < maxPreHeaderWaiters {
-                let conn = pending.removeFirst()
-                activePreHeaderWaiters += 1
+            if state.activePreHeaderWaiters < maxPreHeaderWaiters {
+                let conn = state.pending.removeFirst()
+                state.activePreHeaderWaiters += 1
                 let token = inFlight.enter()
                 return (.work(conn: conn, canBlockForHeader: true, inFlightToken: token), expiredToClose)
             }
 
-            activeWorkers -= 1
-            let shouldSchedule = !pendingCheckScheduled
+            state.activeWorkers -= 1
+            let shouldSchedule = !state.pendingCheckScheduled
             if shouldSchedule {
-                pendingCheckScheduled = true
+                state.pendingCheckScheduled = true
             }
             return (shouldSchedule ? .scheduleRecheck : .exit, expiredToClose)
         }
 
         private func schedulePendingRecheck(context: ReadPoolContext) {
-            let expectedGen = lock.withLock { generation }
+            let expectedGen = state.withLock { $0.generation }
             queue.asyncAfter(deadline: .now() + .milliseconds(25)) { [weak self] in
                 guard let self else { return }
-                let result: (workersToSpawn: Int, expired: [QueuedReadConnection], reschedule: Bool) = self.lock.withLock {
-                    self.pendingCheckScheduled = false
-                    guard !self.isDrainingForStop, self.generation == expectedGen, !self.pending.isEmpty else {
+                let result: (workersToSpawn: Int, expired: [QueuedReadConnection], reschedule: Bool) = self.state.withLock { state in
+                    state.pendingCheckScheduled = false
+                    guard !state.isDrainingForStop, state.generation == expectedGen, !state.pending.isEmpty else {
                         return (0, [], false)
                     }
 
                     let now = Date()
                     let headerTimeout = min(self.readDeadlineSeconds, self.idleReadTimeoutSeconds)
-                    let readyCount = self.pollPendingLocked()
+                    let readyCount = state.pollPending()
 
                     var readySockets = 0
                     var expired: [QueuedReadConnection] = []
                     var kept: [QueuedReadConnection] = []
-                    kept.reserveCapacity(self.pending.count)
-                    for idx in self.pending.indices {
-                        let conn = self.pending[idx]
-                        let isReady = readyCount > 0 && self.pollScratch[idx].revents != 0
+                    kept.reserveCapacity(state.pending.count)
+                    for idx in state.pending.indices {
+                        let conn = state.pending[idx]
+                        let isReady = readyCount > 0 && state.pollScratch[idx].revents != 0
                         if isReady {
                             readySockets += 1
                             kept.append(conn)
@@ -447,22 +456,22 @@ extension POSIXHTTPServer {
                             kept.append(conn)
                         }
                     }
-                    self.pending = kept
+                    state.pending = kept
 
-                    guard !self.pending.isEmpty else {
+                    guard !state.pending.isEmpty else {
                         return (0, expired, false)
                     }
 
-                    let freeWaiterSlots = max(0, self.maxPreHeaderWaiters - self.activePreHeaderWaiters)
+                    let freeWaiterSlots = max(0, self.maxPreHeaderWaiters - state.activePreHeaderWaiters)
                     let dispatchable = max(readySockets, freeWaiterSlots)
-                    let availableWorkers = max(0, self.maxConcurrency - self.activeWorkers)
+                    let availableWorkers = max(0, self.maxConcurrency - state.activeWorkers)
                     let toSpawn = min(dispatchable, availableWorkers)
-                    self.activeWorkers += toSpawn
+                    state.activeWorkers += toSpawn
 
-                    let stillWaiting = self.pending.count > toSpawn
-                    let shouldReschedule = stillWaiting && !self.pendingCheckScheduled
+                    let stillWaiting = state.pending.count > toSpawn
+                    let shouldReschedule = stillWaiting && !state.pendingCheckScheduled
                     if shouldReschedule {
-                        self.pendingCheckScheduled = true
+                        state.pendingCheckScheduled = true
                     }
                     return (toSpawn, expired, shouldReschedule)
                 }
@@ -483,8 +492,8 @@ extension POSIXHTTPServer {
         private func spawnWorker(context: ReadPoolContext) {
             queue.async { [self] in
                 while true {
-                    let (decision, expired) = self.lock.withLock {
-                        self.popNextDecisionLocked(inFlight: context.inFlight)
+                    let (decision, expired) = self.state.withLock { state in
+                        self.popNextDecision(state: &state, inFlight: context.inFlight)
                     }
                     for conn in expired {
                         close(conn.fd)
