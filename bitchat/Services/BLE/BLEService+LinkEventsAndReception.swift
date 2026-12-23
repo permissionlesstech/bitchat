@@ -127,12 +127,12 @@ extension BLEService {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.refreshCachedBackgroundTimeRemaining()
-                self.bleQueue.async { self.captureBluetoothStatus(context: context) }
+                self.linkLayer.bleQueue.async { self.linkLayer.captureBluetoothStatus(context: context) }
             }
         }
         #else
-        bleQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
-            self?.captureBluetoothStatus(context: context)
+        linkLayer.bleQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.linkLayer.captureBluetoothStatus(context: context)
         }
         #endif
         #endif
@@ -148,53 +148,6 @@ extension BLEService {
         backgroundTimeLock.lock()
         _cachedBackgroundTimeRemaining = seconds
         backgroundTimeLock.unlock()
-    }
-    #endif
-
-    #if DEBUG
-    // periphery:ignore - invoked from scheduleBluetoothStatusSample
-    func captureBluetoothStatus(context: String) {
-        assert(DispatchQueue.getSpecific(key: bleQueueKey) != nil, "captureBluetoothStatus must run on bleQueue")
-
-        let centralState = centralManager?.state ?? .unknown
-        let isScanning = centralManager?.isScanning ?? false
-        let peripheralState = peripheralManager?.state ?? .unknown
-        let isAdvertising = peripheralManager?.isAdvertising ?? false
-
-        let candidateCount = radio.candidateCount
-        let peerSummary = peerRegistry.read {
-            (
-                connected: $0.connectedCount,
-                known: $0.count,
-                candidates: candidateCount
-            )
-        }
-
-        #if os(iOS)
-        // INVARIANT: bleQueue must NEVER sync-dispatch to the main thread.
-        // The main actor sync-waits on bleQueue along the send paths
-        // (readLinkState), so a main.sync here completes an ABBA deadlock —
-        // field-verified as a permanent freeze when a courier-drop storm put
-        // an ack send (main → bleQueue.sync) up against a status capture
-        // (bleQueue → main.sync). backgroundTimeRemaining is main-actor
-        // state, so it is sampled on main and cached.
-        let backgroundSeconds = cachedBackgroundTimeRemaining
-        let backgroundDescriptor: String
-        if backgroundSeconds == .greatestFiniteMagnitude {
-            backgroundDescriptor = " bgRemaining=∞"
-        } else {
-            backgroundDescriptor = String(format: " bgRemaining=%.1fs", backgroundSeconds)
-        }
-        let appPhase = isAppActive ? "foreground" : "background"
-        #else
-        let backgroundDescriptor = ""
-        let appPhase = "foreground"
-        #endif
-
-        SecureLogger.info(
-            "📊 BLE status [\(context)]: phase=\(appPhase) central=\(centralState) scanning=\(isScanning) peripheral=\(peripheralState) advertising=\(isAdvertising) connected=\(peerSummary.connected) known=\(peerSummary.known) candidates=\(peerSummary.candidates)\(backgroundDescriptor)",
-            category: .ble
-        )
     }
     #endif
 
@@ -276,11 +229,7 @@ extension BLEService {
     // the engine-owned identity domain directly.
 
     func readLinkState<T>(_ body: (BLELinkStateStore) -> T) -> T {
-        if DispatchQueue.getSpecific(key: bleQueueKey) != nil {
-            return body(linkStateStore)
-        } else {
-            return bleQueue.sync { body(linkStateStore) }
-        }
+        linkLayer.readLinkState(body)
     }
 
     /// Snapshots both physical link tables and the peripheral characteristic in
@@ -291,75 +240,46 @@ extension BLEService {
         centralSnapshot: BLESubscribedCentralSnapshot,
         characteristic: CBMutableCharacteristic?
     ) {
-        let (peripherals, centrals, localCharacteristic) = readLinkState {
-            ($0.peripheralStates, $0.subscribedCentrals, self.characteristic)
-        }
+        let physical = linkLayer.snapshotAllLinks()
         return (
-            peripheralStates: peripherals,
+            peripheralStates: physical.peripheralStates,
             centralSnapshot: BLESubscribedCentralSnapshot(
-                centrals: centrals,
+                centrals: physical.subscribedCentrals,
                 peerIDsByCentralUUID: linkBindings.centralPeersByUUID
             ),
-            characteristic: localCharacteristic
+            characteristic: physical.characteristic
         )
     }
 
-    /// Snapshots a single peer's preferred peripheral and subscribed central
-    /// in a single `bleQueue.sync` hop. Engine-confined.
-    func snapshotDirectLinks(for peerID: PeerID) -> (peripheralState: BLEPeripheralLinkState?, central: CBCentral?) {
+    /// Snapshots a single peer's preferred peripheral, subscribed central, and
+    /// published peripheral characteristic in a single `bleQueue.sync` hop.
+    /// Engine-confined.
+    func snapshotDirectLinks(for peerID: PeerID) -> (
+        peripheralState: BLEPeripheralLinkState?,
+        central: CBCentral?,
+        characteristic: CBMutableCharacteristic?
+    ) {
         let preferredPeripheralUUID = linkBindings.preferredPeripheralUUID(for: peerID)
         let centralPeerBindings = linkBindings.centralPeersByUUID
-        let (peripheralState, centrals) = readLinkState { store in
-            (
-                preferredPeripheralUUID.flatMap { store.state(forPeripheralID: $0) },
-                store.subscribedCentrals
-            )
-        }
+        let physical = linkLayer.snapshotDirectLinks(preferredPeripheralUUID: preferredPeripheralUUID)
         let centralSnapshot = BLESubscribedCentralSnapshot(
-            centrals: centrals,
+            centrals: physical.subscribedCentrals,
             peerIDsByCentralUUID: centralPeerBindings
         )
-        return (peripheralState, centralSnapshot.central(for: peerID))
+        return (physical.peripheralState, centralSnapshot.central(for: peerID), physical.characteristic)
     }
     
     // MARK: Helpers: IDs, selection, and write backpressure
-    
-    func writeOrEnqueue(_ data: Data, to peripheral: CBPeripheral, characteristic: CBCharacteristic, priority: BLEOutboundWritePriority) {
-        // BLE operations run on bleQueue; keep queue affinity
-        bleQueue.async { [weak self] in
-            guard let self = self else { return }
-            let uuid = peripheral.identifier.uuidString
-            if peripheral.canSendWriteWithoutResponse {
-                peripheral.writeValue(data, for: characteristic, type: .withoutResponse)
-            } else {
-                let result = self.pendingPeripheralWrites.enqueue(
-                    data: data,
-                    for: uuid,
-                    priority: priority,
-                    capBytes: TransportConfig.blePendingWriteBufferCapBytes
-                )
-
-                switch result {
-                case .oversized(let bytes):
-                    SecureLogger.warning("⚠️ Dropping oversized write chunk (\(bytes)B) for peripheral \(uuid)", category: .ble)
-                case let .enqueued(trimmedBytes, remainingBytes) where trimmedBytes > 0:
-                    SecureLogger.warning("📉 Trimmed pending write buffer for \(uuid) by \(trimmedBytes)B to \(remainingBytes)B", category: .ble)
-                case .enqueued:
-                    break
-                }
-            }
-        }
-    }
 
     /// Writes immediately or synchronously admits the packet to this
-    /// peripheral's bounded retry queue. Unlike `writeOrEnqueue`, the return
-    /// value distinguishes a retained queue item from one rejected or trimmed
-    /// immediately, which lets durable courier state commit truthfully.
+    /// peripheral's bounded retry queue. Unlike `BLELinkEffect.writePeripheral`,
+    /// the return value distinguishes a retained queue item from one rejected
+    /// or trimmed immediately, which lets durable courier state commit truthfully.
     ///
     /// The authenticated-link eligibility check runs on the engine (which
     /// owns bindings and rebinds, so it is serialized against identity
-    /// changes by construction); only the physical admission hops to
-    /// `bleQueue`.
+    /// changes by construction); only the physical admission hops into
+    /// `BLELinkLayer`.
     func writeOrEnqueueIfAccepted(
         _ data: Data,
         to peripheral: CBPeripheral,
@@ -375,70 +295,12 @@ extension BLEService {
                 return false
             }
         }
-        let accept = { [self] in
-            guard let state = linkStateStore.state(forPeripheralID: uuid),
-                  state.isConnected,
-                  state.characteristic?.uuid == characteristic.uuid else {
-                return false
-            }
-
-            if peripheral.canSendWriteWithoutResponse {
-                peripheral.writeValue(data, for: characteristic, type: .withoutResponse)
-                return true
-            }
-
-            let attempt = pendingPeripheralWrites.enqueueReportingAcceptance(
-                data: data,
-                for: uuid,
-                priority: priority,
-                capBytes: TransportConfig.blePendingWriteBufferCapBytes
-            )
-            switch attempt.result {
-            case .oversized(let bytes):
-                SecureLogger.warning("⚠️ Rejecting oversized write chunk (\(bytes)B) for peripheral \(uuid)", category: .ble)
-            case let .enqueued(trimmedBytes, remainingBytes) where trimmedBytes > 0:
-                SecureLogger.warning("📉 Trimmed pending write buffer for \(uuid) by \(trimmedBytes)B to \(remainingBytes)B", category: .ble)
-            case .enqueued:
-                break
-            }
-            return attempt.accepted
-        }
-
-        if DispatchQueue.getSpecific(key: bleQueueKey) != nil {
-            return accept()
-        }
-        return bleQueue.sync(execute: accept)
-    }
-
-    func drainPendingWrites(for peripheral: CBPeripheral) {
-        let uuid = peripheral.identifier.uuidString
-        bleQueue.async { [weak self] in
-            guard let self = self else { return }
-            guard !self.isPanicSuspended else { return }
-            guard let state = self.linkStateStore.state(forPeripheralID: uuid), let ch = state.characteristic else { return }
-
-            self.pendingPeripheralWrites.drain(for: uuid) { item in
-                guard peripheral.canSendWriteWithoutResponse else { return false }
-                peripheral.writeValue(item.data, for: ch, type: .withoutResponse)
-                return true
-            }
-        }
-    }
-
-    /// Periodically try to drain pending notifications as a backup mechanism
-    func drainPendingNotificationsIfPossible() {
-        guard !pendingNotifications.isEmpty else { return }
-        drainPendingNotifications(logPrefix: "🔄 Periodic drain: sent")
-    }
-
-    /// Periodically try to drain pending writes for all connected peripherals
-    func drainAllPendingWrites() {
-        guard !pendingPeripheralWrites.isEmpty else { return }
-        let uuids = pendingPeripheralWrites.peripheralIDs
-        for uuid in uuids {
-            guard let state = linkStateStore.state(forPeripheralID: uuid), state.isConnected else { continue }
-            drainPendingWrites(for: state.peripheral)
-        }
+        return linkLayer.writeOrEnqueueIfAccepted(
+            data,
+            to: peripheral,
+            characteristic: characteristic,
+            priority: priority
+        )
     }
 
     // MARK: Application State Handlers (iOS)
@@ -446,19 +308,10 @@ extension BLEService {
     #if os(iOS)
     @objc func appDidBecomeActive() {
         isAppActive = true
-        backgroundWakeCoordinator.endWakeWindow()
         #if DEBUG
         refreshCachedBackgroundTimeRemaining()
         #endif
-        // Restart scanning and refresh link-layer state on bleQueue so
-        // BLERadioController state stays strictly bleQueue-confined.
-        bleQueue.async { [weak self] in
-            guard let self else { return }
-            self.radio.restartScanning()
-            self.ensurePeripheralAdvertisingIfPoweredOn()
-            self.radio.cancelStalePendingConnects()
-            self.updateMaintenanceCadence(isIdle: false)
-        }
+        linkLayer.handleAppDidBecomeActive()
         logBluetoothStatus("became-active")
         scheduleBluetoothStatusSample(after: 5.0, context: "active-5s")
         retryPendingIdentityReloadIfNeeded()
@@ -467,33 +320,10 @@ extension BLEService {
 
     @objc func appDidEnterBackground() {
         isAppActive = false
-        // Acquire a brief background task synchronously on main so iOS does
-        // not suspend the process before bleQueue finishes switching scanning,
-        // verifying peripheral advertising, and arming pending connects.
-        backgroundWakeCoordinator.extendWakeWindow(
-            reason: "enter-background",
-            duration: TransportConfig.bleBackgroundPrepLeaseSeconds
-        )
         #if DEBUG
         refreshCachedBackgroundTimeRemaining()
         #endif
-        // Stop foreground duty-cycle and any fragment scan pauses so background
-        // scanning is guaranteed active when iOS snapshots restoration state.
-        bleQueue.async { [weak self] in
-            guard let self else { return }
-            self.radio.cancelFragmentScanPauses()
-            self.radio.stopDutyCycle()
-            self.radio.pruneExpiredPendingConnects()
-            self.radio.restartScanning()
-            self.ensurePeripheralAdvertisingIfPoweredOn()
-            self.radio.armPendingBackgroundConnects(runSynchronouslyIfOnQueue: true)
-            let hasNoPeers = self.peerRegistry.read(\.isEmpty)
-            let isIdle = self.isCompletelyIdle(
-                hasActiveLinks: self.linkStateStore.hasActiveLinks,
-                hasNoPeers: hasNoPeers
-            )
-            self.updateMaintenanceCadence(isIdle: isIdle)
-        }
+        linkLayer.handleAppDidEnterBackground()
         // Backgrounding may precede a kill; flush the public-history archive
         // outside its 30s maintenance cadence.
         gossipSyncManager?.persistNow()
@@ -1082,7 +912,7 @@ extension BLEService {
         // while backgrounded means the radio woke us — use the wake window to
         // run the announce/flush/drain pass the timer would have run.
         if !isAppActive {
-            bleQueue.async { [weak self] in self?.performBackgroundWakeMaintenanceIfStale() }
+            linkLayer.apply(.performBackgroundWakeMaintenanceIfStale)
         }
         #endif
 
