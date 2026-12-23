@@ -99,6 +99,8 @@ final class LocationChannelsModel {
            !explicit.isEmpty {
             return explicit
         }
+        // Exact match only: enclosing precision-1/3 cells must use their own
+        // composite name or #geohash rather than a single country/province label.
         if availableChannels.contains(where: { $0.geohash == channel.geohash }),
            let localName = locationNames[channel.level]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !localName.isEmpty {
@@ -141,7 +143,7 @@ final class LocationChannelsModel {
         // Only set the mark: select(_:) clears it when the manager's own current
         // fix covers the cell, while this mirror can lag the manager by a hop.
         if !availableChannels.isEmpty,
-           !availableChannels.contains(where: { $0.geohash == channel.geohash }) {
+           !availableChannels.containsRegionalGeohash(channel.geohash) {
             markTeleported(for: channel.geohash, true)
         }
         select(.location(channel))

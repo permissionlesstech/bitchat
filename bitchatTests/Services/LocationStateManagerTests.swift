@@ -946,6 +946,98 @@ final class LocationStateManagerTests: XCTestCase {
         XCTAssertNil(stale)
     }
 
+    func test_enclosingSingleCharAndPrecisionThreeGeohashes_areTreatedAsRegionalNotTeleported() async {
+        let storage = makeStorage()
+        let manager = LocationStateManager(
+            storage: storage,
+            locationManager: MockLocationManager(authorizationStatus: .authorizedAlways),
+            geocoder: MockLocationGeocoder(),
+            shouldInitializeCoreLocation: true
+        )
+        let model = LocationChannelsModel(manager: manager)
+
+        let authorized = await waitUntil { manager.permissionState == .authorized }
+        XCTAssertTrue(authorized)
+
+        // Coordinate in Jutland, Denmark -> geohash prefix "u4pruydq".
+        let jutland = CLLocation(latitude: 57.64911, longitude: 10.40744)
+        manager.locationManager(CLLocationManager(), didUpdateLocations: [jutland])
+        let channelsReady = await waitUntil {
+            model.availableChannels.contains(where: { $0.geohash == "u4" })
+        }
+        XCTAssertTrue(channelsReady)
+
+        // Opening or teleporting to enclosing 1-char (#u) and 3-char (#u4p) cells
+        // must clear teleported because the device's regional fix lies inside them.
+        XCTAssertEqual(model.openLocationChannel(for: "u"), GeohashChannel(level: .region, geohash: "u"))
+        let selectedU = await waitUntil {
+            manager.selectedChannel == .location(GeohashChannel(level: .region, geohash: "u"))
+                && !manager.teleported
+        }
+        XCTAssertTrue(selectedU)
+
+        XCTAssertEqual(model.teleport(to: "U"), GeohashChannel(level: .region, geohash: "u"))
+        let teleportClearedOnSite = await waitUntil {
+            manager.selectedChannel == .location(GeohashChannel(level: .region, geohash: "u"))
+                && !manager.teleported
+        }
+        XCTAssertTrue(teleportClearedOnSite)
+
+        XCTAssertEqual(model.openLocationChannel(for: "u4p"), GeohashChannel(level: .province, geohash: "u4p"))
+        let selectedU4P = await waitUntil {
+            manager.selectedChannel == .location(GeohashChannel(level: .province, geohash: "u4p"))
+                && !manager.teleported
+        }
+        XCTAssertTrue(selectedU4P)
+
+        // Non-enclosing 1-char (#s) and sub-building precision-9 (#u4pruydqq) cells stay teleported.
+        XCTAssertEqual(model.openLocationChannel(for: "s"), GeohashChannel(level: .region, geohash: "s"))
+        let selectedS = await waitUntil {
+            manager.selectedChannel == .location(GeohashChannel(level: .region, geohash: "s"))
+                && manager.teleported
+        }
+        XCTAssertTrue(selectedS)
+
+        XCTAssertEqual(
+            model.openLocationChannel(for: "u4pruydqq"),
+            GeohashChannel(level: .building, geohash: "u4pruydqq")
+        )
+        let selectedPrecisionNine = await waitUntil {
+            manager.selectedChannel == .location(GeohashChannel(level: .building, geohash: "u4pruydqq"))
+                && manager.teleported
+        }
+        XCTAssertTrue(selectedPrecisionNine)
+
+        // If #u was selected as teleported before a fix arrived, receiving an enclosing
+        // GPS fix clears teleported without leaking the country label into #u's room title.
+        let delayedManager = LocationStateManager(
+            storage: makeStorage(),
+            locationManager: MockLocationManager(authorizationStatus: .authorizedAlways),
+            geocoder: MockLocationGeocoder(),
+            shouldInitializeCoreLocation: true
+        )
+        let delayedAuthorized = await waitUntil { delayedManager.permissionState == .authorized }
+        XCTAssertTrue(delayedAuthorized)
+        delayedManager.markTeleported(for: "u", true)
+        delayedManager.select(.location(GeohashChannel(level: .region, geohash: "u")))
+        let initiallyTeleported = await waitUntil { delayedManager.teleported }
+        XCTAssertTrue(initiallyTeleported)
+
+        delayedManager.locationManager(CLLocationManager(), didUpdateLocations: [jutland])
+        let clearedAfterFix = await waitUntil {
+            !delayedManager.availableChannels.isEmpty && !delayedManager.teleported
+        }
+        XCTAssertTrue(clearedAfterFix)
+
+        let uTitle = LocationChannelsModel.resolveDisplayTitle(
+            for: GeohashChannel(level: .region, geohash: "u"),
+            availableChannels: delayedManager.availableChannels,
+            locationNames: [.region: "Denmark"],
+            bookmarkNames: [:]
+        )
+        XCTAssertEqual(uTitle, "#u")
+    }
+
     func test_crewCoordinateCapture_clearsCachedCoordinateAndDropsSubsequentFixesWhenDisabled() async {
         let storage = makeStorage()
         let manager = LocationStateManager(
