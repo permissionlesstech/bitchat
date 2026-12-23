@@ -71,7 +71,7 @@ final class BridgeDropDedupStore: @unchecked Sendable {
     }
 
     private final class PersistenceGate: @unchecked Sendable {
-        private let generation = Mutex<UInt64>(0)
+        let generation = GenerationFence()
         private let fileLock = Mutex<Void>(())
         private let defaults: UserDefaults
 
@@ -83,21 +83,8 @@ final class BridgeDropDedupStore: @unchecked Sendable {
             PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
         }
 
-        @discardableResult
-        func bump() -> UInt64 {
-            generation.withLock { value in
-                value &+= 1
-                return value
-            }
-        }
-
-        func matches(_ expectedGeneration: UInt64) -> Bool {
-            generation.withLock { $0 == expectedGeneration }
-        }
-
         func canWrite(generation expectedGeneration: UInt64) -> Bool {
-            let currentGeneration = generation.withLock { $0 }
-            return currentGeneration == expectedGeneration && canPersist
+            generation.isCurrent(expectedGeneration) && canPersist
         }
 
         /// Serializes filesystem reads/writes/deletes across main-thread `ioQueue`
@@ -169,7 +156,7 @@ final class BridgeDropDedupStore: @unchecked Sendable {
         AppSupportFileStore.drainPendingWrites()
         return persistenceGate.withFileLock {
             guard persistenceGate.canPersist else {
-                persistenceGate.bump()
+                persistenceGate.generation.advance()
                 try? FileManager.default.removeItem(at: fileURL)
                 return empty
             }
@@ -190,12 +177,12 @@ final class BridgeDropDedupStore: @unchecked Sendable {
         }
         let isEmpty = snapshot.publishedDropKeys.isEmpty && snapshot.seenDropEventIDs.isEmpty
         let gate = persistenceGate
-        let expectedGeneration = gate.bump()
+        let expectedGeneration = gate.generation.advance()
         let store = fileStore
         if isEmpty {
             AppSupportFileStore.performOffMain {
                 gate.withFileLock {
-                    guard gate.matches(expectedGeneration) else { return }
+                    guard gate.generation.isCurrent(expectedGeneration) else { return }
                     try? FileManager.default.removeItem(at: fileURL)
                 }
             }
@@ -223,7 +210,7 @@ final class BridgeDropDedupStore: @unchecked Sendable {
 
     /// Removes any persisted dedup record and invalidates queued off-main writes.
     func scrub() {
-        persistenceGate.bump()
+        persistenceGate.generation.advance()
         guard let fileURL = fileStore.fileURL else { return }
         AppSupportFileStore.drainPendingWrites()
         persistenceGate.withFileLock {
