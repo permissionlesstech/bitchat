@@ -285,7 +285,7 @@ extension ChatViewModel: ChatGroupContext {
     func isNostrDMRelayConnected() -> Bool {
         networkActivationAllowed
             && isNostrActivationAllowed()
-            && NostrRelayManager.shared.isDMRelayConnected
+            && (nostrRelayManager ?? .shared).isDMRelayConnected
     }
 
     func isFingerprintBlocked(_ fingerprint: String) -> Bool {
