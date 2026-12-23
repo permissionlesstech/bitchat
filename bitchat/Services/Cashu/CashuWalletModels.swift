@@ -124,6 +124,11 @@ struct CashuWalletTransaction: Codable, Equatable, Identifiable, Sendable {
     /// A send the recipient has not claimed yet, so its proofs can still be reclaimed.
     var isReclaimablePendingSend: Bool { direction == .sent && state == .pendingRecipient }
 
+    /// The amount to show. A claim saved offline has the token's own total in `amount` until it
+    /// is confirmed. Then the wallet shows what settled, after the mint's fee. Older builds left
+    /// the total in `amount` of a confirmed entry too.
+    var displayAmount: Int { state == .confirmed ? settledClaimAmount ?? amount : amount }
+
     init(
         id: String,
         direction: Direction,

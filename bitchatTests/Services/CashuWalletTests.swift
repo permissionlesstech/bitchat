@@ -2752,6 +2752,39 @@ struct CashuWalletTests {
         #expect(withoutHistory.tokenClaimState(token) == .claimed(amount: 16, unit: "sat"))
     }
 
+    @Test @MainActor func offlineClaimShowsTheAmountAfterTheMintFeeOnceItSettles() async throws {
+        let mint = try MockCashuMint()
+        mint.inputFeePPK = 100 // 1 sat for a swap of 1 to 10 inputs
+        let (store, cleanup) = Self.makeClaimStateStore(mint: mint)
+        defer { cleanup() }
+
+        let token = try Self.claimStateToken([try mint.mintProof(amount: 16, secret: "offline-with-fee-16")])
+        _ = try await store.claimToken(token, attemptOnlineSwap: false, allowUntrustedMint: true)
+        // Nothing has settled yet, so the only figure is the token's own total.
+        #expect(store.tokenClaimState(token) == .claimed(amount: 16, unit: "sat"))
+        var entry = try #require(store.transactions.first)
+        #expect(entry.state == .pendingOffline)
+        #expect(entry.displayAmount == 16)
+
+        await store.syncPendingWithMints()
+        #expect(store.spendableBalance(unit: "sat") == 15)
+        #expect(store.transactions.first?.state == .confirmed)
+        #expect(store.tokenClaimState(token) == .claimed(amount: 15, unit: "sat"))
+        #expect(store.transactions.first?.displayAmount == 15)
+
+        // An entry that has settled only in part still shows its total.
+        entry.settledClaimAmount = 7
+        #expect(entry.displayAmount == 16)
+        entry.state = .failed
+        #expect(entry.displayAmount == 16)
+
+        // Older builds confirmed an entry and left the token's total in its amount.
+        entry.settledClaimAmount = 15
+        entry.state = .confirmed
+        #expect(entry.amount == 16)
+        #expect(entry.displayAmount == 15)
+    }
+
     @Test @MainActor func claimRecordedByAnOlderBuildShowsTheHistoryAmountAndNeverVouchesForAnotherToken() async throws {
         let mint = try MockCashuMint()
         let mintURL = "https://mint.example.com"
