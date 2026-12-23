@@ -336,6 +336,14 @@ extension ChatViewModelBootstrapper {
                 }
                 return false
             },
+            authenticateGroupMessage: { [weak viewModel] payload in
+                guard let viewModel else { return nil }
+                return LoRaAuthenticatedGroupMessage.authenticate(
+                    payload,
+                    groupStore: viewModel.groupStore,
+                    isBlocked: { viewModel.isFingerprintBlocked($0) }
+                )
+            },
             hasEstablishedNoiseSession: { [weak viewModel] peerID in
                 viewModel?.hasEstablishedNoiseSession(with: peerID) ?? false
             },

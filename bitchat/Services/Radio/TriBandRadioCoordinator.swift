@@ -93,6 +93,7 @@ final class TriBandRadioCoordinator {
         isPeerBlocked: @escaping @MainActor (PeerID) -> Bool,
         isPeerAuthorizedForCrewRanging: @escaping @MainActor (PeerID, Data) -> Bool = { _, _ in false },
         isPeerAuthorizedForWiFiBulk: @escaping @MainActor (PeerID) -> Bool = { _ in false },
+        authenticateGroupMessage: @escaping @MainActor (Data) -> LoRaAuthenticatedGroupMessage? = { _ in nil },
         hasEstablishedNoiseSession: @escaping @MainActor (PeerID) -> Bool,
         peerFingerprint: @escaping @MainActor (PeerID) -> String?,
         onPeerVerifiedByUWB: @escaping @MainActor (PeerID, String) -> Bool,
@@ -144,6 +145,7 @@ final class TriBandRadioCoordinator {
         wifiBulkService.onBlockedOutboundTransferCancelled = onBlockedOutboundTransferCancelled
 
         // Band 3: LoRa Bridge
+        loraBridgeService.authenticateGroupMessage = authenticateGroupMessage
         loraBridgeService.onInboundMeshPacket = { [weak transport] packet in
             transport?.injectExternalMeshPacket(packet)
         }

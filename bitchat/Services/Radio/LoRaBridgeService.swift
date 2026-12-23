@@ -13,6 +13,8 @@
 //   voice frames, media files, gossip sync, or announces over slow sub-GHz links.
 // - Rolling 60-second airtime budget (`LoRaRegionPreset.maxFramesPerMinute`)
 //   prevents jamming ISM bands.
+// - Top priority is earned, not claimed: a packet's type byte never grants
+//   `.critical`; only a group message this device authenticated does.
 // - Strict packet-ID loop prevention ensures packets bridged BLE -> LoRa -> BLE
 //   never echo back onto LoRa.
 //
@@ -54,9 +56,9 @@ enum LoRaConnectionState: Equatable, Sendable {
 }
 
 enum LoRaTrafficPriority: Int, Comparable, Equatable, Sendable {
-    case critical = 0 // Encrypted group SOS / Crew Radar / Crew check-ins
+    case critical = 0 // Group SOS / Crew Radar / check-ins this device authenticated
     case high = 1     // Noise-sealed courier envelopes & compact private DMs
-    case normal = 2   // Compact public mesh chat & bulletin board notices
+    case normal = 2   // Public mesh chat, board notices & group packets this device cannot authenticate
 
     static func < (lhs: LoRaTrafficPriority, rhs: LoRaTrafficPriority) -> Bool {
         lhs.rawValue < rhs.rawValue
@@ -70,9 +72,10 @@ enum LoRaRelayPolicy {
     static let maxBridgedInboundTTL: UInt8 = 3
 
     /// Determines whether `packet` is eligible to cross a slow sub-GHz LoRa
-    /// link and assigns its queue priority. Checks TTL and packet type BEFORE
-    /// encoding/compressing so ineligible types (fragments, file transfers,
-    /// voice, announces, handshakes, pings, sync) never pay `BinaryProtocol.encode`.
+    /// link and returns the priority its type alone earns. Checks TTL and
+    /// packet type BEFORE encoding/compressing so ineligible types (fragments,
+    /// file transfers, voice, announces, handshakes, pings, sync) never pay
+    /// `BinaryProtocol.encode`.
     static func admissionPriority(for packet: BitchatPacket) -> LoRaTrafficPriority? {
         admittedPacket(for: packet)?.priority
     }
@@ -86,7 +89,10 @@ enum LoRaRelayPolicy {
         let maxEncodedBytes: Int
         switch type {
         case .groupMessage:
-            priority = .critical
+            // The type byte is a claim any sender can write. The bridge raises
+            // a group packet to `.critical` only after it authenticates the
+            // sealed message (`LoRaBridgeService.airtimePriority`).
+            priority = .normal
             maxEncodedBytes = min(maxGroupPayloadBytes, LoRaChunkFrame.maxEncodedPacketBytes)
         case .courierEnvelope:
             priority = .high
@@ -110,6 +116,104 @@ enum LoRaRelayPolicy {
             return nil
         }
         return (priority, rawBytes)
+    }
+}
+
+// MARK: - Authenticated Group Priority
+
+/// The sealed message inside a group packet, as authenticated by the device
+/// that owns the bridge.
+struct LoRaAuthenticatedGroupMessage: Equatable, Sendable {
+    /// Names one sealed message however often its outer packet is re-sent.
+    let messageIdentity: Data
+    /// Mesh sender ID of the roster member who signed the message.
+    let authorID: Data
+    /// Send time inside the ciphertext, signed by the message's author.
+    let signedAtMs: UInt64
+
+    /// A device broadcasts only its own group messages, so a genuine packet
+    /// names the author as its sender and is not dated before the message
+    /// was signed. Any other packet is a copy someone else wrapped: its
+    /// unsigned header can make receivers drop it, so it must not use up the
+    /// message's priority.
+    func isCarried(by packet: BitchatPacket) -> Bool {
+        packet.senderID == authorID
+            && packet.timestamp &+ TransportConfig.bleMaxTimestampSkewMs >= signedAtMs
+    }
+
+    /// Authenticates a `groupMessage` payload against the groups this device
+    /// holds. The envelope must name a held group at its current epoch, open
+    /// under that group's key, and carry the signature of a roster member who
+    /// is not blocked. Everything else returns nil, including every message
+    /// of a group this device is not in.
+    @MainActor
+    static func authenticate(
+        _ payload: Data,
+        groupStore: GroupStore,
+        isBlocked: (_ fingerprint: String) -> Bool
+    ) -> LoRaAuthenticatedGroupMessage? {
+        guard let envelope = GroupMessageEnvelope.decode(payload),
+              let group = groupStore.group(withID: envelope.groupID),
+              envelope.epoch == group.epoch,
+              let key = groupStore.key(forGroupID: group.groupID),
+              let plaintext = try? GroupCrypto.openMessage(envelope, key: key),
+              let signer = group.member(withSigningKey: plaintext.senderSigningKey),
+              !isBlocked(signer.fingerprint),
+              let authorID = Data(hexString: String(signer.fingerprint.prefix(BinaryProtocol.senderIDSize * 2))),
+              authorID.count == BinaryProtocol.senderIDSize else {
+            return nil
+        }
+        // The seal binds the group ID and epoch as associated data and the
+        // nonce to the ciphertext, so these three name the message. Bytes
+        // outside the seal (unknown TLVs, the telemetry flag) are left out.
+        var identity = envelope.groupID
+        identity.append(GroupTLV.epochData(envelope.epoch))
+        identity.append(envelope.nonce)
+        return LoRaAuthenticatedGroupMessage(
+            messageIdentity: identity,
+            authorID: authorID,
+            signedAtMs: plaintext.timestampMs
+        )
+    }
+}
+
+/// Pure record of which authenticated group messages already received
+/// `.critical` airtime. A group packet's outer header is unsigned, so anyone
+/// who heard a sealed message can send it again under a new sender ID and
+/// timestamp. Priority therefore goes to a message once, and only while its
+/// signed send time is recent.
+struct LoRaGroupPriorityLedger: Sendable {
+    /// As long as the longest-lived Crew pin stays live.
+    static let maxMessageAgeMs = UInt64(CrewLocationBeacon.maxTTLSeconds) * 1000
+    static let maxTrackedMessages = 512
+
+    private var signedAtByMessage: [Data: UInt64] = [:]
+    /// Newest signed time the record has dropped. A message signed at or
+    /// before it could repeat a dropped one, so it earns nothing.
+    private var forgottenThroughMs: UInt64 = 0
+
+    mutating func grantsPriority(to message: LoRaAuthenticatedGroupMessage, nowMs: UInt64) -> Bool {
+        let signedAtMs = message.signedAtMs
+        let aheadMs = signedAtMs > nowMs ? signedAtMs - nowMs : 0
+        let ageMs = nowMs > signedAtMs ? nowMs - signedAtMs : 0
+        guard aheadMs <= TransportConfig.bleMaxTimestampSkewMs,
+              ageMs <= Self.maxMessageAgeMs,
+              signedAtMs > forgottenThroughMs,
+              signedAtByMessage[message.messageIdentity] == nil else {
+            return false
+        }
+        signedAtByMessage[message.messageIdentity] = signedAtMs
+        if signedAtByMessage.count > Self.maxTrackedMessages,
+           let oldest = signedAtByMessage.min(by: { $0.value < $1.value }) {
+            signedAtByMessage.removeValue(forKey: oldest.key)
+            forgottenThroughMs = max(forgottenThroughMs, oldest.value)
+        }
+        return true
+    }
+
+    mutating func reset() {
+        signedAtByMessage.removeAll(keepingCapacity: false)
+        forgottenThroughMs = 0
     }
 }
 
@@ -723,6 +827,7 @@ final class LoRaBridgeService {
     @ObservationIgnored private let backend: any LoRaRadioBackend
     @ObservationIgnored private let now: () -> Date
     @ObservationIgnored private let userDefaults: UserDefaults
+    @ObservationIgnored private var groupPriorityLedger = LoRaGroupPriorityLedger()
     @ObservationIgnored private var reassembler = LoRaReassemblyBuffer()
     @ObservationIgnored private var seenPacketIDs: [UInt32] = []
     @ObservationIgnored private var seenPacketIDSet: Set<UInt32> = []
@@ -740,6 +845,10 @@ final class LoRaBridgeService {
     @ObservationIgnored var onAvailabilityChanged: (@MainActor (_ advertised: Bool) -> Void)?
     /// Injectable drain scheduler for deterministic tests.
     @ObservationIgnored var scheduleDrain: (@MainActor (_ delay: TimeInterval, _ action: @escaping @MainActor @Sendable () -> Void) -> Void)?
+    /// Authenticates a group packet's payload for airtime priority (see
+    /// `LoRaAuthenticatedGroupMessage.authenticate`). While unset, no group
+    /// packet rises above `.normal`.
+    @ObservationIgnored var authenticateGroupMessage: (@MainActor (_ payload: Data) -> LoRaAuthenticatedGroupMessage?)?
 
     /// Advertise `.loraBridge` on BLE mesh only when enabled, Stealth Mode is
     /// off, AND an external LoRa radio is actively connected.
@@ -876,7 +985,7 @@ final class LoRaBridgeService {
         ), !frames.isEmpty else {
             return false
         }
-        let priority = admitted.priority
+        let priority = airtimePriority(for: packet, admitted: admitted.priority)
         recordSeenPacketID(packetID)
 
         let entry = OutboundQueueEntry(
@@ -1004,6 +1113,7 @@ final class LoRaBridgeService {
         seenPacketIDSet.removeAll(keepingCapacity: false)
         packetsBridgedOutbound = 0
         packetsBridgedInbound = 0
+        groupPriorityLedger.reset()
     }
 
     func resetForPanic() {
@@ -1012,6 +1122,7 @@ final class LoRaBridgeService {
         backend.disconnect()
         clearQueues()
         discoveredDevices.removeAll()
+        groupPriorityLedger.reset()
         seenPacketIDs.removeAll(keepingCapacity: false)
         seenPacketIDSet.removeAll(keepingCapacity: false)
         sentFrameTimestamps.removeAll(keepingCapacity: false)
@@ -1036,6 +1147,20 @@ final class LoRaBridgeService {
             discoveredDevices.append(device)
         }
         discoveredDevices.sort { $0.rssi > $1.rssi }
+    }
+
+    /// A group packet is raised to `.critical` only when this device
+    /// authenticates its sealed message and the packet is the author's own,
+    /// and once per message. Every other packet keeps the priority its type
+    /// earns.
+    private func airtimePriority(for packet: BitchatPacket, admitted: LoRaTrafficPriority) -> LoRaTrafficPriority {
+        guard packet.type == MessageType.groupMessage.rawValue,
+              let message = authenticateGroupMessage?(packet.payload),
+              message.isCarried(by: packet) else {
+            return admitted
+        }
+        let nowMs = UInt64(max(0, now().timeIntervalSince1970 * 1000))
+        return groupPriorityLedger.grantsPriority(to: message, nowMs: nowMs) ? .critical : admitted
     }
 
     private func handleConnectionStateChanged(_ newState: LoRaConnectionState) {
