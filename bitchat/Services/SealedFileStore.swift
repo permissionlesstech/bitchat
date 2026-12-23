@@ -94,8 +94,9 @@ struct SealedFileStore {
         }
     }
 
-    /// Overwrites an existing file's contents with zeros and fsyncs before
-    /// unlinking so sensitive bytes do not linger on disk.
+    /// Overwrites the current file with zeros and fsyncs before unlinking.
+    /// Best effort: each save replaces the file, so older versions are not
+    /// overwritten, and flash storage can keep old blocks.
     nonisolated static func secureDeleteFile(at url: URL) {
         let fm = FileManager.default
         guard fm.fileExists(atPath: url.path) else { return }
