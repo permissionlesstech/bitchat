@@ -670,7 +670,7 @@ struct MediaRetentionTests {
     #endif
 
     #if os(iOS)
-    private final class RecordingMediaFileManager: FileManager, @unchecked Sendable {
+    private final class RecordingMediaFileManager: FileManager {
         private let lock = NSLock()
         private var directoryAttributesByPath: [String: [FileAttributeKey: Any]] = [:]
         private var fileAttributesByPath: [String: [FileAttributeKey: Any]] = [:]

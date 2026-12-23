@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Security
+import Synchronization
 import UniformTypeIdentifiers
 
 enum SharedContentKind: String, Codable, Sendable, Equatable {
@@ -314,21 +315,20 @@ protocol SharedContentKeyStore: Sendable {
     func deleteKey()
 }
 
-final class InMemorySharedContentKeyStore: SharedContentKeyStore, @unchecked Sendable {
-    private final class ScopedKeyRegistry: @unchecked Sendable {
+final class InMemorySharedContentKeyStore: SharedContentKeyStore, Sendable {
+    private final class ScopedKeyRegistry: Sendable {
         static let shared = ScopedKeyRegistry()
-        private let lock = NSLock()
-        private var keysByScope: [String: Data] = [:]
+        private let keysByScope = Mutex<[String: Data]>([:])
 
         func load(for scope: String) -> SymmetricKey? {
-            lock.withLock {
+            keysByScope.withLock { keysByScope in
                 guard let data = keysByScope[scope], data.count == 32 else { return nil }
                 return SymmetricKey(data: data)
             }
         }
 
         func save(_ raw: Data, for scope: String) {
-            lock.withLock {
+            keysByScope.withLock { keysByScope in
                 if var old = keysByScope[scope] {
                     SharedContentStore.zeroizeData(&old)
                 }
@@ -337,7 +337,7 @@ final class InMemorySharedContentKeyStore: SharedContentKeyStore, @unchecked Sen
         }
 
         func delete(for scope: String) {
-            lock.withLock {
+            keysByScope.withLock { keysByScope in
                 if var existing = keysByScope.removeValue(forKey: scope) {
                     SharedContentStore.zeroizeData(&existing)
                 }
@@ -370,7 +370,7 @@ final class InMemorySharedContentKeyStore: SharedContentKeyStore, @unchecked Sen
 
 /// Shared Keychain key store used across the main app and `bitchatShareExtension`,
 /// with automatic in-memory fallback when running under unentitled XCTest / SwiftPM runners.
-final class SystemSharedContentKeyStore: SharedContentKeyStore, @unchecked Sendable {
+final class SystemSharedContentKeyStore: SharedContentKeyStore, Sendable {
     private static let defaultMainBundleID = "chat.bitchat"
     private static let accountName = "envelopeSealingKeyV2"
 
