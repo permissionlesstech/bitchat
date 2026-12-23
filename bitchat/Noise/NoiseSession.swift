@@ -51,7 +51,8 @@ class NoiseSession: @unchecked Sendable {
     // Keys
     private let localStaticKey: Curve25519.KeyAgreement.PrivateKey
 
-    // Thread safety: Synchronization.Mutex (~15ns vs ~250-500ns for DispatchQueue.sync(.barrier))
+    // Keep handshake transitions, cipher updates and usage counters under one
+    // lock so reset cannot interleave with an in-flight session operation.
     private let sessionState: Mutex<SessionState>
 
     init(
