@@ -8,7 +8,7 @@ import Tor
 import UserNotifications
 #if os(iOS)
 import BackgroundTasks
-import os
+import Synchronization
 import UIKit
 #elseif os(macOS)
 import AppKit
@@ -657,41 +657,68 @@ final class AppRuntime {
 
     func handleBackgroundRefreshTask(_ task: BGAppRefreshTask) async {
         scheduleBackgroundRefreshIfNeeded()
-        let stateLock = OSAllocatedUnfairLock(initialState: (completed: false, expired: false))
+        final class RefreshState: Sendable {
+            private struct State: Sendable {
+                var completed = false
+                var expired = false
+                var expirationFallback: Task<Void, Never>?
+            }
+
+            private let state = Mutex(State())
+
+            func claimCompletion() -> Bool {
+                state.withLock { state in
+                    guard !state.completed else { return false }
+                    state.completed = true
+                    return true
+                }
+            }
+
+            func markExpired() {
+                state.withLock { $0.expired = true }
+            }
+
+            func replaceFallback(_ fallback: Task<Void, Never>) -> Task<Void, Never>? {
+                state.withLock { state in
+                    let previous = state.expirationFallback
+                    state.expirationFallback = fallback
+                    return previous
+                }
+            }
+
+            func takeFallbackAndReadExpired() -> (fallback: Task<Void, Never>?, expired: Bool) {
+                state.withLock { state in
+                    let fallback = state.expirationFallback
+                    state.expirationFallback = nil
+                    return (fallback, state.expired)
+                }
+            }
+        }
+        let refreshState = RefreshState()
         nonisolated(unsafe) let refreshTask = task
         let completeOnce: @Sendable (Bool) -> Void = { success in
-            let shouldComplete = stateLock.withLock { state -> Bool in
-                guard !state.completed else { return false }
-                state.completed = true
-                return true
-            }
-            guard shouldComplete else { return }
+            guard refreshState.claimCompletion() else { return }
             refreshTask.setTaskCompleted(success: success)
         }
         let workTask = Task { @MainActor [weak self] in
             guard let self else { return PushWakeupFetchOutcome.failed }
             return await self.performBackgroundRefreshWork()
         }
-        let expirationFallbackLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
         let expirationHandler: @Sendable () -> Void = {
-            stateLock.withLock { $0.expired = true }
+            refreshState.markExpired()
             workTask.cancel()
             let fallback = Task.detached {
                 try? await Task.sleep(for: .seconds(1))
                 completeOnce(false)
             }
-            let previous = expirationFallbackLock.withLock { slot -> Task<Void, Never>? in
-                let prev = slot
-                slot = fallback
-                return prev
-            }
+            let previous = refreshState.replaceFallback(fallback)
             previous?.cancel()
         }
         task.expirationHandler = expirationHandler
         let outcome = await workTask.value
         task.expirationHandler = nil
-        expirationFallbackLock.withLock { $0 }?.cancel()
-        let didExpire = stateLock.withLock { $0.expired }
+        let (fallback, didExpire) = refreshState.takeFallbackAndReadExpired()
+        fallback?.cancel()
         completeOnce(!didExpire && outcome != .failed)
     }
 

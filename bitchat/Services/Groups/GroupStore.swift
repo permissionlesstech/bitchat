@@ -16,7 +16,6 @@ import BitLogger
 import CryptoKit
 import Foundation
 import Observation
-import os
 import Security
 #if os(iOS)
 import UIKit
@@ -148,7 +147,7 @@ final class GroupStore {
     @ObservationIgnored private var verifiedMembersByNostrPubkey: [String: [(group: BitchatGroup, member: GroupMember)]] = [:]
     /// Latest-wins write coalescing gate so bursty group mutations skip stale
     /// queued JSON + ChaChaPoly off-main writes without stalling callers.
-    @ObservationIgnored private let writeGate = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+    @ObservationIgnored private let writeGate = GenerationFence()
     private(set) var locallyParticipatedGroupIDs: Set<Data> = []
     @ObservationIgnored private var pendingKeyDeliveriesByGroupID: [Data: [String: PendingKeyDelivery]] = [:]
     @ObservationIgnored private var removedMemberships: [RemovedMembership] = []
@@ -764,7 +763,7 @@ final class GroupStore {
     /// here keeps the store safe to wipe on its own.)
     func wipe() {
         lifecycleGeneration &+= 1
-        _ = writeGate.withLock { $0 &+= 1; return $0 }
+        writeGate.advance()
         finishRosterWaiters(ready: false)
         isInitialLoadPending = false
         needsPersistAfterLoad = false
@@ -964,14 +963,11 @@ final class GroupStore {
     private func persist() {
         retryKeyScrubIfPending(repersistEverydayState: false)
         guard let fileURL = fileStore.fileURL else { return }
-        let expectedWrite = writeGate.withLock { state -> UInt64 in
-            state &+= 1
-            return state
-        }
+        let expectedWrite = writeGate.advance()
         let gate = writeGate
         if !shouldPersistToDisk {
             AppSupportFileStore.performOffMain {
-                guard gate.withLock({ $0 == expectedWrite }) else { return }
+                guard gate.isCurrent(expectedWrite) else { return }
                 SealedFileStore.secureDeleteFile(at: fileURL)
             }
             return
@@ -994,7 +990,7 @@ final class GroupStore {
         }
         if groups.isEmpty && removedMemberships.isEmpty {
             AppSupportFileStore.performOffMain {
-                guard gate.withLock({ $0 == expectedWrite }) else { return }
+                guard gate.isCurrent(expectedWrite) else { return }
                 SealedFileStore.secureDeleteFile(at: fileURL)
             }
             return
@@ -1007,10 +1003,10 @@ final class GroupStore {
         let store = fileStore
         let sealed = sealedStore
         AppSupportFileStore.performOffMain {
-            guard gate.withLock({ $0 == expectedWrite }) else { return }
+            guard gate.isCurrent(expectedWrite) else { return }
             do {
                 let payload = try sealed.sealJSON(envelope, using: encryptionKey)
-                guard gate.withLock({ $0 == expectedWrite }) else { return }
+                guard gate.isCurrent(expectedWrite) else { return }
                 try store.writeRaw(payload)
             } catch {
                 SecureLogger.error("Failed to persist sealed group store: \(error)", category: .session)

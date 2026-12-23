@@ -8,6 +8,7 @@
 
 import BitFoundation
 import Foundation
+import Synchronization
 @preconcurrency import UserNotifications
 #if os(iOS)
 import UIKit
@@ -27,20 +28,19 @@ extension UNUserNotificationCenter: NotificationCenterPosting {}
 
 /// Counts panic wipes so a notification post still on its way to the center
 /// can detect when a wipe overtook it.
-final class NotificationPostGeneration: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: UInt = 0
+final class NotificationPostGeneration: Sendable {
+    private let value = Mutex<UInt>(0)
 
     var current: UInt {
-        lock.withLock { value }
+        value.withLock { $0 }
     }
 
     func invalidate() {
-        lock.withLock { value &+= 1 }
+        value.withLock { $0 &+= 1 }
     }
 
     func isCurrent(_ generation: UInt) -> Bool {
-        lock.withLock { value == generation }
+        value.withLock { $0 == generation }
     }
 }
 
@@ -48,10 +48,13 @@ final class NotificationPostGeneration: @unchecked Sendable {
 /// Brief `UIApplication` background-task assertion protecting an async
 /// `UNUserNotificationCenter.add(_:)` XPC handoff during background BLE wakes
 /// so iOS does not re-suspend the process mid-delivery.
-private final class NotificationBackgroundTaskLease: @unchecked Sendable {
-    private let lock = NSLock()
-    private var taskID: UIBackgroundTaskIdentifier = .invalid
-    private var ended = false
+private final class NotificationBackgroundTaskLease: Sendable {
+    private struct State: Sendable {
+        var taskID: UIBackgroundTaskIdentifier = .invalid
+        var ended = false
+    }
+
+    private let state = Mutex(State())
 
     init() {
         if Thread.isMainThread {
@@ -67,17 +70,17 @@ private final class NotificationBackgroundTaskLease: @unchecked Sendable {
 
     @MainActor
     private func acquireOnMain() {
-        let alreadyEnded = lock.withLock { ended }
+        let alreadyEnded = state.withLock { $0.ended }
         guard !alreadyEnded else { return }
         let app = UIApplication.shared
         let id = app.beginBackgroundTask(withName: "chat.bitchat.notification") { [weak self] in
             self?.end()
         }
-        let shouldEndImmediately = lock.withLock { () -> Bool in
-            if ended {
+        let shouldEndImmediately = state.withLock { state -> Bool in
+            if state.ended {
                 return id != .invalid
             }
-            taskID = id
+            state.taskID = id
             return false
         }
         if shouldEndImmediately {
@@ -86,10 +89,10 @@ private final class NotificationBackgroundTaskLease: @unchecked Sendable {
     }
 
     func end() {
-        let idToEnd: UIBackgroundTaskIdentifier = lock.withLock {
-            ended = true
-            let current = taskID
-            taskID = .invalid
+        let idToEnd: UIBackgroundTaskIdentifier = state.withLock { state in
+            state.ended = true
+            let current = state.taskID
+            state.taskID = .invalid
             return current
         }
         guard idToEnd != .invalid else { return }
@@ -336,8 +339,7 @@ final class NotificationService: @unchecked Sendable {
     private let nearbyGeneration: NotificationPostGeneration
     private let nowProvider: () -> Date
     private let soundThrottleSeconds: TimeInterval
-    private let soundLock = NSLock()
-    private var lastSoundAtByThread: [String: Date] = [:]
+    private let lastSoundAtByThread = Mutex<[String: Date]>([:])
 
     /// Returns true if running in test environment (XCTest, Swift Testing, or CI)
     private var isRunningTests: Bool {
@@ -388,7 +390,7 @@ final class NotificationService: @unchecked Sendable {
         // Invalidate first so a post finishing concurrently takes itself back out.
         postGeneration.invalidate()
         nearbyGeneration.invalidate()
-        soundLock.withLock { lastSoundAtByThread.removeAll(keepingCapacity: false) }
+        lastSoundAtByThread.withLock { $0.removeAll(keepingCapacity: false) }
         dependencies.removeAllPending()
         dependencies.removeAllDelivered()
     }
@@ -722,7 +724,7 @@ final class NotificationService: @unchecked Sendable {
         guard !silent else { return false }
         guard let threadIdentifier, soundThrottleSeconds > 0 else { return true }
         let now = nowProvider()
-        return soundLock.withLock {
+        return lastSoundAtByThread.withLock { lastSoundAtByThread in
             if let last = lastSoundAtByThread[threadIdentifier],
                now.timeIntervalSince(last) < soundThrottleSeconds {
                 return false

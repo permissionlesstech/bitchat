@@ -12,8 +12,8 @@ import BitNostrCore
 import Combine
 import CryptoKit
 import Foundation
-import os
 import Security
+import Synchronization
 #if os(iOS)
 import UIKit
 #endif
@@ -263,7 +263,7 @@ enum PushNotificationExtensionBridge {
         var flushScheduled = false
         var generation: UInt64 = 0
     }
-    private static let pendingSeenState = OSAllocatedUnfairLock(initialState: PendingSeenState())
+    private static let pendingSeenState = Mutex(PendingSeenState())
 
     private static func runProtectedOnBridgeQueue(
         synchronous: Bool,
@@ -289,19 +289,18 @@ enum PushNotificationExtensionBridge {
     }
 
     #if os(iOS)
-    private final class BackgroundTaskToken: @unchecked Sendable {
-        private let lock = NSLock()
-        private var taskID: UIBackgroundTaskIdentifier = .invalid
+    private final class BackgroundTaskToken: Sendable {
+        private let taskID = Mutex<UIBackgroundTaskIdentifier>(.invalid)
 
         func set(_ id: UIBackgroundTaskIdentifier) {
-            lock.withLock { taskID = id }
+            taskID.withLock { $0 = id }
         }
 
         func end() {
-            let id = lock.withLock { () -> UIBackgroundTaskIdentifier in
-                let current = taskID
-                taskID = .invalid
-                return current
+            let id = taskID.withLock { current -> UIBackgroundTaskIdentifier in
+                let active = current
+                current = .invalid
+                return active
             }
             guard id != .invalid else { return }
             DispatchQueue.main.async {
