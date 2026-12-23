@@ -7,7 +7,7 @@ import Foundation
 ///
 /// Engine-owned (option-B boundary, docs/BLE-ARCHITECTURE-V3.md),
 /// alongside `BLELinkAuthState`: *who owns a link* lives on the engine,
-/// *what links exist* stays on bleQueue in the physical store. BLEService
+/// *what links exist* stays on bleQueue in the physical store. BLEMeshEngine
 /// debug-traps any access off the engine queue.
 ///
 /// Lifecycle contract: bindings are only created for live physical links

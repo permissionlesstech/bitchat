@@ -11,7 +11,6 @@
 //
 
 import BitFoundation
-import BitLogger
 import Foundation
 
 extension BLEMeshEngine {
@@ -21,10 +20,15 @@ extension BLEMeshEngine {
 
     // MARK: Identity
 
+    /// Derived from the Noise identity fingerprint. Reads can originate from
+    /// the main actor, message queue, Bluetooth queue, and maintenance timer,
+    /// so all three local identity fields live in one lock-backed snapshot.
     var myPeerID: PeerID { localIdentityState.snapshot().peerID }
     var myNickname: String { localIdentityState.snapshot().nickname }
     var myPeerIDData: Data { localIdentityState.snapshot().peerIDData }
 
+    /// Updates the stored nickname and force-sends an announce so peers learn
+    /// the new name. A panic reset must not use this: it has to stay silent.
     func setNickname(_ nickname: String) {
         localIdentityState.setNickname(nickname)
         sendAnnounce(forceSend: true)
@@ -68,6 +72,7 @@ extension BLEMeshEngine {
             linkLayer.sendLeaveFrameToActiveLinks(data, priority: leavePriority)
         }
 
+        // Give leave message a moment to send (cooperative delay allows BLE callbacks to fire)
         let deadline = Date().addingTimeInterval(TransportConfig.bleThreadSleepWriteShortDelaySeconds)
         while Date() < deadline {
             RunLoop.current.run(until: Date().addingTimeInterval(0.01))
@@ -76,6 +81,9 @@ extension BLEMeshEngine {
         shutdownRadioAndDisconnectPeripherals()
     }
 
+    /// Panic cannot spend its security boundary sending a signed LEAVE or
+    /// pumping the main run loop. Close the radio and timers immediately;
+    /// the identity/session cleanup follows synchronously.
     func stopServicesImmediatelyForPanic() {
         shutdownRadioAndDisconnectPeripherals()
     }
@@ -135,6 +143,15 @@ extension BLEMeshEngine {
     }
 
     func canDeliverSecurely(to peerID: PeerID) -> Bool {
+        // A live link binding alone is forgeable: the rotation heal rebinds a
+        // link on a signature-verified "direct" announce, but directness rides
+        // on the unsigned TTL, so a replayed announce can bind an absent
+        // peer's ID to the replayer's link. An established Noise session
+        // proves the other end of the link holds the peer's private key.
+        //
+        // Sessions are keyed by the short wire ID, so normalize like
+        // isPeerConnected does — a send keyed by the full 64-hex Noise key
+        // must not misread an established session as insecure.
         noiseService.hasEstablishedSession(with: peerID.toShort())
     }
 
@@ -157,7 +174,7 @@ extension BLEMeshEngine {
         )
     }
 
-    func privateMediaPolicyFingerprint(
+    private func privateMediaPolicyFingerprint(
         for peerID: PeerID,
         expectedSessionGeneration: UUID?
     ) -> String? {
@@ -166,6 +183,8 @@ extension BLEMeshEngine {
            noiseService.sessionGeneration(for: normalizedPeerID) == expectedSessionGeneration,
            let fingerprint = noiseService.getPeerFingerprint(normalizedPeerID),
            noiseService.sessionGeneration(for: normalizedPeerID) == expectedSessionGeneration {
+            // The exact authenticated Noise static key is stronger than a
+            // registry entry populated by a public announce.
             return fingerprint
         }
         return peerRegistry.info(for: normalizedPeerID)?
@@ -194,6 +213,9 @@ extension BLEMeshEngine {
         }()
         let currentNoiseGeneration = noiseService.sessionGeneration(for: normalizedPeerID)
 
+        // A session replacement can happen before its authentication callback
+        // reaches messageQueue. Never reuse an observation from the previous
+        // transport generation during that window.
         if state.sessionGeneration != currentNoiseGeneration {
             return .awaitingCapabilityProof
         }
@@ -202,6 +224,10 @@ extension BLEMeshEngine {
             for: normalizedPeerID,
             expectedSessionGeneration: state.sessionGeneration
         ) ?? state.fingerprint else {
+            // A raw fallback must be bound to the stable Noise key from a
+            // verified registry entry; a routing ID alone can rotate or be
+            // spoofed. Without that key neither proof nor safe migration state
+            // can be attributed.
             return .blockedDowngrade
         }
 
@@ -221,6 +247,10 @@ extension BLEMeshEngine {
         if let timedOut = state.timedOut,
            timedOut.fingerprint.caseInsensitiveCompare(fingerprint) == .orderedSame,
            timedOut.sessionGeneration == state.sessionGeneration {
+            // An idle post-handshake watchdog expiry (before any media send) on
+            // a previously capable peer with remaining probe budget should still
+            // actively re-probe `0x21` over the live session rather than
+            // condemning the entire session on a single dropped BLE packet.
             if wasPreviouslyCapable,
                !timedOut.hadActiveWaiter,
                state.sessionGeneration != nil,
@@ -230,10 +260,17 @@ extension BLEMeshEngine {
             return wasPreviouslyCapable ? .blockedDowngrade : .legacyRequiresConsent
         }
 
+        // The announce bit is a discovery hint only. It can trigger a Noise
+        // handshake, but it cannot select encrypted media or create a durable
+        // pin because anyone can copy a public Noise key into a self-signed
+        // announce. A prior pin also re-confirms on each replacement session
+        // so an authenticated no-bit response becomes a visible downgrade.
         if state.capabilities.contains(.privateMedia) || wasPreviouslyCapable {
             return .awaitingCapabilityProof
         }
 
+        // Old clients that never advertised the bit remain eligible only for
+        // the explicit, invocation-scoped legacy consent path.
         return .legacyRequiresConsent
     }
 
@@ -339,6 +376,11 @@ extension BLEMeshEngine {
         nonce: UUID
     ) {
         let peerID = peerID.toShort()
+        // If a pre-handshake proof timer fires right as the Noise handshake
+        // finishes on `noiseQueue` (before `handleNoisePeerAuthenticated` has
+        // reconciled the new generation), reconcile the live generation so
+        // waiting sends re-bind to its proof deadline instead of resolving to
+        // `.awaitingCapabilityProof` and failing immediately.
         if sessionGeneration == nil,
            privateMediaSessions.currentGeneration(for: peerID) == nil,
            let liveGeneration = noiseService.sessionGeneration(for: peerID),
@@ -368,6 +410,10 @@ extension BLEMeshEngine {
         )
         guard expiration.expired else { return }
         let policy = privateMediaSendPolicy(to: peerID)
+        // The drain encrypts under the current session and never re-queues.
+        // With the handshake still in flight past this deadline, every
+        // encryption would fail and each parked ack, receipt or payload would
+        // be dropped; leave them for the handshake-completion drain instead.
         if !expiration.deferredOutbound,
            noiseService.hasEstablishedSession(with: peerID) {
             sendPendingNoisePayloadsAfterHandshake(for: peerID)
@@ -422,6 +468,8 @@ extension BLEMeshEngine {
 
     func triggerHandshake(with peerID: PeerID) {
         let normalizedPeerID = peerID.toShort()
+        // Callers are on the main actor; the handshake broadcast sync-waits
+        // on bleQueue for link state, so hop off main first.
         messageQueue.async { [weak self] in
             self?.initiateNoiseHandshake(with: normalizedPeerID)
         }
@@ -455,11 +503,15 @@ extension BLEMeshEngine {
         onPeerAuthenticated: @escaping (PeerID, String) -> Void,
         onHandshakeRequired: @escaping (PeerID) -> Void
     ) {
+        // Persist externally installed callbacks so `resetIdentityForPanic()`
+        // re-attaches them when it creates a fresh `NoiseEncryptionService`.
         externalNoiseCallbacksLock.lock()
         externalPeerAuthenticatedHandlers.append(onPeerAuthenticated)
         externalHandshakeRequiredHandler = onHandshakeRequired
         externalNoiseCallbacksLock.unlock()
 
+        // `onPeerAuthenticated` is additive (the encryption service keeps an
+        // array of handlers); `onHandshakeRequired` is a single slot.
         noiseService.onPeerAuthenticated = onPeerAuthenticated
         noiseService.onHandshakeRequired = onHandshakeRequired
     }

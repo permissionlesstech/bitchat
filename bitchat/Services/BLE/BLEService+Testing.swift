@@ -70,7 +70,6 @@ extension BLEService {
         engine.emitLinkEvent(event)
     }
 
-    @discardableResult
     func handleLinkEvent(_ event: BLELinkEvent) -> [BLELinkEffect] {
         engine.handleLinkEvent(event)
     }
@@ -91,12 +90,18 @@ extension BLEService {
         engine.capturePanicLifecycleGeneration() != nil
     }
 
+    /// Queries the receipt store of the engine's OWN incoming-file store —
+    /// the instance production lookups run against — so panic tests exercise
+    /// the real wiring instead of a same-instance shortcut.
     func _test_privateMediaReceiptState(
         messageID: String
     ) -> BLEPrivateMediaReceiptState {
         engine.incomingFileStore.privateMediaReceiptState(messageID: messageID)
     }
 
+    /// Models a CoreBluetooth delegate callback without requiring a physical
+    /// peripheral. The callback itself runs on `bleQueue`, exactly where the
+    /// panic radio-stop barrier must linearize it.
     func _test_handlePacketFromBLEQueue(
         _ packet: BitchatPacket,
         fromPeerID: PeerID
@@ -114,6 +119,12 @@ extension BLEService {
         engine.onEngine { engine.sendAnnounceNow(forceSend: true) }
     }
 
+    /// Clears the announce throttle's wall-clock debt — the simulator's
+    /// stand-in for "enough real time has passed", since scheduler time
+    /// cannot move the throttle's Date-based window. Deliberately NOT
+    /// part of `_test_forceAnnounce`: the panic-rotation mesh test relies
+    /// on the production panic path performing its own reset, and a
+    /// blanket reset here would mask that regression.
     func _test_resetAnnounceThrottle() {
         engine.announceThrottle.reset()
     }
@@ -163,6 +174,9 @@ extension BLEService {
     func _test_drainFragmentPipeline() async {
         await withCheckedContinuation { continuation in
             engine.messageQueue.async {
+                // Reassembled packets are reinjected synchronously on
+                // `messageQueue`; their UI delivery task is therefore already
+                // enqueued before this later MainActor marker.
                 Task { @MainActor in
                     continuation.resume()
                 }
@@ -273,6 +287,10 @@ extension BLEService {
         try engine.noiseService.processHandshakeMessage(from: peerID, message: message)
     }
 
+    /// Expires the pending Noise responder handshake (and its rollback
+    /// quarantine) now, so a test can inject a deadline no run can outlive
+    /// instead of racing a short one through its setup handshake. Returns
+    /// whether a timeout was armed.
     func _test_fireNoiseResponderTimeout(for peerID: PeerID) -> Bool {
         engine.noiseService._test_fireOrdinaryResponderTimeout(for: peerID)
     }
@@ -413,6 +431,10 @@ extension BLEService {
         }
     }
 
+    /// Builds an authenticated-session packet from an exact typed plaintext.
+    /// Compatibility tests use this to model Android's deployed 0x20 file
+    /// payload and the short-lived 0x09 prerelease payload without exposing a
+    /// production API that can emit the old value.
     func _test_makeEncryptedNoisePacket(_ typedPayload: Data, to peerID: PeerID) throws -> BitchatPacket {
         try engine.makeEncryptedNoisePacket(typedPayload, to: peerID)
     }

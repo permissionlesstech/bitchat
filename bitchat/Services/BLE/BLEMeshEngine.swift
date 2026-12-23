@@ -54,8 +54,8 @@ final class BLEMeshEngine: @unchecked Sendable {
     // A binding can briefly outlive its physical link (the delegate's
     // retirement hop is async) — every query that needs liveness joins against
     // the physical store via `readLinkState`.
-    var _linkAuth = BLELinkAuthState()
-    var _linkBindings = BLELinkBindings()
+    private var _linkAuth = BLELinkAuthState()
+    private var _linkBindings = BLELinkBindings()
     var linkAuth: BLELinkAuthState {
         get { assertLinkIdentityEngineOwned(); return _linkAuth }
         set { assertLinkIdentityEngineOwned(); _linkAuth = newValue }
@@ -84,7 +84,7 @@ final class BLEMeshEngine: @unchecked Sendable {
 
     // MARK: - Service Collaborator References (Lock-Backed)
 
-    let serviceRefsLock = NSLock()
+    private let serviceRefsLock = NSLock()
     private func setServiceRef<T>(
         _ keyPath: ReferenceWritableKeyPath<BLEMeshEngine, T>,
         to newValue: T
@@ -109,6 +109,9 @@ final class BLEMeshEngine: @unchecked Sendable {
         get { serviceRefsLock.withLock { _boardStore } }
         set { setServiceRef(\._boardStore, to: newValue) }
     }
+    // Trust gate for courier deposits: maps (depositor key, announce-verified?)
+    // to a quota tier, or nil to reject. Main-actor policy because favorites
+    // live on the main actor.
     private var _courierDepositPolicy: @MainActor @Sendable (Data, Bool) -> CourierDepositTier? = { depositorNoiseKey, isVerifiedPeer in
         if FavoritesPersistenceService.shared.isMutualFavorite(depositorNoiseKey) { return .favorite }
         return isVerifiedPeer ? .verified : nil
@@ -127,16 +130,24 @@ final class BLEMeshEngine: @unchecked Sendable {
     // Throttle for re-broadcasting our own (unchanged) bundle (engine-confined)
     var lastPrekeyBundleSentAt: Date?
     // Prekey bundles that arrived before Noise authentication (0x21) bound
-    // their owner's signing key (engine-confined).
+    // their owner's signing key. The latest bundle per owner is kept (bounded)
+    // and attribution is tried again when that key arrives (engine-confined).
     var pendingPrekeyBundles: [PeerID: BitchatPacket] = [:]
 
-    // Gateway & bridge callbacks
+    // Gateway mode: sink for received nostrCarrier packets, called on the main
+    // actor after transport-level checks. `directedToUs` distinguishes an
+    // uplink deposit addressed to this device from a downlink broadcast.
     private var _onNostrCarrierPacket: (@MainActor (_ payload: Data, _ from: PeerID, _ directedToUs: Bool) -> Void)?
     var onNostrCarrierPacket: (@MainActor (_ payload: Data, _ from: PeerID, _ directedToUs: Bool) -> Void)? {
         get { serviceRefsLock.withLock { _onNostrCarrierPacket } }
         set { setServiceRef(\._onNostrCarrierPacket, to: newValue) }
     }
+    /// Tri-Band Radio bridge hook: called on the main actor when an eligible
+    /// local or relayed packet leaves the mesh so an attached LoRa radio can
+    /// relay it long-range.
     var onOutboundMeshPacketForBridge: (@MainActor @Sendable (_ packet: BitchatPacket) -> Void)?
+    /// Fired (off-main) when a signature-verified announce is processed —
+    /// the bridge courier watch refreshes its tag set on new arrivals.
     private var _onVerifiedPeerAnnounce: (@Sendable (_ peerID: PeerID) -> Void)?
     var onVerifiedPeerAnnounce: (@Sendable (_ peerID: PeerID) -> Void)? {
         get { serviceRefsLock.withLock { _onVerifiedPeerAnnounce } }
@@ -145,10 +156,17 @@ final class BLEMeshEngine: @unchecked Sendable {
 
     #if DEBUG
     var _test_onOutboundPacket: (@Sendable (BitchatPacket) -> Void)?
+    /// May block a synthetic CoreBluetooth receive callback immediately
+    /// before it hands a packet to `messageQueue`.
     var _test_beforeReceivePacketHandoff: (@Sendable () -> Void)?
     var _test_onReceivePacketHandoff: (@Sendable () -> Void)?
     var _test_onPrivateMediaSessionReconciled: (@Sendable (PeerID) -> Void)?
+    /// May block in tests to hold the serial message queue immediately before
+    /// the deferred private-media admission check.
     var _test_beforePrivateMediaDeferredSend: (@Sendable (String) -> Void)?
+    /// May block the convergence-recovery callback on its global-queue thread
+    /// before it enqueues onto `messageQueue`. Tests use this boundary to
+    /// force the quarantine-restore handler to win the dispatch race.
     var _test_beforeHandshakeRecoveryEnqueued: (@Sendable (PeerID) -> Void)?
     #endif
 
@@ -168,6 +186,9 @@ final class BLEMeshEngine: @unchecked Sendable {
     lazy var privateMediaTransferAdmissions = BLEPrivateMediaTransferAdmissionRegistry { [weak self] transferId in
         self?.handlePrivateMediaAdmissionExpiry(transferId)
     }
+    // Generation-bound private-media session state (lock-backed store: the
+    // main actor answers the send policy from it synchronously, and noise
+    // critical sections mutate it without re-entering the engine).
     let privateMediaSessions = BLEPrivateMediaSessionStore()
     let incomingFileStore: BLEIncomingFileStore
     let announceThrottle = BLEAnnounceThrottle()
@@ -183,6 +204,9 @@ final class BLEMeshEngine: @unchecked Sendable {
     var onRequestBluetoothStatusLog: ((String) -> Void)?
     #if DEBUG
     private let backgroundTimeLock = NSLock()
+    /// Last `UIApplication.shared.backgroundTimeRemaining` sampled on the
+    /// main thread, cached so bleQueue status logs can read it without ever
+    /// dispatching to main.
     private var _cachedBackgroundTimeRemaining: TimeInterval = .greatestFiniteMagnitude
     var cachedBackgroundTimeRemaining: TimeInterval {
         get { backgroundTimeLock.withLock { _cachedBackgroundTimeRemaining } }
@@ -193,23 +217,28 @@ final class BLEMeshEngine: @unchecked Sendable {
 
     // MARK: - Lifecycle Gate
 
-    let panicLifecycleLock = NSLock()
-    var _isPanicSuspended: Bool
-    var panicLifecycleGeneration: UInt64 = 0
+    private let panicLifecycleLock = NSLock()
+    private var _isPanicSuspended: Bool
+    private var panicLifecycleGeneration: UInt64 = 0
 
     // MARK: - Identity & Crypto
 
-    var _noiseService: NoiseEncryptionService
+    private var _noiseService: NoiseEncryptionService
     var noiseService: NoiseEncryptionService {
         get { serviceRefsLock.withLock { _noiseService } }
         set { setServiceRef(\._noiseService, to: newValue) }
     }
-    let noiseHandshakeTimeout: TimeInterval
-    let noiseResponderHandshakeTimeout: TimeInterval
+    /// Injected so tests can make handshake timers unlosable and drive expiry
+    /// deterministically; production always passes the security-constant defaults.
+    private let noiseHandshakeTimeout: TimeInterval
+    private let noiseResponderHandshakeTimeout: TimeInterval
     let identityManager: SecureIdentityStateManagerProtocol
     let keychain: KeychainManagerProtocol
     let idBridge: NostrIdentityBridge
     let localIdentityState = BLELocalIdentityStateStore()
+    /// Engine-confined latch set when `reloadIdentityFromKeychain()` is deferred
+    /// by a transient Keychain error so protected-data unlock or app activation
+    /// retries the reload once Keychain access recovers.
     private var pendingIdentityReload = false
 
     // MARK: - Serial Engine Queue & Scheduler
@@ -246,6 +275,11 @@ final class BLEMeshEngine: @unchecked Sendable {
     /// in `[BLELinkEffect]` and batch-applied by the caller.
     private var pendingEffectBatch: [BLELinkEffect]?
 
+    /// Sends one downward command. Inside `handleLinkEvent(_:)` the command
+    /// waits in the batch and runs after the event turn; anywhere else it is
+    /// applied at once. The admission calls (`writeOrEnqueueIfAccepted`,
+    /// `notifyOrEnqueueIfAccepted`) do not use the batch, so inside an event
+    /// turn they run before an effect that was emitted ahead of them.
     func emitEffect(_ effect: BLELinkEffect) {
         if DispatchQueue.getSpecific(key: messageQueueKey) != nil,
            pendingEffectBatch != nil {
@@ -286,18 +320,22 @@ final class BLEMeshEngine: @unchecked Sendable {
 
     // MARK: - Gossip Sync
 
-    var _gossipSyncManager: GossipSyncManager?
+    private var _gossipSyncManager: GossipSyncManager?
     var gossipSyncManager: GossipSyncManager? {
         get { serviceRefsLock.withLock { _gossipSyncManager } }
         set { setServiceRef(\._gossipSyncManager, to: newValue) }
     }
     let requestSyncManager = RequestSyncManager()
-    let meshBackgroundEnabled: Bool
+    /// Whether real CoreBluetooth managers exist. When false (unit tests) the
+    /// gossip archive and the periodic gossip-sync timers stay off: there is
+    /// no mesh to sync with, and the sign/broadcast churn keeps the test
+    /// process busy and aggravates flaky exit hangs.
+    private let meshBackgroundEnabled: Bool
 
     // MARK: - Peer Publish Coalescing
 
-    let peerPublishCoalescerLock = NSLock()
-    var peerPublishCoalescer = BLEPeerPublishCoalescer()
+    private let peerPublishCoalescerLock = NSLock()
+    private var peerPublishCoalescer = BLEPeerPublishCoalescer()
     private var pendingPeerListEventPublish = false
 
     func requestPeerDataPublish(includePeerListEvent: Bool = false) {
@@ -428,6 +466,8 @@ final class BLEMeshEngine: @unchecked Sendable {
         )
         manager.delegate = self
         if meshBackgroundEnabled {
+            // Board posts sync from the board store (their retention owner) so
+            // deleted/expired posts drop out of rounds immediately.
             manager.boardPacketsProvider = { [weak self] in
                 self?.boardStore.syncCandidates() ?? []
             }
@@ -444,13 +484,25 @@ final class BLEMeshEngine: @unchecked Sendable {
 
     // MARK: - Panic Reset & Keychain Identity Reload
 
+    /// Close radio admission before application state starts disappearing.
+    /// CoreBluetooth callbacks consult the same gate and cannot restart scan
+    /// or advertising while the full panic transaction is incomplete.
     func suspendForPanicReset() {
         setPanicSuspended(true)
         linkLayer.endBackgroundWakeWindow()
         noisePacketHandler.resetForPanic()
         gossipSyncManager?.stopAndWipeSynchronously()
         gossipSyncManager = nil
+        // Stop the radio and drain CoreBluetooth's delegate queue first. A
+        // callback may already have passed its initial suspension check; the
+        // bleQueue drain forces its final messageQueue handoff to happen
+        // before the receive barrier below.
         stopServicesImmediatelyForPanic()
+        // Drain every receive/send submitted by callbacks that finished ahead
+        // of the radio stop. Later callbacks observe the closed lifecycle, and
+        // generation-bound handoffs that raced this barrier reject themselves.
+        // Clear the old identity's bounded early-ciphertext queue again after
+        // those callbacks drain so none can repopulate it after the first wipe.
         onEngine {
             pendingIdentityReload = false
             noisePacketHandler.resetForPanic()
@@ -458,7 +510,12 @@ final class BLEMeshEngine: @unchecked Sendable {
         clearEmergencySessionState()
     }
 
+    /// Reopen the radio only after media deletion and recovery-marker commit.
     func completePanicReset(restartServices: Bool) {
+        // The media wipe ran on this same shared store and reset its receipt
+        // cache, but a callback drained during suspension may have re-read
+        // the pre-wipe ledger. Drop the cache again before admission reopens
+        // so the next lookup rebuilds from the wiped directory.
         incomingFileStore.resetPrivateMediaReceiptsForPanic()
         setPanicSuspended(false)
         guard restartServices else { return }
@@ -474,6 +531,9 @@ final class BLEMeshEngine: @unchecked Sendable {
         onEngine { noiseService.usesEphemeralSigningKey }
     }
 
+    /// Atomically reloads `NoiseEncryptionService` from Keychain after an
+    /// identity restore or Mac ↔ iPhone device link (preserving the newly
+    /// imported Curve25519 static key and Ed25519 signing key).
     func reloadIdentityFromKeychain(onlyIfPending: Bool = false) {
         let didReload: Bool = onEngine {
             guard !isPanicSuspended else { return false }
@@ -537,6 +597,8 @@ final class BLEMeshEngine: @unchecked Sendable {
     ) {
         gossipSyncManager?.stopAndWipeSynchronously()
         gossipSyncManager = nil
+        // Discard deferred pre-panic ciphertext and all engine-owned transfer/
+        // routing state in one atomic engine slot behind any in-flight receives.
         let panicReset = onEngine {
             noisePacketHandler.resetForPanic()
             pendingNoiseSessionQueues.removeAll()
@@ -546,12 +608,24 @@ final class BLEMeshEngine: @unchecked Sendable {
             ingressLinks.removeAll()
             verifiedDirectAnnounceOwners.removeAll()
             authenticatedHandshakePacketOwners.removeAll()
+            // Bundles deferred before the wipe name pre-panic peers. A later
+            // Noise authentication must not ingest them into the fresh store.
             pendingPrekeyBundles.removeAll()
             recentTrafficTracker.removeAll()
             scheduledRelays.cancelAll()
+            // Proofs and revalidation epochs die with the identity; the
+            // rebind/retirement cooldowns deliberately survive (see
+            // BLELinkAuthState.removeAll).
             linkAuth.removeAll()
+            // The new identity owes no announce-throttle debt: without this,
+            // a panic within the forced minimum interval of the last
+            // announce swallows the rotation announce and the new identity
+            // stays invisible until the next maintenance cycle.
             announceThrottle.reset()
+            // These callbacks belong to pre-panic transfer state. Invoking
+            // them would let queued UI work recreate or resend wiped media.
             privateMediaSessions.panicReset()
+            // Let the post-panic identity publish its fresh bundle promptly.
             lastPrekeyBundleSentAt = nil
             reconnectLogDebouncer.removeAll()
             return transfers
@@ -573,6 +647,11 @@ final class BLEMeshEngine: @unchecked Sendable {
             }
         }
 
+        // The crypto-service replacement and the derived identity swap must be
+        // one atomic unit with respect to messageQueue senders: a queued send
+        // must never observe the new Noise service alongside the old peer ID
+        // (it would sign with the new identity while carrying the old sender).
+        // refreshPeerIdentity() executes inline here via its re-entrancy check.
         onEngine {
             pendingIdentityReload = false
             noiseService.clearEphemeralStateForPanic()
@@ -588,6 +667,10 @@ final class BLEMeshEngine: @unchecked Sendable {
             refreshPeerIdentity()
             selfBroadcastTracker.removeAll()
         }
+        // Keep the transport silent until the application-level transaction
+        // has also removed its media and committed both recovery markers.
+        // Set through the identity store directly (not setNickname(_:), which
+        // would force-send an announce and break that silence).
         localIdentityState.setNickname(currentNickname)
         messageDeduplicator.reset()
         requestPeerDataPublish()

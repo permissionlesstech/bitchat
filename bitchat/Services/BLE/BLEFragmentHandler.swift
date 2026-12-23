@@ -5,8 +5,8 @@ import Foundation
 /// Narrow environment for `BLEFragmentHandler`.
 ///
 /// All queue hops (the message-queue entry hop and the collections barrier
-/// around the assembly buffer) live on the `BLEService` side — the entry hop
-/// in `BLEService.handleFragment`, the barrier inside the supplied closures —
+/// around the assembly buffer) live on the `BLEMeshEngine` side — the entry hop
+/// in `BLEMeshEngine.handleFragment`, the barrier inside the supplied closures —
 /// keeping the handler queue-agnostic and synchronously testable.
 struct BLEFragmentHandlerEnvironment {
     /// Local peer identity at the time the fragment is handled.

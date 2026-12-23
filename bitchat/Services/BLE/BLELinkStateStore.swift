@@ -55,7 +55,7 @@ struct BLESubscribedCentralSnapshot {
 /// handles, connect lifecycles, characteristics, and stream assemblers.
 /// Identity↔link bindings live on `BLELinkBindings`. The store has no
 /// internal locking: every access must happen on the single owning queue
-/// (the BLE queue). Other queues must go through BLEService's
+/// (the BLE queue). Other queues must go through BLELinkLayer's
 /// `readLinkState`, which hops to that queue. Call `assumeOwnership(of:)`
 /// to have debug builds trap any access from the wrong queue.
 final class BLELinkStateStore {

@@ -710,10 +710,10 @@ struct BLEServiceHandlersAndCourierTests {
 
         // 3. peripheralLinkEnded (both bookkeeping modes) and allPeripheralLinksEnded execute cleanly.
         ble.messageQueue.sync {
-            ble.handleLinkEvent(.peripheralLinkEnded(peripheralID: "periph-1", runPeerBookkeeping: false))
-            ble.handleLinkEvent(.peripheralLinkEnded(peripheralID: "periph-2", runPeerBookkeeping: true))
-            ble.handleLinkEvent(.allPeripheralLinksEnded(peripheralIDs: ["periph-3"], retireProofsAndNotify: false))
-            ble.handleLinkEvent(.allPeripheralLinksEnded(peripheralIDs: ["periph-4"], retireProofsAndNotify: true))
+            _ = ble.handleLinkEvent(.peripheralLinkEnded(peripheralID: "periph-1", runPeerBookkeeping: false))
+            _ = ble.handleLinkEvent(.peripheralLinkEnded(peripheralID: "periph-2", runPeerBookkeeping: true))
+            _ = ble.handleLinkEvent(.allPeripheralLinksEnded(peripheralIDs: ["periph-3"], retireProofsAndNotify: false))
+            _ = ble.handleLinkEvent(.allPeripheralLinksEnded(peripheralIDs: ["periph-4"], retireProofsAndNotify: true))
         }
         await ble._test_drainAllPipelines()
     }

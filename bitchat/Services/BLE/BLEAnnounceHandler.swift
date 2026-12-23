@@ -6,7 +6,7 @@ import Foundation
 ///
 /// All queue hops (collections barrier, BLE-queue link-state reads, main-actor
 /// UI notification, delayed re-announce) live inside the closures supplied by
-/// `BLEService`, keeping the handler queue-agnostic and synchronously testable.
+/// `BLEMeshEngine`, keeping the handler queue-agnostic and synchronously testable.
 struct BLEAnnounceHandlerEnvironment {
     /// Local peer identity at the time the announce is handled.
     let localPeerID: () -> PeerID

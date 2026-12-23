@@ -1,8 +1,8 @@
 //
-// BLEService+TriBandRadio.swift
+// BLEMeshEngine+TriBandRadio.swift
 // bitchat
 //
-// Implements `MeshTriBandTransporting` on `BLEService` so Band 1 (UWB),
+// Engine side of `MeshTriBandTransporting` so Band 1 (UWB),
 // Band 2 (P2P Wi-Fi bulk bursts), and Band 3 (LoRa long-range bridge) ride
 // cleanly on top of the BLE mesh's Noise sessions, capability announces,
 // private media pipeline, and deduplicated packet ingress.

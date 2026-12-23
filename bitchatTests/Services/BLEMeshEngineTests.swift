@@ -72,6 +72,44 @@ struct BLEMeshEngineTests {
         #expect(!receiver.isPeerConnected(sender.myPeerID))
     }
 
+    #if os(iOS)
+    @Test("a frame that arrives in the background returns the wake maintenance effect")
+    func backgroundFrameReturnsWakeMaintenanceEffect() throws {
+        let receiver = makeService()
+        let sender = makeService()
+
+        let announcePayload = try #require(AnnouncementPacket(
+            nickname: "Sender",
+            noisePublicKey: sender.noiseStaticPublicKeyData(),
+            signingPublicKey: sender.noiseSigningPublicKeyData(),
+            directNeighbors: nil
+        ).encode())
+        let announce = sender.signPacketForBroadcast(BitchatPacket(
+            type: MessageType.announce.rawValue,
+            senderID: sender.myPeerIDData,
+            recipientID: nil,
+            timestamp: UInt64(Date().timeIntervalSince1970 * 1000),
+            payload: announcePayload,
+            signature: nil,
+            ttl: TransportConfig.messageTTLDefault
+        ))
+
+        receiver.engine.isAppActive = false
+        let effects = receiver.engine.onEngine {
+            receiver.engine.handleLinkEvent(
+                .frameDecoded(announce, link: .central("central-background-1"), linkDescription: "test-central")
+            )
+        }
+
+        let wakeEffects = effects.filter { effect in
+            if case .performBackgroundWakeMaintenanceIfStale = effect { return true }
+            return false
+        }
+        #expect(wakeEffects.count == 1)
+        #expect(effects.count == 1)
+    }
+    #endif
+
     @Test("withEffectCollection captures synchronous BLELinkEffects emitted during an engine turn")
     func withEffectCollectionCapturesEmittedEffectsInOrder() {
         let service = makeService()
