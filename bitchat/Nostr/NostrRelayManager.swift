@@ -57,13 +57,14 @@ final class NostrRelayManager {
         var nextReconnectTime: Date?
     }
 
-    // Built-in relays carry private-message envelopes over Tor and clearnet, so
-    // avoid relays known to block Tor exit nodes or reject kind 1059 / 1402.
+    // Built-in relays carry private-message envelopes (kind 1059) and courier
+    // drops (kind 1401) over Tor and clearnet, so avoid relays known to block
+    // Tor exit nodes, reject those kinds, or shadow-drop kind 1059 readback.
     nonisolated static let builtInRelays = [
-        "wss://relay.damus.io",
         "wss://relay.primal.net",
         "wss://relay.ditto.pub",
-        "wss://nostr-01.yakihonne.com"
+        "wss://nostr.bitcoiner.social",
+        "wss://nostr.data.haus"
         // For local testing, you can add: "ws://localhost:8080"
     ]
     /// Exposed so the relay settings UI can reject re-adding a built-in.

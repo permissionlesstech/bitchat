@@ -23,10 +23,15 @@ import WebSocketKit
 
 public final class RelayWatcher: @unchecked Sendable {
     public static let defaultRelays: [String] = [
-        "wss://relay.damus.io",
+        // Current client built-in DM relays (verified live + stored kind 1059 over Tor & clearnet)
         "wss://relay.primal.net",
         "wss://relay.ditto.pub",
-        "wss://nostr-01.yakihonne.com"
+        "wss://nostr.bitcoiner.social",
+        "wss://nostr.data.haus",
+        // Transition clearnet relays still used by v2.2.3 iOS and Android clients
+        // (the gateway connects over clearnet, so Tor exit blocks do not affect it).
+        "wss://nos.lol",
+        "wss://offchain.pub"
     ]
 
     /// NIP-59 randomizes outer kind-1059 `created_at` up to 48 hours in the past;

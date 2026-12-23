@@ -130,10 +130,10 @@ struct NostrRelaySettingsTests {
         // it has to hold normalized URLs.
         let builtIn = NostrRelayManager.builtInRelayURLs
         #expect(builtIn == Set([
-            "wss://relay.damus.io",
             "wss://relay.primal.net",
             "wss://relay.ditto.pub",
-            "wss://nostr-01.yakihonne.com"
+            "wss://nostr.bitcoiner.social",
+            "wss://nostr.data.haus"
         ]))
         for url in builtIn {
             #expect(NostrRelayURL.normalized(url) == url)

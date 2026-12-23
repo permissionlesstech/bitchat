@@ -1253,7 +1253,7 @@ final class NostrRelayManagerTests: XCTestCase {
             torIsReady: true,
             torIsForeground: false
         )
-        let defaultRelay = "wss://relay.damus.io"
+        let defaultRelay = NostrRelayManager.builtInRelays[0]
 
         context.manager.subscribe(filter: makeFilter(), id: "queued-default", handler: { _ in })
 
