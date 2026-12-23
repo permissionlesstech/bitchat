@@ -325,13 +325,6 @@ final class BLEService: NSObject, @unchecked Sendable {
     // (engine-confined: recorded by attributeAndHandlePacket, read by
     // engine relay/routing decisions)
     var ingressLinks = BLEIngressLinkRegistry()
-    // Inner message IDs of recently opened courier envelopes. Redundant
-    // copies of one message ride different envelopes (each seal uses a fresh
-    // ephemeral key, and bridge drops multiply across relays/couriers), so
-    // envelope-level dedup can't catch them; dedup on the inner ID before
-    // delivery so a duplicate costs one decrypt instead of a delivery + ack
-    // + handshake each. Engine-confined.
-    var openedCourierMessageIDs = BoundedIDSet(capacity: TransportConfig.courierOpenedMessageIDCap)
     let logRateLimiter = BLELogRateLimiter(defaultMinimumInterval: 5)
 
     // Per-peripheral write backpressure (bleQueue-owned)
