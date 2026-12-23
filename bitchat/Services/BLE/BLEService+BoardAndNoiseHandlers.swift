@@ -223,6 +223,9 @@ extension BLEService {
         // authenticated completion may promote the physical ingress link.
         if result.didEstablishAuthenticatedSession {
             markNoiseAuthenticatedIngressLink(for: packet, peerID: peerID)
+            // The peer answered our handshake message, so a route that
+            // carried it works.
+            sourceRouteFailures.stopAwaiting(.handshake, from: peerID.toShort())
         }
         return result.didEstablishAuthenticatedSession
     }
@@ -304,6 +307,16 @@ extension BLEService {
                 )
             },
             deliverNoisePayload: { [weak self] peerID, type, payload, timestamp in
+                // A receipt read from the Noise session is the recipient's
+                // own word that the named message arrived. Decryption runs
+                // on the engine, which owns the route health cache.
+                if type == .delivered || type == .readReceipt,
+                   let messageID = String(data: payload, encoding: .utf8) {
+                    self?.sourceRouteFailures.stopAwaiting(
+                        .receipt(messageID: messageID),
+                        from: peerID.toShort()
+                    )
+                }
                 if type == .privateFile {
                     self?.fileTransferHandler.handlePrivatePayload(
                         payload,
