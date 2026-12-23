@@ -984,9 +984,9 @@ struct VerificationAuditHardeningTests {
         ble.injectExternalMeshPacket(futurePacket)
 
         // None of the rejected packets should have been recorded in the message deduplicator.
-        #expect(!ble.messageDeduplicator.contains(PacketIdUtil.computeId(selfPacket).hexEncodedString()))
-        #expect(!ble.messageDeduplicator.contains(PacketIdUtil.computeId(rsrPacket).hexEncodedString()))
-        #expect(!ble.messageDeduplicator.contains(PacketIdUtil.computeId(futurePacket).hexEncodedString()))
+        #expect(!ble.engine.messageDeduplicator.contains(PacketIdUtil.computeId(selfPacket).hexEncodedString()))
+        #expect(!ble.engine.messageDeduplicator.contains(PacketIdUtil.computeId(rsrPacket).hexEncodedString()))
+        #expect(!ble.engine.messageDeduplicator.contains(PacketIdUtil.computeId(futurePacket).hexEncodedString()))
     }
 
     // MARK: - M-REL-1: GroupStore & GroupOutboxStore BFU Unlock Recovery

@@ -3,7 +3,7 @@ import BitLogger
 import CoreBluetooth
 import Foundation
 
-extension BLEService {
+extension BLEMeshEngine {
     // MARK: - Board (geohash bulletin board)
 
     /// Validates and stores an incoming board post or tombstone. Returns
