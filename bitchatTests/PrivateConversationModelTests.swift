@@ -2654,16 +2654,12 @@ struct PrivateConversationModelTests {
             syncedPayloads: syncedPayloads
         )
         #if os(iOS)
-        let ptt = harness.pttManager
+        harness.vm.systemPTTChannelManager = harness.pttManager
         harness.vm.liveVoiceCoordinator = ChatLiveVoiceCoordinator(
             context: harness.vm,
             fileStore: voiceStore,
             blossomMediaService: blossomService,
-            sweepsOnInit: false,
-            pinnedSystemPTTTarget: { ptt.activeChannel?.target },
-            reportSystemPTTRemoteSpeaker: { ptt.reportRemoteSpeaker($0) },
-            systemPTTTargetChanges: ChatLiveVoiceCoordinator.systemPTTTargetChanges(for: ptt),
-            leaveSystemPTTChannel: { ptt.leaveCurrentChannel(abortActiveCapture: true) }
+            sweepsOnInit: false
         )
         harness.vm.liveVoiceCoordinator.liveVoiceEnabled = { true }
         harness.vm.liveVoiceCoordinator.makeBurstPlayer = { nil }

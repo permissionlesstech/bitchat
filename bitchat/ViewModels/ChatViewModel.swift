@@ -241,6 +241,7 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
     @ObservationIgnored lazy var privateConversationCoordinator = ChatPrivateConversationCoordinator(context: self)
     @ObservationIgnored lazy var nostrCoordinator = ChatNostrCoordinator(context: self, peerInteropStore: .shared)
     @ObservationIgnored lazy var mediaTransferCoordinator = ChatMediaTransferCoordinator(context: self)
+    @ObservationIgnored var systemPTTChannelManager: SystemPTTChannelManager = .shared
     @ObservationIgnored lazy var liveVoiceCoordinator = ChatLiveVoiceCoordinator(
         context: self,
         sweepsOnInit: !TestEnvironment.isRunningTests,
