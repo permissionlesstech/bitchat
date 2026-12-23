@@ -307,9 +307,12 @@ final class SpamFilter: @unchecked Sendable {
     }
 
     /// Text as the word check compares it. The length fits a full character
-    /// bucket of Hangul, where one syllable becomes up to three letters.
+    /// bucket of 1,200, where one character becomes up to 18 ("ﷺ").
     static func foldForWords(_ text: String) -> [Int] {
-        RepetitionDetector.normalize(text, maxLength: 4_000, keepsLetterMarks: true)
+        let folded = RepetitionDetector.normalize(text, maxLength: 22_000, keepsLetterMarks: true)
+        // Composed again, so that "ハ" is not found in "パ", or "사라" in "사람".
+        let scalars = String.UnicodeScalarView(folded.compactMap { Unicode.Scalar($0) })
+        return String(scalars).precomposedStringWithCanonicalMapping.unicodeScalars.map { Int($0.value) }
     }
 
     private func hasRepeatedCharacters(_ text: [Int], config: RepetitionConfig) -> Bool {

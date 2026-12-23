@@ -77,6 +77,23 @@ import Testing
         #expect(verdict(words: [word], content: "\(content) \(word)") == .blockedWord)
     }
 
+    /// Split into marks and letters, the start of the longer word equals the listed one.
+    @Test(arguments: [
+        ("パス", "新しいパズルを買った"),
+        ("かき", "かぎを忘れた"),
+        ("사라", "그 사람을 봤어")
+    ])
+    func aWordIsNotFoundInsideAnotherKanaOrSyllable(word: String, content: String) {
+        #expect(verdict(words: [word], content: content) == .allowed)
+        #expect(verdict(words: [word], content: "\(content) \(word)") == .blockedWord)
+        #expect(verdict(words: [word], content: word.decomposedStringWithCanonicalMapping) == .blockedWord)
+    }
+
+    @Test func halfwidthKanaAndSingleHangulLettersMatchTheWord() {
+        #expect(verdict(words: ["パス"], content: "ﾊﾟｽです") == .blockedWord)
+        #expect(verdict(words: ["사기"], content: "ㅅㅏㄱㅣ") == .blockedWord)
+    }
+
     @Test func decorationDoesNotHideAWordInAnyScript() {
         #expect(verdict(words: ["発票"], content: "発\u{0336}票\u{FE0F}あります") == .blockedWord)
         #expect(verdict(words: ["سلام"], content: "سَلَام عليكم") == .blockedWord)
@@ -89,9 +106,26 @@ import Testing
         #expect((1_001...1_200).contains(latin.unicodeScalars.count))
         #expect(verdict(words: ["example"], content: latin) == .blockedWord)
 
-        // One Hangul syllable folds to two or three letters.
+        // One Hangul syllable splits into two or three letters.
         let hangul = String(String.UnicodeScalarView((0..<1_100).compactMap { Unicode.Scalar(0xAC00 + $0 * 7) })) + " 사기"
         #expect(verdict(words: ["사기"], content: hangul) == .blockedWord)
+
+        // One squared word such as "㌕" becomes up to six letters and marks.
+        var seed: UInt32 = 1
+        let squared = (0..<1_190).compactMap { _ -> Unicode.Scalar? in
+            seed = seed &* 1_103_515_245 &+ 12_345
+            return Unicode.Scalar(0x3300 + (seed >> 16) % 88)
+        }
+        #expect(verdict(words: ["example"], content: String(String.UnicodeScalarView(squared)) + " example") == .blockedWord)
+    }
+
+    /// No character becomes longer than "ﷺ", which folds to 18 letters and spaces.
+    @Test func theLongestFoldedTextKeepsItsLastWord() {
+        let capacity = Int(SpamFilterConfig().characterBucket.capacity)
+        let word = " example"
+        let folded = SpamFilter.foldForWords(String(repeating: "ﷺ", count: capacity - word.count) + word)
+        #expect(folded.count == (capacity - word.count) * 18 + word.count)
+        #expect(folded.suffix(word.count) == SpamFilter.foldForWords("a" + word).suffix(word.count))
     }
 
     @Test func aMessageTooLongForTheCharacterBucketKeepsThatVerdict() {
