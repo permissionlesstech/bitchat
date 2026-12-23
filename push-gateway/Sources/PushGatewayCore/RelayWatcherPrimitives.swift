@@ -10,14 +10,18 @@
 
 import Dispatch
 import Foundation
+import Synchronization
 
 extension RelayWatcher {
-    internal final class RelayIngressBudget: @unchecked Sendable {
-        private let lock = NSLock()
+    internal final class RelayIngressBudget: Sendable {
+        private struct State: Sendable {
+            var queuedBytes = 0
+            var droppedFrames = 0
+        }
+
+        private let state = Mutex(State())
         private let maxQueuedBytes: Int
         private let controlReserveBytes: Int
-        private var queuedBytes = 0
-        private var droppedFrames = 0
 
         init(maxQueuedBytes: Int, controlReserveBytes: Int = 64 * 1024) {
             self.maxQueuedBytes = max(1, maxQueuedBytes)
@@ -27,68 +31,97 @@ extension RelayWatcher {
         func tryReserve(byteCount: Int, isControlFrame: Bool = false) -> Bool {
             guard byteCount > 0 else { return true }
             let cap = isControlFrame ? (maxQueuedBytes + controlReserveBytes) : maxQueuedBytes
-            return lock.withLock {
-                guard queuedBytes + byteCount <= cap else {
-                    droppedFrames += 1
+            return state.withLock { state in
+                guard state.queuedBytes + byteCount <= cap else {
+                    state.droppedFrames += 1
                     return false
                 }
-                queuedBytes += byteCount
+                state.queuedBytes += byteCount
                 return true
             }
         }
 
         func release(byteCount: Int) {
             guard byteCount > 0 else { return }
-            lock.withLock {
-                queuedBytes = max(0, queuedBytes - byteCount)
+            state.withLock { state in
+                state.queuedBytes = max(0, state.queuedBytes - byteCount)
             }
         }
 
-        var currentQueuedBytes: Int { lock.withLock { queuedBytes } }
-        var totalDroppedFrames: Int { lock.withLock { droppedFrames } }
+        var currentQueuedBytes: Int { state.withLock { $0.queuedBytes } }
+        var totalDroppedFrames: Int { state.withLock { $0.droppedFrames } }
     }
 
     /// Cancellation-safe async concurrency semaphore bounding concurrent outbound APNs requests,
     /// using an amortized-O(1) head-indexed FIFO queue with cancellation tombstones and compaction.
-    internal final class AsyncDeliveryLimiter: @unchecked Sendable {
+    internal final class AsyncDeliveryLimiter: Sendable {
         private enum FastAcquire {
             case acquired
             case rejected
             case queued(UInt64)
         }
 
-        private let lock = NSLock()
+        private struct State: Sendable {
+            var active = 0
+            var isClosed = false
+            var nextWaiterID: UInt64 = 1
+            var waiterQueue: [UInt64] = []
+            var headIndex = 0
+            var waitersByID: [UInt64: CheckedContinuation<Bool, Never>] = [:]
+
+            mutating func compactQueueIfNeeded() {
+                if waitersByID.isEmpty {
+                    if !waiterQueue.isEmpty {
+                        waiterQueue.removeAll(keepingCapacity: waiterQueue.capacity <= 1024)
+                        headIndex = 0
+                    }
+                    return
+                }
+                let remaining = waiterQueue.count - headIndex
+                if headIndex >= 64 && headIndex * 2 >= waiterQueue.count {
+                    waiterQueue.removeFirst(headIndex)
+                    headIndex = 0
+                } else if remaining >= 64 && remaining > waitersByID.count * 2 {
+                    var compacted: [UInt64] = []
+                    compacted.reserveCapacity(waitersByID.count)
+                    for idx in headIndex..<waiterQueue.count {
+                        let id = waiterQueue[idx]
+                        if waitersByID[id] != nil {
+                            compacted.append(id)
+                        }
+                    }
+                    waiterQueue = compacted
+                    headIndex = 0
+                }
+            }
+        }
+
+        private let state = Mutex(State())
         private let limit: Int
-        private var active = 0
-        private var isClosed = false
-        private var nextWaiterID: UInt64 = 1
-        private var waiterQueue: [UInt64] = []
-        private var headIndex = 0
-        private var waitersByID: [UInt64: CheckedContinuation<Bool, Never>] = [:]
 
         init(limit: Int) {
             self.limit = max(1, limit)
         }
 
         func reopen() {
-            lock.withLock {
-                isClosed = false
+            state.withLock {
+                $0.isClosed = false
             }
         }
 
         func close() {
-            let pending: [CheckedContinuation<Bool, Never>] = lock.withLock {
-                isClosed = true
+            let pending: [CheckedContinuation<Bool, Never>] = state.withLock { state in
+                state.isClosed = true
                 var list: [CheckedContinuation<Bool, Never>] = []
-                list.reserveCapacity(waitersByID.count)
-                for idx in headIndex..<waiterQueue.count {
-                    if let cont = waitersByID.removeValue(forKey: waiterQueue[idx]) {
+                list.reserveCapacity(state.waitersByID.count)
+                for idx in state.headIndex..<state.waiterQueue.count {
+                    if let cont = state.waitersByID.removeValue(forKey: state.waiterQueue[idx]) {
                         list.append(cont)
                     }
                 }
-                waiterQueue.removeAll()
-                headIndex = 0
-                waitersByID.removeAll()
+                state.waiterQueue.removeAll()
+                state.headIndex = 0
+                state.waitersByID.removeAll()
                 return list
             }
             for cont in pending {
@@ -98,14 +131,14 @@ extension RelayWatcher {
 
         func acquire() async -> Bool {
             if Task.isCancelled { return false }
-            let fast: FastAcquire = lock.withLock {
-                if isClosed { return .rejected }
-                if active < limit {
-                    active += 1
+            let fast: FastAcquire = state.withLock { state in
+                if state.isClosed { return .rejected }
+                if state.active < limit {
+                    state.active += 1
                     return .acquired
                 }
-                let id = nextWaiterID
-                nextWaiterID &+= 1
+                let id = state.nextWaiterID
+                state.nextWaiterID &+= 1
                 return .queued(id)
             }
             switch fast {
@@ -116,16 +149,16 @@ extension RelayWatcher {
             case .queued(let waiterID):
                 return await withTaskCancellationHandler {
                     await withCheckedContinuation { continuation in
-                        let immediate: Bool? = lock.withLock {
-                            if isClosed || Task.isCancelled {
+                        let immediate: Bool? = state.withLock { state in
+                            if state.isClosed || Task.isCancelled {
                                 return false
                             }
-                            if active < limit {
-                                active += 1
+                            if state.active < limit {
+                                state.active += 1
                                 return true
                             }
-                            waiterQueue.append(waiterID)
-                            waitersByID[waiterID] = continuation
+                            state.waiterQueue.append(waiterID)
+                            state.waitersByID[waiterID] = continuation
                             return nil
                         }
                         if let immediate {
@@ -133,9 +166,9 @@ extension RelayWatcher {
                         }
                     }
                 } onCancel: {
-                    let cancelled: CheckedContinuation<Bool, Never>? = lock.withLock {
-                        let cont = waitersByID.removeValue(forKey: waiterID)
-                        compactQueueIfNeededLocked()
+                    let cancelled: CheckedContinuation<Bool, Never>? = state.withLock { state in
+                        let cont = state.waitersByID.removeValue(forKey: waiterID)
+                        state.compactQueueIfNeeded()
                         return cont
                     }
                     cancelled?.resume(returning: false)
@@ -144,66 +177,43 @@ extension RelayWatcher {
         }
 
         func release() {
-            let nextWaiter: CheckedContinuation<Bool, Never>? = lock.withLock {
-                while headIndex < waiterQueue.count {
-                    let id = waiterQueue[headIndex]
-                    headIndex += 1
-                    if let cont = waitersByID.removeValue(forKey: id) {
-                        compactQueueIfNeededLocked()
+            let nextWaiter: CheckedContinuation<Bool, Never>? = state.withLock { state in
+                while state.headIndex < state.waiterQueue.count {
+                    let id = state.waiterQueue[state.headIndex]
+                    state.headIndex += 1
+                    if let cont = state.waitersByID.removeValue(forKey: id) {
+                        state.compactQueueIfNeeded()
                         return cont
                     }
                 }
-                if !waiterQueue.isEmpty {
-                    waiterQueue.removeAll(keepingCapacity: waiterQueue.capacity <= 1024)
-                    headIndex = 0
+                if !state.waiterQueue.isEmpty {
+                    state.waiterQueue.removeAll(keepingCapacity: state.waiterQueue.capacity <= 1024)
+                    state.headIndex = 0
                 }
-                if active > 0 {
-                    active -= 1
+                if state.active > 0 {
+                    state.active -= 1
                 }
                 return nil
             }
             nextWaiter?.resume(returning: true)
         }
 
-        private func compactQueueIfNeededLocked() {
-            if waitersByID.isEmpty {
-                if !waiterQueue.isEmpty {
-                    waiterQueue.removeAll(keepingCapacity: waiterQueue.capacity <= 1024)
-                    headIndex = 0
-                }
-                return
-            }
-            let remaining = waiterQueue.count - headIndex
-            if headIndex >= 64 && headIndex * 2 >= waiterQueue.count {
-                waiterQueue.removeFirst(headIndex)
-                headIndex = 0
-            } else if remaining >= 64 && remaining > waitersByID.count * 2 {
-                var compacted: [UInt64] = []
-                compacted.reserveCapacity(waitersByID.count)
-                for idx in headIndex..<waiterQueue.count {
-                    let id = waiterQueue[idx]
-                    if waitersByID[id] != nil {
-                        compacted.append(id)
-                    }
-                }
-                waiterQueue = compacted
-                headIndex = 0
-            }
-        }
-
         internal var queuedSlotCountForTesting: Int {
-            lock.withLock { waiterQueue.count }
+            state.withLock { $0.waiterQueue.count }
         }
     }
 
     #if !os(Linux)
     /// Enforces strict FIFO wire ordering for outbound `URLSessionWebSocketTask.send` calls.
-    internal final class SerialWebSocketTaskSender: @unchecked Sendable {
-        private let lock = NSLock()
+    internal final class SerialWebSocketTaskSender: Sendable {
+        private struct State: Sendable {
+            var queue: [String] = []
+            var isSending = false
+            var isClosed = false
+        }
+
+        private let state = Mutex(State())
         private let task: URLSessionWebSocketTask
-        private var queue: [String] = []
-        private var isSending = false
-        private var isClosed = false
 
         init(task: URLSessionWebSocketTask) {
             self.task = task
@@ -211,12 +221,12 @@ extension RelayWatcher {
 
         func enqueue(_ frames: [String]) {
             guard !frames.isEmpty else { return }
-            let firstToSend: String? = lock.withLock {
-                guard !isClosed else { return nil }
-                queue.append(contentsOf: frames)
-                guard !isSending else { return nil }
-                isSending = true
-                return queue.removeFirst()
+            let firstToSend: String? = state.withLock { state in
+                guard !state.isClosed else { return nil }
+                state.queue.append(contentsOf: frames)
+                guard !state.isSending else { return nil }
+                state.isSending = true
+                return state.queue.removeFirst()
             }
             if let frame = firstToSend {
                 sendNext(frame)
@@ -224,24 +234,24 @@ extension RelayWatcher {
         }
 
         func cancel() {
-            lock.withLock {
-                isClosed = true
-                queue.removeAll()
+            state.withLock { state in
+                state.isClosed = true
+                state.queue.removeAll()
             }
         }
 
         private func sendNext(_ frame: String) {
             task.send(.string(frame)) { [weak self] error in
                 guard let self else { return }
-                let next: String? = self.lock.withLock {
-                    if error != nil || self.isClosed || self.queue.isEmpty {
-                        self.isSending = false
+                let next: String? = self.state.withLock { state in
+                    if error != nil || state.isClosed || state.queue.isEmpty {
+                        state.isSending = false
                         if error != nil {
-                            self.queue.removeAll()
+                            state.queue.removeAll()
                         }
                         return nil
                     }
-                    return self.queue.removeFirst()
+                    return state.queue.removeFirst()
                 }
                 if let next {
                     self.sendNext(next)

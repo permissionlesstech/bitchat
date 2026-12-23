@@ -22,8 +22,10 @@ import CryptoKit
 import Crypto
 #endif
 import Foundation
+import Synchronization
 #if canImport(FoundationNetworking)
-import FoundationNetworking
+import Foundation
+import SynchronizationNetworking
 #endif
 #if os(Linux)
 import AsyncHTTPClient
@@ -104,8 +106,7 @@ public final class APNSClient: @unchecked Sendable {
     public var defaultBundleID: String { config.defaultBundleID }
     private let signingKey: P256.Signing.PrivateKey
     private let sendRequest: RequestSender
-    private let lock = NSLock()
-    private var cachedJWT: (token: String, issuedAt: Date)?
+    private let cachedJWT = Mutex<(token: String, issuedAt: Date)?>(nil)
     /// Apple allows reusing a provider JWT for up to 60 minutes; refresh at 45 minutes.
     private static let jwtLifetimeSeconds: TimeInterval = 45 * 60
 
@@ -170,9 +171,9 @@ public final class APNSClient: @unchecked Sendable {
     }
 
     /// Generates (or returns a cached) ES256 provider authentication JWT for APNs.
-    /// Holds `lock` across signing to prevent concurrent signing races or stale overwrites.
+    /// Holds `cachedJWT` mutex across signing to prevent concurrent signing races or stale overwrites.
     public func providerJWT(now: Date = Date()) throws -> String {
-        try lock.withLock {
+        try cachedJWT.withLock { cachedJWT in
             if let cached = cachedJWT {
                 let age = now.timeIntervalSince(cached.issuedAt)
                 if age >= 0 && age < Self.jwtLifetimeSeconds {
@@ -200,15 +201,15 @@ public final class APNSClient: @unchecked Sendable {
     }
 
     public func invalidateCachedJWT() {
-        lock.withLock {
-            cachedJWT = nil
+        cachedJWT.withLock {
+            $0 = nil
         }
     }
 
     /// Invalidates the cached JWT only if it still matches `failedJWT`, preventing
     /// a concurrent stale `403` from clearing a freshly re-signed provider token.
     public func invalidateCachedJWT(ifMatching failedJWT: String) {
-        lock.withLock {
+        cachedJWT.withLock { cachedJWT in
             if cachedJWT?.token == failedJWT {
                 cachedJWT = nil
             }

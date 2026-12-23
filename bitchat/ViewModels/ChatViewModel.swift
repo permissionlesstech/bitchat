@@ -81,6 +81,7 @@ import BitLogger
 import BitFoundation
 import Foundation
 import Observation
+import Synchronization
 import SwiftUI
 import Combine
 import CommonCrypto
@@ -691,15 +692,15 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
         // - `.indeterminate` rethrows the lookup failure so startup suspends
         //   sensitive services WITHOUT initiating an unsolicited destructive
         //   wipe, while subsequent retries can re-query live storage.
-        final class PreflightLatch: @unchecked Sendable {
-            private let lock = NSLock()
-            private var consumed = false
+        final class PreflightLatch: Sendable {
+            private let consumed = Mutex(false)
+
             func take(_ status: PanicPreflightStatus) -> PanicPreflightStatus? {
-                lock.lock()
-                defer { lock.unlock() }
-                guard !consumed else { return nil }
-                consumed = true
-                return status
+                consumed.withLock { alreadyConsumed in
+                    guard !alreadyConsumed else { return nil }
+                    alreadyConsumed = true
+                    return status
+                }
             }
         }
         let preflightLatch = PreflightLatch()

@@ -6,7 +6,7 @@
 import SwiftUI
 import CoreImage
 import CoreImage.CIFilterBuiltins
-import os
+import Synchronization
 #if os(iOS)
 import UIKit
 #else
@@ -89,7 +89,7 @@ enum QRCodeImageCache {
 
     private static let maxEntries = 16
     private static let sharedContext = SharedCIContext()
-    private static let cache = OSAllocatedUnfairLock(initialState: CacheState())
+    private static let cache = Mutex(CacheState())
 
     static func image(for data: String, size: CGFloat) -> CGImage? {
         let scale = max(1, Int(size / 32))

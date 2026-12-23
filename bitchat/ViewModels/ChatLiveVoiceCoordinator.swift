@@ -2,6 +2,7 @@ import BitFoundation
 import BitLogger
 import Combine
 import Foundation
+import Synchronization
 
 /// Assembles inbound live push-to-talk bursts (`NoisePayloadType.voiceFrame`):
 /// orders packets behind a jitter window, persists frames progressively as an
@@ -127,20 +128,19 @@ final class ChatLiveVoiceCoordinator {
         let expiresAt: Date
     }
 
-    final class QuotaFence: @unchecked Sendable {
-        private let lock = NSLock()
-        private var generation: UInt64 = 0
+    final class QuotaFence: Sendable {
+        private let generation = Mutex<UInt64>(0)
 
         func currentGeneration() -> UInt64 {
-            lock.withLock { generation }
+            generation.withLock { $0 }
         }
 
         func invalidate() {
-            lock.withLock { generation &+= 1 }
+            generation.withLock { $0 &+= 1 }
         }
 
         func isCurrent(_ expected: UInt64) -> Bool {
-            lock.withLock { generation == expected }
+            generation.withLock { $0 == expected }
         }
     }
 

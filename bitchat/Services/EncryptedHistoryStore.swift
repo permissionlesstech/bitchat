@@ -19,6 +19,7 @@ import BitLogger
 import CryptoKit
 import Foundation
 import Observation
+import Synchronization
 #if os(iOS)
 import UIKit
 #endif
@@ -49,28 +50,23 @@ final class EncryptedHistoryStore {
     /// Thread-safe generation token shared between `@MainActor` callers and
     /// `AppSupportFileStore.ioQueue` so a panic wipe provably invalidates any
     /// in-flight reads AND queued writes.
-    final class GenerationGate: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value: UInt64 = 0
+    final class GenerationGate: Sendable {
+        private let value = Mutex<UInt64>(0)
 
         func current() -> UInt64 {
-            lock.lock()
-            defer { lock.unlock() }
-            return value
+            value.withLock { $0 }
         }
 
         @discardableResult
         func bump() -> UInt64 {
-            lock.lock()
-            defer { lock.unlock() }
-            value &+= 1
-            return value
+            value.withLock { current in
+                current &+= 1
+                return current
+            }
         }
 
         func matches(_ expected: UInt64) -> Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            return value == expected
+            value.withLock { $0 == expected }
         }
     }
 

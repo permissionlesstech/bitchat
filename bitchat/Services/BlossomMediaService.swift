@@ -15,6 +15,7 @@ import BitFoundation
 import BitLogger
 import Foundation
 import ImageIO
+import Synchronization
 import Tor
 import UniformTypeIdentifiers
 #if os(iOS)
@@ -184,39 +185,49 @@ final class BlossomMediaService {
         let contentType: String
     }
 
-    private final class VerifiedImageCache: @unchecked Sendable {
-        private let lock = NSLock()
-        private var generation: UInt64 = 0
-        private let cache: NSCache<NSString, ImageDownsampler.PlatformImage> = {
-            let c = NSCache<NSString, ImageDownsampler.PlatformImage>()
-            c.countLimit = 32
-            c.totalCostLimit = 24 * 1024 * 1024
-            return c
-        }()
+    private final class VerifiedImageCache: Sendable {
+        private struct ImageBox: @unchecked Sendable {
+            let value: ImageDownsampler.PlatformImage
+        }
+
+        private struct State: @unchecked Sendable {
+            var generation: UInt64 = 0
+            let cache: NSCache<NSString, ImageDownsampler.PlatformImage> = {
+                let c = NSCache<NSString, ImageDownsampler.PlatformImage>()
+                c.countLimit = 32
+                c.totalCostLimit = 24 * 1024 * 1024
+                return c
+            }()
+        }
+
+        private let state = Mutex(State())
 
         func lookup(_ key: String) -> (image: ImageDownsampler.PlatformImage?, generation: UInt64) {
-            lock.lock()
-            defer { lock.unlock() }
-            return (cache.object(forKey: key as NSString), generation)
+            let result = state.withLock { state -> (ImageBox?, UInt64) in
+                let box = state.cache.object(forKey: key as NSString).map(ImageBox.init(value:))
+                return (box, state.generation)
+            }
+            return (result.0?.value, result.1)
         }
 
         func store(_ image: ImageDownsampler.PlatformImage, for key: String, cost: Int, expectedGeneration: UInt64) {
-            lock.lock()
-            defer { lock.unlock() }
-            guard generation == expectedGeneration else { return }
-            cache.setObject(image, forKey: key as NSString, cost: cost)
+            let boxed = ImageBox(value: image)
+            state.withLock { state in
+                guard state.generation == expectedGeneration else { return }
+                state.cache.setObject(boxed.value, forKey: key as NSString, cost: cost)
+            }
         }
 
         func reset() {
-            lock.lock()
-            defer { lock.unlock() }
-            generation &+= 1
-            cache.removeAllObjects()
+            state.withLock { state in
+                state.generation &+= 1
+                state.cache.removeAllObjects()
+            }
         }
     }
 
-    final class LockedCacheState: @unchecked Sendable {
-        private struct ActiveDownload {
+    final class LockedCacheState: Sendable {
+        private struct ActiveDownload: Sendable {
             let scope: String
             let hashKey: String
             let fileKey: String?
@@ -227,9 +238,12 @@ final class BlossomMediaService {
             var isOutgoingSend = false
         }
 
-        private let lock = NSLock()
-        private var nextToken: UInt64 = 1
-        private var activeDownloads: [UInt64: ActiveDownload] = [:]
+        private struct State: Sendable {
+            var nextToken: UInt64 = 1
+            var activeDownloads: [UInt64: ActiveDownload] = [:]
+        }
+
+        private let state = Mutex(State())
 
         func beginDownload(scope: String, hashKey: String, fileKey: String?) -> UInt64 {
             begin(ActiveDownload(scope: scope, hashKey: hashKey, fileKey: fileKey))
@@ -240,54 +254,50 @@ final class BlossomMediaService {
         }
 
         private func begin(_ entry: ActiveDownload) -> UInt64 {
-            lock.lock()
-            defer { lock.unlock() }
-            let token = nextToken
-            nextToken &+= 1
-            if nextToken == 0 {
-                nextToken = 1
+            state.withLock { state in
+                let token = state.nextToken
+                state.nextToken &+= 1
+                if state.nextToken == 0 {
+                    state.nextToken = 1
+                }
+                state.activeDownloads[token] = entry
+                return token
             }
-            activeDownloads[token] = entry
-            return token
         }
 
         func endDownload(token: UInt64) {
-            lock.lock()
-            defer { lock.unlock() }
-            activeDownloads.removeValue(forKey: token)
+            state.withLock { _ = $0.activeDownloads.removeValue(forKey: token) }
         }
 
         func isCurrent(token: UInt64) -> Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            return activeDownloads[token] != nil
+            state.withLock { $0.activeDownloads[token] != nil }
         }
 
         func performWipe(scope: String, operation: () -> Void) {
-            lock.lock()
-            defer { lock.unlock() }
-            for (token, entry) in activeDownloads where entry.scope == scope {
-                activeDownloads.removeValue(forKey: token)
+            state.withLock { state in
+                for (token, entry) in state.activeDownloads where entry.scope == scope {
+                    state.activeDownloads.removeValue(forKey: token)
+                }
+                operation()
             }
-            operation()
         }
 
         func performHashInvalidation(scope: String, hashKey: String, operation: () -> Void) {
-            lock.lock()
-            defer { lock.unlock() }
-            for (token, entry) in activeDownloads where entry.scope == scope && entry.hashKey == hashKey {
-                activeDownloads.removeValue(forKey: token)
+            state.withLock { state in
+                for (token, entry) in state.activeDownloads where entry.scope == scope && entry.hashKey == hashKey {
+                    state.activeDownloads.removeValue(forKey: token)
+                }
+                operation()
             }
-            operation()
         }
 
         func performFileInvalidation(scope: String, fileKey: String, operation: () -> Void) {
-            lock.lock()
-            defer { lock.unlock() }
-            for (token, entry) in activeDownloads where entry.scope == scope && entry.fileKey == fileKey {
-                activeDownloads.removeValue(forKey: token)
+            state.withLock { state in
+                for (token, entry) in state.activeDownloads where entry.scope == scope && entry.fileKey == fileKey {
+                    state.activeDownloads.removeValue(forKey: token)
+                }
+                operation()
             }
-            operation()
         }
 
         func performPrune(
@@ -296,52 +306,45 @@ final class BlossomMediaService {
             retainingFileNames: Set<String>?,
             operation: () -> Void
         ) {
-            lock.lock()
-            defer { lock.unlock() }
-            for (token, entry) in activeDownloads where entry.scope == scope && !entry.isOutgoingSend {
-                let isRetained: Bool
-                if let retainingFileNames {
-                    isRetained = entry.fileKey.map { retainingFileNames.contains($0) } ?? false
-                } else {
-                    isRetained = retainingCacheKeys.contains(entry.hashKey)
+            state.withLock { state in
+                for (token, entry) in state.activeDownloads where entry.scope == scope && !entry.isOutgoingSend {
+                    let isRetained: Bool
+                    if let retainingFileNames {
+                        isRetained = entry.fileKey.map { retainingFileNames.contains($0) } ?? false
+                    } else {
+                        isRetained = retainingCacheKeys.contains(entry.hashKey)
+                    }
+                    if !isRetained {
+                        state.activeDownloads.removeValue(forKey: token)
+                    }
                 }
-                if !isRetained {
-                    activeDownloads.removeValue(forKey: token)
-                }
+                operation()
             }
-            operation()
         }
 
-        func performStoreIfCurrent<T>(token: UInt64, operation: () -> T) -> T? {
-            lock.lock()
-            defer { lock.unlock() }
-            guard activeDownloads[token] != nil else {
-                return nil
+        func performStoreIfCurrent<T: Sendable>(token: UInt64, operation: () -> T) -> T? {
+            state.withLock { state in
+                guard state.activeDownloads[token] != nil else {
+                    return nil
+                }
+                return operation()
             }
-            return operation()
         }
     }
 
-    final class LockedLegacySweepState: @unchecked Sendable {
-        private let lock = NSLock()
-        private var sweptScopes: Set<String> = []
+    final class LockedLegacySweepState: Sendable {
+        private let sweptScopes = Mutex<Set<String>>([])
 
         func hasSwept(scope: String) -> Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            return sweptScopes.contains(scope)
+            sweptScopes.withLock { $0.contains(scope) }
         }
 
         func markSwept(scope: String) {
-            lock.lock()
-            defer { lock.unlock() }
-            sweptScopes.insert(scope)
+            sweptScopes.withLock { _ = $0.insert(scope) }
         }
 
         func reset(scope: String) {
-            lock.lock()
-            defer { lock.unlock() }
-            sweptScopes.remove(scope)
+            sweptScopes.withLock { _ = $0.remove(scope) }
         }
     }
 

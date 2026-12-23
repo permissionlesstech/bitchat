@@ -2,7 +2,7 @@ import BitLogger
 import Combine
 import Foundation
 import Observation
-import os
+import Synchronization
 import Tor
 
 /// Composite key isolating Nostr WebSocket connections by both canonical relay
@@ -340,7 +340,7 @@ final class NostrRelayManager {
     @ObservationIgnored var invalidSignatureStrikes: [RelayPoolKey: InvalidSignatureStrikeState] = [:]
 
     @ObservationIgnored let inboundRouter = InboundFrameRouter()
-    @ObservationIgnored private let activeGeoContextsLock = OSAllocatedUnfairLock(initialState: Set<TorURLSession.IsolationContext>())
+    @ObservationIgnored private let activeGeoContextsLock = Mutex<Set<TorURLSession.IsolationContext>>([])
     @ObservationIgnored private let markSessionContextIdleOnDeinit: (@Sendable (TorURLSession.IsolationContext) -> Void)?
 
     convenience init() {

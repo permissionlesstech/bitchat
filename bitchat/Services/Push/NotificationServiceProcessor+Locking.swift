@@ -12,14 +12,14 @@
 import Darwin
 #endif
 import Foundation
+import Synchronization
 
 extension NotificationServiceProcessor {
-    private final class ScopedLockRegistry: @unchecked Sendable {
-        private let registryLock = NSLock()
-        private var locks: [String: NSLock] = [:]
+    private final class ScopedLockRegistry: Sendable {
+        private let locks = Mutex<[String: NSLock]>([:])
 
         func lock(forKey key: String) -> NSLock {
-            registryLock.withLock {
+            locks.withLock { locks in
                 if let existing = locks[key] {
                     return existing
                 }

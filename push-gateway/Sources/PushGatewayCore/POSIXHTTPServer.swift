@@ -15,6 +15,7 @@ import Glibc
 #endif
 import Dispatch
 import Foundation
+import Synchronization
 
 public final class POSIXHTTPServer: @unchecked Sendable {
     internal static let fallbackWriteQueue = DispatchQueue(
@@ -22,13 +23,16 @@ public final class POSIXHTTPServer: @unchecked Sendable {
         attributes: .concurrent
     )
 
+    private struct ServerState: Sendable {
+        var serverFD: Int32 = -1
+        var actualBoundPort: UInt16 = 0
+        var isStopped = false
+    }
+
     private let port: UInt16
     private let bindHost: String?
     private let router: PushGatewayRouter
-    private let stateLock = NSLock()
-    private var serverFD: Int32 = -1
-    private var actualBoundPort: UInt16 = 0
-    private var isStopped = false
+    private let state = Mutex(ServerState())
     private let ioQueue = DispatchQueue(label: "chat.bitchat.push-gateway.http-io", attributes: .concurrent)
     private let writeQueue = DispatchQueue(label: "chat.bitchat.push-gateway.http-write", attributes: .concurrent)
     private let acceptQueue = DispatchQueue(label: "chat.bitchat.push-gateway.http-accept")
@@ -140,7 +144,7 @@ public final class POSIXHTTPServer: @unchecked Sendable {
     }
 
     public var boundPort: UInt16 {
-        stateLock.withLock { actualBoundPort }
+        state.withLock { $0.actualBoundPort }
     }
 
     public func startBlocking() throws {
@@ -158,10 +162,10 @@ public final class POSIXHTTPServer: @unchecked Sendable {
     }
 
     public func stop() {
-        let fdToClose: Int32 = stateLock.withLock {
-            isStopped = true
-            let fd = serverFD
-            serverFD = -1
+        let fdToClose: Int32 = state.withLock { state in
+            state.isStopped = true
+            let fd = state.serverFD
+            state.serverFD = -1
             return fd
         }
         if fdToClose >= 0 {
@@ -176,10 +180,10 @@ public final class POSIXHTTPServer: @unchecked Sendable {
         readPool.resetForStart()
         let fd = try createListeningSocket(port: port, bindHost: bindHost)
         let resolvedPort = Self.queryBoundPort(fd: fd) ?? port
-        stateLock.withLock {
-            isStopped = false
-            serverFD = fd
-            actualBoundPort = resolvedPort
+        state.withLock { state in
+            state.isStopped = false
+            state.serverFD = fd
+            state.actualBoundPort = resolvedPort
         }
         return fd
     }
@@ -219,7 +223,7 @@ public final class POSIXHTTPServer: @unchecked Sendable {
             inFlight: inFlightTracker,
             isStopping: { [weak self] in
                 guard let self else { return true }
-                return self.stateLock.withLock { self.isStopped }
+                return self.state.withLock { $0.isStopped }
             }
         )
         return readPool.enqueue(
@@ -246,7 +250,7 @@ public final class POSIXHTTPServer: @unchecked Sendable {
             if clientFD < 0 {
                 // Capture errno BEFORE locking so mutex/syscall side effects cannot clobber it.
                 let err = errno
-                if stateLock.withLock({ isStopped }) {
+                if state.withLock({ $0.isStopped }) {
                     return
                 }
                 if err == EBADF || err == EINVAL {

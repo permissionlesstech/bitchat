@@ -9,6 +9,7 @@
 //
 
 import Foundation
+import Synchronization
 import UserNotifications
 
 extension NotificationServiceProcessor {
@@ -62,14 +63,13 @@ extension NotificationServiceProcessor {
     /// Apple may reuse one `NotificationService` instance across overlapping push
     /// deliveries, so handlers and pre-sanitized timeout fallbacks must be tracked per
     /// `UNNotificationRequest.identifier` rather than in a single shared slot.
-    final class DeliveryRegistry: @unchecked Sendable {
-        private struct Entry {
+    final class DeliveryRegistry: Sendable {
+        private struct Entry: @unchecked Sendable {
             let fallbackContent: UNNotificationContent
             let contentHandler: (UNNotificationContent) -> Void
         }
 
-        private let lock = NSLock()
-        private var pendingByRequestID: [String: Entry] = [:]
+        private let pendingByRequestID = Mutex<[String: Entry]>([:])
 
         init() {}
 
@@ -78,11 +78,9 @@ extension NotificationServiceProcessor {
             fallbackContent: UNNotificationContent,
             contentHandler: @escaping (UNNotificationContent) -> Void
         ) {
-            let displaced: Entry? = lock.withLock {
-                pendingByRequestID.updateValue(
-                    Entry(fallbackContent: fallbackContent, contentHandler: contentHandler),
-                    forKey: requestID
-                )
+            let entry = Entry(fallbackContent: fallbackContent, contentHandler: contentHandler)
+            let displaced: Entry? = pendingByRequestID.withLock { pendingByRequestID in
+                pendingByRequestID.updateValue(entry, forKey: requestID)
             }
             if let displaced {
                 displaced.contentHandler(displaced.fallbackContent)
@@ -90,14 +88,14 @@ extension NotificationServiceProcessor {
         }
 
         func deliverOnce(requestID: String, content: UNNotificationContent) {
-            let entry: Entry? = lock.withLock {
+            let entry: Entry? = pendingByRequestID.withLock { pendingByRequestID in
                 pendingByRequestID.removeValue(forKey: requestID)
             }
             entry?.contentHandler(content)
         }
 
         func expireAll() {
-            let drained: [Entry] = lock.withLock {
+            let drained: [Entry] = pendingByRequestID.withLock { pendingByRequestID in
                 let entries = Array(pendingByRequestID.values)
                 pendingByRequestID.removeAll()
                 return entries

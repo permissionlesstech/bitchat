@@ -19,6 +19,7 @@ import Glibc
 import Dispatch
 import Foundation
 import PushGatewayCore
+import Synchronization
 
 signal(SIGPIPE, SIG_IGN)
 #if os(Linux)
@@ -198,13 +199,12 @@ let clusterConfig: ClusterConfiguration? = {
     return nil
 }()
 
-final class WatcherBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var storage: RelayWatcher?
+final class WatcherBox: Sendable {
+    private let storage = Mutex<RelayWatcher?>(nil)
 
     var watcher: RelayWatcher? {
-        get { lock.withLock { storage } }
-        set { lock.withLock { storage = newValue } }
+        get { storage.withLock { $0 } }
+        set { storage.withLock { $0 = newValue } }
     }
 }
 let watcherBox = WatcherBox()
