@@ -302,6 +302,30 @@ extension ChatViewModelBootstrapper {
         }
         .store(in: &viewModel.observations)
 
+        // The identity store saves keys only for peers that favorites, groups
+        // or private chats refer to, so it follows those stores.
+        ObservationToken.observe({ [weak viewModel] in
+            guard let viewModel else { return }
+            _ = FavoritesPersistenceService.shared.favorites
+            _ = viewModel.groupStore.groups
+            _ = viewModel.groupStore.hasCompleteRosterState
+            _ = viewModel.conversations.conversationIDs
+            _ = viewModel.encryptedHistoryStore.timers
+            _ = viewModel.encryptedHistoryStore.isLoadInFlight
+            _ = viewModel.encryptedHistoryStore.isLoadUnavailable
+        }, emitInitial: true) { [weak viewModel] in
+            viewModel?.syncPeerRelationshipsToIdentityStore()
+        }
+        .store(in: &viewModel.observations)
+        NotificationCenter.default.publisher(for: PrivacyModeSettings.didChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak viewModel] _ in
+                MainActor.assumeIsolated {
+                    viewModel?.syncPeerRelationshipsToIdentityStore()
+                }
+            }
+            .store(in: &viewModel.cancellables)
+
         Self.subscribeIdentityStateRecovery(for: viewModel)
             .store(in: &viewModel.cancellables)
     }
