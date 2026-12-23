@@ -223,9 +223,7 @@ private struct MessageListContentView: View {
     /// the foreground reconciles any `scrollTo` UIKit skipped while backgrounded.
     @State private var didReceiveTimelineChangeWhileInactive = false
     @State private var lastViewportSize: CGSize = .zero
-    #if os(iOS)
     @State private var viewportMonitor = ScrollViewportMonitor()
-    #endif
     /// Visible height of the scroll viewport, read non-structurally only while
     /// the empty mesh state needs it to center its radar. No GeometryReader
     /// wraps the ScrollView, so the Liquid Glass chrome insets reach it once,
@@ -592,9 +590,10 @@ private struct MessageListContentView: View {
                 }
             }
             #if os(iOS)
-            .background(ScrollViewOffsetClamper(monitor: viewportMonitor))
+            .background(ScrollViewOffsetClamper())
             #endif
         }
+        .modifier(ScrollViewportMonitorModifier(monitor: viewportMonitor))
         .modifier(ChatDefaultScrollAnchorModifier())
         .scrollDismissesKeyboard(.interactively)
         .accessibilityIdentifier("bitchat.messages.list")
@@ -676,11 +675,9 @@ private struct MessageListContentView: View {
     }
 
     private func handleListAppear(proxy: ScrollViewProxy) {
-        #if os(iOS)
         viewportMonitor.onUserInteraction = {
             handleUserInterruptedLanding()
         }
-        #endif
         land(on: proxy, privatePeer: privatePeer)
     }
 
@@ -692,9 +689,8 @@ private struct MessageListContentView: View {
         quoteHighlightTask = nil
         readReceiptRetryTask?.cancel()
         readReceiptRetryTask = nil
-        #if os(iOS)
         viewportMonitor.onUserInteraction = nil
-        #endif
+        viewportMonitor.reset()
     }
 
     private func handleScenePhaseChange(_ newPhase: ScenePhase, proxy: ScrollViewProxy) {
@@ -1047,15 +1043,7 @@ private extension MessageListContentView {
             bottomSettledContextKey = currentContextKey
         }
         if wasLandingInFlight {
-            #if os(iOS)
-            if let atBottom = viewportMonitor.isAtBottom {
-                isAtBottom = atBottom
-            } else {
-                isAtBottom = isBottomSentinelVisible
-            }
-            #else
-            isAtBottom = isBottomSentinelVisible
-            #endif
+            isAtBottom = viewportMonitor.isAtBottom ?? isBottomSentinelVisible
         }
     }
 
@@ -1064,16 +1052,11 @@ private extension MessageListContentView {
         on proxy: ScrollViewProxy,
         privatePeer: PeerID?
     ) {
-        #if os(iOS)
-        let viewportAtBottom = viewportMonitor.isAtBottom
-        #else
-        let viewportAtBottom: Bool? = nil
-        #endif
         guard MessageListScrollPolicy.shouldScrollToBottomForComposer(
             trigger: trigger,
             actionsTargetThisList: actionsTargetThisList,
             isAtBottom: isAtBottom,
-            isViewportAtBottom: viewportAtBottom,
+            isViewportAtBottom: viewportMonitor.isAtBottom,
             isLandingInFlight: isLandingInFlight,
             userScrolledUpSinceComposerFocus: userScrolledUpSinceComposerFocus
         ) else {
@@ -1138,11 +1121,7 @@ private extension MessageListContentView {
         )
         guard newestRowID(for: privatePeer) != nil else { return }
 
-        #if os(iOS)
         let canScrollImmediately = !onlyWhenScrollable || viewportMonitor.hasScrollableOverflow != false
-        #else
-        let canScrollImmediately = true
-        #endif
         if canScrollImmediately {
             performLandingScroll(target: .bottom, contextKey: expectedContextKey, privatePeer: privatePeer, proxy: proxy)
         }
@@ -1161,20 +1140,15 @@ private extension MessageListContentView {
                     isLandingInFlight = false
                     return
                 }
-                #if os(iOS)
                 if onlyWhenScrollable && viewportMonitor.hasScrollableOverflow == false {
                     continue
                 }
-                let viewportAtBottom = viewportMonitor.isAtBottom
-                #else
-                let viewportAtBottom: Bool? = nil
-                #endif
                 let newest = newestRowID(for: privatePeer)
                 if MessageListScrollPolicy.needsBottomLanding(
                     newestRowID: newest,
                     bottomRowID: bottomRowID,
                     isBottomSentinelVisible: isBottomSentinelVisible,
-                    isViewportAtBottom: viewportAtBottom
+                    isViewportAtBottom: viewportMonitor.isAtBottom
                 ) {
                     performLandingScroll(target: .bottom, contextKey: expectedContextKey, privatePeer: privatePeer, proxy: scrollProxy)
                 }
@@ -1186,15 +1160,7 @@ private extension MessageListContentView {
             }
             isLandingInFlight = false
             bottomSettledContextKey = expectedContextKey
-            #if os(iOS)
-            if let atBottom = viewportMonitor.isAtBottom {
-                isAtBottom = atBottom
-            } else {
-                isAtBottom = isBottomSentinelVisible
-            }
-            #else
-            isAtBottom = isBottomSentinelVisible
-            #endif
+            isAtBottom = viewportMonitor.isAtBottom ?? isBottomSentinelVisible
             if isAtBottom, let newest = newestRowID(for: privatePeer) {
                 bottomRowID = newest
             }
@@ -1284,16 +1250,11 @@ private extension MessageListContentView {
                 switch liveTarget {
                 case .bottom:
                     let newest = newestRowID(for: privatePeer)
-                    #if os(iOS)
-                    let viewportAtBottom = viewportMonitor.isAtBottom
-                    #else
-                    let viewportAtBottom: Bool? = nil
-                    #endif
                     if MessageListScrollPolicy.needsBottomLanding(
                         newestRowID: newest,
                         bottomRowID: bottomRowID,
                         isBottomSentinelVisible: isBottomSentinelVisible,
-                        isViewportAtBottom: viewportAtBottom
+                        isViewportAtBottom: viewportMonitor.isAtBottom
                     ) {
                         performLandingScroll(target: .bottom, contextKey: expectedContextKey, privatePeer: privatePeer, proxy: scrollProxy)
                     }
@@ -1314,15 +1275,7 @@ private extension MessageListContentView {
             isLandingInFlight = false
             bottomSettledContextKey = expectedContextKey
 
-            #if os(iOS)
-            if let atBottom = viewportMonitor.isAtBottom {
-                isAtBottom = atBottom
-            } else {
-                isAtBottom = isBottomSentinelVisible
-            }
-            #else
-            isAtBottom = isBottomSentinelVisible
-            #endif
+            isAtBottom = viewportMonitor.isAtBottom ?? isBottomSentinelVisible
             if isAtBottom, let newest = newestRowID(for: privatePeer) {
                 bottomRowID = newest
             }
