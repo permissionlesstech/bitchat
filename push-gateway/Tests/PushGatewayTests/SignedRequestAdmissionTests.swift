@@ -40,7 +40,9 @@ struct SignedRequestAdmissionTests {
     private func makeRouter(
         store: RegistrationStore,
         perAddressPerMinute: Int = 60,
-        sharedPerMinute: Int = 1_200
+        sharedPerMinute: Int = 1_200,
+        perKeyPerMinute: Int = 30,
+        maxRateBuckets: Int = PushGatewayRouter.defaultMaxRateBuckets
     ) throws -> PushGatewayRouter {
         let apns = try APNSClient(
             config: APNSConfiguration(
@@ -59,8 +61,10 @@ struct SignedRequestAdmissionTests {
             apns: apns,
             allowedOrigins: [Self.origin],
             trustFlyClientIP: true,
+            maxRequestsPerMinutePerPubkey: perKeyPerMinute,
             preAuthPerIPRatePerMinute: perAddressPerMinute,
-            preAuthGlobalRatePerMinute: sharedPerMinute
+            preAuthGlobalRatePerMinute: sharedPerMinute,
+            maxRateBuckets: maxRateBuckets
         )
     }
 
@@ -117,10 +121,15 @@ struct SignedRequestAdmissionTests {
         )
     }
 
-    private func unregisterRequest(_ client: Client, from address: String) throws -> HTTPRequest {
+    /// `bodyPubkey` puts another key in the body than the one that signs.
+    private func unregisterRequest(
+        _ client: Client,
+        from address: String,
+        bodyPubkey: String? = nil
+    ) throws -> HTTPRequest {
         let body = try JSONSerialization.data(withJSONObject: [
             "token": client.token,
-            "pubkey": client.pubkeyHex
+            "pubkey": bodyPubkey ?? client.pubkeyHex
         ])
         let header = try authorization(for: client, path: "/v1/unregister", body: body)
         return HTTPRequest(
@@ -215,6 +224,60 @@ struct SignedRequestAdmissionTests {
         // tells the other machines, so it still counts against the shared budget.
         let unknown = await router.handle(try unregisterRequest(stranger, from: "198.51.100.2"), now: Self.now)
         #expect(unknown.statusCode == 429)
+    }
+
+    @Test("Refused requests take no place in the replay cache")
+    func refusedRequestsTakeNoPlaceInReplayCache() async throws {
+        let store = RegistrationStore(now: { Self.now })
+        let router = try makeRouter(store: store, sharedPerMinute: 1)
+        let admitted = try registerRequest(makeClient(0), from: "198.51.100.1")
+        #expect((await router.handle(admitted, now: Self.now)).statusCode == 200)
+
+        let refused = try (1...5).map { try registerRequest(makeClient($0), from: "203.0.113.\($0)") }
+        for request in refused {
+            #expect((await router.handle(request, now: Self.now)).statusCode == 429)
+        }
+        #expect(router.seenNIP98EventIDs.count == 1)
+
+        // A refused request can be sent again when the budget allows it, an admitted one cannot.
+        let later = Self.now.addingTimeInterval(60)
+        #expect((await router.handle(admitted, now: later)).statusCode == 401)
+        #expect((await router.handle(refused[0], now: later)).statusCode == 200)
+    }
+
+    @Test("Keys refused by the shared budget take no place in the table of keys")
+    func keysRefusedBySharedBudgetTakeNoPlaceInKeyTable() async throws {
+        let store = RegistrationStore(now: { Self.now })
+        let router = try makeRouter(store: store, sharedPerMinute: 2, perKeyPerMinute: 1, maxRateBuckets: 3)
+        for (index, status) in [200, 200, 429].enumerated() {
+            let request = try registerRequest(makeClient(index), from: "203.0.113.\(index + 1)")
+            #expect((await router.handle(request, now: Self.now)).statusCode == status)
+        }
+
+        // One shared token is back after 30 seconds, and the third place is still free.
+        let request = try registerRequest(makeClient(3), from: "198.51.100.1")
+        #expect((await router.handle(request, now: Self.now.addingTimeInterval(30))).statusCode == 200)
+    }
+
+    @Test("Removing a held registration works while the table of keys is full")
+    func removingHeldRegistrationWorksWhileKeyTableIsFull() async throws {
+        let store = RegistrationStore(now: { Self.now })
+        let router = try makeRouter(store: store, perKeyPerMinute: 1, maxRateBuckets: 1)
+        let registered = try makeClient(1)
+        // The registration takes the only place.
+        #expect((await router.handle(try registerRequest(registered, from: "198.51.100.1"), now: Self.now)).statusCode == 200)
+
+        // Neither a pair the gateway does not hold nor another key in the body skips the limits.
+        let unknown = try unregisterRequest(makeClient(2), from: "198.51.100.2")
+        #expect((await router.handle(unknown, now: Self.now)).statusCode == 429)
+        let mismatched = try unregisterRequest(registered, from: "198.51.100.1", bodyPubkey: makeClient(3).pubkeyHex)
+        #expect((await router.handle(mismatched, now: Self.now)).statusCode == 429)
+        #expect(store.pubkeyCount == 1)
+
+        let removal = try unregisterRequest(registered, from: "198.51.100.1")
+        #expect((await router.handle(removal, now: Self.now)).statusCode == 200)
+        #expect(store.pubkeyCount == 0)
+        #expect((await router.handle(removal, now: Self.now)).statusCode == 401)
     }
 
     @Test("Addresses of one IPv6 /64 share a rate-limit bucket")

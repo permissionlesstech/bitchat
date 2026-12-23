@@ -2027,13 +2027,13 @@ struct PushGatewayTests {
             store: store, apns: apns, allowedOrigins: [], maxRateBuckets: 8
         )
         for index in 0..<7 {
-            #expect(capped.allowRateLimited(bucketKey: "saturated-\(index)", limitPerMinute: 1, now: baseNow))
+            #expect(capped.allowRateLimitedLocked(bucketKey: "saturated-\(index)", limitPerMinute: 1, now: baseNow))
         }
-        #expect(capped.allowRateLimited(bucketKey: "other", limitPerMinute: 2, now: baseNow))
-        #expect(capped.allowRateLimited(bucketKey: "new", limitPerMinute: 1, now: baseNow))
-        #expect(!capped.allowRateLimited(bucketKey: "saturated-0", limitPerMinute: 1, now: baseNow))
-        #expect(!capped.allowRateLimited(bucketKey: "over-cap", limitPerMinute: 1, now: baseNow))
-        #expect(capped.allowRateLimited(bucketKey: "after-expiry", limitPerMinute: 1, now: baseNow.addingTimeInterval(60)))
+        #expect(capped.allowRateLimitedLocked(bucketKey: "other", limitPerMinute: 2, now: baseNow))
+        #expect(capped.allowRateLimitedLocked(bucketKey: "new", limitPerMinute: 1, now: baseNow))
+        #expect(!capped.allowRateLimitedLocked(bucketKey: "saturated-0", limitPerMinute: 1, now: baseNow))
+        #expect(!capped.allowRateLimitedLocked(bucketKey: "over-cap", limitPerMinute: 1, now: baseNow))
+        #expect(capped.allowRateLimitedLocked(bucketKey: "after-expiry", limitPerMinute: 1, now: baseNow.addingTimeInterval(60)))
 
         let targetKey = try BitSecp256k1.SchnorrPrivateKey()
         let targetPub = targetKey.xonlyPublicKey.map { String(format: "%02x", $0) }.joined()
