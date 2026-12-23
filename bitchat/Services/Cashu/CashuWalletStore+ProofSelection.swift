@@ -152,17 +152,29 @@ extension CashuWalletStore {
         return nil
     }
 
-    func recordClaimedInputProofs(_ inputProofs: [CashuProof], mintURL: String) {
+    func recordClaimedInputProofs(_ inputProofs: [CashuProof], mintURL: String, unit: String) {
         let canonicalMint = CashuProtocol.canonicalMintURL(mintURL)
         var existing = Set(claimedInputProofIDs)
+        var existingFingerprints = Set(claimedInputFingerprints)
         for proof in inputProofs {
             let pid = StoredCashuProof.makeID(mintURL: canonicalMint, keysetID: proof.id, secret: proof.secret)
             if existing.insert(pid).inserted {
                 claimedInputProofIDs.append(pid)
             }
+            let fingerprint = StoredCashuProof.makeClaimFingerprint(
+                canonicalMintURL: canonicalMint,
+                unit: unit,
+                proof: proof
+            )
+            if existingFingerprints.insert(fingerprint).inserted {
+                claimedInputFingerprints.append(fingerprint)
+            }
         }
         if claimedInputProofIDs.count > Self.maxClaimedInputProofIDs {
             claimedInputProofIDs.removeFirst(claimedInputProofIDs.count - Self.maxClaimedInputProofIDs)
+        }
+        if claimedInputFingerprints.count > Self.maxClaimedInputProofIDs {
+            claimedInputFingerprints.removeFirst(claimedInputFingerprints.count - Self.maxClaimedInputProofIDs)
         }
     }
 

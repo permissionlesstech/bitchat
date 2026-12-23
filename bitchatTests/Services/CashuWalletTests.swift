@@ -2613,6 +2613,296 @@ struct CashuWalletTests {
         #expect(!PaymentChipView.offersClaim(hasCashuToken: true, isOwnMessage: false, isAlreadyClaimed: true))
     }
 
+    // MARK: - A chip is claimed only for what the wallet took
+
+    @Test(arguments: [true, false])
+    @MainActor func tokenReusingAClaimedSecretWithAnotherAmountIsNotClaimed(keepsHistory: Bool) async throws {
+        let mint = try MockCashuMint()
+        let keychain = PreviewKeychainManager()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-claim-state-\(UUID().uuidString)")
+        let (store, cleanup) = Self.makeClaimStateStore(
+            mint: mint,
+            keychain: keychain,
+            directory: directory,
+            keepsHistory: keepsHistory
+        )
+        defer { cleanup() }
+
+        // The sender pays 1 sat and the wallet claims it at the mint.
+        let paid = try mint.mintProof(amount: 1, secret: "paid-once-1")
+        let paidToken = try Self.claimStateToken([paid])
+        let outcome = try await store.claimToken(paidToken, attemptOnlineSwap: true, allowUntrustedMint: true)
+        #expect(outcome == .claimedOnline(amount: 1, unit: "sat", mintHost: "mint.example.com"))
+        #expect(store.isTokenClaimed(paidToken))
+
+        // The sender reuses that secret in a token that declares far more.
+        let relabelled = CashuProof(id: paid.id, amount: 1_000_000, secret: paid.secret, C: try Self.unrelatedPoint(mint))
+        let forgedToken = try Self.claimStateToken([relabelled])
+        #expect(CashuTokenDecoder.decode(forgedToken)?.amount == 1_000_000)
+        #expect(!store.isTokenClaimed(forgedToken))
+
+        // A claim finds nothing to take, and must not answer that the token is claimed.
+        await #expect(throws: CashuWalletError.self) {
+            _ = try await store.claimToken(forgedToken, attemptOnlineSwap: true)
+        }
+        #expect(!store.isTokenClaimed(forgedToken))
+        #expect(store.spendableBalance(unit: "sat") == 1)
+
+        // The same proof under another unit is not the proof the wallet took either.
+        let otherUnitToken = try Self.claimStateToken([paid], unit: "btc")
+        #expect(store.tokenClaimState(otherUnitToken) == .unclaimed)
+
+        // What the wallet took survives a restart, with or without a saved history.
+        let (restarted, _) = Self.makeClaimStateStore(
+            mint: mint,
+            keychain: keychain,
+            directory: directory,
+            keepsHistory: keepsHistory
+        )
+        #expect(restarted.transactions.isEmpty == !keepsHistory)
+        #expect(restarted.tokenClaimState(paidToken) == .claimed(amount: 1, unit: "sat"))
+        #expect(restarted.tokenClaimState(forgedToken) == .unclaimed)
+    }
+
+    @Test @MainActor func tokenReusingASecretSavedOfflineWithAnotherAmountIsNotClaimed() async throws {
+        let mint = try MockCashuMint()
+        let (store, cleanup) = Self.makeClaimStateStore(mint: mint)
+        defer { cleanup() }
+
+        let saved = try mint.mintProof(amount: 2, secret: "saved-offline-2")
+        let savedToken = try Self.claimStateToken([saved])
+        _ = try await store.claimToken(savedToken, attemptOnlineSwap: false, allowUntrustedMint: true)
+        #expect(store.pendingClaimBalancesByUnit["sat"] == 2)
+        #expect(store.tokenClaimState(savedToken) == .claimed(amount: 2, unit: "sat"))
+
+        let relabelled = CashuProof(id: saved.id, amount: 1_000_000, secret: saved.secret, C: try Self.unrelatedPoint(mint))
+        let forgedToken = try Self.claimStateToken([relabelled])
+        #expect(!store.isTokenClaimed(forgedToken))
+        await #expect(throws: CashuWalletError.self) {
+            _ = try await store.claimToken(forgedToken, attemptOnlineSwap: false)
+        }
+        #expect(store.pendingClaimBalancesByUnit["sat"] == 2)
+    }
+
+    @Test @MainActor func tokenMixingANewProofWithARelabelledKnownProofIsNotClaimed() async throws {
+        let mint = try MockCashuMint()
+        let (store, cleanup) = Self.makeClaimStateStore(mint: mint)
+        defer { cleanup() }
+
+        let paid = try mint.mintProof(amount: 1, secret: "paid-before-mix-1")
+        _ = try await store.claimToken(try Self.claimStateToken([paid]), attemptOnlineSwap: true, allowUntrustedMint: true)
+
+        let relabelled = CashuProof(id: paid.id, amount: 1_000_000, secret: paid.secret, C: try Self.unrelatedPoint(mint))
+        let fresh = try mint.mintProof(amount: 2, secret: "fresh-in-mix-2")
+        let mixedToken = try Self.claimStateToken([relabelled, fresh])
+        #expect(CashuTokenDecoder.decode(mixedToken)?.amount == 1_000_002)
+
+        // The real proof is still credited, and only that.
+        let outcome = try await store.claimToken(mixedToken, attemptOnlineSwap: true)
+        #expect(outcome == .claimedOnline(amount: 2, unit: "sat", mintHost: "mint.example.com"))
+        #expect(store.spendableBalance(unit: "sat") == 3)
+        #expect(!store.isTokenClaimed(mixedToken))
+        #expect(!store.transactions.contains { $0.tokenString == mixedToken })
+
+        // A second claim has nothing to take and does not report the token as claimed.
+        await #expect(throws: CashuWalletError.mintSwapFailed("Token has already been spent.")) {
+            _ = try await store.claimToken(mixedToken, attemptOnlineSwap: true)
+        }
+        #expect(store.spendableBalance(unit: "sat") == 3)
+    }
+
+    @Test @MainActor func tokenRepeatingAProofCountsItOnceAsClaimed() async throws {
+        let mint = try MockCashuMint()
+        let (store, cleanup) = Self.makeClaimStateStore(mint: mint)
+        defer { cleanup() }
+
+        let proof = try mint.mintProof(amount: 8, secret: "repeated-8")
+        let repeatedToken = try Self.claimStateToken([proof, proof])
+        _ = try await store.claimToken(repeatedToken, attemptOnlineSwap: true, allowUntrustedMint: true)
+
+        #expect(store.spendableBalance(unit: "sat") == 8)
+        #expect(store.tokenClaimState(repeatedToken) == .claimed(amount: 8, unit: "sat"))
+        let secondClaim = try await store.claimToken(repeatedToken, attemptOnlineSwap: true)
+        #expect(secondClaim == .alreadyClaimed)
+    }
+
+    @Test @MainActor func claimedAmountIsTheHistoryFigureAfterTheMintFee() async throws {
+        let mint = try MockCashuMint()
+        mint.inputFeePPK = 100 // 1 sat for a swap of 1 to 10 inputs
+        let keychain = PreviewKeychainManager()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("cashu-claim-state-\(UUID().uuidString)")
+        let (store, cleanup) = Self.makeClaimStateStore(mint: mint, keychain: keychain, directory: directory)
+        defer { cleanup() }
+
+        let token = try Self.claimStateToken([try mint.mintProof(amount: 16, secret: "claimed-with-fee-16")])
+        let outcome = try await store.claimToken(token, attemptOnlineSwap: true, allowUntrustedMint: true)
+        #expect(outcome == .claimedOnline(amount: 15, unit: "sat", mintHost: "mint.example.com"))
+
+        // With a history the chip shows what the wallet was credited, after the mint's fee.
+        #expect(store.tokenClaimState(token) == .claimed(amount: 15, unit: "sat"))
+        // Without one it shows the proofs the wallet took, at face value.
+        let (withoutHistory, _) = Self.makeClaimStateStore(
+            mint: mint,
+            keychain: keychain,
+            directory: directory,
+            keepsHistory: false
+        )
+        #expect(withoutHistory.transactions.isEmpty)
+        #expect(withoutHistory.tokenClaimState(token) == .claimed(amount: 16, unit: "sat"))
+    }
+
+    @Test @MainActor func claimRecordedByAnOlderBuildShowsTheHistoryAmountAndNeverVouchesForAnotherToken() async throws {
+        let mint = try MockCashuMint()
+        let mintURL = "https://mint.example.com"
+        let paid = try mint.mintProof(amount: 1, secret: "paid-before-update-1")
+        let paidToken = try Self.claimStateToken([paid])
+        let relabelled = CashuProof(id: paid.id, amount: 1_000_000, secret: paid.secret, C: try Self.unrelatedPoint(mint))
+        let forgedToken = try Self.claimStateToken([relabelled])
+        // A token that mixed a new 2 sat proof with the relabelled one, claimed before the update.
+        let mixedToken = try Self.claimStateToken([relabelled, try mint.mintProof(amount: 2, secret: "mixed-before-update-2")])
+
+        func received(_ id: String, amount: Int, token: String) -> CashuWalletTransaction {
+            CashuWalletTransaction(
+                id: id,
+                direction: .received,
+                amount: amount,
+                unit: "sat",
+                mintURL: mintURL,
+                memo: nil,
+                peerNickname: nil,
+                tokenString: token,
+                timestamp: Date(timeIntervalSince1970: 1_800_000_000),
+                state: .confirmed
+            )
+        }
+        // Older builds wrote the ID of each swapped input and nothing about its amount.
+        let olderSnapshot = CashuWalletStore.Snapshot(
+            transactions: [
+                received("mixed", amount: 2, token: mixedToken),
+                received("paid", amount: 1, token: paidToken)
+            ],
+            claimedInputProofIDs: [
+                StoredCashuProof.makeID(mintURL: mintURL, keysetID: paid.id, secret: paid.secret),
+                StoredCashuProof.makeID(mintURL: mintURL, keysetID: paid.id, secret: "mixed-before-update-2")
+            ],
+            trustedMintURLs: [mintURL]
+        )
+
+        for keepsHistory in [true, false] {
+            let keychain = PreviewKeychainManager()
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cashu-claim-state-older-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: directory) }
+            try Self.writeOlderBuildWallet(olderSnapshot, keychain: keychain, directory: directory)
+            let (store, _) = Self.makeClaimStateStore(
+                mint: mint,
+                keychain: keychain,
+                directory: directory,
+                keepsHistory: keepsHistory
+            )
+            #expect(store.claimedInputProofIDs.count == 2)
+            #expect(store.claimedInputFingerprints.isEmpty)
+
+            // The secret is known, but nothing says which amount the wallet took for it.
+            #expect(store.tokenClaimState(forgedToken) == .unclaimed)
+            await #expect(throws: CashuWalletError.mintSwapFailed("Token has already been spent.")) {
+                _ = try await store.claimToken(forgedToken, attemptOnlineSwap: true)
+            }
+
+            if keepsHistory {
+                // The history holds the exact strings and what each one credited.
+                #expect(store.tokenClaimState(paidToken) == .claimed(amount: 1, unit: "sat"))
+                #expect(store.tokenClaimState(mixedToken) == .claimed(amount: 2, unit: "sat"))
+            } else {
+                #expect(store.tokenClaimState(paidToken) == .unclaimed)
+                #expect(store.tokenClaimState(mixedToken) == .unclaimed)
+            }
+            #expect(store.spendableBalance(unit: "sat") == 0)
+        }
+    }
+
+    @Test @MainActor func claimedChipShowsTheWalletAmountNeverTheTokenTotal() {
+        let info = CashuTokenDecoder.TokenInfo(
+            version: "B",
+            amount: 1_000_002,
+            unit: "sat",
+            mintHost: "mint.example.com",
+            memo: nil
+        )
+        func label(_ source: PaymentChipView.CashuAmountSource) -> String {
+            PaymentChipView.cashuPrimaryLabel(info: info, amount: source, fallback: "Cashu")
+        }
+
+        #expect(label(.declaredByToken) == "1000002 sat · mint.example.com")
+        #expect(label(.creditedByWallet(amount: 2, unit: "sat")) == "2 sat · mint.example.com")
+        // No figure in the wallet, or a unit the token summary did not clear: no amount at all.
+        #expect(label(.creditedByWallet(amount: nil, unit: "sat")) == "mint.example.com")
+        #expect(label(.creditedByWallet(amount: 2, unit: "btc")) == "mint.example.com")
+        #expect(PaymentChipView.cashuPrimaryLabel(
+            info: nil,
+            amount: .creditedByWallet(amount: 2, unit: "sat"),
+            fallback: "Cashu"
+        ) == "Cashu")
+    }
+
+    /// Writes a wallet file the way a build without claim fingerprints did.
+    @MainActor
+    private static func writeOlderBuildWallet(
+        _ snapshot: CashuWalletStore.Snapshot,
+        keychain: PreviewKeychainManager,
+        directory: URL
+    ) throws {
+        var object = try #require(
+            try JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot)) as? [String: Any]
+        )
+        object.removeValue(forKey: "claimedInputFingerprints")
+        let key = SymmetricKey(size: .bits256)
+        #expect(keychain.saveIdentityKey(key.withUnsafeBytes { Data($0) }, forKey: CashuWalletStore.keyAccount))
+        let sealed = try ChaChaPoly.seal(try JSONSerialization.data(withJSONObject: object), using: key)
+        try AppSupportFileStore(
+            fileURL: directory.appendingPathComponent("wallet.sealed"),
+            subdirectory: "cashu",
+            fileName: "wallet.sealed",
+            protection: .untilFirstUserAuthentication
+        ).writeRaw(sealed.combined)
+    }
+
+    @MainActor
+    private static func makeClaimStateStore(
+        mint: MockCashuMint,
+        keychain: PreviewKeychainManager = PreviewKeychainManager(),
+        directory: URL? = nil,
+        keepsHistory: Bool = true
+    ) -> (store: CashuWalletStore, cleanup: () -> Void) {
+        let tempDir = directory
+            ?? FileManager.default.temporaryDirectory.appendingPathComponent("cashu-claim-state-\(UUID().uuidString)")
+        let store = CashuWalletStore(
+            keychain: keychain,
+            fileStore: AppSupportFileStore(
+                fileURL: tempDir.appendingPathComponent("wallet.sealed"),
+                subdirectory: "cashu",
+                fileName: "wallet.sealed",
+                protection: .untilFirstUserAuthentication
+            ),
+            mintClient: mint,
+            // Fixed here so a parallel test that switches the process-wide privacy mode
+            // cannot clear this store's history.
+            shouldPersistTransactionMetadata: { keepsHistory }
+        )
+        return (store, { try? FileManager.default.removeItem(at: tempDir) })
+    }
+
+    private static func claimStateToken(_ proofs: [CashuProof], unit: String = "sat") throws -> String {
+        try CashuProtocol.encodeV4Token(
+            CashuToken(mintURL: "https://mint.example.com", unit: unit, memo: nil, proofs: proofs)
+        )
+    }
+
+    /// A valid curve point that is not the mint's signature on any secret used in these tests.
+    private static func unrelatedPoint(_ mint: MockCashuMint) throws -> String {
+        try #require(mint.keysetPublicKeys()[1024])
+    }
+
     @Test @MainActor func walletSheetDismissMidSplitFencesChatSendAndKeepsTokenInHistory() async throws {
         let mint = try MockCashuMint()
         let (store, cleanup) = Self.makeSheetTestStore(mint: mint)

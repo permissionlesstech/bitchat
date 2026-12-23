@@ -50,11 +50,16 @@ extension CashuWalletStore {
         var knownIDs = Set<String>()
         var seenSecrets = Set<String>()
         var knownSpentUnclaimedIDs = Set<String>()
+        // Claim fingerprints of the records behind `knownIDs`. A proof skipped as known is
+        // one this wallet took only if its amount, unit and signature point match a record
+        // too. IDs written before fingerprints were kept have none.
+        var knownFingerprints = Set(claimedInputFingerprints).union(inFlightClaimFingerprints)
         knownIDs.reserveCapacity(proofs.count + claimedInputSet.count + lockedIDs.count)
         for stored in proofs {
             if stored.status == .pendingSend {
                 if lockedIDs.contains(stored.id) {
                     knownIDs.insert(stored.id)
+                    knownFingerprints.insert(stored.claimFingerprint)
                     seenSecrets.insert("\(stored.mintURL)|\(stored.proof.secret)")
                 }
                 continue
@@ -64,6 +69,7 @@ extension CashuWalletStore {
                 continue
             }
             knownIDs.insert(stored.id)
+            knownFingerprints.insert(stored.claimFingerprint)
             seenSecrets.insert("\(stored.mintURL)|\(stored.proof.secret)")
         }
         knownIDs.formUnion(claimedInputSet)
@@ -71,11 +77,17 @@ extension CashuWalletStore {
         for intent in pendingSwaps {
             for input in intent.inputProofs {
                 seenSecrets.insert("\(intent.mintURL)|\(input.secret)")
+                knownFingerprints.insert(StoredCashuProof.makeClaimFingerprint(
+                    canonicalMintURL: intent.mintURL,
+                    unit: intent.unit,
+                    proof: input
+                ))
             }
         }
         var entriesToClaim: [(token: CashuToken, newProofs: [CashuProof], amount: Int)] = []
         var totalClaimAmount = 0
         var sawKnownSpentUnclaimed = false
+        var skippedUnmatchedKnownProof = false
         for rawDecoded in decodedTokens {
             let canonicalMint = CashuProtocol.canonicalMintURL(rawDecoded.mintURL)
             let token = CashuToken(
@@ -92,10 +104,19 @@ extension CashuWalletStore {
                     continue
                 }
                 let secretKey = "\(canonicalMint)|\(proof.secret)"
+                let fingerprint = StoredCashuProof.makeClaimFingerprint(
+                    canonicalMintURL: canonicalMint,
+                    unit: token.unit,
+                    proof: proof
+                )
                 guard knownIDs.insert(proofID).inserted,
                       seenSecrets.insert(secretKey).inserted else {
+                    if !knownFingerprints.contains(fingerprint) {
+                        skippedUnmatchedKnownProof = true
+                    }
                     continue
                 }
+                knownFingerprints.insert(fingerprint)
                 newProofs.append(proof)
             }
             guard !newProofs.isEmpty else { continue }
@@ -110,8 +131,11 @@ extension CashuWalletStore {
             }
             entriesToClaim.append((token, newProofs, entryAmount))
         }
+        // The token as a whole is one this wallet took only if no proof was left out as
+        // spent elsewhere or as a known secret under another amount, unit or signature.
+        let everySkippedProofIsOurs = !sawKnownSpentUnclaimed && !skippedUnmatchedKnownProof
         if entriesToClaim.isEmpty {
-            if sawKnownSpentUnclaimed {
+            guard everySkippedProofIsOurs else {
                 throw CashuWalletError.mintSwapFailed("Token has already been spent.")
             }
             return .alreadyClaimed
@@ -130,14 +154,21 @@ extension CashuWalletStore {
         let claimReservationIDs: [String] = entriesToClaim.flatMap { item in
             item.newProofs.map { StoredCashuProof.makeID(canonicalMintURL: item.token.mintURL, keysetID: $0.id, secret: $0.secret) }
         }
+        let claimReservationFingerprints: [String] = entriesToClaim.flatMap { item in
+            item.newProofs.map {
+                StoredCashuProof.makeClaimFingerprint(canonicalMintURL: item.token.mintURL, unit: item.token.unit, proof: $0)
+            }
+        }
         for pid in claimReservationIDs {
             inFlightClaimProofIDs.insert(pid)
         }
+        inFlightClaimFingerprints.formUnion(claimReservationFingerprints)
         defer {
             if wipeGeneration == gen {
                 for pid in claimReservationIDs {
                     inFlightClaimProofIDs.remove(pid)
                 }
+                inFlightClaimFingerprints.subtract(claimReservationFingerprints)
             }
         }
 
@@ -177,7 +208,9 @@ extension CashuWalletStore {
             }
             allDLEQVerified = allDLEQVerified && entryDLEQVerified
             let isLastEntry = index == entriesToClaim.count - 1
-            let txTokenString: String? = isLastEntry ? rawToken : nil
+            // The entry carries the token string only when the wallet took the whole token,
+            // because a chip reads as claimed for a string found on a received entry.
+            let txTokenString: String? = (isLastEntry && everySkippedProofIsOurs) ? rawToken : nil
             let entryTxID = UUID().uuidString
             let preExistingPendingSend = proofs.filter {
                 $0.status == .pendingSend && entryProofIDs.contains($0.id)
@@ -237,7 +270,7 @@ extension CashuWalletStore {
                         )
                     }
                     proofs.append(contentsOf: stamped)
-                    recordClaimedInputProofs(newProofs, mintURL: token.mintURL)
+                    recordClaimedInputProofs(newProofs, mintURL: token.mintURL, unit: token.unit)
                     let txDirection: CashuWalletTransaction.Direction =
                         (reclaimedPendingSend.count == newProofs.count && !reclaimedPendingSend.isEmpty)
                         ? .reclaimed
@@ -925,7 +958,7 @@ extension CashuWalletStore {
         let reclaimedAmount = Self.saturatingSum(fresh.map(\.amount))
         let oldIDs = Set(entries.map(\.id))
         proofs.removeAll { oldIDs.contains($0.id) }
-        recordClaimedInputProofs(inputs, mintURL: first.mintURL)
+        recordClaimedInputProofs(inputs, mintURL: first.mintURL, unit: first.unit)
         proofs.append(contentsOf: fresh.map {
             StoredCashuProof(
                 mintURL: first.mintURL,
