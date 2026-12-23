@@ -3180,6 +3180,75 @@ struct MessageRouterTests {
         #expect(transport.sentPrivateMessages.map(\.messageID) == ["m1", "m2", "m3", "m4"])
         #expect(transport.sentPrivateMessages.allSatisfy { $0.peerID == shortPeerID })
     }
+
+    @Test("Reconnect-grade retry rescues a BLE-sent DM whose failover timer expired while Nostr delivery was disallowed")
+    @MainActor
+    func retryWithOnRelayReconnectRescuesBLEFailoverDMQueuedWhileNostrDisallowed() async throws {
+        let sender = try NostrIdentity.generate()
+        let recipient = try NostrIdentity.generate()
+        let recipientKey = Data(repeating: 0x91, count: 32)
+        let recipientID = PeerID(hexData: recipientKey)
+        let relationship = FavoritesPersistenceService.FavoriteRelationship(
+            peerNoisePublicKey: recipientKey,
+            peerNostrPublicKey: recipient.npub,
+            peerNickname: "Alice",
+            isFavorite: true,
+            theyFavoritedUs: true,
+            favoritedAt: Date(),
+            lastUpdated: Date()
+        )
+
+        var nostrSentEvents: [NostrEvent] = []
+        let nostr = NostrTransport(
+            keychain: MockKeychain(),
+            idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+            dependencies: NostrTransport.Dependencies(
+                notificationCenter: NotificationCenter(),
+                loadFavorites: { [recipientKey: relationship] },
+                favoriteStatusForNoiseKey: { key in key == recipientKey ? relationship : nil },
+                favoriteStatusForPeerID: { id in
+                    (id == recipientID || id == recipientID.toShort()) ? relationship : nil
+                },
+                currentIdentity: { sender },
+                registerPendingGiftWrap: { _ in },
+                sendEvent: { nostrSentEvents.append($0) },
+                sendEventImmediately: { event, completion in
+                    nostrSentEvents.append(event)
+                    completion(true)
+                },
+                scheduleAfter: { _, _ in },
+                relayConnectivity: { Just(true).eraseToAnyPublisher() }
+            )
+        )
+        #expect(await TestHelpers.waitUntil({ nostr.hasConnectedDMRelay }, timeout: TestConstants.settleTimeout))
+
+        let ble = MockTransport()
+        ble.connectedPeers.insert(recipientID)
+        let router = MessageRouter(
+            transports: [ble, nostr],
+            connectedTransportFailoverDelaySeconds: 0.02
+        )
+        var allowNostr = false
+        router.isNostrDeliveryAllowed = { allowNostr }
+
+        router.sendPrivate("ble silent link", to: recipientID, recipientNickname: "Alice", messageID: "ble-failover-1")
+        #expect(ble.sentPrivateMessages.count == 1)
+
+        // Let the 20ms connected-transport failover timer expire while Nostr is disallowed.
+        try? await Task.sleep(for: .milliseconds(50))
+        ble.connectedPeers.remove(recipientID)
+        #expect(nostrSentEvents.isEmpty)
+
+        // Once Nostr delivery is allowed again, `onRelayReconnect: false` leaves the BLE-sent DM stranded,
+        // whereas `onRelayReconnect: true` (used by foreground/focus flush) rescues it over Nostr.
+        allowNostr = true
+        router.retryUnconfirmedNostrMessages(onRelayReconnect: false)
+        try? await Task.sleep(for: .milliseconds(40))
+        #expect(nostrSentEvents.isEmpty)
+
+        router.retryUnconfirmedNostrMessages(onRelayReconnect: true)
+        #expect(await TestHelpers.waitUntil({ nostrSentEvents.count == 1 }, timeout: TestConstants.settleTimeout))
+    }
 }
 
 /// Mutable wall clock injected into `MessageRouter` so TTL expiry is testable

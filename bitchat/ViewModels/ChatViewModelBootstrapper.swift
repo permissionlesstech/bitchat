@@ -913,7 +913,7 @@ private extension ChatViewModelBootstrapper {
         }, emitInitial: true) { [weak viewModel] allowed in
             guard let viewModel else { return }
             if allowed {
-                Self.flushNostrConnectivityRecovery(for: viewModel, includeRouterOutbox: false)
+                Self.flushNostrConnectivityRecovery(for: viewModel, includeRouterOutbox: true)
             } else {
                 viewModel.messageRouter.retryBridgeCourierDeposits()
             }
