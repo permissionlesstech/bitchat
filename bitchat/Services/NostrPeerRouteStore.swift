@@ -17,7 +17,6 @@ import Combine
 import CryptoKit
 import Foundation
 import Observation
-import Security
 
 @Observable
 @MainActor
@@ -46,6 +45,7 @@ final class NostrPeerRouteStore {
     @ObservationIgnored private var routeByShortPeerID: [PeerID: Route] = [:]
     @ObservationIgnored private let keychain: KeychainManagerProtocol
     @ObservationIgnored private let fileStore: AppSupportFileStore
+    @ObservationIgnored private let sealedStore: SealedFileStore
     @ObservationIgnored private var protectedDataChanges: AnyCancellable?
     @ObservationIgnored private var retryAfterLoad = false
     @ObservationIgnored private let persistenceEnabledProvider: () -> Bool
@@ -95,6 +95,10 @@ final class NostrPeerRouteStore {
             protection: .untilFirstUserAuthentication
         )
         self.fileStore = fileStore
+        self.sealedStore = SealedFileStore(
+            fileStore: fileStore,
+            keychainKey: Self.encryptionKeychainKey
+        )
         self.readRoutesAsync = readRoutesAsync ?? fileStore.readRawAsync
         if persistsToDisk {
             protectedDataChanges = notificationCenter
@@ -335,29 +339,12 @@ final class NostrPeerRouteStore {
     }
 
     private func loadOrCreateEncryptionKey() -> SymmetricKey? {
-        if let cachedKey { return cachedKey }
-        switch keychain.getIdentityKeyWithResult(forKey: Self.encryptionKeychainKey) {
-        case .success(let keyData) where keyData.count == 32:
-            let key = SymmetricKey(data: keyData)
-            cachedKey = key
-            return key
-        case .itemNotFound, .success:
-            var bytes = Data(count: 32)
-            let status = bytes.withUnsafeMutableBytes { buf -> OSStatus in
-                guard let base = buf.baseAddress else { return errSecParam }
-                return SecRandomCopyBytes(kSecRandomDefault, 32, base)
-            }
-            guard status == errSecSuccess,
-                  keychain.saveIdentityKey(bytes, forKey: Self.encryptionKeychainKey) else {
-                return nil
-            }
-            let key = SymmetricKey(data: bytes)
-            cachedKey = key
-            return key
-        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
-            loadUnavailable = true
-            return nil
-        }
+        SealedFileStore.loadOrCreateKey(
+            in: keychain,
+            key: Self.encryptionKeychainKey,
+            cached: &cachedKey,
+            onUnavailable: { loadUnavailable = true }
+        )
     }
 
     private func retryUnavailableLoad() {
@@ -507,49 +494,22 @@ final class NostrPeerRouteStore {
                 finishRouteWaiters(ready: hasCompleteRouteState)
             }
         }
-        AppSupportFileStore.drainPendingWrites()
-        guard let fileURL = fileStore.fileURL else {
-            loadUnavailable = false
-            hasUnloadedDiskData = false
-            mergeStoredRoutes([])
-            return
-        }
-        let sealedData: Data
-        do {
-            sealedData = try Data(contentsOf: fileURL)
-        } catch where AppSupportFileStore.isMissingFileError(error) {
-            loadUnavailable = false
-            hasUnloadedDiskData = false
-            mergeStoredRoutes([])
-            return
-        } catch {
-            loadUnavailable = true
-            hasUnloadedDiskData = true
-            return
-        }
-        switch keychain.getIdentityKeyWithResult(forKey: Self.encryptionKeychainKey) {
-        case .success(let keyData) where keyData.count == 32:
-            let key = SymmetricKey(data: keyData)
+        switch sealedStore.readAndOpenJSON([Route].self, keychain: keychain) {
+        case .loaded(let decoded, let key):
             cachedKey = key
-            do {
-                let box = try ChaChaPoly.SealedBox(combined: sealedData)
-                let plaintext = try ChaChaPoly.open(box, using: key)
-                let decoded = try JSONDecoder().decode([Route].self, from: plaintext)
-                loadUnavailable = false
-                hasUnloadedDiskData = false
-                mergeStoredRoutes(decoded)
-            } catch {
-                loadUnavailable = false
-                hasUnloadedDiskData = false
-                fileStore.removeIgnoringErrors()
-                mergeStoredRoutes([])
-            }
-        case .itemNotFound, .success:
+            loadUnavailable = false
+            hasUnloadedDiskData = false
+            mergeStoredRoutes(decoded)
+        case .empty:
+            loadUnavailable = false
+            hasUnloadedDiskData = false
+            mergeStoredRoutes([])
+        case .corrupt:
             loadUnavailable = false
             hasUnloadedDiskData = false
             fileStore.removeIgnoringErrors()
             mergeStoredRoutes([])
-        case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
+        case .unavailable:
             loadUnavailable = true
             hasUnloadedDiskData = true
         }
@@ -560,38 +520,9 @@ final class NostrPeerRouteStore {
         isInitialLoadPending = true
         let keychainRef = keychain
         let store = fileStore
+        let sealed = sealedStore
         readRoutesAsync { [weak self] result in
-            enum Outcome {
-                case loaded([Route], SymmetricKey)
-                case empty
-                case corrupt
-                case unavailable
-            }
-            let outcome: Outcome = {
-                switch result {
-                case .success(nil):
-                    return .empty
-                case .success(let sealedData?):
-                    switch keychainRef.getIdentityKeyWithResult(forKey: Self.encryptionKeychainKey) {
-                    case .success(let keyData) where keyData.count == 32:
-                        let key = SymmetricKey(data: keyData)
-                        do {
-                            let box = try ChaChaPoly.SealedBox(combined: sealedData)
-                            let plaintext = try ChaChaPoly.open(box, using: key)
-                            let decoded = try JSONDecoder().decode([Route].self, from: plaintext)
-                            return .loaded(decoded, key)
-                        } catch {
-                            return .corrupt
-                        }
-                    case .itemNotFound, .success:
-                        return .corrupt
-                    case .deviceLocked, .authenticationFailed, .accessDenied, .otherError:
-                        return .unavailable
-                    }
-                case .failure(let error):
-                    return AppSupportFileStore.isMissingFileError(error) ? .empty : .unavailable
-                }
-            }()
+            let outcome = sealed.openAsyncReadResult(result, as: [Route].self, keychain: keychainRef)
 
             Task { @MainActor [weak self] in
                 guard let self, self.lifecycleGeneration == generation else { return }
@@ -653,11 +584,11 @@ final class NostrPeerRouteStore {
         }
         let snapshot = Array(routes.values)
         let store = fileStore
+        let sealed = sealedStore
         AppSupportFileStore.performOffMain {
             do {
-                let plaintext = try JSONEncoder().encode(snapshot)
-                let sealed = try ChaChaPoly.seal(plaintext, using: key).combined
-                try store.writeRaw(sealed)
+                let payload = try sealed.sealJSON(snapshot, using: key)
+                try store.writeRaw(payload)
             } catch {
                 SecureLogger.error("Failed to persist Nostr peer routes: \(error)", category: .nostr)
             }
