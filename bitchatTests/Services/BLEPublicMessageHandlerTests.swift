@@ -282,6 +282,28 @@ struct BLEPublicMessageHandlerTests {
     }
 
     @Test
+    func selfSyncReplayOfAnUnknownMessageGetsTheStableID() {
+        let now = Date(timeIntervalSince1970: 1_000)
+        let recorder = Recorder()
+        recorder.verifyPacketSignatureResult = true
+        let handler = makeHandler(recorder: recorder, now: now)
+        var packet = makeMessagePacket(sender: localPeerID, content: "mine", timestamp: timestamp(now), ttl: 0)
+        packet.isRSR = true
+
+        // Two peers can answer the same sync round. Both copies need one ID,
+        // or the timeline shows the message twice.
+        handler.handle(packet, from: localPeerID)
+        handler.handle(packet, from: localPeerID)
+
+        let stableID = MeshMessageIdentity.stableID(
+            senderIDHex: localPeerID.id,
+            timestampMs: timestamp(now),
+            content: "mine"
+        )
+        #expect(recorder.deliveries.map(\.messageID) == [stableID, stableID])
+    }
+
+    @Test
     func spoofedSelfSenderWithInvalidSignatureIsDropped() {
         let now = Date(timeIntervalSince1970: 1_000)
         let recorder = Recorder()

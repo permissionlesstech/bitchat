@@ -589,7 +589,7 @@ final class GossipSyncManager: @unchecked Sendable {
         let requesterSenderID = Data(hexString: peerID.id)
 
         func sendIfMissing(_ packet: BitchatPacket, hash64: UInt64) {
-            if let requesterSenderID, packet.senderID == requesterSenderID { return }
+            if packet.senderID == requesterSenderID, !SyncTypeFlags.isReturnedToAuthor(packet.type) { return }
             guard !mightContain(hash64: hash64) else { return }
             var toSend = packet
             toSend.ttl = 0

@@ -132,18 +132,16 @@ final class BLEPublicMessageHandler {
         SecureLogger.debug("💬 [\(senderNickname)] TTL:\(packet.ttl) chars=\(content.count) bytes=\(packet.payload.count)", category: .ble)
 
         let ts = Date(timeIntervalSince1970: Double(packet.timestamp) / 1000)
-        let messageID: String?
-        if peerID == env.localPeerID() {
-            messageID = env.takeSelfBroadcastMessageID(packet)
-        } else {
-            // The wire carries no message ID; derive the stable one every
-            // device agrees on so bridged copies dedup against the radio copy.
-            messageID = MeshMessageIdentity.stableID(
-                senderIDHex: peerID.id,
-                timestampMs: packet.timestamp,
-                content: content
-            )
-        }
+        // The wire carries no message ID; derive the stable one every device
+        // agrees on so bridged copies dedup against the radio copy. An own
+        // message keeps the ID it was sent with while the tracker knows it.
+        // Later copies, and copies on a linked device, use the stable ID too.
+        let trackedID = peerID == env.localPeerID() ? env.takeSelfBroadcastMessageID(packet) : nil
+        let messageID = trackedID ?? MeshMessageIdentity.stableID(
+            senderIDHex: peerID.id,
+            timestampMs: packet.timestamp,
+            content: content
+        )
         env.deliverPublicMessage(peerID, senderNickname, content, ts, messageID)
         return true
     }

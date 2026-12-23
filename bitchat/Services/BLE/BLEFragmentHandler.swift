@@ -106,8 +106,11 @@ final class BLEFragmentHandler {
         // empty, so our sync filter doesn't cover them and peers re-offer
         // them. Record them as seen — the next round's filter then covers
         // them and the redelivery stops — but skip assembly: we authored
-        // the original, there is nothing to reassemble.
-        if peerID == env.localPeerID() {
+        // the original, there is nothing to reassemble. The exception is a
+        // long own message or board post: this device can lack it, and only
+        // the assembled packet enters the filter that stops the next replay.
+        let isReturnedToAuthor = packet.isRSR && SyncTypeFlags.isReturnedToAuthor(header.originalType)
+        if peerID == env.localPeerID(), !isReturnedToAuthor {
             if header.isBroadcastFragment && !isRequestSync {
                 env.trackPacketSeen(packet)
             }
