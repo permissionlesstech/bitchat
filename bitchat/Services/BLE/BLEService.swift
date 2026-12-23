@@ -144,8 +144,8 @@ final class BLEService: NSObject, @unchecked Sendable {
     var onOutboundMeshPacketForBridge: (@MainActor @Sendable (_ packet: BitchatPacket) -> Void)?
     /// Fired (off-main) when a signature-verified announce is processed —
     /// the bridge courier watch refreshes its tag set on new arrivals.
-    private var _onVerifiedPeerAnnounce: ((_ peerID: PeerID) -> Void)?
-    var onVerifiedPeerAnnounce: ((_ peerID: PeerID) -> Void)? {
+    private var _onVerifiedPeerAnnounce: (@Sendable (_ peerID: PeerID) -> Void)?
+    var onVerifiedPeerAnnounce: (@Sendable (_ peerID: PeerID) -> Void)? {
         get { serviceRefsLock.withLock { _onVerifiedPeerAnnounce } }
         set { setServiceRef(\._onVerifiedPeerAnnounce, to: newValue) }
     }
@@ -153,19 +153,19 @@ final class BLEService: NSObject, @unchecked Sendable {
     #if DEBUG
     // Test-only tap on the outbound pipeline so multi-node tests can ferry
     // packets between in-process service instances.
-    var _test_onOutboundPacket: ((BitchatPacket) -> Void)?
+    var _test_onOutboundPacket: (@Sendable (BitchatPacket) -> Void)?
     /// May block a synthetic CoreBluetooth receive callback immediately
     /// before it hands a packet to `messageQueue`.
-    var _test_beforeReceivePacketHandoff: (() -> Void)?
-    var _test_onReceivePacketHandoff: (() -> Void)?
-    var _test_onPrivateMediaSessionReconciled: ((PeerID) -> Void)?
+    var _test_beforeReceivePacketHandoff: (@Sendable () -> Void)?
+    var _test_onReceivePacketHandoff: (@Sendable () -> Void)?
+    var _test_onPrivateMediaSessionReconciled: (@Sendable (PeerID) -> Void)?
     /// May block in tests to hold the serial message queue immediately before
     /// the deferred private-media admission check.
-    var _test_beforePrivateMediaDeferredSend: ((String) -> Void)?
+    var _test_beforePrivateMediaDeferredSend: (@Sendable (String) -> Void)?
     /// May block the convergence-recovery callback on its global-queue thread
     /// before it enqueues onto `messageQueue`. Tests use this boundary to
     /// force the quarantine-restore handler to win the dispatch race.
-    var _test_beforeHandshakeRecoveryEnqueued: ((PeerID) -> Void)?
+    var _test_beforeHandshakeRecoveryEnqueued: (@Sendable (PeerID) -> Void)?
     #endif
     var selfBroadcastTracker = BLESelfBroadcastTracker()
     let meshTopology = MeshTopologyTracker()
@@ -357,6 +357,11 @@ final class BLEService: NSObject, @unchecked Sendable {
     // links to one phone) can still bind safely after dedup without ever
     // binding on unverified announces. Engine-confined.
     var verifiedDirectAnnounceOwners = BoundedCache<String, PeerID>(capacity: 256, ttl: 60)
+    // Track the latest Noise handshake packet messageID that established a
+    // fresh authenticated session per peer so a direct copy arriving right
+    // after a faster relayed copy in a multi-link mesh still marks the peer's
+    // bound direct link authenticated. Engine-confined.
+    var authenticatedHandshakePacketOwners = BoundedCache<PeerID, String>(capacity: 128, ttl: 60)
     // Store-and-forward for directed messages when we have no links
     var pendingDirectedRelays = BLEDirectedRelaySpool()
     // Debounce for 'reconnected' logs
@@ -590,6 +595,27 @@ final class BLEService: NSObject, @unchecked Sendable {
         #endif
     }
 
+    /// Starts or replaces peripheral advertising cleanly on `bleQueue`,
+    /// stopping any active advert first so CoreBluetooth never rejects a
+    /// forced restart with "Advertising has already started."
+    func restartPeripheralAdvertising(on pm: CBPeripheralManager) {
+        dispatchPrecondition(condition: .onQueue(bleQueue))
+        guard !isPanicSuspended, pm.state == .poweredOn else { return }
+        peripheralRestoredNeedsAdvertisingRestart = false
+        if pm.isAdvertising {
+            pm.stopAdvertising()
+        }
+        pm.startAdvertising(BLERadioController.advertisementData())
+    }
+
+    /// Cancels a peripheral connection only while `centralManager` is `.poweredOn`,
+    /// retaining the handle through `BLERadioController` until completion.
+    func cancelPeripheralConnectionIfPoweredOn(_ peripheral: CBPeripheral, expected: Bool = false) {
+        dispatchPrecondition(condition: .onQueue(bleQueue))
+        guard let central = centralManager else { return }
+        _ = radio.cancelPeripheralConnection(peripheral, using: central, expected: expected)
+    }
+
     /// Ensures the BitChat GATT service is published and peripheral advertising
     /// is running when Bluetooth is `.poweredOn`. Must run on `bleQueue`.
     func ensurePeripheralAdvertisingIfPoweredOn() {
@@ -613,8 +639,7 @@ final class BLEService: NSObject, @unchecked Sendable {
             return
         }
         if !pm.isAdvertising || peripheralRestoredNeedsAdvertisingRestart {
-            peripheralRestoredNeedsAdvertisingRestart = false
-            pm.startAdvertising(BLERadioController.advertisementData())
+            restartPeripheralAdvertising(on: pm)
         }
     }
 
@@ -709,8 +734,14 @@ final class BLEService: NSObject, @unchecked Sendable {
         backgroundWakeCoordinator.endWakeWindow()
         maintenanceTimer?.cancel()
         radio.stopDutyCycle()
-        centralManager?.stopScan()
-        peripheralManager?.stopAdvertising()
+        centralManager?.delegate = nil
+        peripheralManager?.delegate = nil
+        if let central = centralManager, central.state == .poweredOn, central.isScanning {
+            central.stopScan()
+        }
+        if let peripheral = peripheralManager, peripheral.state == .poweredOn, peripheral.isAdvertising {
+            peripheral.stopAdvertising()
+        }
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -784,6 +815,7 @@ final class BLEService: NSObject, @unchecked Sendable {
             pendingNoiseSessionQueues.removeAll()
             ingressLinks.removeAll()
             verifiedDirectAnnounceOwners.removeAll()
+            authenticatedHandshakePacketOwners.removeAll()
             linkAuth.removeAll()
             privateMediaSessions.panicReset()
             lastPrekeyBundleSentAt = nil
@@ -840,6 +872,7 @@ final class BLEService: NSObject, @unchecked Sendable {
             pendingDirectedRelays.removeAll()
             ingressLinks.removeAll()
             verifiedDirectAnnounceOwners.removeAll()
+            authenticatedHandshakePacketOwners.removeAll()
             // Bundles deferred before the wipe name pre-panic peers. A later
             // Noise authentication must not ingest them into the fresh store.
             pendingPrekeyBundles.removeAll()
