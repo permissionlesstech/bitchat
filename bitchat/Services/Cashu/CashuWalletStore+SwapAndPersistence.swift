@@ -1,5 +1,6 @@
 import BitFoundation
 import BitLogger
+import BitNostrCore
 import BitSecp256k1
 import CryptoKit
 import Foundation
@@ -1423,16 +1424,13 @@ extension CashuWalletStore {
             return
         }
         do {
-            let box = try ChaChaPoly.SealedBox(combined: sealedData)
-            var plaintext: Data
-            do {
-                plaintext = try ChaChaPoly.open(box, using: key, authenticating: Self.walletSnapshotAAD)
-            } catch CryptoKitError.authenticationFailure {
-                // Seamless fallback for pre-AAD legacy `wallet.sealed` files sealed with empty AAD.
-                plaintext = try ChaChaPoly.open(box, using: key)
-            }
-            defer { CashuProtocol.zeroize(&plaintext) }
-            let rawSnapshot = try JSONDecoder().decode(Snapshot.self, from: plaintext)
+            let rawSnapshot = try SealedEnvelopeCodec.openJSON(
+                Snapshot.self,
+                from: sealedData,
+                using: key,
+                aad: Self.walletSnapshotAAD,
+                fallbackToEmptyAAD: true
+            )
             let snapshot = Self.normalizeLoadedSnapshot(rawSnapshot)
             let persistMetadata = shouldPersistTransactionMetadata()
             self.proofs = snapshot.proofs
@@ -1481,10 +1479,8 @@ extension CashuWalletStore {
             trustedMintURLs: trustedMintURLs.sorted()
         )
         do {
-            var plaintext = try JSONEncoder().encode(snapshot)
-            defer { CashuProtocol.zeroize(&plaintext) }
-            let sealed = try ChaChaPoly.seal(plaintext, using: key, authenticating: Self.walletSnapshotAAD)
-            try fileStore.writeRaw(sealed.combined)
+            let sealed = try SealedEnvelopeCodec.sealJSON(snapshot, using: key, aad: Self.walletSnapshotAAD)
+            try fileStore.writeRaw(sealed)
             return true
         } catch {
             SecureLogger.error("CashuWalletStore: failed to persist encrypted wallet: \(error)", category: .session)

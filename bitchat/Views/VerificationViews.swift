@@ -653,11 +653,13 @@ final class CameraScannerCoordinator: NSObject, AVCaptureMetadataOutputObjectsDe
 // Combined sheet: shows my QR by default with a button to scan instead
 struct VerificationSheetView: View {
     @Environment(VerificationModel.self) private var verificationModel
+    @Environment(\.appViewServices) private var viewServices
     @Environment(\.contentFlexLayout) private var flexLayout
     @Binding var isPresented: Bool
     @State private var showingScanner = false
-    @ObservedObject private var uwbService = UWBRangingService.shared
     @ThemedPalette private var palette
+
+    private var uwbService: UWBRangingService { viewServices.triBandRadioCoordinator.uwbService }
 
     private var accentColor: Color { palette.accent }
     private var boxColor: Color { palette.secondary.opacity(0.1) }
@@ -981,7 +983,7 @@ struct VerificationSheetView: View {
                         .buttonStyle(.bordered)
                         .tint(.red)
                         Button {
-                            if TriBandRadioCoordinator.shared.confirmUWBProximityVerification(confirmedSASCode: sasCode) {
+                            if viewServices.triBandRadioCoordinator.confirmUWBProximityVerification(confirmedSASCode: sasCode) {
                                 isPresented = false
                             }
                         } label: {
