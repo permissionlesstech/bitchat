@@ -8,6 +8,7 @@
 
 import BitLogger
 import Foundation
+import Synchronization
 
 /// ID set with per-entry timestamps: entries expire after `lifetime` and the
 /// oldest are evicted past `capacity`. The bridge's dedup caches use this
@@ -70,9 +71,8 @@ final class BridgeDropDedupStore: @unchecked Sendable {
     }
 
     private final class PersistenceGate: @unchecked Sendable {
-        private let lock = NSLock()
-        private let fileLock = NSLock()
-        private var generation: UInt64 = 0
+        private let generation = Mutex<UInt64>(0)
+        private let fileLock = Mutex<Void>(())
         private let defaults: UserDefaults
 
         init(defaults: UserDefaults) {
@@ -85,22 +85,18 @@ final class BridgeDropDedupStore: @unchecked Sendable {
 
         @discardableResult
         func bump() -> UInt64 {
-            lock.lock()
-            defer { lock.unlock() }
-            generation &+= 1
-            return generation
+            generation.withLock { value in
+                value &+= 1
+                return value
+            }
         }
 
         func matches(_ expectedGeneration: UInt64) -> Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            return generation == expectedGeneration
+            generation.withLock { $0 == expectedGeneration }
         }
 
         func canWrite(generation expectedGeneration: UInt64) -> Bool {
-            lock.lock()
-            let currentGeneration = generation
-            lock.unlock()
+            let currentGeneration = generation.withLock { $0 }
             return currentGeneration == expectedGeneration && canPersist
         }
 
@@ -108,9 +104,9 @@ final class BridgeDropDedupStore: @unchecked Sendable {
         /// tasks and off-main `@unchecked Sendable` callers without holding
         /// `fileLock` while calling `AppSupportFileStore.drainPendingWrites()`.
         func withFileLock<T>(_ operation: () throws -> T) rethrows -> T {
-            fileLock.lock()
-            defer { fileLock.unlock() }
-            return try operation()
+            try fileLock.withLock { _ in
+                try operation()
+            }
         }
     }
 

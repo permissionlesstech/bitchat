@@ -1,7 +1,7 @@
 import BitLogger
 import Foundation
 import Observation
-import os
+import Synchronization
 
 #if os(iOS) || os(macOS)
 @preconcurrency import CoreLocation
@@ -196,7 +196,7 @@ final class LocationStateManager: NSObject, CLLocationManagerDelegate {
         let longitude: Double
     }
 
-    @ObservationIgnored private let delegateFenceLock = OSAllocatedUnfairLock(initialState: DelegateFence())
+    @ObservationIgnored private let delegateFenceLock = Mutex(DelegateFence())
     @ObservationIgnored private var geocodeGeneration: UInt64 = 0
     @ObservationIgnored private var panicGeneration: UInt64 = 0
     private var crewCoordinateCaptureEnabled = false
