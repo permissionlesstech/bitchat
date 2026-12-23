@@ -459,8 +459,10 @@ final class AccessibilityAndRTLFixTests: XCTestCase {
             "bitchat/Views/ContentHeaderView.swift",
             "bitchat/Views/PrivateChatSheetView.swift",
             "bitchat/Views/AppInfoView.swift",
+            "bitchat/Views/AppInfo/AppInfoSettingsPane.swift",
             "bitchat/Views/ChatsInboxView.swift",
             "bitchat/Views/ContactDetailSheet.swift",
+            "bitchat/Views/ContactDetailSheet+Sections.swift",
             "bitchat/Views/GeohashPeopleList.swift",
             "bitchat/Views/GroupChatList.swift",
             "bitchat/Views/HomeFeedView.swift",
@@ -577,7 +579,9 @@ final class AccessibilityAndRTLFixTests: XCTestCase {
                 "bitchat.messages.scroll_to_bottom"
             ]),
             ("bitchat/Views/AppInfoView.swift", [
-                "bitchat.settings.pane_picker",
+                "bitchat.settings.pane_picker"
+            ]),
+            ("bitchat/Views/AppInfo/AppInfoSettingsPane.swift", [
                 "bitchat.settings.privacy_mode",
                 "bitchat.settings.panic_wipe"
             ]),
@@ -621,14 +625,16 @@ final class AccessibilityAndRTLFixTests: XCTestCase {
             "VoiceNoteView must guard async WaveformCache callbacks with a monotonic loadGeneration"
         )
 
-        let appInfoSource = try String(
-            contentsOf: Self.repoRoot.appendingPathComponent("bitchat/Views/AppInfoView.swift"),
-            encoding: .utf8
-        )
-        XCTAssertFalse(
-            appInfoSource.contains("GroupStore(keychain:"),
-            "AppInfoView must not construct a throwaway GroupStore inline inside a SwiftUI view body"
-        )
+        for relativePath in ["bitchat/Views/AppInfoView.swift", "bitchat/Views/AppInfo/AppInfoSettingsPane.swift"] {
+            let appInfoSource = try String(
+                contentsOf: Self.repoRoot.appendingPathComponent(relativePath),
+                encoding: .utf8
+            )
+            XCTAssertFalse(
+                appInfoSource.contains("GroupStore(keychain:"),
+                "\(relativePath) must not construct a throwaway GroupStore inline inside a SwiftUI view body"
+            )
+        }
 
         let textMessageSource = try String(
             contentsOf: Self.repoRoot.appendingPathComponent("bitchat/Views/Components/TextMessageView.swift"),
