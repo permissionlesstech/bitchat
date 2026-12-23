@@ -54,6 +54,55 @@ struct BLEServiceMaintenanceAndOutboundTests {
         #expect(countAfterPanic == countBeforePanic)
     }
 
+    /// The board sync removes expired notices, but it runs only with a peer
+    /// in range. Without one, the orange notices pin must still go away.
+    @Test("performMaintenance removes an expired notice with no peer in range")
+    @MainActor
+    func performMaintenanceRemovesExpiredNotice() async {
+        final class Clock: @unchecked Sendable {
+            var now = Date()
+        }
+        let clock = Clock()
+        let board = BoardStore(persistsToDisk: false, now: { clock.now })
+        let ble = makeService()
+        ble.boardStore = board
+
+        let createdAt = UInt64(clock.now.timeIntervalSince1970 * 1000)
+        let wire = BoardWire.post(BoardPostPacket(
+            postID: Data(repeating: 0x01, count: 16),
+            geohash: "",
+            content: "note",
+            authorSigningKey: Data(repeating: 0x11, count: 32),
+            authorNickname: "tester",
+            createdAt: createdAt,
+            expiresAt: createdAt + 60_000,
+            flags: 0,
+            signature: Data(repeating: 0x22, count: 64)
+        ))
+        let packet = BitchatPacket(
+            type: MessageType.boardPost.rawValue,
+            senderID: Data(repeating: 0x33, count: 8),
+            recipientID: nil,
+            timestamp: createdAt,
+            payload: wire.encode(),
+            signature: nil,
+            ttl: 7
+        )
+        #expect(board.ingest(wire, packet: packet) == .accepted)
+        #expect(await TestHelpers.waitUntil { board.postsSnapshot.count == 1 })
+
+        clock.now.addTimeInterval(61)
+        // The cleanup runs in every third maintenance cycle.
+        ble.bleQueue.sync {
+            for _ in 0..<3 {
+                ble.performMaintenance()
+            }
+        }
+        await ble._test_drainAllPipelines()
+
+        #expect(await TestHelpers.waitUntil { board.postsSnapshot.isEmpty })
+    }
+
     @Test("checkPeerConnectivityOnEngine disconnects unlinked peers, evicts expired peers, and keeps bound centrals")
     @MainActor
     func checkPeerConnectivityReconcilesDirectLinksAndRemovesStalePeers() async {

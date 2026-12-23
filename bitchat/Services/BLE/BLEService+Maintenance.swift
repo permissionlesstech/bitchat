@@ -196,6 +196,9 @@ extension BLEService {
                 let dedupCutoff = now.addingTimeInterval(-TransportConfig.messageDedupMaxAgeSeconds)
                 self.selfBroadcastTracker.prune(before: dedupCutoff)
             }
+
+            // The board sync also prunes, but it runs only with a peer in range.
+            self.boardStore.pruneExpired()
         }
     }
 
