@@ -4673,8 +4673,8 @@ final class NostrRelayManagerTests: XCTestCase {
         await drainMainQueue()
         XCTAssertEqual(connection.sentStrings.count, 1)
 
-        // 2. Write that fails after TTL expires is dropped instead of re-queued.
-        let expiredEvent = try makeSignedEvent(content: "expired before retry")
+        // 2. Ephemeral write that fails after TTL expires is dropped instead of re-queued.
+        let expiredEvent = try makeSignedEvent(content: "expired before retry", kind: .ephemeralEvent)
         context.manager.sendEvent(expiredEvent, to: [relayURL])
         let inFlight2 = await waitUntil {
             connection.sentStrings.count == 2 &&
@@ -4689,6 +4689,71 @@ final class NostrRelayManagerTests: XCTestCase {
         }
         XCTAssertTrue(expiredSettled)
         XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 0)
+    }
+
+    func test_sendEvent_queueTTLDropsEphemeralEventsAndKeepsStoredEvents() async throws {
+        let relayURL = "wss://queue-ttl-kinds.example"
+        let context = makeContext(permission: .denied, userTorEnabled: true, torEnforced: true, torIsReady: false)
+        let pastTTL = TransportConfig.nostrPendingSendTTLSeconds + 1
+
+        let deletion = try makeSignedEvent(content: "", kind: .deletion)
+        let firstChat = try makeSignedEvent(content: "first chat", kind: .ephemeralEvent)
+        context.manager.sendEvent(deletion, to: [relayURL])
+        context.manager.sendEvent(firstChat, to: [relayURL])
+        XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 2)
+
+        // The next send removes expired entries from the queue.
+        context.clock.now = context.clock.now.addingTimeInterval(pastTTL)
+        let secondChat = try makeSignedEvent(content: "second chat", kind: .ephemeralEvent)
+        context.manager.sendEvent(secondChat, to: [relayURL])
+        XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 2)
+
+        // The flush after a connect skips expired entries too.
+        context.clock.now = context.clock.now.addingTimeInterval(pastTTL)
+        context.torWaiter.resolve(true)
+        let flushed = await waitUntil {
+            context.sessionFactory.latestConnection(for: relayURL) != nil &&
+            context.manager.debugPendingMessageQueueCount == 0
+        }
+        XCTAssertTrue(flushed)
+        await drainMainQueue()
+
+        let sent = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL)).sentStrings
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertTrue(sent.contains { $0.contains(deletion.id) })
+    }
+
+    func test_sendEvent_storedEventWriteThatFailsAfterTTLIsSentAgain() async throws {
+        let relayURL = "wss://write-ttl-stored.example"
+        let context = makeContext(permission: .denied)
+        context.manager.ensureConnections(to: [relayURL])
+        let connected = await waitUntil {
+            context.manager.relays.first(where: { $0.url == relayURL })?.isConnected == true
+        }
+        XCTAssertTrue(connected)
+
+        let connection = try XCTUnwrap(context.sessionFactory.latestConnection(for: relayURL))
+        connection.deferSendCompletions = true
+        let deletion = try makeSignedEvent(content: "", kind: .deletion)
+        context.manager.sendEvent(deletion, to: [relayURL])
+        let inFlight = await waitUntil {
+            connection.sentStrings.count == 1 &&
+            context.manager.debugInFlightFireAndForgetWriteCount == 1
+        }
+        XCTAssertTrue(inFlight)
+
+        context.clock.now = context.clock.now.addingTimeInterval(TransportConfig.nostrPendingSendTTLSeconds + 1)
+        connection.flushDeferredSendCompletions(errorOverride: URLError(.networkConnectionLost))
+        let settled = await waitUntil {
+            context.manager.debugInFlightFireAndForgetWriteCount == 0
+        }
+        XCTAssertTrue(settled)
+        XCTAssertEqual(context.manager.debugPendingMessageQueueCount, 1)
+
+        context.manager.debugFlushMessageQueue()
+        let sentAgain = await waitUntil { connection.sentStrings.count == 2 }
+        XCTAssertTrue(sentAgain)
+        XCTAssertEqual(connection.sentStrings.last?.contains(deletion.id), true)
     }
 
     func test_sendEvent_inFlightWriteRescuedOnSocketDisconnectAndDeliveredOnReconnect() async throws {
@@ -4869,12 +4934,15 @@ final class NostrRelayManagerTests: XCTestCase {
         return filter
     }
 
-    private func makeSignedEvent(content: String) throws -> NostrEvent {
+    private func makeSignedEvent(
+        content: String,
+        kind: NostrProtocol.EventKind = .textNote
+    ) throws -> NostrEvent {
         let identity = try NostrIdentity.generate()
         let event = NostrEvent(
             pubkey: identity.publicKeyHex,
             createdAt: Date(),
-            kind: .textNote,
+            kind: kind,
             tags: [],
             content: content
         )
