@@ -49,6 +49,11 @@ public final class RelayWatcher: @unchecked Sendable {
     public static let maxAdaptivePubkeysPerSubscription = 2_048
     /// Maximum inbound WebSocket text frame size in UTF-8 bytes accepted before JSON parsing.
     public static let defaultMaxInboundFrameBytes = 128 * 1024
+    /// Most fragments one inbound WebSocket message may arrive in. Relays that fragment
+    /// do it at their write-buffer size, 1 KiB or more, so a message of the largest
+    /// accepted size needs about 130. The limit stops a relay that sends fragments,
+    /// even empty ones, and never finishes the message.
+    public static let maxInboundMessageFragments = 1_024
     /// Default short asynchronous backoff delays for transient per-device APNs failures
     /// (`5xx`, `429`, `408`, network timeout) when no sibling relay re-delivers first.
     public static let defaultTransientRetryDelays: [TimeInterval] = [0.25, 0.75]
