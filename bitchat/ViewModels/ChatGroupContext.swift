@@ -32,6 +32,9 @@ protocol ChatGroupContext: AnyObject {
     func getPeerIDForNickname(_ nickname: String) -> PeerID?
     func isPeerConnected(_ peerID: PeerID) -> Bool
     func peerNickname(for peerID: PeerID) -> String?
+    /// Features from the peer's last verified announcement. Empty when none is
+    /// known, or when their app is from before the feature flags.
+    func peerCapabilities(for peerID: PeerID) -> PeerCapabilities
     /// The peer's Noise fingerprint from the live session/registry.
     func meshFingerprint(for peerID: PeerID) -> String?
     /// Full 64-hex Nostr sender pubkey recorded for `peerID` (for inbound Nostr key updates).
@@ -118,6 +121,7 @@ extension ChatGroupContext {
     }
     var isStealthMode: Bool { PrivacyModeSettings.mode == .stealth }
     var groupOutboxStore: GroupOutboxStore? { nil }
+    func peerCapabilities(for peerID: PeerID) -> PeerCapabilities { [] }
     func senderNostrPubkeyHex(for peerID: PeerID) -> String? { nil }
     func nostrReachablePeerID(forFingerprint fingerprint: String) -> PeerID? { nil }
     func myNostrPubkeyHex() -> String? { nil }
@@ -149,6 +153,7 @@ extension ChatGroupContext {
 extension ChatViewModel: ChatGroupContext {
     // `nickname`, `myPeerID`, `selectedPrivateChatPeer`, `groupStore`,
     // `getPeerIDForNickname(_:)`, `isPeerConnected(_:)`, `peerNickname(for:)`,
+    // `peerCapabilities(for:)`,
     // `appendPrivateMessage(_:to:)`, `markPrivateChatUnread(_:)`,
     // `removePrivateChat(_:)`, `startPrivateChat(with:)`,
     // `addSystemMessage(_:)`, `addLocalPrivateSystemMessage(_:to:)`,

@@ -278378,6 +278378,377 @@
         }
       }
     },
+    "system.group.peer_unsupported": {
+      "extractionState": "manual",
+      "localizations": {
+        "am": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ን መጋበዝ አልተቻለም: የግለሰቡ መተግበሪያ የግል ቡድኖች የሉትም"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "لا يمكن دعوة %@: تطبيقه لا يدعم المجموعات الخاصة"
+          }
+        },
+        "az": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ dəvət edilə bilmir: onun tətbiqində şəxsi qruplar yoxdur"
+          }
+        },
+        "be": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "нельга запрасіць %@: у праграме гэтага ўдзельніка няма прыватных груп"
+          }
+        },
+        "bg": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ не може да бъде поканен: приложението му няма лични групи"
+          }
+        },
+        "bn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@-কে আমন্ত্রণ জানানো যায় না: তাদের অ্যাপে ব্যক্তিগত গ্রুপ নেই"
+          }
+        },
+        "ckb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ناتوانرێت %@ بانگهێشت بکرێت: ئەپەکەی گرووپی تایبەتی نییە"
+          }
+        },
+        "cs": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "nelze pozvat kontakt %@: jeho aplikace nemá soukromé skupiny"
+          }
+        },
+        "da": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "kan ikke invitere %@: personens app har ikke private grupper"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ kann nicht eingeladen werden: die app dieser person hat keine privaten gruppen"
+          }
+        },
+        "el": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "δεν είναι δυνατή η πρόσκληση για %@: η εφαρμογή του ατόμου δεν έχει ιδιωτικές ομάδες"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "cannot invite %@: their app has no private groups"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "no se puede invitar a %@: su app no tiene grupos privados"
+          }
+        },
+        "es-419": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "no se puede invitar a %@: su app no tiene grupos privados"
+          }
+        },
+        "fa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "دعوت از %@ ممکن نیست: برنامهٔ این فرد گروه‌های خصوصی ندارد"
+          }
+        },
+        "fi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "käyttäjää %@ ei voi kutsua: hänen sovelluksessaan ei ole yksityisiä ryhmiä"
+          }
+        },
+        "fil": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "hindi maimbitahan si %@: walang pribadong grupo ang kanilang app"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "impossible d'inviter %@ : son app n'a pas de groupes privés"
+          }
+        },
+        "gu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ ને આમંત્રિત કરી શકાતા નથી: તેમની ઍપમાં ખાનગી ગ્રુપ નથી"
+          }
+        },
+        "ha": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ba za a iya gayyatar %@ ba: manhajarsa ba ta da ƙungiyoyin sirri"
+          }
+        },
+        "he": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "אי אפשר להזמין את %@: באפליקציה שלו אין קבוצות פרטיות"
+          }
+        },
+        "hi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ को आमंत्रित नहीं कर सकते: उनके ऐप में निजी समूह नहीं हैं"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "nije moguće pozvati korisnika %@: njegova aplikacija nema privatne grupe"
+          }
+        },
+        "hu": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ nem hívható meg: az alkalmazása nem támogatja a privát csoportokat"
+          }
+        },
+        "id": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "tidak bisa mengundang %@: aplikasinya tidak memiliki grup pribadi"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "impossibile invitare %@: la sua app non ha gruppi privati"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ を招待できません: 相手のアプリにプライベートグループ機能がありません"
+          }
+        },
+        "ka": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "მონაწილის (%@) მოწვევა შეუძლებელია: მის აპს პირადი ჯგუფები არ აქვს"
+          }
+        },
+        "kk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ қатысушысын шақыру мүмкін емес: оның қолданбасында жеке топтар жоқ"
+          }
+        },
+        "km": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "មិនអាចអញ្ជើញ %@ បានទេ៖ កម្មវិធីរបស់ពួកគេគ្មានក្រុមឯកជនទេ"
+          }
+        },
+        "kn": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ ಅವರನ್ನು ಆಹ್ವಾನಿಸಲು ಸಾಧ್ಯವಿಲ್ಲ: ಅವರ ಆ್ಯಪ್‌ನಲ್ಲಿ ಖಾಸಗಿ ಗುಂಪುಗಳಿಲ್ಲ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 님을 초대할 수 없습니다: 상대방의 앱에 비공개 그룹 기능이 없습니다"
+          }
+        },
+        "ml": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@-നെ ക്ഷണിക്കാനാകില്ല: അവരുടെ ആപ്പിൽ സ്വകാര്യ ഗ്രൂപ്പുകളില്ല"
+          }
+        },
+        "mr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ ला आमंत्रित करता येत नाही: त्यांच्या ॲपमध्ये खाजगी ग्रुप्स नाहीत"
+          }
+        },
+        "ms": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "tidak dapat menjemput %@: aplikasinya tidak mempunyai kumpulan peribadi"
+          }
+        },
+        "my": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ ကို မဖိတ်ခေါ်နိုင်ပါ- ၎င်းတို့၏ အက်ပ်တွင် သီးသန့်အုပ်စုများ မရှိပါ"
+          }
+        },
+        "nb": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "kan ikke invitere %@: personens app har ikke private grupper"
+          }
+        },
+        "ne": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ लाई निमन्त्रणा गर्न सकिँदैन: उनको एपमा निजी समूह छैन"
+          }
+        },
+        "nl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "kan %@ niet uitnodigen: hun app heeft geen privégroepen"
+          }
+        },
+        "pa": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ ਨੂੰ ਸੱਦਾ ਨਹੀਂ ਦਿੱਤਾ ਜਾ ਸਕਦਾ: ਉਨ੍ਹਾਂ ਦੀ ਐਪ ਵਿੱਚ ਨਿੱਜੀ ਗਰੁੱਪ ਨਹੀਂ ਹਨ"
+          }
+        },
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "nie można zaprosić %@: aplikacja tej osoby nie ma prywatnych grup"
+          }
+        },
+        "ps": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ نه شي بلل کېدای: د دې کس اپلیکیشن خصوصي ډلې نه لري"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "não é possível convidar %@: o app dessa pessoa não tem grupos privados"
+          }
+        },
+        "pt-PT": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "não é possível convidar %@: a app dessa pessoa não tem grupos privados"
+          }
+        },
+        "ro": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ nu poate fi invitat: aplicația acestei persoane nu are grupuri private"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "нельзя пригласить %@: в приложении этого человека нет частных групп"
+          }
+        },
+        "si": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ හට ආරාධනා කළ නොහැක: ඔවුන්ගේ යෙදුමේ පෞද්ගලික කණ්ඩායම් නොමැත"
+          }
+        },
+        "sr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "није могуће позвати корисника %@: апликација те особе нема приватне групе"
+          }
+        },
+        "sv": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "kan inte bjuda in %@: personens app har inga privata grupper"
+          }
+        },
+        "sw": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "haiwezi kumwalika %@: programu yake haina vikundi vya faragha"
+          }
+        },
+        "ta": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ ஐ அழைக்க முடியவில்லை: அவர்களின் செயலியில் தனிப்பட்ட குழுக்கள் இல்லை"
+          }
+        },
+        "te": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ ను ఆహ్వానించలేము: వారి యాప్‌లో ప్రైవేట్ గ్రూప్‌లు లేవు"
+          }
+        },
+        "th": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ไม่สามารถเชิญ %@: แอปของบุคคลนี้ไม่มีกลุ่มส่วนตัว"
+          }
+        },
+        "tr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ davet edilemiyor: bu kişinin uygulamasında özel gruplar yok"
+          }
+        },
+        "uk": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "неможливо запросити %@: у застосунку цієї людини немає приватних груп"
+          }
+        },
+        "ur": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ کو مدعو نہیں کر سکتے: ان کی ایپ میں نجی گروپ نہیں ہیں"
+          }
+        },
+        "uz": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ ni taklif qilib bo‘lmaydi: bu kishining ilovasida shaxsiy guruhlar yo‘q"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "không thể mời %@: ứng dụng của người này không có nhóm riêng tư"
+          }
+        },
+        "zh-HK": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法邀請 %@：對方的用戶端不支援私人群組"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法邀请 %@：对方的客户端不支持私密群组"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法邀請 %@：對方的用戶端不支援私密群組"
+          }
+        }
+      }
+    },
     "system.group.removed_from": {
       "extractionState": "manual",
       "localizations": {

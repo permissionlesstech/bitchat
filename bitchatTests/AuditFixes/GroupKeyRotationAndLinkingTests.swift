@@ -131,6 +131,7 @@ struct GroupKeyRotationAndLinkingTests {
             return PeerID(str: String(fingerprint.prefix(16)))
         }
         func isFingerprintBlocked(_ fingerprint: String) -> Bool { false }
+        func peerCapabilities(for peerID: PeerID) -> PeerCapabilities { [.groups] }
         func isNostrDMRelayConnected() -> Bool { dmRelayConnected }
 
         func hasEstablishedNoiseSession(with peerID: PeerID) -> Bool {
@@ -588,6 +589,7 @@ struct GroupKeyRotationAndLinkingTests {
         transport.peerFingerprints[bobShortID] = bobFingerprint
         transport.peerNicknames[bobShortID] = "bob"
         transport.peerNoiseStates[bobShortID] = .established
+        transport.capabilitiesByPeerID[bobShortID] = [.groups]
 
         _ = viewModel.groupCoordinator.createGroup(named: "field-ops")
         let group = try #require(viewModel.groupStore.groups.first)

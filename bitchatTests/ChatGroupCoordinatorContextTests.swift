@@ -52,7 +52,10 @@ private final class MockChatGroupContext: ChatGroupContext {
     var dmRelayConnected = true
     /// Members with a direct mesh link (what `connectedPeerID(forFingerprint:)` reports).
     var connectedFingerprints: Set<String> = []
+    /// What each peer's app announces. It has private groups unless a test says otherwise.
+    var capabilitiesByPeerID: [PeerID: PeerCapabilities] = [:]
 
+    func peerCapabilities(for peerID: PeerID) -> PeerCapabilities { capabilitiesByPeerID[peerID] ?? [.groups] }
     func getPeerIDForNickname(_ nickname: String) -> PeerID? { peerIDsByNickname[nickname] }
     func isPeerConnected(_ peerID: PeerID) -> Bool { connectedPeers.contains(peerID) }
     func peerNickname(for peerID: PeerID) -> String? { peerNicknamesByPeerID[peerID] }
@@ -1016,10 +1019,12 @@ struct ChatGroupCoordinatorContextTests {
         // No verified identity at all.
         let unknown = TestIdentity(seed: 0xB4, nickname: "unknown")
         context.peerNicknamesByPeerID[unknown.peerID] = unknown.nickname
+        let unsupported = TestIdentity(seed: 0xB5, nickname: "unsupported")
+        addPerson(unsupported, to: context, nearby: true, announcing: [.privateMedia])
 
         let result = coordinator.createGroup(
             named: "crew",
-            initialMemberPeerIDs: [gone.peerID, member.peerID, unknown.peerID]
+            initialMemberPeerIDs: [gone.peerID, member.peerID, unknown.peerID, unsupported.peerID]
         )
 
         guard case .success = result else {
@@ -1030,11 +1035,92 @@ struct ChatGroupCoordinatorContextTests {
         #expect(Set(group.members.map(\.fingerprint)) == [creator.fingerprint, member.fingerprint])
         let expected = [
             String(format: String(localized: "system.group.peer_not_connected"), locale: .current, gone.nickname),
-            String(format: String(localized: "system.group.peer_identity_unknown"), locale: .current, unknown.nickname)
+            String(format: String(localized: "system.group.peer_identity_unknown"), locale: .current, unknown.nickname),
+            String(format: String(localized: "system.group.peer_unsupported"), locale: .current, unsupported.nickname)
         ]
         #expect(context.localPrivateSystemMessages.map(\.content) == expected)
         #expect(context.localPrivateSystemMessages.allSatisfy { $0.peerID == group.peerID })
         #expect(context.systemMessages.isEmpty)
+    }
+
+    // MARK: Invites to an app without private groups
+
+    /// A person with a verified identity. Nearby means a direct mesh link;
+    /// everyone else has only a known Nostr key.
+    private func addPerson(
+        _ person: TestIdentity,
+        to context: MockChatGroupContext,
+        nearby: Bool,
+        announcing capabilities: PeerCapabilities
+    ) {
+        context.peerIDsByNickname[person.nickname] = person.peerID
+        context.peerNicknamesByPeerID[person.peerID] = person.nickname
+        context.cryptoIdentitiesByPeerID[person.peerID] = (person.fingerprint, person.member.signingKey)
+        context.capabilitiesByPeerID[person.peerID] = capabilities
+        if nearby {
+            context.connectedPeers.insert(person.peerID)
+            context.connectedFingerprints.insert(person.fingerprint)
+        } else {
+            context.nostrPubkeyHexByFingerprint[person.fingerprint] = String(repeating: "a1", count: 32)
+        }
+    }
+
+    enum InviteEntryPoint: CaseIterable, Sendable { case slashCommand, memberPicker }
+
+    @Test(arguments: InviteEntryPoint.allCases)
+    func inviteToAnAppWithoutPrivateGroupsChangesNothing(entryPoint: InviteEntryPoint) {
+        let context = MockChatGroupContext(identity: me)
+        let coordinator = ChatGroupCoordinator(context: context)
+        let group = myGroup(in: context, others: [creator], withNostrKey: false)
+        context.connectedFingerprints = [creator.fingerprint]
+        context.selectedPrivateChatPeer = group.peerID
+        addPerson(member, to: context, nearby: true, announcing: [.privateMedia])
+
+        let result = switch entryPoint {
+        case .slashCommand: coordinator.inviteMember(nickname: "@\(member.nickname)")
+        case .memberPicker: coordinator.inviteMember(peerID: member.peerID, into: group.peerID)
+        }
+
+        // No new member, no new key, and nothing for the other member to apply.
+        #expect(context.groupStore.group(withID: groupID) == group)
+        #expect(context.groupStore.key(forGroupID: groupID) == groupKey)
+        #expect(context.meshInvites.isEmpty)
+        #expect(context.meshKeyUpdates.isEmpty)
+        guard case .error(let message) = result else {
+            Issue.record("Expected a refusal, got \(result)")
+            return
+        }
+        #expect(message == String(format: String(localized: "system.group.peer_unsupported"), locale: .current, member.nickname))
+    }
+
+    @Test
+    func inviteDependsOnWhatThePersonsAppAnnounces() throws {
+        struct Case {
+            let name: String
+            let capabilities: PeerCapabilities
+            let nearby: Bool
+            let joins: Bool
+        }
+        let cases = [
+            Case(name: "nearby, has groups", capabilities: [.privateMedia, .groups], nearby: true, joins: true),
+            Case(name: "nearby, has no groups", capabilities: [.privateMedia], nearby: true, joins: false),
+            Case(name: "nearby, app from before the flags", capabilities: [], nearby: true, joins: false),
+            Case(name: "only over Nostr, flags unknown", capabilities: [], nearby: false, joins: true),
+            Case(name: "only over Nostr, seen with groups", capabilities: [.groups], nearby: false, joins: true),
+            Case(name: "only over Nostr, seen without groups", capabilities: [.privateMedia], nearby: false, joins: false)
+        ]
+        for testCase in cases {
+            let context = MockChatGroupContext(identity: me)
+            let group = myGroup(in: context, others: [], withNostrKey: false)
+            addPerson(member, to: context, nearby: testCase.nearby, announcing: testCase.capabilities)
+
+            _ = ChatGroupCoordinator(context: context).inviteMember(peerID: member.peerID, into: group.peerID)
+
+            let after = try #require(context.groupStore.group(withID: groupID))
+            #expect(after.isMember(fingerprint: member.fingerprint) == testCase.joins, "\(testCase.name)")
+            #expect(context.meshInvites.count == (testCase.joins && testCase.nearby ? 1 : 0), "\(testCase.name)")
+            #expect(context.sentNostrInvitesByPubkey.count == (testCase.joins && !testCase.nearby ? 1 : 0), "\(testCase.name)")
+        }
     }
 
     @Test
