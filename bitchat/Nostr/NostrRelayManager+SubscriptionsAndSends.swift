@@ -599,12 +599,15 @@ extension NostrRelayManager {
     /// Subscribe to events matching a filter. If `relayUrls` provided, targets only those relays.
     /// `allowsEOSEGrace` fires `onEOSE` 2 s after the first EOSE instead of waiting for every
     /// relay: opt in only when EOSE just ends a spinner and the subscription stays open.
+    /// `awaitsEveryRelay` holds `onEOSE` back also for relays that are still connecting: opt in
+    /// when a missing answer would be read as "there is no such event".
     func subscribe(
         filter: NostrFilter,
         id: String = UUID().uuidString,
         relayUrls: [String]? = nil,
         isolationContext: TorURLSession.IsolationContext? = nil,
         allowsEOSEGrace: Bool = false,
+        awaitsEveryRelay: Bool = false,
         handler: @escaping (NostrEvent) -> Void,
         onEOSE: (() -> Void)? = nil
     ) {
@@ -744,12 +747,18 @@ extension NostrRelayManager {
                 if activeUrls.isEmpty {
                     onEOSE()
                 } else if shouldWaitForTorBeforeConnecting {
-                    parkEOSECallbackUntilTorReady(id: id, allowsEOSEGrace: allowsEOSEGrace, callback: onEOSE)
+                    parkEOSECallbackUntilTorReady(
+                        id: id,
+                        allowsEOSEGrace: allowsEOSEGrace,
+                        awaitsEveryRelay: awaitsEveryRelay,
+                        callback: onEOSE
+                    )
                 } else {
                     startEOSETracking(
                         id: id,
                         relayURLs: activeSet,
                         allowsEOSEGrace: allowsEOSEGrace,
+                        awaitsEveryRelay: awaitsEveryRelay,
                         keepsTargetsUntilFirstSend: false,
                         callback: onEOSE
                     )
@@ -1033,10 +1042,20 @@ extension NostrRelayManager {
         }
     }
 
-    func parkEOSECallbackUntilTorReady(id: String, allowsEOSEGrace: Bool, callback: @escaping () -> Void) {
+    func parkEOSECallbackUntilTorReady(
+        id: String,
+        allowsEOSEGrace: Bool,
+        awaitsEveryRelay: Bool,
+        callback: @escaping () -> Void
+    ) {
         eoseTrackerEpoch += 1
         let epoch = eoseTrackerEpoch
-        pendingEOSECallbacks[id] = ParkedEOSECallback(epoch: epoch, allowsEOSEGrace: allowsEOSEGrace, callback: callback)
+        pendingEOSECallbacks[id] = ParkedEOSECallback(
+            epoch: epoch,
+            allowsEOSEGrace: allowsEOSEGrace,
+            awaitsEveryRelay: awaitsEveryRelay,
+            callback: callback
+        )
         let generation = connectionGeneration
         dependencies.scheduleAfter(TransportConfig.nostrSubscriptionEOSEFallbackSeconds) { [weak self] in
             Task { @MainActor [weak self] in
@@ -1059,7 +1078,12 @@ extension NostrRelayManager {
         let parked = pendingEOSECallbacks
         for id in parked.keys.sorted() {
             guard let entry = parked[id] else { continue }
-            parkEOSECallbackUntilTorReady(id: id, allowsEOSEGrace: entry.allowsEOSEGrace, callback: entry.callback)
+            parkEOSECallbackUntilTorReady(
+                id: id,
+                allowsEOSEGrace: entry.allowsEOSEGrace,
+                awaitsEveryRelay: entry.awaitsEveryRelay,
+                callback: entry.callback
+            )
         }
     }
 
@@ -1131,6 +1155,7 @@ extension NostrRelayManager {
         id: String,
         relayURLs: Set<String>,
         allowsEOSEGrace: Bool,
+        awaitsEveryRelay: Bool,
         keepsTargetsUntilFirstSend: Bool,
         callback: @escaping () -> Void
     ) {
@@ -1142,6 +1167,7 @@ extension NostrRelayManager {
             allowsGrace: allowsEOSEGrace,
             callback: callback
         )
+        tracker.awaitsEveryTarget = awaitsEveryRelay
         tracker.keepsTargetsUntilFirstSend = keepsTargetsUntilFirstSend
         eoseTrackers[id] = tracker
         dependencies.scheduleAfter(TransportConfig.nostrSubscriptionEOSEFallbackSeconds) { [weak self] in
@@ -1179,6 +1205,7 @@ extension NostrRelayManager {
                 id: id,
                 relayURLs: activeURLs,
                 allowsEOSEGrace: parked.allowsEOSEGrace,
+                awaitsEveryRelay: parked.awaitsEveryRelay,
                 keepsTargetsUntilFirstSend: true,
                 callback: parked.callback
             )

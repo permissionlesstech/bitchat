@@ -68,17 +68,127 @@ struct DMRelayListResolverTests {
         #expect(world.published == [Copy(later, [relayA])])
     }
 
-    @Test("A lookup that no relay could answer does not start the 10 minutes")
+    @Test("A message whose lookup no relay could answer leaves with the lookup of the next message")
     func unansweredLookupIsRepeated() throws {
         let world = World()
         let contact = try NostrIdentity.generate()
+        let first = try makeWrap(to: contact)
+        let second = try makeWrap(to: contact)
 
-        world.isLookupRelayConnected = false
+        world.lookupReach = .noRelay
+        world.resolver.deliver(first, toRelaysListedBy: contact.publicKeyHex)
+        try #require(world.lookups.first).onEOSE()
+        #expect(world.published.isEmpty)
+
+        world.resolver.deliver(second, toRelaysListedBy: contact.publicKeyHex)
+        try #require(world.lookups.count == 2)
+        world.lookups[1].handler(try makeList([relayA], by: contact, at: 100))
+        world.lookups[1].onEOSE()
+
+        #expect(world.published == [Copy(first, [relayA]), Copy(second, [relayA])])
+    }
+
+    @Test("When a relay is missing from a lookup without a list, the next lookup runs after 1 minute")
+    func incompleteLookupIsRepeatedAfterAPause() throws {
+        let world = World()
+        let contact = try NostrIdentity.generate()
+        let start = world.now
+        let wraps = try (0..<3).map { _ in try makeWrap(to: contact) }
+
+        world.lookupReach = .someRelays
+        world.resolver.deliver(wraps[0], toRelaysListedBy: contact.publicKeyHex)
+        try #require(world.lookups.first).onEOSE()
+
+        world.now = start.addingTimeInterval(DMRelayListResolver.incompleteLookupCooldownSeconds)
+        world.resolver.deliver(wraps[1], toRelaysListedBy: contact.publicKeyHex)
+        #expect(world.lookups.count == 1)
+        #expect(world.published.isEmpty)
+
+        world.now = start.addingTimeInterval(DMRelayListResolver.incompleteLookupCooldownSeconds + 1)
+        world.resolver.deliver(wraps[2], toRelaysListedBy: contact.publicKeyHex)
+        try #require(world.lookups.count == 2)
+        world.lookups[1].handler(try makeList([relayA], by: contact, at: 100))
+        world.lookups[1].onEOSE()
+        #expect(world.published == wraps.map { Copy($0, [relayA]) })
+
+        // A found list counts for 10 minutes, also when a relay was missing.
+        world.now = world.now.addingTimeInterval(DMRelayListResolver.lookupCooldownSeconds)
+        world.resolver.deliver(wraps[0], toRelaysListedBy: contact.publicKeyHex)
+        #expect(world.lookups.count == 2)
+    }
+
+    @Test("Messages go to the list we know when a later lookup is incomplete", arguments: [
+        DMRelayListResolver.LookupReach.someRelays, .noRelay
+    ])
+    func incompleteLookupUsesTheKnownList(reach: DMRelayListResolver.LookupReach) throws {
+        let world = World()
+        let contact = try NostrIdentity.generate()
+        let wrap = try makeWrap(to: contact)
+        world.store.recordDMRelays([relayA], createdAt: 100, forPubkeyHex: contact.publicKeyHex)
+
+        world.lookupReach = reach
+        world.resolver.deliver(wrap, toRelaysListedBy: contact.publicKeyHex)
+        try #require(world.lookups.first).onEOSE()
+
+        #expect(world.published == [Copy(wrap, [relayA])])
+    }
+
+    @Test("A message without a complete lookup waits 10 minutes at most, and only for its own contact")
+    func waitingMessagesExpire() throws {
+        let world = World()
+        let contact = try NostrIdentity.generate()
+        let other = try NostrIdentity.generate()
+        let start = world.now
+        let wraps = try (0..<3).map { _ in try makeWrap(to: contact) }
+        world.lookupReach = .noRelay
+        world.resolver.deliver(wraps[0], toRelaysListedBy: contact.publicKeyHex)
+        try #require(world.lookups.last).onEOSE()
+        world.now = start.addingTimeInterval(1)
+        world.resolver.deliver(try makeWrap(to: other), toRelaysListedBy: other.publicKeyHex)
+        try #require(world.lookups.last).onEOSE()
+        // The second try keeps the time of the first message.
+        world.resolver.deliver(wraps[1], toRelaysListedBy: contact.publicKeyHex)
+        try #require(world.lookups.last).onEOSE()
+
+        world.now = start.addingTimeInterval(DMRelayListResolver.heldWrapLifetimeSeconds)
+        world.resolver.deliver(wraps[2], toRelaysListedBy: contact.publicKeyHex)
+        let lookup = try #require(world.lookups.last)
+        lookup.handler(try makeList([relayA], by: contact, at: 100))
+        lookup.onEOSE()
+
+        #expect(world.published == [Copy(wraps[1], [relayA]), Copy(wraps[2], [relayA])])
+    }
+
+    enum Wipe {
+        case stealthMode
+        case panic
+    }
+
+    @Test("Stealth Mode and a panic wipe drop a message that waits for the next lookup", arguments: [
+        Wipe.stealthMode, .panic
+    ])
+    func wipeDropsWaitingMessages(wipe: Wipe) throws {
+        let world = World()
+        let contact = try NostrIdentity.generate()
+        world.lookupReach = .noRelay
         world.resolver.deliver(try makeWrap(to: contact), toRelaysListedBy: contact.publicKeyHex)
         try #require(world.lookups.first).onEOSE()
 
-        world.resolver.deliver(try makeWrap(to: contact), toRelaysListedBy: contact.publicKeyHex)
-        #expect(world.lookups.count == 2)
+        switch wipe {
+        case .stealthMode:
+            world.isStealth = true
+            world.notificationCenter.post(name: PrivacyModeSettings.didChangeNotification, object: nil)
+            world.isStealth = false
+        case .panic:
+            world.resolver.resetForPanic()
+        }
+
+        let later = try makeWrap(to: contact)
+        world.resolver.deliver(later, toRelaysListedBy: contact.publicKeyHex)
+        let lookup = try #require(world.lookups.last)
+        lookup.handler(try makeList([relayA], by: contact, at: 100))
+        lookup.onEOSE()
+        #expect(world.published == [Copy(later, [relayA])])
     }
 
     @Test("Only a list that the contact signed counts")
@@ -200,13 +310,13 @@ struct DMRelayListResolverTests {
         let world = World()
         let contact = try NostrIdentity.generate()
         let wrap = try makeWrap(to: contact)
-        for _ in 0...DMRelayListResolver.maxHeldWrapsPerLookup {
+        for _ in 0...DMRelayListResolver.maxHeldWraps {
             world.resolver.deliver(wrap, toRelaysListedBy: contact.publicKeyHex)
         }
         let lookup = try #require(world.lookups.first)
         lookup.handler(try makeList([relayA], by: contact, at: 100))
         lookup.onEOSE()
-        #expect(world.published.count == DMRelayListResolver.maxHeldWrapsPerLookup)
+        #expect(world.published.count == DMRelayListResolver.maxHeldWraps)
 
         let others = try (0...DMRelayListResolver.maxConcurrentLookups).map { _ in try NostrIdentity.generate() }
         for other in others {
@@ -214,10 +324,37 @@ struct DMRelayListResolverTests {
         }
         #expect(world.lookups.count == 1 + DMRelayListResolver.maxConcurrentLookups)
 
-        // The contact without a lookup gets one with their next message.
+        // The contact without a lookup gets one with their next message, and
+        // the first message leaves with it.
         world.lookups.last?.onEOSE()
-        world.resolver.deliver(wrap, toRelaysListedBy: try #require(others.last).publicKeyHex)
-        #expect(world.lookups.count == 2 + DMRelayListResolver.maxConcurrentLookups)
+        let last = try #require(others.last)
+        world.resolver.deliver(wrap, toRelaysListedBy: last.publicKeyHex)
+        try #require(world.lookups.count == 2 + DMRelayListResolver.maxConcurrentLookups)
+        let publishedBefore = world.published.count
+        world.lookups.last?.handler(try makeList([relayB], by: last, at: 100))
+        world.lookups.last?.onEOSE()
+        #expect(world.published.dropFirst(publishedBefore) == [Copy(wrap, [relayB]), Copy(wrap, [relayB])])
+    }
+
+    @Test("The oldest messages make room when too many wait for a next lookup")
+    func waitingMessagesAreLimited() throws {
+        let world = World()
+        let contact = try NostrIdentity.generate()
+        world.lookupReach = .someRelays
+        let wraps = try (0..<(DMRelayListResolver.maxHeldWraps + 2)).map { _ in try makeWrap(to: contact) }
+        world.resolver.deliver(wraps[0], toRelaysListedBy: contact.publicKeyHex)
+        try #require(world.lookups.first).onEOSE()
+        for wrap in wraps.dropFirst().dropLast() {
+            world.resolver.deliver(wrap, toRelaysListedBy: contact.publicKeyHex)
+        }
+
+        world.now = world.now.addingTimeInterval(DMRelayListResolver.incompleteLookupCooldownSeconds + 1)
+        world.resolver.deliver(try #require(wraps.last), toRelaysListedBy: contact.publicKeyHex)
+        try #require(world.lookups.count == 2)
+        world.lookups[1].handler(try makeList([relayA], by: contact, at: 100))
+        world.lookups[1].onEOSE()
+
+        #expect(world.published == wraps.suffix(DMRelayListResolver.maxHeldWraps).map { Copy($0, [relayA]) })
     }
 
     // MARK: - Helpers
@@ -276,7 +413,7 @@ private final class World {
     private(set) var published: [Copy] = []
     private(set) var timesConnectionsClosed = 0
     let notificationCenter = NotificationCenter()
-    var isLookupRelayConnected = true
+    var lookupReach = DMRelayListResolver.LookupReach.everyRelay
     var isStealth = false
     var endsLookupsAtOnce = false
     var now = Date(timeIntervalSince1970: 1_700_000_000)
@@ -292,7 +429,7 @@ private final class World {
                 // As the relay manager does when a subscription closes.
                 lookups.first { $0.id == id }?.onEOSE()
             },
-            isLookupRelayConnected: { [unowned self] in isLookupRelayConnected },
+            lookupReach: { [unowned self] in lookupReach },
             publish: { [unowned self] wrap, relays in published.append(Copy(wrap, relays)) },
             closeConnections: { [unowned self] in timesConnectionsClosed += 1 },
             isStealth: { [unowned self] in isStealth },

@@ -531,10 +531,10 @@ extension NostrRelayManager {
         }
         // A pool to a default relay that never opened keeps its backoff: the
         // wrap that wanted it can be sent again. A pool that was open has
-        // nothing to come back for, and neither has a listed relay without a
-        // copy.
-        if wasConnected || poolKey.context == .contactListedGiftWrapSend {
-            forgetUnusedGiftWrapSendPools(among: [poolKey])
+        // nothing to come back for. Neither has a listed relay without a copy,
+        // or a lookup that ended.
+        if wasConnected || poolKey.context == .contactListedGiftWrapSend || poolKey.context == .dmRelayListLookup {
+            forgetUnusedOnDemandPools { $0 == poolKey }
             guard relayIndexByKey[poolKey] != nil else { return }
         }
 

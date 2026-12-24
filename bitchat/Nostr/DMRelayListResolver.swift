@@ -33,9 +33,10 @@ final class DMRelayListResolver {
             _ onEOSE: @escaping () -> Void
         ) -> Void
         var unsubscribe: @MainActor (_ id: String) -> Void
-        /// Whether a relay could answer the lookup. EOSE also fires when none
-        /// was reachable, and that must not count as "this contact has no list".
-        var isLookupRelayConnected: @MainActor () -> Bool
+        /// How many of the relays could answer the lookup that ends. EOSE also
+        /// fires when a relay was not reachable, and that must not count as
+        /// "this contact has no list".
+        var lookupReach: @MainActor () -> LookupReach
         var publish: @MainActor (_ wrap: NostrEvent, _ relayURLs: [String]) -> Void
         /// Closes the connections for lookups and copies. Requests and copies
         /// that wait for one of them are dropped.
@@ -52,16 +53,19 @@ final class DMRelayListResolver {
                         filter: filter,
                         id: id,
                         isolationContext: .dmRelayListLookup,
+                        awaitsEveryRelay: true,
                         handler: handler,
                         onEOSE: onEOSE
                     )
                 },
-                unsubscribe: { manager().unsubscribe(id: $0) },
-                isLookupRelayConnected: {
-                    manager().isAnyRelayConnected(
-                        among: manager().defaultRelays,
-                        isolationContext: .dmRelayListLookup
-                    )
+                unsubscribe: { manager().endLookup(id: $0) },
+                lookupReach: {
+                    let relays = manager().allowedRelayList(from: manager().defaultRelays)
+                    let connected = relays.filter {
+                        manager().isAnyRelayConnected(among: [$0], isolationContext: .dmRelayListLookup)
+                    }
+                    if connected.isEmpty { return .noRelay }
+                    return connected.count == relays.count ? .everyRelay : .someRelays
                 },
                 publish: { manager().sendGiftWrap($0, toContactListedRelays: $1) },
                 closeConnections: {
@@ -74,22 +78,45 @@ final class DMRelayListResolver {
         }
     }
 
+    enum LookupReach {
+        case everyRelay
+        case someRelays
+        case noRelay
+    }
+
+    private struct HeldWrap {
+        let wrap: NostrEvent
+        let recipient: String
+        let since: Date
+    }
+
     private struct Lookup {
         let id: String
-        var heldWraps: [NostrEvent]
+        var heldWraps: [HeldWrap]
         var foundList = false
     }
 
     static let shared = DMRelayListResolver()
 
     static let lookupCooldownSeconds: TimeInterval = 10 * 60
+    /// Pause after a lookup that found no list while a relay could not be
+    /// reached. A default relay can be down for hours, so without a pause each
+    /// message to a contact without a list would start a lookup.
+    static let incompleteLookupCooldownSeconds: TimeInterval = 60
     static let maxConcurrentLookups = 8
-    static let maxHeldWrapsPerLookup = 64
+    /// Limit for one lookup, and for all contacts between two lookups.
+    static let maxHeldWraps = 64
+    static let heldWrapLifetimeSeconds: TimeInterval = 10 * 60
 
     private let dependencies: Dependencies
     private let store: NostrPeerInteropStore
     private var lookups: [String: Lookup] = [:]
-    private var recentLookups = BoundedCache<String, Void>(capacity: 1024, ttl: lookupCooldownSeconds)
+    /// Contacts whose list was found, or who have none on any relay.
+    private var answeredLookups = BoundedCache<String, Void>(capacity: 1024, ttl: lookupCooldownSeconds)
+    private var incompleteLookups = BoundedCache<String, Void>(capacity: 1024, ttl: incompleteLookupCooldownSeconds)
+    /// Wraps for contacts whose list no lookup could find or rule out yet.
+    /// They leave with the contact's next lookup.
+    private var waitingWraps: [HeldWrap] = []
     private var privacyModeChanges: AnyCancellable?
 
     init(
@@ -128,20 +155,22 @@ final class DMRelayListResolver {
               let recipient = NostrProtocol.normalizePubkeyHex(recipientHex) else {
             return
         }
+        let now = dependencies.now()
+        let held = HeldWrap(wrap: wrap, recipient: recipient, since: now)
         if let running = lookups[recipient] {
-            if running.heldWraps.count < Self.maxHeldWrapsPerLookup {
-                lookups[recipient]?.heldWraps.append(wrap)
+            if running.heldWraps.count < Self.maxHeldWraps {
+                lookups[recipient]?.heldWraps.append(held)
             }
             return
         }
-        let now = dependencies.now()
-        guard !recentLookups.contains(recipient, now: now),
+        let isAnswered = answeredLookups.contains(recipient, now: now)
+        guard !isAnswered,
+              !incompleteLookups.contains(recipient, now: now),
               lookups.count < Self.maxConcurrentLookups else {
-            publish(wrap, recipient: recipient)
+            send([held], to: recipient, isAnswered: isAnswered)
             return
         }
-        recentLookups.set(recipient, value: (), now: now)
-        startLookup(for: recipient, holding: wrap)
+        startLookup(for: recipient, holding: takeWaitingWraps(for: recipient) + [held])
     }
 
     /// Forgets every lookup and held wrap. The lists are in `store`, which has
@@ -161,14 +190,16 @@ final class DMRelayListResolver {
     private func dropLookups() {
         let ids = lookups.values.map(\.id)
         lookups.removeAll()
-        recentLookups.removeAll()
+        answeredLookups.removeAll()
+        incompleteLookups.removeAll()
+        waitingWraps.removeAll()
         ids.forEach(dependencies.unsubscribe)
     }
 
-    private func startLookup(for recipient: String, holding wrap: NostrEvent) {
+    private func startLookup(for recipient: String, holding heldWraps: [HeldWrap]) {
         let id = "dm-relays-\(UUID().uuidString.prefix(8))"
         // Registered first: `subscribe` can report EOSE before it returns.
-        lookups[recipient] = Lookup(id: id, heldWraps: [wrap])
+        lookups[recipient] = Lookup(id: id, heldWraps: Array(heldWraps.suffix(Self.maxHeldWraps)))
         dependencies.subscribe(
             .dmRelayList(of: recipient),
             id,
@@ -193,20 +224,42 @@ final class DMRelayListResolver {
               let lookup = lookups.removeValue(forKey: recipient) else {
             return
         }
-        if !lookup.foundList, !dependencies.isLookupRelayConnected() {
-            recentLookups.remove(recipient)
+        let reach = dependencies.lookupReach()
+        let isAnswered = lookup.foundList || reach == .everyRelay
+        if isAnswered {
+            answeredLookups.set(recipient, value: (), now: dependencies.now())
+        } else if reach == .someRelays {
+            incompleteLookups.set(recipient, value: (), now: dependencies.now())
         }
         dependencies.unsubscribe(id)
         guard !dependencies.isStealth() else { return }
-        for wrap in lookup.heldWraps {
-            publish(wrap, recipient: recipient)
+        send(lookup.heldWraps, to: recipient, isAnswered: isAnswered)
+    }
+
+    /// Sends wraps to the relays on the contact's known list. Without a list
+    /// they are dropped when the contact has none, and wait when we cannot
+    /// tell (`isAnswered` is false).
+    private func send(_ heldWraps: [HeldWrap], to recipient: String, isAnswered: Bool) {
+        let relays = store.dmRelays(forPubkeyHex: recipient)
+        if !relays.isEmpty {
+            heldWraps.forEach { dependencies.publish($0.wrap, relays) }
+        } else if !isAnswered {
+            waitingWraps.append(contentsOf: heldWraps)
+            removeExpiredWaitingWraps()
+            waitingWraps = Array(waitingWraps.suffix(Self.maxHeldWraps))
         }
     }
 
-    private func publish(_ wrap: NostrEvent, recipient: String) {
-        let relays = store.dmRelays(forPubkeyHex: recipient)
-        guard !relays.isEmpty else { return }
-        dependencies.publish(wrap, relays)
+    private func takeWaitingWraps(for recipient: String) -> [HeldWrap] {
+        removeExpiredWaitingWraps()
+        let taken = waitingWraps.filter { $0.recipient == recipient }
+        waitingWraps.removeAll { $0.recipient == recipient }
+        return taken
+    }
+
+    private func removeExpiredWaitingWraps() {
+        let now = dependencies.now()
+        waitingWraps.removeAll { now.timeIntervalSince($0.since) >= Self.heldWrapLifetimeSeconds }
     }
 }
 

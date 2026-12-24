@@ -186,6 +186,7 @@ final class NostrRelayManager {
     struct ParkedEOSECallback {
         let epoch: Int
         let allowsEOSEGrace: Bool
+        let awaitsEveryRelay: Bool
         var callback: () -> Void
     }
     @ObservationIgnored var pendingEOSECallbacks: [String: ParkedEOSECallback] = [:]
@@ -629,7 +630,7 @@ final class NostrRelayManager {
     /// Connect to all configured relays
     func connect() {
         guard dependencies.activationAllowed() else { return }
-        forgetUnusedGiftWrapSendPools()
+        forgetUnusedOnDemandPools()
         let keys = relayStates.map { RelayPoolKey(url: $0.url, context: $0.isolationContext) }
         connectToRelayPools(keys, shouldLog: true)
     }
@@ -656,7 +657,7 @@ final class NostrRelayManager {
 
     /// Retries only disconnected relay pools that accumulated backoff or DNS failures.
     func recoverFailedRelays() {
-        forgetUnusedGiftWrapSendPools()
+        forgetUnusedOnDemandPools()
         recoverFailedRelays(in: nil)
     }
 
@@ -707,7 +708,7 @@ final class NostrRelayManager {
     func handleTorWillRestart() {
         guard shouldUseTor else { return }
         disconnect(preservingPendingEOSE: true)
-        forgetUnusedGiftWrapSendPools()
+        forgetUnusedOnDemandPools()
         for index in relayStates.indices {
             relayStates[index].reconnectAttempts = 0
             relayStates[index].nextReconnectTime = nil
