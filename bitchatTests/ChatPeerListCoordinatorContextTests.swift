@@ -51,12 +51,14 @@ private final class MockChatPeerListContext: ChatPeerListContext {
     var unifiedPeers: [BitchatPeer] = []
     var connectedMeshPeers: Set<PeerID> = []
     var reachableMeshPeers: Set<PeerID> = []
+    var suppressedPeers: Set<PeerID> = []
     var activeMeshPeerCountValue = 0
     private(set) var updateEncryptionStatusForPeersCount = 0
 
     func isPeerConnected(_ peerID: PeerID) -> Bool { connectedMeshPeers.contains(peerID) }
     func isPeerReachable(_ peerID: PeerID) -> Bool { reachableMeshPeers.contains(peerID) }
     func activeMeshPeerCount() -> Int { activeMeshPeerCountValue }
+    func isNearbyAlertSuppressed(for peerID: PeerID) -> Bool { suppressedPeers.contains(peerID) }
     func updateEncryptionStatusForPeers() { updateEncryptionStatusForPeersCount += 1 }
 
     // Notifications
@@ -264,6 +266,83 @@ struct ChatPeerListCoordinatorContextTests {
         coordinator.didUpdatePeerList([peerA])
         await drainMainActorTasks()
         #expect(context.networkAvailableNotifications.isEmpty)
+    }
+
+    /// The user's own second device is muted and always nearby. It must not
+    /// notify, and it must not hide a stranger who comes later.
+    @Test(arguments: [true, false]) @MainActor
+    func didUpdatePeerList_suppressedPeerCountsAsAbsent(isConnected: Bool) {
+        let context = MockChatPeerListContext()
+        let coordinator = ChatPeerListCoordinator(context: context)
+        let ownDevice = PeerID(str: "0011223344556677")
+        let stranger = PeerID(str: "8899aabbccddeeff")
+        context.suppressedPeers = [ownDevice]
+        if isConnected {
+            context.connectedMeshPeers = [ownDevice]
+        } else {
+            context.reachableMeshPeers = [ownDevice]
+        }
+
+        coordinator.didUpdatePeerListSynchronously([ownDevice])
+        #expect(context.networkAvailableNotifications.isEmpty)
+
+        // The count in the notification leaves out the own device too.
+        context.connectedMeshPeers.insert(stranger)
+        coordinator.didUpdatePeerListSynchronously([ownDevice, stranger])
+        #expect(context.networkAvailableNotifications == [1])
+    }
+
+    @Test @MainActor
+    func didUpdatePeerList_renotifiesAfterLastStrangerLeftWhileSuppressedPeerStays() {
+        let context = MockChatPeerListContext()
+        var currentDate = Date(timeIntervalSince1970: 7_000)
+        let coordinator = ChatPeerListCoordinator(
+            context: context,
+            now: { currentDate }
+        )
+        let ownDevice = PeerID(str: "0011223344556677")
+        let strangerA = PeerID(str: "8899aabbccddeeff")
+        let strangerB = PeerID(str: "1122334455667788")
+        context.suppressedPeers = [ownDevice]
+        context.connectedMeshPeers = [ownDevice, strangerA]
+
+        coordinator.didUpdatePeerListSynchronously([ownDevice, strangerA])
+        #expect(context.networkAvailableNotifications == [1])
+
+        context.connectedMeshPeers = [ownDevice]
+        coordinator.didUpdatePeerListSynchronously([ownDevice])
+
+        currentDate = currentDate.addingTimeInterval(TransportConfig.networkNotificationCooldownSeconds)
+        context.connectedMeshPeers = [ownDevice, strangerB]
+        coordinator.didUpdatePeerListSynchronously([ownDevice, strangerB])
+        #expect(context.networkAvailableNotifications == [1, 1])
+    }
+
+    /// A stranger who stays behind a muted neighbor never left the mesh. The
+    /// neighbor counts as a connection, so the stranger must not notify again.
+    @Test(arguments: [(true, [1]), (false, [1, 1])]) @MainActor
+    func didUpdatePeerList_suppressedNeighborKeepsMeshConnected(
+        isNeighborConnected: Bool,
+        expectedNotifications: [Int]
+    ) {
+        let context = MockChatPeerListContext()
+        var currentDate = Date(timeIntervalSince1970: 8_000)
+        let coordinator = ChatPeerListCoordinator(
+            context: context,
+            now: { currentDate }
+        )
+        let neighbor = PeerID(str: "0011223344556677")
+        let stranger = PeerID(str: "8899aabbccddeeff")
+        context.suppressedPeers = [neighbor]
+        context.connectedMeshPeers = isNeighborConnected ? [neighbor] : []
+        context.reachableMeshPeers = [neighbor, stranger]
+
+        coordinator.didUpdatePeerListSynchronously([neighbor, stranger])
+        #expect(context.networkAvailableNotifications == [1])
+
+        currentDate = currentDate.addingTimeInterval(TransportConfig.networkNotificationCooldownSeconds)
+        coordinator.didUpdatePeerListSynchronously([neighbor, stranger])
+        #expect(context.networkAvailableNotifications == expectedNotifications)
     }
 
     @Test @MainActor
