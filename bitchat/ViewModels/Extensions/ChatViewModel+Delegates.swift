@@ -215,13 +215,26 @@ extension ChatViewModel {
         verificationCoordinator.loadVerifiedFingerprints()
     }
 
+    @MainActor
+    func handleIdentityStateRecovered() {
+        unifiedPeerService.refreshPeers()
+        loadVerifiedFingerprints()
+        for peerID in Array(peerIdentityStore.encryptionStatuses.keys) {
+            updateEncryptionStatus(for: peerID)
+        }
+        updateEncryptionStatusForPeers()
+        vouchCoordinator.vouchToConnectedVerifiedPeers()
+        syncDirectNostrRoutes()
+        notifyPeerTrustChanged()
+    }
+
     func setupNoiseCallbacks() {
         verificationCoordinator.setupNoiseCallbacks()
         vouchCoordinator.setupNoiseCallbacks()
         meshService.addPeerAuthenticatedObserver { [weak self] peerID, fingerprint in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.privateConversationCoordinator.exchangeNostrRouteIfEligible(with: peerID)
+                self.privateConversationCoordinator.maybeExchangeNostrRouteOverNoise(with: peerID)
                 self.groupCoordinator.replayPendingGroupKeyUpdates(forFingerprint: fingerprint, peerID: peerID)
             }
         }

@@ -2,6 +2,7 @@ import BitFoundation
 import BitLogger
 import CryptoKit
 import Foundation
+import Synchronization
 
 struct BLENoiseHandshakeHandlingResult {
     let processed: Bool
@@ -66,9 +67,36 @@ struct BLENoisePacketHandlerEnvironment {
 /// processing (with response), encrypted payload decryption and dispatch,
 /// and session recovery on decrypt failure.
 final class BLENoisePacketHandler {
-    private struct DeferredCiphertext {
+    private struct DeferredCiphertext: @unchecked Sendable {
         let packet: BitchatPacket
         let receivedAt: Date
+    }
+
+    private struct DeferredState: Sendable {
+        var ciphertexts: [PeerID: [DeferredCiphertext]] = [:]
+        var totalBytes = 0
+
+        mutating func purgeExpired(now: Date, lifetime: TimeInterval) {
+            for peerID in Array(ciphertexts.keys) {
+                guard let items = ciphertexts[peerID] else { continue }
+                let retained = items.filter {
+                    now.timeIntervalSince($0.receivedAt) <= lifetime
+                }
+                guard retained.count != items.count else { continue }
+
+                totalBytes -= items.reduce(0) {
+                    $0 + $1.packet.retainedPayloadBytes
+                }
+                totalBytes += retained.reduce(0) {
+                    $0 + $1.packet.retainedPayloadBytes
+                }
+                if retained.isEmpty {
+                    ciphertexts.removeValue(forKey: peerID)
+                } else {
+                    ciphertexts[peerID] = retained
+                }
+            }
+        }
     }
 
     /// Early post-handshake packets are normally tiny control messages or
@@ -85,9 +113,7 @@ final class BLENoisePacketHandler {
         NoiseSecurityConstants.ordinaryResponderHandshakeTimeout
 
     private let environment: BLENoisePacketHandlerEnvironment
-    private let deferredLock = NSLock()
-    private var deferredCiphertexts: [PeerID: [DeferredCiphertext]] = [:]
-    private var deferredCiphertextBytes = 0
+    private let deferredState = Mutex(DeferredState())
 
     init(environment: BLENoisePacketHandlerEnvironment) {
         self.environment = environment
@@ -174,7 +200,8 @@ final class BLENoisePacketHandler {
         )
     }
 
-    func handleEncrypted(_ packet: BitchatPacket, from peerID: PeerID) {
+    @discardableResult
+    func handleEncrypted(_ packet: BitchatPacket, from peerID: PeerID) -> Bool {
         handleEncrypted(packet, from: peerID, isDeferredRetry: false)
     }
 
@@ -188,26 +215,27 @@ final class BLENoisePacketHandler {
     /// generation. The handler survives the service's identity replacement,
     /// so keeping this queue would replay old bytes after post-panic auth.
     func resetForPanic() {
-        deferredLock.lock()
-        deferredCiphertexts.removeAll(keepingCapacity: false)
-        deferredCiphertextBytes = 0
-        deferredLock.unlock()
+        deferredState.withLock { state in
+            state.ciphertexts.removeAll(keepingCapacity: false)
+            state.totalBytes = 0
+        }
     }
 
+    @discardableResult
     private func handleEncrypted(
         _ packet: BitchatPacket,
         from peerID: PeerID,
         isDeferredRetry: Bool
-    ) {
+    ) -> Bool {
         let env = environment
         guard let recipientID = PeerID(hexData: packet.recipientID) else {
             SecureLogger.warning("⚠️ Encrypted message has no recipient ID", category: .noise)
-            return
+            return false
         }
 
         if recipientID != env.localPeerID() {
             SecureLogger.debug("🔐 Encrypted message not for me (for \(recipientID.id.prefix(8))…, I am \(env.localPeerID().id.prefix(8))…)", category: .noise)
-            return
+            return false
         }
 
         // Update lastSeen for the peer we received from (important for private messages)
@@ -216,7 +244,7 @@ final class BLENoisePacketHandler {
         do {
             let decryption = try env.decrypt(packet.payload, peerID)
             let decrypted = decryption.plaintext
-            guard decrypted.count > 0 else { return }
+            guard decrypted.count > 0 else { return true }
 
             // First byte indicates the payload type
             let payloadType = decrypted[0]
@@ -224,7 +252,7 @@ final class BLENoisePacketHandler {
 
             guard let noisePayloadType = NoisePayloadType.decoded(rawValue: payloadType) else {
                 SecureLogger.warning("⚠️ Unknown noise payload type: \(payloadType)")
-                return
+                return true
             }
 
             let rawSuffix = payloadType == noisePayloadType.rawValue
@@ -241,43 +269,46 @@ final class BLENoisePacketHandler {
                     Data(payloadData),
                     decryption.sessionGeneration
                 )
-                return
+                return true
             }
 
             let ts = Date(timeIntervalSince1970: Double(packet.timestamp) / 1000)
             env.deliverNoisePayload(peerID, noisePayloadType, Data(payloadData), ts)
+            return true
         } catch NoiseEncryptionError.transportGenerationNotReady {
             if isDeferredRetry {
                 SecureLogger.warning(
                     "Dropping deferred Noise ciphertext from \(peerID.id.prefix(8))… because its authenticated transport generation changed again",
                     category: .noise
                 )
-                return
+                return false
             }
             // The manager promoted or restored keys before BLE's serialized
             // callback installed generation-bound transport state. The
             // manager rejected this before decrypting, so replay is safe.
             deferCiphertext(packet, from: peerID)
+            return false
         } catch NoiseEncryptionError.sessionNotEstablished {
             if isDeferredRetry {
                 SecureLogger.warning(
                     "Dropping deferred Noise ciphertext from \(peerID.id.prefix(8))… because the authenticated session is unavailable",
                     category: .noise
                 )
-                return
+                return false
             }
             // We received an encrypted message before establishing a session with this peer.
             // An initiator may already have sent message 3 followed by this
             // ciphertext, with BLE delivering the ciphertext first.
             if env.isAwaitingResponderHandshakeCompletion(peerID) {
                 deferCiphertext(packet, from: peerID)
-                return
+                return false
             }
             // Otherwise trigger a handshake so future messages can decrypt.
             SecureLogger.debug("🔑 Encrypted message from \(peerID.id.prefix(8))… without session; initiating handshake")
             if !env.hasNoiseSession(peerID) {
                 env.initiateHandshake(peerID)
             }
+            return false
         } catch {
             if isDeferredRetry {
                 // An early packet cannot tear down the authenticated session
@@ -286,7 +317,7 @@ final class BLENoisePacketHandler {
                     "Dropping deferred Noise ciphertext from \(peerID.id.prefix(8))… after retry failed: \(error)",
                     category: .noise
                 )
-                return
+                return false
             }
             // A responder may retain an older transport as receive-only
             // rollback state while ordinary XX waits for message 3. New-key
@@ -300,7 +331,7 @@ final class BLENoisePacketHandler {
                         category: .noise
                     )
                 }
-                return
+                return false
             }
             if isDropOnlyCiphertextFailure(error) {
                 // The packet is attacker-controlled and did not prove a
@@ -310,13 +341,14 @@ final class BLENoisePacketHandler {
                     "Dropping rejected Noise ciphertext from \(peerID.id.prefix(8))… without clearing its session: \(error)",
                     category: .security
                 )
-                return
+                return false
             }
             // Decryption failed - clear the corrupted session and re-initiate handshake
             // Only local/session lifecycle failures reach this path.
             SecureLogger.error("❌ Failed to decrypt message from \(peerID.id.prefix(8))…: \(error) - clearing session and re-initiating handshake")
             env.clearSession(peerID)
             env.initiateHandshake(peerID)
+            return false
         }
     }
 
@@ -371,30 +403,33 @@ final class BLENoisePacketHandler {
         }
 
         let now = environment.now()
-        deferredLock.lock()
-        defer { deferredLock.unlock() }
-        purgeExpiredCiphertextsLocked(now: now)
+        let entry = DeferredCiphertext(packet: packet, receivedAt: now)
+        let accepted = deferredState.withLock { state -> Bool in
+            state.purgeExpired(now: now, lifetime: Self.deferredLifetime)
 
-        let peerCount = deferredCiphertexts[peerID]?.count ?? 0
-        let globalCount = deferredCiphertexts.values.reduce(0) {
-            $0 + $1.count
+            let peerCount = state.ciphertexts[peerID]?.count ?? 0
+            let globalCount = state.ciphertexts.values.reduce(0) {
+                $0 + $1.count
+            }
+            let packetBytes = entry.packet.retainedPayloadBytes
+            guard peerCount < Self.maxDeferredPacketsPerPeer,
+                  globalCount < Self.maxDeferredPacketsGlobal,
+                  state.totalBytes + packetBytes
+                    <= Self.maxDeferredBytes else {
+                return false
+            }
+
+            state.ciphertexts[peerID, default: []].append(entry)
+            state.totalBytes += packetBytes
+            return true
         }
-        let packetBytes = packet.retainedPayloadBytes
-        guard peerCount < Self.maxDeferredPacketsPerPeer,
-              globalCount < Self.maxDeferredPacketsGlobal,
-              deferredCiphertextBytes + packetBytes
-                <= Self.maxDeferredBytes else {
+        guard accepted else {
             SecureLogger.warning(
                 "Dropping early Noise ciphertext from \(peerID.id.prefix(8))… because the handshake buffer is full",
                 category: .security
             )
             return
         }
-
-        deferredCiphertexts[peerID, default: []].append(
-            DeferredCiphertext(packet: packet, receivedAt: now)
-        )
-        deferredCiphertextBytes += packetBytes
         SecureLogger.debug(
             "Deferring early Noise ciphertext from \(peerID.id.prefix(8))… until responder handshake completion",
             category: .noise
@@ -409,13 +444,14 @@ final class BLENoisePacketHandler {
         }
 
         let now = env.now()
-        deferredLock.lock()
-        purgeExpiredCiphertextsLocked(now: now)
-        let deferred = deferredCiphertexts.removeValue(forKey: peerID) ?? []
-        deferredCiphertextBytes -= deferred.reduce(0) {
-            $0 + $1.packet.retainedPayloadBytes
+        let deferred = deferredState.withLock { state -> [DeferredCiphertext] in
+            state.purgeExpired(now: now, lifetime: Self.deferredLifetime)
+            let items = state.ciphertexts.removeValue(forKey: peerID) ?? []
+            state.totalBytes -= items.reduce(0) {
+                $0 + $1.packet.retainedPayloadBytes
+            }
+            return items
         }
-        deferredLock.unlock()
 
         guard !deferred.isEmpty else { return }
         SecureLogger.debug(
@@ -424,28 +460,6 @@ final class BLENoisePacketHandler {
         )
         for item in deferred {
             handleEncrypted(item.packet, from: peerID, isDeferredRetry: true)
-        }
-    }
-
-    private func purgeExpiredCiphertextsLocked(now: Date) {
-        for peerID in Array(deferredCiphertexts.keys) {
-            guard let items = deferredCiphertexts[peerID] else { continue }
-            let retained = items.filter {
-                now.timeIntervalSince($0.receivedAt) <= Self.deferredLifetime
-            }
-            guard retained.count != items.count else { continue }
-
-            deferredCiphertextBytes -= items.reduce(0) {
-                $0 + $1.packet.retainedPayloadBytes
-            }
-            deferredCiphertextBytes += retained.reduce(0) {
-                $0 + $1.packet.retainedPayloadBytes
-            }
-            if retained.isEmpty {
-                deferredCiphertexts.removeValue(forKey: peerID)
-            } else {
-                deferredCiphertexts[peerID] = retained
-            }
         }
     }
 }

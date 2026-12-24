@@ -9,7 +9,26 @@
 
 import BitLogger
 import Foundation
-import os
+import Synchronization
+
+/// Thread-safe monotonic generation fence backed by `Synchronization.Mutex`.
+/// Reference-backed so detached background closures can check staleness without
+/// retaining a `@MainActor` store instance.
+final class GenerationFence: Sendable {
+    private let generation = Mutex<UInt64>(0)
+
+    @discardableResult
+    func advance() -> UInt64 {
+        generation.withLock { value in
+            value &+= 1
+            return value
+        }
+    }
+
+    func isCurrent(_ expected: UInt64) -> Bool {
+        generation.withLock { $0 == expected }
+    }
+}
 
 enum AppSupportFileProtection {
     case untilFirstUserAuthentication
@@ -46,7 +65,7 @@ struct AppSupportFileStore {
         label: "chat.bitchat.appSupportFileStore.historyIO",
         qos: .utility
     )
-    private static let createdDirectories = OSAllocatedUnfairLock(initialState: Set<URL>())
+    private static let createdDirectories = Mutex<Set<URL>>([])
 
     let fileURL: URL?
     let protection: AppSupportFileProtection
@@ -258,6 +277,26 @@ struct AppSupportFileStore {
         try? FileManager.default.removeItem(at: fileURL)
     }
 
+    /// Synchronously drains pending writes, removes the file if present, and
+    /// returns `true` only when the file is confirmed absent (deleted or never
+    /// existed). Returns `false` if deletion fails so security transactions
+    /// (such as panic wipe) do not falsely commit while plaintext remains.
+    @discardableResult
+    func removeVerifyingAbsence() -> Bool {
+        drainPendingWrites()
+        guard let fileURL else { return true }
+        do {
+            try FileManager.default.removeItem(at: fileURL)
+            return true
+        } catch {
+            if Self.isMissingFileError(error) {
+                return true
+            }
+            SecureLogger.error("Failed to remove persisted file at \(fileURL.lastPathComponent): \(error)", category: .security)
+            return !FileManager.default.fileExists(atPath: fileURL.path)
+        }
+    }
+
     func migrateProtectionIfNeeded(logContext: String) {
         #if os(iOS)
         guard let fileURL else { return }
@@ -274,7 +313,9 @@ struct AppSupportFileStore {
 
     static func isMissingFileError(_ error: Error) -> Bool {
         let nsError = error as NSError
-        if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoSuchFileError {
+        if nsError.domain == NSCocoaErrorDomain && (
+            nsError.code == NSFileReadNoSuchFileError || nsError.code == NSFileNoSuchFileError
+        ) {
             return true
         }
         if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT) {

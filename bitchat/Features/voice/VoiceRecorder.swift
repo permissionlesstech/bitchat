@@ -1,6 +1,7 @@
 import BitLogger
 import Foundation
 import AVFoundation
+import Synchronization
 
 /// The small surface of `AVAudioRecorder` that `VoiceRecorder` owns. Keeping
 /// it behind a protocol lets lifecycle races be tested without opening the
@@ -39,7 +40,17 @@ actor VoiceRecorder {
     /// Identity of one press/hold. Every lifecycle mutation must present the
     /// same owner that started the recorder, so a stale finish or cancel from
     /// another hold cannot stop or delete the current recording.
-    final class RecordingOwner: @unchecked Sendable {}
+    final class RecordingOwner: Sendable {
+        private let cancelled = Mutex(false)
+
+        var isCancelled: Bool {
+            cancelled.withLock { $0 }
+        }
+
+        func markCancelled() {
+            cancelled.withLock { $0 = true }
+        }
+    }
 
     /// Test-only scheduling seams for lifecycle boundaries that otherwise rely
     /// on wall-clock sleeps. Production uses the real padding delay.
@@ -109,6 +120,10 @@ actor VoiceRecorder {
 
     @discardableResult
     func startRecording(owner: RecordingOwner) async throws -> URL {
+        guard !owner.isCancelled else {
+            throw CancellationError()
+        }
+
         if activeOwner != nil {
             throw RecorderError.recordingInProgress
         }
@@ -138,7 +153,11 @@ actor VoiceRecorder {
 
         // Actor reentrancy: release/cancel may have ended this hold while the
         // blocking session activation was still in progress.
-        guard activeOwner === owner, startInFlight else {
+        guard activeOwner === owner, startInFlight, !owner.isCancelled else {
+            if activeOwner === owner {
+                activeOwner = nil
+                startInFlight = false
+            }
             sessionCoordinator.release(token)
             throw CancellationError()
         }
@@ -249,6 +268,7 @@ actor VoiceRecorder {
     /// a bounded wait so panic wipe always proceeds.
     nonisolated
     func panicCancelSynchronously(owner: RecordingOwner) {
+        owner.markCancelled()
         let finished = DispatchSemaphore(value: 0)
         Task.detached(priority: .userInitiated) {
             await self.cancelRecording(owner: owner)

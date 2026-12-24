@@ -214,6 +214,7 @@ extension ChatViewModel {
         }
         if blocked {
             nostrPeerRouteStore.removeRoute(forFingerprint: fingerprint)
+            handleTriBandPeerBlocked(peerID)
         }
         syncDirectNostrRoutes()
         addCommandOutput(
@@ -226,6 +227,24 @@ extension ChatViewModel {
                 displayName
             )
         )
+    }
+
+    @MainActor
+    func handleTriBandPeerBlocked(_ peerID: PeerID) {
+        let cancelledWiFiTransferIDs = TriBandRadioCoordinator.shared.handlePeerBlocked(peerID)
+        failBlockedWiFiMediaTransfers(cancelledWiFiTransferIDs)
+    }
+
+    @MainActor
+    func failBlockedWiFiMediaTransfers(_ transferIDs: [String]) {
+        for transferID in transferIDs {
+            for messageID in mediaTransferCoordinator.transferIdToMessageIDs[transferID] ?? [] {
+                mediaTransferCoordinator.handleMediaSendFailure(
+                    messageID: messageID,
+                    reason: mediaTransferCoordinator.privateMediaNotDeliveredReason
+                )
+            }
+        }
     }
 
     func displayNameForNostrPubkey(_ pubkeyHex: String) -> String {
@@ -245,6 +264,7 @@ extension ChatViewModel {
     /// Add a local system message to a private chat (no network send)
     @MainActor
     func addLocalPrivateSystemMessage(_ content: String, to peerID: PeerID) {
+        guard !isPanicResetting else { return }
         let systemMessage = BitchatMessage(
             sender: "system",
             content: content,
@@ -288,12 +308,13 @@ extension ChatViewModel {
     }
 
     @MainActor
-    @objc func handlePeerStatusUpdate(_: Notification) {
+    func handlePeerStatusUpdate() {
         peerIdentityCoordinator.handlePeerStatusUpdate()
     }
 
-    @objc func handleFavoriteStatusChanged(_ notification: Notification) {
-        peerIdentityCoordinator.handleFavoriteStatusChanged(notification)
+    @MainActor
+    func handleFavoriteStatusChanged() {
+        peerIdentityCoordinator.handleFavoriteStatusChanged()
         groupCoordinator.refreshMemberNostrRoutingFromFavorites()
         syncDirectNostrRoutes()
     }
@@ -340,12 +361,14 @@ extension ChatViewModel {
         var routes: [PeerID: String] = [:]
 
         // 1. Learned mutual-DM Nostr routes (cryptographically bound over Noise).
-        for (noiseKey, route) in nostrPeerRouteStore.routes {
-            let fingerprint = noiseKey.sha256Fingerprint()
-            guard !identityManager.isBlocked(fingerprint: fingerprint),
-                  !identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) else { continue }
-            routes[PeerID(hexData: noiseKey)] = route.nostrPubkeyHex
-            routes[PeerID(publicKey: noiseKey)] = route.nostrPubkeyHex
+        if !isStealthMode {
+            for (noiseKey, route) in nostrPeerRouteStore.routes {
+                let fingerprint = noiseKey.sha256Fingerprint()
+                guard !identityManager.isBlocked(fingerprint: fingerprint),
+                      !identityManager.isNostrBlocked(pubkeyHexLowercased: route.nostrPubkeyHex) else { continue }
+                routes[PeerID(hexData: noiseKey)] = route.nostrPubkeyHex
+                routes[PeerID(publicKey: noiseKey)] = route.nostrPubkeyHex
+            }
         }
 
         // 2. Shared encrypted private-group members whose Nostr pubkeys were
@@ -409,7 +432,7 @@ extension ChatViewModel {
                fav.relationship.isFavorite {
                 return true
             }
-            if nostrPeerRouteStore.route(forFingerprint: creatorFP) != nil {
+            if !isStealthMode, nostrPeerRouteStore.route(forFingerprint: creatorFP) != nil {
                 return true
             }
             return false

@@ -4,6 +4,17 @@ import Testing
 @testable import bitchat
 
 struct BLENoiseSessionQueuesTests {
+
+    @Test func enteringStealthDiscardsOnlyQueuedNostrRouteExchanges() {
+        let peer = PeerID(str: "1234567890abcdef")
+        var queue = BLENoiseSessionQueues()
+        let route = Data([NoisePayloadType.nostrRouteExchange.rawValue, 0x11])
+        let receipt = Data([NoisePayloadType.readReceipt.rawValue, 0x22])
+        _ = queue.appendTypedPayload(route, for: peer)
+        _ = queue.appendTypedPayload(receipt, for: peer)
+        queue.discardNostrRouteExchanges()
+        #expect(queue.takeTypedPayloads(for: peer).map(\.payload) == [receipt])
+    }
     @Test
     func privateMessagesDrainInPeerOrderAndClearOnlyThatPeer() {
         let firstPeer = PeerID(str: "aaaaaaaaaaaaaaaa")
@@ -163,6 +174,38 @@ struct BLENoiseSessionQueuesTests {
             BLENoisePayloadFactory.readReceipt(originalMessageID: "msg-\($0)")
         })
     }
+
+    @Test
+    func typedPayloadsNormalize64HexAnd16HexAliasesToSameSlot() {
+        let full64Hex = PeerID(hexData: Data(repeating: 0xCD, count: 32))
+        let short16Hex = full64Hex.toShort()
+        var queues = BLENoiseSessionQueues()
+
+        let receipt = BLENoisePayloadFactory.readReceipt(originalMessageID: "msg-alias")
+        let media = Data([NoisePayloadType.privateFile.rawValue, 0x42])
+
+        let evicted1 = queues.appendTypedPayload(receipt, for: full64Hex)
+        // Same control payload queued under 16-hex deduplicates against the 64-hex entry.
+        let evicted2 = queues.appendTypedPayload(receipt, for: short16Hex)
+        let evicted3 = queues.appendTypedPayload(media, transferId: "tx-64", for: full64Hex)
+        #expect(evicted1 == nil)
+        #expect(evicted2 == nil)
+        #expect(evicted3 == nil)
+
+        #expect(queues.typedPayloadCount(for: full64Hex) == 2)
+        #expect(queues.typedPayloadCount(for: short16Hex) == 2)
+
+        // Draining under the 16-hex wire ID (as happens on Noise establishment)
+        // drains everything queued under the 64-hex stable key.
+        let drained = queues.takeTypedPayloads(for: short16Hex)
+        #expect(drained == [
+            BLEPendingTypedPayload(payload: receipt, transferId: nil),
+            BLEPendingTypedPayload(payload: media, transferId: "tx-64")
+        ])
+        #expect(queues.typedPayloadCount(for: full64Hex) == 0)
+        let drainedAgain = queues.takeTypedPayloads(for: full64Hex)
+        #expect(drainedAgain.isEmpty)
+    }
 }
 
 /// A delivery ACK may arrive from another transport before BLE is ready.
@@ -193,7 +236,7 @@ struct BLEPendingDeliveryTests {
         )
         func pending() -> [BLEPendingPrivateMessage] {
             sender.onEngine {
-                var snapshot = sender.pendingNoiseSessionQueues
+                var snapshot = sender.engine.pendingNoiseSessionQueues
                 return snapshot.takePrivateMessages(for: short)
             }
         }
@@ -233,25 +276,30 @@ struct BLEPendingDeliveryTests {
         let id = "first-message"
         router.sendPrivate("hello", to: peer, recipientNickname: "Receiver", messageID: id)
         for _ in 0..<10 { router.flushOutbox(for: peer) }
-        await sender._test_drainAllPipelines()
+        sender._test_fenceEngine()
         try #require(!sender.canDeliverSecurely(to: peer))
         if acknowledged {
             let removed = router.markDelivered(id, for: [peer])
             try #require(removed)
         }
         let queued = sender.onEngine { () -> Int in
-            var snapshot = sender.pendingNoiseSessionQueues
+            var snapshot = sender.engine.pendingNoiseSessionQueues
             return snapshot.takePrivateMessages(for: peer).filter { $0.messageID == id }.count
         }
 
-        await Task.detached {
-            mesh.connect(0, 1)
-            mesh.announceAll()
-            mesh.settleUntil {
-                sender.canDeliverSecurely(to: peer) && receiver.canDeliverSecurely(to: sender.myPeerID)
-            }
-        }.value
+        mesh.connect(0, 1)
+        mesh.announceAll()
+        mesh.settleUntil {
+            sender.canDeliverSecurely(to: peer) && receiver.canDeliverSecurely(to: sender.myPeerID)
+        }
         try #require(sender.canDeliverSecurely(to: peer))
+        if !acknowledged {
+            let sent = await TestHelpers.waitUntil(
+                { recorder.sentIDs.contains(id) },
+                timeout: TestConstants.longTimeout
+            )
+            #expect(sent)
+        }
         await sender._test_drainAllPipelines()
         let sends = recorder.sentIDs.filter { $0 == id }.count
         let expected = acknowledged ? 0 : 1

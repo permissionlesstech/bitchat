@@ -1,6 +1,7 @@
 import BitFoundation
 import BitLogger
 import Foundation
+import Synchronization
 
 /// Narrow environment for `BLEFileTransferHandler`.
 ///
@@ -64,6 +65,14 @@ struct BLEFileTransferHandlerEnvironment: @unchecked Sendable {
     ) -> Void
     /// Current wall-clock time used for broadcast file-transfer freshness enforcement.
     var now: () -> Date = { Date() }
+    /// Monotonic generation bumped on local media wipes so in-flight async
+    /// deliveries reject stale payloads cleanly.
+    var mediaWipeGeneration: () -> UInt64 = { 0 }
+    /// Generation-checked private receipt commit used when `mediaWipeGeneration`
+    /// is wired; `nil` delegates to `commitPrivateMediaFile`.
+    var commitPrivateMediaFileForGeneration: (
+        (_ messageID: String, _ storedURL: URL, _ expectedWipeGeneration: UInt64) -> Bool
+    )? = nil
 }
 
 /// Process-lifetime reservation cache for stable private-media IDs.
@@ -72,8 +81,8 @@ struct BLEFileTransferHandlerEnvironment: @unchecked Sendable {
 /// arrivals remain coalesced in memory, while accepted state is resolved from
 /// the durable ID-to-file ledger so it survives relaunch and becomes retryable
 /// if quota cleanup removed the file.
-private final class PrivateMediaArrivalDeduplicator {
-    enum Reservation {
+private final class PrivateMediaArrivalDeduplicator: Sendable {
+    enum Reservation: Sendable {
         case reserved
         case pending
         case accepted(URL)
@@ -81,38 +90,35 @@ private final class PrivateMediaArrivalDeduplicator {
         case unavailable
     }
 
-    private let lock = NSLock()
-    private var pending: Set<String> = []
+    private let pending = Mutex<Set<String>>([])
 
     func reserve(
         _ messageID: String,
         receiptState: () -> BLEPrivateMediaReceiptState
     ) -> Reservation {
-        lock.lock()
-        defer { lock.unlock() }
-        if pending.contains(messageID) {
-            return .pending
-        }
+        pending.withLock { pending in
+            if pending.contains(messageID) {
+                return .pending
+            }
 
-        switch receiptState() {
-        case .accepted(let existingURL):
-            return .accepted(existingURL)
-        case .tombstoned:
-            return .tombstoned
-        case .unavailable:
-            return .unavailable
-        case .absent:
-            break
-        }
+            switch receiptState() {
+            case .accepted(let existingURL):
+                return .accepted(existingURL)
+            case .tombstoned:
+                return .tombstoned
+            case .unavailable:
+                return .unavailable
+            case .absent:
+                break
+            }
 
-        pending.insert(messageID)
-        return .reserved
+            pending.insert(messageID)
+            return .reserved
+        }
     }
 
     func finish(_ messageID: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        pending.remove(messageID)
+        pending.withLock { _ = $0.remove(messageID) }
     }
 }
 
@@ -280,6 +286,7 @@ final class BLEFileTransferHandler {
             return true
         }
 
+        let wipeGeneration = env.mediaWipeGeneration()
         let messageID = usesDurableReceipts
             ? PrivateMediaMessageIdentity.stableID(
                 for: filePacket,
@@ -328,6 +335,7 @@ final class BLEFileTransferHandler {
                     messageID: messageID,
                     peerID: peerID,
                     expectedURL: existingFile,
+                    expectedWipeGeneration: wipeGeneration,
                     env: env
                 )
                 return true
@@ -375,13 +383,20 @@ final class BLEFileTransferHandler {
         // delivery finalizes (or commit rollback removes it).
         env.beginPendingDelivery(destination)
 
-        if let messageID,
-           !env.commitPrivateMediaFile(messageID, destination) {
-            // A payload without its durable ID mapping cannot safely suppress
-            // a retry after relaunch. Roll it back and withhold UI/ACK.
-            env.finishPendingDelivery(destination)
-            env.removeIncomingFile(destination)
-            return false
+        if let messageID {
+            let committed = env.commitPrivateMediaFileForGeneration?(
+                messageID,
+                destination,
+                wipeGeneration
+            ) ?? env.commitPrivateMediaFile(messageID, destination)
+            if !committed {
+                // A payload without a matching generation or durable ID mapping
+                // cannot safely suppress a retry after relaunch or wipe.
+                // Roll it back and withhold UI/ACK.
+                env.finishPendingDelivery(destination)
+                env.removeIncomingFile(destination)
+                return false
+            }
         }
 
         if isPrivate {
@@ -407,12 +422,13 @@ final class BLEFileTransferHandler {
                 messageID: messageID,
                 peerID: peerID,
                 expectedURL: destination,
+                expectedWipeGeneration: wipeGeneration,
                 env: env
             )
         } else {
             env.deliverMessage(
                 message,
-                { true },
+                { env.mediaWipeGeneration() == wipeGeneration },
                 {},
                 { outcome in
                     env.finishPendingDelivery(destination)
@@ -432,17 +448,19 @@ final class BLEFileTransferHandler {
         messageID: String,
         peerID: PeerID,
         expectedURL: URL,
+        expectedWipeGeneration: UInt64,
         env: BLEFileTransferHandlerEnvironment
     ) {
         env.deliverMessage(
             message,
             {
-                guard case .accepted(let resolvedURL) =
+                guard env.mediaWipeGeneration() == expectedWipeGeneration,
+                      case .accepted(let resolvedURL) =
                         env.privateMediaReceiptState(messageID) else {
                     return false
                 }
-                return resolvedURL.standardizedFileURL
-                    == expectedURL.standardizedFileURL
+                return BLEIncomingFileStore.canonicalFileURL(for: resolvedURL)
+                    == BLEIncomingFileStore.canonicalFileURL(for: expectedURL)
             },
             {
                 env.acknowledgePrivateMedia(messageID, peerID)

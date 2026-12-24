@@ -740,13 +740,22 @@ final class PanicWipeCoverageTests: XCTestCase {
         )
         XCTAssertFalse(sender.courierStore.isEmpty)
 
-        let packetLock = NSLock()
-        var outboundCourierPackets: [BitchatPacket] = []
+        final class OutboundCourierCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var storage: [BitchatPacket] = []
+
+            func record(_ packet: BitchatPacket) {
+                guard packet.type == MessageType.courierEnvelope.rawValue else { return }
+                lock.withLock { storage.append(packet) }
+            }
+
+            var count: Int {
+                lock.withLock { storage.count }
+            }
+        }
+        let outboundCourierPackets = OutboundCourierCounter()
         sender._test_onOutboundPacket = { packet in
-            guard packet.type == MessageType.courierEnvelope.rawValue else { return }
-            packetLock.lock()
-            outboundCourierPackets.append(packet)
-            packetLock.unlock()
+            outboundCourierPackets.record(packet)
         }
 
         let sprayPolicyEvaluated = expectation(description: "spray policy evaluated")
@@ -756,7 +765,7 @@ final class PanicWipeCoverageTests: XCTestCase {
             return .favorite
         }
 
-        sender.sprayCourierMail(
+        sender.engine.sprayCourierMail(
             to: peerID,
             noiseKey: peerNoise.getStaticPublicKeyData(),
             isVerifiedPeer: true
@@ -764,9 +773,136 @@ final class PanicWipeCoverageTests: XCTestCase {
         await fulfillment(of: [sprayPolicyEvaluated], timeout: TestConstants.settleTimeout)
         await sender._test_drainPrivateMediaSendPipeline()
 
-        let sentCount = packetLock.withLock {
-            outboundCourierPackets.count
-        }
+        let sentCount = outboundCourierPackets.count
         XCTAssertEqual(sentCount, 0)
+    }
+
+    func test_panicWipeRegistry_drainsPhasesDeterministicallyDeduplicatesAndPrunesDeallocated() async {
+        final class RecordingParticipant: PanicWipeable, @unchecked Sendable {
+            let panicWipeID: String
+            let panicWipePhase: PanicWipePhase
+            private let onWipe: @MainActor (String) -> Void
+
+            init(id: String, phase: PanicWipePhase, onWipe: @escaping @MainActor (String) -> Void) {
+                self.panicWipeID = id
+                self.panicWipePhase = phase
+                self.onWipe = onWipe
+            }
+
+            @MainActor
+            func wipeForPanic() {
+                onWipe(panicWipeID)
+            }
+        }
+
+        let registry = PanicWipeRegistry()
+        var wipedIDs: [String] = []
+
+        // Register out of phase order and include a duplicate ID.
+        let runtimeA = RecordingParticipant(id: "runtime.a", phase: .runtimeState) { wipedIDs.append($0) }
+        let storeA = RecordingParticipant(id: "store.a", phase: .persistentStores) { wipedIDs.append($0) }
+        let cacheA = RecordingParticipant(id: "cache.a", phase: .caches) { wipedIDs.append($0) }
+        let cacheADup = RecordingParticipant(id: "cache.a", phase: .caches) { wipedIDs.append("dup:\($0)") }
+        let storeB = RecordingParticipant(id: "store.b", phase: .persistentStores) { wipedIDs.append($0) }
+        let cacheB = RecordingParticipant(id: "cache.b", phase: .caches) { wipedIDs.append($0) }
+
+        registry.register(runtimeA)
+        registry.register(storeA)
+        registry.register(cacheA)
+        registry.register(cacheADup)
+        registry.register(storeB)
+        registry.register(cacheB)
+
+        // Short-lived participant that deallocates before wipe is lazily pruned.
+        do {
+            let ephemeral = RecordingParticipant(id: "ephemeral.gone", phase: .caches) { wipedIDs.append($0) }
+            registry.register(ephemeral)
+        }
+
+        // Concurrent cross-thread registrations remain thread-safe.
+        let concurrentParticipants: [RecordingParticipant] = (0..<4).map { idx in
+            RecordingParticipant(id: "concurrent.\(idx)", phase: .runtimeState) { wipedIDs.append($0) }
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for participant in concurrentParticipants {
+                group.addTask {
+                    registry.register(participant)
+                }
+            }
+        }
+
+        registry.wipeAll()
+
+        // Strict phase ordering (.caches -> .persistentStores -> .runtimeState),
+        // registration order preserved within each phase, duplicate ignored,
+        // and deallocated participant never invoked.
+        XCTAssertEqual(
+            Array(wipedIDs.prefix(5)),
+            ["cache.a", "cache.b", "store.a", "store.b", "runtime.a"]
+        )
+        XCTAssertFalse(wipedIDs.contains("dup:cache.a"))
+        XCTAssertFalse(wipedIDs.contains("ephemeral.gone"))
+        XCTAssertEqual(Set(wipedIDs.dropFirst(5)), Set(concurrentParticipants.map(\.panicWipeID)))
+
+        // A new live participant can reclaim an ID previously held by a deallocated instance.
+        wipedIDs.removeAll()
+        let replacement = RecordingParticipant(id: "ephemeral.gone", phase: .caches) { wipedIDs.append($0) }
+        registry.register(replacement)
+        registry.wipeAll()
+        XCTAssertTrue(wipedIDs.contains("ephemeral.gone"))
+
+        withExtendedLifetime((runtimeA, storeA, cacheA, cacheADup, storeB, cacheB, concurrentParticipants, replacement)) {}
+    }
+
+    func test_chatViewModel_panicClearAllData_drainsRegisteredPanicWipeRegistryParticipants() async {
+        final class CustomParticipant: PanicWipeable {
+            let panicWipeID: String
+            let panicWipePhase: PanicWipePhase = .runtimeState
+            var wipeCount = 0
+
+            init(id: String) {
+                self.panicWipeID = id
+            }
+
+            @MainActor
+            func wipeForPanic() {
+                wipeCount += 1
+            }
+        }
+
+        await SharedStateTestGate.shared.withExclusiveAccess {
+            let custom = CustomParticipant(id: "test.custom.\(UUID().uuidString)")
+            PanicWipeRegistry.shared.register(custom)
+
+            // Seed built-in registered singletons across phases.
+            let interopPubkey = String(repeating: "ab", count: 32)
+            NostrPeerInteropStore.shared.recordMode(.standardNIP17Plaintext, forPubkeyHex: interopPubkey)
+            let transferID = "panic-reg-tx-\(UUID().uuidString)"
+            TransferProgressManager.shared.start(id: transferID, totalFragments: 2)
+            XCTAssertNotNil(TransferProgressManager.shared.snapshot(id: transferID))
+            XCTAssertEqual(NostrPeerInteropStore.shared.mode(forPubkeyHex: interopPubkey), .standardNIP17Plaintext)
+
+            let suiteName = "PanicRegistryVM-\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suiteName)!
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let keychain = MockKeychain()
+            let vm = ChatViewModel(
+                keychain: keychain,
+                idBridge: NostrIdentityBridge(keychain: keychain),
+                identityManager: MockIdentityManager(keychain),
+                transport: MockTransport(),
+                locationManager: LocationChannelManager(storage: defaults),
+                userDefaults: defaults,
+                readReceiptsDefaults: defaults,
+                encryptedHistoryStore: EncryptedHistoryStore(keychain: keychain, persistsToDisk: false)
+            )
+
+            XCTAssertTrue(vm.panicClearAllData(restartServices: false))
+
+            XCTAssertEqual(custom.wipeCount, 1)
+            XCTAssertNil(NostrPeerInteropStore.shared.mode(forPubkeyHex: interopPubkey))
+            XCTAssertNil(TransferProgressManager.shared.snapshot(id: transferID))
+        }
     }
 }

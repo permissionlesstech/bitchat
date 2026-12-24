@@ -15,6 +15,7 @@ import BitFoundation
 import BitLogger
 import Foundation
 import ImageIO
+import Synchronization
 import Tor
 import UniformTypeIdentifiers
 #if os(iOS)
@@ -28,6 +29,7 @@ enum BlossomMediaError: Error, LocalizedError, Equatable {
     case networkDisabled
     case invalidServerURL
     case invalidImage
+    case invalidAudio
     case payloadTooLarge
     case uploadFailed(Int)
     case downloadFailed(Int)
@@ -45,6 +47,8 @@ enum BlossomMediaError: Error, LocalizedError, Equatable {
             return "Invalid Blossom server URL"
         case .invalidImage:
             return "Could not process image"
+        case .invalidAudio:
+            return "Could not process audio"
         case .payloadTooLarge:
             return "Media exceeds size limit"
         case .uploadFailed(let status):
@@ -62,28 +66,57 @@ enum BlossomMediaError: Error, LocalizedError, Equatable {
 }
 
 struct BlossomMediaDependencies: Sendable {
+    typealias PerformRequest = @Sendable (URLRequest, Int) async throws -> (Data, Int)
+    typealias PerformIsolatedRequest = @Sendable (URLRequest, Int, TorURLSession.IsolationContext) async throws -> (Data, Int)
+
     var awaitTorReady: @Sendable () async -> Bool
     var isNetworkActivationAllowed: @MainActor @Sendable () -> Bool
-    var performRequest: @Sendable (URLRequest, Int) async throws -> (Data, Int)
+    var performRequest: PerformRequest {
+        didSet {
+            // Keep legacy 2-arg test overrides working even if copied from a base
+            // dependency value that previously set `performIsolatedRequest`.
+            performIsolatedRequest = nil
+        }
+    }
+    var performIsolatedRequest: PerformIsolatedRequest?
     var now: @Sendable () -> Date
 
-    static let live = BlossomMediaDependencies(
-        awaitTorReady: {
-            guard NetworkActivationService.persistedTorPreference() else { return true }
-            guard await TorManager.shared.awaitReady() else { return false }
-            return await MainActor.run { NetworkActivationService.shared.activationAllowed }
-        },
-        isNetworkActivationAllowed: {
-            NetworkActivationService.shared.activationAllowed
-        },
-        performRequest: { request, maxBytes in
-            let session = await MainActor.run { TorURLSession.shared.session(for: .blossom) }
+    init(
+        awaitTorReady: @escaping @Sendable () async -> Bool,
+        isNetworkActivationAllowed: @escaping @MainActor @Sendable () -> Bool,
+        performRequest: @escaping PerformRequest,
+        performIsolatedRequest: PerformIsolatedRequest? = nil,
+        now: @escaping @Sendable () -> Date
+    ) {
+        self.awaitTorReady = awaitTorReady
+        self.isNetworkActivationAllowed = isNetworkActivationAllowed
+        self.performRequest = performRequest
+        self.performIsolatedRequest = performIsolatedRequest
+        self.now = now
+    }
+
+    func executeRequest(
+        _ request: URLRequest,
+        maxBytes: Int,
+        isolationContext: TorURLSession.IsolationContext
+    ) async throws -> (Data, Int) {
+        if let performIsolatedRequest {
+            return try await performIsolatedRequest(request, maxBytes, isolationContext)
+        }
+        return try await performRequest(request, maxBytes)
+    }
+
+    static let live = makeLive(torURLSession: .shared)
+
+    static func makeLive(torURLSession: TorURLSession) -> BlossomMediaDependencies {
+        let performWithContext: PerformIsolatedRequest = { request, maxBytes, isolationContext in
             let isUnauthenticatedGet = (request.httpMethod ?? "GET").uppercased() == "GET"
                 && request.value(forHTTPHeaderField: "Authorization") == nil
             do {
                 let (data, http) = try await BoundedHTTPDataReader.fetchResponse(
                     request: request,
-                    using: session,
+                    using: torURLSession,
+                    context: isolationContext,
                     maximumBytes: maxBytes,
                     allowValidatedHTTPSRedirects: isUnauthenticatedGet
                 )
@@ -93,9 +126,23 @@ struct BlossomMediaDependencies: Sendable {
             } catch let error as URLError where error.code == .badServerResponse {
                 throw BlossomMediaError.invalidResponse
             }
-        },
-        now: { Date() }
-    )
+        }
+        return BlossomMediaDependencies(
+            awaitTorReady: {
+                guard NetworkActivationService.persistedTorPreference() else { return true }
+                guard await TorManager.shared.awaitReady() else { return false }
+                return await MainActor.run { NetworkActivationService.shared.activationAllowed }
+            },
+            isNetworkActivationAllowed: {
+                NetworkActivationService.shared.activationAllowed
+            },
+            performRequest: { request, maxBytes in
+                try await performWithContext(request, maxBytes, .blossomPublicDownload)
+            },
+            performIsolatedRequest: performWithContext,
+            now: { Date() }
+        )
+    }
 }
 
 /// Task-scoped cache directory override so parallel Swift Testing suites
@@ -129,7 +176,7 @@ final class BlossomMediaService {
     nonisolated static let maxUploadBytes = 512 * 1024
     nonisolated static let maxDownloadBytes = 4 * 1024 * 1024
     nonisolated static let hostFailureCooldownSeconds: TimeInterval = 5 * 60
-    private static let authExpirySeconds: TimeInterval = 5 * 60
+    static let authExpirySeconds: TimeInterval = 5 * 60
 
     private struct HostCooldownKey: Hashable {
         // periphery:ignore - read only via the synthesized Hashable
@@ -138,39 +185,49 @@ final class BlossomMediaService {
         let contentType: String
     }
 
-    private final class VerifiedImageCache: @unchecked Sendable {
-        private let lock = NSLock()
-        private var generation: UInt64 = 0
-        private let cache: NSCache<NSString, ImageDownsampler.PlatformImage> = {
-            let c = NSCache<NSString, ImageDownsampler.PlatformImage>()
-            c.countLimit = 32
-            c.totalCostLimit = 24 * 1024 * 1024
-            return c
-        }()
+    private final class VerifiedImageCache: Sendable {
+        private struct ImageBox: @unchecked Sendable {
+            let value: ImageDownsampler.PlatformImage
+        }
+
+        private struct State: @unchecked Sendable {
+            var generation: UInt64 = 0
+            let cache: NSCache<NSString, ImageDownsampler.PlatformImage> = {
+                let c = NSCache<NSString, ImageDownsampler.PlatformImage>()
+                c.countLimit = 32
+                c.totalCostLimit = 24 * 1024 * 1024
+                return c
+            }()
+        }
+
+        private let state = Mutex(State())
 
         func lookup(_ key: String) -> (image: ImageDownsampler.PlatformImage?, generation: UInt64) {
-            lock.lock()
-            defer { lock.unlock() }
-            return (cache.object(forKey: key as NSString), generation)
+            let result = state.withLock { state -> (ImageBox?, UInt64) in
+                let box = state.cache.object(forKey: key as NSString).map(ImageBox.init(value:))
+                return (box, state.generation)
+            }
+            return (result.0?.value, result.1)
         }
 
         func store(_ image: ImageDownsampler.PlatformImage, for key: String, cost: Int, expectedGeneration: UInt64) {
-            lock.lock()
-            defer { lock.unlock() }
-            guard generation == expectedGeneration else { return }
-            cache.setObject(image, forKey: key as NSString, cost: cost)
+            let boxed = ImageBox(value: image)
+            state.withLock { state in
+                guard state.generation == expectedGeneration else { return }
+                state.cache.setObject(boxed.value, forKey: key as NSString, cost: cost)
+            }
         }
 
         func reset() {
-            lock.lock()
-            defer { lock.unlock() }
-            generation &+= 1
-            cache.removeAllObjects()
+            state.withLock { state in
+                state.generation &+= 1
+                state.cache.removeAllObjects()
+            }
         }
     }
 
-    private final class LockedCacheState: @unchecked Sendable {
-        private struct ActiveDownload {
+    final class LockedCacheState: Sendable {
+        private struct ActiveDownload: Sendable {
             let scope: String
             let hashKey: String
             let fileKey: String?
@@ -181,9 +238,12 @@ final class BlossomMediaService {
             var isOutgoingSend = false
         }
 
-        private let lock = NSLock()
-        private var nextToken: UInt64 = 1
-        private var activeDownloads: [UInt64: ActiveDownload] = [:]
+        private struct State: Sendable {
+            var nextToken: UInt64 = 1
+            var activeDownloads: [UInt64: ActiveDownload] = [:]
+        }
+
+        private let state = Mutex(State())
 
         func beginDownload(scope: String, hashKey: String, fileKey: String?) -> UInt64 {
             begin(ActiveDownload(scope: scope, hashKey: hashKey, fileKey: fileKey))
@@ -194,54 +254,50 @@ final class BlossomMediaService {
         }
 
         private func begin(_ entry: ActiveDownload) -> UInt64 {
-            lock.lock()
-            defer { lock.unlock() }
-            let token = nextToken
-            nextToken &+= 1
-            if nextToken == 0 {
-                nextToken = 1
+            state.withLock { state in
+                let token = state.nextToken
+                state.nextToken &+= 1
+                if state.nextToken == 0 {
+                    state.nextToken = 1
+                }
+                state.activeDownloads[token] = entry
+                return token
             }
-            activeDownloads[token] = entry
-            return token
         }
 
         func endDownload(token: UInt64) {
-            lock.lock()
-            defer { lock.unlock() }
-            activeDownloads.removeValue(forKey: token)
+            state.withLock { _ = $0.activeDownloads.removeValue(forKey: token) }
         }
 
         func isCurrent(token: UInt64) -> Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            return activeDownloads[token] != nil
+            state.withLock { $0.activeDownloads[token] != nil }
         }
 
         func performWipe(scope: String, operation: () -> Void) {
-            lock.lock()
-            defer { lock.unlock() }
-            for (token, entry) in activeDownloads where entry.scope == scope {
-                activeDownloads.removeValue(forKey: token)
+            state.withLock { state in
+                for (token, entry) in state.activeDownloads where entry.scope == scope {
+                    state.activeDownloads.removeValue(forKey: token)
+                }
+                operation()
             }
-            operation()
         }
 
         func performHashInvalidation(scope: String, hashKey: String, operation: () -> Void) {
-            lock.lock()
-            defer { lock.unlock() }
-            for (token, entry) in activeDownloads where entry.scope == scope && entry.hashKey == hashKey {
-                activeDownloads.removeValue(forKey: token)
+            state.withLock { state in
+                for (token, entry) in state.activeDownloads where entry.scope == scope && entry.hashKey == hashKey {
+                    state.activeDownloads.removeValue(forKey: token)
+                }
+                operation()
             }
-            operation()
         }
 
         func performFileInvalidation(scope: String, fileKey: String, operation: () -> Void) {
-            lock.lock()
-            defer { lock.unlock() }
-            for (token, entry) in activeDownloads where entry.scope == scope && entry.fileKey == fileKey {
-                activeDownloads.removeValue(forKey: token)
+            state.withLock { state in
+                for (token, entry) in state.activeDownloads where entry.scope == scope && entry.fileKey == fileKey {
+                    state.activeDownloads.removeValue(forKey: token)
+                }
+                operation()
             }
-            operation()
         }
 
         func performPrune(
@@ -250,59 +306,52 @@ final class BlossomMediaService {
             retainingFileNames: Set<String>?,
             operation: () -> Void
         ) {
-            lock.lock()
-            defer { lock.unlock() }
-            for (token, entry) in activeDownloads where entry.scope == scope && !entry.isOutgoingSend {
-                let isRetained: Bool
-                if let retainingFileNames {
-                    isRetained = entry.fileKey.map { retainingFileNames.contains($0) } ?? false
-                } else {
-                    isRetained = retainingCacheKeys.contains(entry.hashKey)
+            state.withLock { state in
+                for (token, entry) in state.activeDownloads where entry.scope == scope && !entry.isOutgoingSend {
+                    let isRetained: Bool
+                    if let retainingFileNames {
+                        isRetained = entry.fileKey.map { retainingFileNames.contains($0) } ?? false
+                    } else {
+                        isRetained = retainingCacheKeys.contains(entry.hashKey)
+                    }
+                    if !isRetained {
+                        state.activeDownloads.removeValue(forKey: token)
+                    }
                 }
-                if !isRetained {
-                    activeDownloads.removeValue(forKey: token)
-                }
+                operation()
             }
-            operation()
         }
 
-        func performStoreIfCurrent<T>(token: UInt64, operation: () -> T) -> T? {
-            lock.lock()
-            defer { lock.unlock() }
-            guard activeDownloads[token] != nil else {
-                return nil
+        func performStoreIfCurrent<T: Sendable>(token: UInt64, operation: () -> T) -> T? {
+            state.withLock { state in
+                guard state.activeDownloads[token] != nil else {
+                    return nil
+                }
+                return operation()
             }
-            return operation()
         }
     }
 
-    private final class LockedLegacySweepState: @unchecked Sendable {
-        private let lock = NSLock()
-        private var sweptScopes: Set<String> = []
+    final class LockedLegacySweepState: Sendable {
+        private let sweptScopes = Mutex<Set<String>>([])
 
         func hasSwept(scope: String) -> Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            return sweptScopes.contains(scope)
+            sweptScopes.withLock { $0.contains(scope) }
         }
 
         func markSwept(scope: String) {
-            lock.lock()
-            defer { lock.unlock() }
-            sweptScopes.insert(scope)
+            sweptScopes.withLock { _ = $0.insert(scope) }
         }
 
         func reset(scope: String) {
-            lock.lock()
-            defer { lock.unlock() }
-            sweptScopes.remove(scope)
+            sweptScopes.withLock { _ = $0.remove(scope) }
         }
     }
 
-    private nonisolated static let cacheState = LockedCacheState()
-    private nonisolated static let legacySweepState = LockedLegacySweepState()
+    nonisolated static let cacheState = LockedCacheState()
+    nonisolated static let legacySweepState = LockedLegacySweepState()
 
-    private nonisolated static func cacheScopeKey() -> String {
+    nonisolated static func cacheScopeKey() -> String {
         if TestEnvironment.isRunningTests, let override = BlossomMediaCacheTestScope.directoryOverride {
             return ImageDownsampler.canonicalFileURL(for: override).path
         }
@@ -310,11 +359,11 @@ final class BlossomMediaService {
     }
 
     private let cache = VerifiedImageCache()
-    private var panicGeneration: UInt64 = 0
+    var panicGeneration: UInt64 = 0
     private var failedHostCooldownUntil: [HostCooldownKey: Date] = [:]
     private var lastCooldownObservationAt: Date?
-    private let defaults: UserDefaults
-    private let dependencies: BlossomMediaDependencies
+    let defaults: UserDefaults
+    let dependencies: BlossomMediaDependencies
 
     init(
         defaults: UserDefaults = .standard,
@@ -402,7 +451,7 @@ final class BlossomMediaService {
         return mutable as Data
     }
 
-    private func resolveUploadTarget(
+    func resolveUploadTarget(
         defaultServerURLStrings: [String]
     ) throws -> (urls: [URL], isCustomServer: Bool) {
         if let rawValue = defaults.object(forKey: Self.serverURLKey) {
@@ -447,11 +496,12 @@ final class BlossomMediaService {
         return true
     }
 
-    private func performBlossomUpload(
+    func performBlossomUpload(
         body: Data,
         sha256Hex: String,
         contentType: String,
         timeoutInterval: TimeInterval,
+        isolationContext: TorURLSession.IsolationContext,
         makeSenderIdentity: () throws -> NostrIdentity,
         candidateBaseURLs: [URL],
         isCustomServer: Bool,
@@ -498,7 +548,11 @@ final class BlossomMediaService {
             request.setValue(authHeader, forHTTPHeaderField: "Authorization")
 
             do {
-                let (responseData, statusCode) = try await dependencies.performRequest(request, 64 * 1024)
+                let (responseData, statusCode) = try await dependencies.executeRequest(
+                    request,
+                    maxBytes: 64 * 1024,
+                    isolationContext: isolationContext
+                )
                 guard panicGeneration == generation, !Task.isCancelled else {
                     throw CancellationError()
                 }
@@ -597,6 +651,7 @@ final class BlossomMediaService {
             sha256Hex: sha256Hex,
             contentType: "image/jpeg",
             timeoutInterval: 30,
+            isolationContext: .blossomPublicUpload,
             makeSenderIdentity: { senderIdentity },
             candidateBaseURLs: target.urls,
             isCustomServer: target.isCustomServer,
@@ -643,7 +698,11 @@ final class BlossomMediaService {
         request.httpMethod = "GET"
         request.timeoutInterval = 30
 
-        let (data, statusCode) = try await dependencies.performRequest(request, Self.maxDownloadBytes)
+        let (data, statusCode) = try await dependencies.executeRequest(
+            request,
+            maxBytes: Self.maxDownloadBytes,
+            isolationContext: .blossomPublicDownload
+        )
         guard panicGeneration == wipeGen else {
             throw CancellationError()
         }
@@ -672,7 +731,7 @@ final class BlossomMediaService {
         return image
     }
 
-    nonisolated private static func decodeDownsampledCGImage(
+    nonisolated static func decodeDownsampledCGImage(
         from data: Data,
         maxPixelSize: Int
     ) -> (cgImage: CGImage, cost: Int)? {
@@ -696,773 +755,21 @@ final class BlossomMediaService {
 
     /// Panic-wipe hook: clears cached decrypted/verified remote images,
     /// invalidates in-flight remote-media cache writes, and resets any custom
-    /// Blossom server preference.
-    func resetForPanic() {
+    /// Blossom server preference. Returns `true` only when the decrypted
+    /// on-disk cache directory is confirmed absent.
+    @discardableResult
+    func resetForPanic() -> Bool {
         panicGeneration &+= 1
         failedHostCooldownUntil.removeAll(keepingCapacity: false)
         lastCooldownObservationAt = nil
         cache.reset()
         defaults.removeObject(forKey: Self.serverURLKey)
-        invalidateAndClearEncryptedRemoteMediaCache()
+        return invalidateAndClearEncryptedRemoteMediaCache()
     }
 
-    // MARK: - End-to-End Encrypted Remote Media (1:1 DMs & Groups)
-
-    nonisolated static let maxEncryptedMediaBytes = EncryptedRemoteMedia.maxPlaintextBytes
-    nonisolated static let maxEncryptedMediaCacheTotalBytes = 50 * 1024 * 1024
-
-    /// Bounded RAM-only cache for decrypted media in Stealth Mode and
-    /// `DisappearingTimer.ephemeral` (`duration == 0`) conversations so
-    /// plaintext bytes never touch `Library/Caches/bitchat-encrypted-media/`.
-    private final class EphemeralDecryptedMediaCache: @unchecked Sendable {
-        private let lock = NSLock()
-        private var entries: [String: (data: Data, insertedAt: Date)] = [:]
-        private var totalBytes = 0
-        private let maxEntries = 16
-        private let maxTotalBytes = 16 * 1024 * 1024
-
-        func lookup(_ key: String) -> Data? {
-            lock.lock()
-            defer { lock.unlock() }
-            return entries[key]?.data
-        }
-
-        func store(_ data: Data, for key: String) {
-            guard !data.isEmpty, data.count <= maxTotalBytes else { return }
-            lock.lock()
-            defer { lock.unlock() }
-            if let prior = entries.removeValue(forKey: key) {
-                totalBytes = max(0, totalBytes - prior.data.count)
-            }
-            while (!entries.isEmpty && entries.count >= maxEntries)
-                    || (totalBytes + data.count > maxTotalBytes && !entries.isEmpty) {
-                guard let oldestKey = entries.min(by: { $0.value.insertedAt < $1.value.insertedAt })?.key,
-                      let evicted = entries.removeValue(forKey: oldestKey) else {
-                    break
-                }
-                totalBytes = max(0, totalBytes - evicted.data.count)
-            }
-            entries[key] = (data, Date())
-            totalBytes += data.count
-        }
-
-        func remove(_ key: String) {
-            lock.lock()
-            defer { lock.unlock() }
-            if let removed = entries.removeValue(forKey: key) {
-                totalBytes = max(0, totalBytes - removed.data.count)
-            }
-        }
-
-        func retainOnly(_ retainedKeys: Set<String>) {
-            lock.lock()
-            defer { lock.unlock() }
-            for key in Array(entries.keys) where !retainedKeys.contains(key) {
-                if let removed = entries.removeValue(forKey: key) {
-                    totalBytes = max(0, totalBytes - removed.data.count)
-                }
-            }
-        }
-
-        func reset() {
-            lock.lock()
-            defer { lock.unlock() }
-            entries.removeAll()
-            totalBytes = 0
-        }
-    }
-
-    private nonisolated static let ephemeralPlaintextCache = EphemeralDecryptedMediaCache()
-
-    nonisolated static let decryptedCacheFilenamePrefix = "v2-"
-
-    /// Derives a 64-character hex cache key binding ciphertext digest (`h`),
-    /// plaintext digest (`p`), and decryption key (`k`) via SHA-256 so a
-    /// descriptor lacking the true key/ciphertext cannot hit another chat's
-    /// cached plaintext, while never exposing raw key bytes in filenames.
-    nonisolated static func decryptedCacheKey(for descriptor: EncryptedRemoteMediaDescriptor) -> String? {
-        let h = descriptor.h.lowercased()
-        let p = descriptor.p.lowercased()
-        guard h.count == 64, h.allSatisfy({ $0.isASCII && $0.isHexDigit }),
-              p.count == 64, p.allSatisfy({ $0.isASCII && $0.isHexDigit }),
-              !descriptor.k.isEmpty else {
-            return nil
-        }
-        return Data("\(h)|\(p)|\(descriptor.k)".utf8).sha256Fingerprint()
-    }
-
-    nonisolated static func cachedEphemeralPlaintext(for descriptor: EncryptedRemoteMediaDescriptor) -> Data? {
-        guard let cacheKey = decryptedCacheKey(for: descriptor) else { return nil }
-        return ephemeralPlaintextCache.lookup(cacheKey)
-    }
-
-    nonisolated static func clearEphemeralPlaintext(for descriptor: EncryptedRemoteMediaDescriptor) {
-        guard let cacheKey = decryptedCacheKey(for: descriptor) else { return }
-        ephemeralPlaintextCache.remove(cacheKey)
-    }
-
-    nonisolated static func decodeInMemoryImage(
-        from data: Data,
-        maxPixelSize: Int = ImageDownsampler.inlineMaxPixelSize
-    ) -> ImageDownsampler.PlatformImage? {
-        guard let decoded = decodeDownsampledCGImage(from: data, maxPixelSize: maxPixelSize) else {
-            return nil
-        }
-        #if os(iOS)
-        return UIImage(cgImage: decoded.cgImage)
-        #else
-        return NSImage(
-            cgImage: decoded.cgImage,
-            size: NSSize(width: decoded.cgImage.width, height: decoded.cgImage.height)
-        )
-        #endif
-    }
-
-    nonisolated private static func rawEncryptedMediaCacheDirectory(create: Bool) throws -> URL {
-        if TestEnvironment.isRunningTests, let override = BlossomMediaCacheTestScope.directoryOverride {
-            if create {
-                try FileManager.default.createDirectory(at: override, withIntermediateDirectories: true)
-            }
-            return override
-        }
-        let base = try FileManager.default.url(
-            for: .cachesDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: create
-        )
-        let dir = base.appendingPathComponent("bitchat-encrypted-media", isDirectory: true)
-        if create {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            #if os(macOS)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
-            #endif
-        }
-        return dir
-    }
-
-    nonisolated static func encryptedMediaCacheDirectory(create: Bool) throws -> URL {
-        let dir = try rawEncryptedMediaCacheDirectory(create: create)
-        purgeLegacyDecryptedCacheFilesIfNeeded(in: dir)
-        return dir
-    }
-
-    /// One-time per-scope upgrade sweep removing pre-upgrade `<p>.<ext>`
-    /// decrypted cache files (anything lacking the `v2-` prefix) so orphaned
-    /// plaintext attachments from earlier versions are not left behind on disk.
-    nonisolated static func purgeLegacyDecryptedCacheFilesIfNeeded() {
-        guard let dir = try? rawEncryptedMediaCacheDirectory(create: false) else { return }
-        purgeLegacyDecryptedCacheFilesIfNeeded(in: dir)
-    }
-
-    nonisolated private static func purgeLegacyDecryptedCacheFilesIfNeeded(in dir: URL) {
-        let scope = cacheScopeKey()
-        guard !legacySweepState.hasSwept(scope: scope) else { return }
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDirectory),
-              isDirectory.boolValue else {
-            return
-        }
-        guard let urls = try? FileManager.default.contentsOfDirectory(
-            at: dir,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) else { return }
-        var removedAll = true
-        for url in urls where !url.lastPathComponent.hasPrefix(decryptedCacheFilenamePrefix) {
-            let purgeTargets = decodedCachePurgeTargets(for: url, in: dir)
-            if (try? FileManager.default.removeItem(at: url)) != nil {
-                purgeDecodedCaches(targets: purgeTargets)
-            } else {
-                removedAll = false
-            }
-        }
-        // Not marked after a failed delete, so a later cache access tries again.
-        if removedAll {
-            legacySweepState.markSwept(scope: scope)
-        }
-    }
-
-    /// Returns the lowercased extension-qualified cache filename (`v2-<key>.<ext>`)
-    /// matching `expectedDecryptedFileURL(for:createDirectory:false)?.lastPathComponent`.
-    nonisolated static func decryptedCacheFileName(for descriptor: EncryptedRemoteMediaDescriptor) -> String? {
-        guard let cacheKey = decryptedCacheKey(for: descriptor) else { return nil }
-        return "\(decryptedCacheFilenamePrefix)\(cacheKey).\(descriptor.safeFileExtension)".lowercased()
-    }
-
-    nonisolated private static func pruneDecryptedCache(
-        retainingCacheKeys: Set<String>,
-        retainingFileNames: Set<String>?
-    ) {
-        let scope = cacheScopeKey()
-        let retainedKeys = Set(retainingCacheKeys.map { $0.lowercased() })
-        let retainedFiles = retainingFileNames.map { Set($0.map { $0.lowercased() }) }
-        cacheState.performPrune(
-            scope: scope,
-            retainingCacheKeys: retainedKeys,
-            retainingFileNames: retainedFiles
-        ) {
-            ephemeralPlaintextCache.retainOnly(retainedKeys)
-            guard let dir = try? rawEncryptedMediaCacheDirectory(create: false) else { return }
-            var isDirectory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDirectory),
-                  isDirectory.boolValue else {
-                return
-            }
-            let urls = (try? FileManager.default.contentsOfDirectory(
-                at: dir,
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            )) ?? []
-            var removedAllLegacy = true
-            for url in urls {
-                let fileName = url.lastPathComponent.lowercased()
-                if fileName.hasPrefix(decryptedCacheFilenamePrefix) {
-                    if let retainedFiles {
-                        guard !retainedFiles.contains(fileName) else { continue }
-                    } else {
-                        let stem = url.deletingPathExtension().lastPathComponent
-                        let cacheKey = String(stem.dropFirst(decryptedCacheFilenamePrefix.count)).lowercased()
-                        guard !retainedKeys.contains(cacheKey) else { continue }
-                    }
-                    _ = removeDecryptedFile(url, in: dir)
-                } else {
-                    if !removeDecryptedFile(url, in: dir) {
-                        removedAllLegacy = false
-                    }
-                }
-            }
-            if removedAllLegacy {
-                legacySweepState.markSwept(scope: scope)
-            }
-        }
-    }
-
-    /// Prunes decrypted cache files on disk, removing all legacy non-`v2-`
-    /// files and any `v2-<cacheKey>.<ext>` files whose key is not in
-    /// `survivingCacheKeys`.
-    nonisolated static func pruneDecryptedCache(retaining survivingCacheKeys: Set<String>) {
-        pruneDecryptedCache(
-            retainingCacheKeys: survivingCacheKeys,
-            retainingFileNames: nil
-        )
-    }
-
-    /// Deletes on-disk decrypted Blossom cache files not referenced by any
-    /// descriptor in `descriptors`, fencing in-flight downloads for pruned
-    /// entries (both per filename and per cache key when unshared) and purging
-    /// decoded image/waveform caches after unlinking.
-    nonisolated static func pruneEncryptedRemoteMediaCache(
-        retaining descriptors: [EncryptedRemoteMediaDescriptor]
-    ) {
-        pruneDecryptedCache(
-            retainingCacheKeys: Set(descriptors.compactMap { decryptedCacheKey(for: $0) }),
-            retainingFileNames: Set(descriptors.compactMap { decryptedCacheFileName(for: $0) })
-        )
-    }
-
-    nonisolated private static func expectedDecryptedFileURL(
-        for descriptor: EncryptedRemoteMediaDescriptor,
-        createDirectory: Bool
-    ) -> URL? {
-        guard let dir = try? encryptedMediaCacheDirectory(create: createDirectory),
-              let cacheKey = decryptedCacheKey(for: descriptor) else { return nil }
-        return dir.appendingPathComponent("\(decryptedCacheFilenamePrefix)\(cacheKey).\(descriptor.safeFileExtension)")
-    }
-
-    nonisolated private static func legacyDecryptedFileURL(
-        for descriptor: EncryptedRemoteMediaDescriptor,
-        in dir: URL
-    ) -> URL? {
-        let legacyKey = descriptor.p.lowercased()
-        guard legacyKey.count == 64, legacyKey.allSatisfy({ $0.isASCII && $0.isHexDigit }) else {
-            return nil
-        }
-        return dir.appendingPathComponent("\(legacyKey).\(descriptor.safeFileExtension)")
-    }
-
-    nonisolated static func cachedDecryptedFileURL(for descriptor: EncryptedRemoteMediaDescriptor) -> URL? {
-        guard let url = expectedDecryptedFileURL(for: descriptor, createDirectory: false) else { return nil }
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
-    }
-
-    /// A claim on the decrypted-media cache for media the user is sending.
-    /// Take it before the upload starts, and release it when the send ends.
-    /// A wipe or RAM-only clear that runs during the upload drops the claim,
-    /// so the plaintext write after the upload stores nothing.
-    struct OutgoingMediaCacheClaim: Sendable {
-        fileprivate let token: UInt64
-    }
-
-    func claimCacheForOutgoingMedia() -> OutgoingMediaCacheClaim {
-        OutgoingMediaCacheClaim(token: Self.cacheState.beginOutgoingSend(scope: Self.cacheScopeKey()))
-    }
-
-    func releaseCacheClaim(_ claim: OutgoingMediaCacheClaim) {
-        Self.cacheState.endDownload(token: claim.token)
-    }
-
-    /// Caches the plaintext of media the user just sent, unless a wipe or
-    /// RAM-only clear dropped `claim` while the upload was in flight.
-    @discardableResult
-    func precacheDecryptedFile(
-        plaintext: Data,
-        descriptor: EncryptedRemoteMediaDescriptor,
-        allowDiskCache: Bool = true,
-        claim: OutgoingMediaCacheClaim
-    ) -> URL? {
-        let stored = Self.cacheState.performStoreIfCurrent(token: claim.token) {
-            Self.precacheDecryptedFile(
-                plaintext: plaintext,
-                descriptor: descriptor,
-                defaults: defaults,
-                allowDiskCache: allowDiskCache
-            )
-        }
-        return stored ?? nil
-    }
-
-    nonisolated static func precacheDecryptedFile(
-        plaintext: Data,
-        descriptor: EncryptedRemoteMediaDescriptor,
-        defaults: UserDefaults = .standard,
-        allowDiskCache: Bool = true
-    ) -> URL? {
-        guard let cacheKey = decryptedCacheKey(for: descriptor) else { return nil }
-        guard allowDiskCache, PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) else {
-            ephemeralPlaintextCache.store(plaintext, for: cacheKey)
-            return nil
-        }
-        guard let target = expectedDecryptedFileURL(for: descriptor, createDirectory: true) else { return nil }
-        let dir = target.deletingLastPathComponent()
-        do {
-            #if os(iOS)
-            try plaintext.write(to: target, options: [.atomic, .completeFileProtection])
-            #else
-            try plaintext.write(to: target, options: [.atomic])
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
-            #endif
-            enforceEncryptedMediaCacheCap(in: dir, preserving: target)
-            return target
-        } catch {
-            return nil
-        }
-    }
-
-    nonisolated private static func enforceEncryptedMediaCacheCap(in dir: URL, preserving keepURL: URL) {
-        let fm = FileManager.default
-        guard let urls = try? fm.contentsOfDirectory(
-            at: dir,
-            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ) else { return }
-        var entries: [(url: URL, size: Int, mtime: Date)] = []
-        var totalBytes = 0
-        for url in urls {
-            let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-            let size = vals?.fileSize ?? 0
-            let mtime = vals?.contentModificationDate ?? .distantPast
-            totalBytes += size
-            entries.append((url, size, mtime))
-        }
-        guard totalBytes > maxEncryptedMediaCacheTotalBytes else { return }
-        entries.sort { $0.mtime < $1.mtime }
-        let keepCanonical = ImageDownsampler.canonicalFileURL(for: keepURL)
-        for entry in entries where totalBytes > maxEncryptedMediaCacheTotalBytes {
-            if ImageDownsampler.canonicalFileURL(for: entry.url) == keepCanonical { continue }
-            let purgeTargets = decodedCachePurgeTargets(for: entry.url, in: dir)
-            if (try? fm.removeItem(at: entry.url)) != nil {
-                purgeDecodedCaches(targets: purgeTargets)
-                totalBytes -= entry.size
-            }
-        }
-    }
-
-    nonisolated private static func decodedCachePurgeTargets(for fileURL: URL, in dir: URL? = nil) -> [URL] {
-        var candidates: [URL] = [
-            ImageDownsampler.canonicalFileURL(for: fileURL),
-            fileURL.standardizedFileURL
-        ]
-        if let dir {
-            let alias = dir.appendingPathComponent(fileURL.lastPathComponent)
-            candidates.append(ImageDownsampler.canonicalFileURL(for: alias))
-            candidates.append(alias.standardizedFileURL)
-        }
-        var seen = Set<String>()
-        return candidates.filter { seen.insert($0.path).inserted }
-    }
-
-    nonisolated private static func purgeDecodedCaches(targets: [URL]) {
-        for target in targets {
-            ImageDownsampler.purge(url: target)
-            WaveformCache.shared.purge(url: target)
-        }
-    }
-
-    nonisolated private static func removeDecryptedFile(_ url: URL, in dir: URL) -> Bool {
-        let purgeTargets = decodedCachePurgeTargets(for: url, in: dir)
-        guard (try? FileManager.default.removeItem(at: url)) != nil else {
-            return false
-        }
-        purgeDecodedCaches(targets: purgeTargets)
-        return true
-    }
-
-    nonisolated private static func removeCandidateDecryptedFiles(
-        for descriptor: EncryptedRemoteMediaDescriptor,
-        cacheKey: String,
-        in dir: URL
-    ) {
-        let v2URL = dir.appendingPathComponent("\(decryptedCacheFilenamePrefix)\(cacheKey).\(descriptor.safeFileExtension)")
-        var candidateURLs = [v2URL]
-        if let legacyURL = legacyDecryptedFileURL(for: descriptor, in: dir) {
-            candidateURLs.append(legacyURL)
-        }
-        var seenPaths = Set<String>()
-        var purgeTargets: [URL] = []
-        for url in candidateURLs {
-            for target in decodedCachePurgeTargets(for: url, in: dir)
-            where seenPaths.insert(target.path).inserted {
-                purgeTargets.append(target)
-            }
-            try? FileManager.default.removeItem(at: url)
-        }
-        purgeDecodedCaches(targets: purgeTargets)
-    }
-
-    nonisolated static func clearEncryptedRemoteMediaCache() {
-        let scope = cacheScopeKey()
-        cacheState.performWipe(scope: scope) {
-            ephemeralPlaintextCache.reset()
-            legacySweepState.reset(scope: scope)
-            guard let dir = try? rawEncryptedMediaCacheDirectory(create: false) else { return }
-            let urls = (try? FileManager.default.contentsOfDirectory(
-                at: dir,
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            )) ?? []
-            var seenPaths = Set<String>()
-            let purgeTargets = urls
-                .flatMap { decodedCachePurgeTargets(for: $0, in: dir) }
-                .filter { seenPaths.insert($0.path).inserted }
-            try? FileManager.default.removeItem(at: dir)
-            purgeDecodedCaches(targets: purgeTargets)
-        }
-    }
-
-    /// Invalidates any in-flight downloads before clearing RAM and disk caches so a
-    /// racing download started before Stealth backgrounding or history clear cannot
-    /// re-populate disk or RAM caches after cleanup.
-    func invalidateAndClearEncryptedRemoteMediaCache() {
-        Self.clearEncryptedRemoteMediaCache()
-    }
-
-    /// Invalidates any in-flight download for `descriptor`'s plaintext hash
-    /// (so a pending `/clear` or message deletion cannot write stale plaintext
-    /// after removal) and deletes any file already cached on disk or in RAM.
-    func invalidateEncryptedMediaCache(for descriptor: EncryptedRemoteMediaDescriptor) {
-        Self.removeCachedDecryptedFile(for: descriptor)
-    }
-
-    /// Removes only `descriptor`'s extension-qualified disk file and decoded
-    /// caches without invalidating shared RAM or in-flight state for another
-    /// surviving descriptor that shares the same cache key.
-    nonisolated static func removeCachedDecryptedFileOnly(for descriptor: EncryptedRemoteMediaDescriptor) {
-        let scope = cacheScopeKey()
-        guard let cacheKey = decryptedCacheKey(for: descriptor),
-              let fileName = decryptedCacheFileName(for: descriptor) else { return }
-        cacheState.performFileInvalidation(scope: scope, fileKey: fileName) {
-            guard let dir = try? rawEncryptedMediaCacheDirectory(create: false) else { return }
-            removeCandidateDecryptedFiles(for: descriptor, cacheKey: cacheKey, in: dir)
-        }
-    }
-
-    private func isDownloadValid(
-        panicGen: UInt64,
-        token: UInt64
-    ) -> Bool {
-        !Task.isCancelled
-            && panicGeneration == panicGen
-            && Self.cacheState.isCurrent(token: token)
-    }
-
-    /// Removes the decrypted local cache file (both current `v2-` and legacy
-    /// `<p>.<ext>` layouts) and ephemeral RAM buffer for a single encrypted
-    /// remote media attachment and purges decoded image/waveform caches.
-    nonisolated static func removeCachedDecryptedFile(for descriptor: EncryptedRemoteMediaDescriptor) {
-        let scope = cacheScopeKey()
-        guard let hashKey = decryptedCacheKey(for: descriptor) else { return }
-        cacheState.performHashInvalidation(scope: scope, hashKey: hashKey) {
-            clearEphemeralPlaintext(for: descriptor)
-            guard let dir = try? rawEncryptedMediaCacheDirectory(create: false) else { return }
-            removeCandidateDecryptedFiles(for: descriptor, cacheKey: hashKey, in: dir)
-        }
-    }
-
-    /// Encrypts `plaintext` locally with AES-256-GCM and uploads ONLY the opaque
-    /// ciphertext blob to Blossom. Default public BUD-02 servers receive a
-    /// per-attempt throwaway Nostr auth key so encrypted DM/group uploads never
-    /// expose the sender's persistent primary Nostr identity; explicit custom
-    /// `serverURLKey` overrides retain `senderIdentity`.
-    func uploadEncryptedBlob(
-        plaintext: Data,
-        mimeType: String,
-        fileName: String,
-        senderIdentity: NostrIdentity
-    ) async throws -> EncryptedRemoteMediaDescriptor {
-        let generation = panicGeneration
-        guard !plaintext.isEmpty, plaintext.count <= Self.maxEncryptedMediaBytes else {
-            throw BlossomMediaError.payloadTooLarge
-        }
-        guard dependencies.isNetworkActivationAllowed() else {
-            throw BlossomMediaError.networkDisabled
-        }
-        guard await dependencies.awaitTorReady() else {
-            throw BlossomMediaError.torNotReady
-        }
-        guard panicGeneration == generation else {
-            throw CancellationError()
-        }
-        guard dependencies.isNetworkActivationAllowed() else {
-            throw BlossomMediaError.networkDisabled
-        }
-        _ = try resolveUploadTarget(
-            defaultServerURLStrings: Self.defaultEncryptedBlobServerURLStrings
-        )
-
-        let sealed = try await Task.detached(priority: .userInitiated) {
-            try EncryptedRemoteMedia.seal(plaintext: plaintext)
-        }.value
-        guard panicGeneration == generation else {
-            throw CancellationError()
-        }
-        guard dependencies.isNetworkActivationAllowed() else {
-            throw BlossomMediaError.networkDisabled
-        }
-        let target = try resolveUploadTarget(
-            defaultServerURLStrings: Self.defaultEncryptedBlobServerURLStrings
-        )
-
-        let returnedURL = try await performBlossomUpload(
-            body: sealed.ciphertext,
-            sha256Hex: sealed.cipherSha256Hex,
-            contentType: "application/octet-stream",
-            timeoutInterval: 45,
-            makeSenderIdentity: {
-                target.isCustomServer ? senderIdentity : try NostrIdentity.generate()
-            },
-            candidateBaseURLs: target.urls,
-            isCustomServer: target.isCustomServer,
-            expectedPanicGeneration: generation
-        )
-
-        let trimmedName = fileName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let candidateName = trimmedName.isEmpty ? "" : URL(fileURLWithPath: trimmedName).lastPathComponent
-        let cleanName = (candidateName.isEmpty || candidateName == "/" || candidateName == "." || candidateName == "..")
-            ? "media.\(mimeType.lowercased().hasPrefix("audio/") ? "m4a" : "jpg")"
-            : candidateName
-        return EncryptedRemoteMediaDescriptor(
-            v: EncryptedRemoteMediaDescriptor.currentVersion,
-            u: returnedURL.absoluteString,
-            k: Base64URLCoding.encode(sealed.keyData),
-            h: sealed.cipherSha256Hex,
-            p: sealed.plainSha256Hex,
-            m: mimeType,
-            n: cleanName,
-            s: plaintext.count
-        )
-    }
-
-    /// Downloads an encrypted Blossom blob, verifies its ciphertext SHA-256,
-    /// decrypts locally with AES-256-GCM, and verifies its plaintext SHA-256.
-    /// When `allowDiskCache` is false OR Stealth/RAM-only history mode is active
-    /// (`!PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)`), keeps
-    /// the decrypted bytes strictly in memory (`cachedFileURL == nil`).
-    /// `mayWriteDisk` is the caller's own rule. It is asked right before a
-    /// write, because the rule can change while the download waits.
-    func downloadAndDecryptData(
-        _ descriptor: EncryptedRemoteMediaDescriptor,
-        allowDiskCache: Bool = true,
-        mayWriteDisk: (@MainActor () -> Bool)? = nil
-    ) async throws -> (plaintext: Data, cachedFileURL: URL?) {
-        let generation = panicGeneration
-        let scope = Self.cacheScopeKey()
-        guard let hashKey = Self.decryptedCacheKey(for: descriptor) else {
-            throw EncryptedRemoteMediaError.invalidKey
-        }
-        let fileKey = Self.decryptedCacheFileName(for: descriptor)
-        let downloadToken = Self.cacheState.beginDownload(scope: scope, hashKey: hashKey, fileKey: fileKey)
-        defer { Self.cacheState.endDownload(token: downloadToken) }
-        let effectiveAllowDiskCache = allowDiskCache && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
-
-        if effectiveAllowDiskCache,
-           let cached = Self.cachedDecryptedFileURL(for: descriptor) {
-            let cachedData = await Task.detached(priority: .userInitiated) {
-                try? Data(contentsOf: cached)
-            }.value
-            guard isDownloadValid(panicGen: generation, token: downloadToken) else {
-                throw CancellationError()
-            }
-            if let data = cachedData {
-                return (data, cached)
-            }
-        }
-        if let ramCached = Self.cachedEphemeralPlaintext(for: descriptor) {
-            if effectiveAllowDiskCache, mayWriteDisk?() ?? true {
-                guard let localURL = Self.cacheState.performStoreIfCurrent(token: downloadToken, operation: {
-                    Self.precacheDecryptedFile(
-                        plaintext: ramCached,
-                        descriptor: descriptor,
-                        defaults: defaults,
-                        allowDiskCache: true
-                    )
-                }) else {
-                    throw CancellationError()
-                }
-                return (ramCached, localURL)
-            }
-            return (ramCached, nil)
-        }
-
-        guard dependencies.isNetworkActivationAllowed() else {
-            throw BlossomMediaError.networkDisabled
-        }
-        guard await dependencies.awaitTorReady() else {
-            throw BlossomMediaError.torNotReady
-        }
-        guard isDownloadValid(panicGen: generation, token: downloadToken) else {
-            throw CancellationError()
-        }
-        guard dependencies.isNetworkActivationAllowed() else {
-            throw BlossomMediaError.networkDisabled
-        }
-        guard let url = NostrProtocol.validatedRemoteHTTPSURL(descriptor.u) else {
-            throw BlossomMediaError.invalidServerURL
-        }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.timeoutInterval = 45
-
-        let (ciphertext, statusCode) = try await dependencies.performRequest(request, Self.maxDownloadBytes)
-        guard isDownloadValid(panicGen: generation, token: downloadToken) else {
-            throw CancellationError()
-        }
-        guard (200...299).contains(statusCode) else {
-            throw BlossomMediaError.downloadFailed(statusCode)
-        }
-
-        let plaintext = try await Task.detached(priority: .userInitiated) {
-            try EncryptedRemoteMedia.open(ciphertext: ciphertext, descriptor: descriptor)
-        }.value
-        guard isDownloadValid(panicGen: generation, token: downloadToken) else {
-            throw CancellationError()
-        }
-
-        if descriptor.isImage {
-            let validImage = await Task.detached(priority: .userInitiated) {
-                let options = [kCGImageSourceShouldCache: false] as CFDictionary
-                guard let source = CGImageSourceCreateWithData(plaintext as CFData, options) else {
-                    return false
-                }
-                return ImageContainerValidator.validateDimensions(of: source) == nil
-            }.value
-            guard isDownloadValid(panicGen: generation, token: downloadToken) else {
-                throw CancellationError()
-            }
-            guard validImage else {
-                throw BlossomMediaError.invalidImage
-            }
-        }
-
-        guard panicGeneration == generation, !Task.isCancelled else {
-            throw CancellationError()
-        }
-        // Re-evaluate persistence policy after async work so switching into Stealth
-        // Mode mid-download never writes decrypted plaintext to disk.
-        let canWriteDiskNow = allowDiskCache
-            && PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults)
-            && (mayWriteDisk?() ?? true)
-        let testOverrideDir = BlossomMediaCacheTestScope.directoryOverride
-        let defaultsBox = SendableDefaultsRef(defaults)
-        let stored: (wroteDisk: Bool, localURL: URL?)? = await Task.detached(priority: .userInitiated) {
-            let runStore: () -> (wroteDisk: Bool, localURL: URL?)? = {
-                BlossomMediaService.cacheState.performStoreIfCurrent(token: downloadToken) {
-                    if canWriteDiskNow {
-                        let localURL = BlossomMediaService.precacheDecryptedFile(
-                            plaintext: plaintext,
-                            descriptor: descriptor,
-                            defaults: defaultsBox.defaults,
-                            allowDiskCache: true
-                        )
-                        return (true, localURL)
-                    } else {
-                        _ = BlossomMediaService.precacheDecryptedFile(
-                            plaintext: plaintext,
-                            descriptor: descriptor,
-                            defaults: defaultsBox.defaults,
-                            allowDiskCache: false
-                        )
-                        return (false, nil)
-                    }
-                }
-            }
-            if let testOverrideDir {
-                return BlossomMediaCacheTestScope.$directoryOverride.withValue(testOverrideDir) {
-                    runStore()
-                }
-            }
-            return runStore()
-        }.value
-        guard panicGeneration == generation, !Task.isCancelled else {
-            throw CancellationError()
-        }
-        guard let stored else {
-            throw CancellationError()
-        }
-        if stored.wroteDisk {
-            guard let localURL = stored.localURL else {
-                throw BlossomMediaError.invalidResponse
-            }
-            return (plaintext, localURL)
-        }
-        return (plaintext, nil)
-    }
-
-    /// Downloads an encrypted Blossom blob, verifies its ciphertext SHA-256,
-    /// decrypts locally with AES-256-GCM, verifies its plaintext SHA-256, and
-    /// caches the decrypted file when disk persistence is permitted.
-    /// Throws `BlossomMediaError.diskCacheDisabled` before issuing any network
-    /// request when `allowDiskCache` is false or Stealth Mode / RAM-only
-    /// history is active.
-    func downloadAndDecryptBlob(
-        _ descriptor: EncryptedRemoteMediaDescriptor,
-        allowDiskCache: Bool = true,
-        mayWriteDisk: (@MainActor () -> Bool)? = nil
-    ) async throws -> URL {
-        guard allowDiskCache,
-              PrivacyModeSettings.shouldPersistPrivateHistory(in: defaults) else {
-            throw BlossomMediaError.diskCacheDisabled
-        }
-        // Short-circuit disk cache hits without reading multi-MB plaintext into RAM
-        // just to discard it and return the URL.
-        if (mayWriteDisk?() ?? true),
-           let cached = Self.cachedDecryptedFileURL(for: descriptor) {
-            return cached
-        }
-        let (_, localURL) = try await downloadAndDecryptData(
-            descriptor,
-            allowDiskCache: true,
-            mayWriteDisk: mayWriteDisk
-        )
-        guard let localURL else {
-            throw BlossomMediaError.diskCacheDisabled
-        }
-        return localURL
-    }
 }
 
-private final class SendableDefaultsRef: @unchecked Sendable {
+final class SendableDefaultsRef: @unchecked Sendable {
     let defaults: UserDefaults
     init(_ defaults: UserDefaults) {
         self.defaults = defaults

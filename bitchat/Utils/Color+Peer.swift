@@ -7,6 +7,7 @@
 //
 
 import SwiftUI
+import Synchronization
 
 enum PeerColorContrast {
     /// Blue and purple hues (210°–306°) have low perceived luminance at standard HSB
@@ -48,32 +49,33 @@ enum PeerColorContrast {
 extension Color {
     private static let maxPeerColorCacheEntries = 512
 
-    private final class PeerColorCache: @unchecked Sendable {
-        private let lock = NSLock()
-        private var entries: [String: Color] = [:]
-        private var generation: UInt64 = 0
+    private final class PeerColorCache: Sendable {
+        private struct State {
+            var entries: [String: Color] = [:]
+            var generation: UInt64 = 0
+        }
+
+        private let state = Mutex(State())
 
         func lookup(_ key: String) -> (color: Color?, generation: UInt64) {
-            lock.lock()
-            defer { lock.unlock() }
-            return (entries[key], generation)
+            state.withLock { ($0.entries[key], $0.generation) }
         }
 
         func store(_ color: Color, for key: String, expectedGeneration: UInt64) {
-            lock.lock()
-            defer { lock.unlock() }
-            guard generation == expectedGeneration else { return }
-            if entries.count >= Color.maxPeerColorCacheEntries {
-                entries.removeAll(keepingCapacity: true)
+            state.withLock { state in
+                guard state.generation == expectedGeneration else { return }
+                if state.entries.count >= Color.maxPeerColorCacheEntries {
+                    state.entries.removeAll(keepingCapacity: true)
+                }
+                state.entries[key] = color
             }
-            entries[key] = color
         }
 
         func reset() {
-            lock.lock()
-            defer { lock.unlock() }
-            generation &+= 1
-            entries.removeAll(keepingCapacity: false)
+            state.withLock { state in
+                state.generation &+= 1
+                state.entries.removeAll(keepingCapacity: false)
+            }
         }
     }
 
