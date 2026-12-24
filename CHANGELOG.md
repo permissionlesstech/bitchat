@@ -2,6 +2,17 @@
 
 All notable changes to **bitchat** are documented in this file.
 
+## [2.2.5] - 2026-12-23
+
+### Reliability & Swift 6 Concurrency Fixes
+- **Fixed Swift 6 off-main isolation crashes (`SIGTRAP` / `_dispatch_assert_queue_fail`):**
+  - Moved iOS `BGTaskScheduler.shared.register` launch handler registration out of `@MainActor AppDelegate.application(_:didFinishLaunchingWithOptions:)` into a `nonisolated` helper so periodic `BGAppRefreshTask` wakes on BackgroundTasks' background serial queue no longer trip Swift 6 main-actor executor assertions.
+  - Moved `AVAudioInputNode.installTap` closure creation and capture-queue `sync` helpers in `PTTCaptureEngine` out of `@MainActor` methods into `nonisolated` helpers so CoreAudio real-time audio render callbacks never assert MainActor isolation during Push-to-Talk capture.
+  - Wrapped `NostrPeerRouteStore`, `PrivateConversationModel`, and `ChatViewModel` notification observers in `nonisolated` Combine subscriptions so off-main `NotificationCenter` posts hop safely to `@MainActor`.
+- **Note:** `2.2.4` was held back from the App Store after TestFlight soak testing caught the `BGTaskScheduler` background-refresh crash; `2.2.5` supersedes it as the public release.
+
+---
+
 ## [2.2.4] - 2026-12-23
 
 ### Security & Privacy Hardening
