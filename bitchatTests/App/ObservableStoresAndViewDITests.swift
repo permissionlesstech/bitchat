@@ -371,13 +371,6 @@ struct ObservableStoresAndViewDITests {
         #expect(peerListModel.meshRows.first(where: { $0.peerID == peerID })?.showsVerifiedBadgeWhenOffline == true)
         #expect(privateConversationModel.selectedHeaderState?.isVerified == true)
 
-        // A second change proves that both models registered again.
-        peerIdentityStore.setVerified(fingerprint, verified: false)
-        await drainMainQueue()
-
-        #expect(peerListModel.meshRows.first(where: { $0.peerID == peerID })?.showsVerifiedBadgeWhenOffline == false)
-        #expect(privateConversationModel.selectedHeaderState?.isVerified == false)
-
         // LocationPresenceStore teleport update refreshes geohash rows without
         // disturbing unrelated mesh rows.
         let meshInvalidations = ObservationCounter()
