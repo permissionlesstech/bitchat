@@ -253,6 +253,7 @@ public final class PushGatewayRouter: @unchecked Sendable {
             let connectedRelays = connectedRelayCountProvider?() ?? relays
             var health: [String: Any] = [
                 "ok": true,
+                "storage_ok": store.isStorageHealthy,
                 "registered_pubkeys": counts.registered,
                 "owned_pubkeys": counts.owned,
                 "cluster_peers": clusterPeerCountProvider(),
