@@ -21,8 +21,8 @@ extension ChatViewModel {
     func clearGeoDeliveryAcksForPanic() {
         sentGeoDeliveryAcks.removeAll(keepingCapacity: false)
         pendingDeliveryReceipts.removeAll(keepingCapacity: false)
-        let hadPending = !pendingPushHandoffAckIDs.isEmpty
-        pendingPushHandoffAckIDs.removeAll(keepingCapacity: false)
+        let hadPending = !pendingPushHandoffAcks.isEmpty
+        pendingPushHandoffAcks.removeAll(keepingCapacity: false)
         if hadPending {
             notifyReadStateMutated()
         }
@@ -255,10 +255,17 @@ extension ChatViewModel {
         return inserted
     }
 
-    /// Drops the `nostr_` thread records whose thread no longer holds the
-    /// message. Returns the number of records removed.
+    /// Both periodic cleanup and deletion prune receipts whose thread no
+    /// longer holds the message. Return only the number of READs removed.
     @MainActor
-    func pruneStaleThreadReadRecords() -> Int {
+    func pruneStaleThreadReceipts() -> Int {
+        if !pendingPushHandoffAcks.isEmpty {
+            let keptAcks = pendingPushHandoffAcks.filter(hasHandoffMessage)
+            if keptAcks.count != pendingPushHandoffAcks.count {
+                pendingPushHandoffAcks = keptAcks
+                notifyReadStateMutated()
+            }
+        }
         guard !scopedReadReceipts.isEmpty else { return 0 }
         let before = scopedReadReceipts.count
         let kept = scopedReadReceipts.filter { record in
@@ -434,44 +441,56 @@ extension ChatViewModel {
         return appliedAny
     }
 
-    /// Records that `messageID` was pre-inserted via NSE push handoff and still
-    /// needs its initial Nostr `DELIVERED` ACK once relay replay arrives.
+    /// Bound markers to the messages themselves, not a second, smaller cap:
+    /// forgetting a marker while keeping its bubble suppresses the first ACK.
     @MainActor
-    func recordPendingPushHandoffAck(_ messageID: String) {
-        if pendingPushHandoffAckIDs.count >= EncryptedHistoryStore.maxPendingPushHandoffAckIDs,
-           !pendingPushHandoffAckIDs.contains(messageID) {
-            pendingPushHandoffAckIDs.removeAll(keepingCapacity: true)
-        }
-        if pendingPushHandoffAckIDs.insert(messageID).inserted {
+    func recordPendingPushHandoffAck(_ ack: PendingPushHandoffAck) {
+        guard hasHandoffMessage(ack) else { return }
+        if pendingPushHandoffAcks.insert(ack).inserted {
             notifyReadStateMutated()
         }
     }
 
+    /// Records a `DELIVERED` that no transport could send, so the account
+    /// relay replay of the same message still answers it.
     @MainActor
-    func hasPendingPushHandoffAck(_ messageID: String) -> Bool {
-        pendingPushHandoffAckIDs.contains(messageID)
+    func recordOwedDeliveryAck(_ messageID: String) {
+        guard let thread = conversations.directPeerID(forMessageID: messageID),
+              let recipient = currentNostrIdentity()?.publicKeyHex.lowercased(),
+              !hasSentGeoDeliveryAck(messageID, fromIdentity: recipient) else { return }
+        recordPendingPushHandoffAck(PendingPushHandoffAck(
+            threadID: thread.id, messageID: messageID, recipientPubkeyHex: recipient
+        ))
     }
 
-    /// Consumes a pending push-handoff ACK flag for `messageID`, returning `true`
-    /// when a live `DELIVERED` ACK is still owed.
     @MainActor
-    @discardableResult
-    func consumePendingPushHandoffAck(_ messageID: String) -> Bool {
-        guard pendingPushHandoffAckIDs.remove(messageID) != nil else { return false }
+    func hasPendingPushHandoffAck(_ ack: PendingPushHandoffAck) -> Bool {
+        pendingPushHandoffAcks.contains(ack)
+    }
+
+    @MainActor
+    func consumePendingPushHandoffAck(_ ack: PendingPushHandoffAck) -> Bool {
+        guard pendingPushHandoffAcks.remove(ack) != nil else { return false }
         notifyReadStateMutated()
         return true
     }
 
-    /// Restores pending push-handoff ACK IDs from the sealed history snapshot,
-    /// skipping any message not present in `validMessageIDs` or already ACKed
-    /// during this session before async load settled.
     @MainActor
-    func restorePendingPushHandoffAcks(_ ids: [String], validMessageIDs: Set<String>) {
-        guard !ids.isEmpty else { return }
-        let alreadyAckedIDs = Set(sentGeoDeliveryAcks.map(\.messageID))
+    private func hasHandoffMessage(_ ack: PendingPushHandoffAck) -> Bool {
+        conversations.conversationsByID[.directPeer(PeerID(str: ack.threadID))]?
+            .containsMessage(withID: ack.messageID) == true
+    }
+
+    @MainActor
+    func restorePendingPushHandoffAcks(_ records: [PendingPushHandoffAck]) {
         var didMutate = false
-        for id in ids where validMessageIDs.contains(id) && !alreadyAckedIDs.contains(id) {
-            if pendingPushHandoffAckIDs.insert(id).inserted {
+        for var ack in records where hasHandoffMessage(ack) {
+            // Old handoffs were account-only. Never use a location identity's
+            // ACK to discard an account delivery during async history restore.
+            guard let recipient = ack.recipientPubkeyHex ?? currentNostrIdentity()?.publicKeyHex.lowercased(),
+                  !hasSentGeoDeliveryAck(ack.messageID, fromIdentity: recipient) else { continue }
+            ack.recipientPubkeyHex = recipient
+            if pendingPushHandoffAcks.insert(ack).inserted {
                 didMutate = true
             }
         }
@@ -480,22 +499,16 @@ extension ChatViewModel {
         }
     }
 
-    /// Restores pending push-handoff ACK IDs from the sealed history snapshot,
-    /// validating each ID via O(1) store index lookup instead of materializing
-    /// all direct message IDs across every conversation.
     @MainActor
-    func restorePendingPushHandoffAcks(_ ids: [String], isMessagePresent: (String) -> Bool) {
-        guard !ids.isEmpty else { return }
-        let alreadyAckedIDs = sentGeoDeliveryAcks.isEmpty ? Set<String>() : Set(sentGeoDeliveryAcks.map(\.messageID))
-        var didMutate = false
-        for id in ids where isMessagePresent(id) && !alreadyAckedIDs.contains(id) {
-            if pendingPushHandoffAckIDs.insert(id).inserted {
-                didMutate = true
-            }
-        }
-        if didMutate {
-            notifyReadStateMutated()
-        }
+    func migratePendingPushHandoffAcks(from source: PeerID, to destination: PeerID) {
+        guard pendingPushHandoffAcks.contains(where: { $0.threadID == source.id }) else { return }
+        pendingPushHandoffAcks = Set(pendingPushHandoffAcks.compactMap { ack in
+            guard ack.threadID == source.id else { return ack }
+            var moved = ack
+            moved.threadID = destination.id
+            return hasHandoffMessage(moved) ? moved : nil
+        })
+        notifyReadStateMutated()
     }
 
     /// Forgets that read receipts were sent for `ids` so READ acks can be
@@ -644,7 +657,7 @@ extension ChatViewModel {
                 )
             case .direct(let messageID, let peerID):
                 guard self.conversations.directPeerID(forMessageID: messageID) != nil else { return }
-                self.recordPendingPushHandoffAck(messageID)
+                self.recordOwedDeliveryAck(messageID)
                 if let npub = self.messageRouter.nostrTransport?.resolveRecipientNpub(for: peerID),
                    let recipientHex = FavoritesPersistenceService.nostrPubkeyHex(from: npub),
                    let identity = self.currentNostrIdentity() {
@@ -665,29 +678,13 @@ extension ChatViewModel {
     /// message. Returns the number of records removed.
     @MainActor
     func pruneSentReadReceipts(keeping validMessageIDs: Set<String>) -> Int {
-        var didMutate = false
-        if !pendingPushHandoffAckIDs.isEmpty {
-            let beforePending = pendingPushHandoffAckIDs.count
-            pendingPushHandoffAckIDs = pendingPushHandoffAckIDs.filter { id in
-                conversations.directPeerID(forMessageID: id) != nil
-            }
-            if pendingPushHandoffAckIDs.count != beforePending {
-                didMutate = true
-            }
-        }
-        let threadRecordsRemoved = pruneStaleThreadReadRecords()
-        guard !sentReadReceipts.isEmpty else {
-            if didMutate { notifyReadStateMutated() }
-            return threadRecordsRemoved
-        }
+        let threadRecordsRemoved = pruneStaleThreadReceipts()
+        guard !sentReadReceipts.isEmpty else { return threadRecordsRemoved }
         let kept = sentReadReceipts.intersection(validMessageIDs)
         let removed = sentReadReceipts.count - kept.count
         if removed > 0 {
             sentReadReceipts = kept
             withheldReadReceipts.formIntersection(kept)
-            didMutate = true
-        }
-        if didMutate {
             notifyReadStateMutated()
         }
         return removed + threadRecordsRemoved

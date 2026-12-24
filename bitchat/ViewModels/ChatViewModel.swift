@@ -617,11 +617,11 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
     // Single-writer: mutate only via `markGeoDeliveryAckSent(_:fromIdentity:)` below.
     @ObservationIgnored var sentGeoDeliveryAcks: Set<NostrInboundDMKey> = []
 
-    // BitChat message IDs pre-inserted via NSE push handoff that still owe
+    // BitChat messages pre-inserted via NSE push handoff that still owe
     // their initial Nostr `DELIVERED` ACK once live relay replay arrives.
     // Persisted in `EncryptedHistoryStore` so an app restart before relay
     // replay still sends the ACK without re-acking older restored history.
-    @ObservationIgnored var pendingPushHandoffAckIDs: Set<String> = []
+    @ObservationIgnored var pendingPushHandoffAcks: Set<PendingPushHandoffAck> = []
 
     // Track app startup phase to prevent marking old messages as unread
     @ObservationIgnored var isStartupPhase = true
@@ -869,6 +869,8 @@ final class ChatViewModel: SynchronousMessageTransportEventDelegate, CommandCont
                     self.visibleMessagesCache = nil
                 }
                 switch change {
+                case .migrated(.direct(let source), .direct(let destination)):
+                    self.migratePendingPushHandoffAcks(from: source.routingPeerID, to: destination.routingPeerID)
                 case .cleared(.direct(let handle)), .removed(.direct(let handle)):
                     self.privateConversationCoordinator.discardPendingGeohashDMs(for: handle.routingPeerID)
                 case .messageRemoved(.direct, let messageID):

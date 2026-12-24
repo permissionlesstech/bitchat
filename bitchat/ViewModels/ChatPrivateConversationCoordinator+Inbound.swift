@@ -130,7 +130,15 @@ extension ChatPrivateConversationCoordinator {
 
         let inboundKey = NostrInboundDMKey(messageID: messageId, recipientPubkeyHex: id.publicKeyHex)
         let isFirstSeen = markInboundGeoDMSeen(messageId, recipientPubkeyHex: id.publicKeyHex)
-        if !isFirstSeen, !hasDeferredDeliveryAck(for: inboundKey), !context.hasPendingPushHandoffAck(messageId) {
+        if !isFirstSeen,
+           !hasDeferredDeliveryAck(for: inboundKey),
+           !hasPendingPushHandoffAck(
+               messageID: messageId,
+               convKey: convKey,
+               senderPubkey: senderPubkey,
+               recipientPubkeyHex: id.publicKeyHex,
+               isGeohashDM: isGeohashDM
+           ) {
             return
         }
 
@@ -175,9 +183,14 @@ extension ChatPrivateConversationCoordinator {
             // reconnected) or when an earlier gated delivery withheld its ACK;
             // skip redundant ACKs for already-persisted history or BLE-delivered
             // duplicates so reconnects never cause ACK push storms.
-            if context.hasPendingPushHandoffAck(messageId) {
+            let pendingPushAck = PendingPushHandoffAck(
+                threadID: conversationPeerID.id,
+                messageID: messageId,
+                recipientPubkeyHex: id.publicKeyHex.lowercased()
+            )
+            if !isGeohashDM, context.hasPendingPushHandoffAck(pendingPushAck) {
                 if context.isNostrOutboundAllowed && context.isNostrRelayConnected {
-                    if context.consumePendingPushHandoffAck(messageId) {
+                    if context.consumePendingPushHandoffAck(pendingPushAck) {
                         sendDeliveryAckIfNeeded(
                             to: messageId,
                             senderPubKey: senderPubkey,
@@ -299,6 +312,22 @@ extension ChatPrivateConversationCoordinator {
 
     }
 
+    private func hasPendingPushHandoffAck(
+        messageID: String,
+        convKey: PeerID,
+        senderPubkey: String,
+        recipientPubkeyHex: String,
+        isGeohashDM: Bool
+    ) -> Bool {
+        guard !isGeohashDM, let context else { return false }
+        let normalizedRecipient = recipientPubkeyHex.lowercased()
+        return accountConversationAliases(for: convKey, accountPubkey: senderPubkey).contains { alias in
+            context.hasPendingPushHandoffAck(PendingPushHandoffAck(
+                threadID: alias.id, messageID: messageID, recipientPubkeyHex: normalizedRecipient
+            ))
+        }
+    }
+
     /// Immediately appends a BitChat (`bitchat1:`) DM that was already
     /// authenticated and decrypted on-device by `bitchatNotificationServiceExtension`,
     /// without consuming `markInboundGeoDMSeen` or dropping delivery/read ACKs
@@ -311,6 +340,7 @@ extension ChatPrivateConversationCoordinator {
         content: String,
         senderPubkey: String,
         convKey: PeerID,
+        recipientPubkeyHex: String,
         messageTimestamp: Date
     ) -> (conversationPeerID: PeerID, didInsert: Bool) {
         guard let context else { return (convKey, false) }
@@ -362,7 +392,9 @@ extension ChatPrivateConversationCoordinator {
         guard context.appendPrivateMessage(message, to: conversationPeerID) else {
             return (conversationPeerID, false)
         }
-        context.recordPendingPushHandoffAck(messageID)
+        context.recordPendingPushHandoffAck(PendingPushHandoffAck(
+            threadID: conversationPeerID.id, messageID: messageID, recipientPubkeyHex: recipientPubkeyHex.lowercased()
+        ))
         PushNotificationExtensionBridge.recordSeenEventIDs([messageID])
         return (conversationPeerID, true)
     }

@@ -102,9 +102,9 @@ extension EncryptedHistoryStore {
         var scopedReadReceipts: [ScopedReadReceipt]
         /// The subset of `scopedReadReceipts` whose READ was withheld.
         var scopedWithheldReadReceipts: [ScopedReadReceipt]
-        /// BitChat message IDs pre-inserted via NSE push handoff that still owe
+        /// BitChat messages pre-inserted via NSE push handoff that still owe
         /// their initial Nostr `DELIVERED` ACK once live relay replay arrives.
-        var pendingPushHandoffAckIDs: [String]
+        var pendingPushHandoffAcks: [PendingPushHandoffAck]
         /// Deleted message IDs of mesh and Noise-key threads.
         var deletedMessageIDs: [String]
         /// Deleted messages of `nostr_` threads, per thread.
@@ -124,7 +124,7 @@ extension EncryptedHistoryStore {
             withheldReadReceipts: [String] = [],
             scopedReadReceipts: [ScopedReadReceipt] = [],
             scopedWithheldReadReceipts: [ScopedReadReceipt] = [],
-            pendingPushHandoffAckIDs: [String] = [],
+            pendingPushHandoffAcks: [PendingPushHandoffAck] = [],
             deletedMessageIDs: [String] = [],
             deletedThreadMessages: [ThreadTombstone] = [],
             deletedBeforeByKey: [String: Date] = [:]
@@ -141,7 +141,7 @@ extension EncryptedHistoryStore {
             self.withheldReadReceipts = withheldReadReceipts
             self.scopedReadReceipts = scopedReadReceipts
             self.scopedWithheldReadReceipts = scopedWithheldReadReceipts
-            self.pendingPushHandoffAckIDs = pendingPushHandoffAckIDs
+            self.pendingPushHandoffAcks = pendingPushHandoffAcks
             self.deletedMessageIDs = deletedMessageIDs
             self.deletedThreadMessages = deletedThreadMessages
             self.deletedBeforeByKey = deletedBeforeByKey
@@ -160,7 +160,7 @@ extension EncryptedHistoryStore {
             case withheldReadReceipts
             case scopedReadReceipts
             case scopedWithheldReadReceipts
-            case pendingPushHandoffAckIDs
+            case pendingPushHandoffAcks
             case deletedMessageIDs
             case deletedThreadMessages
             case deletedBeforeByKey
@@ -184,16 +184,40 @@ extension EncryptedHistoryStore {
             self.scopedWithheldReadReceipts = try container.decodeIfPresent(
                 [ScopedReadReceipt].self, forKey: .scopedWithheldReadReceipts
             ) ?? []
-            self.pendingPushHandoffAckIDs = try container.decodeIfPresent(
-                [String].self, forKey: .pendingPushHandoffAckIDs
+            self.pendingPushHandoffAcks = try container.decodeIfPresent(
+                [PendingPushHandoffAck].self, forKey: .pendingPushHandoffAcks
             ) ?? []
             self.deletedMessageIDs = try container.decodeIfPresent([String].self, forKey: .deletedMessageIDs) ?? []
             self.deletedThreadMessages = try container.decodeIfPresent(
                 [ThreadTombstone].self, forKey: .deletedThreadMessages
             ) ?? []
             self.deletedBeforeByKey = try container.decodeIfPresent([String: Date].self, forKey: .deletedBeforeByKey) ?? [:]
+            if !container.contains(.pendingPushHandoffAcks) {
+                let legacy = try decoder.container(keyedBy: LegacyKeys.self)
+                let ids = try legacy.decodeIfPresent([String].self, forKey: .pendingPushHandoffAckIDs) ?? []
+                migratePendingPushHandoffAcks(Set(ids))
+            }
             if !container.contains(.scopedReadReceipts) {
                 movePlainReadRecordsIntoNostrThreads()
+            }
+        }
+
+        private enum LegacyKeys: String, CodingKey { case pendingPushHandoffAckIDs }
+
+        /// v2.2.2 saved only bare IDs. Don't guess between account threads
+        /// or attach a marker to a location DM with the same ID.
+        private mutating func migratePendingPushHandoffAcks(_ ids: Set<String>) {
+            guard !ids.isEmpty else { return }
+            var candidates: [String: [String]] = [:]
+            for (thread, messages) in messagesByPeerID where geoDMGeohashByPeerID[thread] == nil {
+                for message in messages where ids.contains(message.id) {
+                    candidates[message.id, default: []].append(thread)
+                }
+            }
+            for (id, threads) in candidates where threads.count == 1 {
+                pendingPushHandoffAcks.append(PendingPushHandoffAck(
+                    threadID: threads[0], messageID: id, recipientPubkeyHex: nil
+                ))
             }
         }
 
@@ -243,7 +267,6 @@ extension EncryptedHistoryStore {
 
     nonisolated static let maxMessagesPerConversation = 500
     nonisolated static let maxDeletedMessageIDs = 512
-    nonisolated static let maxPendingPushHandoffAckIDs = 256
 }
 
 extension EncryptedHistoryStore.Snapshot {

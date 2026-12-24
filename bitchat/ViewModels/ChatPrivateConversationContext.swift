@@ -97,14 +97,15 @@ protocol ChatPrivateConversationContext: ChatIdentityContext, ChatDirectMessageS
         senderPubkey: String?,
         isAccountScoped: Bool
     )
-    /// Records that `messageID` was pre-inserted via NSE push handoff and still
+    /// Records that a message was pre-inserted via NSE push handoff and still
     /// owes its initial Nostr `DELIVERED` ACK once live relay replay arrives.
-    func recordPendingPushHandoffAck(_ messageID: String)
-    func hasPendingPushHandoffAck(_ messageID: String) -> Bool
-    /// Consumes a pending push-handoff ACK flag for `messageID`, returning `true`
+    func recordPendingPushHandoffAck(_ ack: PendingPushHandoffAck)
+    /// Whether `ack` is still recorded as awaiting its initial Nostr `DELIVERED` ACK.
+    func hasPendingPushHandoffAck(_ ack: PendingPushHandoffAck) -> Bool
+    /// Consumes a matching pending push-handoff ACK, returning `true`
     /// when a live `DELIVERED` ACK is still owed.
     @discardableResult
-    func consumePendingPushHandoffAck(_ messageID: String) -> Bool
+    func consumePendingPushHandoffAck(_ ack: PendingPushHandoffAck) -> Bool
     /// Moves the open private chat to `newPeerID` when the current selection is
     /// one of the peer IDs being migrated away.
     func handOffSelectedPrivateChat(from oldPeerIDs: [PeerID], to newPeerID: PeerID)
@@ -252,10 +253,10 @@ extension ChatPrivateConversationContext {
     ) {
         sendGeohashReadReceipt(messageID, toRecipientHex: recipientHex, from: identity)
     }
-    func recordPendingPushHandoffAck(_ messageID: String) {}
-    func hasPendingPushHandoffAck(_ messageID: String) -> Bool { false }
+    func recordPendingPushHandoffAck(_ ack: PendingPushHandoffAck) {}
+    func hasPendingPushHandoffAck(_ ack: PendingPushHandoffAck) -> Bool { false }
     @discardableResult
-    func consumePendingPushHandoffAck(_ messageID: String) -> Bool { false }
+    func consumePendingPushHandoffAck(_ ack: PendingPushHandoffAck) -> Bool { false }
     func boundAccountNostrThreads(forNoiseKey noiseKey: Data) -> [PeerID] {
         nostrKeyMapping.compactMap { thread, pubkey in
             guard thread.isGeoDM,

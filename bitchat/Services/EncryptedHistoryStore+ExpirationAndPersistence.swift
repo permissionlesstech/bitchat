@@ -24,7 +24,7 @@ extension EncryptedHistoryStore {
         withheldReadReceipts: Set<String>,
         scopedReadReceipts: Set<ScopedReadReceipt>,
         scopedWithheldReadReceipts: Set<ScopedReadReceipt>,
-        pendingPushHandoffAckIDs: Set<String>,
+        pendingPushHandoffAcks: Set<PendingPushHandoffAck>,
         now: Date
     ) -> Snapshot {
         var messagesByPeerID: [String: [BitchatMessage]] = [:]
@@ -32,10 +32,9 @@ extension EncryptedHistoryStore {
         var firstUnreadMessageIDByPeerID: [String: String] = [:]
         var mappedKeys: [String: String] = [:]
         var mappedGeohashes: [String: String] = [:]
-        let trackPendingHandoffIDs = !pendingPushHandoffAckIDs.isEmpty
+        let trackPendingHandoffIDs = !pendingPushHandoffAcks.isEmpty
         let trackPlainReadIDs = !sentReadReceipts.isEmpty || !withheldReadReceipts.isEmpty
         let trackScopedReadIDs = !scopedReadReceipts.isEmpty || !scopedWithheldReadReceipts.isEmpty
-        var persistedMessageIDs = Set<String>()
         var plainThreadIDs = Set<String>()
         var persistedIDsByThreadID: [String: Set<String>] = [:]
 
@@ -55,22 +54,21 @@ extension EncryptedHistoryStore {
                 : retained
             let scopedThreadID = ScopedReadReceipt.threadID(for: peerID)
             let recordPlain = trackPlainReadIDs && scopedThreadID == nil
-            let recordScoped = trackScopedReadIDs && scopedThreadID != nil
-            if trackPendingHandoffIDs || recordPlain || recordScoped {
-                var scopedThreadMessageIDs: Set<String>? = recordScoped ? Set<String>(minimumCapacity: bounded.count) : nil
+            // READ records need only `nostr_` threads. A pending push ACK can
+            // belong to any direct thread.
+            let recordThread = trackPendingHandoffIDs || (trackScopedReadIDs && scopedThreadID != nil)
+            if recordPlain || recordThread {
+                var threadMessageIDs = Set<String>(minimumCapacity: recordThread ? bounded.count : 0)
                 for message in bounded {
-                    if trackPendingHandoffIDs {
-                        persistedMessageIDs.insert(message.id)
-                    }
                     if recordPlain {
                         plainThreadIDs.insert(message.id)
                     }
-                    if recordScoped {
-                        scopedThreadMessageIDs?.insert(message.id)
+                    if recordThread {
+                        threadMessageIDs.insert(message.id)
                     }
                 }
-                if let scopedThreadID, let scopedThreadMessageIDs {
-                    persistedIDsByThreadID[scopedThreadID] = scopedThreadMessageIDs
+                if recordThread {
+                    persistedIDsByThreadID[rawPeerID] = threadMessageIDs
                 }
             }
             // `BitchatMessage` is a `Sendable` value type, so `bounded` is
@@ -117,9 +115,8 @@ extension EncryptedHistoryStore {
         let retainedScopedWithheld = scopedWithheldReadReceipts.isEmpty ? [] : ScopedReadReceipt.sorted(ScopedReadReceipt.retained(
             Array(scopedWithheldReadReceipts), messageIDsByThreadID: persistedIDsByThreadID
         ))
-        let retainedPendingPushHandoffAcks = pendingPushHandoffAckIDs.isEmpty ? [] : Array(
-            pendingPushHandoffAckIDs.intersection(persistedMessageIDs).sorted()
-                .suffix(Self.maxPendingPushHandoffAckIDs)
+        let retainedPendingPushHandoffAcks = pendingPushHandoffAcks.isEmpty ? [] : PendingPushHandoffAck.retained(
+            pendingPushHandoffAcks, messageIDsByThreadID: persistedIDsByThreadID
         )
 
         let cutoff = now.addingTimeInterval(-Self.deletedTombstoneTTL)
@@ -139,7 +136,7 @@ extension EncryptedHistoryStore {
             withheldReadReceipts: retainedWithheldReceipts,
             scopedReadReceipts: retainedScopedReceipts,
             scopedWithheldReadReceipts: retainedScopedWithheld,
-            pendingPushHandoffAckIDs: retainedPendingPushHandoffAcks,
+            pendingPushHandoffAcks: retainedPendingPushHandoffAcks,
             deletedMessageIDs: deletedMessageIDs,
             deletedThreadMessages: deletedThreadMessages,
             deletedBeforeByKey: activeDeletedBefore
@@ -248,11 +245,8 @@ extension EncryptedHistoryStore {
         let keptScopedWithheld = ScopedReadReceipt.retained(
             snapshot.scopedWithheldReadReceipts, messageIDsByThreadID: retainedIDsByThreadID
         )
-        let retainedAllMessageIDs = Set(prunedMessages.values.flatMap { $0.map(\.id) })
-        let keptPendingPushHandoffAcks = Array(
-            snapshot.pendingPushHandoffAckIDs
-                .filter { retainedAllMessageIDs.contains($0) }
-                .suffix(maxPendingPushHandoffAckIDs)
+        let keptPendingPushHandoffAcks = PendingPushHandoffAck.retained(
+            snapshot.pendingPushHandoffAcks, messageIDsByThreadID: retainedIDsByThreadID
         )
         let tombstoneCutoff = now.addingTimeInterval(-deletedTombstoneTTL)
         let keptDeletedBefore = snapshot.deletedBeforeByKey.filter { $0.value >= tombstoneCutoff }
@@ -274,7 +268,7 @@ extension EncryptedHistoryStore {
             withheldReadReceipts: keptWithheldReceipts,
             scopedReadReceipts: keptScopedReceipts,
             scopedWithheldReadReceipts: keptScopedWithheld,
-            pendingPushHandoffAckIDs: keptPendingPushHandoffAcks,
+            pendingPushHandoffAcks: keptPendingPushHandoffAcks,
             deletedMessageIDs: keptDeletedIDs,
             deletedThreadMessages: keptDeletedThreadMessages,
             deletedBeforeByKey: keptDeletedBefore
@@ -380,8 +374,8 @@ extension EncryptedHistoryStore {
             Set(disk.scopedWithheldReadReceipts).union(live.scopedWithheldReadReceipts)
         )
         let mergedPendingPushHandoffAcks = Array(
-            Set(disk.pendingPushHandoffAckIDs).union(live.pendingPushHandoffAckIDs)
-        ).sorted()
+            Set(disk.pendingPushHandoffAcks).union(live.pendingPushHandoffAcks)
+        )
 
         return prunedSnapshot(
             Snapshot(
@@ -396,7 +390,7 @@ extension EncryptedHistoryStore {
                 withheldReadReceipts: mergedWithheld,
                 scopedReadReceipts: mergedScoped,
                 scopedWithheldReadReceipts: mergedScopedWithheld,
-                pendingPushHandoffAckIDs: mergedPendingPushHandoffAcks,
+                pendingPushHandoffAcks: mergedPendingPushHandoffAcks,
                 deletedMessageIDs: mergedDeletedIDs,
                 deletedThreadMessages: mergedDeletedThreadMessages,
                 deletedBeforeByKey: mergedDeletedBefore
