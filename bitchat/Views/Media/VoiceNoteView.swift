@@ -1,14 +1,16 @@
+import Observation
 import SwiftUI
 import AVFoundation
 
 /// Loads voice-note waveforms and durations with a monotonic `loadGeneration`
 /// fence (mirroring `BlockRevealImageView`) so rapid URL reuse cannot apply
 /// stale async `WaveformCache` results to a newer voice note.
+@Observable
 @MainActor
-final class VoiceNoteWaveformLoader: ObservableObject {
-    @Published private(set) var waveform: [Float] = []
-    private var loadGeneration: Int = 0
-    private let cache: WaveformCache
+final class VoiceNoteWaveformLoader {
+    private(set) var waveform: [Float] = []
+    @ObservationIgnored private var loadGeneration: Int = 0
+    @ObservationIgnored private let cache: WaveformCache
 
     init(cache: WaveformCache = .shared) {
         self.cache = cache
@@ -101,8 +103,8 @@ struct VoiceNoteView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @ThemedPalette private var palette
-    @StateObject private var playback: VoiceNotePlaybackController
-    @StateObject private var waveformLoader: VoiceNoteWaveformLoader
+    @State private var playback: VoiceNotePlaybackController
+    @State private var waveformLoader: VoiceNoteWaveformLoader
 
     init(
         url: URL,
@@ -117,8 +119,8 @@ struct VoiceNoteView: View {
         self.sendProgress = sendProgress
         self.isLive = isLive
         self.onCancel = onCancel
-        _playback = StateObject(wrappedValue: VoiceNotePlaybackController(url: url))
-        _waveformLoader = StateObject(wrappedValue: VoiceNoteWaveformLoader(cache: waveformCache))
+        _playback = State(initialValue: VoiceNotePlaybackController(url: url))
+        _waveformLoader = State(initialValue: VoiceNoteWaveformLoader(cache: waveformCache))
     }
 
     private var samples: [Float] {

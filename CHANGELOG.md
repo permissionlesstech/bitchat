@@ -2,6 +2,37 @@
 
 All notable changes to **bitchat** are documented in this file.
 
+## [2.2.5] - 2026-12-23
+
+### Reliability & Swift 6 Concurrency Fixes
+- **Fixed Swift 6 off-main isolation crashes (`SIGTRAP` / `_dispatch_assert_queue_fail`):**
+  - Moved iOS `BGTaskScheduler.shared.register` launch handler registration out of `@MainActor AppDelegate.application(_:didFinishLaunchingWithOptions:)` into a `nonisolated` helper so periodic `BGAppRefreshTask` wakes on BackgroundTasks' background serial queue no longer trip Swift 6 main-actor executor assertions.
+  - Moved `AVAudioInputNode.installTap` closure creation and capture-queue `sync` helpers in `PTTCaptureEngine` out of `@MainActor` methods into `nonisolated` helpers so CoreAudio real-time audio render callbacks never assert MainActor isolation during Push-to-Talk capture.
+  - Wrapped `NostrPeerRouteStore`, `PrivateConversationModel`, and `ChatViewModel` notification observers in `nonisolated` Combine subscriptions so off-main `NotificationCenter` posts hop safely to `@MainActor`.
+- **Note:** `2.2.4` was held back from the App Store after TestFlight soak testing caught the `BGTaskScheduler` background-refresh crash; `2.2.5` supersedes it as the public release.
+
+---
+
+## [2.2.4] - 2026-12-23
+
+### Security & Privacy Hardening
+- **Embedded Tor / Arti hardening & xcframework rebuild:** Added per-run constant-time SOCKS5 authentication (`arti_start_authenticated`), ephemeral loopback port binding (`arti_bound_port()`), 300-second idle stream timeouts, true LRU circuit-isolation eviction, `catch_unwind` FFI guards, and wired `arti_go_dormant()` / `arti_wake()` for iOS background suspension with synchronous restart readiness clearing (`#2789`, `#2805`).
+- **Cryptography & identity protection:** Added RFC 7914 `scrypt` key derivation (v2) for encrypted identity backups, zeroizing `SchnorrPrivateKey` and ephemeral ECDH buffers, `signatureV3` group-state hardening, Crew beacon TTL caps, prekey UKS binding, invite co-signature preservation through web redirects, and Nostr identity binding (`#2795`, `#2811`, `#2838`).
+- **Stealth Mode, panic wipe & local storage:** Introduced phase-ordered `PanicWipeRegistry`, unified encrypted disk persistence behind `SealedEnvelopeCodec` and `SealedFileStore`, crypto-shredded Stealth encrypted history keys, encrypted the macOS Blossom media cache with ChaChaPoly, added Share Access Group Keychain bulk-delete fallback, canonicalized iOS media paths, removed the invalid iOS App Group entitlement from macOS, and closed the `UTType(mimeType:)` `.octetStream` MIME allowlist bypass (`#2785`, `#2796`, `#2896`, `#2977`, `#3042`).
+- **Universal Links & Cashu wallet safety:** Switched `FriendInvite` and `CrewInvite` Universal Links to `#`-fragment parameters so invite keys/tokens never transit HTTPS query strings; added Stealth Mode transaction-metadata scrubbing, explicit untrusted-mint confirmation UI, fee overflow checks, and fail-closed NUT-12 DLEQ validation (`#2786`, `#2792`).
+
+### Transports, Push Gateway & Reliability
+- **Tor-compatible default DM relays & Nostr resilience:** Replaced Tor-blocked (`nos.lol`, `offchain.pub`) and `kind 1059` shadow-dropping (`relay.damus.io`) built-in DM relays with four Tor- and clearnet-verified relays (`relay.primal.net`, `relay.ditto.pub`, `nostr.bitcoiner.social`, `nostr.data.haus`), deferred Nostr inbound verify pipeline allocation until WebSocket connection, deferred BLE courier fallback during Nostr relay wakeup, added forged-signature strike quarantine, retried failed WebSocket writes, and settled unsubscribed EOSE waiters (`#2790`, `#2940`, `#3042`, `#3053`).
+- **BLE mesh V3 architecture & reliability:** Completed the compile-time `BLELinkLayer` (`bleQueue`) and `BLEMeshEngine` (`mesh.message`, `handleLinkEvent -> [BLELinkEffect]`) split behind a thin `BLEService` facade; prevented BLE gossip sync self-loopback echoes; added typed Noise `ResetReason` logging; normalized 64-hex Noise peer aliases across BLE handshakes and outbox flushes; replaced nuclear BLE relay queue flushes with admission-time priority shedding; reserved a BLE central slot for fringe peers; and fixed CoreBluetooth restore/scan churn and Noise relay races (`#2692`, `#2787`, `#2896`, `#3042`, `#3059`, `#3061`).
+- **Crash & concurrency fixes:** Migrated all owned targets to **Swift 6 language mode** with complete strict concurrency, replaced locks with `Synchronization.Mutex`, fixed `TorURLSession` invalidation crashes, eliminated `@unchecked Sendable` data races across services, and moved off-main `Timer` / `CADisplayLink` invalidation safely onto the main thread (`#2791`, `#2798`, `#2998`, `#2999`, `#3000`).
+- **Push gateway (`push-gateway/`):** Replaced the blocking POSIX server on Linux with non-blocking SwiftNIO (`NIOHTTP1`), backed `RegistrationStore` with SQLite WAL + HMAC-salted `seenEventIDs`, watched all four new built-in DM relays plus `nos.lol` and `offchain.pub` during rollout, deduplicated concurrent multi-relay verify/rate-limit work, enforced explicit `CLUSTER_SECRET`, and pinned OCI container base images by `@sha256` digest (`#2788`, `#2793`, `#2799`, `#2804`, `#2897`, `#3053`).
+
+### Architecture, Platform Floor, Accessibility & Supply Chain
+- **iOS 18 / macOS 15 modernization & release size:** Raised the deployment floor to **iOS 18.0 / macOS 15.0**, migrated all stores and view models to `@Observable` (eliminating view `.shared` singletons and Combine `@Published` bridges), extracted `BitNostrCore` shared package, decomposed service/coordinator/view monoliths, added a Places tab CoreLocation error/retry banner across all 61 locales, converted `BitchatMessage` to an immutable `Sendable` struct with a bounded `@MainActor` render cache, migrated primary views to Dynamic Type with accessibility identifiers, and trimmed Release binary size (`#2794`, `#2800`, `#2801`, `#2806`, `#2943`, `#2948`, `#2949`, `#2951`, `#2954`, `#2955`, `#2975`, `#2994`, `#2995`, `#2996`, `#2997`, `#3042`).
+- **Verification & release integrity:** Added the iOS `bitchatUITests` XCUITest suite with deterministic `--ui-testing` isolation, enabled macOS host-bundle tests in CI, reconciled specs/docs with shipped behavior, and published the maintainer OpenPGP release-signing key (`6B9DFE27FC3F03A9F0A53345DA12248D2C1D5C1A`) in `docs/keys/bitchat-release-signing.asc` and `docs/VERIFYING-A-BUILD.md` (`#2793`, `#2797`, `#2803`, `#2897`).
+
+---
+
 ## [2.2.3] - 2026-12-20
 
 ### Security & Privacy Hardening
