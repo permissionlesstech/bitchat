@@ -17,7 +17,10 @@ extension CashuWalletStore {
     /// Claims a V3/V4 Cashu bearer token (including multi-mint V3 tokens) into the pocket wallet.
     /// - When offline (or when `attemptOnlineSwap` is false / mint unreachable),
     ///   saves proofs immediately as `.pendingClaim` and verifies NUT-12 DLEQ offline
-    ///   against cached mint keys if available.
+    ///   against cached mint keys if available. A saved proof is pending, not claimed:
+    ///   only the mint can say that it is worth anything.
+    /// - A proof whose secret is a spending condition (NUT-10) is never saved offline,
+    ///   because only whoever meets the condition can redeem it. Online the mint decides.
     /// - When online, immediately executes a NUT-03 swap over Tor so the funds
     ///   are locked to fresh secrets that only this device knows.
     func claimToken(
@@ -159,7 +162,10 @@ extension CashuWalletStore {
             if seenHosts.insert(host).inserted {
                 uniqueHosts.append(host)
             }
-            let mintKeysetsSnapshot = cachedKeysets[token.mintURL]
+            // The mint's signature on a conditional proof says nothing about who may spend it,
+            // so it is not checked offline and the proof is not saved without the mint.
+            let entryIsConditional = newProofs.contains { CashuProtocol.isSpendingConditionSecret($0.secret) }
+            let mintKeysetsSnapshot = entryIsConditional ? nil : cachedKeysets[token.mintURL]
             let entryDLEQVerified: Bool
             if let mintKeysetsSnapshot {
                 entryDLEQVerified = await Task.detached(priority: .userInitiated) {
@@ -298,7 +304,7 @@ extension CashuWalletStore {
                         }
                         persistToDisk()
                         handledEntry = true
-                    } else {
+                    } else if !entryIsConditional {
                         // Offline / Tor warming up / unreachable mint before swap submission: save offline pending swap!
                         SecureLogger.info("CashuWallet: mint unreachable, saving \(amount) \(token.unit) offline pending swap", category: .session)
                     }
@@ -309,6 +315,7 @@ extension CashuWalletStore {
 
             if !handledEntry {
                 guard wipeGeneration == gen else { throw CashuWalletError.storageUnavailable }
+                guard !entryIsConditional else { throw CashuWalletError.conditionalTokenNeedsMint }
                 let savedProofs = proofs
                 let savedTransactions = transactions
                 let savedTrustedMintURLs = trustedMintURLs

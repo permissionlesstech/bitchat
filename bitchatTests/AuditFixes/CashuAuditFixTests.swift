@@ -867,10 +867,13 @@ struct CashuAuditFixTests {
         let dupOffline = try await store.claimToken(variantB, attemptOnlineSwap: false)
         #expect(dupOffline == .alreadyClaimed)
         #expect(store.pendingClaimBalancesByUnit["sat"] == 16)
-        #expect(store.isTokenClaimed(variantB))
+        // Saved offline under either spelling: pending until the mint swaps it, then claimed.
+        #expect(store.isTokenPendingOffline(variantB))
+        #expect(!store.isTokenClaimed(variantB))
 
         await store.syncPendingWithMints()
         #expect(store.spendableBalance(unit: "sat") == 16)
+        #expect(store.isTokenClaimed(variantB))
 
         // 2. Claim a second proof under a trailing-slash/uppercase spelling and verify both pool together for a 48-sat offline send!
         let secondToken = try rawV3(mintSpelling: "HTTPS://MINT.EXAMPLE.COM/", proof: try mint.mintProof(amount: 32))
