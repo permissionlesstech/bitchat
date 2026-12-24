@@ -264,8 +264,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     /// `(BGTask) -> Void` launch block. When `using: nil` is passed,
     /// `BackgroundTasks` invokes the block on a private background serial queue,
     /// where an inherited `@MainActor` check crashes with `_dispatch_assert_queue_fail`.
-    private nonisolated static func registerBackgroundRefreshTask(appDelegate: AppDelegate) {
-        BGTaskScheduler.shared.register(
+    nonisolated static func registerBackgroundRefreshTask(
+        appDelegate: AppDelegate,
+        scheduler: BGTaskScheduler = .shared
+    ) {
+        scheduler.register(
             forTaskWithIdentifier: PushWakeupSettings.bgRefreshTaskIdentifier,
             using: nil
         ) { [weak appDelegate] task in
