@@ -13,9 +13,30 @@ import os.log
 import SwiftUI
 #if os(iOS)
 import UIKit
-#elseif os(macOS)
-import AppKit
 #endif
+
+/// The one file that the debug log sheet shares. Clear and panic wipe delete it.
+enum DebugLogExportFile {
+    static let fileName = "bitchat-debug.log"
+
+    static func write(_ text: String, in directory: URL = FileManager.default.temporaryDirectory) -> URL? {
+        let url = directory.appendingPathComponent(fileName)
+        do {
+            try Data(text.utf8).write(to: url, options: .atomic)
+            return url
+        } catch {
+            return nil
+        }
+    }
+
+    /// Also deletes the `bitchat-debug-<time>.log` files that earlier builds wrote.
+    static func removeAll(in directory: URL = FileManager.default.temporaryDirectory) {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        for name in names where name.hasPrefix("bitchat-debug") && name.hasSuffix(".log") {
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+        }
+    }
+}
 
 /// Debug-only untethered log viewer & exporter backed by `SecureLogger`'s
 /// in-memory ring buffer. Compiled out of Release builds entirely.
@@ -36,13 +57,6 @@ struct DebugLogSheetView: View {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss.SSS"
         f.timeZone = TimeZone.current
-        return f
-    }()
-
-    private static let fileNameFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "yyyyMMdd-HHmmss"
-        f.timeZone = TimeZone(secondsFromGMT: 0)
         return f
     }()
 
@@ -124,6 +138,7 @@ struct DebugLogSheetView: View {
         .onDisappear { exportTask?.cancel() }
         .onChange(of: selectedCategory) { _, _ in refreshExportFile() }
         .onChange(of: filterLevel) { _, _ in refreshExportFile() }
+        .onChange(of: searchText) { _, _ in refreshExportFile() }
     }
 
     private var controlsBar: some View {
@@ -218,8 +233,12 @@ struct DebugLogSheetView: View {
             Spacer()
 
             Button {
+                exportTask?.cancel()
+                exportTask = nil
                 SecureLogger.clearBuffer()
-                reload()
+                DebugLogExportFile.removeAll()
+                entries = []
+                exportURL = nil
             } label: {
                 Text(verbatim: "Clear")
                     .bitchatFont(size: 12)
@@ -276,49 +295,37 @@ struct DebugLogSheetView: View {
         #else
         let device = "unknown"
         #endif
-        return "# bitchat debug log | app=\(version)(\(build)) device=\(device) os=\"\(osVersion)\" filter_level=\(filterLevel.rawValue) filter_category=\(selectedCategory ?? "all")"
+        let textFilter = searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "off" : "on"
+        return "# bitchat debug log | app=\(version)(\(build)) device=\(device) os=\"\(osVersion)\" filter_level=\(filterLevel.rawValue) filter_category=\(selectedCategory ?? "all") filter_text=\(textFilter)"
     }
 
+    /// Copy and Export share exactly the lines that the list shows.
     private func renderedExportText() -> String {
-        SecureLogger.exportLogText(
-            header: exportHeader(),
-            minLevel: filterLevel,
-            category: selectedCategory
-        )
+        SecureLogger.exportLogText(entries: filteredEntries, header: exportHeader())
     }
 
     private func refreshExportFile() {
         exportTask?.cancel()
+        let entriesToExport = filteredEntries
         let header = exportHeader()
-        let level = filterLevel
-        let category = selectedCategory
-        let stamp = Self.fileNameFormatter.string(from: Date())
         exportTask = Task {
-            let writtenURL: URL? = await Task.detached(priority: .utility) {
-                let text = SecureLogger.exportLogText(
-                    header: header,
-                    minLevel: level,
-                    category: category
-                )
-                let url = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("bitchat-debug-\(stamp).log")
-                guard let data = text.data(using: .utf8) else { return nil }
-                try? data.write(to: url, options: .atomic)
-                return url
-            }.value
+            let writeTask = Task.detached(priority: .utility) { () -> URL? in
+                let text = SecureLogger.exportLogText(entries: entriesToExport, header: header)
+                guard !Task.isCancelled else { return nil }
+                return DebugLogExportFile.write(text)
+            }
+            let writtenURL = await withTaskCancellationHandler {
+                await writeTask.value
+            } onCancel: {
+                writeTask.cancel()
+            }
             guard !Task.isCancelled else { return }
             exportURL = writtenURL
         }
     }
 
     private func copyLogsToClipboard() {
-        let text = renderedExportText()
-        #if os(iOS)
-        UIPasteboard.general.string = text
-        #elseif os(macOS)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        #endif
+        ClipboardHelper.copy(renderedExportText())
         copiedFeedback = true
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
