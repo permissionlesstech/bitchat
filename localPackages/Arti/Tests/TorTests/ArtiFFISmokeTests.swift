@@ -14,7 +14,7 @@ struct ArtiFFISmokeTests {
         #expect(ArtiRuntime.live.wake() == -1)
         #expect(ArtiRuntime.live.stop() == -1)
         // Empty `data_dir` returns -2 before claiming IS_RUNNING or spawning Tokio.
-        #expect(ArtiRuntime.live.start("", UInt16(TorProxyDefaults.port)) == -2)
+        #expect(ArtiRuntime.live.start("", 0, "secret") == -2)
         #expect(ArtiRuntime.live.isRunning() == 0)
         #expect(ArtiRuntime.live.bootstrapProgress() == 0)
 
@@ -257,7 +257,7 @@ private final class MockLifecycleRuntimeState: @unchecked Sendable {
 
     func makeRuntime(tempDir: URL, restartCooldown: TimeInterval = 0) -> ArtiRuntime {
         ArtiRuntime(
-            start: { _, _ in self.recordStart() },
+            start: { _, _, _ in self.recordStart() },
             stop: { self.recordStop() },
             isRunning: { self.snapshot().status },
             bootstrapProgress: { self.snapshot().progress },
