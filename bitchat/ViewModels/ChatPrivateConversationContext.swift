@@ -588,10 +588,13 @@ extension ChatViewModel: ChatPrivateConversationContext {
 
     /// Whether we starred the person behind a group member. A group admin writes
     /// the roster and could list a favorite's fingerprint with another signing
-    /// key, so the key must be the one we know for that person.
+    /// key, so the key must be the one we know for that person. Before the first
+    /// Noise session, a friend from an invite has only a pinned key.
     func isStarredMember(_ member: GroupMember) -> Bool {
-        FavoritesPersistenceService.shared.favorite(forFingerprint: member.fingerprint)?.relationship.isFavorite == true
-            && identityManager.authenticatedSigningPublicKey(forFingerprint: member.fingerprint) == member.signingKey
+        let knownSigningKey = identityManager.authenticatedSigningPublicKey(forFingerprint: member.fingerprint)
+            ?? identityManager.signingPublicKey(forFingerprint: member.fingerprint)
+        return FavoritesPersistenceService.shared.favorite(forFingerprint: member.fingerprint)?.relationship.isFavorite == true
+            && knownSigningKey == member.signingKey
     }
 
     func notifyPrivateMessage(from senderName: String, message: String, peerID: PeerID, isCatchUp: Bool) {

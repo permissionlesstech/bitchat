@@ -1480,7 +1480,10 @@ struct ChatViewModelEncryptedHistoryTests {
                 hidePreviewsProvider: { false },
                 isStealthModeProvider: { false }
             )
-            let (vm, _, url, defaults, suiteName) = makeViewModel(notificationService: notifService)
+            let (vm, _, url, defaults, suiteName) = makeViewModel(
+                identityManager: SecureIdentityStateManager(MockKeychain()),
+                notificationService: notifService
+            )
             defer {
                 try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
                 defaults.removePersistentDomain(forName: suiteName)
@@ -1536,10 +1539,23 @@ struct ChatViewModelEncryptedHistoryTests {
                 ))
             }
             #expect(!isStarred(friendKey, signingKey))
+
+            // A friend from an invite has only a pinned key before the first session.
+            let pinnedKey = TestHelpers.generateRandomData(length: 32)
+            vm.identityManager.upsertCryptographicIdentity(
+                fingerprint: friendKey.sha256Fingerprint(),
+                noisePublicKey: friendKey,
+                signingPublicKey: pinnedKey,
+                claimedNickname: nil
+            )
+            #expect(isStarred(friendKey, pinnedKey))
+            #expect(!isStarred(friendKey, otherKey))
+
             for key in [friendKey, strangerKey] {
                 vm.identityManager.bindAuthenticatedSigningPublicKey(signingKey, fingerprint: key.sha256Fingerprint())
             }
             #expect(isStarred(friendKey, signingKey))
+            #expect(!isStarred(friendKey, pinnedKey))
             #expect(!isStarred(friendKey, otherKey))
             #expect(!isStarred(strangerKey, signingKey))
         }
