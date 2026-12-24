@@ -17,6 +17,55 @@ import SwiftUI
 import Testing
 @testable import bitchat
 
+#if !os(iOS)
+struct PlaceFeedLocalImageFileTests {
+
+    private func makeFile(byteCount: Int64) throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("place-feed-image-\(UUID().uuidString).jpg")
+        #expect(FileManager.default.createFile(atPath: url.path, contents: nil))
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.truncate(atOffset: UInt64(byteCount))
+        try handle.close()
+        return url
+    }
+
+    @Test("A picked image file above the limit fails with payloadTooLarge")
+    func fileAboveLimitIsRejectedWithAReason() throws {
+        let url = try makeFile(byteCount: PlaceFeedLocalImageFile.maxBytes + 1)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        #expect(throws: BlossomMediaError.payloadTooLarge) {
+            try PlaceFeedLocalImageFile.load(from: url)
+        }
+    }
+
+    @Test("A picked image file at the limit is read")
+    func fileAtLimitIsRead() throws {
+        let url = try makeFile(byteCount: PlaceFeedLocalImageFile.maxBytes)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let data = try PlaceFeedLocalImageFile.load(from: url)
+        #expect(Int64(data.count) == PlaceFeedLocalImageFile.maxBytes)
+    }
+
+    @Test("An empty or missing image file fails with invalidImage")
+    func emptyOrMissingFileIsRejectedWithAReason() throws {
+        let empty = try makeFile(byteCount: 0)
+        defer { try? FileManager.default.removeItem(at: empty) }
+        let missing = FileManager.default.temporaryDirectory
+            .appendingPathComponent("place-feed-image-missing-\(UUID().uuidString).jpg")
+
+        #expect(throws: BlossomMediaError.invalidImage) {
+            try PlaceFeedLocalImageFile.load(from: empty)
+        }
+        #expect(throws: BlossomMediaError.invalidImage) {
+            try PlaceFeedLocalImageFile.load(from: missing)
+        }
+    }
+}
+#endif
+
 struct PlaceFeedProtocolTests {
 
     @Test
