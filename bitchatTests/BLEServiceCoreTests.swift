@@ -1313,52 +1313,75 @@ struct BLEServiceCoreTests {
 
     @Test
     func panicReset_clearsRequestSyncMediaAdmissionsLogLimiterAndDiscoveryRetries() {
-        let ble = makeService()
         let prePanicPeer = PeerID(str: "1122334455667788")
+        let broadcastOnlyPeer = PeerID(str: "8877665544332211")
         let now = Date()
+        let clockInstant = ContinuousClock.now
 
-        ble.requestSyncManager.registerRequest(to: prePanicPeer)
-        ble.requestSyncManager.registerBroadcastRequest()
-        #expect(ble.requestSyncManager.debugPendingRequestCount == 1)
-        #expect(ble.requestSyncManager.isValidResponse(from: prePanicPeer, isRSR: true))
+        func assertClearsAllEphemeralStores(
+            _ performReset: (BLEService) -> Void,
+            cleanup: (BLEService) -> Void = { _ in }
+        ) {
+            let ble = makeService()
+            defer { cleanup(ble) }
+            ble.requestSyncManager.registerRequest(to: prePanicPeer)
+            ble.requestSyncManager.registerBroadcastRequest()
+            #expect(ble.requestSyncManager.debugPendingRequestCount == 1)
+            #expect(ble.requestSyncManager.isValidResponse(from: prePanicPeer, isRSR: true))
+            #expect(ble.requestSyncManager.isValidResponse(from: broadcastOnlyPeer, isRSR: true))
 
-        #expect(ble._test_beginPrivateMediaAdmission("active-pre-panic", now: now))
-        ble.engine.privateMediaTransferAdmissions.cancel("cancelled-pre-panic", now: now)
-        #expect(ble._test_privateMediaAdmissionEntryCount() == 2)
+            #expect(ble._test_beginPrivateMediaAdmission("active-pre-panic", now: now))
+            ble.engine.privateMediaTransferAdmissions.cancel("cancelled-pre-panic", now: now)
+            #expect(ble._test_privateMediaAdmissionEntryCount() == 2)
 
-        #expect(ble.engine.logRateLimiter.shouldLog(key: "valid-rsr:\(prePanicPeer.id)", now: now))
-        #expect(!ble.engine.logRateLimiter.shouldLog(key: "valid-rsr:\(prePanicPeer.id)", now: now))
+            #expect(ble.engine.logRateLimiter.shouldLog(key: "valid-rsr:\(prePanicPeer.id)", now: now))
+            #expect(!ble.engine.logRateLimiter.shouldLog(key: "valid-rsr:\(prePanicPeer.id)", now: now))
 
-        let firstDelay = ble.bleQueue.sync {
-            ble.nextServiceDiscoveryRetryDelay(forPeripheralID: "periph-pre-panic")
+            let escalatedDelay = ble.bleQueue.sync { () -> TimeInterval? in
+                _ = ble.engine.linkLayer.pendingPeripheralWrites.enqueue(
+                    data: Data([0x01, 0x02]),
+                    for: "periph-pre-panic",
+                    priority: .high,
+                    capBytes: 1024
+                )
+                _ = ble.engine.linkLayer.subscriptionAnnounceLimiter.decision(
+                    for: "central-pre-panic",
+                    now: clockInstant
+                )
+                ble.engine.linkLayer.postSubscribeAnnouncePendingPeripherals.insert("periph-pre-panic")
+                _ = ble.nextServiceDiscoveryRetryDelay(forPeripheralID: "periph-pre-panic")
+                return ble.nextServiceDiscoveryRetryDelay(forPeripheralID: "periph-pre-panic")
+            }
+            #expect(escalatedDelay == 1.0)
+
+            performReset(ble)
+
+            #expect(ble.requestSyncManager.debugPendingRequestCount == 0)
+            #expect(!ble.requestSyncManager.isValidResponse(from: prePanicPeer, isRSR: true))
+            #expect(!ble.requestSyncManager.isValidResponse(from: broadcastOnlyPeer, isRSR: true))
+            #expect(ble._test_privateMediaAdmissionEntryCount() == 0)
+            #expect(ble._test_beginPrivateMediaAdmission("cancelled-pre-panic", now: now))
+            ble._test_finishPrivateMediaAdmission("cancelled-pre-panic")
+            #expect(ble.engine.logRateLimiter.shouldLog(key: "valid-rsr:\(prePanicPeer.id)", now: now))
+
+            let postResetDelay = ble.bleQueue.sync { () -> TimeInterval? in
+                #expect(ble.engine.linkLayer.pendingPeripheralWrites.isEmpty)
+                #expect(ble.engine.linkLayer.subscriptionAnnounceLimiter.trackedCentralCount == 0)
+                #expect(ble.engine.linkLayer.postSubscribeAnnouncePendingPeripherals.isEmpty)
+                return ble.nextServiceDiscoveryRetryDelay(forPeripheralID: "periph-pre-panic")
+            }
+            #expect(postResetDelay == 0.5)
         }
-        #expect(firstDelay == 0.5)
 
-        ble.resetIdentityForPanic(currentNickname: "anon", restartServices: false)
-
-        #expect(ble.requestSyncManager.debugPendingRequestCount == 0)
-        #expect(!ble.requestSyncManager.isValidResponse(from: prePanicPeer, isRSR: true))
-        #expect(ble._test_privateMediaAdmissionEntryCount() == 0)
-        #expect(ble._test_beginPrivateMediaAdmission("cancelled-pre-panic", now: now))
-        #expect(ble.engine.logRateLimiter.shouldLog(key: "valid-rsr:\(prePanicPeer.id)", now: now))
-        let postResetDelay = ble.bleQueue.sync {
-            ble.nextServiceDiscoveryRetryDelay(forPeripheralID: "periph-pre-panic")
+        assertClearsAllEphemeralStores { ble in
+            ble.resetIdentityForPanic(currentNickname: "anon", restartServices: false)
         }
-        #expect(postResetDelay == 0.5)
 
         // Emergency suspension before a full panic reset clears the same state immediately.
-        ble.requestSyncManager.registerRequest(to: prePanicPeer)
-        #expect(!ble.engine.logRateLimiter.shouldLog(key: "valid-rsr:\(prePanicPeer.id)", now: now))
-        ble.suspendForPanicReset()
-        #expect(ble.requestSyncManager.debugPendingRequestCount == 0)
-        #expect(!ble.requestSyncManager.isValidResponse(from: prePanicPeer, isRSR: true))
-        #expect(ble._test_privateMediaAdmissionEntryCount() == 0)
-        #expect(ble.engine.logRateLimiter.shouldLog(key: "valid-rsr:\(prePanicPeer.id)", now: now))
-        let postSuspendDelay = ble.bleQueue.sync {
-            ble.nextServiceDiscoveryRetryDelay(forPeripheralID: "periph-pre-panic")
-        }
-        #expect(postSuspendDelay == 0.5)
-        ble.completePanicReset(restartServices: false)
+        assertClearsAllEphemeralStores(
+            { $0.suspendForPanicReset() },
+            cleanup: { $0.completePanicReset(restartServices: false) }
+        )
     }
 
     @Test
