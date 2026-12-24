@@ -915,6 +915,47 @@ struct CashuTokenDecoderTests {
         #expect("cashuAshort".extractCashuLinks().isEmpty)
     }
 
+    /// `-` is also punctuation. One typed right after a token is not part of
+    /// it, and the token does not decode with it.
+    @Test func detectionLeavesOutDashesTypedAfterAToken() throws {
+        // Three secret lengths give the three base64url tail lengths.
+        let v4Tokens = try (0..<3).map { extra in
+            try CashuProtocol.encodeV4Token(CashuToken(
+                mintURL: "https://mint.example.com",
+                unit: "sat",
+                memo: nil,
+                proofs: [CashuProof(
+                    id: "00ad268c4d1f5826",
+                    amount: 8,
+                    secret: "secret" + String(repeating: "x", count: extra),
+                    C: "02" + String(repeating: "ab", count: 32)
+                )]
+            ))
+        }
+        #expect(Set(v4Tokens.map { ($0.utf8.count - 6) % 4 }) == [0, 2, 3])
+        let v3Token = makeV3Token(entries: [("https://mint.example.com", [8])])
+
+        for token in v4Tokens + [v3Token] {
+            for dashes in ["-", "--", "---", String(repeating: "-", count: 40)] {
+                #expect(CashuTokenDecoder.decode(token + dashes)?.amount == nil)
+                for message in [
+                    "\(token)\(dashes)",
+                    "\(token)\(dashes) thanks",
+                    "cashu:\(token)\(dashes) enjoy!"
+                ] {
+                    #expect(message.extractCashuLinks() == [token], "\(message)")
+                }
+            }
+        }
+    }
+
+    /// With no decodable token on either side of the dash, the match stays
+    /// as it is.
+    @Test func detectionKeepsTheDashWhenNothingDecodes() {
+        let undecodable = "cashuB" + String(repeating: "x", count: 46) + "-"
+        #expect("pay \(undecodable) now".extractCashuLinks() == [undecodable])
+    }
+
     /// A token from bitchat's own V4 encoder whose text ends in `-`. With no
     /// DLEQ, the encoder ends the payload with the proof's `C` bytes, so when
     /// the payload is a whole number of 3-byte groups the last character is
