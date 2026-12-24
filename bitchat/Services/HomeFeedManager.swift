@@ -340,11 +340,11 @@ final class HomeFeedManager {
         _ = metadataRevision
         var ids = Set<String>()
         if let gh = item.savedPlaceGeohash, let manager = placeManagers[gh] {
-            for r in manager.replies(forRootID: item.id) where !blocked.contains(r.pubkey.lowercased()) {
+            for r in manager.replies(forRootID: item.id) where blocked.isEmpty || !blocked.contains(r.pubkey.lowercased()) {
                 ids.insert(r.id)
             }
         }
-        for r in followingRepliesByRootID[item.id] ?? [] where !blocked.contains(r.pubkey.lowercased()) {
+        for r in followingRepliesByRootID[item.id] ?? [] where blocked.isEmpty || !blocked.contains(r.pubkey.lowercased()) {
             ids.insert(r.id)
         }
         return ids.count
@@ -398,6 +398,7 @@ final class HomeFeedManager {
             sort: sort,
             filter: filter,
             query: query,
+            blockedPubkeys: blockedPubkeys,
             replyCount: { id in
                 guard let item = lookup[id] else { return 0 }
                 return self.replyCount(for: item, excludingAuthors: blockedPubkeys)

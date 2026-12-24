@@ -202,7 +202,7 @@ struct PlaceFeedManagerTests {
         #expect(manager.notes.count == 1)
         #expect(manager.notes.first?.id == rootEvent.id)
         #expect(manager.replyCount(forRootID: rootEvent.id) == 2)
-        #expect(manager.replyCount(forRootID: rootEvent.id, excludingAuthors: [laterReply.pubkey.lowercased()]) == (laterReply.pubkey == earlierReply.pubkey ? 0 : 1))
+        #expect(manager.replyCount(forRootID: rootEvent.id, excludingAuthors: [laterReply.pubkey.lowercased()]) == 1)
         #expect(manager.replies(forRootID: rootEvent.id).map(\.content) == ["first reply", "second reply"])
     }
 

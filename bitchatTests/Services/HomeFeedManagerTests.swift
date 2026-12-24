@@ -155,6 +155,8 @@ struct HomeFeedManagerTests {
 
         // Scope filtering: following has 2, savedPlaces has 0, query filters by text.
         #expect(manager.filteredItems(scope: .following, sort: .latest, filter: .all).count == 2)
+        let ranked = manager.filteredItems(scope: .following, sort: .top, filter: .all, blockedPubkeys: [reply.pubkey.lowercased()])
+        #expect(ranked.map(\.id) == [permanentRoot.id, expiringRoot.id])
         #expect(manager.filteredItems(scope: .savedPlaces, sort: .latest, filter: .all).isEmpty)
         #expect(manager.filteredItems(scope: .all, sort: .latest, filter: .all, query: "antennas").map(\.id) == [permanentRoot.id])
 
