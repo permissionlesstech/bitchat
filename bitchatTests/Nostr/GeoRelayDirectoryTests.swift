@@ -454,6 +454,99 @@ final class GeoRelayDirectoryTests: XCTestCase {
         XCTAssertEqual(harness.fileStore.dataByURL[harness.cacheURL], Data(recovered.utf8))
     }
 
+    /// The saved list loads before the bundled one, so an app update does not
+    /// replace an old saved list. That device must still accept a list that a
+    /// fresh install of the same app version accepts.
+    func test_prefetchIfNeeded_acceptsListThatOnlyTheBundledListVouchesFor() async {
+        let remote = """
+        relay url,lat,lon
+        kept-one.example,1,1
+        kept-two.example,2,2
+        new.example,3,3
+        """
+        let harness = makeHarness(
+            cacheCSV: """
+            relay url,lat,lon
+            old-one.example,7,7
+            old-two.example,8,8
+            old-three.example,9,9
+            """,
+            bundleCSV: """
+            relay url,lat,lon
+            kept-one.example,1,1
+            kept-two.example,2,2
+            dropped.example,4,4
+            """,
+            fetchCSV: remote,
+            validationPolicy: halfRetainedPolicy
+        )
+        let directory = GeoRelayDirectory(dependencies: harness.dependencies)
+        XCTAssertEqual(directory.entries.first?.host, "old-one.example")
+
+        directory.prefetchIfNeeded()
+
+        let saved = directory.entries
+        let finished = await waitUntil {
+            directory.entries != saved || directory.debugRetryAttempt > 0
+        }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(directory.debugRetryAttempt, 0)
+        XCTAssertEqual(directory.entries.map(\.host), ["kept-one.example", "kept-two.example", "new.example"])
+        XCTAssertEqual(harness.fileStore.dataByURL[harness.cacheURL], Data(remote.utf8))
+    }
+
+    func test_prefetchIfNeeded_rejectsListThatNoLocalListVouchesFor() async {
+        let recovered = """
+        relay url,lat,lon
+        saved-one.example,1,1
+        saved-two.example,2,2
+        new.example,6,6
+        """
+        let bundles: [String?] = [
+            "relay url,lat,lon\nbundled-one.example,3,3\nbundled-two.example,4,4",
+            "invalid",
+            nil
+        ]
+        for bundle in bundles {
+            let harness = makeHarness(
+                cacheCSV: """
+                relay url,lat,lon
+                saved-one.example,1,1
+                saved-two.example,2,2
+                saved-three.example,3,3
+                """,
+                bundleCSV: bundle,
+                fetchResults: [
+                    .success(Data("relay url,lat,lon\nattacker.example,9,9\n".utf8)),
+                    .success(Data(recovered.utf8))
+                ],
+                validationPolicy: halfRetainedPolicy
+            )
+            let directory = GeoRelayDirectory(dependencies: harness.dependencies)
+            let saved = directory.entries
+
+            directory.prefetchIfNeeded()
+
+            // The first list that replaces the saved one must be the second
+            // response, not the first.
+            let replaced = await waitUntil { directory.entries != saved }
+            XCTAssertTrue(replaced)
+            XCTAssertTrue(directory.entries.contains { $0.host == "new.example" }, bundle ?? "no bundle")
+            let retryDelays = await harness.retryRecorder.recordedDelays()
+            XCTAssertEqual(retryDelays, [5], bundle ?? "no bundle")
+        }
+    }
+
+    private var halfRetainedPolicy: GeoRelayDirectoryValidationPolicy {
+        GeoRelayDirectoryValidationPolicy(
+            maximumBytes: 64 * 1024,
+            maximumRows: 1_000,
+            maximumEntries: 1_000,
+            minimumRemoteEntries: 1,
+            minimumRetainedFraction: 0.5
+        )
+    }
+
     func test_observers_triggerPrefetchesForTorReadyAndAppActivation() async {
         let activeNotification = Notification.Name("GeoRelayDirectoryTests.didBecomeActive")
         let harness = makeHarness(
