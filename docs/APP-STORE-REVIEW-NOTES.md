@@ -1,6 +1,6 @@
-# App Store Review Notes — bitchat 2.2.4
+# App Store Review Notes — bitchat 2.2.5
 
-Technical context for capabilities, permissions, and privacy controls in **bitchat 2.2.4** (iOS 18+ / macOS 15+).
+Technical context for capabilities, permissions, and privacy controls in **bitchat 2.2.5** (iOS 18+ / macOS 15+).
 
 ## 1. Account-Free Usage & Testing Without Credentials
 - **No sign-in or demo account required.** Keys are generated locally on first launch.
