@@ -414,11 +414,28 @@ final class ChatGroupCoordinator {
               keyDelivery.distributeRotation(for: rotated, key: newKey, change: .remove(member)) else {
             return .error(message: String(localized: "system.group.rotate_failed", comment: "Error when rotating the group key fails"))
         }
+        dropDepartedMembersFromRadar(previous: group.members, current: rotated.members, groupID: group.groupID)
         return .success(message: String(
             format: String(localized: "system.group.removed_member", comment: "System message after removing a member and rotating the key; placeholder is the nickname"),
             locale: .current,
             member.nickname
         ))
+    }
+
+    /// Radio fixes are shared by all groups, so one stays while the member is
+    /// still in another group.
+    private func dropDepartedMembersFromRadar(previous: [GroupMember], current: [GroupMember], groupID: Data) {
+        guard let context else { return }
+        let remaining = Set(current.map(\.fingerprint))
+        for member in previous where !remaining.contains(member.fingerprint) {
+            crewRadarStore.removePin(forFingerprint: member.fingerprint, in: groupID)
+            let isInAnotherGroup = context.groupStore.groups.contains {
+                $0.groupID != groupID && $0.isMember(fingerprint: member.fingerprint)
+            }
+            if !isInAnotherGroup {
+                crewRadarStore.removeUWBSample(forFingerprint: member.fingerprint)
+            }
+        }
     }
 
     private func performLeaveGroup(_ group: BitchatGroup, closeChatAlways: Bool) -> CommandResult {
@@ -715,6 +732,11 @@ private extension ChatGroupCoordinator {
             SecureLogger.error("Failed to store group state for \(trimmedName)", category: .session)
             return
         }
+        dropDepartedMembersFromRadar(
+            previous: existing?.members ?? [],
+            current: sanitizedGroup.members,
+            groupID: state.groupID
+        )
 
         if replacedConcurrentKey {
             messages.discardSupersededMessages(forGroupID: state.groupID)

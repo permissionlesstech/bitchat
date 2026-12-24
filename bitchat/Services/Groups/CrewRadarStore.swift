@@ -179,6 +179,20 @@ final class CrewRadarStore {
         }
     }
 
+    /// Drops the pins and check-ins of one member in every group.
+    func removePins(forFingerprint fingerprint: String) {
+        for (groupID, pins) in pinsByGroupID where pins[fingerprint] != nil {
+            pinsByGroupID[groupID]?.removeValue(forKey: fingerprint)
+        }
+        rescheduleExpiryTimerIfNeeded()
+    }
+
+    /// Drops the pin and check-in of a member who left `groupID`.
+    func removePin(forFingerprint fingerprint: String, in groupID: Data) {
+        guard pinsByGroupID[groupID]?.removeValue(forKey: fingerprint) != nil else { return }
+        rescheduleExpiryTimerIfNeeded()
+    }
+
     func recordTelemetry(
         groupID: Data,
         memberFingerprint: String,
