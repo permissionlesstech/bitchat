@@ -41,6 +41,7 @@ There is a **Tor Routing** toggle in Settings, persisted under `networkActivatio
 Turning Tor off is a real change in exposure, not a performance tweak. Every fail-closed guard is conditioned on the preference, so with it off:
 
 - relay WebSockets connect directly, and every relay operator sees the device IP — including relays carrying private messages;
+- a relay that holds the account's inbox subscription sees the outgoing gift wraps and acks arrive from the same IP address, so it can link each one to the account that sent it. With Tor on they leave on a circuit of their own (`giftWrapSend`, and `ownKeyGiftWrapSend` for linked-device copies), apart from the `.nostrDM` circuit that names the account key;
 - Blossom media fetches (still tap-to-load), Cashu mint requests, push webhook registration, and the geo-relay directory fetch also go direct.
 
 The settings UI states this while the toggle is off.
