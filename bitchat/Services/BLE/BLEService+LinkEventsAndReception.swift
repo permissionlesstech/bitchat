@@ -927,7 +927,7 @@ extension BLEService {
            linkBoundPeerID != claimedSenderID,
            linkAuth.isAuthenticated(link, for: linkBoundPeerID),
            verifiedDirectAnnounceOwners.value(for: messageID, now: Date()) == claimedSenderID {
-            rebindLink(link, afterVerifiedDirectAnnounceFrom: claimedSenderID)
+            rebindLinkAfterVerifiedDirectAnnounce(link, to: claimedSenderID)
         }
         let priorIngressPeers = ingressLinks.allPeerIDs(forMessageID: messageID)
         guard recordIngressIfNew(messageID: messageID, link: link, peerID: context.receivedFromPeerID) else {

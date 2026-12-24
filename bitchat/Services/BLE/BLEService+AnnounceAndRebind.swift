@@ -137,10 +137,10 @@ extension BLEService {
 
     func rebindLinkAfterVerifiedDirectAnnounce(_ packet: BitchatPacket, to peerID: PeerID) {
         guard let link = ingressLinks.link(for: packet) else { return }
-        rebindLink(link, afterVerifiedDirectAnnounceFrom: peerID)
+        rebindLinkAfterVerifiedDirectAnnounce(link, to: peerID)
     }
 
-    func rebindLink(_ link: BLEIngressLinkID, afterVerifiedDirectAnnounceFrom peerID: PeerID) {
+    func rebindLinkAfterVerifiedDirectAnnounce(_ link: BLEIngressLinkID, to peerID: PeerID) {
         let linkUUID: String
         let previousPeerID: PeerID?
         switch link {

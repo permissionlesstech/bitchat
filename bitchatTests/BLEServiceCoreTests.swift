@@ -513,6 +513,15 @@ struct BLEServiceCoreTests {
         #expect(ble._test_linkBinding(siblingLink) == oldPeerID)
         #expect(ble._test_isNoiseAuthenticatedCentral("central-authenticated", for: oldPeerID))
         #expect(ble._test_knownPeerIDs().contains(oldPeerID))
+
+        // The authenticated link goes away. The refusal used no rebind
+        // allowance, so the sibling may rotate at once.
+        ble.messageQueue.sync {
+            ble.handleLinkEvent(.centralLinkEnded(centralUUID: "central-authenticated"))
+        }
+        let rotated = try signedAnnounce(by: makeNoiseService())
+        ble._test_ingestFrame(rotated.packet, link: siblingLink)
+        #expect(ble._test_linkBinding(siblingLink) == rotated.peerID)
     }
 
     @Test
@@ -540,26 +549,17 @@ struct BLEServiceCoreTests {
         ble._test_ingestFrame(rotated.packet, link: authenticatedLink)
         ble._test_markNoiseAuthenticatedCentral("central-authenticated", to: rotated.peerID)
         #expect(ble._test_linkBinding(siblingLink) == nil)
+        // The sibling joins the new identity without using its rebind
+        // allowance, so only the retired announce owners protect it below.
+        ble._test_ingestFrame(rotated.packet, link: siblingLink)
+        ble._test_markNoiseAuthenticatedCentral("central-sibling", to: rotated.peerID)
+        #expect(ble._test_linkBinding(siblingLink) == rotated.peerID)
 
-        ble._test_ingestFrame(oldAnnounce, link: authenticatedLink)
         ble._test_ingestFrame(oldAnnounce, link: siblingLink)
 
         #expect(ble._test_linkBinding(authenticatedLink) == rotated.peerID)
-        #expect(ble._test_linkBinding(siblingLink) == nil)
-        #expect(!ble._test_knownPeerIDs().contains(oldPeerID))
-    }
-
-    @Test
-    func refusedSiblingRotationLeavesTheRebindAllowanceUnused() throws {
-        let (ble, oldPeerID, _) = try makeServiceWithSiblingLinks()
-        ble._test_ingestFrame(try signedAnnounce(by: makeNoiseService()).packet, link: siblingLink)
-        #expect(ble._test_linkBinding(siblingLink) == oldPeerID)
-
-        // The authenticated link goes away, so the sibling may rotate at once.
-        ble.onEngine { ble.linkAuth.retireLink(authenticatedLink) }
-        let rotated = try signedAnnounce(by: makeNoiseService())
-        ble._test_ingestFrame(rotated.packet, link: siblingLink)
         #expect(ble._test_linkBinding(siblingLink) == rotated.peerID)
+        #expect(!ble._test_knownPeerIDs().contains(oldPeerID))
     }
 
     @Test
