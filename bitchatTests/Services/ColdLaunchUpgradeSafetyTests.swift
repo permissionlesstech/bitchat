@@ -267,6 +267,119 @@ final class ColdLaunchUpgradeSafetyTests: XCTestCase {
         XCTAssertEqual(reloaded.noisePublicKey(forNostrPubkey: pubkey), noise)
     }
 
+    func test_nostrPeerRouteStore_unreadableDirectoryKeepsStoredRoutes() async throws {
+        let keychain = MockKeychain()
+        let dir = makeTempDir()
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let url = dir.appendingPathComponent("peer_routes.sealed")
+        let stored = Data(repeating: 0x51, count: 32)
+        let lockedUpsert = Data(repeating: 0x52, count: 32)
+        let laterUpsert = Data(repeating: 0x53, count: 32)
+        let seed = NostrPeerRouteStore(keychain: keychain, fileURL: url)
+        XCTAssertTrue(seed.upsert(noisePublicKey: stored, nostrPubkey: String(repeating: "d", count: 64), nickname: "alice"))
+        AppSupportFileStore.drainPendingWrites()
+
+        // `stat` fails with EACCES, so `fileExists` says "no file" for a file that exists.
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: dir.path)
+        let store = NostrPeerRouteStore(keychain: keychain, fileURL: url, loadSynchronously: false)
+        let settled = await TestHelpers.waitUntil { store.isInitialLoadSettled }
+        XCTAssertTrue(settled)
+        XCTAssertTrue(store.upsert(noisePublicKey: lockedUpsert, nostrPubkey: String(repeating: "e", count: 64), nickname: "bob"))
+        AppSupportFileStore.drainPendingWrites()
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        XCTAssertTrue(store.upsert(noisePublicKey: laterUpsert, nostrPubkey: String(repeating: "f", count: 64), nickname: "carol"))
+        AppSupportFileStore.drainPendingWrites()
+
+        let reloaded = NostrPeerRouteStore(keychain: keychain, fileURL: url)
+        XCTAssertEqual(Set(reloaded.routes.keys), [stored, lockedUpsert, laterUpsert])
+    }
+
+    func test_nostrPeerRouteStore_preservesPubkeyOwnershipDuringUnlockRetryAndLockedUpserts() async {
+        let keychain = MockKeychain()
+        let center = NotificationCenter()
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("peer_routes.sealed")
+
+        let ownerNoise = Data(repeating: 0x11, count: 32)
+        let hijackerNoise = Data(repeating: 0x22, count: 32)
+        let lateHijackerNoise = Data(repeating: 0x33, count: 32)
+        let legitNoise = Data(repeating: 0x44, count: 32)
+        let ownedPubkey = String(repeating: "a", count: 64)
+        let legitPubkey = String(repeating: "b", count: 64)
+
+        let seed = NostrPeerRouteStore(keychain: keychain, fileURL: url)
+        XCTAssertTrue(seed.upsert(noisePublicKey: ownerNoise, nostrPubkey: ownedPubkey, nickname: "alice"))
+        AppSupportFileStore.drainPendingWrites()
+
+        // 1. Upsert while still locked must defer until disk ownership is recovered and drop conflicting claims.
+        keychain.simulatedReadError = .deviceLocked
+        let lockedStore = NostrPeerRouteStore(
+            keychain: keychain,
+            notificationCenter: center,
+            fileURL: url,
+            loadSynchronously: false
+        )
+        let initialSettled = await TestHelpers.waitUntil { lockedStore.isInitialLoadSettled }
+        XCTAssertTrue(initialSettled)
+        _ = lockedStore.upsert(noisePublicKey: hijackerNoise, nostrPubkey: ownedPubkey, nickname: "mallory")
+        XCTAssertTrue(lockedStore.upsert(noisePublicKey: legitNoise, nostrPubkey: legitPubkey, nickname: "bob"))
+        XCTAssertNil(lockedStore.noisePublicKey(forNostrPubkey: ownedPubkey))
+
+        keychain.simulatedReadError = nil
+        center.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
+        let recovered = await TestHelpers.waitUntil {
+            lockedStore.noisePublicKey(forNostrPubkey: ownedPubkey) == ownerNoise
+                && lockedStore.noisePublicKey(forNostrPubkey: legitPubkey) == legitNoise
+        }
+        XCTAssertTrue(recovered)
+        XCTAssertNil(lockedStore.nostrPubkeyHex(forNoiseKey: hijackerNoise))
+        XCTAssertEqual(lockedStore.routes.count, 2)
+        AppSupportFileStore.drainPendingWrites()
+
+        let reloadedAfterLocked = NostrPeerRouteStore(keychain: keychain, fileURL: url)
+        XCTAssertEqual(reloadedAfterLocked.routes.count, 2)
+        XCTAssertEqual(reloadedAfterLocked.noisePublicKey(forNostrPubkey: ownedPubkey), ownerNoise)
+        XCTAssertEqual(reloadedAfterLocked.noisePublicKey(forNostrPubkey: legitPubkey), legitNoise)
+        XCTAssertNil(reloadedAfterLocked.nostrPubkeyHex(forNoiseKey: hijackerNoise))
+
+        // 2. Upsert racing an in-flight async unlock retry must reload synchronously and reject pubkey hijacking.
+        keychain.simulatedReadError = .deviceLocked
+        let retryRaceStore = NostrPeerRouteStore(
+            keychain: keychain,
+            notificationCenter: center,
+            fileURL: url,
+            loadSynchronously: false
+        )
+        let raceSettled = await TestHelpers.waitUntil { retryRaceStore.isInitialLoadSettled }
+        XCTAssertTrue(raceSettled)
+
+        let gate = DispatchSemaphore(value: 0)
+        AppSupportFileStore.performOffMain {
+            _ = gate.wait(timeout: .now() + 2)
+        }
+        keychain.simulatedReadError = nil
+        center.post(name: EncryptedHistoryStore.protectedDataDidBecomeAvailableNotification, object: nil)
+        let startedAsyncRetry = await TestHelpers.waitUntil { !retryRaceStore.isInitialLoadSettled }
+        gate.signal()
+        XCTAssertTrue(startedAsyncRetry)
+        XCTAssertFalse(retryRaceStore.isInitialLoadSettled)
+        XCTAssertFalse(retryRaceStore.upsert(noisePublicKey: lateHijackerNoise, nostrPubkey: ownedPubkey, nickname: "eve"))
+        XCTAssertTrue(retryRaceStore.isInitialLoadSettled)
+        XCTAssertEqual(retryRaceStore.noisePublicKey(forNostrPubkey: ownedPubkey), ownerNoise)
+        XCTAssertNil(retryRaceStore.nostrPubkeyHex(forNoiseKey: lateHijackerNoise))
+        AppSupportFileStore.drainPendingWrites()
+
+        let reloadedAfterRace = NostrPeerRouteStore(keychain: keychain, fileURL: url)
+        XCTAssertEqual(reloadedAfterRace.routes.count, 2)
+        XCTAssertEqual(reloadedAfterRace.noisePublicKey(forNostrPubkey: ownedPubkey), ownerNoise)
+        XCTAssertNil(reloadedAfterRace.nostrPubkeyHex(forNoiseKey: lateHijackerNoise))
+    }
+
     func test_groupOutboxStore_asyncLoadPreservesDiskEntriesAndBlocksWipeResurrection() async {
         let keychain = MockKeychain()
         let dir = makeTempDir()
