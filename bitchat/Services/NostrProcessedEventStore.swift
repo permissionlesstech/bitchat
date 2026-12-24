@@ -106,14 +106,16 @@ final class NostrProcessedEventStore: @unchecked Sendable {
         }
     }
 
-    func wipe() {
+    /// Returns `true` only when the persisted record is confirmed absent.
+    @discardableResult
+    func wipe() -> Bool {
         ioQueue.sync {
             cachedIDs = []
             cachedKnown.removeAll()
             isAppendLogOnDisk = false
             onDiskLineCount = 0
             clearDeferredLocked()
-            fileStore.removeIgnoringErrors()
+            return fileStore.removeVerifyingAbsence()
         }
     }
 
