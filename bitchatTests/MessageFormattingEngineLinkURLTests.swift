@@ -16,6 +16,10 @@ struct MessageFormattingEngineLinkURLTests {
         ("www.example.com", "https://www.example.com", true),
         ("Www.example.com/docs?q=1", "https://Www.example.com/docs?q=1", true),
         ("example.com", "https://example.com", true),
+        ("example.com:8443/path", "https://example.com:8443/path", true),
+        ("www.example.com:8443/path", "https://www.example.com:8443/path", true),
+        // An app scheme with dots is not a web link.
+        ("com.example.app:/callback", "com.example.app:/callback", false),
         // A link with a scheme keeps it.
         ("https://example.com", "https://example.com", true),
         ("http://example.com", "http://example.com", true),
