@@ -8,9 +8,11 @@ import Security
 /// its own retry budget and survives a relay disconnect.
 @MainActor
 final class GroupKeyDelivery {
+    typealias Invitee = (member: GroupMember, meshPeerID: PeerID?)
+
     enum Change {
         case roles
-        case invite(GroupMember, meshPeerID: PeerID?)
+        case invite([Invitee])
         case remove(GroupMember)
     }
 
@@ -70,29 +72,33 @@ final class GroupKeyDelivery {
         inFlightKeyVersions = inFlightKeyVersions.filter { $0.key.groupID != groupID }
     }
 
-    /// The invitee needs an invite before the other members receive updates.
+    /// Invitees need an invite before the other members receive updates.
     /// Removed members only receive a notice signed over a throwaway key.
     func distributeRotation(for group: BitchatGroup, key: Data, change: Change) -> Bool {
         guard let context, let payload = signedStatePayload(for: group, key: key) else { return false }
         let myFingerprint = context.myNoiseFingerprint()
-        var invitedMember: (member: GroupMember, meshPeerID: PeerID?)?
-        if case let .invite(invitee, meshPeerID) = change {
-            invitedMember = (invitee, meshPeerID)
+        var invitedMembers: [Invitee] = []
+        if case .invite(let invitees) = change {
+            invitedMembers = invitees
+        }
+        let invitedFingerprints = Set(invitedMembers.map(\.member.fingerprint))
+        let updatedMembers = group.members.filter {
+            $0.fingerprint != myFingerprint && !invitedFingerprints.contains($0.fingerprint)
         }
         // Pre-record all pending key deliveries in a single batch persist instead of
         // one GroupStore seal/write per member.
         var batchEntries: [(memberFingerprint: String, kind: GroupStore.PendingKeyDelivery.Kind, epoch: UInt32)] = []
         batchEntries.reserveCapacity(group.members.count)
-        if let invited = invitedMember {
+        for invited in invitedMembers {
             batchEntries.append((invited.member.fingerprint, .invite, group.epoch))
         }
-        for member in group.members where member.fingerprint != myFingerprint && member.fingerprint != invitedMember?.member.fingerprint {
+        for member in updatedMembers {
             batchEntries.append((member.fingerprint, .keyUpdate, group.epoch))
         }
         context.groupStore.recordPendingKeyDeliveries(groupID: group.groupID, entries: batchEntries)
 
         var confirmedMeshFingerprints: [String] = []
-        if let invited = invitedMember {
+        for invited in invitedMembers {
             if deliverState(
                 payload,
                 group: group,
@@ -105,7 +111,7 @@ final class GroupKeyDelivery {
                 confirmedMeshFingerprints.append(invited.member.fingerprint)
             }
         }
-        for member in group.members where member.fingerprint != myFingerprint && member.fingerprint != invitedMember?.member.fingerprint {
+        for member in updatedMembers {
             if deliverState(
                 payload,
                 group: group,
