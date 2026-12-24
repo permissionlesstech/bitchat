@@ -62,7 +62,7 @@ public enum NIP44v2 {
         return prk.withUnsafeBytes { Data($0) }
     }
 
-    /// RFC 5869 HKDF-Expand using HMAC-SHA256.
+    // RFC 5869 HKDF-Expand using HMAC-SHA256.
     // periphery:ignore - public NIP44v2 API exercised by BitNostrCoreTests
     public static func hkdfExpandSHA256(prk: Data, info: Data, outputByteCount: Int) -> Data {
         precondition(outputByteCount >= 0)
@@ -165,8 +165,8 @@ public enum NIP44v2 {
         }
     }
 
-    /// Expands a 32-byte conversation key and 32-byte nonce into
-    /// `(chachaKey: 32B, chachaNonce: 12B, hmacKey: 32B)` per RFC 5869 HKDF-Expand.
+    // Expands a 32-byte conversation key and 32-byte nonce into
+    // `(chachaKey: 32B, chachaNonce: 12B, hmacKey: 32B)` per RFC 5869 HKDF-Expand.
     // periphery:ignore - public NIP44v2 API exercised by BitNostrCoreTests
     public static func messageKeys(
         conversationKey: Data,
@@ -430,8 +430,8 @@ public enum NIP44v2 {
         return diff == 0
     }
 
-    /// Raw RFC 8439 ChaCha20 stream cipher (32-byte key, 12-byte nonce, 32-bit LE block counter).
-    /// Vectorized with 4 stack `SIMD4<UInt32>` rows — zero heap allocations per 64-byte block.
+    // Raw RFC 8439 ChaCha20 stream cipher (32-byte key, 12-byte nonce, 32-bit LE block counter).
+    // Vectorized with 4 stack `SIMD4<UInt32>` rows — zero heap allocations per 64-byte block.
     // periphery:ignore - public NIP44v2 API exercised by BitNostrCoreTests
     public static func chacha20XOR(
         data: Data,
