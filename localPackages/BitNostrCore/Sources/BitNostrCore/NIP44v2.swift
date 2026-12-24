@@ -63,6 +63,7 @@ public enum NIP44v2 {
     }
 
     /// RFC 5869 HKDF-Expand using HMAC-SHA256.
+    // periphery:ignore - public NIP44v2 API exercised by BitNostrCoreTests
     public static func hkdfExpandSHA256(prk: Data, info: Data, outputByteCount: Int) -> Data {
         precondition(outputByteCount >= 0)
         guard outputByteCount > 0 else { return Data() }
@@ -166,6 +167,7 @@ public enum NIP44v2 {
 
     /// Expands a 32-byte conversation key and 32-byte nonce into
     /// `(chachaKey: 32B, chachaNonce: 12B, hmacKey: 32B)` per RFC 5869 HKDF-Expand.
+    // periphery:ignore - public NIP44v2 API exercised by BitNostrCoreTests
     public static func messageKeys(
         conversationKey: Data,
         nonce: Data
@@ -197,6 +199,7 @@ public enum NIP44v2 {
         return chunk * (((unpaddedLength - 1) / chunk) + 1)
     }
 
+    // periphery:ignore - public NIP44v2 API exercised by BitNostrCoreTests
     public static func pad(_ plaintext: Data) throws -> Data {
         let len = plaintext.count
         let paddedLen = try calcPaddedLength(len)
@@ -234,6 +237,7 @@ public enum NIP44v2 {
         return unpaddedLen
     }
 
+    // periphery:ignore - public NIP44v2 API exercised by BitNostrCoreTests
     public static func unpad(_ padded: Data) throws -> Data {
         let unpaddedLen = try padded.withUnsafeBytes { try validateUnpaddedLength(in: $0) }
         return Data(padded[2..<(2 + unpaddedLen)])
@@ -428,6 +432,7 @@ public enum NIP44v2 {
 
     /// Raw RFC 8439 ChaCha20 stream cipher (32-byte key, 12-byte nonce, 32-bit LE block counter).
     /// Vectorized with 4 stack `SIMD4<UInt32>` rows — zero heap allocations per 64-byte block.
+    // periphery:ignore - public NIP44v2 API exercised by BitNostrCoreTests
     public static func chacha20XOR(
         data: Data,
         key: Data,
