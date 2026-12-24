@@ -1225,6 +1225,32 @@ struct CommandProcessorTests {
         }
     }
 
+    /// Another client can announce an empty nickname. The people list then
+    /// shows the start of the peer ID, and so do `/block` and `/unblock`.
+    @MainActor
+    @Test(arguments: [true, false])
+    func blockListsAPersonWithoutANicknameByPeerID(isGone: Bool) async throws {
+        try await withSelectedChannel(.mesh) {
+            let env = try makePersistentIdentityViewModel(keychain: MockKeychain())
+            defer { env.cleanup() }
+            let vm = env.viewModel
+            let peer = makeLivePeer(nickname: "", keyByte: 0xC5)
+            let shownName = String(peer.peerID.id.prefix(8))
+
+            setLivePeers([peer], in: vm)
+            vm.blockMeshPeer(peerID: peer.peerID, displayName: shownName)
+            if isGone {
+                setLivePeers([], in: vm)
+            }
+
+            #expect(try listedMeshBlocks(in: vm) == [shownName])
+            if case .error(let message) = vm.commandProcessor.process("/unblock \(shownName)") {
+                Issue.record("/unblock refused a listed name: \(message)")
+            }
+            #expect(env.identityManager.getBlockedSocialIdentities().isEmpty)
+        }
+    }
+
     private func makeLivePeer(nickname: String, keyByte: UInt8) -> TransportPeerSnapshot {
         let noiseKey = Data(repeating: keyByte, count: 32)
         return TransportPeerSnapshot(

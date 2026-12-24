@@ -1229,6 +1229,11 @@ extension ChatViewModel {
                     $0.count == FavoritesPersistenceService.expectedNoiseKeyLength ? PeerID(hexData: $0) : nil
                 } ?? shortPeerID
                 recordCandidate(peerID: peerID, fingerprint: fp, rawNickname: "")
+                if candidatesByFingerprint[fp] == nil {
+                    // No name is known. The people list shows the same digits.
+                    let idPrefix = String(shortPeerID.id.prefix(8))
+                    candidatesByFingerprint[fp] = (peerID, idPrefix, idPrefix)
+                }
             }
         }
         return candidatesByFingerprint
