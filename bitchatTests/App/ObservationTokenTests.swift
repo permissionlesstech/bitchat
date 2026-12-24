@@ -124,6 +124,29 @@ struct ObservationTokenTests {
         #expect(received == [0, 1, 2])
     }
 
+    @Test("publisher cancellation from a background thread does not violate main-actor isolation")
+    func publisherCancelsSafelyOffMainThread() async {
+        final class CancellableBox: @unchecked Sendable {
+            var cancellable: AnyCancellable?
+        }
+        let model = SampleObservableBox()
+        var received: [Int] = []
+        let box = CancellableBox()
+        box.cancellable = ObservationToken.publisher { model.count }
+            .sink { received.append($0) }
+        #expect(received == [0])
+
+        await Task.detached {
+            box.cancellable?.cancel()
+            box.cancellable = nil
+        }.value
+
+        await TestHelpers.waitForMainQueueTurn()
+        model.count = 1
+        await TestHelpers.waitForMainQueueTurn()
+        #expect(received == [0])
+    }
+
     @Test("emitInitial delivers initial value once, avoids duplicates on immediate mutation, and respects cancel")
     func emitInitialDeliversOnceDeduplicatesAndRespectsCancel() async {
         let model = SampleObservableBox()
