@@ -44,14 +44,15 @@ struct ObservableStoresAndViewDITests {
         transport: MockTransport = MockTransport(),
         peerIdentityStore: PeerIdentityStore = PeerIdentityStore(),
         locationPresenceStore: LocationPresenceStore = LocationPresenceStore(),
-        locationManager: LocationStateManager? = nil
+        locationManager: LocationStateManager? = nil,
+        identityManager: SecureIdentityStateManagerProtocol? = nil
     ) -> ChatViewModel {
         let keychain = MockKeychain()
         let defaults = makeIsolatedDefaults()
         return ChatViewModel(
             keychain: keychain,
             idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
-            identityManager: MockIdentityManager(keychain),
+            identityManager: identityManager ?? MockIdentityManager(keychain),
             transport: transport,
             peerIdentityStore: peerIdentityStore,
             locationPresenceStore: locationPresenceStore,
@@ -609,6 +610,68 @@ struct ObservableStoresAndViewDITests {
 
         service.unblockNostrAuthor(pubkey)
         #expect(!service.blockedNostrPubkeys().contains(pubkey))
+    }
+
+    @Test("LocalWebOfTrustService invalidates trust readers when a contact vouches for an author")
+    func localWebOfTrustServiceRefreshesAfterVouch() async {
+        final class VoucherCount { var value = 0 }
+        let vouchers = VoucherCount()
+        let center = NotificationCenter()
+        let pubkey = String(repeating: "b", count: 64)
+        let service = LocalWebOfTrustService(
+            notificationCenter: center,
+            noiseKeyLookup: { $0 == pubkey ? Data(repeating: 0xBB, count: 32) : nil },
+            validVoucherCount: { _ in vouchers.value }
+        )
+
+        let invalidations = ObservationCounter()
+        withObservationTracking {
+            #expect(!service.isTrustedAuthor(pubkey))
+        } onChange: {
+            invalidations.increment()
+        }
+
+        vouchers.value = 1
+        center.post(name: .peerStatusUpdated, object: nil)
+
+        #expect(await TestHelpers.waitUntil { invalidations.value == 1 })
+        #expect(service.trust(forNostrPubkey: pubkey) == .vouched(voucherCount: 1))
+    }
+
+    @Test("Verifying and unverifying a contact invalidates trust readers", arguments: [true, false])
+    func trustReadersRefreshAfterVerificationChange(verify: Bool) async {
+        let noiseKey = Data(repeating: 0xCC, count: 32)
+        let peerID = PeerID(publicKey: noiseKey)
+        let transport = MockTransport()
+        transport.peerFingerprints[peerID] = noiseKey.sha256Fingerprint()
+        let identityManager = SecureIdentityStateManager(MockKeychain())
+        let viewModel = makeViewModel(transport: transport, identityManager: identityManager)
+        let pubkey = String(repeating: "c", count: 64)
+        let service = LocalWebOfTrustService(
+            identityManager: identityManager,
+            noiseKeyLookup: { $0 == pubkey ? noiseKey : nil }
+        )
+        if !verify {
+            viewModel.verifyFingerprint(for: peerID)
+            await drainMainQueue()
+        }
+        #expect(service.isTrustedAuthor(pubkey) == !verify)
+
+        let invalidations = ObservationCounter()
+        withObservationTracking {
+            _ = service.trust(forNostrPubkey: pubkey)
+        } onChange: {
+            invalidations.increment()
+        }
+
+        if verify {
+            viewModel.verifyFingerprint(for: peerID)
+        } else {
+            viewModel.unverifyFingerprint(for: peerID)
+        }
+
+        #expect(await TestHelpers.waitUntil { invalidations.value == 1 })
+        #expect(service.isTrustedAuthor(pubkey) == verify)
     }
 
     @Test("PTTPreferences uses injected UserDefaults without touching UserDefaults.standard")

@@ -103,6 +103,8 @@ extension ChatViewModel: ChatVerificationContext {
 
     func setStoredVerified(_ fingerprint: String, verified: Bool) {
         peerIdentityStore.setVerified(fingerprint, verified: verified)
+        // Feeds read trust from the identity manager, which is not observable.
+        notifyPeerTrustChanged()
     }
 
     func vouchToConnectedVerifiedPeers() {

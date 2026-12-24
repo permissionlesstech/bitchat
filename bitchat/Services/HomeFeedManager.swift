@@ -379,6 +379,10 @@ final class HomeFeedManager {
         filter: PlaceFeedFilter,
         query: String = ""
     ) -> [HomeFeedItem] {
+        // The Vouched filter also depends on which contact owns a Nostr key,
+        // and that is not tracked. An empty result has no rows that read the
+        // revision, so read it here.
+        _ = metadataRevision
         let scoped = items.filter { item in
             switch scope {
             case .all:
