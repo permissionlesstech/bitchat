@@ -151,6 +151,8 @@ final class GroupStore {
     private(set) var locallyParticipatedGroupIDs: Set<Data> = []
     @ObservationIgnored private var pendingKeyDeliveriesByGroupID: [Data: [String: PendingKeyDelivery]] = [:]
     @ObservationIgnored private var removedMemberships: [RemovedMembership] = []
+    /// Called when the roster loads and when a group is left or rejoined.
+    @ObservationIgnored var onRemovedGroupsChanged: (@MainActor () -> Void)?
     @ObservationIgnored private var lifecycleGeneration: UInt64 = 0
     /// True when initial disk or keychain load failed with a transient error
     /// (such as locked background boot). Prevents `persist()` from overwriting
@@ -283,6 +285,12 @@ final class GroupStore {
         let waiters = rosterWaiters
         rosterWaiters.removeAll()
         for waiter in waiters { waiter.resume(returning: ready) }
+        if ready { onRemovedGroupsChanged?() }
+    }
+
+    /// Groups this device left or was removed from. Nil until the roster loads.
+    var removedGroupIDs: Set<Data>? {
+        hasCompleteRosterState ? Set(removedMemberships.map(\.groupID)) : nil
     }
 
     func isRemoved(groupID: Data, throughEpoch epoch: UInt32) -> Bool {
@@ -584,6 +592,7 @@ final class GroupStore {
                 return false
             }
         }
+        let isRejoin = removedMemberships.contains { $0.groupID == group.groupID }
         removedMemberships.removeAll { $0.groupID == group.groupID }
         keyCache[group.groupID] = key
         var sanitized = group
@@ -597,6 +606,7 @@ final class GroupStore {
         if shouldPersist {
             persist()
         }
+        if isRejoin { onRemovedGroupsChanged?() }
         return true
     }
 
@@ -756,6 +766,7 @@ final class GroupStore {
         pendingKeyDeliveriesByGroupID.removeValue(forKey: groupID)
         _ = keychain.deleteIdentityKey(forKey: Self.keychainKey(for: groupID))
         persist()
+        onRemovedGroupsChanged?()
     }
 
     /// Panic wipe: drop all group keys and metadata from memory and disk.

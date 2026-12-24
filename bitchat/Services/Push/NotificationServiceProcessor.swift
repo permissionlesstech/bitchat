@@ -48,23 +48,27 @@ enum NotificationServiceProcessor {
         var blockedPubkeys: [String]
         var mutedPubkeys: [String]
         var ephemeralPubkeys: [String]
+        /// Hex IDs of groups this device left, was removed from, or muted.
+        var silencedGroupIDs: [String]
 
         init(
             peerNames: [String: String] = [:],
             peerIDs: [String: String] = [:],
             blockedPubkeys: [String] = [],
             mutedPubkeys: [String] = [],
-            ephemeralPubkeys: [String] = []
+            ephemeralPubkeys: [String] = [],
+            silencedGroupIDs: [String] = []
         ) {
             self.peerNames = peerNames
             self.peerIDs = peerIDs
             self.blockedPubkeys = blockedPubkeys
             self.mutedPubkeys = mutedPubkeys
             self.ephemeralPubkeys = ephemeralPubkeys
+            self.silencedGroupIDs = silencedGroupIDs
         }
 
         enum CodingKeys: String, CodingKey {
-            case peerNames, peerIDs, blockedPubkeys, mutedPubkeys, ephemeralPubkeys
+            case peerNames, peerIDs, blockedPubkeys, mutedPubkeys, ephemeralPubkeys, silencedGroupIDs
         }
 
         init(from decoder: Decoder) throws {
@@ -74,6 +78,7 @@ enum NotificationServiceProcessor {
             blockedPubkeys = try c.decodeIfPresent([String].self, forKey: .blockedPubkeys) ?? []
             mutedPubkeys = try c.decodeIfPresent([String].self, forKey: .mutedPubkeys) ?? []
             ephemeralPubkeys = try c.decodeIfPresent([String].self, forKey: .ephemeralPubkeys) ?? []
+            silencedGroupIDs = try c.decodeIfPresent([String].self, forKey: .silencedGroupIDs) ?? []
         }
     }
 
@@ -155,6 +160,9 @@ enum NotificationServiceProcessor {
         let isBitChatEmbedded: Bool
         let isLegacyV2: Bool
         let isGroupMessage: Bool
+        /// Hex group ID of a group chat message. Nil for invites, which must
+        /// still alert after the user left the group.
+        let groupMessageGroupID: String?
 
         init(
             recipientPubkeyHex: String,
@@ -167,7 +175,8 @@ enum NotificationServiceProcessor {
             isSilentControl: Bool,
             isBitChatEmbedded: Bool = false,
             isLegacyV2: Bool = false,
-            isGroupMessage: Bool = false
+            isGroupMessage: Bool = false,
+            groupMessageGroupID: String? = nil
         ) {
             self.recipientPubkeyHex = recipientPubkeyHex
             self.senderPubkeyHex = senderPubkeyHex
@@ -180,6 +189,7 @@ enum NotificationServiceProcessor {
             self.isBitChatEmbedded = isBitChatEmbedded
             self.isLegacyV2 = isLegacyV2
             self.isGroupMessage = isGroupMessage
+            self.groupMessageGroupID = groupMessageGroupID
         }
     }
 
@@ -324,6 +334,7 @@ enum NotificationServiceProcessor {
 
     private static func shouldSuppressDelivery(
         senderHex: String,
+        groupID: String?,
         candidateIDs: [String],
         metadata: SealedExtensionMetadata,
         deliveredSet: Set<String>,
@@ -332,6 +343,9 @@ enum NotificationServiceProcessor {
         let blockedPubkeys = Set(metadata.blockedPubkeys.map { $0.lowercased() })
         let mutedPubkeys = Set(metadata.mutedPubkeys.map { $0.lowercased() })
         if blockedPubkeys.contains(senderHex) || mutedPubkeys.contains(senderHex) {
+            return true
+        }
+        if let groupID, metadata.silencedGroupIDs.contains(groupID) {
             return true
         }
         return candidateIDs.contains { deliveredSet.contains($0) || seenSet.contains($0) }
@@ -474,6 +488,7 @@ enum NotificationServiceProcessor {
             .filter { !$0.isEmpty }
         if decrypted.isSilentControl || shouldSuppressDelivery(
             senderHex: senderHex,
+            groupID: decrypted.groupMessageGroupID,
             candidateIDs: candidateIDs,
             metadata: initialMetadata,
             deliveredSet: initialDeliveredSet,
@@ -526,6 +541,7 @@ enum NotificationServiceProcessor {
 
                 if shouldSuppressDelivery(
                     senderHex: senderHex,
+                    groupID: decrypted.groupMessageGroupID,
                     candidateIDs: candidateIDs,
                     metadata: liveMetadata,
                     deliveredSet: Set(delivered),

@@ -139,6 +139,7 @@ final class AppRuntime {
             }
             return result
         }
+        dependencies.observePushRemovedGroups?(self.chatViewModel.groupStore)
         dependencies.configurePushExtensionSyncProviders(
             { identityManager.getBlockedNostrPubkeys() },
             { identityManager.isBlocked(fingerprint: $0) },

@@ -1494,6 +1494,61 @@ struct PushWakeupServiceTests {
         #expect(syncedPayloads.value.count == countBeforeStealth)
     }
 
+    @Test @MainActor func leftAndMutedGroupsSyncToExtension() throws {
+        let identity = try NostrIdentity.generate()
+        let suiteName = "push-ext-groups-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        PushWakeupSettings.setEnabled(true, in: defaults)
+
+        let synced = MutableBox<[PushWakeupService.ExtensionBridgeSyncPayload]>([])
+        let service = PushWakeupService(
+            keychain: PreviewKeychainManager(),
+            defaults: defaults,
+            dependencies: .init(
+                isNetworkActivationAllowed: { true },
+                isTorEnabled: { false },
+                awaitTorReady: { true },
+                isStealthMode: { false },
+                performRequest: { req in
+                    (Data(), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                },
+                currentNostrIdentity: { identity },
+                requestSystemPushRegistration: {},
+                favorites: { [:] },
+                blockedNostrPubkeys: { [] },
+                syncExtensionBridge: { synced.value += [$0] },
+                now: { Date() }
+            )
+        )
+        func silenced() -> Set<String>? { synced.value.last?.silencedGroupIDs.map(Set.init) }
+
+        // Without a loaded roster the extension must keep its current list.
+        service.syncExtensionBridgeIfAvailable()
+        #expect(synced.value.count > 0)
+        #expect(silenced() == nil)
+
+        let store = GroupStore(keychain: PreviewKeychainManager(), persistsToDisk: false, defaults: defaults)
+        service.observeRemovedGroups(in: store)
+        let creator = GroupMember(
+            fingerprint: String(repeating: "c1", count: 32),
+            signingKey: Data(repeating: 0x01, count: 32),
+            nickname: "creator"
+        )
+        let left = try #require(store.createGroup(named: "left", creator: creator))
+        let muted = try #require(store.createGroup(named: "muted", creator: creator))
+
+        _ = InboxMutedChats.toggle(muted.peerID.id, in: defaults)
+        store.removeGroup(withID: left.groupID)
+        #expect(silenced() == [left.groupID.hexEncodedString(), muted.groupID.hexEncodedString()])
+
+        // Rejoining must sync at once, or messages of the live group stay silent.
+        var rejoined = left
+        rejoined.epoch += 1
+        #expect(store.upsert(rejoined, key: Data(repeating: 0x42, count: 32)))
+        #expect(silenced() == [muted.groupID.hexEncodedString()])
+    }
+
     @Test @MainActor func panicWipeWithoutLocationPermissionBootstrapsTorForUnregisterAndShutsDownAfter() async throws {
         let identity = try NostrIdentity.generate()
         let suiteName = "push-panic-noloc-\(UUID().uuidString)"
