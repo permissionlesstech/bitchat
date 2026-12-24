@@ -204,12 +204,12 @@ struct Tier1BurnDownFixTests {
             #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: bobNoise)?.peerNostrPublicKey == nil)
 
             // Crafted FriendInvite link claiming Bob's known BLE Noise key must also be rejected.
-            #expect(viewModel.acceptFriendInvite(forgedUnsignedBundle) == .failure(.invalidLink))
+            // Bob's own link from 2.2.3 looks the same, so it gets the same reason.
+            #expect(viewModel.acceptFriendInvite(forgedUnsignedBundle) == .failure(.identityNotVerified(nickname: "Bob")))
 
             // Control: once Bob's Ed25519 signing key is Noise-authenticated on Alice's device AND
             // Bob sends a dual-signed Schnorr + Ed25519 bundle, binding succeeds.
             let bobNostr = try NostrIdentity.generate()
-            identityManager.bindAuthenticatedSigningPublicKey(bobSigningPub, fingerprint: bobFingerprint)
             let genuineDualSigned = try #require(FriendInvite.makeSigned(
                 nickname: "Bob",
                 noisePublicKey: bobNoise,
@@ -217,9 +217,16 @@ struct Tier1BurnDownFixTests {
                 nostrIdentity: bobNostr,
                 signWithEd25519: { try? bobSigningPriv.signature(for: $0) }
             ))
+            // Until then Bob's own link is refused too, and the error says why.
+            #expect(viewModel.acceptFriendInvite(genuineDualSigned) == .failure(.identityNotVerified(nickname: "Bob")))
+            #expect(viewModel.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: bobNoise) == nil)
+            identityManager.bindAuthenticatedSigningPublicKey(bobSigningPub, fingerprint: bobFingerprint)
             try await deliverAccountDM(genuineDualSigned.favoriteAcceptancePayload(), from: bobNostr, to: viewModel)
             #expect(viewModel.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: bobNoise) == bobNostr.publicKeyHex)
             #expect(FavoritesPersistenceService.shared.getFavoriteStatus(for: bobNoise)?.peerNostrPublicKey == bobNostr.npub)
+
+            // With Bob's npub stored, the crafted link is a conflict.
+            #expect(viewModel.acceptFriendInvite(forgedUnsignedBundle) == .failure(.invalidLink))
         }
     }
 

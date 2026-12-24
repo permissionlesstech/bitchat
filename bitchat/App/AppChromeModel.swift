@@ -87,8 +87,9 @@ final class AppChromeModel {
     @ObservationIgnored private let chatViewModel: ChatViewModel
     @ObservationIgnored private let privateInboxModel: PrivateInboxModel
     @ObservationIgnored private let onPanicWipe: () -> Void
-    /// Adds a crew link's inviter as a favorite. Set by `AppRuntime`.
-    @ObservationIgnored var acceptCrewInvite: (@MainActor (CrewInvite) -> Void)?
+    /// Adds a crew link's inviter as a favorite, or returns why it refused.
+    /// Set by `AppRuntime`.
+    @ObservationIgnored var acceptCrewInvite: (@MainActor (CrewInvite) -> FriendInviteError?)?
     @ObservationIgnored private var observations = Set<ObservationToken>()
     /// Per-window panic preparation hooks (voice capture + per-window composer
     /// draft). Keyed by window ID so closing one macOS window does not clear
@@ -241,7 +242,9 @@ final class AppChromeModel {
             return chatViewModel.acceptFriendInvite(invite)
         }
         if let crewInvite = CrewInvite.parse(from: rawText), let acceptCrewInvite {
-            acceptCrewInvite(crewInvite)
+            if let refusal = acceptCrewInvite(crewInvite) {
+                return .failure(refusal)
+            }
             return .success(PeerID(hexData: crewInvite.inviterNoisePublicKey))
         }
         return .failure(.invalidLink)

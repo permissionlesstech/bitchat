@@ -171,10 +171,17 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
         #expect(recorded[0].2 == "Alice")
     }
 
-    private func crewLinkURL(noiseKey: Data, nickname: String, nostr: NostrIdentity) throws -> URL {
+    private func crewLinkURL(
+        noiseKey: Data,
+        nickname: String,
+        nostr: NostrIdentity,
+        signingKey: Curve25519.Signing.PrivateKey? = nil,
+        coSigned: Bool = true
+    ) throws -> URL {
+        let resolvedSigningKey = signingKey ?? Curve25519.Signing.PrivateKey()
         let member = GroupMember(
             fingerprint: noiseKey.sha256Fingerprint(),
-            signingKey: Curve25519.Signing.PrivateKey().publicKey.rawRepresentation,
+            signingKey: resolvedSigningKey.publicKey.rawRepresentation,
             nickname: nickname
         )
         let group = BitchatGroup(
@@ -190,7 +197,8 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             inviterNickname: nickname,
             inviterNoisePublicKey: noiseKey,
             inviterSigningPublicKey: member.signingKey,
-            inviterNostrIdentity: nostr
+            inviterNostrIdentity: nostr,
+            signWithEd25519: coSigned ? signingKey.map { key in { try? key.signature(for: $0) } } : nil
         ))
         return try #require(invite.universalURL)
     }
@@ -229,6 +237,112 @@ struct AppRuntimeLifecycleAndDeepLinkTests {
             let recorded = crewInvites.withLock { $0 }
             #expect(recorded.count == 1)
             #expect(recorded.first?.1 == bob.npub)
+        }
+    }
+
+    enum MeshContact: CaseIterable {
+        case announced, noiseSession, unblocked
+    }
+
+    /// Links from 2.2.3 and older have no co-signature.
+    @Test(
+        "A refused link from a mesh contact shows the reason, and works after they favorite us over Bluetooth",
+        arguments: MeshContact.allCases, [true, false]
+    )
+    func refusedLinkWorksAfterBluetoothFavorite(contact: MeshContact, coSigned: Bool) async throws {
+        try await SharedStateTestGate.shared.withSharedAccess {
+            for alreadyFavoritesUs in [false, true] {
+                let crewInvites = Box<[(Data, String?, String)]>([])
+                let runtime = AppRuntime(
+                    keychain: MockKeychain(),
+                    idBridge: NostrIdentityBridge(keychain: MockKeychainHelper()),
+                    dependencies: makeDeps(locationManager: makeLocationManager(), crewInvites: crewInvites),
+                    transport: MockTransport(),
+                    userDefaults: try #require(UserDefaults(suiteName: "runtime-dl-ud-\(UUID().uuidString)"))
+                )
+                let viewModel = runtime.chatViewModel
+                #expect(await viewModel.waitForNostrBindingStores())
+
+                let bob = try NostrIdentity.generate()
+                let bobNoise = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+                let bobSigning = Curve25519.Signing.PrivateKey()
+                let bobPeerID = PeerID(hexData: bobNoise)
+                defer { FavoritesPersistenceService.shared.clearFavoriteRelationship(peerNoisePublicKey: bobNoise) }
+                let invite = try #require(FriendInvite.makeSigned(
+                    nickname: "Bob",
+                    noisePublicKey: bobNoise,
+                    signingPublicKey: bobSigning.publicKey.rawRepresentation,
+                    nostrIdentity: bob,
+                    signWithEd25519: coSigned ? { try? bobSigning.signature(for: $0) } : nil
+                ))
+                let crewLink = try crewLinkURL(
+                    noiseKey: bobNoise, nickname: "Bob", nostr: bob, signingKey: bobSigning, coSigned: coSigned
+                )
+                let friendLink = try #require(invite.universalURL)
+                @MainActor func openAndAdd(_ link: URL) throws -> Result<PeerID, FriendInviteError> {
+                    runtime.handleOpenURL(link)
+                    let sheet = try #require(runtime.appChromeModel.beginPendingFriendInviteConfirmation())
+                    defer { runtime.appChromeModel.endFriendInviteConfirmation(sheet.id) }
+                    return runtime.appChromeModel.acceptFriendInvite(from: sheet.link)
+                }
+                @MainActor func receiveAnnounce() {
+                    viewModel.identityManager.upsertCryptographicIdentity(
+                        fingerprint: invite.noiseFingerprint,
+                        noisePublicKey: bobNoise,
+                        signingPublicKey: invite.signingPublicKey,
+                        claimedNickname: "Bob"
+                    )
+                }
+
+                receiveAnnounce()
+                switch contact {
+                case .announced:
+                    break
+                case .noiseSession:
+                    viewModel.identityManager.bindAuthenticatedSigningPublicKey(
+                        invite.signingPublicKey, fingerprint: invite.noiseFingerprint
+                    )
+                case .unblocked:
+                    viewModel.blockMeshPeer(peerID: bobPeerID, displayName: "Bob")
+                    viewModel.unblockMeshPeer(peerID: bobPeerID, displayName: "Bob")
+                }
+                if contact == .noiseSession, coSigned {
+                    #expect(try openAndAdd(crewLink) == .success(bobPeerID))
+                    #expect(try openAndAdd(friendLink) == .success(bobPeerID))
+                    continue
+                }
+
+                // The Add Friend sheet shows this error. Another announce does not help.
+                let refusal = FriendInviteError.identityNotVerified(nickname: "Bob")
+                #expect(refusal.localizedDescription.contains("Bob"))
+                for _ in 0..<2 {
+                    #expect(try openAndAdd(crewLink) == .failure(refusal))
+                    #expect(try openAndAdd(friendLink) == .failure(refusal))
+                    receiveAnnounce()
+                }
+                #expect(crewInvites.withLock { $0 }.isEmpty)
+                #expect(viewModel.nostrPeerRouteStore.nostrPubkeyHex(forNoiseKey: bobNoise) == nil)
+
+                if alreadyFavoritesUs {
+                    // Bob cannot favorite us again. After we favorite him, his app
+                    // sends his npub when the phones connect.
+                    FavoritesPersistenceService.shared.addFavorite(
+                        peerNoisePublicKey: bobNoise, peerNostrPublicKey: nil, peerNickname: "Bob"
+                    )
+                    viewModel.privateConversationCoordinator.handleNostrRouteExchangePayload(
+                        from: bobPeerID, payload: Data(invite.favoriteAcceptancePayload().utf8)
+                    )
+                } else {
+                    viewModel.privateConversationCoordinator.handleFavoriteNotification(
+                        invite.favoriteAcceptancePayload(includeEd25519Binding: false),
+                        from: bobPeerID,
+                        senderNickname: "Bob"
+                    )
+                }
+                #expect(try openAndAdd(crewLink) == .success(bobPeerID))
+                #expect(crewInvites.withLock { $0 }.count == 1)
+                #expect(try openAndAdd(friendLink) == .success(bobPeerID))
+            }
         }
     }
 
